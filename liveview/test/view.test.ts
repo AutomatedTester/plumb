@@ -34,7 +34,7 @@ test("before any run is chosen the view says what to do", () => {
   one(ax, { role: "heading", name: "Plumb live view" });
   one(ax, { role: "navigation", name: "Runs" });
   for (const id of fixtureIds()) one(ax, { role: "button", name: id, within: { role: "navigation", name: "Runs" } });
-  one(ax, { role: "paragraph", name: "Choose a run to see its timeline." });
+  one(ax, { role: "note", name: "Choose a run to see its timeline." });
   assert.equal(find(ax, { role: "table", name: "Events" }).length, 0);
 });
 
@@ -47,9 +47,12 @@ test("loading a run selects it, shows its outcome and selects its last event", (
   const state = open("checkout-fail");
   assert.equal(state.seq, 16);
   const ax = view(state);
-  assert.deepEqual(one(ax, { role: "button", name: "checkout-fail" }).states, ["pressed"]);
+  assert.deepEqual(one(ax, { role: "button", name: "checkout-fail" }).states, ["current"]);
   assert.deepEqual(one(ax, { role: "button", name: "checkout-pass" }).states, []);
   one(ax, { role: "heading", name: "Run checkout-fail" });
+  // Each run's outcome is part of its description, not hidden from assistive tech.
+  const badge = one(ax, { role: "button", name: "checkout-fail" }).el!;
+  assert.equal(badge.attrs["aria-describedby"], "run-outcome-checkout-fail");
   one(ax, { role: "status", name: "Outcome: fail" });
   one(ax, { role: "listitem", name: "live:checkout-app", within: { role: "list", name: "Declared nondeterminism" } });
   one(ax, { role: "region", name: "Event 16" });
@@ -63,8 +66,8 @@ for (const id of fixtureIds()) {
       one(ax, { role: "button", name: `Event ${event.seq}`, within: { role: "table", name: "Events" } });
       const detail = one(ax, { role: "region", name: `Event ${event.seq}` });
       one(detail, { role: "heading", name: `Event ${event.seq}` });
-      assert.equal(find(detail, { role: "list", name: "Semantic tree" }).length + find(detail, { role: "paragraph", name: "No tree recorded yet." }).length, 1);
-      assert.equal(find(detail, { role: "img" }).length + find(detail, { role: "paragraph", name: "No frame recorded yet." }).length, 1);
+      assert.equal(find(detail, { role: "list", name: "Semantic tree" }).length + find(detail, { role: "note", name: "No tree recorded yet." }).length, 1);
+      assert.equal(find(detail, { role: "img" }).length + find(detail, { role: "note", name: "No frame recorded yet." }).length, 1);
     }
   });
 }
@@ -73,7 +76,7 @@ test("the tree at an event shows each node by role and name", () => {
   const ax = view(open("checkout-pass", 8));
   const tree = one(ax, { role: "list", name: "Semantic tree" });
   one(tree, { role: "listitem", name: 'button "Pay"', within: { role: "listitem", name: 'dialog "Payment"' } });
-  one(ax, { role: "paragraph", name: "Tree version 2" });
+  one(ax, { role: "heading", name: "Semantic tree (version 2)" });
 });
 
 test("tree nodes show their value", () => {
@@ -92,13 +95,15 @@ test("the network log lists every exchange with its status", () => {
   const ax = view(open("checkout-fail"));
   const log = one(ax, { role: "table", name: "Network log" });
   assert.equal(find(log, { role: "row" }).length, 4); // header and three exchanges
+  // Chromium does not name rows from their content, so each row says what it is.
   one(log, { role: "row", name: "Event 12 POST /api/pay 502 31 ms" });
+  one(log, { role: "cell", name: "502", within: { role: "row", name: "Event 12 POST /api/pay 502 31 ms" } });
 });
 
 test("a run with no network exchanges says so", () => {
   const { run, events } = fixture("checkout-pass");
   const ax = view(loaded(withRuns(), run, events.filter((e) => e.stream !== "network").map((e, seq) => ({ ...e, seq }))));
-  one(ax, { role: "paragraph", name: "No network exchanges recorded." });
+  one(ax, { role: "note", name: "No network exchanges recorded." });
 });
 
 test("stream checkboxes hide and show events", () => {
@@ -117,9 +122,9 @@ test("stream checkboxes hide and show events", () => {
   assert.equal(find(view(state), { role: "button", name: "Event 2" }).length, 1);
 });
 
-test("selecting an event moves the detail to it and marks it pressed", () => {
+test("selecting an event moves the detail to it and marks it current", () => {
   const ax = view(open("checkout-pass", 5));
-  assert.deepEqual(one(ax, { role: "button", name: "Event 5" }).states, ["pressed"]);
+  assert.deepEqual(one(ax, { role: "button", name: "Event 5" }).states, ["current"]);
   assert.deepEqual(one(ax, { role: "button", name: "Event 6" }).states, []);
   one(ax, { role: "region", name: "Event 5" });
 });
@@ -132,7 +137,7 @@ test("an event that does not exist is ignored", () => {
 test("a tool_error run says it is neither a pass nor a fail", () => {
   const ax = view(open("login-tool-error"));
   one(ax, { role: "status", name: "Outcome: tool_error" });
-  one(ax, { role: "paragraph", name: "Plumb itself failed during this run: this is neither a pass nor a fail." });
+  one(ax, { role: "note", name: "Plumb itself failed during this run: this is neither a pass nor a fail." });
 });
 
 test("the location hash round-trips the selected run and event", () => {
@@ -142,4 +147,20 @@ test("the location hash round-trips the selected run and event", () => {
   assert.deepEqual(parseHash("#run=a%20b"), { run: "a b" });
   assert.deepEqual(parseHash(""), {});
   assert.deepEqual(parseHash("#event=x"), {});
+});
+
+test("a tree event whose body is a blob reference does not break the view", () => {
+  const { run, events } = fixture("checkout-pass");
+  const odd = [...events, { seq: events.length, t: events.at(-1)!.t + 1, stream: "tree" as const, run: run.id, body: { blob: "sha256:" + "0".repeat(64) } }];
+  const ax = view(loaded(withRuns(), run, odd));
+  one(ax, { role: "region", name: `Event ${events.length}` });
+  one(ax, { role: "heading", name: "Semantic tree (version 4)" });
+});
+
+test("node ids with spaces still give valid description ids", () => {
+  const { run, events } = fixture("search-running");
+  const renamed = events.map((e) => (e.seq === 3 ? { ...e, body: JSON.parse(JSON.stringify(e.body).replaceAll('"n1"', '"n 1"')) } : e));
+  const ax = view(loaded(withRuns(), run, renamed));
+  const item = one(ax, { role: "listitem", name: 'searchbox "Search parts" = "valve"' }).el!;
+  assert.doesNotMatch(String(item.attrs["aria-describedby"]), /\s/);
 });

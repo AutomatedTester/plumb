@@ -31,6 +31,10 @@ const banned: [string, string][] = [
   ['test("x", { retries: 2 }, fn);', "retry"],
   ["while (!(await isVisible())) {}", "poll"],
   ["await poll(() => ready);", "poll"],
+  ["for (;;) { if (await ready()) break; }", "poll"],
+  ['const { setTimeout: nap } = await import("node:timers/promises");', "sleep"],
+  ["const label = `${await sleep(1)}`;", "sleep"],
+  ['const quote = /"/; await sleep(1);', "sleep"],
 ];
 
 for (const [code, rule] of banned) {
@@ -47,9 +51,21 @@ test("comments and strings do not count", () => {
   assert.deepEqual(lintFile("ok.e2e.ts", code), []);
 });
 
+test("a regex or template string is not mistaken for code", () => {
+  assert.deepEqual(lintFile("ok.e2e.ts", `${header}const re = /sleep\\(/; const s = \`wait for \${name}\`;\n`), []);
+});
+
 test("the e2e suite itself is lint-clean and has at least 10 tests", () => {
   const { findings, files, tests } = lintDir(join(import.meta.dirname, "../suite"));
   assert.deepEqual(findings, []);
   assert.ok(files > 0);
   assert.ok(tests >= 10, `only ${tests} tests`);
+});
+
+test("the helpers every suite file imports are lint-clean too", () => {
+  const src = join(import.meta.dirname, "../src");
+  for (const file of ["liveview.ts", "harness.ts"]) {
+    const { findings } = lintDir(src, (name) => name === file, false);
+    assert.deepEqual(findings, [], file);
+  }
 });
