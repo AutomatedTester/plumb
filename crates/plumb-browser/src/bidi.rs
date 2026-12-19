@@ -76,21 +76,37 @@ impl Pending {
     }
 }
 
-/// One BiDi connection. Dropping it closes the socket.
+/// One BiDi connection. Dropping it sends a Close frame and stops reading.
+///
+/// Commands wait as long as the remote end takes to answer. Wrap a call in
+/// `tokio::time::timeout` to bound it; a cancelled call cleans up after
+/// itself.
 #[derive(Debug)]
 pub struct BidiClient {
     next_id: AtomicU64,
     pending: Arc<Mutex<Pending>>,
     outgoing: mpsc::UnboundedSender<Message>,
     events: broadcast::Sender<BidiEvent>,
-    tasks: [JoinHandle<()>; 2],
+    reader: JoinHandle<()>,
 }
 
 impl Drop for BidiClient {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        // The writer sends this, then ends when `outgoing` is dropped.
+        let _ = self.outgoing.send(Message::Close(None));
+        self.reader.abort();
+    }
+}
+
+/// Forgets a command's entry if its caller stops waiting for the reply.
+struct Forget<'a> {
+    pending: &'a Mutex<Pending>,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).waiting.remove(&self.id);
     }
 }
 
@@ -109,13 +125,20 @@ impl BidiClient {
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (outgoing, mut queue) = mpsc::unbounded_channel::<Message>();
 
-        let writer = tokio::spawn(async move {
-            while let Some(message) = queue.recv().await {
-                if sink.send(message).await.is_err() {
-                    break;
+        {
+            let pending = Arc::clone(&pending);
+            tokio::spawn(async move {
+                while let Some(message) = queue.recv().await {
+                    let closing = matches!(message, Message::Close(_));
+                    if sink.send(message).await.is_err() || closing {
+                        break;
+                    }
                 }
-            }
-        });
+                let _ = sink.close().await;
+                // Whatever was queued or in flight will never be answered.
+                lock(&pending).close();
+            });
+        }
 
         let reader = {
             let pending = Arc::clone(&pending);
@@ -141,7 +164,7 @@ impl BidiClient {
             pending,
             outgoing,
             events,
-            tasks: [writer, reader],
+            reader,
         })
     }
 
@@ -156,9 +179,12 @@ impl BidiClient {
             }
             pending.waiting.insert(id, (method.to_owned(), tx));
         }
+        let _forget = Forget {
+            pending: &self.pending,
+            id,
+        };
         let text = json!({"id": id, "method": method, "params": params}).to_string();
         if self.outgoing.send(Message::Text(text.into())).is_err() {
-            lock(&self.pending).waiting.remove(&id);
             return Err(BidiError::Closed);
         }
         rx.await.unwrap_or(Err(BidiError::Closed))
@@ -190,6 +216,18 @@ fn dispatch(message: Value, pending: &Mutex<Pending>, events: &broadcast::Sender
         return;
     }
     let Some(id) = message["id"].as_u64() else {
+        if kind == "error" {
+            // The remote end could not tell which command this answers, so
+            // fail every waiting command rather than leave one hanging.
+            let what = format!(
+                "{}: {} (reply has no id)",
+                message["error"].as_str().unwrap_or("unknown error"),
+                message["message"].as_str().unwrap_or_default()
+            );
+            for (_, (_, tx)) in lock(pending).waiting.drain() {
+                let _ = tx.send(Err(BidiError::Protocol(what.clone())));
+            }
+        }
         return;
     };
     let Some((method, tx)) = lock(pending).waiting.remove(&id) else {
