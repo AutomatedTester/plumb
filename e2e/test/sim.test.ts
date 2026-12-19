@@ -1,0 +1,68 @@
+// The simulated daemon resolves locators against the live view's semantic
+// outline, the way the real daemon will against the browser. Its answers must
+// be schema-valid and its errors actionable, or the suite proves nothing.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { PlumbError, Session, expect, PlumbFailure } from "../../client/ts/src/index.ts";
+import { SimDaemon } from "../src/sim.ts";
+
+async function start(url = "http://liveview.test/"): Promise<Session> {
+  const session = await Session.start(new SimDaemon());
+  await session.open(url);
+  return session;
+}
+
+test("app.open loads the run named in the URL's hash", async () => {
+  const s = await start("http://liveview.test/#run=checkout-fail&event=3");
+  await expect(s.app.region("Event 3")).toBeVisible();
+  await expect(s.app.status("Outcome: fail")).toBeVisible();
+});
+
+test("tapping a button dispatches its message and re-renders", async () => {
+  const s = await start();
+  await expect(s.app.status("Outcome: pass")).toBeHidden();
+  await s.app.navigation("Runs").button("checkout-pass").tap();
+  await expect(s.app.status("Outcome: pass")).toBeVisible();
+});
+
+test("a locator that matches nothing is a not_found error", async () => {
+  const s = await start();
+  await assert.rejects(s.app.button("Nope").tap(), (e: unknown) => e instanceof PlumbError && e.kind === "not_found");
+});
+
+test("an ambiguous locator lists every candidate", async () => {
+  const s = await start("http://liveview.test/#run=checkout-pass");
+  await assert.rejects(s.app.button().tap(), (e: unknown) => {
+    assert.ok(e instanceof PlumbError);
+    assert.equal(e.kind, "ambiguous");
+    assert.ok(e.candidates.length > 5);
+    return true;
+  });
+});
+
+test("tapping something with no action is not_actionable", async () => {
+  const s = await start("http://liveview.test/#run=checkout-pass");
+  await assert.rejects(s.app.heading("Run checkout-pass").tap(), (e: unknown) => e instanceof PlumbError && e.kind === "not_actionable");
+});
+
+test("state assertions check name and fail with a reason", async () => {
+  const s = await start();
+  await expect(s.app.heading("Plumb live view")).toHaveName("Plumb live view");
+  await assert.rejects(expect(s.app.heading("Plumb live view")).toBeHidden(), PlumbFailure);
+  await assert.rejects(expect(s.app.heading("Missing")).toBeVisible(), /no heading "Missing"/);
+});
+
+test("history assertions see the session's actions", async () => {
+  const s = await start();
+  const run = s.app.navigation("Runs").button("checkout-fail");
+  await s.history.never(run);
+  await run.tap();
+  await s.history.once(run);
+  await s.history.before(run, s.app.button("Event 3"));
+  await assert.rejects(s.history.never(run), PlumbFailure);
+});
+
+test("intents the live view has no use for are not_implemented", async () => {
+  const s = await start();
+  await assert.rejects(s.app.button("checkout-pass").hover(), (e: unknown) => e instanceof PlumbError && e.kind === "not_implemented");
+});
