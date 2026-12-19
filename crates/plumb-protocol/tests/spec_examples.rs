@@ -73,6 +73,20 @@ fn roundtrip(def: &str, value: &Value) -> Value {
     }
 }
 
+/// JSON does not distinguish 300 from 300.0, so neither does the comparison.
+fn numbers_as_f64(value: Value) -> Value {
+    match value {
+        Value::Number(n) => serde_json::json!(n.as_f64().expect("finite number")),
+        Value::Array(items) => Value::Array(items.into_iter().map(numbers_as_f64).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, numbers_as_f64(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn examples(dir: &Path) -> Vec<(String, Value, PathBuf)> {
     let mut out: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -94,7 +108,11 @@ fn check_valid(schema: &str) {
         let v = validator(schema, def);
         let errors: Vec<String> = v.iter_errors(&value).map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "{schema}/{file} is invalid: {errors:#?}");
-        assert_eq!(roundtrip(def, &value), value, "{schema}/{file} changed in a round trip");
+        assert_eq!(
+            numbers_as_f64(roundtrip(def, &value)),
+            numbers_as_f64(value),
+            "{schema}/{file} changed in a round trip"
+        );
     }
 }
 
@@ -117,5 +135,37 @@ fn invalid_examples_are_rejected() {
             !validator(schema, def).is_valid(&value),
             "invalid/{file} should be rejected by {schema}#{def}"
         );
+    }
+}
+
+#[test]
+fn every_schema_method_has_a_rust_method_and_back() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let in_schema: Vec<&str> = schema["$defs"]["Method"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    let in_rust: Vec<&str> = plumb_protocol::protocol::Method::ALL
+        .iter()
+        .map(|m| m.as_str())
+        .collect();
+    assert_eq!(in_schema, in_rust);
+    for m in plumb_protocol::protocol::Method::ALL {
+        assert_eq!(serde_json::to_value(m).unwrap(), Value::from(m.as_str()));
+    }
+}
+
+#[test]
+fn error_kinds_match_the_schema_and_codes_are_unique() {
+    use plumb_protocol::protocol::ErrorKind;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let kinds = schema["$defs"]["ErrorKind"]["enum"].as_array().unwrap();
+    let mut codes = std::collections::HashSet::new();
+    for kind in kinds {
+        let k: ErrorKind =
+            serde_json::from_value(kind.clone()).expect("schema kind has a Rust variant");
+        assert!(codes.insert(k.code()), "duplicate code for {kind}");
     }
 }
