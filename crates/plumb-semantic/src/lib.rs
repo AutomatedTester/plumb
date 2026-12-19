@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use plumb_protocol::{
-    protocol::{Candidate, Locator, Node},
+    protocol::{Candidate, Locator, Node, TreeDiff},
     tool::{ToolError, ToolResult},
 };
 
@@ -33,6 +33,37 @@ pub enum Resolution {
 /// Resolves a locator against a tree. Ambiguity is an error, never a coin toss.
 pub fn resolve(_tree: &Node, _locator: &Locator) -> ToolResult<Resolution> {
     Err(ToolError::NotImplemented("locator resolution"))
+}
+
+/// The latest tree the daemon knows for a page, and its version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeStore {
+    version: u64,
+    root: Node,
+}
+
+impl TreeStore {
+    pub fn new(version: u64, root: Node) -> Self {
+        TreeStore { version, root }
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    pub fn root(&self) -> &Node {
+        &self.root
+    }
+    pub fn find(&self, _id: &str) -> Option<&Node> {
+        None
+    }
+    pub fn replace(&mut self, _version: u64, _root: Node) {}
+    pub fn apply(&mut self, _diff: &TreeDiff) -> ToolResult<()> {
+        Err(ToolError::NotImplemented("tree store"))
+    }
+}
+
+/// The ops that turn `old` into `new`.
+pub fn diff_trees(_from: u64, _to: u64, _old: &Node, _new: &Node) -> ToolResult<TreeDiff> {
+    Err(ToolError::NotImplemented("tree diff"))
 }
 
 /// The stub every caller uses until W4 lands.
