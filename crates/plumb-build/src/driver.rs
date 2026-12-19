@@ -239,6 +239,56 @@ impl Driver {
     }
 }
 
+/// What one watch step saw and did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchReport {
+    /// Nodes whose hash changed since the last step, in dependency order.
+    pub changed: Vec<String>,
+    /// The rebuild of the changed nodes and their dependents.
+    pub build: Report,
+    /// The affected tests.
+    pub test: Report,
+}
+
+/// `plumb watch`: polls the graph, and when a hash moves, rebuilds the
+/// changed targets and their dependents and reruns the affected tests.
+pub struct Watcher<'a> {
+    driver: &'a Driver,
+    seen: Option<BTreeMap<String, String>>,
+}
+
+impl<'a> Watcher<'a> {
+    pub fn new(driver: &'a Driver) -> Watcher<'a> {
+        Watcher { driver, seen: None }
+    }
+
+    /// One step. The first step treats every node as changed. Returns
+    /// `None` when nothing changed.
+    pub fn poll(&mut self) -> ToolResult<Option<WatchReport>> {
+        todo!()
+    }
+
+    /// Polls every `interval` until `on_step` returns false. Steps where
+    /// nothing changed are not reported.
+    pub fn run(
+        &mut self,
+        interval: std::time::Duration,
+        mut on_step: impl FnMut(ToolResult<WatchReport>) -> bool,
+    ) {
+        loop {
+            let keep_going = match self.poll() {
+                Ok(None) => true,
+                Ok(Some(report)) => on_step(Ok(report)),
+                Err(e) => on_step(Err(e)),
+            };
+            if !keep_going {
+                return;
+            }
+            std::thread::sleep(interval);
+        }
+    }
+}
+
 /// The last test result of each node, kept between runs.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Results {
@@ -587,6 +637,51 @@ mod tests {
         assert_eq!(g.node("other:web").unwrap().deps, ["fake:lib"]);
         d.test(&affected()).unwrap();
         assert_eq!(other.calls(), ["test other:web"]);
+    }
+
+    #[test]
+    fn watch_runs_affected_tests_first_then_only_on_change() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut w = Watcher::new(&d);
+
+        let first = w.poll().unwrap().expect("first step runs");
+        assert_eq!(first.changed, ["fake:lib", "fake:app", "fake:tool"]);
+        assert_eq!(first.test.items.len(), 6);
+        repo.fake.calls();
+
+        assert_eq!(w.poll().unwrap(), None);
+        assert!(repo.fake.calls().is_empty());
+
+        repo.edit("lib", "lib v2");
+        let step = w.poll().unwrap().expect("a change");
+        assert_eq!(step.changed, ["fake:lib", "fake:app"]);
+        assert_eq!(
+            repo.fake.calls(),
+            ["build fake:lib,fake:app", "test fake:lib", "test fake:app"]
+        );
+        assert_eq!(step.build.outcome, Outcome::Pass);
+        let skipped = step
+            .test
+            .items
+            .iter()
+            .filter(|i| i.outcome == ItemOutcome::Skipped);
+        assert_eq!(skipped.count(), 2, "tool is unchanged");
+
+        assert_eq!(w.poll().unwrap(), None);
+    }
+
+    #[test]
+    fn watch_run_stops_when_told() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut steps = 0;
+        Watcher::new(&d).run(std::time::Duration::ZERO, |r| {
+            assert!(r.is_ok());
+            steps += 1;
+            false
+        });
+        assert_eq!(steps, 1);
     }
 
     #[test]
