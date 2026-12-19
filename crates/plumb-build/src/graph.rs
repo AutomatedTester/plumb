@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use plumb_protocol::tool::{ToolError, ToolResult};
+use sha2::{Digest, Sha256};
 
 use crate::Target;
 
@@ -37,8 +38,53 @@ impl Graph {
     /// Input paths are hashed relative to `root`, so the same tree hashes the
     /// same wherever it is checked out.
     pub fn new(root: &Path, targets: &[Target]) -> ToolResult<Graph> {
-        let _ = (root, targets);
-        todo!()
+        let mut by_id: BTreeMap<&str, &Target> = BTreeMap::new();
+        for t in targets {
+            if by_id.insert(&t.id, t).is_some() {
+                return Err(internal(format!("duplicate target id {}", t.id)));
+            }
+        }
+        for t in targets {
+            if let Some(d) = t.deps.iter().find(|d| !by_id.contains_key(d.as_str())) {
+                return Err(internal(format!(
+                    "target {} depends on unknown target {d}",
+                    t.id
+                )));
+            }
+        }
+
+        let mut graph = Graph {
+            order: Vec::new(),
+            nodes: BTreeMap::new(),
+            node_of: BTreeMap::new(),
+        };
+        // Tarjan yields components dependencies-first, which is the order
+        // the hashes need.
+        for members in strongly_connected(&by_id) {
+            let id = members.join("+");
+            for m in &members {
+                graph.node_of.insert(m.clone(), id.clone());
+            }
+            let deps: BTreeSet<String> = members
+                .iter()
+                .flat_map(|m| by_id[m.as_str()].deps.iter())
+                .map(|d| graph.node_of[d].clone())
+                .filter(|d| *d != id)
+                .collect();
+            let deps: Vec<String> = deps.into_iter().collect();
+            let hash = node_hash(root, &members, &by_id, &deps, &graph.nodes)?;
+            graph.order.push(id.clone());
+            graph.nodes.insert(
+                id.clone(),
+                Node {
+                    id,
+                    members,
+                    deps,
+                    hash,
+                },
+            );
+        }
+        Ok(graph)
     }
 
     /// Nodes in dependency order.
@@ -57,12 +103,139 @@ impl Graph {
 
     /// The given nodes and every node that depends on them, directly or not.
     pub fn dependents(&self, ids: &[&str]) -> BTreeSet<String> {
-        let _ = ids;
-        todo!()
+        let mut out: BTreeSet<String> = ids
+            .iter()
+            .filter(|id| self.nodes.contains_key(**id))
+            .map(|id| id.to_string())
+            .collect();
+        // Dependency order means one forward pass reaches every dependent.
+        for n in self.nodes() {
+            if n.deps.iter().any(|d| out.contains(d)) {
+                out.insert(n.id.clone());
+            }
+        }
+        out
     }
 }
 
-#[allow(dead_code)]
+fn node_hash(
+    root: &Path,
+    members: &[String],
+    by_id: &BTreeMap<&str, &Target>,
+    deps: &[String],
+    done: &BTreeMap<String, Node>,
+) -> ToolResult<String> {
+    let mut h = Sha256::new();
+    let mut field = |tag: &str, bytes: &[u8]| {
+        h.update(tag.as_bytes());
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    for m in members {
+        field("target", m.as_bytes());
+        let mut inputs: Vec<(String, &Path)> = by_id[m.as_str()]
+            .inputs
+            .iter()
+            .map(|p| (relative(root, p), p.as_path()))
+            .collect();
+        inputs.sort();
+        inputs.dedup();
+        for (rel, path) in inputs {
+            let bytes = std::fs::read(path)
+                .map_err(|e| internal(format!("cannot read input {}: {e}", path.display())))?;
+            field("path", rel.as_bytes());
+            field("content", &bytes);
+        }
+    }
+    for d in deps {
+        field("dep", done[d].hash.as_bytes());
+    }
+    Ok(format!("sha256:{}", hex(&h.finalize())))
+}
+
+/// The path relative to `root` with `/` separators, or as given if it lies
+/// outside the root.
+fn relative(root: &Path, p: &Path) -> String {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Tarjan's algorithm. Returns components with sorted members, each after
+/// every component it depends on. Visits in id order, so the result does
+/// not depend on the order targets were given in.
+fn strongly_connected(by_id: &BTreeMap<&str, &Target>) -> Vec<Vec<String>> {
+    struct State<'a> {
+        by_id: &'a BTreeMap<&'a str, &'a Target>,
+        index: BTreeMap<&'a str, usize>,
+        low: BTreeMap<&'a str, usize>,
+        stack: Vec<&'a str>,
+        on_stack: BTreeSet<&'a str>,
+        out: Vec<Vec<String>>,
+    }
+
+    fn visit<'a>(s: &mut State<'a>, v: &'a str) {
+        let i = s.index.len();
+        s.index.insert(v, i);
+        s.low.insert(v, i);
+        s.stack.push(v);
+        s.on_stack.insert(v);
+        let mut deps: Vec<&str> = s.by_id[v].deps.iter().map(String::as_str).collect();
+        deps.sort_unstable();
+        for w in deps {
+            let w = *s.by_id.get_key_value(w).expect("checked").0;
+            if !s.index.contains_key(w) {
+                visit(s, w);
+                let lw = s.low[w];
+                let lv = s.low.get_mut(v).expect("visited");
+                *lv = (*lv).min(lw);
+            } else if s.on_stack.contains(w) {
+                let iw = s.index[w];
+                let lv = s.low.get_mut(v).expect("visited");
+                *lv = (*lv).min(iw);
+            }
+        }
+        if s.low[v] == s.index[v] {
+            let mut comp = Vec::new();
+            loop {
+                let w = s.stack.pop().expect("on stack");
+                s.on_stack.remove(w);
+                comp.push(w.to_string());
+                if w == v {
+                    break;
+                }
+            }
+            comp.sort();
+            s.out.push(comp);
+        }
+    }
+
+    let mut s = State {
+        by_id,
+        index: BTreeMap::new(),
+        low: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        out: Vec::new(),
+    };
+    for v in by_id.keys() {
+        if !s.index.contains_key(v) {
+            visit(&mut s, v);
+        }
+    }
+    s.out
+}
+
 fn internal(msg: impl Into<String>) -> ToolError {
     ToolError::Internal(msg.into())
 }
