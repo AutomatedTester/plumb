@@ -4,6 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PlumbError, Session, expect, PlumbFailure } from "../../client/ts/src/index.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import addFormatsModule from "ajv-formats";
 import { SimDaemon } from "../src/sim.ts";
 
 async function start(url = "http://liveview.test/"): Promise<Session> {
@@ -58,11 +62,40 @@ test("history assertions see the session's actions", async () => {
   await s.history.never(run);
   await run.tap();
   await s.history.once(run);
-  await s.history.before(run, s.app.button("Event 3"));
+  const event = s.app.table("Events").button("Event 3");
+  await event.tap();
+  await s.history.before(run, event);
   await assert.rejects(s.history.never(run), PlumbFailure);
 });
 
 test("intents the live view has no use for are not_implemented", async () => {
   const s = await start();
   await assert.rejects(s.app.button("checkout-pass").hover(), (e: unknown) => e instanceof PlumbError && e.kind === "not_implemented");
+});
+
+test("every answer and error is schema-valid", async () => {
+  const spec = join(import.meta.dirname, "../../spec");
+  const read = (f: string): object => JSON.parse(readFileSync(join(spec, f), "utf8")) as object;
+  const ajv = new Ajv2020({ strict: false });
+  (addFormatsModule as unknown as (a: Ajv2020) => void)(ajv);
+  ajv.addSchema(read("protocol.schema.json"));
+  ajv.addSchema(read("timeline.schema.json"));
+  const valid = (def: string, value: unknown) => {
+    const fn = ajv.getSchema(`https://plumb.dev/spec/protocol.schema.json#/$defs/${def}`)!;
+    assert.ok(fn(value), `${def}: ${JSON.stringify(fn.errors)}`);
+  };
+  const sim = new SimDaemon();
+  valid("SessionNewResult", await sim.call("session.new", {}));
+  valid("AppOpenResult", await sim.call("app.open", { session: "s", url: "http://x/#run=checkout-pass" }));
+  valid("ActPerformResult", await sim.call("act.perform", { session: "s", intent: "tap", locator: { role: "button", name: "Event 1" } }));
+  valid("AssertResult", await sim.call("assert.state", { session: "s", locator: { role: "button", name: "Event 1" }, expect: { visible: true } }));
+  valid(
+    "AssertResult",
+    await sim.call("assert.history", { session: "s", predicate: "once", subject: { stream: "action", locator: { role: "button", name: "Event 1" } } }),
+  );
+  await assert.rejects(sim.call("act.perform", { session: "s", intent: "tap", locator: { role: "button" } }), (e: unknown) => {
+    assert.ok(e instanceof PlumbError);
+    valid("Error", { code: e.code, message: e.message, data: { kind: e.kind, candidates: e.candidates, next: e.next } });
+    return true;
+  });
 });

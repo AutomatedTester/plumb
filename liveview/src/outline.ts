@@ -10,6 +10,8 @@ export interface AxNode {
   name: string;
   states: string[];
   children: AxNode[];
+  /** The element this node came from, so a test double can act on it. */
+  el?: VNode;
 }
 
 export type Locator = { role: string; name?: string; within?: Locator } | { handle: string; within?: Locator };
@@ -109,7 +111,7 @@ function walk(node: VNode, root: VNode, labelText: string | undefined): AxNode[]
   const role = typeof node.attrs["role"] === "string" ? node.attrs["role"] : implicitRole(node);
   if (role === undefined || role === "presentation" || role === "none") return children;
   const isControl = role === "checkbox" || role === "textbox";
-  return [{ role, name: nameOf(node, role, root, isControl ? labelText : undefined), states: statesOf(node), children }];
+  return [{ role, name: nameOf(node, role, root, isControl ? labelText : undefined), states: statesOf(node), children, el: node }];
 }
 
 /** The semantic outline of a rendered view, rooted at a document node. */
