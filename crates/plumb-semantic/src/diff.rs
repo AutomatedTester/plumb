@@ -2,7 +2,8 @@
 //!
 //! Nodes are matched by id. Removes come first, then adds and changes in
 //! document order of the new tree, each add at its final index. A node that
-//! changed parent, changed order among its kept siblings, or changed in a way
+//! changed parent, fell out of the longest run of kept siblings still in
+//! their old order, or changed in a way
 //! [`NodeFields`] cannot say (a cleared value, a new owner) is removed and
 //! added again with its subtree.
 
@@ -14,6 +15,10 @@ use plumb_protocol::{
 };
 
 /// The diff from `old` at version `from` to `new` at version `to`.
+///
+/// Errors when the roots differ, when either tree repeats an id, or when the
+/// root itself would need re-adding (a cleared value or a new owner); callers
+/// then send a full snapshot instead.
 pub fn diff_trees(from: u64, to: u64, old: &Node, new: &Node) -> ToolResult<TreeDiff> {
     if old.id != new.id {
         return Err(ToolError::Internal(format!(
@@ -21,6 +26,8 @@ pub fn diff_trees(from: u64, to: u64, old: &Node, new: &Node) -> ToolResult<Tree
             old.id, new.id
         )));
     }
+    crate::unique_ids(old)?;
+    crate::unique_ids(new)?;
     let old_parents = parents(old);
     let new_parents = parents(new);
     let old_nodes = by_id(old);
@@ -90,15 +97,22 @@ fn mark_replaced<'a>(
                 .collect()
         };
         let new_order = kept(&n.children, &n.id);
-        let old_order: Vec<&str> = o
+        // Keep the longest run already in old order; the rest moved.
+        let old_pos: HashMap<&str, usize> = o
             .children
             .iter()
-            .map(|c| c.id.as_str())
-            .filter(|id| new_order.contains(id))
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i))
             .collect();
-        if old_order != new_order {
-            out.extend(new_order);
-        }
+        let positions: Vec<usize> = new_order.iter().map(|id| old_pos[id]).collect();
+        let stay = longest_increasing(&positions);
+        out.extend(
+            new_order
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !stay.contains(i))
+                .map(|(_, id)| *id),
+        );
     }
     for c in &n.children {
         mark_replaced(c, old_parents, new_parents, old_nodes, out);
@@ -162,4 +176,27 @@ fn changed(old: &Node, new: &Node) -> Option<NodeFields> {
         bounds: diff(&old.bounds, &new.bounds),
     };
     (fields != NodeFields::default()).then_some(fields)
+}
+
+/// The indices of one longest strictly increasing subsequence of `xs`.
+fn longest_increasing(xs: &[usize]) -> HashSet<usize> {
+    // tails[k]: index into xs of the smallest tail of a run of length k + 1.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; xs.len()];
+    for (i, &x) in xs.iter().enumerate() {
+        let k = tails.partition_point(|&t| xs[t] < x);
+        prev[i] = k.checked_sub(1).map(|j| tails[j]);
+        if k == tails.len() {
+            tails.push(i);
+        } else {
+            tails[k] = i;
+        }
+    }
+    let mut keep = HashSet::new();
+    let mut at = tails.last().copied();
+    while let Some(i) = at {
+        keep.insert(i);
+        at = prev[i];
+    }
+    keep
 }

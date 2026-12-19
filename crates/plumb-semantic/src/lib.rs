@@ -59,6 +59,22 @@ pub(crate) fn walk<'a>(root: &'a Node, out: &mut Vec<&'a Node>) {
     }
 }
 
+/// Every id in the tree, or an error naming the first repeated one.
+pub(crate) fn unique_ids(root: &Node) -> ToolResult<std::collections::HashSet<String>> {
+    let mut all = Vec::new();
+    walk(root, &mut all);
+    let mut ids = std::collections::HashSet::with_capacity(all.len());
+    for n in all {
+        if !ids.insert(n.id.clone()) {
+            return Err(ToolError::Internal(format!(
+                "node id {} appears more than once in the tree",
+                n.id
+            )));
+        }
+    }
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

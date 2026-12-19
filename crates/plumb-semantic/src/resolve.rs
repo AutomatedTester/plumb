@@ -50,6 +50,9 @@ fn check(locator: &Locator) -> ToolResult<()> {
         (None, Some(_)) if locator.name.is_some() => return Err(invalid("a name needs a role")),
         _ => {}
     }
+    if locator.role.as_deref() == Some("") {
+        return Err(invalid("a role cannot be empty"));
+    }
     if let Some(w) = &locator.within {
         check(w)?;
     }
@@ -111,9 +114,23 @@ fn describe(node: &Node) -> Locator {
 }
 
 fn picks_one(tree: &Node, locator: &Locator) -> bool {
-    let mut found = Vec::new();
-    collect(tree, &mut Vec::new(), locator, &mut found);
-    found.len() == 1
+    /// Counts matches, stopping at two.
+    fn count<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, locator: &Locator, n: &mut u8) {
+        if *n >= 2 {
+            return;
+        }
+        if matches(node, ancestors, locator) {
+            *n += 1;
+        }
+        ancestors.push(node);
+        for c in &node.children {
+            count(c, ancestors, locator, n);
+        }
+        ancestors.pop();
+    }
+    let mut n = 0;
+    count(tree, &mut Vec::new(), locator, &mut n);
+    n == 1
 }
 
 /// The shortest locator that picks `node` alone: its own role and name, then

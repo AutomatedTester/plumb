@@ -7,7 +7,7 @@ use plumb_protocol::{
     tool::{ToolError, ToolResult},
 };
 
-use crate::walk;
+use crate::{unique_ids, walk};
 
 /// The latest tree the daemon knows for a page, and its version.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +17,9 @@ pub struct TreeStore {
 }
 
 impl TreeStore {
+    /// A store holding this snapshot. Every node id must be unique.
     pub fn new(version: u64, root: Node) -> ToolResult<Self> {
+        unique_ids(&root)?;
         Ok(TreeStore { version, root })
     }
 
@@ -35,7 +37,9 @@ impl TreeStore {
     }
 
     /// Swaps in a fresh snapshot, as after a resync.
+    /// Every node id must be unique; a rejected snapshot changes nothing.
     pub fn replace(&mut self, version: u64, root: Node) -> ToolResult<()> {
+        unique_ids(&root)?;
         self.version = version;
         self.root = root;
         Ok(())
@@ -58,7 +62,7 @@ impl TreeStore {
             )));
         }
         let mut root = self.root.clone();
-        let mut ids = ids_of(&root);
+        let mut ids = unique_ids(&root)?;
         for op in &diff.ops {
             apply_op(&mut root, &mut ids, op)?;
         }
