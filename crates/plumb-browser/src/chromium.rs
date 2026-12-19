@@ -16,20 +16,39 @@
 //!   `globalThis.__plumbProbe.call(command)` in the page and returns what it
 //!   returns (or resolves to), which must be JSON-serialisable.
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use plumb_protocol::{
     protocol::ProbeMessage,
     tool::{ToolError, ToolResult},
 };
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+    sync::{broadcast, Mutex},
+};
 
-use crate::{bidi::BidiClient, BrowserSession};
+use crate::{
+    bidi::{BidiClient, BidiEvent},
+    BrowserSession,
+};
 
 /// The BiDi channel the in-page probe sends on. Matches `CHANNEL` in
 /// `probe/web`.
 pub const PROBE_CHANNEL: &str = "plumb.probe";
+
+/// Calls the probe's hook with a command passed as JSON text and returns
+/// its reply as JSON text, so no value is cut short by BiDi's
+/// serialisation depth.
+const PROBE_CALL: &str =
+    "(json) => Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
+    .then((reply) => JSON.stringify(reply === undefined ? null : reply))";
 
 /// Where to find chromedriver and Chrome, and how to start Chrome.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,64 +66,285 @@ impl LaunchOptions {
     /// `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` (space separated). `None`
     /// when no chromedriver can be found.
     pub fn from_env() -> Option<Self> {
-        None
+        let chromedriver = match std::env::var_os("PLUMB_CHROMEDRIVER") {
+            Some(path) => PathBuf::from(path),
+            None => on_path("chromedriver")?,
+        };
+        Some(Self {
+            chromedriver,
+            chrome: std::env::var_os("PLUMB_CHROME").map(PathBuf::from),
+            args: std::env::var("PLUMB_CHROME_ARGS")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        })
     }
 }
 
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
 /// A daemon-owned headless Chromium with one top-level browsing context.
+/// Dropping it without [`Chromium::close`] kills chromedriver, which takes
+/// Chrome down with it.
 #[derive(Debug)]
 pub struct Chromium {
-    _private: (),
+    bidi: BidiClient,
+    context: String,
+    probe: Mutex<broadcast::Receiver<BidiEvent>>,
+    driver: Child,
+}
+
+fn internal(what: impl std::fmt::Display) -> ToolError {
+    ToolError::Internal(what.to_string())
 }
 
 impl Chromium {
     /// Starts chromedriver and Chrome and opens a BiDi session.
-    pub async fn launch(_options: &LaunchOptions) -> ToolResult<Self> {
-        Err(ToolError::NotImplemented("browser launch"))
+    pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
+        let (driver, port) = start_chromedriver(&options.chromedriver).await?;
+        let bidi = BidiClient::connect(&format!("ws://127.0.0.1:{port}/session")).await?;
+        let probe = Mutex::new(bidi.events());
+
+        let mut chrome_options = json!({
+            "args": std::iter::once("--headless=new".to_owned())
+                .chain(options.args.iter().cloned())
+                .collect::<Vec<_>>(),
+        });
+        if let Some(chrome) = &options.chrome {
+            chrome_options["binary"] = json!(chrome);
+        }
+        bidi.command(
+            "session.new",
+            json!({"capabilities": {"alwaysMatch": {"goog:chromeOptions": chrome_options}}}),
+        )
+        .await?;
+        let tree = bidi
+            .command("browsingContext.getTree", json!({"maxDepth": 0}))
+            .await?;
+        let context = tree["contexts"][0]["context"]
+            .as_str()
+            .ok_or_else(|| internal(format!("Chrome reported no browsing context: {tree}")))?
+            .to_owned();
+        bidi.command(
+            "session.subscribe",
+            json!({"events": ["script.message"], "contexts": [context]}),
+        )
+        .await?;
+        Ok(Self {
+            bidi,
+            context,
+            probe,
+            driver,
+        })
     }
 
     /// The BiDi connection, for callers that need more than the trait.
     pub fn bidi(&self) -> &BidiClient {
-        unimplemented!()
+        &self.bidi
     }
 
     /// The top-level browsing context this session drives.
     pub fn context(&self) -> &str {
-        ""
+        &self.context
     }
 
     /// Ends the BiDi session, which closes Chrome, then stops chromedriver.
-    pub async fn close(self) -> ToolResult<()> {
-        Err(ToolError::NotImplemented("browser close"))
+    pub async fn close(mut self) -> ToolResult<()> {
+        let ended = self.bidi.command("session.end", json!({})).await;
+        let _ = self.driver.kill().await;
+        ended.map(drop).map_err(Into::into)
     }
+}
+
+/// Starts chromedriver on a free local port and waits until it says it is
+/// listening.
+async fn start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
+        probe.local_addr().map_err(internal)?.port()
+    };
+    let mut driver = Command::new(binary)
+        .arg(format!("--port={port}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    let stdout = driver.stdout.take().expect("stdout is piped");
+    let mut lines = BufReader::new(stdout).lines();
+    let mut said = String::new();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) if line.contains("started successfully") => break,
+            Ok(Some(line)) => {
+                said.push_str(&line);
+                said.push('\n');
+            }
+            _ => {
+                return Err(internal(format!(
+                    "chromedriver exited before listening on port {port}:\n{said}"
+                )))
+            }
+        }
+    }
+    // Keep draining so chromedriver never blocks on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    Ok((driver, port))
 }
 
 #[async_trait]
 impl BrowserSession for Chromium {
-    async fn navigate(&self, _url: &str) -> ToolResult<()> {
-        Err(ToolError::NotImplemented("navigate"))
+    /// Waits until the new document is interactive (DOMContentLoaded).
+    /// Settling beyond that is the probe's job.
+    async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.bidi
+            .command(
+                "browsingContext.navigate",
+                json!({"context": self.context, "url": url, "wait": "interactive"}),
+            )
+            .await?;
+        Ok(())
     }
-    async fn add_preload_script(&self, _source: &str) -> ToolResult<String> {
-        Err(ToolError::NotImplemented("add_preload_script"))
+
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+        let result = self
+            .bidi
+            .command(
+                "script.addPreloadScript",
+                json!({
+                    "functionDeclaration": source,
+                    "arguments": [{"type": "channel", "value": {
+                        "channel": PROBE_CHANNEL,
+                        "serializationOptions": {"maxObjectDepth": null},
+                    }}],
+                    "contexts": [self.context],
+                }),
+            )
+            .await?;
+        result["script"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| internal(format!("addPreloadScript returned no script id: {result}")))
     }
-    async fn probe_call(&self, _command: Value) -> ToolResult<Value> {
-        Err(ToolError::NotImplemented("probe_call"))
+
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": PROBE_CALL,
+                    "arguments": [{"type": "string", "value": command.to_string()}],
+                    "target": {"context": self.context},
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if result["type"] == "exception" {
+            return Err(internal(format!(
+                "the probe threw: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            )));
+        }
+        let text = result["result"]["value"]
+            .as_str()
+            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
+        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
     }
+
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
-        Err(ToolError::NotImplemented("next_probe_message"))
+        let mut events = self.probe.lock().await;
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    return Err(internal(format!("missed {n} browser events")))
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(internal("the browser connection closed"))
+                }
+            };
+            if event.method != "script.message" || event.params["channel"] != PROBE_CHANNEL {
+                continue;
+            }
+            let data = remote_value_to_json(&event.params["data"]);
+            return serde_json::from_value(data.clone())
+                .map_err(|e| internal(format!("bad probe message {data}: {e}")));
+        }
     }
-    async fn perform_input(&self, _actions: Value) -> ToolResult<()> {
-        Err(ToolError::NotImplemented("perform_input"))
+
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        self.bidi
+            .command(
+                "input.performActions",
+                json!({"context": self.context, "actions": actions}),
+            )
+            .await?;
+        Ok(())
     }
+
     async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
-        Err(ToolError::NotImplemented("capture_frame"))
+        let result = self
+            .bidi
+            .command(
+                "browsingContext.captureScreenshot",
+                json!({"context": self.context}),
+            )
+            .await?;
+        let data = result["data"]
+            .as_str()
+            .ok_or_else(|| internal("captureScreenshot returned no data"))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| internal(format!("screenshot is not base64: {e}")))
     }
 }
 
 /// Turns a BiDi `RemoteValue` back into plain JSON. Values JSON cannot hold
-/// (`undefined`, functions, nodes and so on) become `null`.
-pub fn remote_value_to_json(_value: &Value) -> Value {
-    Value::Null
+/// (`undefined`, `NaN`, functions, nodes and so on) become `null`.
+pub fn remote_value_to_json(value: &Value) -> Value {
+    let inner = &value["value"];
+    match value["type"].as_str().unwrap_or_default() {
+        "string" | "boolean" | "date" => inner.clone(),
+        "number" => match inner {
+            Value::Number(_) => inner.clone(),
+            Value::String(s) if s == "-0" => json!(0),
+            _ => Value::Null,
+        },
+        "bigint" => inner
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .map_or_else(|| inner.clone(), Value::from),
+        "array" | "set" => Value::Array(
+            inner
+                .as_array()
+                .map(|items| items.iter().map(remote_value_to_json).collect())
+                .unwrap_or_default(),
+        ),
+        "object" | "map" => {
+            let mut object = Map::new();
+            for pair in inner.as_array().into_iter().flatten() {
+                let key = match &pair[0] {
+                    Value::String(key) => key.clone(),
+                    remote => match remote_value_to_json(remote) {
+                        Value::String(key) => key,
+                        other => other.to_string(),
+                    },
+                };
+                object.insert(key, remote_value_to_json(&pair[1]));
+            }
+            Value::Object(object)
+        }
+        _ => Value::Null,
+    }
 }
 
 #[cfg(test)]
