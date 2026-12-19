@@ -534,3 +534,60 @@ fn diffs_cover_moves_reorders_and_cleared_values() {
     let other_root = tree(node("elsewhere", "document"), 3);
     assert_eq!(plumb_timeline::tree::diff(&from, &other_root), None);
 }
+
+#[test]
+fn duplicate_ids_are_tool_errors_not_crashes() {
+    let with = |mut n: Node, kids: Vec<Node>| {
+        n.children = kids;
+        n
+    };
+    let dup = with(
+        node("root", "document"),
+        vec![node("x", "button"), node("x", "button")],
+    );
+
+    // A snapshot with a repeated id is refused.
+    let (_d, store) = store();
+    let w = store.create_run("r1", stepped()).unwrap();
+    w.append(Stream::Tree, None, json!({"root": dup, "version": 1}))
+        .unwrap();
+    assert!(matches!(
+        store.tree_at("r1", 0),
+        Err(ToolError::Internal(_))
+    ));
+
+    // So is an added subtree that repeats an id within itself.
+    let w = store.create_run("r2", stepped()).unwrap();
+    w.append(
+        Stream::Tree,
+        None,
+        json!({"root": node("root", "document"), "version": 0}),
+    )
+    .unwrap();
+    let d = TreeDiff {
+        from_version: 0,
+        to_version: 1,
+        ops: vec![TreeOp::Add {
+            parent: "root".into(),
+            index: 0,
+            node: with(node("y", "list"), vec![node("y", "listitem")]),
+        }],
+    };
+    w.append(Stream::Tree, None, json!({"diff": d})).unwrap();
+    assert!(matches!(
+        store.tree_at("r2", 1),
+        Err(ToolError::Internal(_))
+    ));
+
+    // And diffing such trees directly gives no diff rather than a panic.
+    let empty = Tree {
+        version: 0,
+        root: node("root", "document"),
+    };
+    let dup = Tree {
+        version: 1,
+        root: dup,
+    };
+    assert_eq!(plumb_timeline::tree::diff(&empty, &dup), None);
+    assert_eq!(plumb_timeline::tree::diff(&dup, &empty), None);
+}

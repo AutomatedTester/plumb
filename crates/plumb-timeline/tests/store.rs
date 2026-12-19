@@ -416,3 +416,52 @@ fn concurrent_appends_keep_the_sequence_gap_free() {
     }
     assert!(ev.windows(2).all(|p| p[0].t <= p[1].t));
 }
+
+#[test]
+fn a_dropped_writer_closes_its_run_as_a_tool_error() {
+    let (_d, store) = store();
+    let w = store.create_run("r1", stepped()).unwrap();
+    w.append(Stream::Log, None, json!({})).unwrap();
+    drop(w);
+    assert_eq!(store.run_info("r1").unwrap().outcome, RunOutcome::ToolError);
+
+    let w = store.create_run("r2", stepped()).unwrap();
+    w.finish(RunOutcome::Pass).unwrap();
+    drop(w);
+    assert_eq!(store.run_info("r2").unwrap().outcome, RunOutcome::Pass);
+}
+
+#[test]
+fn a_rejected_run_leaves_its_id_free() {
+    let (_d, store) = store();
+    let bad = RunOptions {
+        dep_hash: Some(Hash("not-a-hash".into())),
+        ..stepped()
+    };
+    assert!(is_internal(store.create_run("r1", bad)));
+    store.create_run("r1", stepped()).unwrap();
+}
+
+#[test]
+fn a_damaged_blob_is_repaired_by_storing_it_again() {
+    let (_d, store) = store();
+    let h = store.blobs().put(b"frame bytes").unwrap();
+    let path = store
+        .root()
+        .join("blobs/sha256")
+        .join(h.0.strip_prefix("sha256:").unwrap());
+    std::fs::write(&path, b"").unwrap(); // as a power loss can leave it
+    assert_eq!(store.blobs().put(b"frame bytes").unwrap(), h);
+    assert_eq!(store.blob(&h).unwrap(), b"frame bytes");
+}
+
+#[test]
+fn one_unreadable_run_does_not_hide_the_others() {
+    let (_d, store) = store();
+    store.create_run("a", stepped()).unwrap();
+    store.create_run("b", stepped()).unwrap();
+    std::fs::write(store.root().join("runs/a/run.json"), b"{trunc").unwrap();
+    let ids: Vec<_> = store.runs().unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["b"]);
+    assert!(is_internal(store.run_info("a")));
+}
