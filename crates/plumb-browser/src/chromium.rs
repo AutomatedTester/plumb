@@ -418,6 +418,15 @@ mod tests {
     }
 
     #[test]
+    fn undefined_object_fields_are_left_out() {
+        let remote = json!({"type": "object", "value": [
+            ["kept", {"type": "number", "value": 1}],
+            ["gone", {"type": "undefined"}],
+        ]});
+        assert_eq!(remote_value_to_json(&remote), json!({"kept": 1}));
+    }
+
+    #[test]
     fn a_map_with_string_keys_becomes_an_object() {
         let remote = json!({"type": "map", "value": [["a", {"type": "number", "value": 1}]]});
         assert_eq!(remote_value_to_json(&remote), json!({"a": 1}));
