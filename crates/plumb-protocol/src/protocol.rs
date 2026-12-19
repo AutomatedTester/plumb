@@ -48,6 +48,38 @@ impl Method {
         Method::TestRun,
     ];
 
+    /// The `$defs` entry in `protocol.schema.json` that describes this
+    /// method's params, if it takes any.
+    pub fn params_def(self) -> Option<&'static str> {
+        match self {
+            Method::SessionNew => Some("SessionNewParams"),
+            Method::SessionEnd => Some("SessionRef"),
+            Method::AppOpen => Some("AppOpenParams"),
+            Method::ActPerform => Some("ActPerformParams"),
+            Method::TreeGet => Some("TreeGetParams"),
+            Method::AssertState => Some("AssertStateParams"),
+            Method::AssertHistory => Some("AssertHistoryParams"),
+            Method::TimelineQuery => Some("TimelineQueryParams"),
+            Method::BuildRun => Some("BuildRunParams"),
+            Method::TestRun => Some("TestRunParams"),
+        }
+    }
+
+    /// The `$defs` entry in `protocol.schema.json` that describes this
+    /// method's result. `None` means the result is an empty object.
+    pub fn result_def(self) -> Option<&'static str> {
+        match self {
+            Method::SessionNew => Some("SessionNewResult"),
+            Method::SessionEnd => None,
+            Method::AppOpen => Some("AppOpenResult"),
+            Method::ActPerform => Some("ActPerformResult"),
+            Method::TreeGet => Some("TreeGetResult"),
+            Method::AssertState | Method::AssertHistory => Some("AssertResult"),
+            Method::TimelineQuery => Some("TimelineQueryResult"),
+            Method::BuildRun | Method::TestRun => Some("RunResult"),
+        }
+    }
+
     /// The method's wire name, such as `"session.new"`.
     pub fn as_str(self) -> &'static str {
         match self {

@@ -169,3 +169,17 @@ fn error_kinds_match_the_schema_and_codes_are_unique() {
         assert!(codes.insert(k.code()), "duplicate code for {kind}");
     }
 }
+
+#[test]
+fn every_method_points_at_definitions_that_exist() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    for m in plumb_protocol::protocol::Method::ALL {
+        for def in [m.params_def(), m.result_def()].into_iter().flatten() {
+            assert!(
+                schema["$defs"].get(def).is_some(),
+                "{} names missing $defs/{def}",
+                m.as_str()
+            );
+        }
+    }
+}
