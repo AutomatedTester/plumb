@@ -10,17 +10,27 @@ use plumb_protocol::{
 /// nest. Items are named `classname::name`, or just `name` when the case
 /// has no class name.
 pub fn parse(xml: &str) -> ToolResult<Vec<RunItem>> {
+    parse_named(xml, |class, name| match class {
+        Some(class) if !class.is_empty() => format!("{class}::{name}"),
+        _ => name.to_string(),
+    })
+}
+
+/// Like [`parse`], naming each item from its class name and name.
+pub fn parse_named(
+    xml: &str,
+    item_name: impl Fn(Option<&str>, &str) -> String,
+) -> ToolResult<Vec<RunItem>> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| ToolError::Internal(format!("unreadable JUnit report: {e}")))?;
     let items = doc
         .descendants()
         .filter(|n| n.has_tag_name("testcase"))
         .map(|case| {
-            let name = case.attribute("name").unwrap_or_default();
-            let name = match case.attribute("classname") {
-                Some(class) if !class.is_empty() => format!("{class}::{name}"),
-                _ => name.to_string(),
-            };
+            let name = item_name(
+                case.attribute("classname"),
+                case.attribute("name").unwrap_or_default(),
+            );
             let child = |tag: &str| case.children().find(|c| c.has_tag_name(tag));
             let (outcome, reason) = if let Some(f) = child("failure").or_else(|| child("error")) {
                 (ItemOutcome::Fail, Some(reason(f)))

@@ -3,15 +3,19 @@
 //! each package's `build` script (its own `tsc`); tests run its `test`
 //! script with `node:test` reporting JUnit.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use plumb_protocol::{
-    protocol::RunItem,
+    protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
 };
+use serde::Deserialize;
 
-use crate::{BuildAdapter, Target};
+use crate::{files, junit, BuildAdapter, Target, TargetKind};
 
 /// Files at the workspace root that feed every package's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -45,40 +49,346 @@ impl BuildAdapter for Npm {
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
-        todo!()
+        let packages = self.packages()?;
+        let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        let mut root_inputs: Vec<PathBuf> = ROOT_INPUTS
+            .iter()
+            .map(|f| self.root.join(f))
+            .filter(|p| p.is_file())
+            .collect();
+        root_inputs.sort();
+        packages
+            .iter()
+            .map(|p| {
+                let files = files::walk(&p.dir, "package.json")?;
+                let mut deps: BTreeSet<String> = p
+                    .manifest
+                    .declared()
+                    .filter(|d| names.contains(d))
+                    .map(|d| format!("{PREFIX}{d}"))
+                    .collect();
+                for f in files.iter().filter(|f| is_source(f)) {
+                    let text = std::fs::read_to_string(f).unwrap_or_default();
+                    for spec in imports(&text) {
+                        if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
+                            deps.insert(format!("{PREFIX}{name}"));
+                        }
+                    }
+                }
+                deps.remove(&format!("{PREFIX}{}", p.name));
+                let mut inputs = files;
+                inputs.extend(root_inputs.iter().cloned());
+                inputs.sort();
+                inputs.dedup();
+                Ok(Target {
+                    id: format!("{PREFIX}{}", p.name),
+                    kind: if p.manifest.bin.is_some() {
+                        TargetKind::Binary
+                    } else {
+                        TargetKind::Library
+                    },
+                    inputs,
+                    deps: deps.into_iter().collect(),
+                })
+            })
+            .collect()
     }
 
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let _ = targets;
-        todo!()
+        let packages = self.packages()?;
+        targets
+            .iter()
+            .map(|t| {
+                let p = find(&packages, t)?;
+                if !p.manifest.scripts.contains_key("build") {
+                    return Ok(item(
+                        t,
+                        ItemOutcome::Skipped,
+                        Some("no build script".into()),
+                    ));
+                }
+                let out = self.npm(&["run", "build"], p, None)?;
+                Ok(if out.status.success() {
+                    item(t, ItemOutcome::Pass, None)
+                } else {
+                    item(t, ItemOutcome::Fail, Some(failure(&out)))
+                })
+            })
+            .collect()
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let _ = targets;
-        todo!()
+        let packages = self.packages()?;
+        let mut items = Vec::new();
+        for t in targets {
+            let p = find(&packages, t)?;
+            if !p.manifest.scripts.contains_key("test") {
+                continue;
+            }
+            let report = report_path();
+            let out = self.npm(&["test"], p, Some(&report))?;
+            let xml = std::fs::read_to_string(&report).unwrap_or_default();
+            let _ = std::fs::remove_file(&report);
+            let mut found = if xml.trim().is_empty() {
+                Vec::new()
+            } else {
+                junit::parse_named(&xml, |_, case| format!("{}::{case}", p.name))?
+            };
+            if found.is_empty() {
+                // No node:test report: the script's exit status is the result.
+                found.push(if out.status.success() {
+                    item(t, ItemOutcome::Pass, None)
+                } else {
+                    item(t, ItemOutcome::Fail, Some(failure(&out)))
+                });
+            } else if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail)
+            {
+                found.push(item(t, ItemOutcome::Fail, Some(failure(&out))));
+            }
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            items.extend(found);
+        }
+        Ok(items)
     }
+}
+
+const PREFIX: &str = "npm:";
+
+struct Package {
+    name: String,
+    dir: PathBuf,
+    manifest: Manifest,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    workspaces: Option<Workspaces>,
+    #[serde(default)]
+    scripts: BTreeMap<String, String>,
+    #[serde(default)]
+    bin: Option<serde_json::Value>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    dev_dependencies: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    peer_dependencies: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    optional_dependencies: BTreeMap<String, serde_json::Value>,
+}
+
+impl Manifest {
+    fn declared(&self) -> impl Iterator<Item = &str> {
+        self.dependencies
+            .keys()
+            .chain(self.dev_dependencies.keys())
+            .chain(self.peer_dependencies.keys())
+            .chain(self.optional_dependencies.keys())
+            .map(String::as_str)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Workspaces {
+    List(Vec<String>),
+    Object { packages: Vec<String> },
+}
+
+fn read_manifest(path: &Path) -> ToolResult<Manifest> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(|e| internal(format!("bad {}: {e}", path.display())))
+}
+
+impl Npm {
+    fn packages(&self) -> ToolResult<Vec<Package>> {
+        let root = read_manifest(&self.root.join("package.json"))?;
+        let patterns = match root.workspaces {
+            Some(Workspaces::List(l)) | Some(Workspaces::Object { packages: l }) => l,
+            None => return Err(internal("the root package.json has no workspaces")),
+        };
+        let mut dirs = BTreeSet::new();
+        for pattern in &patterns {
+            let pattern = pattern.trim_end_matches('/');
+            if let Some(parent) = pattern.strip_suffix("/*") {
+                let parent = self.root.join(parent);
+                let entries = std::fs::read_dir(&parent)
+                    .map_err(|e| internal(format!("cannot read {}: {e}", parent.display())))?;
+                for e in entries.flatten() {
+                    if e.path().join("package.json").is_file() {
+                        dirs.insert(e.path());
+                    }
+                }
+            } else if pattern.contains('*') {
+                return Err(internal(format!(
+                    "unsupported workspaces pattern {pattern}: use a path or dir/*"
+                )));
+            } else {
+                dirs.insert(self.root.join(pattern));
+            }
+        }
+        dirs.into_iter()
+            .map(|dir| {
+                let manifest = read_manifest(&dir.join("package.json"))?;
+                let name = manifest
+                    .name
+                    .clone()
+                    .ok_or_else(|| internal(format!("{} has no name", dir.display())))?;
+                Ok(Package {
+                    name,
+                    dir,
+                    manifest,
+                })
+            })
+            .collect()
+    }
+
+    fn npm(&self, args: &[&str], p: &Package, report: Option<&Path>) -> ToolResult<Output> {
+        let mut cmd = Command::new(&self.npm);
+        cmd.args(args)
+            .arg(format!("--workspace={}", p.name))
+            .current_dir(&self.root)
+            .stdin(Stdio::null());
+        if let Some(report) = report {
+            let mut options = std::env::var_os("NODE_OPTIONS").unwrap_or_default();
+            if !options.is_empty() {
+                options.push(" ");
+            }
+            options.push("--test-reporter=junit --test-reporter-destination=");
+            options.push(report);
+            cmd.env("NODE_OPTIONS", options);
+        }
+        cmd.output()
+            .map_err(|e| internal(format!("cannot run npm: {e}")))
+    }
+}
+
+fn find<'a>(packages: &'a [Package], target: &str) -> ToolResult<&'a Package> {
+    let name = target
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| internal(format!("{target} is not an npm target")))?;
+    packages
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| internal(format!("no workspace package named {name}")))
+}
+
+fn report_path() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("plumb-junit-{}-{n}.xml", std::process::id()))
+}
+
+fn is_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
+}
+
+fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {
+    RunItem {
+        name: name.to_string(),
+        outcome,
+        reason,
+    }
+}
+
+/// The first error-looking line of a failed npm run.
+fn failure(out: &Output) -> String {
+    let code = out
+        .status
+        .code()
+        .map_or("a signal".to_string(), |c| format!("code {c}"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("npm warn"));
+    match line {
+        Some(l) => format!("exited with {code}: {l}"),
+        None => format!("exited with {code}"),
+    }
+}
+
+fn internal(msg: impl Into<String>) -> ToolError {
+    ToolError::Internal(msg.into())
 }
 
 /// The module specifiers a source file imports, re-exports or requires, in
 /// order of appearance.
 pub fn imports(source: &str) -> Vec<String> {
-    let _ = source;
-    todo!()
+    let bytes = source.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let keyword = ["import", "from", "require"]
+            .into_iter()
+            .find(|k| bytes[i..].starts_with(k.as_bytes()));
+        let Some(keyword) = keyword else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        i += keyword.len();
+        let bounded_before = start == 0 || !(ident(bytes[start - 1]) || bytes[start - 1] == b'.');
+        let bounded_after = i >= bytes.len() || !ident(bytes[i]);
+        if !(bounded_before && bounded_after) {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if keyword != "from" && j < bytes.len() && bytes[j] == b'(' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+            let quote = bytes[j];
+            if let Some(len) = bytes[j + 1..]
+                .iter()
+                .position(|&b| b == quote || b == b'\n')
+            {
+                if bytes[j + 1 + len] == quote {
+                    found.push(source[j + 1..j + 1 + len].to_string());
+                    i = j + 2 + len;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The package a bare specifier names: `@scope/name` or `name`, without any
 /// subpath. `None` for relative and absolute specifiers.
 pub fn package_of(specifier: &str) -> Option<&str> {
-    let _ = specifier;
-    let _ = (Path::new(""), ToolError::Internal(String::new()));
-    todo!()
+    if specifier.starts_with('.') || specifier.starts_with('/') || specifier.contains(':') {
+        return None;
+    }
+    let mut parts = specifier.splitn(3, '/');
+    let first = parts.next()?;
+    if first.is_empty() {
+        return None;
+    }
+    if first.starts_with('@') {
+        let second = parts.next().filter(|s| !s.is_empty())?;
+        Some(&specifier[..first.len() + 1 + second.len()])
+    } else {
+        Some(first)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TargetKind;
-    use plumb_protocol::protocol::ItemOutcome;
     use std::fs;
 
     fn write(root: &Path, p: &str, c: &str) {
