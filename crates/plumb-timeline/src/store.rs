@@ -368,11 +368,11 @@ impl TimelineReader for Store {
     }
     fn history(
         &self,
-        _run: &str,
-        _predicate: HistoryPredicate,
-        _subject: &dyn Fn(&Event) -> bool,
-        _other: Option<&dyn Fn(&Event) -> bool>,
+        run: &str,
+        predicate: HistoryPredicate,
+        subject: &dyn Fn(&Event) -> bool,
+        other: Option<&dyn Fn(&Event) -> bool>,
     ) -> ToolResult<(bool, Vec<u64>)> {
-        Err(ToolError::NotImplemented("timeline history"))
+        crate::history::evaluate(&self.read_log(run)?, predicate, subject, other)
     }
 }

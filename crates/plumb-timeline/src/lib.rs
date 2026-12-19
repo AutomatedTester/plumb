@@ -13,6 +13,7 @@ use plumb_protocol::{
 use serde_json::Value;
 
 mod blob;
+pub mod history;
 mod store;
 
 pub use blob::BlobStore;
