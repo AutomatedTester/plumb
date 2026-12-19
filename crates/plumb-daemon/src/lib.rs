@@ -2,11 +2,21 @@
 //!
 //! [`serve`] owns the transport, request parsing, params validation against
 //! the spec, and error shaping. What each method does is up to a
-//! [`Dispatch`] implementation: [`mock::Mock`] today, the real daemon from
-//! workstream W1 onwards. Keeping the two apart means every client sees the
-//! same errors whichever dispatcher answers.
+//! [`Dispatch`] implementation: [`Daemon`] in front of an
+//! [`engine::Engine`], or [`mock::Mock`] for building clients. Keeping the
+//! two apart means every client sees the same errors whichever dispatcher
+//! answers.
+//!
+//! Each connection serves its requests concurrently, so a long `test.run`
+//! does not hold up a `timeline.query`. Calls on one session still run one
+//! at a time. Closing a connection cancels every call it has in flight.
 
+pub mod bound;
+mod daemon;
+pub mod engine;
 pub mod mock;
+
+pub use daemon::Daemon;
 
 use std::sync::Arc;
 
@@ -17,7 +27,11 @@ use plumb_protocol::{
     validate::{errors, Schema},
 };
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    task::JoinSet,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Answers one method call. Params have already been checked against the
@@ -37,21 +51,43 @@ pub async fn serve(listener: TcpListener, dispatch: Arc<dyn Dispatch>) -> std::i
 }
 
 async fn connection(stream: TcpStream, dispatch: Arc<dyn Dispatch>) {
-    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+    let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
-    while let Some(Ok(message)) = socket.next().await {
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let reply = handle(&text, dispatch.as_ref()).await;
-        let json = serde_json::to_string(&reply).expect("responses always serialize");
-        if socket.send(Message::Text(json.into())).await.is_err() {
-            break;
+    let (mut sink, mut source) = socket.split();
+    let (replies, mut outbox) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        while let Some(json) = outbox.recv().await {
+            if sink.send(Message::Text(json.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut calls = JoinSet::new();
+    loop {
+        tokio::select! {
+            message = source.next() => {
+                let text = match message {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => continue,
+                };
+                let dispatch = dispatch.clone();
+                let replies = replies.clone();
+                calls.spawn(async move {
+                    let reply = handle(&text, dispatch.as_ref()).await;
+                    let json = serde_json::to_string(&reply).expect("responses always serialize");
+                    let _ = replies.send(json);
+                });
+            }
+            Some(_) = calls.join_next(), if !calls.is_empty() => {}
         }
     }
+    // The client is gone: nobody is left to read these replies.
+    calls.shutdown().await;
+    drop(replies);
+    writer.abort();
 }
 
 /// Turns one request text into one response. Public so other transports
