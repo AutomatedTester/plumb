@@ -1,0 +1,459 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plumb.dev/spec/protocol.schema.json",
+  "title": "Plumb protocol",
+  "description": "JSON-RPC 2.0 messages exchanged between Plumb clients and the daemon over WebSocket, plus the semantic tree and probe channel formats. Unstable draft.",
+  "$defs": {
+    "Request": {
+      "type": "object",
+      "required": ["jsonrpc", "id", "method"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": "integer", "minimum": 0 },
+        "method": { "$ref": "#/$defs/Method" },
+        "params": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "Response": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["jsonrpc", "id", "result"],
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "type": "integer", "minimum": 0 },
+            "result": {}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["jsonrpc", "id", "error"],
+          "properties": {
+            "jsonrpc": { "const": "2.0" },
+            "id": { "type": ["integer", "null"] },
+            "error": { "$ref": "#/$defs/Error" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Method": {
+      "enum": [
+        "session.new",
+        "session.end",
+        "app.open",
+        "act.perform",
+        "tree.get",
+        "assert.state",
+        "assert.history",
+        "timeline.query",
+        "build.run",
+        "test.run"
+      ]
+    },
+    "Error": {
+      "description": "Every error is actionable: it says what kind of failure it is, lists candidates where a choice was ambiguous, and lists the valid next calls.",
+      "type": "object",
+      "required": ["code", "message", "data"],
+      "properties": {
+        "code": { "type": "integer" },
+        "message": { "type": "string" },
+        "data": {
+          "type": "object",
+          "required": ["kind", "candidates", "next"],
+          "properties": {
+            "kind": { "$ref": "#/$defs/ErrorKind" },
+            "candidates": { "type": "array", "items": { "$ref": "#/$defs/Candidate" } },
+            "next": { "type": "array", "items": { "$ref": "#/$defs/NextCall" } }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "ErrorKind": {
+      "enum": [
+        "parse_error",
+        "invalid_request",
+        "method_not_found",
+        "invalid_params",
+        "not_found",
+        "ambiguous",
+        "not_actionable",
+        "not_idle",
+        "not_implemented",
+        "tool_error"
+      ]
+    },
+    "Candidate": {
+      "type": "object",
+      "required": ["node", "locator"],
+      "properties": {
+        "node": { "type": "string" },
+        "locator": { "$ref": "#/$defs/Locator" }
+      },
+      "additionalProperties": false
+    },
+    "NextCall": {
+      "type": "object",
+      "required": ["method"],
+      "properties": {
+        "method": { "$ref": "#/$defs/Method" },
+        "params": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "Outcome": {
+      "description": "Every verdict has three possible values. tool_error means Plumb itself failed and is neither a pass nor a fail.",
+      "enum": ["pass", "fail", "tool_error"]
+    },
+    "Handle": {
+      "description": "An opaque reference returned when a reply was cut to fit its byte budget. Pass it back to drill down.",
+      "type": "string",
+      "pattern": "^h:[A-Za-z0-9._-]+$"
+    },
+    "Bounds": {
+      "type": "object",
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "width": { "type": "number", "minimum": 0 },
+        "height": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "Locator": {
+      "description": "Find an element by meaning: a role, a name and optionally the element it sits inside. A test handle is the escape hatch for elements with no perceivable identity.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "within": { "$ref": "#/$defs/Locator" },
+        "handle": { "type": "string", "minLength": 1 }
+      },
+      "oneOf": [{ "required": ["role"] }, { "required": ["handle"] }],
+      "additionalProperties": false
+    },
+    "Node": {
+      "type": "object",
+      "required": ["id", "role", "name", "states", "actions", "bounds", "children"],
+      "properties": {
+        "id": { "type": "string" },
+        "role": { "type": "string" },
+        "name": { "type": "string" },
+        "value": { "type": "string" },
+        "states": { "type": "array", "items": { "type": "string" } },
+        "actions": { "type": "array", "items": { "type": "string" } },
+        "bounds": { "$ref": "#/$defs/Bounds" },
+        "owner": { "type": "string", "description": "Which process or engine supplied this subtree." },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/Node" } }
+      },
+      "additionalProperties": false
+    },
+    "TreeDiff": {
+      "type": "object",
+      "required": ["from_version", "to_version", "ops"],
+      "properties": {
+        "from_version": { "type": "integer", "minimum": 0 },
+        "to_version": { "type": "integer", "minimum": 0 },
+        "ops": { "type": "array", "items": { "$ref": "#/$defs/TreeOp" } }
+      },
+      "additionalProperties": false
+    },
+    "TreeOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["op", "parent", "index", "node"],
+          "properties": {
+            "op": { "const": "add" },
+            "parent": { "type": "string" },
+            "index": { "type": "integer", "minimum": 0 },
+            "node": { "$ref": "#/$defs/Node" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "properties": { "op": { "const": "remove" }, "id": { "type": "string" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["op", "id", "fields"],
+          "properties": {
+            "op": { "const": "change" },
+            "id": { "type": "string" },
+            "fields": {
+              "type": "object",
+              "properties": {
+                "role": { "type": "string" },
+                "name": { "type": "string" },
+                "value": { "type": "string" },
+                "states": { "type": "array", "items": { "type": "string" } },
+                "actions": { "type": "array", "items": { "type": "string" } },
+                "bounds": { "$ref": "#/$defs/Bounds" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ProbeMessage": {
+      "description": "Sent by the in-page probe to the daemon over the BiDi script.message channel.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "diff"],
+          "properties": { "type": { "const": "tree.diff" }, "diff": { "$ref": "#/$defs/TreeDiff" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "version"],
+          "properties": { "type": { "const": "idle" }, "version": { "type": "integer", "minimum": 0 } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "reasons"],
+          "properties": {
+            "type": { "const": "busy" },
+            "reasons": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "version"],
+          "properties": { "type": { "const": "version" }, "version": { "type": "integer", "minimum": 0 } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "level", "text"],
+          "properties": {
+            "type": { "const": "log" },
+            "level": { "enum": ["debug", "info", "warn", "error"] },
+            "text": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ProbeCommand": {
+      "description": "Sent by the daemon to the in-page probe.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "snapshot" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "x", "y"],
+          "properties": { "type": { "const": "hitTest" }, "x": { "type": "number" }, "y": { "type": "number" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "work", "periodic"],
+          "properties": {
+            "type": { "const": "register" },
+            "work": { "type": "string" },
+            "periodic": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SessionNewParams": {
+      "type": "object",
+      "properties": { "capabilities": { "type": "array", "items": { "type": "string" } } },
+      "additionalProperties": false
+    },
+    "SessionNewResult": {
+      "type": "object",
+      "required": ["session"],
+      "properties": { "session": { "type": "string" }, "run": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "SessionRef": {
+      "type": "object",
+      "required": ["session"],
+      "properties": { "session": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "AppOpenParams": {
+      "type": "object",
+      "required": ["session", "url"],
+      "properties": { "session": { "type": "string" }, "url": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "AppOpenResult": {
+      "type": "object",
+      "required": ["version"],
+      "properties": { "version": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "ActPerformParams": {
+      "type": "object",
+      "required": ["session", "intent", "locator"],
+      "properties": {
+        "session": { "type": "string" },
+        "intent": { "enum": ["tap", "type", "choose", "scroll", "hover"] },
+        "locator": { "$ref": "#/$defs/Locator" },
+        "text": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ActPerformResult": {
+      "type": "object",
+      "required": ["outcome", "received_by", "diff"],
+      "properties": {
+        "outcome": { "$ref": "#/$defs/Outcome" },
+        "received_by": { "type": "string" },
+        "diff": { "$ref": "#/$defs/TreeDiff" }
+      },
+      "additionalProperties": false
+    },
+    "TreeGetParams": {
+      "type": "object",
+      "required": ["session"],
+      "properties": {
+        "session": { "type": "string" },
+        "handle": { "$ref": "#/$defs/Handle" },
+        "depth": { "type": "integer", "minimum": 0 },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "TreeGetResult": {
+      "type": "object",
+      "required": ["version", "root", "bytes", "handles"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "root": { "$ref": "#/$defs/Node" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "additionalProperties": false
+    },
+    "AssertStateParams": {
+      "type": "object",
+      "required": ["session", "locator", "expect"],
+      "properties": {
+        "session": { "type": "string" },
+        "locator": { "$ref": "#/$defs/Locator" },
+        "expect": {
+          "type": "object",
+          "properties": {
+            "visible": { "type": "boolean" },
+            "enabled": { "type": "boolean" },
+            "value": { "type": "string" },
+            "name": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "AssertHistoryParams": {
+      "type": "object",
+      "required": ["session", "predicate", "subject"],
+      "properties": {
+        "session": { "type": "string" },
+        "predicate": { "enum": ["once", "never", "before"] },
+        "subject": { "$ref": "#/$defs/EventMatcher" },
+        "other": { "$ref": "#/$defs/EventMatcher" }
+      },
+      "additionalProperties": false
+    },
+    "EventMatcher": {
+      "type": "object",
+      "required": ["stream"],
+      "properties": {
+        "stream": { "$ref": "timeline.schema.json#/$defs/Stream" },
+        "locator": { "$ref": "#/$defs/Locator" },
+        "method": { "type": "string" },
+        "url": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "AssertResult": {
+      "type": "object",
+      "required": ["outcome", "detail"],
+      "properties": {
+        "outcome": { "$ref": "#/$defs/Outcome" },
+        "detail": { "type": "string" },
+        "events": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      },
+      "additionalProperties": false
+    },
+    "TimelineQueryParams": {
+      "type": "object",
+      "required": ["run"],
+      "properties": {
+        "run": { "type": "string" },
+        "streams": { "type": "array", "items": { "$ref": "timeline.schema.json#/$defs/Stream" } },
+        "from_seq": { "type": "integer", "minimum": 0 },
+        "to_seq": { "type": "integer", "minimum": 0 },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "TimelineQueryResult": {
+      "type": "object",
+      "required": ["events", "bytes"],
+      "properties": {
+        "events": { "type": "array", "items": { "$ref": "timeline.schema.json#/$defs/Event" } },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "next_seq": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "BuildRunParams": {
+      "type": "object",
+      "properties": { "targets": { "type": "array", "items": { "type": "string" } } },
+      "additionalProperties": false
+    },
+    "TestRunParams": {
+      "type": "object",
+      "required": ["selection"],
+      "properties": {
+        "selection": { "enum": ["all", "affected"] },
+        "filter": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "RunResult": {
+      "type": "object",
+      "required": ["outcome", "run", "items"],
+      "properties": {
+        "outcome": { "$ref": "#/$defs/Outcome" },
+        "run": { "type": "string" },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "outcome"],
+            "properties": {
+              "name": { "type": "string" },
+              "outcome": { "enum": ["pass", "fail", "tool_error", "skipped"] },
+              "reason": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":7,"method":"act.perform","params":{"session":"s1","intent":"tap","locator":{"role":"button","name":"Pay","within":{"role":"dialog","name":"Payment"}}}}
