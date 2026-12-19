@@ -1,15 +1,92 @@
 //! The tree diff an action replies with: what changed, by node id.
 
-use plumb_protocol::protocol::{Node, TreeDiff};
+use std::collections::HashMap;
+
+use plumb_protocol::protocol::{Node, NodeFields, TreeDiff, TreeOp};
+
+/// Where a node sits: its parent's id (none for the root) and the node.
+type Index<'a> = HashMap<&'a str, (Option<&'a str>, &'a Node)>;
+
+fn index<'a>(n: &'a Node, parent: Option<&'a str>, out: &mut Index<'a>, order: &mut Vec<&'a str>) {
+    out.insert(&n.id, (parent, n));
+    order.push(&n.id);
+    for c in &n.children {
+        index(c, Some(&n.id), out, order);
+    }
+}
 
 /// The operations that turn `from` into `to`. A removed or added subtree is
 /// reported once, at its root. A node that moved to another parent is a
-/// remove and an add.
-pub fn diff(from_version: u64, _from: &Node, to_version: u64, _to: &Node) -> TreeDiff {
+/// remove and an add. Removes come first, then adds, then changes, each in
+/// document order.
+pub fn diff(from_version: u64, from: &Node, to_version: u64, to: &Node) -> TreeDiff {
+    let (mut before, mut before_order) = (Index::new(), Vec::new());
+    let (mut after, mut after_order) = (Index::new(), Vec::new());
+    index(from, None, &mut before, &mut before_order);
+    index(to, None, &mut after, &mut after_order);
+
+    // A node survives if it is in both trees under the same parent.
+    let survives = |id: &str| match (before.get(id), after.get(id)) {
+        (Some((p1, _)), Some((p2, _))) => p1 == p2,
+        _ => false,
+    };
+    // Only the root of a gone or new subtree is reported.
+    let reported_root = |id: &str, tree: &Index| match tree[id].0 {
+        Some(parent) => survives(parent),
+        None => true,
+    };
+
+    let mut ops = Vec::new();
+    for &id in &before_order {
+        if !survives(id) && reported_root(id, &before) {
+            ops.push(TreeOp::Remove { id: id.to_owned() });
+        }
+    }
+    for &id in &after_order {
+        if !survives(id) && reported_root(id, &after) {
+            let (parent, node) = after[id];
+            let Some(parent) = parent else {
+                // A new root: everything else was removed above.
+                continue;
+            };
+            let index = after[parent].1.children.iter().position(|c| c.id == id);
+            ops.push(TreeOp::Add {
+                parent: parent.to_owned(),
+                index: index.unwrap_or_default() as u64,
+                node: node.clone(),
+            });
+        }
+    }
+    for &id in &after_order {
+        if survives(id) {
+            let fields = changed(before[id].1, after[id].1);
+            if fields != NodeFields::default() {
+                ops.push(TreeOp::Change {
+                    id: id.to_owned(),
+                    fields,
+                });
+            }
+        }
+    }
     TreeDiff {
         from_version,
         to_version,
-        ops: vec![],
+        ops,
+    }
+}
+
+fn changed(a: &Node, b: &Node) -> NodeFields {
+    fn field<T: PartialEq + Clone>(a: &T, b: &T) -> Option<T> {
+        (a != b).then(|| b.clone())
+    }
+    NodeFields {
+        role: field(&a.role, &b.role),
+        name: field(&a.name, &b.name),
+        // A value that went away is reported as an empty one.
+        value: (a.value != b.value).then(|| b.value.clone().unwrap_or_default()),
+        states: field(&a.states, &b.states),
+        actions: field(&a.actions, &b.actions),
+        bounds: field(&a.bounds, &b.bounds),
     }
 }
 

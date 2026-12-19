@@ -2,27 +2,204 @@
 //! timeline. Neither retries.
 
 use plumb_protocol::{
-    protocol::{AssertHistoryParams, AssertResult, AssertStateParams},
-    tool::ToolError,
+    protocol::{
+        AssertHistoryParams, AssertResult, AssertStateParams, Error, ErrorKind, EventMatcher,
+        HistoryPredicate, Locator, Node, Outcome, StateExpectation,
+    },
+    timeline::Event,
 };
+use plumb_semantic::Resolution;
 use plumb_timeline::TimelineReader;
+use serde_json::Value;
 
-use crate::{ActResult, Actor};
+use crate::{
+    pipeline::{describe, describe_locator, find, has_state, look_at_tree, visible},
+    ActResult, Actor,
+};
 
 pub(crate) async fn assert_state(
-    _actor: &Actor<'_>,
-    _params: &AssertStateParams,
+    actor: &Actor<'_>,
+    params: &AssertStateParams,
 ) -> ActResult<AssertResult> {
-    Err(ToolError::NotImplemented("assert.state").into())
+    let (_, root) = actor.tree.snapshot().await?;
+    let wanted = describe_locator(&params.locator);
+    let result = |outcome, detail: String| AssertResult {
+        outcome,
+        detail,
+        events: None,
+    };
+    match (actor.resolve)(&root, &params.locator)? {
+        Resolution::None => {
+            let only_hidden = params.expect
+                == StateExpectation {
+                    visible: Some(false),
+                    ..StateExpectation::default()
+                };
+            Ok(if only_hidden {
+                result(
+                    Outcome::Pass,
+                    format!("nothing matches {wanted}, so it is not visible"),
+                )
+            } else {
+                result(Outcome::Fail, format!("nothing matches {wanted}"))
+            })
+        }
+        Resolution::Ambiguous(candidates) => Err(Error::new(
+            ErrorKind::Ambiguous,
+            format!("{wanted} matches {} nodes", candidates.len()),
+        )
+        .with_candidates(candidates)
+        .with_next(look_at_tree(&params.session))),
+        Resolution::One(id) => {
+            let node = find(&root, &id).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ToolError,
+                    format!("the resolver chose {id}, which is not in the tree"),
+                )
+            })?;
+            let misses = mismatches(node, &params.expect);
+            Ok(if misses.is_empty() {
+                result(Outcome::Pass, format!("{} is as expected", describe(node)))
+            } else {
+                result(
+                    Outcome::Fail,
+                    format!("{}: {}", describe(node), misses.join("; ")),
+                )
+            })
+        }
+    }
+}
+
+fn mismatches(n: &Node, e: &StateExpectation) -> Vec<String> {
+    let mut out = Vec::new();
+    let word = |b: bool, yes: &str, no: &str| if b { yes.to_owned() } else { no.to_owned() };
+    if let Some(want) = e.visible {
+        if visible(n) != want {
+            out.push(format!(
+                "expected {}, but it is {}",
+                word(want, "visible", "not visible"),
+                word(!want, "visible", "not visible")
+            ));
+        }
+    }
+    if let Some(want) = e.enabled {
+        let enabled = !has_state(n, "disabled");
+        if enabled != want {
+            out.push(format!(
+                "expected {}, but it is {}",
+                word(want, "enabled", "disabled"),
+                word(enabled, "enabled", "disabled")
+            ));
+        }
+    }
+    if let Some(want) = &e.value {
+        let found = n.value.as_deref().unwrap_or_default();
+        if found != want {
+            out.push(format!("expected value {want:?}, found {found:?}"));
+        }
+    }
+    if let Some(want) = &e.name {
+        if &n.name != want {
+            out.push(format!("expected name {want:?}, found {:?}", n.name));
+        }
+    }
+    out
 }
 
 /// Evaluates a history predicate over one run's timeline.
 pub fn assert_history(
-    _timeline: &dyn TimelineReader,
-    _run: &str,
-    _params: &AssertHistoryParams,
+    timeline: &dyn TimelineReader,
+    run: &str,
+    params: &AssertHistoryParams,
 ) -> ActResult<AssertResult> {
-    Err(ToolError::NotImplemented("assert.history").into())
+    for m in std::iter::once(&params.subject).chain(&params.other) {
+        if m.locator.as_ref().is_some_and(|l| l.within.is_some()) {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                "history matchers do not support within",
+            ));
+        }
+    }
+    let other = match (params.predicate, &params.other) {
+        (HistoryPredicate::Before, None) => {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                "before needs another event matcher in other",
+            ))
+        }
+        (HistoryPredicate::Before, Some(o)) => Some(o),
+        _ => None,
+    };
+    let subject = |e: &Event| matches(&params.subject, e);
+    let other_fn = other.map(|o| move |e: &Event| matches(o, e));
+    let (held, events) = timeline.history(
+        run,
+        params.predicate,
+        &subject,
+        other_fn.as_ref().map(|f| f as &dyn Fn(&Event) -> bool),
+    )?;
+    let seqs = events
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let detail = match params.predicate {
+        HistoryPredicate::Once if held => format!("happened once, at event {seqs}"),
+        HistoryPredicate::Once if events.is_empty() => "never happened".to_owned(),
+        HistoryPredicate::Once => format!("happened {} times, at events {seqs}", events.len()),
+        HistoryPredicate::Never if held => "never happened".to_owned(),
+        HistoryPredicate::Never => format!("happened {} times, at events {seqs}", events.len()),
+        HistoryPredicate::Before if held => format!("happened first, at events {seqs}"),
+        HistoryPredicate::Before => format!("did not happen first; events {seqs}"),
+    };
+    Ok(AssertResult {
+        outcome: if held { Outcome::Pass } else { Outcome::Fail },
+        detail,
+        events: Some(events),
+    })
+}
+
+/// Whether an event matches: same stream, and every field the matcher
+/// sets agrees with the event body.
+fn matches(m: &EventMatcher, e: &Event) -> bool {
+    let field = |want: &Option<String>, key: &str| agrees(want, e.body.get(key));
+    e.stream == m.stream
+        && field(&m.method, "method")
+        && field(&m.url, "url")
+        && m.locator.as_ref().map_or(true, |l| mentions(&e.body, l))
+}
+
+/// An unset expectation agrees with anything; a set one needs an equal value.
+fn agrees(want: &Option<String>, found: Option<&Value>) -> bool {
+    want.as_deref()
+        .map_or(true, |w| found.and_then(Value::as_str) == Some(w))
+}
+
+/// Whether a body mentions what the locator describes: an action's own
+/// `locator`, or any node (an object with a `role`) anywhere in it.
+fn mentions(body: &Value, l: &Locator) -> bool {
+    let has = |obj: &serde_json::Map<String, Value>, key: &str, want: &Option<String>| {
+        agrees(want, obj.get(key))
+    };
+    match body {
+        Value::Object(obj) => {
+            let is_locator = obj
+                .get("locator")
+                .and_then(Value::as_object)
+                .is_some_and(|loc| {
+                    has(loc, "role", &l.role)
+                        && has(loc, "name", &l.name)
+                        && has(loc, "handle", &l.handle)
+                });
+            let is_node = obj.get("role").is_some_and(Value::is_string)
+                && has(obj, "role", &l.role)
+                && has(obj, "name", &l.name)
+                && has(obj, "id", &l.handle);
+            is_locator || is_node || obj.values().any(|v| mentions(v, l))
+        }
+        Value::Array(items) => items.iter().any(|v| mentions(v, l)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use plumb_browser::BrowserSession;
-use plumb_protocol::protocol::{Error, LogLevel};
+use plumb_protocol::protocol::{Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage};
 
 use crate::ActResult;
 
@@ -30,24 +30,60 @@ pub struct Settled {
 /// Reads probe messages until the app is idle. If it is still busy at the
 /// ceiling, fails with `not_idle` naming what was pending.
 pub async fn settle(
-    _browser: &dyn BrowserSession,
-    _from: SettleFrom,
-    _ceiling: Duration,
+    browser: &dyn BrowserSession,
+    from: SettleFrom,
+    ceiling: Duration,
 ) -> ActResult<Settled> {
-    Err(plumb_protocol::tool::ToolError::NotImplemented("settle").into())
+    let deadline = tokio::time::Instant::now() + ceiling;
+    let mut seen_input = from == SettleFrom::Load;
+    let mut pending: Vec<String> = Vec::new();
+    let mut logs = Vec::new();
+    loop {
+        let message = match tokio::time::timeout_at(deadline, browser.next_probe_message()).await {
+            Ok(message) => message?,
+            Err(_) => return Err(not_idle(ceiling, &pending)),
+        };
+        match message {
+            ProbeMessage::Busy { reasons } => {
+                if reasons.iter().any(|r| r == INPUT) {
+                    seen_input = true;
+                }
+                pending = reasons;
+            }
+            ProbeMessage::Idle { version } if seen_input => {
+                return Ok(Settled { version, logs });
+            }
+            ProbeMessage::Idle { .. } => pending.clear(),
+            ProbeMessage::Log { level, text } => logs.push((level, text)),
+            ProbeMessage::TreeDiff { .. } | ProbeMessage::Version { .. } => {}
+        }
+    }
 }
 
+/// The busy reason the probe gives for an input it saw.
+const INPUT: &str = "input";
+
 /// The error for an app that never went idle.
-#[allow(dead_code)]
-fn not_idle(_ceiling: Duration, _pending: &[String]) -> Error {
-    Error::from(plumb_protocol::tool::ToolError::NotImplemented("settle"))
+fn not_idle(ceiling: Duration, pending: &[String]) -> Error {
+    let what = if pending.is_empty() {
+        "no signal from the probe".to_string()
+    } else {
+        format!("still pending: {}", pending.join(", "))
+    };
+    Error::new(
+        ErrorKind::NotIdle,
+        format!("not idle after {}ms: {what}", ceiling.as_millis()),
+    )
+    .with_next(vec![NextCall {
+        method: Method::TreeGet,
+        params: None,
+    }])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::{page, FakePage};
-    use plumb_protocol::protocol::{ErrorKind, Method, ProbeMessage};
 
     fn page_saying(messages: Vec<ProbeMessage>) -> FakePage {
         let p = FakePage::new(page(vec![]));

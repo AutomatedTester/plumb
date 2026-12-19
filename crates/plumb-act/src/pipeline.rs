@@ -2,17 +2,368 @@
 //! on an unchanged tree, confirm, settle, diff.
 
 use plumb_protocol::{
-    protocol::{ActPerformParams, ActPerformResult},
-    tool::ToolError,
+    protocol::{
+        ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
+        NextCall, Node, Outcome,
+    },
+    timeline::Stream,
 };
+use plumb_semantic::Resolution;
+use serde_json::{json, Value};
 
-use crate::{ActResult, Actor};
+use crate::{diff::diff, settle, ActResult, Actor, SettleFrom};
+
+/// Where the pipeline will press, once it has aimed on a still tree.
+struct Aim {
+    target: String,
+    point: Option<(f64, f64)>,
+}
 
 pub(crate) async fn perform(
-    _actor: &Actor<'_>,
-    _params: &ActPerformParams,
+    actor: &Actor<'_>,
+    params: &ActPerformParams,
 ) -> ActResult<ActPerformResult> {
-    Err(ToolError::NotImplemented("act.perform").into())
+    if params.intent == Intent::Type && params.text.is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidParams,
+            "type needs the text to type",
+        ));
+    }
+    let session = params.session.as_str();
+    let mut first: Option<(u64, Node)> = None;
+    let mut attempts = 0;
+    let aim = loop {
+        if attempts == actor.config.max_attempts {
+            return Err(not_actionable(
+                format!(
+                    "{} did not hold still: the tree changed under it in {attempts} attempts",
+                    describe_locator(&params.locator)
+                ),
+                session,
+            ));
+        }
+        attempts += 1;
+
+        let (version, root) = actor.tree.snapshot().await?;
+        first.get_or_insert_with(|| (version, root.clone()));
+        let target = resolve_one(actor, &root, &params.locator, session)?;
+        check_actionable(target, params.intent, session)?;
+
+        let viewport = root.bounds;
+        if !in_view(&target.bounds, &viewport) {
+            scroll_towards(actor, &target.bounds, &viewport).await?;
+            continue; // Scrolling can re-render: resolve again.
+        }
+        if params.intent == Intent::Scroll {
+            break Aim {
+                target: target.id.clone(),
+                point: None,
+            };
+        }
+
+        let point = pick_point(actor, &root, target, session).await?;
+        actor
+            .browser
+            .perform_input(pointer(vec![json!({
+                "type": "pointerMove", "x": point.0, "y": point.1
+            })]))
+            .await?;
+        if params.intent == Intent::Hover {
+            break Aim {
+                target: target.id.clone(),
+                point: Some(point),
+            };
+        }
+
+        // Press only if nothing changed since aiming.
+        let (now, _) = actor.tree.snapshot().await?;
+        if now == version {
+            break Aim {
+                target: target.id.clone(),
+                point: Some(point),
+            };
+        }
+    };
+
+    let action = actor.timeline.append(
+        Stream::Action,
+        None,
+        json!({
+            "intent": params.intent,
+            "locator": params.locator,
+            "node": aim.target,
+            "point": aim.point.map(|(x, y)| json!({"x": x, "y": y})),
+        }),
+    )?;
+    let cause = action.to_string();
+
+    match params.intent {
+        Intent::Tap | Intent::Choose => press(actor, &cause).await?,
+        Intent::Type => {
+            press(actor, &cause).await?;
+            let keys: Vec<Value> = params
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .flat_map(|c| {
+                    let c = c.to_string();
+                    [
+                        json!({"type": "keyDown", "value": c}),
+                        json!({"type": "keyUp", "value": c}),
+                    ]
+                })
+                .collect();
+            actor
+                .browser
+                .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
+                .await?;
+            settle_and_log(actor, &cause).await?;
+        }
+        // Hover only moves; scroll already settled after each wheel turn.
+        Intent::Hover | Intent::Scroll => {}
+    }
+
+    let (to_version, after) = actor.tree.snapshot().await?;
+    let (from_version, before) = first.expect("the loop takes at least one snapshot");
+    let diff = diff(from_version, &before, to_version, &after);
+    actor
+        .timeline
+        .append(Stream::Tree, Some(&cause), json!({ "diff": diff }))?;
+
+    Ok(ActPerformResult {
+        outcome: Outcome::Pass,
+        received_by: aim.target,
+        diff,
+    })
+}
+
+async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
+    actor
+        .browser
+        .perform_input(pointer(vec![
+            json!({"type": "pointerDown", "button": 0}),
+            json!({"type": "pointerUp", "button": 0}),
+        ]))
+        .await?;
+    settle_and_log(actor, cause).await
+}
+
+async fn settle_and_log(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
+    let settled = settle(actor.browser, SettleFrom::Input, actor.config.idle_ceiling).await?;
+    for (level, text) in settled.logs {
+        actor.timeline.append(
+            Stream::Log,
+            Some(cause),
+            json!({"level": level, "text": text}),
+        )?;
+    }
+    Ok(())
+}
+
+/// One BiDi `input.performActions` payload for the mouse.
+fn pointer(actions: Vec<Value>) -> Value {
+    json!([{
+        "type": "pointer",
+        "id": "plumb-mouse",
+        "parameters": {"pointerType": "mouse"},
+        "actions": actions,
+    }])
+}
+
+fn resolve_one<'t>(
+    actor: &Actor<'_>,
+    root: &'t Node,
+    locator: &Locator,
+    session: &str,
+) -> ActResult<&'t Node> {
+    match (actor.resolve)(root, locator)? {
+        Resolution::One(id) => find(root, &id).ok_or_else(|| {
+            Error::new(
+                ErrorKind::ToolError,
+                format!("the resolver chose {id}, which is not in the tree"),
+            )
+        }),
+        Resolution::None => Err(Error::new(
+            ErrorKind::NotFound,
+            format!("nothing matches {}", describe_locator(locator)),
+        )
+        .with_next(look_at_tree(session))),
+        Resolution::Ambiguous(candidates) => Err(Error::new(
+            ErrorKind::Ambiguous,
+            format!(
+                "{} matches {} nodes; pick one with a candidate's locator",
+                describe_locator(locator),
+                candidates.len()
+            ),
+        )
+        .with_candidates(candidates)
+        .with_next(look_at_tree(session))),
+    }
+}
+
+fn check_actionable(n: &Node, intent: Intent, session: &str) -> ActResult<()> {
+    if !visible(n) {
+        return Err(not_actionable(
+            format!("{} is not visible", describe(n)),
+            session,
+        ));
+    }
+    let needs = match intent {
+        Intent::Tap | Intent::Choose => Some("press"),
+        Intent::Type => Some("type"),
+        Intent::Hover | Intent::Scroll => None,
+    };
+    if let Some(action) = needs {
+        if has(&n.states, "disabled") {
+            return Err(not_actionable(
+                format!("{} is disabled", describe(n)),
+                session,
+            ));
+        }
+        if !has(&n.actions, action) {
+            return Err(not_actionable(
+                format!("{} has no \"{action}\" action", describe(n)),
+                session,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Visible: not hidden, and its box has an area.
+pub(crate) fn visible(n: &Node) -> bool {
+    !has(&n.states, "hidden") && n.bounds.width > 0.0 && n.bounds.height > 0.0
+}
+
+pub(crate) fn has_state(n: &Node, state: &str) -> bool {
+    has(&n.states, state)
+}
+
+fn has(list: &[String], what: &str) -> bool {
+    list.iter().any(|s| s == what)
+}
+
+fn centre(b: &Bounds) -> (f64, f64) {
+    (b.x + b.width / 2.0, b.y + b.height / 2.0)
+}
+
+fn inside(b: &Bounds, (x, y): (f64, f64)) -> bool {
+    x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height
+}
+
+/// In view when its centre is inside the viewport.
+fn in_view(b: &Bounds, viewport: &Bounds) -> bool {
+    inside(viewport, centre(b))
+}
+
+/// Turns the wheel at the viewport's centre to bring the node's centre
+/// there, then settles.
+async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> ActResult<()> {
+    let (tx, ty) = centre(b);
+    let (vx, vy) = centre(viewport);
+    actor
+        .browser
+        .perform_input(json!([{
+            "type": "wheel",
+            "id": "plumb-wheel",
+            "actions": [{
+                "type": "scroll",
+                "x": vx.round() as i64,
+                "y": vy.round() as i64,
+                "deltaX": (tx - vx).round() as i64,
+                "deltaY": (ty - vy).round() as i64,
+            }],
+        }]))
+        .await?;
+    settle(actor.browser, SettleFrom::Input, actor.config.idle_ceiling).await?;
+    Ok(())
+}
+
+/// Where to try, as fractions of the node's visible box: the centre first,
+/// then around it.
+const AIM_POINTS: [(f64, f64); 9] = [
+    (0.5, 0.5),
+    (0.25, 0.5),
+    (0.75, 0.5),
+    (0.5, 0.25),
+    (0.5, 0.75),
+    (0.25, 0.25),
+    (0.75, 0.25),
+    (0.25, 0.75),
+    (0.75, 0.75),
+];
+
+/// The first point in the node's visible box that a hit-test says reaches
+/// the node or one of its descendants.
+async fn pick_point(
+    actor: &Actor<'_>,
+    root: &Node,
+    target: &Node,
+    session: &str,
+) -> ActResult<(f64, f64)> {
+    let b = clip(&target.bounds, &root.bounds);
+    let mut blocker = None;
+    for (fx, fy) in AIM_POINTS {
+        let point = (b.x + b.width * fx, b.y + b.height * fy);
+        match actor.tree.hit_test(point.0, point.1).await? {
+            Some(id) if find(target, &id).is_some() => return Ok(point),
+            hit => {
+                blocker = blocker.or(hit);
+            }
+        }
+    }
+    let by = blocker
+        .as_deref()
+        .and_then(|id| find(root, id))
+        .map(describe)
+        .unwrap_or_else(|| "something outside the tree".into());
+    Err(not_actionable(
+        format!(
+            "{} is covered by {by} at every point tried",
+            describe(target)
+        ),
+        session,
+    ))
+}
+
+fn clip(b: &Bounds, viewport: &Bounds) -> Bounds {
+    let x = b.x.max(viewport.x);
+    let y = b.y.max(viewport.y);
+    Bounds {
+        x,
+        y,
+        width: (b.x + b.width).min(viewport.x + viewport.width) - x,
+        height: (b.y + b.height).min(viewport.y + viewport.height) - y,
+    }
+}
+
+/// The node with this id in the subtree, if any.
+pub(crate) fn find<'t>(n: &'t Node, id: &str) -> Option<&'t Node> {
+    if n.id == id {
+        return Some(n);
+    }
+    n.children.iter().find_map(|c| find(c, id))
+}
+
+/// `button "Pay"`, as a person would say it.
+pub(crate) fn describe(n: &Node) -> String {
+    format!("{} \"{}\"", n.role, n.name)
+}
+
+pub(crate) fn describe_locator(l: &Locator) -> String {
+    serde_json::to_string(l).unwrap_or_default()
+}
+
+pub(crate) fn look_at_tree(session: &str) -> Vec<NextCall> {
+    vec![NextCall {
+        method: Method::TreeGet,
+        params: Some(json!({ "session": session })),
+    }]
+}
+
+fn not_actionable(message: String, session: &str) -> Error {
+    Error::new(ErrorKind::NotActionable, message).with_next(look_at_tree(session))
 }
 
 #[cfg(test)]
