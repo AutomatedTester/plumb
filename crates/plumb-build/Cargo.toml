@@ -10,6 +10,7 @@ repository.workspace = true
 plumb-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+roxmltree = "0.21"
 sha2 = "0.11"
 
 [dev-dependencies]

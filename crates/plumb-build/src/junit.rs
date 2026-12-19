@@ -1,0 +1,113 @@
+//! JUnit XML, the machine format both `cargo nextest` and `node --test`
+//! report in, read into run items.
+
+use plumb_protocol::{
+    protocol::{ItemOutcome, RunItem},
+    tool::{ToolError, ToolResult},
+};
+
+/// Reads every `<testcase>` in the document, however deeply its suites
+/// nest. Items are named `classname::name`, or just `name` when the case
+/// has no class name.
+pub fn parse(xml: &str) -> ToolResult<Vec<RunItem>> {
+    let _ = xml;
+    let _ = ToolError::Internal(String::new());
+    let _ = ItemOutcome::Pass;
+    todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, outcome: ItemOutcome, reason: Option<&str>) -> RunItem {
+        RunItem {
+            name: name.into(),
+            outcome,
+            reason: reason.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn reads_a_nextest_report() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="3" failures="1" errors="0">
+  <testsuite name="plumb-build" tests="3" disabled="0" errors="0" failures="1">
+    <testcase name="graph::tests::ok" classname="plumb-build" timestamp="x" time="0.001"/>
+    <testcase name="graph::tests::bad" classname="plumb-build" time="0.002">
+      <failure message="thread panicked at src/graph.rs:1:1" type="test failure">long output</failure>
+      <system-out>out</system-out>
+    </testcase>
+    <testcase name="graph::tests::later" classname="plumb-build" time="0">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![
+                item("plumb-build::graph::tests::ok", ItemOutcome::Pass, None),
+                item(
+                    "plumb-build::graph::tests::bad",
+                    ItemOutcome::Fail,
+                    Some("thread panicked at src/graph.rs:1:1")
+                ),
+                item(
+                    "plumb-build::graph::tests::later",
+                    ItemOutcome::Skipped,
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_a_node_test_report_with_nested_suites() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="client" time="0.1" tests="2" failures="1" skipped="0" hostname="h">
+    <testcase name="sends a request" time="0.01" classname="test"/>
+    <testsuite name="errors" tests="1">
+      <testcase name="rejects junk" time="0.01" classname="test">
+        <failure type="testCodeFailure" message="Expected values to be equal">
+[Error [ERR_TEST_FAILURE]: Expected values to be equal]
+        </failure>
+      </testcase>
+    </testsuite>
+  </testsuite>
+  <testcase name="top level" time="0.01" classname="test"/>
+</testsuites>"#;
+        let items = parse(xml).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                item("test::sends a request", ItemOutcome::Pass, None),
+                item(
+                    "test::rejects junk",
+                    ItemOutcome::Fail,
+                    Some("Expected values to be equal")
+                ),
+                item("test::top level", ItemOutcome::Pass, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_error_element_fails_and_falls_back_to_its_text() {
+        let xml = r#"<testsuites><testsuite name="s">
+            <testcase name="t"><error>
+              boom
+              more
+            </error></testcase>
+        </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![item("t", ItemOutcome::Fail, Some("boom"))]
+        );
+    }
+
+    #[test]
+    fn junk_is_a_tool_error() {
+        assert!(matches!(parse("<testsuites"), Err(ToolError::Internal(_))));
+    }
+}

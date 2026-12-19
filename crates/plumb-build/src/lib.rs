@@ -4,7 +4,9 @@
 //! Workstream W6 implements adapters for Cargo and TypeScript. Until then
 //! [`Unimplemented`] answers with a tool error.
 
+pub mod files;
 pub mod graph;
+pub mod junit;
 
 use std::path::PathBuf;
 
