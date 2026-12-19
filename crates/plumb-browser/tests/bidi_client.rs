@@ -1,11 +1,15 @@
 //! The BiDi client against a scripted fake remote end.
 
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use plumb_browser::bidi::{BidiClient, BidiError, BidiEvent};
 use serde_json::{json, Value};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::timeout,
+};
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 /// The remote end of one connection, driven by a test script.
@@ -21,6 +25,18 @@ impl Peer {
             }
         }
     }
+    /// Waits for the client to go away, by Close frame or hang-up, and
+    /// returns whether it sent a Close frame first.
+    async fn closed(mut self) -> bool {
+        while let Some(message) = self.0.next().await {
+            match message {
+                Ok(Message::Close(_)) => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
     async fn send(&mut self, v: Value) {
         self.0
             .send(Message::Text(v.to_string().into()))
@@ -29,45 +45,66 @@ impl Peer {
     }
 }
 
-/// Starts a fake remote end that runs `script` on the first connection and
-/// returns its URL.
-async fn fake<F, Fut>(script: F) -> String
+/// A fake remote end. Await [`Fake::done`] at the end of a test so that a
+/// failed assertion in the script fails the test.
+struct Fake {
+    url: String,
+    script: JoinHandle<()>,
+}
+
+impl Fake {
+    async fn done(self) {
+        within(self.script).await.expect("the fake's script failed");
+    }
+}
+
+/// Fails the test instead of hanging CI when something never completes.
+async fn within<T>(f: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(10), f)
+        .await
+        .expect("timed out")
+}
+
+/// Starts a fake remote end that runs `script` on the first connection.
+async fn fake<F, Fut>(script: F) -> Fake
 where
     F: FnOnce(Peer) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let script = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         script(Peer(ws)).await;
     });
-    format!("ws://{addr}/session")
+    Fake {
+        url: format!("ws://{addr}/session"),
+        script,
+    }
 }
 
 #[tokio::test]
 async fn a_command_returns_its_result() {
-    let url = fake(|mut p| async move {
+    let fake = fake(|mut p| async move {
         let cmd = p.recv().await;
         assert_eq!(cmd["method"], "browsingContext.getTree");
         assert_eq!(cmd["params"], json!({"maxDepth": 0}));
         p.send(json!({"type": "success", "id": cmd["id"], "result": {"contexts": []}}))
             .await;
-        p.recv().await;
+        p.closed().await;
     })
     .await;
-    let client = BidiClient::connect(&url).await.unwrap();
-    let result = client
-        .command("browsingContext.getTree", json!({"maxDepth": 0}))
-        .await
-        .unwrap();
-    assert_eq!(result, json!({"contexts": []}));
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    let result = within(client.command("browsingContext.getTree", json!({"maxDepth": 0}))).await;
+    assert_eq!(result.unwrap(), json!({"contexts": []}));
+    drop(client);
+    fake.done().await;
 }
 
 #[tokio::test]
 async fn replies_are_matched_to_commands_by_id_in_any_order() {
-    let url = fake(|mut p| async move {
+    let fake = fake(|mut p| async move {
         let first = p.recv().await;
         let second = p.recv().await;
         assert_ne!(first["id"], second["id"]);
@@ -75,83 +112,126 @@ async fn replies_are_matched_to_commands_by_id_in_any_order() {
             p.send(json!({"type": "success", "id": cmd["id"], "result": {"echo": cmd["method"]}}))
                 .await;
         }
-        p.recv().await;
+        p.closed().await;
     })
     .await;
-    let client = BidiClient::connect(&url).await.unwrap();
-    let (a, b) = tokio::join!(
-        client.command("a.one", json!({})),
-        client.command("b.two", json!({}))
-    );
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    let (a, b) = within(async {
+        tokio::join!(
+            client.command("a.one", json!({})),
+            client.command("b.two", json!({}))
+        )
+    })
+    .await;
     assert_eq!(a.unwrap(), json!({"echo": "a.one"}));
     assert_eq!(b.unwrap(), json!({"echo": "b.two"}));
+    drop(client);
+    fake.done().await;
 }
 
 #[tokio::test]
 async fn an_error_reply_names_the_command_and_the_bidi_error() {
-    let url = fake(|mut p| async move {
+    let fake = fake(|mut p| async move {
         let cmd = p.recv().await;
         p.send(json!({
             "type": "error", "id": cmd["id"],
             "error": "no such frame", "message": "Context abc not found"
         }))
         .await;
-        p.recv().await;
+        p.closed().await;
     })
     .await;
-    let client = BidiClient::connect(&url).await.unwrap();
-    let err = client
-        .command("browsingContext.navigate", json!({"context": "abc"}))
-        .await
-        .unwrap_err();
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    let err = within(client.command("browsingContext.navigate", json!({"context": "abc"}))).await;
     assert_eq!(
         err,
-        BidiError::Command {
+        Err(BidiError::Command {
             method: "browsingContext.navigate".into(),
             error: "no such frame".into(),
             message: "Context abc not found".into(),
-        }
+        })
     );
+    drop(client);
+    fake.done().await;
+}
+
+#[tokio::test]
+async fn an_error_reply_without_an_id_fails_the_waiting_commands() {
+    // The spec answers a command it cannot parse with `"id": null`, so the
+    // reply cannot be matched. Waiting forever would hang the caller.
+    let fake = fake(|mut p| async move {
+        p.recv().await;
+        p.send(json!({
+            "type": "error", "id": null,
+            "error": "invalid argument", "message": "bad command"
+        }))
+        .await;
+        p.closed().await;
+    })
+    .await;
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    let err = within(client.command("session.status", json!({}))).await;
+    assert_eq!(
+        err,
+        Err(BidiError::Protocol(
+            "invalid argument: bad command (reply has no id)".into()
+        ))
+    );
+    drop(client);
+    fake.done().await;
 }
 
 #[tokio::test]
 async fn events_reach_every_subscriber() {
-    let url = fake(|mut p| async move {
+    let fake = fake(|mut p| async move {
         let cmd = p.recv().await;
         p.send(json!({"type": "event", "method": "log.entryAdded", "params": {"text": "hi"}}))
             .await;
         p.send(json!({"type": "success", "id": cmd["id"], "result": {}}))
             .await;
-        p.recv().await;
+        p.closed().await;
     })
     .await;
-    let client = BidiClient::connect(&url).await.unwrap();
+    let client = BidiClient::connect(&fake.url).await.unwrap();
     let mut one = client.events();
     let mut two = client.events();
-    client
-        .command("session.subscribe", json!({"events": ["log"]}))
+    within(client.command("session.subscribe", json!({"events": ["log"]})))
         .await
         .unwrap();
     let expected = BidiEvent {
         method: "log.entryAdded".into(),
         params: json!({"text": "hi"}),
     };
-    assert_eq!(one.recv().await.unwrap(), expected);
-    assert_eq!(two.recv().await.unwrap(), expected);
+    assert_eq!(within(one.recv()).await.unwrap(), expected);
+    assert_eq!(within(two.recv()).await.unwrap(), expected);
+    drop(client);
+    fake.done().await;
 }
 
 #[tokio::test]
 async fn a_pending_command_fails_when_the_connection_drops() {
-    let url = fake(|mut p| async move {
+    let fake = fake(|mut p| async move {
         p.recv().await;
         drop(p);
     })
     .await;
-    let client = BidiClient::connect(&url).await.unwrap();
-    let err = client.command("session.status", json!({})).await;
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    let err = within(client.command("session.status", json!({}))).await;
     assert_eq!(err, Err(BidiError::Closed));
-    let after = client.command("session.status", json!({})).await;
+    let after = within(client.command("session.status", json!({}))).await;
     assert_eq!(after, Err(BidiError::Closed));
+    fake.done().await;
+}
+
+#[tokio::test]
+async fn dropping_the_client_sends_a_close_frame() {
+    let fake = fake(|p| async move {
+        assert!(p.closed().await, "the client hung up without a Close frame");
+    })
+    .await;
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    drop(client);
+    fake.done().await;
 }
 
 #[tokio::test]

@@ -15,9 +15,5 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true
-plumb-protocol.workspace = true
-
 [lints]
 workspace = true
