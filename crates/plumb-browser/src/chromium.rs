@@ -148,6 +148,11 @@ impl Chromium {
         &self.bidi
     }
 
+    /// Chrome's process id, as chromedriver reported it.
+    pub fn browser_pid(&self) -> Option<u32> {
+        None
+    }
+
     /// The top-level browsing context this session drives.
     pub fn context(&self) -> &str {
         &self.context

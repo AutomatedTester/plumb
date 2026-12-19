@@ -201,3 +201,34 @@ async fn capture_frame_returns_a_png() {
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     within(browser.close()).await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_the_session_without_closing_still_stops_chrome() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let pid = browser
+        .browser_pid()
+        .expect("chromedriver reports Chrome's pid");
+    drop(browser);
+    // Chrome exits asynchronously; bound the wait rather than sleep.
+    within(async {
+        while is_running(pid) {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+fn is_running(pid: u32) -> bool {
+    // A zombie has exited; it only waits for its parent to reap it.
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            !state.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
