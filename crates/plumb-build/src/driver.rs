@@ -13,7 +13,9 @@ use plumb_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::cargo::Cargo;
 use crate::graph::Graph;
+use crate::npm::Npm;
 use crate::BuildAdapter;
 
 /// What one build or test call did.
@@ -27,8 +29,15 @@ impl Report {
     /// Fail if anything failed, else tool error if Plumb itself failed
     /// anywhere, else pass.
     pub fn from_items(items: Vec<RunItem>) -> Report {
-        let _ = items;
-        todo!()
+        let any = |o| items.iter().any(|i| i.outcome == o);
+        let outcome = if any(ItemOutcome::Fail) {
+            Outcome::Fail
+        } else if any(ItemOutcome::ToolError) {
+            Outcome::ToolError
+        } else {
+            Outcome::Pass
+        };
+        Report { outcome, items }
     }
 
     pub fn into_result(self, run: impl Into<String>) -> RunResult {
@@ -60,8 +69,19 @@ impl Driver {
     /// A driver with an adapter for each ecosystem found at the root: Cargo
     /// for a `Cargo.toml`, npm for a `package.json` with workspaces.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
-        let _ = root;
-        todo!()
+        let mut driver = Driver::new(root);
+        let root = driver.root.clone();
+        if root.join("Cargo.toml").is_file() {
+            driver = driver.with_adapter(Cargo::new(&root));
+        }
+        let has_workspaces = std::fs::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|v| v.get("workspaces").is_some());
+        if has_workspaces {
+            driver = driver.with_adapter(Npm::new(&root));
+        }
+        driver
     }
 
     pub fn with_adapter(mut self, adapter: impl BuildAdapter + 'static) -> Driver {
@@ -85,27 +105,137 @@ impl Driver {
 
     /// Every adapter's targets, hashed into one graph.
     pub fn graph(&self) -> ToolResult<Graph> {
-        todo!()
+        Ok(self.plan()?.0)
     }
 
     /// Builds the named targets, or every target.
     pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
-        let _ = params;
-        todo!()
+        let (graph, owner) = self.plan()?;
+        let targets: Vec<String> = match &params.targets {
+            Some(named) => {
+                if let Some(t) = named.iter().find(|t| !owner.contains_key(t.as_str())) {
+                    return Err(ToolError::Internal(format!("no target named {t}")));
+                }
+                named.clone()
+            }
+            None => graph.nodes().flat_map(|n| n.members.clone()).collect(),
+        };
+        let mut items = Vec::new();
+        for (i, adapter) in self.adapters.iter().enumerate() {
+            let mine: Vec<String> = targets
+                .iter()
+                .filter(|t| owner[t.as_str()] == i)
+                .cloned()
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            match adapter.build(&mine) {
+                Ok(found) => items.extend(found),
+                Err(e) => items.extend(mine.iter().map(|t| tool_error(t, &e))),
+            }
+        }
+        Ok(Report::from_items(items))
     }
 
     /// Runs tests. `all` runs every test; `affected` skips each node whose
     /// hash is unchanged since a run where all its tests passed. `filter`
     /// keeps the targets whose id contains it.
     pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
-        let _ = params;
-        todo!()
+        let (graph, owner) = self.plan()?;
+        let mut results = self.load();
+        let mut items = Vec::new();
+        for node in graph.nodes() {
+            if let Some(f) = &params.filter {
+                if !node.members.iter().any(|m| m.contains(f.as_str())) {
+                    continue;
+                }
+            }
+            if params.selection == Selection::Affected {
+                if let Some(last) = results
+                    .nodes
+                    .get(&node.id)
+                    .filter(|r| r.hash == node.hash && r.passed())
+                {
+                    let reason = format!("unchanged at {}; passed last run", node.hash);
+                    items.extend(last.items.iter().map(|i| RunItem {
+                        name: i.name.clone(),
+                        outcome: ItemOutcome::Skipped,
+                        reason: Some(reason.clone()),
+                    }));
+                    continue;
+                }
+            }
+            let adapter = &self.adapters[owner[node.members[0].as_str()]];
+            match adapter.test(&node.members) {
+                Ok(found) => {
+                    results.nodes.insert(
+                        node.id.clone(),
+                        NodeResult {
+                            hash: node.hash.clone(),
+                            items: found.clone(),
+                        },
+                    );
+                    items.extend(found);
+                }
+                Err(e) => {
+                    results.nodes.remove(&node.id);
+                    items.push(tool_error(&node.id, &e));
+                }
+            }
+        }
+        self.save(&results)?;
+        Ok(Report::from_items(items))
     }
 
     /// What CI runs: build everything, then test everything, ignoring the
     /// graph's skips.
     pub fn ci(&self) -> ToolResult<Report> {
-        todo!()
+        let mut items = self.build(&BuildRunParams::default())?.items;
+        items.extend(
+            self.test(&TestRunParams {
+                selection: Selection::All,
+                filter: None,
+            })?
+            .items,
+        );
+        Ok(Report::from_items(items))
+    }
+
+    /// The graph, and which adapter owns each target.
+    fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
+        let mut targets = Vec::new();
+        let mut owner = BTreeMap::new();
+        for (i, adapter) in self.adapters.iter().enumerate() {
+            for t in adapter.targets()? {
+                owner.insert(t.id.clone(), i);
+                targets.push(t);
+            }
+        }
+        Ok((Graph::new(&self.root, &targets)?, owner))
+    }
+
+    fn results_path(&self) -> PathBuf {
+        self.state_dir.join("test-results.json")
+    }
+
+    /// Unreadable or missing results mean nothing is known: run everything.
+    fn load(&self) -> Results {
+        std::fs::read_to_string(self.results_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, results: &Results) -> ToolResult<()> {
+        let io = |e: std::io::Error| ToolError::Internal(format!("cannot save test results: {e}"));
+        std::fs::create_dir_all(&self.state_dir).map_err(io)?;
+        let json =
+            serde_json::to_vec_pretty(results).map_err(|e| ToolError::Internal(e.to_string()))?;
+        // Write then rename, so an interrupted run never leaves half a file.
+        let tmp = self.results_path().with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(io)?;
+        std::fs::rename(&tmp, self.results_path()).map_err(io)
     }
 }
 
@@ -121,9 +251,20 @@ struct NodeResult {
     items: Vec<RunItem>,
 }
 
-#[allow(dead_code)]
-fn unused() -> (ToolError, ItemOutcome, Selection) {
-    todo!()
+impl NodeResult {
+    fn passed(&self) -> bool {
+        self.items
+            .iter()
+            .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
+    }
+}
+
+fn tool_error(name: &str, e: &ToolError) -> RunItem {
+    RunItem {
+        name: name.to_string(),
+        outcome: ItemOutcome::ToolError,
+        reason: Some(e.to_string()),
+    }
 }
 
 #[cfg(test)]
