@@ -4,9 +4,25 @@
 //! (replies may arrive in any order), and fans events out to every
 //! subscriber. It knows nothing about Chromium: any BiDi remote end works.
 
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+
+use futures_util::{SinkExt, StreamExt};
 use plumb_protocol::tool::ToolError;
-use serde_json::Value;
-use tokio::sync::broadcast;
+use serde_json::{json, Value};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot},
+    task::JoinHandle,
+};
+use tokio_tungstenite::tungstenite::Message;
+
+/// How many events a slow subscriber may fall behind before it misses some.
+const EVENT_BUFFER: usize = 4096;
 
 /// An event the remote end sent, such as `log.entryAdded`.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,26 +57,157 @@ impl From<BidiError> for ToolError {
     }
 }
 
-/// One BiDi connection.
+type Reply = Result<Value, BidiError>;
+
+/// Commands sent and not yet answered. Once the connection closes, `open`
+/// is false and every new command fails at once.
+#[derive(Debug)]
+struct Pending {
+    open: bool,
+    waiting: HashMap<u64, (String, oneshot::Sender<Reply>)>,
+}
+
+impl Pending {
+    fn close(&mut self) {
+        self.open = false;
+        for (_, (_, tx)) in self.waiting.drain() {
+            let _ = tx.send(Err(BidiError::Closed));
+        }
+    }
+}
+
+/// One BiDi connection. Dropping it closes the socket.
 #[derive(Debug)]
 pub struct BidiClient {
-    _private: (),
+    next_id: AtomicU64,
+    pending: Arc<Mutex<Pending>>,
+    outgoing: mpsc::UnboundedSender<Message>,
+    events: broadcast::Sender<BidiEvent>,
+    tasks: [JoinHandle<()>; 2],
+}
+
+impl Drop for BidiClient {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 impl BidiClient {
     /// Opens a WebSocket to a BiDi remote end, such as
     /// `ws://127.0.0.1:9515/session`.
-    pub async fn connect(_url: &str) -> Result<Self, BidiError> {
-        Err(BidiError::Transport("not implemented".into()))
+    pub async fn connect(url: &str) -> Result<Self, BidiError> {
+        let (socket, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(|e| BidiError::Transport(format!("{url}: {e}")))?;
+        let (mut sink, mut stream) = socket.split();
+        let pending = Arc::new(Mutex::new(Pending {
+            open: true,
+            waiting: HashMap::new(),
+        }));
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let (outgoing, mut queue) = mpsc::unbounded_channel::<Message>();
+
+        let writer = tokio::spawn(async move {
+            while let Some(message) = queue.recv().await {
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let reader = {
+            let pending = Arc::clone(&pending);
+            let events = events.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = stream.next().await {
+                    let text = match message {
+                        Message::Text(text) => text,
+                        Message::Close(_) => break,
+                        _ => continue,
+                    };
+                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    dispatch(value, &pending, &events);
+                }
+                lock(&pending).close();
+            })
+        };
+
+        Ok(Self {
+            next_id: AtomicU64::new(1),
+            pending,
+            outgoing,
+            events,
+            tasks: [writer, reader],
+        })
     }
 
     /// Sends a command and waits for its reply's `result`.
-    pub async fn command(&self, _method: &str, _params: Value) -> Result<Value, BidiError> {
-        Err(BidiError::Closed)
+    pub async fn command(&self, method: &str, params: Value) -> Result<Value, BidiError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = lock(&self.pending);
+            if !pending.open {
+                return Err(BidiError::Closed);
+            }
+            pending.waiting.insert(id, (method.to_owned(), tx));
+        }
+        let text = json!({"id": id, "method": method, "params": params}).to_string();
+        if self.outgoing.send(Message::Text(text.into())).is_err() {
+            lock(&self.pending).waiting.remove(&id);
+            return Err(BidiError::Closed);
+        }
+        rx.await.unwrap_or(Err(BidiError::Closed))
     }
 
     /// Every event sent after this call.
     pub fn events(&self) -> broadcast::Receiver<BidiEvent> {
-        broadcast::channel(1).1
+        self.events.subscribe()
     }
+}
+
+fn lock(pending: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
+    // A panic while holding the lock leaves the map consistent, so keep going.
+    pending.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Routes one message from the remote end: a reply to its waiting command,
+/// an event to the subscribers. Anything else is ignored.
+fn dispatch(message: Value, pending: &Mutex<Pending>, events: &broadcast::Sender<BidiEvent>) {
+    let kind = message["type"].as_str().unwrap_or_default();
+    if kind == "event" {
+        let Some(method) = message["method"].as_str() else {
+            return;
+        };
+        let _ = events.send(BidiEvent {
+            method: method.to_owned(),
+            params: message["params"].clone(),
+        });
+        return;
+    }
+    let Some(id) = message["id"].as_u64() else {
+        return;
+    };
+    let Some((method, tx)) = lock(pending).waiting.remove(&id) else {
+        return;
+    };
+    let reply = match kind {
+        "success" => Ok(message["result"].clone()),
+        "error" => Err(BidiError::Command {
+            method,
+            error: message["error"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_owned(),
+            message: message["message"].as_str().unwrap_or_default().to_owned(),
+        }),
+        other => Err(BidiError::Protocol(format!(
+            "reply {id} has type {other:?}"
+        ))),
+    };
+    let _ = tx.send(reply);
 }
