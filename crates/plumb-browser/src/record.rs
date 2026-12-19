@@ -137,12 +137,12 @@ impl Recorder {
     }
 
     /// Attributes every following event to this action, or to none.
-    pub fn set_cause(&self, cause: Option<String>) {
+    pub async fn set_cause(&self, cause: Option<String>) {
         *self.shared.cause.lock().unwrap_or_else(|e| e.into_inner()) = cause;
     }
 
     /// Stores a PNG frame and appends it to the frame stream.
-    pub fn frame(&self, png: &[u8]) -> ToolResult<u64> {
+    pub async fn frame(&self, png: &[u8]) -> ToolResult<u64> {
         let hash = self.shared.writer.put_blob(png)?;
         self.shared.append(
             Stream::Frame,

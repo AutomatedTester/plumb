@@ -31,21 +31,21 @@ async fn network_and_log_events_become_timeline_events_with_the_current_cause() 
     let timeline = Arc::new(FakeTimeline::default());
     let recorder = Recorder::start(rx, timeline.clone());
 
-    recorder.set_cause(Some("a1".into()));
+    recorder.set_cause(Some("a1".into())).await;
     tx.send(event(
         "network.beforeRequestSent",
-        json!({"context": "c", "request": request("r1", "http://x/"), "timestamp": 1}),
+        json!({"context": "c", "request": request("r1", "http://x/"), "redirectCount": 1, "timestamp": 1}),
     ))
     .unwrap();
     tx.send(event(
         "network.responseCompleted",
-        json!({"context": "c", "request": request("r1", "http://x/"),
-               "response": {"url": "http://x/", "status": 200, "mimeType": "text/html"}}),
+        json!({"context": "c", "request": request("r1", "http://x/"), "redirectCount": 1,
+               "response": {"url": "http://x/", "status": 200, "mimeType": "text/html", "fromCache": true}}),
     ))
     .unwrap();
     tx.send(event(
         "network.fetchError",
-        json!({"context": "c", "request": request("r2", "http://y/"),
+        json!({"context": "c", "request": request("r2", "http://y/"), "redirectCount": 0,
                "errorText": "net::ERR_CONNECTION_REFUSED"}),
     ))
     .unwrap();
@@ -66,24 +66,27 @@ async fn network_and_log_events_become_timeline_events_with_the_current_cause() 
             Appended {
                 stream: Stream::Network,
                 cause: a1.clone(),
-                body: json!({"phase": "request", "request": "r1", "method": "GET", "url": "http://x/"}),
+                body: json!({"phase": "request", "request": "r1", "redirect_count": 1,
+                             "method": "GET", "url": "http://x/"}),
             },
             Appended {
                 stream: Stream::Network,
                 cause: a1.clone(),
-                body: json!({"phase": "response", "request": "r1", "method": "GET", "url": "http://x/",
-                             "status": 200, "mime_type": "text/html"}),
+                body: json!({"phase": "response", "request": "r1", "redirect_count": 1,
+                             "method": "GET", "url": "http://x/",
+                             "status": 200, "mime_type": "text/html", "from_cache": true}),
             },
             Appended {
                 stream: Stream::Network,
                 cause: a1.clone(),
-                body: json!({"phase": "error", "request": "r2", "method": "GET", "url": "http://y/",
+                body: json!({"phase": "error", "request": "r2", "redirect_count": 0,
+                             "method": "GET", "url": "http://y/",
                              "error": "net::ERR_CONNECTION_REFUSED"}),
             },
             Appended {
                 stream: Stream::Log,
                 cause: a1,
-                body: json!({"level": "warn", "text": "careful", "source": "console"}),
+                body: json!({"level": "warn", "text": "careful", "source": "console", "method": "warn"}),
             },
         ]
     );
@@ -116,8 +119,8 @@ async fn frames_are_stored_as_blobs_and_referenced_by_hash() {
     let (_tx, rx) = broadcast::channel(16);
     let timeline = Arc::new(FakeTimeline::default());
     let recorder = Recorder::start(rx, timeline.clone());
-    recorder.set_cause(Some("a2".into()));
-    let seq = recorder.frame(b"\x89PNG fake").unwrap();
+    recorder.set_cause(Some("a2".into())).await;
+    let seq = recorder.frame(b"\x89PNG fake").await.unwrap();
     within(recorder.stop()).await.unwrap();
     assert_eq!(seq, 0);
     assert_eq!(
@@ -166,7 +169,19 @@ async fn a_real_page_load_records_its_network_and_console_output() {
     // The navigation's own reply can arrive before its events, so capture
     // a frame through the same connection to put a marker after them.
     let png = within(browser.capture_frame()).await.unwrap();
-    recorder.frame(&png).unwrap();
+    within(recorder.frame(&png)).await.unwrap();
+    // Network events and command replies travel separately inside the
+    // browser, so wait (bounded) for the page's events rather than assume
+    // they came before the screenshot's reply.
+    within(async {
+        while !timeline.events().iter().any(|e| {
+            e.stream == Stream::Network && e.body["phase"] == "response" && e.body["status"] == 200
+        }) || !timeline.events().iter().any(|e| e.stream == Stream::Log)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     within(recorder.stop()).await.unwrap();
 
     let events = timeline.events();
@@ -192,8 +207,54 @@ async fn a_real_page_load_records_its_network_and_console_output() {
     );
     assert_eq!(
         bodies(Stream::Log),
-        vec![json!({"level": "info", "text": "hello from the page", "source": "console"})]
+        vec![
+            json!({"level": "info", "text": "hello from the page", "source": "console", "method": "info"})
+        ]
     );
     assert_eq!(bodies(Stream::Frame).len(), 1);
     within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_cause_applies_only_to_events_received_after_it() {
+    let (tx, rx) = broadcast::channel(16);
+    let timeline = Arc::new(FakeTimeline::default());
+    let recorder = Recorder::start(rx, timeline.clone());
+    let log = |text: &str| {
+        event(
+            "log.entryAdded",
+            json!({"type": "javascript", "level": "error", "text": text, "source": {"realm": "r"}}),
+        )
+    };
+    tx.send(log("before")).unwrap();
+    recorder.set_cause(Some("a2".into())).await;
+    tx.send(log("after")).unwrap();
+    within(recorder.stop()).await.unwrap();
+    let causes: Vec<_> = timeline
+        .events()
+        .into_iter()
+        .map(|e| (e.body["text"].clone(), e.cause))
+        .collect();
+    assert_eq!(
+        causes,
+        vec![(json!("before"), None), (json!("after"), Some("a2".into()))]
+    );
+}
+
+#[tokio::test]
+async fn a_frame_comes_after_the_events_received_before_it() {
+    let (tx, rx) = broadcast::channel(16);
+    let timeline = Arc::new(FakeTimeline::default());
+    let recorder = Recorder::start(rx, timeline.clone());
+    for i in 0..10 {
+        tx.send(event(
+            "log.entryAdded",
+            json!({"type": "javascript", "level": "error", "text": i.to_string(), "source": {"realm": "r"}}),
+        ))
+        .unwrap();
+    }
+    let seq = within(recorder.frame(b"png")).await.unwrap();
+    within(recorder.stop()).await.unwrap();
+    assert_eq!(seq, 10);
+    assert_eq!(timeline.events().last().unwrap().stream, Stream::Frame);
 }
