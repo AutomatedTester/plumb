@@ -290,7 +290,11 @@ impl Cargo {
 
         let out = self.run(&nextest_args(packages, &config))?;
         match std::fs::read_to_string(&report) {
-            Ok(xml) => junit::parse(&xml),
+            Ok(xml) => {
+                let mut items = junit::parse(&xml)?;
+                items.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(items)
+            }
             Err(_) if !out.status.success() => {
                 let reason = first_error(&out.stderr);
                 Ok(targets
@@ -578,6 +582,24 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 ("core::tests::slow", ItemOutcome::Skipped),
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "needs cargo-nextest; run with --ignored where it is installed"]
+    fn nextest_runs_report_each_test() {
+        let t = workspace("assert_eq!(1, 2);");
+        let cargo = Cargo::new(t.path());
+        assert_eq!(cargo.runner(), TestRunner::Nextest);
+        let items = cargo.test(&["cargo:core".into()]).unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("core::tests::adds", ItemOutcome::Pass),
+                ("core::tests::other", ItemOutcome::Fail),
+            ]
+        );
+        assert!(items[1].reason.is_some());
     }
 
     #[test]
