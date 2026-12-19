@@ -72,13 +72,13 @@ for (const id of fixtureIds()) {
 test("the tree at an event shows each node by role and name", () => {
   const ax = view(open("checkout-pass", 8));
   const tree = one(ax, { role: "list", name: "Semantic tree" });
-  one(tree, { role: "listitem", name: 'button "Pay"', within: { role: "listitem", name: 'dialog "Payment" (modal)' } });
+  one(tree, { role: "listitem", name: 'button "Pay"', within: { role: "listitem", name: 'dialog "Payment"' } });
   one(ax, { role: "paragraph", name: "Tree version 2" });
 });
 
 test("tree nodes show their value", () => {
   const ax = view(open("checkout-pass", 10));
-  one(ax, { role: "listitem", name: 'textbox "Card number" = "4242 4242 4242 4242" (focusable, editable)' });
+  one(ax, { role: "listitem", name: 'textbox "Card number" = "4242 4242 4242 4242"' });
 });
 
 test("the frame at an event names the event it was recorded at", () => {

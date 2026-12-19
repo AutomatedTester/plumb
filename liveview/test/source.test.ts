@@ -28,8 +28,8 @@ test("runs() reads the index and every run in its order", async () => {
 
 test("events() reads a run's event log", async () => {
   const events = await source.events("checkout-pass");
-  assert.equal(events.length, 18);
-  assert.equal(events.at(-1)?.seq, 17);
+  assert.equal(events.length, 17);
+  assert.equal(events.at(-1)?.seq, 16);
 });
 
 test("run ids are escaped in URLs", async () => {

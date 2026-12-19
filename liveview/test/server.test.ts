@@ -1,6 +1,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer } from "../src/server.ts";
@@ -49,9 +50,28 @@ test("blobs take their media type from the event that names them", async () => {
   assert.match(blob.headers.get("content-type") ?? "", /image\/svg\+xml/);
 });
 
+/** GET a path exactly as written: fetch() would normalise away the dots. */
+function rawStatus(path: string): Promise<number> {
+  const { hostname, port } = new URL(server.url);
+  return new Promise((resolve, reject) => {
+    const req = request({ host: hostname, port, path, method: "GET" }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 test("nothing outside the two directories is served", async () => {
-  for (const path of ["timelines/../../package.json", "timelines/%2e%2e/%2e%2e/package.json", "../package.json", "missing.js"]) {
-    const res = await fetch(new URL(path, server.url).href.replace("/..", "/%2e%2e"));
-    assert.equal(res.status, 404, path);
+  for (const path of [
+    "/timelines/../../package.json",
+    "/timelines/%2e%2e/%2e%2e/package.json",
+    "/timelines/checkout-pass%2f..%2f..%2fpackage.json",
+    "/../package.json",
+    "/missing.js",
+    "/timelines/",
+  ]) {
+    assert.equal(await rawStatus(path), 404, path);
   }
 });

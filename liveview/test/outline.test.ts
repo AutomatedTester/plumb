@@ -37,6 +37,7 @@ test("implicit roles and names follow the HTML mappings", () => {
     "region:Details",
     "heading:Details",
     "button:one",
+    "paragraph:no label, no region",
     "img:Frame from event 4",
     "group:Streams",
     "checkbox:action",

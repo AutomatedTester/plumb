@@ -1,0 +1,273 @@
+// The live view as a pure function of its state. Every control has a role
+// and an accessible name, because Plumb tests this view by meaning.
+import { STREAMS, formatTime, frameAt, summary, treeAt, type Run, type SemanticNode, type TimelineEvent } from "./model.ts";
+import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
+
+export const TITLE = "Plumb live view";
+
+export interface State {
+  runs: Run[];
+  error?: string;
+  current?: { run: Run; events: TimelineEvent[] };
+  /** The selected event of the current run. */
+  seq?: number;
+  /** Streams the event list hides. */
+  hidden: Stream[];
+}
+
+export function initial(): State {
+  return { runs: [], hidden: [] };
+}
+
+/** The current run has loaded: show it, with its last event selected. */
+export function loaded(state: State, run: Run, events: TimelineEvent[]): State {
+  const next: State = { runs: state.runs, current: { run, events }, hidden: state.hidden };
+  const last = events.at(-1);
+  if (last) next.seq = last.seq;
+  return next;
+}
+
+export function update(state: State, msg: Msg): State {
+  switch (msg.type) {
+    case "event":
+      if (!state.current?.events.some((e) => e.seq === msg.seq)) return state;
+      return { ...state, seq: msg.seq };
+    case "stream": {
+      const hidden = state.hidden.includes(msg.stream)
+        ? state.hidden.filter((s) => s !== msg.stream)
+        : [...state.hidden, msg.stream];
+      return { ...state, hidden };
+    }
+    case "run":
+      // Loading a run is asynchronous; the app calls loaded() when it arrives.
+      return state;
+  }
+}
+
+export interface Selection {
+  run?: string;
+  event?: number;
+}
+
+/** Deep links: #run=<id>&event=<seq>. */
+export function parseHash(hash: string): Selection {
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  const out: Selection = {};
+  const run = params.get("run");
+  if (run) out.run = run;
+  const event = params.get("event");
+  if (run && event !== null && /^\d+$/.test(event)) out.event = Number(event);
+  return out;
+}
+
+export function formatHash(state: State): string {
+  if (!state.current) return "";
+  const params = new URLSearchParams({ run: state.current.run.id });
+  if (state.seq !== undefined) params.set("event", String(state.seq));
+  return `#${params.toString()}`;
+}
+
+const pressed = (on: boolean): string => (on ? "true" : "false");
+
+function runList(state: State): VNode {
+  return h(
+    "nav",
+    { "aria-label": "Runs", class: "runs" },
+    h("h2", {}, "Runs"),
+    h(
+      "ul",
+      {},
+      state.runs.map((run) =>
+        h(
+          "li",
+          {},
+          h(
+            "button",
+            { type: "button", "data-key": `run:${run.id}`, "aria-pressed": pressed(state.current?.run.id === run.id), onClick: { type: "run", id: run.id } },
+            run.id,
+          ),
+          " ",
+          h("span", { class: `badge ${run.outcome}`, "aria-hidden": "true" }, run.outcome),
+        ),
+      ),
+    ),
+  );
+}
+
+const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
+  tool_error: "Plumb itself failed during this run: this is neither a pass nor a fail.",
+  running: "This run has not finished.",
+};
+
+function runHeader(run: Run): ChildArg[] {
+  const note = OUTCOME_NOTES[run.outcome];
+  return [
+    h("h2", {}, `Run ${run.id}`),
+    h("p", { role: "status", "aria-label": `Outcome: ${run.outcome}`, class: `outcome ${run.outcome}` }, `Outcome: ${run.outcome}`),
+    note ? h("p", {}, note) : null,
+    h("p", {}, `Started ${run.started_at}`),
+    h("h3", { id: "nondeterminism-heading" }, "Declared nondeterminism"),
+    run.nondeterminism.length === 0
+      ? h("p", {}, "None: this run was fully controlled.")
+      : h("ul", { "aria-labelledby": "nondeterminism-heading" }, run.nondeterminism.map((n) => h("li", { "aria-label": n }, n))),
+  ];
+}
+
+function streamFilter(state: State): VNode {
+  return h(
+    "fieldset",
+    { class: "streams" },
+    h("legend", {}, "Streams"),
+    STREAMS.map((stream) =>
+      h(
+        "label",
+        {},
+        h("input", {
+          type: "checkbox",
+          "data-key": `stream:${stream}`,
+          checked: !state.hidden.includes(stream),
+          onClick: { type: "stream", stream },
+        }),
+        ` ${stream}`,
+      ),
+    ),
+  );
+}
+
+function eventTable(state: State, events: TimelineEvent[]): VNode {
+  const shown = events.filter((e) => !state.hidden.includes(e.stream));
+  return h(
+    "table",
+    { "aria-label": "Events", class: "events" },
+    h("thead", {}, h("tr", {}, h("th", {}, "Event"), h("th", {}, "Time"), h("th", {}, "Stream"), h("th", {}, "Summary"))),
+    h(
+      "tbody",
+      {},
+      shown.map((event) =>
+        h(
+          "tr",
+          { class: event.seq === state.seq ? "selected" : undefined },
+          h(
+            "td",
+            {},
+            h(
+              "button",
+              { type: "button", "data-key": `event:${event.seq}`, "aria-pressed": pressed(event.seq === state.seq), onClick: { type: "event", seq: event.seq } },
+              `Event ${event.seq}`,
+            ),
+          ),
+          h("td", {}, formatTime(event.t)),
+          h("td", {}, event.stream),
+          h("td", {}, summary(event)),
+        ),
+      ),
+    ),
+  );
+}
+
+/** A node's identity, which is also its list item's accessible name: role,
+ * name and value. States are a description, so locators stay short. */
+function describeNode(node: SemanticNode): string {
+  const value = node.value === undefined || node.value === "" ? "" : ` = ${JSON.stringify(node.value)}`;
+  return `${node.role} ${JSON.stringify(node.name)}${value}`;
+}
+
+function treeItem(node: SemanticNode): VNode {
+  const label = describeNode(node);
+  const statesId = `node-states-${node.id}`;
+  return h(
+    "li",
+    { "aria-label": label, "aria-describedby": node.states.length > 0 ? statesId : undefined },
+    h("span", { class: "node" }, label),
+    node.states.length > 0 ? [" ", h("span", { id: statesId, class: "states" }, `(${node.states.join(", ")})`)] : null,
+    node.children.length > 0 ? h("ul", {}, node.children.map(treeItem)) : null,
+  );
+}
+
+function eventDetail(events: TimelineEvent[], seq: number, blobUrl: (hash: string) => string): VNode | null {
+  const event = events.find((e) => e.seq === seq);
+  if (!event) return null;
+  const tree = treeAt(events, seq);
+  const frame = frameAt(events, seq);
+  const blob = frame?.body["blob"];
+  return h(
+    "section",
+    { "aria-labelledby": "event-heading", class: "detail" },
+    h("h3", { id: "event-heading" }, `Event ${seq}`),
+    h("p", {}, `${event.stream} at ${formatTime(event.t)}${event.cause ? `, caused by ${event.cause}` : ""}: ${summary(event)}`),
+    h("h4", {}, "Semantic tree"),
+    tree
+      ? [h("p", {}, `Tree version ${tree.version}`), h("ul", { "aria-label": "Semantic tree", class: "tree" }, treeItem(tree.root))]
+      : h("p", {}, "No tree recorded yet."),
+    h("h4", {}, "Frame"),
+    frame && typeof blob === "string"
+      ? h("img", { src: blobUrl(blob), alt: `Frame from event ${frame.seq}`, class: "frame" })
+      : h("p", {}, "No frame recorded yet."),
+    h("h4", {}, "Body"),
+    h("pre", { class: "body" }, JSON.stringify(event.body, null, 2)),
+  );
+}
+
+function networkLog(events: TimelineEvent[]): VNode {
+  const exchanges = events.filter((e) => e.stream === "network");
+  return h(
+    "section",
+    { "aria-labelledby": "network-heading", class: "network" },
+    h("h3", { id: "network-heading" }, "Network"),
+    exchanges.length === 0
+      ? h("p", {}, "No network exchanges recorded.")
+      : h(
+          "table",
+          { "aria-label": "Network log" },
+          h(
+            "thead",
+            {},
+            h("tr", {}, h("th", {}, "Event"), h("th", {}, "Method"), h("th", {}, "URL"), h("th", {}, "Status"), h("th", {}, "Duration")),
+          ),
+          h(
+            "tbody",
+            {},
+            exchanges.map((e) => {
+              const status = Number(e.body["status"]);
+              return h(
+                "tr",
+                { class: status >= 400 ? "failed" : undefined },
+                h("td", {}, `Event ${e.seq}`),
+                h("td", {}, String(e.body["method"])),
+                h("td", {}, String(e.body["url"])),
+                h("td", {}, String(status)),
+                h("td", {}, `${String(e.body["duration_ms"])} ms`),
+              );
+            }),
+          ),
+        ),
+  );
+}
+
+export function render(state: State, blobUrl: (hash: string) => string): VNode {
+  const current = state.current;
+  return h(
+    "div",
+    { class: "app" },
+    h("header", {}, h("h1", {}, TITLE)),
+    state.error ? h("p", { role: "alert", "aria-label": state.error, class: "error" }, state.error) : null,
+    h(
+      "div",
+      { class: "layout" },
+      runList(state),
+      h(
+        "main",
+        {},
+        current
+          ? [
+              ...runHeader(current.run),
+              streamFilter(state),
+              eventTable(state, current.events),
+              state.seq === undefined ? h("p", {}, "This run has no events yet.") : eventDetail(current.events, state.seq, blobUrl),
+              networkLog(current.events),
+            ]
+          : h("p", {}, "Choose a run to see its timeline."),
+      ),
+    ),
+  );
+}
