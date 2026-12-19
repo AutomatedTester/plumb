@@ -50,14 +50,14 @@ impl BlobStore {
     pub fn put(&self, bytes: &[u8]) -> ToolResult<Hash> {
         let hash = Hash::of(bytes);
         let path = self.path(&hash)?;
-        if path.exists() {
+        // Trust a stored blob only if its size is right: a power loss
+        // between rename and writeback can leave an empty file behind.
+        if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
             return Ok(hash);
         }
-        // Write beside the target and rename, so a reader never sees a
-        // partial blob and concurrent writers of the same bytes agree.
-        let tmp = tempfile_in(&self.root)?;
-        fs::write(&tmp, bytes).map_err(internal("write blob"))?;
-        fs::rename(&tmp, &path).map_err(internal("store blob"))?;
+        // Write beside the target, sync, and rename, so a reader never sees
+        // a partial blob and concurrent writers of the same bytes agree.
+        write_atomic(&self.root, &path, bytes, "store blob")?;
         Ok(hash)
     }
 
@@ -84,13 +84,35 @@ impl BlobStore {
     }
 }
 
-/// A fresh path for a temporary file in `dir`, unique within this process
-/// and across processes.
-pub(crate) fn tempfile_in(dir: &std::path::Path) -> ToolResult<PathBuf> {
+/// Writes `bytes` to `path` through a synced temporary file in `dir` and a
+/// rename, so `path` holds the old contents or all of the new.
+pub(crate) fn write_atomic(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+    doing: &'static str,
+) -> ToolResult<()> {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join("tmp");
-    fs::create_dir_all(&tmp).map_err(internal("create tmp"))?;
-    Ok(tmp.join(format!("{}-{n}", std::process::id())))
+    let tmp_dir = dir.join("tmp");
+    fs::create_dir_all(&tmp_dir).map_err(internal(doing))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = tmp_dir.join(format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(internal(doing))
 }

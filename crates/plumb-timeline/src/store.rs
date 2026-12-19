@@ -15,7 +15,8 @@ use plumb_protocol::{
 use serde_json::Value;
 
 use crate::{
-    tree::Replay, BlobStore, Hash, Query, TimelineReader, TimelineWriter, Tree, TreeChanges,
+    blob::write_atomic, tree::Replay, BlobStore, Hash, Query, TimelineReader, TimelineWriter, Tree,
+    TreeChanges,
 };
 
 /// The run clock: nanoseconds since the run started.
@@ -108,13 +109,13 @@ impl Store {
     /// Starts a new run. Fails if a run with this id exists.
     pub fn create_run(&self, id: &str, options: RunOptions) -> ToolResult<RunWriter> {
         let dir = self.run_dir(id)?;
+        if let Some(dep) = &options.dep_hash {
+            dep.hex()?;
+        }
         fs::create_dir(&dir).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => ToolError::Internal(format!("run {id} already exists")),
             _ => ToolError::Internal(format!("create run {id}: {e}")),
         })?;
-        if let Some(dep) = &options.dep_hash {
-            dep.hex()?;
-        }
         let (clock, nondeterminism): (Box<dyn Clock>, _) = match options.clock {
             Some(clock) => (clock, vec![]),
             None => (Box::<WallClock>::default(), vec!["wall-clock".to_string()]),
@@ -126,12 +127,13 @@ impl Store {
             nondeterminism,
             dep_hash: options.dep_hash.map(|h| h.0),
         };
-        write_run(&dir, &run)?;
+        // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()
             .create_new(true)
             .append(true)
             .open(dir.join(EVENTS))
             .map_err(internal("create event log"))?;
+        write_run(&dir, &run)?;
         Ok(RunWriter {
             run: id.to_string(),
             dir,
@@ -141,6 +143,7 @@ impl Store {
                 log,
                 next_seq: 0,
                 last_t: 0,
+                broken: false,
                 run,
             }),
         })
@@ -156,7 +159,8 @@ impl Store {
         serde_json::from_slice(&bytes).map_err(internal("parse run record"))
     }
 
-    /// Every run in the store, ordered by id.
+    /// Every readable run in the store, ordered by id. A run whose record
+    /// cannot be read is left out; [`Store::run_info`] reports why.
     pub fn runs(&self) -> ToolResult<Vec<Run>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(self.root.join("runs")).map_err(internal("list runs"))? {
@@ -168,7 +172,7 @@ impl Store {
             }
         }
         ids.sort();
-        ids.iter().map(|id| self.run_info(id)).collect()
+        Ok(ids.iter().filter_map(|id| self.run_info(id).ok()).collect())
     }
 
     /// Reads a run's whole log. A trailing line without its newline is a
@@ -288,10 +292,8 @@ const EVENTS: &str = "events.jsonl";
 
 /// Replaces the run record atomically, so readers see the old or the new.
 fn write_run(dir: &Path, run: &Run) -> ToolResult<()> {
-    let tmp = dir.join("run.json.tmp");
     let bytes = serde_json::to_vec(run).map_err(internal("encode run record"))?;
-    fs::write(&tmp, bytes).map_err(internal("write run record"))?;
-    fs::rename(&tmp, dir.join(RUN)).map_err(internal("write run record"))
+    write_atomic(dir, &dir.join(RUN), &bytes, "write run record")
 }
 
 /// Appends to one run.
@@ -307,6 +309,9 @@ struct WriterState {
     log: File,
     next_seq: u64,
     last_t: u64,
+    /// A failed append could not be rolled back; the log is not safe to
+    /// extend.
+    broken: bool,
     run: Run,
 }
 
@@ -322,6 +327,12 @@ impl RunWriter {
             .state
             .lock()
             .map_err(|_| ToolError::Internal("timeline writer poisoned".into()))?;
+        if state.broken {
+            return Err(ToolError::Internal(format!(
+                "run {} lost an append it could not roll back",
+                self.run
+            )));
+        }
         if state.run.outcome != RunOutcome::Running {
             return Err(ToolError::Internal(format!("run {} is finished", self.run)));
         }
@@ -354,6 +365,20 @@ impl RunWriter {
             return Err(ToolError::Internal(format!("no blob {}", hash.0)));
         }
         Ok(())
+    }
+}
+
+/// A run whose writer goes away unfinished did not reach a verdict: it
+/// closes as a tool error rather than staying `running` forever.
+impl Drop for RunWriter {
+    fn drop(&mut self) {
+        let running = self
+            .state
+            .get_mut()
+            .is_ok_and(|s| s.run.outcome == RunOutcome::Running && !s.broken);
+        if running {
+            let _ = self.finish(RunOutcome::ToolError);
+        }
     }
 }
 

@@ -62,8 +62,10 @@ fn apply_one(root: &mut Node, op: &TreeOp) -> ToolResult<()> {
             collect_ids(root, &mut existing);
             let mut added = vec![];
             collect_ids_vec(node, &mut added);
-            if let Some(dup) = added.iter().find(|id| existing.contains(*id)) {
-                return Err(bad(format!("add of {dup}, which already exists")));
+            for id in added {
+                if !existing.insert(id) {
+                    return Err(bad(format!("add of {id}, which already exists")));
+                }
             }
             let p =
                 find_mut(root, parent).ok_or_else(|| bad(format!("add under missing {parent}")))?;
@@ -117,6 +119,14 @@ fn collect_ids<'a>(n: &'a Node, out: &mut HashSet<&'a str>) {
     }
 }
 
+/// The first id that appears twice in the tree, if any.
+fn duplicate_id(n: &Node) -> Option<&str> {
+    let mut ids = vec![];
+    collect_ids_vec(n, &mut ids);
+    let mut seen = HashSet::new();
+    ids.into_iter().find(|id| !seen.insert(*id))
+}
+
 fn collect_ids_vec<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
     out.push(&n.id);
     for c in &n.children {
@@ -140,9 +150,14 @@ fn remove(n: &mut Node, id: &str) -> Option<Node> {
 }
 
 /// Ops that turn `from` into `to`, or `None` when ops cannot say it: the
-/// roots differ, or the root lost its value or changed owner.
+/// roots differ, the root lost its value or changed owner, or either tree
+/// repeats an id.
 pub fn diff(from: &Tree, to: &Tree) -> Option<TreeDiff> {
-    if from.root.id != to.root.id || needs_replace(&from.root, &to.root) {
+    if from.root.id != to.root.id
+        || needs_replace(&from.root, &to.root)
+        || duplicate_id(&from.root).is_some()
+        || duplicate_id(&to.root).is_some()
+    {
         return None;
     }
     let mut parents = HashMap::new();
@@ -164,7 +179,9 @@ pub fn diff(from: &Tree, to: &Tree) -> Option<TreeDiff> {
     // Now every node left sits under its final parent; put children in
     // order, adding what is missing and changing what differs.
     sync(&mut work, &to.root, &mut ops);
-    debug_assert_eq!(work, to.root);
+    if work != to.root {
+        return None;
+    }
 
     Some(TreeDiff {
         from_version: from.version,
@@ -207,8 +224,9 @@ fn sync(work: &mut Node, to: &Node, ops: &mut Vec<TreeOp>) {
             id: to.id.clone(),
             fields,
         };
-        apply_one(work, &op).expect("change of a node that is there");
-        ops.push(op);
+        if apply_one(work, &op).is_ok() {
+            ops.push(op);
+        }
     }
     for (i, c) in to.children.iter().enumerate() {
         match work.children.iter().position(|w| w.id == c.id) {
@@ -220,7 +238,8 @@ fn sync(work: &mut Node, to: &Node, ops: &mut Vec<TreeOp>) {
                     work.children.retain(|w| w.id != c.id);
                     ops.push(TreeOp::Remove { id: c.id.clone() });
                 }
-                work.children.insert(i, c.clone());
+                let at = i.min(work.children.len());
+                work.children.insert(at, c.clone());
                 ops.push(TreeOp::Add {
                     parent: to.id.clone(),
                     index: i as u64,
@@ -291,6 +310,9 @@ impl Replay {
                 version: Some(version),
                 diff: None,
             } => {
+                if let Some(id) = duplicate_id(&root) {
+                    return Err(err(format!("snapshot repeats node id {id}")));
+                }
                 self.tree = Some(Tree { version, root });
             }
             TreeBody {
