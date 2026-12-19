@@ -8,13 +8,15 @@ use std::{
 };
 
 use plumb_protocol::{
-    protocol::{HistoryPredicate, TimelineQueryResult},
+    protocol::{HistoryPredicate, TimelineQueryResult, TreeDiff},
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use serde_json::Value;
 
-use crate::{BlobStore, Hash, Query, TimelineReader, TimelineWriter, Tree, TreeChanges};
+use crate::{
+    tree::Replay, BlobStore, Hash, Query, TimelineReader, TimelineWriter, Tree, TreeChanges,
+};
 
 /// The run clock: nanoseconds since the run started.
 pub trait Clock: Send + Sync {
@@ -222,19 +224,56 @@ impl Store {
     /// The tree as it stood once event `seq` had happened: every tree
     /// event up to and including it, replayed. `None` before the first
     /// snapshot.
-    pub fn tree_at(&self, _run: &str, _seq: u64) -> ToolResult<Option<Tree>> {
-        Err(ToolError::NotImplemented("timeline tree"))
+    pub fn tree_at(&self, run: &str, seq: u64) -> ToolResult<Option<Tree>> {
+        let events = self.read_log(run)?;
+        let mut replay = Replay::default();
+        for e in upto(&events, run, seq)? {
+            replay.feed(e, &|h| self.blobs.get(h))?;
+        }
+        Ok(replay.tree)
     }
 
     /// What changed in the tree from event `from_seq` to event `to_seq`.
-    pub fn tree_changes(
-        &self,
-        _run: &str,
-        _from_seq: u64,
-        _to_seq: u64,
-    ) -> ToolResult<TreeChanges> {
-        Err(ToolError::NotImplemented("timeline tree"))
+    pub fn tree_changes(&self, run: &str, from_seq: u64, to_seq: u64) -> ToolResult<TreeChanges> {
+        if from_seq > to_seq {
+            return Err(ToolError::Internal(format!(
+                "changes run forwards: {from_seq} is after {to_seq}"
+            )));
+        }
+        let events = self.read_log(run)?;
+        let all = upto(&events, run, to_seq)?;
+        let resolve = |h: &Hash| self.blobs.get(h);
+        let mut replay = Replay::default();
+        let split = all.len() - (to_seq - from_seq) as usize;
+        for e in &all[..split] {
+            replay.feed(e, &resolve)?;
+        }
+        let before = replay.tree.clone();
+        for e in &all[split..] {
+            replay.feed(e, &resolve)?;
+        }
+        Ok(match (before, replay.tree) {
+            (Some(from), Some(to)) => match crate::tree::diff(&from, &to) {
+                Some(d) => TreeChanges::Diff(d),
+                None => TreeChanges::Replaced(to),
+            },
+            (None, Some(to)) => TreeChanges::Replaced(to),
+            (_, None) => TreeChanges::Diff(TreeDiff {
+                from_version: 0,
+                to_version: 0,
+                ops: vec![],
+            }),
+        })
     }
+}
+
+/// The events up to and including `seq`, which must exist.
+fn upto<'a>(events: &'a [Event], run: &str, seq: u64) -> ToolResult<&'a [Event]> {
+    usize::try_from(seq)
+        .ok()
+        .filter(|&i| i < events.len())
+        .map(|i| &events[..=i])
+        .ok_or_else(|| ToolError::Internal(format!("run {run} has no event {seq}")))
 }
 
 fn matches(q: &Query, e: &Event) -> bool {
