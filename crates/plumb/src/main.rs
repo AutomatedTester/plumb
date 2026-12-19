@@ -1,12 +1,32 @@
 //! The `plumb` command. Every subcommand is a client of the daemon's
 //! protocol; this binary also contains the daemon itself.
+//!
+//! Exit codes: 0 pass, 1 fail, 2 the request was wrong (bad arguments, an
+//! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
+
+mod client;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use client::{Client, Failure};
+use plumb_daemon::{engine::Unwired, Daemon};
+use plumb_protocol::{
+    protocol::{ItemOutcome, Method, Outcome, RunResult, TimelineQueryResult},
+    timeline::Stream,
+};
+use serde_json::{json, Value};
+
+const FAIL: u8 = 1;
+const TOOL_ERROR: u8 = 3;
 
 #[derive(Parser)]
-#[command(name = "plumb", version, about = "Build and test web and mobile apps")]
+#[command(
+    name = "plumb",
+    version,
+    about = "Build and test web and mobile apps",
+    after_help = "Exit codes: 0 pass, 1 fail, 2 bad request, 3 tool error (Plumb itself failed)."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -14,6 +34,54 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start the daemon and serve the protocol until stopped.
+    Up {
+        /// Address to listen on. Port 0 picks a free port.
+        #[arg(long, default_value = "127.0.0.1:7777")]
+        listen: SocketAddr,
+    },
+    /// Build targets with each project's own compiler.
+    Build {
+        /// Target ids, such as cargo:plumb. Empty means every target.
+        targets: Vec<String>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Run tests.
+    Test {
+        /// Run only tests whose dependency hash changed.
+        #[arg(long)]
+        affected: bool,
+        /// Run only tests whose name contains this text.
+        #[arg(long)]
+        filter: Option<String>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Build everything, then test everything. Stops if the build fails.
+    Ci {
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Print a run's timeline events, one JSON object per line.
+    Query {
+        /// The run id, as build, test or session.new reported it.
+        run: String,
+        /// Only these streams (action, tree, network, log, clock, frame).
+        #[arg(long = "stream", value_parser = parse_stream)]
+        streams: Vec<Stream>,
+        /// First sequence number to print.
+        #[arg(long)]
+        from: Option<u64>,
+        /// Last sequence number to print.
+        #[arg(long)]
+        to: Option<u64>,
+        /// Byte budget for each page the daemon sends.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
     /// Serve canned, schema-valid protocol replies for building clients.
     MockServer {
         /// Address to listen on. Port 0 picks a free port.
@@ -22,27 +90,231 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+struct DaemonArg {
+    /// The daemon to talk to, such as ws://127.0.0.1:7777. Without it, the
+    /// command runs its own daemon for as long as it runs.
+    #[arg(long, value_name = "URL")]
+    daemon: Option<String>,
+}
+
+fn parse_stream(s: &str) -> Result<Stream, String> {
+    serde_json::from_value(Value::from(s)).map_err(|_| format!("no stream named {s:?}"))
+}
+
+/// The engine behind `plumb up` and the built-in daemon. Workstreams are
+/// wired in here as they land; until then every call is not_implemented.
+fn engine() -> Unwired {
+    Unwired
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    match Cli::parse().command {
+    let code = match Cli::parse().command {
+        Command::Up { listen } => {
+            serve(listen, "plumb daemon", Arc::new(Daemon::new(engine()))).await
+        }
         Command::MockServer { listen } => {
-            let listener = match tokio::net::TcpListener::bind(listen).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("plumb: cannot listen on {listen}: {e}");
-                    return ExitCode::FAILURE;
-                }
+            serve(
+                listen,
+                "plumb mock server",
+                Arc::new(plumb_daemon::mock::Mock),
+            )
+            .await
+        }
+        Command::Build { targets, daemon } => {
+            let params = if targets.is_empty() {
+                json!({})
+            } else {
+                json!({ "targets": targets })
             };
-            let addr = listener
-                .local_addr()
-                .expect("bound listener has an address");
-            println!("plumb mock server listening on ws://{addr}");
-            if let Err(e) = plumb_daemon::serve(listener, Arc::new(plumb_daemon::mock::Mock)).await
-            {
-                eprintln!("plumb: mock server stopped: {e}");
-                return ExitCode::FAILURE;
+            client_run(daemon, |mut c| async move {
+                run(&mut c, "build", Method::BuildRun, params).await
+            })
+            .await
+        }
+        Command::Test {
+            affected,
+            filter,
+            daemon,
+        } => {
+            let mut params = json!({"selection": if affected { "affected" } else { "all" }});
+            if let Some(f) = filter {
+                params["filter"] = json!(f);
             }
-            ExitCode::SUCCESS
+            client_run(daemon, |mut c| async move {
+                run(&mut c, "test", Method::TestRun, params).await
+            })
+            .await
+        }
+        Command::Ci { daemon } => {
+            client_run(daemon, |mut c| async move {
+                let built = run(&mut c, "build", Method::BuildRun, json!({})).await?;
+                if built != 0 {
+                    return Ok(built);
+                }
+                run(&mut c, "test", Method::TestRun, json!({"selection": "all"})).await
+            })
+            .await
+        }
+        Command::Query {
+            run,
+            streams,
+            from,
+            to,
+            max_bytes,
+            daemon,
+        } => {
+            let mut params = json!({ "run": run });
+            if !streams.is_empty() {
+                params["streams"] = json!(streams);
+            }
+            if let Some(to) = to {
+                params["to_seq"] = json!(to);
+            }
+            if let Some(m) = max_bytes {
+                params["max_bytes"] = json!(m);
+            }
+            client_run(
+                daemon,
+                |mut c| async move { query(&mut c, params, from).await },
+            )
+            .await
+        }
+    };
+    ExitCode::from(code)
+}
+
+async fn serve(listen: SocketAddr, what: &str, dispatch: Arc<dyn plumb_daemon::Dispatch>) -> u8 {
+    let listener = match tokio::net::TcpListener::bind(listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("plumb: cannot listen on {listen}: {e}");
+            return TOOL_ERROR;
+        }
+    };
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has an address");
+    println!("{what} listening on ws://{addr}");
+    match plumb_daemon::serve(listener, dispatch).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("plumb: {what} stopped: {e}");
+            TOOL_ERROR
+        }
+    }
+}
+
+/// Connects to `--daemon`, or to a daemon started in this process, and runs
+/// `body` against it.
+async fn client_run<F, Fut>(daemon: DaemonArg, body: F) -> u8
+where
+    F: FnOnce(Client) -> Fut,
+    Fut: std::future::Future<Output = Result<u8, Failure>>,
+{
+    let url = match daemon.daemon {
+        Some(url) => url,
+        None => match in_process().await {
+            Ok(url) => url,
+            Err(e) => {
+                eprintln!("plumb: cannot start a daemon: {e}");
+                return TOOL_ERROR;
+            }
+        },
+    };
+    let result = match Client::connect(&url).await {
+        Ok(client) => body(client).await,
+        Err(e) => Err(e),
+    };
+    result.unwrap_or_else(|failure| {
+        eprintln!("{}", failure.report());
+        failure.exit_code()
+    })
+}
+
+/// Starts a daemon on a free local port for the life of this process.
+async fn in_process() -> std::io::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(plumb_daemon::serve(
+        listener,
+        Arc::new(Daemon::new(engine())),
+    ));
+    Ok(format!("ws://{addr}"))
+}
+
+/// Calls a run method, prints each item and a summary, and returns the exit
+/// code for the run's outcome.
+async fn run(
+    client: &mut Client,
+    label: &str,
+    method: Method,
+    params: Value,
+) -> Result<u8, Failure> {
+    let value = client.call(method, params).await?;
+    let result: RunResult = serde_json::from_value(value).map_err(|e| {
+        Failure::Transport(format!("daemon sent an unreadable {label} result: {e}"))
+    })?;
+
+    let mut counts = [0usize; 4];
+    for item in &result.items {
+        let (index, word) = match item.outcome {
+            ItemOutcome::Pass => (0, "pass"),
+            ItemOutcome::Fail => (1, "fail"),
+            ItemOutcome::ToolError => (2, "tool_error"),
+            ItemOutcome::Skipped => (3, "skipped"),
+        };
+        counts[index] += 1;
+        match &item.reason {
+            Some(reason) => println!("{word:<10} {}: {reason}", item.name),
+            None => println!("{word:<10} {}", item.name),
+        }
+    }
+    let parts: Vec<String> = ["passed", "failed", "tool errors", "skipped"]
+        .iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .map(|(word, n)| format!("{n} {word}"))
+        .collect();
+    let detail = if parts.is_empty() {
+        "no items".to_string()
+    } else {
+        parts.join(", ")
+    };
+    let (word, code) = match result.outcome {
+        Outcome::Pass => ("pass", 0),
+        Outcome::Fail => ("fail", FAIL),
+        Outcome::ToolError => ("tool_error", TOOL_ERROR),
+    };
+    println!("{label} {}: {word} ({detail})", result.run);
+    Ok(code)
+}
+
+/// Prints every event of a query, following `next_seq` page by page.
+async fn query(client: &mut Client, mut params: Value, from: Option<u64>) -> Result<u8, Failure> {
+    let mut from = from;
+    loop {
+        if let Some(f) = from {
+            params["from_seq"] = json!(f);
+        }
+        let value = client.call(Method::TimelineQuery, params.clone()).await?;
+        let page: TimelineQueryResult = serde_json::from_value(value)
+            .map_err(|e| Failure::Transport(format!("daemon sent an unreadable page: {e}")))?;
+        for event in &page.events {
+            println!(
+                "{}",
+                serde_json::to_string(event).expect("events always serialize")
+            );
+        }
+        match page.next_seq {
+            Some(next) if from.map_or(true, |f| next > f) => from = Some(next),
+            Some(next) => {
+                return Err(Failure::Transport(format!(
+                    "daemon paged backwards to seq {next}"
+                )))
+            }
+            None => return Ok(0),
         }
     }
 }
