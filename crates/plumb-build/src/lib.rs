@@ -8,6 +8,7 @@ pub mod cargo;
 pub mod files;
 pub mod graph;
 pub mod junit;
+pub mod npm;
 
 use std::path::PathBuf;
 
