@@ -5,6 +5,7 @@
 //! [`Unimplemented`] answers every call with a tool error.
 
 pub mod bidi;
+pub mod chromium;
 
 use async_trait::async_trait;
 use plumb_protocol::{
