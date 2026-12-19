@@ -1,0 +1,185 @@
+//! Every example under `spec/examples` must validate against its schema
+//! definition and survive a round trip through the Rust types unchanged.
+//! Every example under `spec/examples/invalid` must be rejected.
+
+use std::path::{Path, PathBuf};
+
+use plumb_protocol::{
+    protocol::{
+        ActPerformResult, AssertHistoryParams, Locator, Node, ProbeCommand, ProbeMessage, Request,
+        Response, RunResult, TreeDiff, TreeGetResult,
+    },
+    timeline::{Event, Run},
+};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
+
+fn spec_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec")
+}
+
+fn read_json(path: &Path) -> Value {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Serves the two spec files from disk so cross-file `$ref`s resolve offline.
+struct SpecFiles;
+
+impl jsonschema::Retrieve for SpecFiles {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let file = uri
+            .as_str()
+            .strip_prefix("https://plumb.dev/spec/")
+            .ok_or_else(|| format!("unknown schema {}", uri.as_str()))?;
+        Ok(read_json(&spec_dir().join(file)))
+    }
+}
+
+fn validator(schema: &str, def: &str) -> jsonschema::Validator {
+    let root = serde_json::json!({
+        "$ref": format!("https://plumb.dev/spec/{schema}.schema.json#/$defs/{def}")
+    });
+    jsonschema::options()
+        .with_retriever(SpecFiles)
+        .build(&root)
+        .unwrap_or_else(|e| panic!("cannot build validator for {schema}#{def}: {e}"))
+}
+
+fn roundtrip_as<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
+    let typed: T = serde_json::from_value(value.clone()).expect("deserialize into Rust type");
+    serde_json::to_value(typed).expect("serialize back to JSON")
+}
+
+fn roundtrip(def: &str, value: &Value) -> Value {
+    match def {
+        "Request" => roundtrip_as::<Request>(value),
+        "Response" => roundtrip_as::<Response>(value),
+        "Locator" => roundtrip_as::<Locator>(value),
+        "Node" => roundtrip_as::<Node>(value),
+        "TreeDiff" => roundtrip_as::<TreeDiff>(value),
+        "ProbeMessage" => roundtrip_as::<ProbeMessage>(value),
+        "ProbeCommand" => roundtrip_as::<ProbeCommand>(value),
+        "ActPerformResult" => roundtrip_as::<ActPerformResult>(value),
+        "TreeGetResult" => roundtrip_as::<TreeGetResult>(value),
+        "AssertHistoryParams" => roundtrip_as::<AssertHistoryParams>(value),
+        "RunResult" => roundtrip_as::<RunResult>(value),
+        "Event" => roundtrip_as::<Event>(value),
+        "Run" => roundtrip_as::<Run>(value),
+        other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
+    }
+}
+
+/// JSON does not distinguish 300 from 300.0, so neither does the comparison.
+fn numbers_as_f64(value: Value) -> Value {
+    match value {
+        Value::Number(n) => serde_json::json!(n.as_f64().expect("finite number")),
+        Value::Array(items) => Value::Array(items.into_iter().map(numbers_as_f64).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, numbers_as_f64(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn examples(dir: &Path) -> Vec<(String, Value, PathBuf)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .map(|p| {
+            let file = p.file_name().unwrap().to_string_lossy().to_string();
+            (file, read_json(&p), p)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(!out.is_empty(), "no examples in {}", dir.display());
+    out
+}
+
+fn check_valid(schema: &str) {
+    for (file, value, _) in examples(&spec_dir().join("examples").join(schema)) {
+        let def = file.split('.').next().unwrap();
+        let v = validator(schema, def);
+        let errors: Vec<String> = v.iter_errors(&value).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{schema}/{file} is invalid: {errors:#?}");
+        assert_eq!(
+            numbers_as_f64(roundtrip(def, &value)),
+            numbers_as_f64(value),
+            "{schema}/{file} changed in a round trip"
+        );
+    }
+}
+
+#[test]
+fn protocol_examples_are_valid_and_round_trip() {
+    check_valid("protocol");
+}
+
+#[test]
+fn timeline_examples_are_valid_and_round_trip() {
+    check_valid("timeline");
+}
+
+#[test]
+fn invalid_examples_are_rejected() {
+    for (file, value, _) in examples(&spec_dir().join("examples/invalid")) {
+        let mut parts = file.split('.');
+        let (schema, def) = (parts.next().unwrap(), parts.next().unwrap());
+        assert!(
+            !validator(schema, def).is_valid(&value),
+            "invalid/{file} should be rejected by {schema}#{def}"
+        );
+    }
+}
+
+#[test]
+fn every_schema_method_has_a_rust_method_and_back() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let in_schema: Vec<&str> = schema["$defs"]["Method"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    let in_rust: Vec<&str> = plumb_protocol::protocol::Method::ALL
+        .iter()
+        .map(|m| m.as_str())
+        .collect();
+    assert_eq!(in_schema, in_rust);
+    for m in plumb_protocol::protocol::Method::ALL {
+        assert_eq!(serde_json::to_value(m).unwrap(), Value::from(m.as_str()));
+    }
+}
+
+#[test]
+fn error_kinds_match_the_schema_and_codes_are_unique() {
+    use plumb_protocol::protocol::ErrorKind;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let kinds = schema["$defs"]["ErrorKind"]["enum"].as_array().unwrap();
+    let mut codes = std::collections::HashSet::new();
+    for kind in kinds {
+        let k: ErrorKind =
+            serde_json::from_value(kind.clone()).expect("schema kind has a Rust variant");
+        assert!(codes.insert(k.code()), "duplicate code for {kind}");
+    }
+}
+
+#[test]
+fn every_method_points_at_definitions_that_exist() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    for m in plumb_protocol::protocol::Method::ALL {
+        for def in [m.params_def(), m.result_def()].into_iter().flatten() {
+            assert!(
+                schema["$defs"].get(def).is_some(),
+                "{} names missing $defs/{def}",
+                m.as_str()
+            );
+        }
+    }
+}

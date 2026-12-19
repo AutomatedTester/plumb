@@ -1,0 +1,582 @@
+//! JSON-RPC messages, the semantic tree and the probe channel.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::timeline::{Event, Stream};
+
+/// The protocol's version marker, always `"2.0"`.
+pub const JSONRPC: &str = "2.0";
+
+/// Every method the daemon answers. Adding one means adding it to
+/// `spec/protocol.schema.json` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Method {
+    #[serde(rename = "session.new")]
+    SessionNew,
+    #[serde(rename = "session.end")]
+    SessionEnd,
+    #[serde(rename = "app.open")]
+    AppOpen,
+    #[serde(rename = "act.perform")]
+    ActPerform,
+    #[serde(rename = "tree.get")]
+    TreeGet,
+    #[serde(rename = "assert.state")]
+    AssertState,
+    #[serde(rename = "assert.history")]
+    AssertHistory,
+    #[serde(rename = "timeline.query")]
+    TimelineQuery,
+    #[serde(rename = "build.run")]
+    BuildRun,
+    #[serde(rename = "test.run")]
+    TestRun,
+}
+
+impl Method {
+    pub const ALL: [Method; 10] = [
+        Method::SessionNew,
+        Method::SessionEnd,
+        Method::AppOpen,
+        Method::ActPerform,
+        Method::TreeGet,
+        Method::AssertState,
+        Method::AssertHistory,
+        Method::TimelineQuery,
+        Method::BuildRun,
+        Method::TestRun,
+    ];
+
+    /// The `$defs` entry in `protocol.schema.json` that describes this
+    /// method's params, if it takes any.
+    pub fn params_def(self) -> Option<&'static str> {
+        match self {
+            Method::SessionNew => Some("SessionNewParams"),
+            Method::SessionEnd => Some("SessionRef"),
+            Method::AppOpen => Some("AppOpenParams"),
+            Method::ActPerform => Some("ActPerformParams"),
+            Method::TreeGet => Some("TreeGetParams"),
+            Method::AssertState => Some("AssertStateParams"),
+            Method::AssertHistory => Some("AssertHistoryParams"),
+            Method::TimelineQuery => Some("TimelineQueryParams"),
+            Method::BuildRun => Some("BuildRunParams"),
+            Method::TestRun => Some("TestRunParams"),
+        }
+    }
+
+    /// The `$defs` entry in `protocol.schema.json` that describes this
+    /// method's result. `None` means the result is an empty object.
+    pub fn result_def(self) -> Option<&'static str> {
+        match self {
+            Method::SessionNew => Some("SessionNewResult"),
+            Method::SessionEnd => None,
+            Method::AppOpen => Some("AppOpenResult"),
+            Method::ActPerform => Some("ActPerformResult"),
+            Method::TreeGet => Some("TreeGetResult"),
+            Method::AssertState | Method::AssertHistory => Some("AssertResult"),
+            Method::TimelineQuery => Some("TimelineQueryResult"),
+            Method::BuildRun | Method::TestRun => Some("RunResult"),
+        }
+    }
+
+    /// The method's wire name, such as `"session.new"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::SessionNew => "session.new",
+            Method::SessionEnd => "session.end",
+            Method::AppOpen => "app.open",
+            Method::ActPerform => "act.perform",
+            Method::TreeGet => "tree.get",
+            Method::AssertState => "assert.state",
+            Method::AssertHistory => "assert.history",
+            Method::TimelineQuery => "timeline.query",
+            Method::BuildRun => "build.run",
+            Method::TestRun => "test.run",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub jsonrpc: String,
+    pub id: u64,
+    pub method: Method,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Response {
+    Ok(OkResponse),
+    Err(ErrResponse),
+}
+
+impl Response {
+    pub fn ok(id: u64, result: Value) -> Self {
+        Response::Ok(OkResponse {
+            jsonrpc: JSONRPC.into(),
+            id,
+            result,
+        })
+    }
+
+    pub fn err(id: Option<u64>, error: Error) -> Self {
+        Response::Err(ErrResponse {
+            jsonrpc: JSONRPC.into(),
+            id,
+            error,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OkResponse {
+    pub jsonrpc: String,
+    pub id: u64,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrResponse {
+    pub jsonrpc: String,
+    pub id: Option<u64>,
+    pub error: Error,
+}
+
+/// An actionable error: its kind, any candidates, and the valid next calls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Error {
+    pub code: i64,
+    pub message: String,
+    pub data: ErrorData,
+}
+
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Error {
+            code: kind.code(),
+            message: message.into(),
+            data: ErrorData {
+                kind,
+                candidates: Vec::new(),
+                next: Vec::new(),
+            },
+        }
+    }
+
+    pub fn with_next(mut self, next: Vec<NextCall>) -> Self {
+        self.data.next = next;
+        self
+    }
+
+    pub fn with_candidates(mut self, candidates: Vec<Candidate>) -> Self {
+        self.data.candidates = candidates;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorData {
+    pub kind: ErrorKind,
+    pub candidates: Vec<Candidate>,
+    pub next: Vec<NextCall>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    ParseError,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    NotFound,
+    Ambiguous,
+    NotActionable,
+    NotIdle,
+    NotImplemented,
+    ToolError,
+}
+
+impl ErrorKind {
+    /// The JSON-RPC error code. Standard codes where JSON-RPC defines one,
+    /// Plumb's own range (-32000 to -32099) otherwise.
+    pub fn code(self) -> i64 {
+        match self {
+            ErrorKind::ParseError => -32700,
+            ErrorKind::InvalidRequest => -32600,
+            ErrorKind::MethodNotFound => -32601,
+            ErrorKind::InvalidParams => -32602,
+            ErrorKind::ToolError => -32000,
+            ErrorKind::NotImplemented => -32001,
+            ErrorKind::NotFound => -32011,
+            ErrorKind::Ambiguous => -32010,
+            ErrorKind::NotActionable => -32012,
+            ErrorKind::NotIdle => -32013,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub node: String,
+    pub locator: Locator,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NextCall {
+    pub method: Method,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+/// Pass, fail, or a failure of Plumb itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    Fail,
+    ToolError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Finds an element by meaning, never by structure or position.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Locator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<Box<Locator>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+}
+
+/// One element of the semantic tree, as a user perceives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub id: String,
+    pub role: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub states: Vec<String>,
+    pub actions: Vec<String>,
+    pub bounds: Bounds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub children: Vec<Node>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeDiff {
+    pub from_version: u64,
+    pub to_version: u64,
+    pub ops: Vec<TreeOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TreeOp {
+    Add {
+        parent: String,
+        index: u64,
+        node: Node,
+    },
+    Remove {
+        id: String,
+    },
+    Change {
+        id: String,
+        fields: NodeFields,
+    },
+}
+
+/// The fields of a node that changed. Absent means unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// From the in-page probe to the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum ProbeMessage {
+    #[serde(rename = "tree.diff")]
+    TreeDiff { diff: TreeDiff },
+    #[serde(rename = "idle")]
+    Idle { version: u64 },
+    #[serde(rename = "busy")]
+    Busy { reasons: Vec<String> },
+    #[serde(rename = "version")]
+    Version { version: u64 },
+    #[serde(rename = "log")]
+    Log { level: LogLevel, text: String },
+}
+
+/// From the daemon to the in-page probe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum ProbeCommand {
+    #[serde(rename = "snapshot")]
+    Snapshot,
+    #[serde(rename = "hitTest")]
+    HitTest { x: f64, y: f64 },
+    #[serde(rename = "register")]
+    Register { work: String, periodic: bool },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNewParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNewResult {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRef {
+    pub session: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppOpenParams {
+    pub session: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppOpenResult {
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    Tap,
+    Type,
+    Choose,
+    Scroll,
+    Hover,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActPerformParams {
+    pub session: String,
+    pub intent: Intent,
+    pub locator: Locator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActPerformResult {
+    pub outcome: Outcome,
+    pub received_by: String,
+    pub diff: TreeDiff,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeGetParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeGetResult {
+    pub version: u64,
+    pub root: Node,
+    pub bytes: u64,
+    pub handles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateExpectation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertStateParams {
+    pub session: String,
+    pub locator: Locator,
+    pub expect: StateExpectation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryPredicate {
+    Once,
+    Never,
+    Before,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventMatcher {
+    pub stream: Stream,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<Locator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertHistoryParams {
+    pub session: String,
+    pub predicate: HistoryPredicate,
+    pub subject: EventMatcher,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<EventMatcher>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertResult {
+    pub outcome: Outcome,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineQueryParams {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<Vec<Stream>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineQueryResult {
+    pub events: Vec<Event>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildRunParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    All,
+    Affected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestRunParams {
+    pub selection: Selection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemOutcome {
+    Pass,
+    Fail,
+    ToolError,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunItem {
+    pub name: String,
+    pub outcome: ItemOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunResult {
+    pub outcome: Outcome,
+    pub run: String,
+    pub items: Vec<RunItem>,
+}

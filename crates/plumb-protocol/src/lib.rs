@@ -1,0 +1,11 @@
+//! Wire types for Plumb, kept in step with the JSON Schemas in `spec/`.
+//!
+//! The schemas are the source of truth. The tests in `tests/spec_examples.rs`
+//! check every example in `spec/examples` against both the schema and these
+//! types, so a change to one without the other fails CI.
+
+pub mod protocol;
+pub mod timeline;
+pub mod tool;
+#[cfg(feature = "validate")]
+pub mod validate;

@@ -1,0 +1,1 @@
+{"id":"n1","role":"dialog","name":"Payment","states":["modal"],"actions":[],"bounds":{"x":0,"y":0,"width":400,"height":300},"owner":"page","children":[{"id":"n12","role":"button","name":"Pay","states":["focusable"],"actions":["press"],"bounds":{"x":300,"y":250,"width":80,"height":32},"children":[]}]}

@@ -1,0 +1,70 @@
+//! The browser the daemon owns, driven over WebDriver BiDi.
+//!
+//! Workstream W3 implements [`BrowserSession`] for headless Chromium and the
+//! BiDi endpoint that lets existing suites connect through Plumb. Until then
+//! [`Unimplemented`] answers every call with a tool error.
+
+use async_trait::async_trait;
+use plumb_protocol::{
+    protocol::ProbeMessage,
+    tool::{ToolError, ToolResult},
+};
+use serde_json::Value;
+
+/// One browsing context in a daemon-owned browser.
+#[async_trait]
+pub trait BrowserSession: Send + Sync {
+    /// Loads a URL and waits for the navigation to commit.
+    async fn navigate(&self, url: &str) -> ToolResult<()>;
+    /// Registers a script that runs before any page script on every load.
+    /// This is how the probe gets into the page.
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String>;
+    /// Sends a probe command to the page and returns its reply.
+    async fn probe_call(&self, command: Value) -> ToolResult<Value>;
+    /// The next message the probe sent on its channel.
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage>;
+    /// Dispatches primitive input as BiDi `input.performActions` sources.
+    async fn perform_input(&self, actions: Value) -> ToolResult<()>;
+    /// Captures the current frame as PNG bytes.
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>>;
+}
+
+/// The stub every caller uses until W3 lands.
+#[derive(Debug, Default)]
+pub struct Unimplemented;
+
+const NI: ToolError = ToolError::NotImplemented("browser");
+
+#[async_trait]
+impl BrowserSession for Unimplemented {
+    async fn navigate(&self, _: &str) -> ToolResult<()> {
+        Err(NI)
+    }
+    async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
+        Err(NI)
+    }
+    async fn probe_call(&self, _: Value) -> ToolResult<Value> {
+        Err(NI)
+    }
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Err(NI)
+    }
+    async fn perform_input(&self, _: Value) -> ToolResult<()> {
+        Err(NI)
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        Err(NI)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_stub_reports_a_tool_error() {
+        let b: Box<dyn BrowserSession> = Box::new(Unimplemented);
+        assert_eq!(b.navigate("about:blank").await, Err(NI));
+        assert_eq!(b.capture_frame().await, Err(NI));
+    }
+}

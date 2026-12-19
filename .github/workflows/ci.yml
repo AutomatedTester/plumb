@@ -1,0 +1,61 @@
+# Temporary CI for phase 1. Integration (W8) replaces the test steps with the
+# self-hosting bootstrap: build plumb, then run `./plumb ci`.
+name: CI
+
+on:
+  push:
+    branches: [trunk]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo test --workspace --all-features
+      - run: cargo build -p plumb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plumb-debug
+          path: target/debug/plumb
+          retention-days: 3
+
+  typescript:
+    name: TypeScript (typecheck, build, test)
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/download-artifact@v4
+        with:
+          name: plumb-debug
+          path: bin
+      - run: chmod +x bin/plumb
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Test (including the TS client against the Rust mock server)
+        run: npm test
+        env:
+          PLUMB_BIN: ${{ github.workspace }}/bin/plumb

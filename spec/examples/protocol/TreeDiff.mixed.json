@@ -1,0 +1,1 @@
+{"from_version":4,"to_version":5,"ops":[{"op":"add","parent":"n1","index":0,"node":{"id":"n50","role":"heading","name":"Order confirmed","states":[],"actions":[],"bounds":{"x":0,"y":0,"width":200,"height":24},"children":[]}},{"op":"remove","id":"n12"},{"op":"change","id":"n1","fields":{"name":"Done"}}]}
