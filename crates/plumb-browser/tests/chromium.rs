@@ -1,64 +1,19 @@
 //! The Chromium session against a real headless Chrome.
 //!
-//! These need chromedriver and a Chrome of the same major version (see
-//! `LaunchOptions::from_env`). Without them each test says so and passes,
-//! unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI, where a missing
-//! browser fails the run.
+//! These need a browser; see `support::launch`.
 
-use std::{future::Future, time::Duration};
+mod support;
 
-use plumb_browser::{
-    chromium::{Chromium, LaunchOptions},
-    BrowserSession,
-};
+use std::time::Duration;
+
+use plumb_browser::BrowserSession;
 use plumb_protocol::{
     protocol::{LogLevel, ProbeMessage},
     tool::ToolError,
 };
 use serde_json::json;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    time::timeout,
-};
-
-async fn launch() -> Option<Chromium> {
-    let Some(options) = LaunchOptions::from_env() else {
-        assert!(
-            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-        );
-        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
-    };
-    Some(within(Chromium::launch(&options)).await.unwrap())
-}
-
-async fn within<T>(f: impl Future<Output = T>) -> T {
-    timeout(Duration::from_secs(60), f)
-        .await
-        .expect("timed out")
-}
-
-/// Serves `html` for every request and returns the server's URL.
-async fn serve(html: &'static str) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = tcp.read(&mut buf).await;
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
-                    html.len()
-                );
-                let _ = tcp.write_all(reply.as_bytes()).await;
-            });
-        }
-    });
-    format!("http://{addr}/")
-}
+use support::{launch, serve, within};
+use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn navigate_loads_the_page_in_the_sessions_context() {

@@ -6,6 +6,7 @@
 
 pub mod bidi;
 pub mod chromium;
+pub mod record;
 
 use async_trait::async_trait;
 use plumb_protocol::{
