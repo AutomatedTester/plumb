@@ -5,6 +5,7 @@
   "workspaces": ["client/ts", "probe/web", "liveview"],
   "scripts": {
     "build": "npm run build --workspaces",
+    "typecheck": "npm run typecheck --workspaces",
     "test": "npm test --workspaces"
   },
   "devDependencies": {
