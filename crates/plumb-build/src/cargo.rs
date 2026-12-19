@@ -2,15 +2,18 @@
 //! with `cargo build`, and tests with `cargo nextest` (JUnit) when it is
 //! installed, or `cargo test` otherwise.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use plumb_protocol::{
-    protocol::RunItem,
+    protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
 };
+use serde::Deserialize;
 
-use crate::{BuildAdapter, Target};
+use crate::{files, junit, BuildAdapter, Target, TargetKind};
 
 /// Files at the workspace root that feed every crate's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -41,13 +44,25 @@ impl Cargo {
     /// An adapter for the workspace at `root`, using nextest when
     /// `cargo nextest` runs.
     pub fn new(root: impl Into<PathBuf>) -> Cargo {
-        let _ = root;
-        todo!()
+        let mut cargo = Cargo::with_runner(root, TestRunner::Libtest);
+        let nextest = Command::new(&cargo.cargo)
+            .args(["nextest", "--version"])
+            .current_dir(&cargo.root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if nextest.is_ok_and(|s| s.success()) {
+            cargo.runner = TestRunner::Nextest;
+        }
+        cargo
     }
 
     pub fn with_runner(root: impl Into<PathBuf>, runner: TestRunner) -> Cargo {
-        let _ = (root, runner);
-        todo!()
+        Cargo {
+            root: root.into(),
+            cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            runner,
+        }
     }
 
     pub fn runner(&self) -> TestRunner {
@@ -61,46 +76,300 @@ impl BuildAdapter for Cargo {
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
-        todo!()
+        targets_from_metadata(&self.metadata()?)
     }
 
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let _ = targets;
-        todo!()
+        let packages = packages(targets)?;
+        if packages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<OsString> = vec!["build".into()];
+        for p in &packages {
+            args.extend(["-p".into(), (*p).into()]);
+        }
+        let out = self.run(&args)?;
+        let reason = (!out.status.success()).then(|| first_error(&out.stderr));
+        Ok(targets
+            .iter()
+            .map(|t| match &reason {
+                None => item(t, ItemOutcome::Pass, None),
+                Some(r) => item(t, ItemOutcome::Fail, Some(r.clone())),
+            })
+            .collect())
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let _ = targets;
-        todo!()
+        let packages = packages(targets)?;
+        if packages.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.runner {
+            TestRunner::Nextest => self.nextest(targets, &packages),
+            TestRunner::Libtest => {
+                let mut items = Vec::new();
+                for (target, package) in targets.iter().zip(&packages) {
+                    items.extend(self.libtest(target, package)?);
+                }
+                Ok(items)
+            }
+        }
     }
 }
 
 /// Targets from `cargo metadata --format-version 1 --no-deps` output. An
 /// edge is a dependency of any kind on another workspace member.
 pub fn targets_from_metadata(json: &str) -> ToolResult<Vec<Target>> {
-    let _ = json;
-    todo!()
+    let meta: Metadata = serde_json::from_str(json)
+        .map_err(|e| internal(format!("unreadable cargo metadata: {e}")))?;
+    let members: BTreeSet<&str> = meta.packages.iter().map(|p| p.name.as_str()).collect();
+    let root_inputs: Vec<PathBuf> = ROOT_INPUTS
+        .iter()
+        .map(|f| meta.workspace_root.join(f))
+        .filter(|p| p.is_file())
+        .collect();
+    meta.packages
+        .iter()
+        .map(|p| {
+            let dir = p
+                .manifest_path
+                .parent()
+                .ok_or_else(|| internal(format!("bad manifest path for {}", p.name)))?;
+            let mut inputs = files::walk(dir, "Cargo.toml")?;
+            inputs.extend(root_inputs.iter().cloned());
+            inputs.sort();
+            inputs.dedup();
+            let deps: BTreeSet<String> = p
+                .dependencies
+                .iter()
+                .filter(|d| d.path.is_some() && members.contains(d.name.as_str()))
+                .filter(|d| d.name != p.name)
+                .map(|d| format!("{PREFIX}{}", d.name))
+                .collect();
+            let binary = p.targets.iter().any(|t| t.kind.iter().any(|k| k == "bin"));
+            Ok(Target {
+                id: format!("{PREFIX}{}", p.name),
+                kind: if binary {
+                    TargetKind::Binary
+                } else {
+                    TargetKind::Library
+                },
+                inputs,
+                deps: deps.into_iter().collect(),
+            })
+        })
+        .collect()
 }
 
 /// Run items from `cargo test` output for one package. Items are named
 /// `<package>::<test>`.
 pub fn parse_libtest(package: &str, stdout: &str) -> Vec<RunItem> {
-    let _ = (package, stdout);
-    todo!()
+    let mut items: Vec<RunItem> = Vec::new();
+    let mut lines = stdout.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("test ") {
+            let Some((name, result)) = rest.rsplit_once(" ... ") else {
+                continue;
+            };
+            let name = name.strip_suffix(" - should panic").unwrap_or(name);
+            let outcome = match result.trim() {
+                "ok" => ItemOutcome::Pass,
+                "FAILED" => ItemOutcome::Fail,
+                r if r.starts_with("ignored") => ItemOutcome::Skipped,
+                _ => continue,
+            };
+            items.push(item(&format!("{package}::{name}"), outcome, None));
+        } else if let Some(name) = line
+            .strip_prefix("---- ")
+            .and_then(|l| l.strip_suffix(" stdout ----"))
+        {
+            // The first panic in the failure's captured output.
+            let mut reason = None;
+            while let Some(l) = lines.peek() {
+                if l.starts_with("---- ") || *l == "failures:" {
+                    break;
+                }
+                let l = lines.next().unwrap_or_default();
+                if let Some(at) = l.find("panicked at ").filter(|_| reason.is_none()) {
+                    let place = l[at..].trim_end().trim_end_matches(':');
+                    let msg = lines.peek().map(|m| m.trim()).unwrap_or_default();
+                    reason = Some(if msg.is_empty() {
+                        place.to_string()
+                    } else {
+                        format!("{place}: {msg}")
+                    });
+                }
+            }
+            let full = format!("{package}::{name}");
+            if let Some(i) = items.iter_mut().rev().find(|i| i.name == full) {
+                i.reason = reason.or_else(|| Some("failed".into()));
+            }
+        }
+    }
+    items
 }
 
 /// The arguments for one `cargo nextest run` over the given crates.
 pub fn nextest_args(packages: &[&str], config: &Path) -> Vec<OsString> {
-    let _ = (packages, config);
-    let _ = ToolError::Internal(String::new());
-    todo!()
+    let mut args: Vec<OsString> = [
+        "nextest",
+        "run",
+        "--no-fail-fast",
+        "--no-tests=pass",
+        "--config-file",
+    ]
+    .map(OsString::from)
+    .into();
+    args.push(config.into());
+    args.extend(["--profile".into(), NEXTEST_PROFILE.into()]);
+    for p in packages {
+        args.extend(["-p".into(), (*p).into()]);
+    }
+    args
+}
+
+const PREFIX: &str = "cargo:";
+const NEXTEST_PROFILE: &str = "plumb";
+const NEXTEST_CONFIG: &str =
+    "[profile.plumb]\nfail-fast = false\n\n[profile.plumb.junit]\npath = \"junit.xml\"\n";
+
+impl Cargo {
+    fn run(&self, args: &[OsString]) -> ToolResult<Output> {
+        Command::new(&self.cargo)
+            .args(args)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| internal(format!("cannot run cargo: {e}")))
+    }
+
+    fn metadata(&self) -> ToolResult<String> {
+        let out =
+            self.run(&["metadata", "--format-version", "1", "--no-deps"].map(OsString::from))?;
+        if !out.status.success() {
+            return Err(internal(format!(
+                "cargo metadata failed: {}",
+                first_error(&out.stderr)
+            )));
+        }
+        String::from_utf8(out.stdout).map_err(|e| internal(format!("cargo metadata: {e}")))
+    }
+
+    fn libtest(&self, target: &str, package: &str) -> ToolResult<Vec<RunItem>> {
+        let out = self.run(&["test", "--no-fail-fast", "-p", package].map(OsString::from))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() && !stdout.contains("test result:") {
+            return Ok(vec![item(
+                target,
+                ItemOutcome::Fail,
+                Some(first_error(&out.stderr)),
+            )]);
+        }
+        let mut items = parse_libtest(package, &stdout);
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
+    fn nextest(&self, targets: &[String], packages: &[&str]) -> ToolResult<Vec<RunItem>> {
+        #[derive(Deserialize)]
+        struct Dirs {
+            target_directory: PathBuf,
+        }
+        let dirs: Dirs = serde_json::from_str(&self.metadata()?)
+            .map_err(|e| internal(format!("unreadable cargo metadata: {e}")))?;
+        let plumb_dir = dirs.target_directory.join("plumb");
+        std::fs::create_dir_all(&plumb_dir).map_err(|e| internal(e.to_string()))?;
+        let config = plumb_dir.join("nextest.toml");
+        std::fs::write(&config, NEXTEST_CONFIG).map_err(|e| internal(e.to_string()))?;
+        let report = dirs
+            .target_directory
+            .join("nextest")
+            .join(NEXTEST_PROFILE)
+            .join("junit.xml");
+        let _ = std::fs::remove_file(&report);
+
+        let out = self.run(&nextest_args(packages, &config))?;
+        match std::fs::read_to_string(&report) {
+            Ok(xml) => junit::parse(&xml),
+            Err(_) if !out.status.success() => {
+                let reason = first_error(&out.stderr);
+                Ok(targets
+                    .iter()
+                    .map(|t| item(t, ItemOutcome::Fail, Some(reason.clone())))
+                    .collect())
+            }
+            Err(e) => Err(internal(format!(
+                "nextest wrote no report at {}: {e}",
+                report.display()
+            ))),
+        }
+    }
+}
+
+fn packages(targets: &[String]) -> ToolResult<Vec<&str>> {
+    targets
+        .iter()
+        .map(|t| {
+            t.strip_prefix(PREFIX)
+                .ok_or_else(|| internal(format!("{t} is not a cargo target")))
+        })
+        .collect()
+}
+
+fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {
+    RunItem {
+        name: name.to_string(),
+        outcome,
+        reason,
+    }
+}
+
+/// The first `error` line of cargo's stderr, or its last line.
+fn first_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .find(|l| l.starts_with("error"))
+        .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("cargo failed")
+        .trim()
+        .to_string()
+}
+
+fn internal(msg: impl Into<String>) -> ToolError {
+    ToolError::Internal(msg.into())
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_root: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    manifest_path: PathBuf,
+    #[serde(default)]
+    targets: Vec<CrateTarget>,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct CrateTarget {
+    kind: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    #[serde(default)]
+    path: Option<PathBuf>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TargetKind;
-    use plumb_protocol::protocol::ItemOutcome;
     use std::fs;
 
     /// A two-crate workspace: `app` (a binary) depends on `core` (a library).
