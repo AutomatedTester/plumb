@@ -17,7 +17,8 @@ use serde_json::Value;
 /// One browsing context in a daemon-owned browser.
 #[async_trait]
 pub trait BrowserSession: Send + Sync {
-    /// Loads a URL and waits for the navigation to commit.
+    /// Loads a URL and waits until the new document is interactive
+    /// (DOMContentLoaded). Settling beyond that is the probe's job.
     async fn navigate(&self, url: &str) -> ToolResult<()>;
     /// Registers a script that runs before any page script on every load.
     /// This is how the probe gets into the page.

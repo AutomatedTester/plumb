@@ -19,6 +19,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -32,6 +33,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{broadcast, Mutex},
+    time::timeout,
 };
 
 use crate::{
@@ -90,29 +92,63 @@ fn on_path(name: &str) -> Option<PathBuf> {
 
 /// A daemon-owned headless Chromium with one top-level browsing context.
 /// Dropping it without [`Chromium::close`] kills Chrome and chromedriver.
+///
+/// Probe messages are buffered from launch, across navigations, until
+/// [`BrowserSession::next_probe_message`] reads them. A caller that never
+/// reads them eventually gets a "missed events" tool error.
 #[derive(Debug)]
 pub struct Chromium {
     bidi: BidiClient,
     context: String,
     probe: Mutex<broadcast::Receiver<BidiEvent>>,
+    // Field order matters: the browser is stopped before chromedriver.
+    browser: BrowserGuard,
     driver: Child,
-    browser_pid: Option<u32>,
-    closed: bool,
 }
 
-impl Drop for Chromium {
-    fn drop(&mut self) {
-        // Chrome outlives a killed chromedriver, so stop it directly.
-        // chromedriver itself is killed on drop.
-        #[cfg(unix)]
-        if let (false, Some(pid)) = (self.closed, self.browser_pid) {
-            let _ = std::process::Command::new("kill")
-                .arg(pid.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+/// Stops Chrome when dropped, unless the session ended cleanly. Chrome
+/// outlives a killed chromedriver, so it has to be stopped directly.
+#[derive(Debug)]
+struct BrowserGuard {
+    pid: Option<u32>,
+}
+
+impl BrowserGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
     }
+}
+
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid else { return };
+        if !looks_like_chrome(pid) {
+            return;
+        }
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Guards against killing an unrelated process that reused Chrome's pid
+/// after Chrome died.
+#[cfg(target_os = "linux")]
+fn looks_like_chrome(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmdline| {
+            let cmdline = String::from_utf8_lossy(&cmdline);
+            cmdline.contains("chrom") && cmdline.contains("--test-type=webdriver")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn looks_like_chrome(_pid: u32) -> bool {
+    true
 }
 
 fn internal(what: impl std::fmt::Display) -> ToolError {
@@ -140,9 +176,12 @@ impl Chromium {
                 json!({"capabilities": {"alwaysMatch": {"goog:chromeOptions": chrome_options}}}),
             )
             .await?;
-        let browser_pid = session["capabilities"]["goog:processID"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok());
+        // From here on, a failure or a cancelled launch stops Chrome.
+        let browser = BrowserGuard {
+            pid: session["capabilities"]["goog:processID"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok()),
+        };
         let tree = bidi
             .command("browsingContext.getTree", json!({"maxDepth": 0}))
             .await?;
@@ -159,9 +198,8 @@ impl Chromium {
             bidi,
             context,
             probe,
+            browser,
             driver,
-            browser_pid,
-            closed: false,
         })
     }
 
@@ -172,7 +210,7 @@ impl Chromium {
 
     /// Chrome's process id, as chromedriver reported it.
     pub fn browser_pid(&self) -> Option<u32> {
-        self.browser_pid
+        self.browser.pid
     }
 
     /// The top-level browsing context this session drives.
@@ -183,15 +221,37 @@ impl Chromium {
     /// Ends the BiDi session, which closes Chrome, then stops chromedriver.
     pub async fn close(mut self) -> ToolResult<()> {
         let ended = self.bidi.command("session.end", json!({})).await;
-        self.closed = ended.is_ok();
+        if ended.is_ok() {
+            self.browser.disarm();
+        }
         let _ = self.driver.kill().await;
         ended.map(drop).map_err(Into::into)
     }
 }
 
+/// How long chromedriver may take to say it is listening.
+const DRIVER_STARTUP: Duration = Duration::from_secs(30);
+
 /// Starts chromedriver on a free local port and waits until it says it is
-/// listening.
+/// listening. The port is picked by binding and releasing it, so another
+/// process can take it first; chromedriver then exits and we try again.
 async fn start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
+    let mut failures = Vec::new();
+    for _ in 0..3 {
+        match timeout(DRIVER_STARTUP, try_start_chromedriver(binary)).await {
+            Ok(Ok(started)) => return Ok(started),
+            Ok(Err(e)) => failures.push(e.to_string()),
+            Err(_) => {
+                return Err(internal(format!(
+                    "chromedriver did not start listening within {DRIVER_STARTUP:?}"
+                )))
+            }
+        }
+    }
+    Err(internal(failures.join("\n")))
+}
+
+async fn try_start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
         probe.local_addr().map_err(internal)?.port()
@@ -337,7 +397,9 @@ impl BrowserSession for Chromium {
 }
 
 /// Turns a BiDi `RemoteValue` back into plain JSON. Values JSON cannot hold
-/// (`undefined`, `NaN`, functions, nodes and so on) become `null`.
+/// (`undefined`, `NaN`, functions, nodes and so on) become `null`, except
+/// that an object field holding `undefined` is left out, as in
+/// `JSON.stringify`.
 pub fn remote_value_to_json(value: &Value) -> Value {
     let inner = &value["value"];
     match value["type"].as_str().unwrap_or_default() {
@@ -367,7 +429,9 @@ pub fn remote_value_to_json(value: &Value) -> Value {
                         other => other.to_string(),
                     },
                 };
-                object.insert(key, remote_value_to_json(&pair[1]));
+                if pair[1]["type"] != "undefined" {
+                    object.insert(key, remote_value_to_json(&pair[1]));
+                }
             }
             Value::Object(object)
         }
