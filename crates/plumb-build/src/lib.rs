@@ -1,0 +1,75 @@
+//! The build driver: adapters to each project's own compiler, joined into one
+//! hashed, acyclic dependency graph.
+//!
+//! Workstream W6 implements adapters for Cargo and TypeScript. Until then
+//! [`Unimplemented`] answers with a tool error.
+
+use std::path::PathBuf;
+
+use plumb_protocol::{
+    protocol::RunItem,
+    tool::{ToolError, ToolResult},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Library,
+    Binary,
+    Test,
+}
+
+/// One node of the static dependency layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Stable id, such as `cargo:plumb-protocol` or `npm:@plumb/probe-web`.
+    pub id: String,
+    pub kind: TargetKind,
+    /// Files whose content feeds this target's hash.
+    pub inputs: Vec<PathBuf>,
+    /// Ids of targets this one depends on.
+    pub deps: Vec<String>,
+}
+
+/// Wraps one ecosystem's existing build and test tools.
+pub trait BuildAdapter: Send + Sync {
+    /// Short name, such as `cargo` or `npm`.
+    fn name(&self) -> &str;
+    /// Every target and its static edges.
+    fn targets(&self) -> ToolResult<Vec<Target>>;
+    /// Builds the named targets with the project's own compiler.
+    fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+    /// Runs the named test targets.
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+}
+
+/// The stub every caller uses until W6 lands.
+#[derive(Debug, Default)]
+pub struct Unimplemented;
+
+const NI: ToolError = ToolError::NotImplemented("build adapter");
+
+impl BuildAdapter for Unimplemented {
+    fn name(&self) -> &str {
+        "unimplemented"
+    }
+    fn targets(&self) -> ToolResult<Vec<Target>> {
+        Err(NI)
+    }
+    fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+        Err(NI)
+    }
+    fn test(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+        Err(NI)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stub_reports_a_tool_error() {
+        let a: &dyn BuildAdapter = &Unimplemented;
+        assert_eq!(a.targets(), Err(NI));
+    }
+}

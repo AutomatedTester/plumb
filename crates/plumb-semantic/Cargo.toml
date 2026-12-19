@@ -1,0 +1,17 @@
+[package]
+name = "plumb-semantic"
+description = "Plumb's semantic tree store and locator resolution (workstream W4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+plumb-protocol.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

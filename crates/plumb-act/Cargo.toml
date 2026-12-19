@@ -1,0 +1,19 @@
+[package]
+name = "plumb-act"
+description = "Plumb's action pipeline, settling and assertions (workstream W5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+plumb-protocol.workspace = true
+plumb-browser.workspace = true
+plumb-semantic.workspace = true
+plumb-timeline.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -4,7 +4,6 @@ description = "Plumb protocol, semantic tree and timeline types, checked against
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 
 [dependencies]
