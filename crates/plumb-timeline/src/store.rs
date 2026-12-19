@@ -14,7 +14,7 @@ use plumb_protocol::{
 };
 use serde_json::Value;
 
-use crate::{BlobStore, Hash, Query, TimelineReader, TimelineWriter};
+use crate::{BlobStore, Hash, Query, TimelineReader, TimelineWriter, Tree, TreeChanges};
 
 /// The run clock: nanoseconds since the run started.
 pub trait Clock: Send + Sync {
@@ -215,6 +215,25 @@ impl Store {
             out.events.push(event);
         }
         Ok(out)
+    }
+}
+
+impl Store {
+    /// The tree as it stood once event `seq` had happened: every tree
+    /// event up to and including it, replayed. `None` before the first
+    /// snapshot.
+    pub fn tree_at(&self, _run: &str, _seq: u64) -> ToolResult<Option<Tree>> {
+        Err(ToolError::NotImplemented("timeline tree"))
+    }
+
+    /// What changed in the tree from event `from_seq` to event `to_seq`.
+    pub fn tree_changes(
+        &self,
+        _run: &str,
+        _from_seq: u64,
+        _to_seq: u64,
+    ) -> ToolResult<TreeChanges> {
+        Err(ToolError::NotImplemented("timeline tree"))
     }
 }
 

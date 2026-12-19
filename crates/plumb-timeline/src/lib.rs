@@ -15,9 +15,11 @@ use serde_json::Value;
 mod blob;
 pub mod history;
 mod store;
+pub mod tree;
 
 pub use blob::BlobStore;
 pub use store::{Clock, RunOptions, RunWriter, Store, WallClock};
+pub use tree::{Tree, TreeChanges};
 
 /// A content hash, written `sha256:<64 hex digits>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
