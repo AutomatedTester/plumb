@@ -621,9 +621,12 @@ name = "plumb-browser"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "plumb-protocol",
  "serde_json",
+ "thiserror",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
