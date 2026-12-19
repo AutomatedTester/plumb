@@ -4,6 +4,8 @@
 //! Workstream W6 implements adapters for Cargo and TypeScript. Until then
 //! [`Unimplemented`] answers with a tool error.
 
+pub mod graph;
+
 use std::path::PathBuf;
 
 use plumb_protocol::{
