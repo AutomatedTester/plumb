@@ -1,8 +1,15 @@
 //! The build driver: adapters to each project's own compiler, joined into one
 //! hashed, acyclic dependency graph.
 //!
-//! Workstream W6 implements adapters for Cargo and TypeScript. Until then
-//! [`Unimplemented`] answers with a tool error.
+//! - [`cargo::Cargo`] and [`npm::Npm`] wrap each ecosystem's own tools.
+//! - [`graph::Graph`] joins their targets into one acyclic graph, hashing
+//!   each node over its inputs and its dependencies' hashes.
+//! - [`driver::Driver`] builds and tests through the adapters, skipping a
+//!   node whose hash and last (passing) result are unchanged, and
+//!   [`driver::Watcher`] reruns what a change affects.
+//!
+//! [`Unimplemented`] remains for callers that want an adapter that answers
+//! every call with a tool error.
 
 pub mod cargo;
 pub mod driver;
