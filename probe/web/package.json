@@ -4,10 +4,18 @@
   "private": true,
   "description": "In-page web probe: semantic tree and idle signal (workstreams W4 and W5)",
   "type": "module",
-  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "scripts": {
     "build": "tsc -p .",
     "typecheck": "tsc -p tsconfig.check.json",
     "test": "node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "playwright-core": "^1.63.0"
   }
 }
