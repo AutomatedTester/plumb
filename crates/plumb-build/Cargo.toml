@@ -1,0 +1,16 @@
+[package]
+name = "plumb-build"
+description = "Plumb's build driver, adapters and hashed dependency graph (workstream W6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+plumb-protocol.workspace = true
+
+[dev-dependencies]
+
+
+[lints]
+workspace = true

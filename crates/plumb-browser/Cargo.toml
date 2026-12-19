@@ -1,0 +1,18 @@
+[package]
+name = "plumb-browser"
+description = "Plumb's WebDriver BiDi browser driver and endpoint (workstream W3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+plumb-protocol.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
