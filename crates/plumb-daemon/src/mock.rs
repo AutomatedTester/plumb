@@ -1,0 +1,65 @@
+//! Canned, schema-valid answers for every method.
+//!
+//! The mock lets clients be built and tested before the real daemon exists.
+//! Its replies describe a small checkout screen: a document with a Payment
+//! dialog holding a Pay button.
+
+use async_trait::async_trait;
+use plumb_protocol::protocol::{Error, Method};
+use serde_json::{json, Value};
+
+use crate::Dispatch;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Mock;
+
+pub const SESSION: &str = "mock-session-1";
+pub const RUN: &str = "mock-run-1";
+
+fn node(id: &str, role: &str, name: &str, actions: &[&str], children: Vec<Value>) -> Value {
+    json!({
+        "id": id, "role": role, "name": name,
+        "states": [], "actions": actions,
+        "bounds": {"x": 0, "y": 0, "width": 100, "height": 32},
+        "children": children
+    })
+}
+
+/// The tree every mock session shows.
+pub fn tree() -> Value {
+    let pay = node("n2", "button", "Pay", &["press"], vec![]);
+    let dialog = node("n1", "dialog", "Payment", &[], vec![pay]);
+    node("n0", "document", "Checkout", &[], vec![dialog])
+}
+
+#[async_trait]
+impl Dispatch for Mock {
+    async fn call(&self, method: Method, _params: Value) -> Result<Value, Error> {
+        Ok(match method {
+            Method::SessionNew => json!({"session": SESSION, "run": RUN}),
+            Method::SessionEnd => json!({}),
+            Method::AppOpen => json!({"version": 1}),
+            Method::ActPerform => json!({
+                "outcome": "pass",
+                "received_by": "n2",
+                "diff": {"from_version": 1, "to_version": 2, "ops": [{"op": "remove", "id": "n1"}]}
+            }),
+            Method::TreeGet => {
+                let root = tree();
+                let bytes = root.to_string().len();
+                json!({"version": 1, "root": root, "bytes": bytes, "handles": []})
+            }
+            Method::AssertState | Method::AssertHistory => {
+                json!({"outcome": "pass", "detail": "mock"})
+            }
+            Method::TimelineQuery => json!({
+                "events": [{"seq": 0, "t": 0, "stream": "action", "run": RUN, "cause": "a1",
+                            "body": {"intent": "tap", "locator": {"role": "button", "name": "Pay"}, "node": "n2"}}],
+                "bytes": 0
+            }),
+            Method::BuildRun | Method::TestRun => {
+                json!({"outcome": "pass", "run": RUN, "items": []})
+            }
+        })
+    }
+}
