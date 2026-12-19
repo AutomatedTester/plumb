@@ -31,7 +31,7 @@ fn page() -> Node {
 fn round_trips(old: Node, new: Node) -> Vec<TreeOp> {
     let d = diff_trees(1, 2, &old, &new).expect("trees with the same root diff");
     assert_eq!((d.from_version, d.to_version), (1, 2));
-    let mut store = TreeStore::new(1, old);
+    let mut store = TreeStore::new(1, old).unwrap();
     store.apply(&d).expect("a computed diff applies cleanly");
     assert_eq!(store.root(), &new);
     d.ops
@@ -175,4 +175,39 @@ fn a_mix_of_everything_round_trips() {
 #[test]
 fn different_roots_cannot_be_diffed() {
     assert!(diff_trees(1, 2, &page(), &leaf("other", "document", "")).is_err());
+}
+
+#[test]
+fn moving_one_item_in_a_long_list_moves_only_that_item() {
+    let items: Vec<Node> = (0..20)
+        .map(|i| leaf(&format!("i{i}"), "listitem", &format!("Item {i}")))
+        .collect();
+    let old = node("n0", "list", "", items.clone());
+    let mut moved = items;
+    let last = moved.pop().unwrap();
+    moved.insert(0, last);
+    let ops = round_trips(old, node("n0", "list", "", moved));
+    assert_eq!(
+        ops,
+        vec![
+            TreeOp::Remove { id: "i19".into() },
+            TreeOp::Add {
+                parent: "n0".into(),
+                index: 0,
+                node: leaf("i19", "listitem", "Item 19"),
+            },
+        ]
+    );
+}
+
+#[test]
+fn trees_with_repeated_ids_cannot_be_diffed() {
+    let twins = node(
+        "n0",
+        "document",
+        "",
+        vec![leaf("x", "button", "A"), leaf("x", "button", "B")],
+    );
+    assert!(diff_trees(1, 2, &page(), &twins).is_err());
+    assert!(diff_trees(1, 2, &twins, &page()).is_err());
 }

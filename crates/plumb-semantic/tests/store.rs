@@ -7,6 +7,10 @@ use common::*;
 use plumb_protocol::protocol::{Node, NodeFields, TreeDiff, TreeOp};
 use plumb_semantic::TreeStore;
 
+fn store_of(version: u64, root: Node) -> TreeStore {
+    TreeStore::new(version, root).expect("a tree with unique ids")
+}
+
 fn page() -> Node {
     node(
         "n0",
@@ -29,14 +33,14 @@ fn diff(from: u64, to: u64, ops: Vec<TreeOp>) -> TreeDiff {
 
 #[test]
 fn a_new_store_holds_the_snapshot_it_was_given() {
-    let store = TreeStore::new(3, page());
+    let store = store_of(3, page());
     assert_eq!(store.version(), 3);
     assert_eq!(store.root(), &page());
 }
 
 #[test]
 fn add_inserts_a_subtree_at_the_index() {
-    let mut store = TreeStore::new(1, page());
+    let mut store = store_of(1, page());
     store
         .apply(&diff(
             1,
@@ -56,7 +60,7 @@ fn add_inserts_a_subtree_at_the_index() {
 
 #[test]
 fn add_at_the_end_appends() {
-    let mut store = TreeStore::new(1, page());
+    let mut store = store_of(1, page());
     store
         .apply(&diff(
             1,
@@ -73,7 +77,7 @@ fn add_at_the_end_appends() {
 
 #[test]
 fn remove_drops_the_node_and_its_subtree() {
-    let mut store = TreeStore::new(1, page());
+    let mut store = store_of(1, page());
     store
         .apply(&diff(1, 2, vec![TreeOp::Remove { id: "n1".into() }]))
         .unwrap();
@@ -86,7 +90,7 @@ fn remove_drops_the_node_and_its_subtree() {
 
 #[test]
 fn change_updates_only_the_given_fields() {
-    let mut store = TreeStore::new(1, page());
+    let mut store = store_of(1, page());
     store
         .apply(&diff(
             1,
@@ -109,7 +113,7 @@ fn change_updates_only_the_given_fields() {
 
 #[test]
 fn ops_apply_in_order() {
-    let mut store = TreeStore::new(1, page());
+    let mut store = store_of(1, page());
     store
         .apply(&diff(
             1,
@@ -135,7 +139,7 @@ fn ops_apply_in_order() {
 
 #[test]
 fn a_diff_from_another_version_is_rejected_and_changes_nothing() {
-    let mut store = TreeStore::new(5, page());
+    let mut store = store_of(5, page());
     let err = store.apply(&diff(4, 6, vec![TreeOp::Remove { id: "n2".into() }]));
     assert!(err.is_err());
     assert_eq!(store.version(), 5);
@@ -144,14 +148,14 @@ fn a_diff_from_another_version_is_rejected_and_changes_nothing() {
 
 #[test]
 fn a_diff_must_move_the_version_forward() {
-    let mut store = TreeStore::new(5, page());
+    let mut store = store_of(5, page());
     assert!(store.apply(&diff(5, 5, vec![])).is_err());
     assert!(store.apply(&diff(5, 4, vec![])).is_err());
 }
 
 #[test]
 fn a_bad_op_rejects_the_whole_diff() {
-    let mut store = TreeStore::new(1, page());
+    let mut store = store_of(1, page());
     let bad = diff(
         1,
         2,
@@ -191,7 +195,7 @@ fn bad_ops_are_errors() {
         },
     ];
     for op in cases {
-        let mut store = TreeStore::new(1, page());
+        let mut store = store_of(1, page());
         assert!(
             store.apply(&diff(1, 2, vec![op.clone()])).is_err(),
             "{op:?} should be rejected"
@@ -201,15 +205,30 @@ fn bad_ops_are_errors() {
 
 #[test]
 fn replace_swaps_in_a_new_snapshot() {
-    let mut store = TreeStore::new(1, page());
-    store.replace(9, leaf("n0", "document", "Fresh"));
+    let mut store = store_of(1, page());
+    store.replace(9, leaf("n0", "document", "Fresh")).unwrap();
     assert_eq!(store.version(), 9);
     assert_eq!(store.root().name, "Fresh");
 }
 
 #[test]
 fn find_reaches_any_depth() {
-    let store = TreeStore::new(1, page());
+    let store = store_of(1, page());
     assert_eq!(store.find("a").unwrap().name, "Socks");
     assert_eq!(store.find("n0").unwrap().role, "document");
+}
+
+#[test]
+fn a_tree_with_repeated_ids_is_rejected() {
+    let twins = node(
+        "n0",
+        "document",
+        "",
+        vec![leaf("x", "button", "A"), leaf("x", "button", "B")],
+    );
+    assert!(TreeStore::new(1, twins.clone()).is_err());
+    let mut store = store_of(1, page());
+    assert!(store.replace(2, twins).is_err());
+    assert_eq!(store.version(), 1, "a rejected snapshot changes nothing");
+    assert_eq!(store.root(), &page());
 }

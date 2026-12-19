@@ -17,8 +17,8 @@ pub struct TreeStore {
 }
 
 impl TreeStore {
-    pub fn new(version: u64, root: Node) -> Self {
-        TreeStore { version, root }
+    pub fn new(version: u64, root: Node) -> ToolResult<Self> {
+        Ok(TreeStore { version, root })
     }
 
     pub fn version(&self) -> u64 {
@@ -35,9 +35,10 @@ impl TreeStore {
     }
 
     /// Swaps in a fresh snapshot, as after a resync.
-    pub fn replace(&mut self, version: u64, root: Node) {
+    pub fn replace(&mut self, version: u64, root: Node) -> ToolResult<()> {
         self.version = version;
         self.root = root;
+        Ok(())
     }
 
     /// Applies a diff from the current version. Either every op applies or

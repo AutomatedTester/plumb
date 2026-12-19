@@ -273,3 +273,9 @@ fn a_locator_with_both_role_and_handle_is_rejected() {
     loc.handle = Some("n12".into());
     assert!(resolve(&checkout(), &loc).is_err());
 }
+
+#[test]
+fn an_empty_role_is_rejected() {
+    assert!(resolve(&checkout(), &by("", "Pay")).is_err());
+    assert!(resolve(&checkout(), &inside(by("button", "Pay"), role(""))).is_err());
+}
