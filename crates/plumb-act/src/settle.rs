@@ -10,10 +10,11 @@ use crate::ActResult;
 /// Which idle signal ends the wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleFrom {
-    /// After an input. The probe reports `busy` with reason `input` for
-    /// every input it sees, so an `idle` that arrives before that busy was
-    /// sent before the input landed and is ignored.
-    Input,
+    /// After `inputs` committing inputs (presses, key presses, wheel
+    /// turns). The probe marks each one with a `busy` whose only reason is
+    /// `input`, so an `idle` before the last mark was sent before the last
+    /// input landed and is ignored.
+    Input { inputs: usize },
     /// After a page load. The fresh probe's first `idle` ends the wait.
     Load,
 }
@@ -36,6 +37,7 @@ pub async fn settle(
 ) -> ActResult<Settled> {
     let deadline = tokio::time::Instant::now() + ceiling;
     let mut seen_input = from == SettleFrom::Load;
+    let _ = from;
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
     loop {
@@ -106,7 +108,9 @@ mod tests {
             busy(&["fetch GET /api/orders"]),
             ProbeMessage::Idle { version: 7 },
         ]);
-        let s = settle(&p, SettleFrom::Input, SHORT).await.unwrap();
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
         assert_eq!(s.version, 7);
     }
 
@@ -117,8 +121,40 @@ mod tests {
             busy(&["input"]),
             ProbeMessage::Idle { version: 4 },
         ]);
-        let s = settle(&p, SettleFrom::Input, SHORT).await.unwrap();
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
         assert_eq!(s.version, 4);
+    }
+
+    #[tokio::test]
+    async fn it_waits_for_the_idle_after_the_last_of_several_inputs() {
+        // Typing "42": a frame passed between the two keys.
+        let p = page_saying(vec![
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 2 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 2 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.version, 3);
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_that_merely_includes_input_is_not_an_input_mark() {
+        let p = page_saying(vec![
+            busy(&["key pressed", "input"]),
+            ProbeMessage::Idle { version: 2 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.version, 3);
     }
 
     #[tokio::test]
@@ -138,7 +174,9 @@ mod tests {
             },
             ProbeMessage::Idle { version: 2 },
         ]);
-        let s = settle(&p, SettleFrom::Input, SHORT).await.unwrap();
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
         assert_eq!(s.logs, vec![(LogLevel::Warn, "slow".to_string())]);
     }
 
@@ -148,7 +186,9 @@ mod tests {
             busy(&["input"]),
             busy(&["fetch GET /api/orders", "timer 300ms"]),
         ]);
-        let err = settle(&p, SettleFrom::Input, SHORT).await.unwrap_err();
+        let err = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
         assert!(
             err.message.contains("fetch GET /api/orders"),
@@ -163,7 +203,9 @@ mod tests {
     #[tokio::test]
     async fn a_silent_probe_is_not_idle_and_says_so() {
         let p = page_saying(vec![]);
-        let err = settle(&p, SettleFrom::Input, SHORT).await.unwrap_err();
+        let err = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
         assert!(err.message.contains("no signal"), "{}", err.message);
     }

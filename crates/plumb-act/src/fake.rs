@@ -219,23 +219,35 @@ impl BrowserSession for FakePage {
         if let Some(r) = s.reactions.pop_front() {
             r(&mut s);
         }
-        // Like probe/web, only committing input (press, key, wheel) makes
-        // the probe report busy; a bare pointer move does not.
-        let text = s.inputs.last().map(Value::to_string).unwrap_or_default();
-        if !["pointerDown", "keyDown", "\"scroll\""]
-            .iter()
-            .any(|k| text.contains(k))
-        {
-            return Ok(());
-        }
-        s.messages.push_back(ProbeMessage::Busy {
-            reasons: vec!["input".into()],
-        });
-        match s.stuck.clone() {
-            Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
-            None => {
-                let version = s.version;
-                s.messages.push_back(ProbeMessage::Idle { version });
+        // Like probe/web: each committing input (press, key, wheel turn) is
+        // marked with busy ["input"], and the probe goes idle after each
+        // one, as it may when a frame passes between them. A bare pointer
+        // move is not marked.
+        let payload = s.inputs.last().cloned().unwrap_or_default();
+        let marks = payload
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|source| source["actions"].as_array().cloned().unwrap_or_default())
+            .filter(|a| {
+                matches!(
+                    a["type"].as_str(),
+                    Some("pointerDown" | "keyDown" | "scroll")
+                )
+            })
+            .count();
+        for i in 0..marks {
+            s.messages.push_back(ProbeMessage::Busy {
+                reasons: vec!["input".into()],
+            });
+            match s.stuck.clone() {
+                Some(reasons) if i + 1 == marks => {
+                    s.messages.push_back(ProbeMessage::Busy { reasons })
+                }
+                _ => {
+                    let version = s.version;
+                    s.messages.push_back(ProbeMessage::Idle { version });
+                }
             }
         }
         Ok(())

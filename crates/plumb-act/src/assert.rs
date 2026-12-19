@@ -502,4 +502,62 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::InvalidParams);
     }
+
+    fn tapped_by_handle_within_a_dialog() -> FakeTimeline {
+        FakeTimeline::with(vec![(
+            Stream::Action,
+            json!({
+                "intent": "tap",
+                "locator": {"handle": "b1", "within": {"role": "dialog"}},
+                "node": "b1", "role": "button", "name": "Pay"
+            }),
+        )])
+    }
+
+    #[test]
+    fn actions_match_on_the_node_they_reached_not_how_it_was_found() {
+        let run = tapped_by_handle_within_a_dialog();
+        let mut by_name = on(Stream::Action);
+        by_name.locator = Some(by_role_name("button", "Pay"));
+        let r =
+            assert_history(&run, "r1", &history(HistoryPredicate::Once, by_name, None)).unwrap();
+        assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
+
+        let mut by_handle = on(Stream::Action);
+        by_handle.locator = Some(Locator {
+            handle: Some("b1".into()),
+            ..Locator::default()
+        });
+        let r = assert_history(
+            &checkout_run_with_node_names(),
+            "r1",
+            &history(HistoryPredicate::Once, by_handle, None),
+        )
+        .unwrap();
+        assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
+    }
+
+    #[test]
+    fn the_locator_used_is_not_mistaken_for_a_node_tapped() {
+        let mut dialog = on(Stream::Action);
+        dialog.locator = Some(Locator {
+            role: Some("dialog".into()),
+            ..Locator::default()
+        });
+        let r = assert_history(
+            &tapped_by_handle_within_a_dialog(),
+            "r1",
+            &history(HistoryPredicate::Never, dialog, None),
+        )
+        .unwrap();
+        assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
+    }
+
+    fn checkout_run_with_node_names() -> FakeTimeline {
+        FakeTimeline::with(vec![(
+            Stream::Action,
+            json!({"intent": "tap", "locator": {"role": "button", "name": "Pay"},
+                   "node": "b1", "role": "button", "name": "Pay"}),
+        )])
+    }
 }

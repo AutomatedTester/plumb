@@ -150,7 +150,12 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
 }
 
 async fn settle_and_log(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
-    let settled = settle(actor.browser, SettleFrom::Input, actor.config.idle_ceiling).await?;
+    let settled = settle(
+        actor.browser,
+        SettleFrom::Input { inputs: 1 },
+        actor.config.idle_ceiling,
+    )
+    .await?;
     for (level, text) in settled.logs {
         actor.timeline.append(
             Stream::Log,
@@ -276,7 +281,12 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> Act
             }],
         }]))
         .await?;
-    settle(actor.browser, SettleFrom::Input, actor.config.idle_ceiling).await?;
+    settle(
+        actor.browser,
+        SettleFrom::Input { inputs: 1 },
+        actor.config.idle_ceiling,
+    )
+    .await?;
     Ok(())
 }
 
@@ -691,6 +701,102 @@ mod tests {
             .map(|a| a["value"].clone())
             .collect();
         assert_eq!(keys, [json!("4"), json!("2")]);
+    }
+
+    fn typing(text: &str) -> ActPerformParams {
+        let mut params = act(Intent::Type, by_role_name("textbox", "Card number"));
+        params.text = Some(text.into());
+        params
+    }
+
+    fn card_field() -> FakePage {
+        FakePage::new(page(vec![node(
+            "t1",
+            "textbox",
+            "Card number",
+            (100.0, 100.0, 200.0, 30.0),
+        )]))
+    }
+
+    #[tokio::test]
+    async fn typing_waits_for_every_key_and_leaves_nothing_behind() {
+        let p = card_field();
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&typing("4242")).await.unwrap();
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_next_action_does_not_end_on_the_last_actions_leftovers() {
+        let field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        let mut b = pay();
+        b.bounds.y = 200.0;
+        let p = FakePage::new(page(vec![field, b]));
+        let t = FakeTimeline::default();
+        let a = actor(&p, &t);
+        a.perform(&typing("42")).await.unwrap();
+        p.skip_input(); // the move
+        p.on_input(|s| s.rerender(page(vec![])));
+        let r = a.perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.diff.ops.len(), 2);
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typing_empty_text_focuses_and_sends_no_keys() {
+        let p = card_field();
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t).perform(&typing("")).await.unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(kinds(&p), ["pointerMove", "pointerDown", "pointerUp"]);
+    }
+
+    #[tokio::test]
+    async fn enter_and_tab_are_sent_as_their_webdriver_keys() {
+        let p = card_field();
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&typing("a\n\t")).await.unwrap();
+        let keys: Vec<Value> = p.inputs()[2][0]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["type"] == "keyDown")
+            .map(|a| a["value"].clone())
+            .collect();
+        assert_eq!(keys, [json!("a"), json!("\u{E007}"), json!("\u{E004}")]);
+    }
+
+    #[tokio::test]
+    async fn the_action_record_names_the_node_it_reached() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let by_handle = Locator {
+            handle: Some("b1".into()),
+            ..Locator::default()
+        };
+        actor(&p, &t)
+            .perform(&act(Intent::Tap, by_handle))
+            .await
+            .unwrap();
+        let body = t.events.lock().unwrap()[0].body.clone();
+        assert_eq!(body["node"], "b1");
+        assert_eq!(body["role"], "button");
+        assert_eq!(body["name"], "Pay");
+    }
+
+    #[tokio::test]
+    async fn a_node_the_wheel_cannot_bring_into_view_says_so() {
+        let mut low = pay();
+        low.bounds.y = 900.0;
+        let p = FakePage::new(page(vec![low]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        assert_eq!(kinds(&p), ["scroll"]);
     }
 
     #[tokio::test]

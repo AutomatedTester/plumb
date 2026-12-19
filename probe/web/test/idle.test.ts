@@ -83,7 +83,16 @@ function fakeWindow() {
   const frames = new Map<number, () => void>();
   let nextId = 1;
   let resolveFetch: (r: unknown) => void = () => {};
-  const win = {
+  let resolveBody: (v: unknown) => void = () => {};
+  const win: Record<string, unknown> & {
+    fetch: (input: unknown, init?: unknown) => Promise<unknown>;
+    setTimeout: (cb: () => void, ms?: number) => number;
+    clearTimeout: (id: number) => void;
+    requestAnimationFrame: (cb: () => void) => number;
+    cancelAnimationFrame: (id: number) => void;
+    addEventListener: (type: string, cb: () => void) => void;
+    document: { getAnimations: () => Array<{ playState: string; effect: unknown }> };
+  } = {
     fetch: (_input: unknown, _init?: unknown) =>
       new Promise((resolve) => {
         resolveFetch = resolve;
@@ -122,7 +131,15 @@ function fakeWindow() {
       frames.clear();
       due.forEach((cb) => cb());
     },
-    resolveFetch: () => resolveFetch({ ok: true }),
+    resolveFetch: () =>
+      resolveFetch({
+        ok: true,
+        json: () =>
+          new Promise((resolve) => {
+            resolveBody = resolve;
+          }),
+      }),
+    resolveBody: () => resolveBody({ total: 42 }),
   };
 }
 
@@ -192,4 +209,100 @@ test("a running finite animation is busy; an infinite one is periodic and ignore
   w.runFrames();
   await tick();
   assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a press stays busy until the button is released", async () => {
+  const p = installed();
+  p.fire("pointerdown");
+  await tick();
+  assert.notDeepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.fire("pointerup");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a key stays busy until it is released", async () => {
+  const p = installed();
+  p.fire("keydown");
+  await tick();
+  assert.notDeepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.fire("keyup");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("only the input mark is exactly [input]; pending input has its own reason", async () => {
+  const p = installed();
+  p.fire("pointerdown");
+  await tick();
+  const marks = p.sent.filter((m) => m.type === "busy" && m.reasons.join() === "input");
+  assert.equal(marks.length, 1);
+});
+
+test("a frame inside a frame does not install a second tracker", async () => {
+  const w = fakeWindow();
+  w.win["top"] = {};
+  w.win["self"] = w.win;
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  w.fire("pointerdown");
+  w.win.setTimeout(() => {}, 10);
+  await tick();
+  assert.deepEqual(sent, []);
+});
+
+test("a timer re-armed from its own callback is a poll, not pending work", async () => {
+  const p = installed();
+  let rearmed = 0;
+  const id = p.win.setTimeout(() => {
+    rearmed = p.win.setTimeout(() => {}, 1000);
+  }, 1000);
+  p.runTimer(id);
+  await tick();
+  assert.ok(rearmed > 0);
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("an animation loop is not a pending render", async () => {
+  const p = installed();
+  const loop = () => {
+    p.win.requestAnimationFrame(loop);
+  };
+  p.win.requestAnimationFrame(loop);
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("leaving the page is busy until the next page's probe takes over", async () => {
+  const p = installed();
+  p.fire("pagehide");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["navigation"] });
+});
+
+test("a fetch is busy until its body has been read", async () => {
+  const p = installed();
+  const r = (await (async () => {
+    const pending = p.win.fetch("/api/total");
+    p.resolveFetch();
+    return pending;
+  })()) as { json: () => Promise<unknown> };
+  const body = r.json();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["read GET /api/total"] });
+  p.resolveBody();
+  await body;
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("scrolling is busy until it ends", async () => {
+  const p = installed();
+  p.fire("scroll");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+  p.fire("scrollend");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });

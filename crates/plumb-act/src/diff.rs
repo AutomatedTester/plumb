@@ -173,4 +173,74 @@ mod tests {
             ]
         );
     }
+
+    /// Applies a diff the way a reader of the timeline would.
+    fn apply(tree: &Node, d: &TreeDiff) -> Node {
+        fn remove(n: &mut Node, id: &str) {
+            n.children.retain(|c| c.id != id);
+            n.children.iter_mut().for_each(|c| remove(c, id));
+        }
+        fn find_mut<'a>(n: &'a mut Node, id: &str) -> Option<&'a mut Node> {
+            if n.id == id {
+                return Some(n);
+            }
+            n.children.iter_mut().find_map(|c| find_mut(c, id))
+        }
+        let mut t = tree.clone();
+        for op in &d.ops {
+            match op {
+                TreeOp::Remove { id } => remove(&mut t, id),
+                TreeOp::Add {
+                    parent,
+                    index,
+                    node,
+                } => {
+                    let p = find_mut(&mut t, parent).expect("parent exists");
+                    p.children.insert(*index as usize, node.clone());
+                }
+                TreeOp::Change { id, fields } => {
+                    let n = find_mut(&mut t, id).expect("node exists");
+                    if let Some(v) = &fields.name {
+                        n.name = v.clone();
+                    }
+                    if let Some(v) = &fields.states {
+                        n.states = v.clone();
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    fn ids(n: &Node) -> Vec<&str> {
+        n.children.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn reordered_siblings_are_reported_and_the_diff_applies() {
+        let a = button("a", "A");
+        let b = button("b", "B");
+        let c = button("c", "C");
+        let x = button("x", "X");
+        let cases = [
+            (
+                vec![a.clone(), b.clone(), c.clone()],
+                vec![c.clone(), b.clone(), a.clone()],
+            ),
+            (
+                vec![a.clone(), b.clone()],
+                vec![x.clone(), b.clone(), a.clone()],
+            ),
+            (
+                vec![a.clone(), b.clone(), c.clone()],
+                vec![b.clone(), x.clone(), c.clone()],
+            ),
+        ];
+        for (before, after) in cases {
+            let (from, to) = (page(before), page(after));
+            let d = diff(1, &from, 2, &to);
+            assert!(!d.ops.is_empty());
+            assert_eq!(ids(&apply(&from, &d)), ids(&to), "{:?}", d.ops);
+        }
+    }
 }
