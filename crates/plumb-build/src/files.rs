@@ -10,9 +10,37 @@ pub const SKIP_DIRS: &[&str] = &["target", "node_modules", "dist", ".git"];
 /// Every file under `dir`, sorted. Skips [`SKIP_DIRS`], hidden entries, and
 /// subdirectories holding a `marker` file (another package's root).
 pub fn walk(dir: &Path, marker: &str) -> ToolResult<Vec<PathBuf>> {
-    let _ = (dir, marker);
-    let _ = ToolError::Internal(String::new());
-    todo!()
+    let mut out = Vec::new();
+    visit(dir, marker, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn visit(dir: &Path, marker: &str, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+    let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io(dir, e))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| io(&path, e))?;
+        if kind.is_dir() {
+            if SKIP_DIRS.contains(&name.as_ref()) || path.join(marker).is_file() {
+                continue;
+            }
+            visit(&path, marker, out)?;
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn io(path: &Path, e: std::io::Error) -> ToolError {
+    ToolError::Internal(format!("cannot read {}: {e}", path.display()))
 }
 
 #[cfg(test)]

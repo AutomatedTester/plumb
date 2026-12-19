@@ -10,10 +10,47 @@ use plumb_protocol::{
 /// nest. Items are named `classname::name`, or just `name` when the case
 /// has no class name.
 pub fn parse(xml: &str) -> ToolResult<Vec<RunItem>> {
-    let _ = xml;
-    let _ = ToolError::Internal(String::new());
-    let _ = ItemOutcome::Pass;
-    todo!()
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| ToolError::Internal(format!("unreadable JUnit report: {e}")))?;
+    let items = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("testcase"))
+        .map(|case| {
+            let name = case.attribute("name").unwrap_or_default();
+            let name = match case.attribute("classname") {
+                Some(class) if !class.is_empty() => format!("{class}::{name}"),
+                _ => name.to_string(),
+            };
+            let child = |tag: &str| case.children().find(|c| c.has_tag_name(tag));
+            let (outcome, reason) = if let Some(f) = child("failure").or_else(|| child("error")) {
+                (ItemOutcome::Fail, Some(reason(f)))
+            } else if child("skipped").is_some() {
+                (ItemOutcome::Skipped, None)
+            } else {
+                (ItemOutcome::Pass, None)
+            };
+            RunItem {
+                name,
+                outcome,
+                reason,
+            }
+        })
+        .collect();
+    Ok(items)
+}
+
+/// The failure's message, or the first non-blank line of its text.
+fn reason(n: roxmltree::Node) -> String {
+    if let Some(m) = n.attribute("message").filter(|m| !m.trim().is_empty()) {
+        return m.trim().to_string();
+    }
+    n.text()
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("failed")
+        .to_string()
 }
 
 #[cfg(test)]
