@@ -3,3 +3,39 @@
 Fixed runs, in the format of `spec/timeline.schema.json`, that the live view
 displays in Plumb's end-to-end tests. Fixed data keeps those tests
 deterministic before the world controller exists.
+
+## Layout
+
+```
+index.json              {"runs": [...]}: run ids, in display order
+<run>/run.json          a timeline Run
+<run>/events.jsonl      one timeline Event per line, seq 0, 1, 2, ... with no gaps
+blobs/<sha256 hex>      large bodies (frames), stored once under their own hash
+```
+
+`liveview/test/fixtures.test.ts` checks all of this against the schemas.
+
+## Runs
+
+| Run | Outcome | What it shows |
+| --- | --- | --- |
+| `checkout-pass` | pass | Open, tap Checkout, type a card number, tap Pay, order confirmed |
+| `checkout-fail` | fail | The same steps; the payment API answers 502 and the confirmation assertion fails |
+| `login-tool-error` | tool_error | The browser disconnects during a tap: neither a pass nor a fail |
+| `search-running` | running | A run still in progress |
+
+`checkout-pass` and `checkout-fail` share frames, so their blobs are stored once.
+
+## Event bodies
+
+The timeline schema leaves `body` open. These fixtures use the shapes below,
+which the live view understands:
+
+| Stream | Body |
+| --- | --- |
+| `action` | `{intent, locator?, url?, text?, expect?, node?, outcome, detail?}`; `intent` is a protocol intent, `open` or `assert` |
+| `tree` | `{version, root}` for a full snapshot (protocol `Node`), or `{diff}` (protocol `TreeDiff`) |
+| `network` | `{method, url, status, duration_ms}` |
+| `log` | `{level, source, text}` |
+| `clock` | `{source}` |
+| `frame` | `{blob, media_type}` |
