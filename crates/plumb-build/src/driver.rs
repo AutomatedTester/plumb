@@ -1,0 +1,476 @@
+//! The build driver: joins every adapter's targets into one hashed graph,
+//! builds, and runs tests, skipping a node whose hash and last result are
+//! unchanged.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use plumb_protocol::{
+    protocol::{
+        BuildRunParams, ItemOutcome, Outcome, RunItem, RunResult, Selection, TestRunParams,
+    },
+    tool::{ToolError, ToolResult},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::graph::Graph;
+use crate::BuildAdapter;
+
+/// What one build or test call did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub outcome: Outcome,
+    pub items: Vec<RunItem>,
+}
+
+impl Report {
+    /// Fail if anything failed, else tool error if Plumb itself failed
+    /// anywhere, else pass.
+    pub fn from_items(items: Vec<RunItem>) -> Report {
+        let _ = items;
+        todo!()
+    }
+
+    pub fn into_result(self, run: impl Into<String>) -> RunResult {
+        RunResult {
+            outcome: self.outcome,
+            run: run.into(),
+            items: self.items,
+        }
+    }
+}
+
+pub struct Driver {
+    root: PathBuf,
+    state_dir: PathBuf,
+    adapters: Vec<Box<dyn BuildAdapter>>,
+}
+
+impl Driver {
+    /// A driver with no adapters, keeping its state in `target/plumb`.
+    pub fn new(root: impl Into<PathBuf>) -> Driver {
+        let root = root.into();
+        Driver {
+            state_dir: root.join("target").join("plumb"),
+            root,
+            adapters: Vec::new(),
+        }
+    }
+
+    /// A driver with an adapter for each ecosystem found at the root: Cargo
+    /// for a `Cargo.toml`, npm for a `package.json` with workspaces.
+    pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
+        let _ = root;
+        todo!()
+    }
+
+    pub fn with_adapter(mut self, adapter: impl BuildAdapter + 'static) -> Driver {
+        self.adapters.push(Box::new(adapter));
+        self
+    }
+
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Driver {
+        self.state_dir = dir.into();
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The names of the adapters in use.
+    pub fn adapters(&self) -> Vec<&str> {
+        self.adapters.iter().map(|a| a.name()).collect()
+    }
+
+    /// Every adapter's targets, hashed into one graph.
+    pub fn graph(&self) -> ToolResult<Graph> {
+        todo!()
+    }
+
+    /// Builds the named targets, or every target.
+    pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
+        let _ = params;
+        todo!()
+    }
+
+    /// Runs tests. `all` runs every test; `affected` skips each node whose
+    /// hash is unchanged since a run where all its tests passed. `filter`
+    /// keeps the targets whose id contains it.
+    pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
+        let _ = params;
+        todo!()
+    }
+
+    /// What CI runs: build everything, then test everything, ignoring the
+    /// graph's skips.
+    pub fn ci(&self) -> ToolResult<Report> {
+        todo!()
+    }
+}
+
+/// The last test result of each node, kept between runs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Results {
+    nodes: BTreeMap<String, NodeResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeResult {
+    hash: String,
+    items: Vec<RunItem>,
+}
+
+#[allow(dead_code)]
+fn unused() -> (ToolError, ItemOutcome, Selection) {
+    todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Target, TargetKind};
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    /// An adapter over fixed targets whose tests pass unless the target's
+    /// first input contains `FAIL`, and which records every call.
+    #[derive(Clone)]
+    struct Fake {
+        name: &'static str,
+        targets: Vec<Target>,
+        calls: Arc<Mutex<Vec<String>>>,
+        broken: Option<&'static str>,
+    }
+
+    impl Fake {
+        fn calls(&self) -> Vec<String> {
+            std::mem::take(&mut self.calls.lock().unwrap())
+        }
+        fn outcome(&self, target: &str) -> ItemOutcome {
+            let t = self.targets.iter().find(|t| t.id == target).unwrap();
+            if fs::read_to_string(&t.inputs[0]).unwrap().contains("FAIL") {
+                ItemOutcome::Fail
+            } else {
+                ItemOutcome::Pass
+            }
+        }
+    }
+
+    impl BuildAdapter for Fake {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn targets(&self) -> ToolResult<Vec<Target>> {
+            Ok(self.targets.clone())
+        }
+        fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("build {}", targets.join(",")));
+            Ok(targets
+                .iter()
+                .map(|t| RunItem {
+                    name: t.clone(),
+                    outcome: self.outcome(t),
+                    reason: None,
+                })
+                .collect())
+        }
+        fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("test {}", targets.join(",")));
+            if self.broken.is_some_and(|b| targets.iter().any(|t| t == b)) {
+                return Err(ToolError::Internal("runner crashed".into()));
+            }
+            Ok(targets
+                .iter()
+                .flat_map(|t| {
+                    ["one", "two"].map(|n| RunItem {
+                        name: format!("{t}::{n}"),
+                        outcome: self.outcome(t),
+                        reason: None,
+                    })
+                })
+                .collect())
+        }
+    }
+
+    struct Repo {
+        dir: tempfile::TempDir,
+        fake: Fake,
+    }
+
+    impl Repo {
+        /// lib <- app, and tool on its own.
+        fn new() -> Repo {
+            let dir = tempfile::tempdir().unwrap();
+            let mk = |id: &str, deps: &[&str]| {
+                let file = dir.path().join(format!("{id}.src"));
+                fs::write(&file, id).unwrap();
+                Target {
+                    id: format!("fake:{id}"),
+                    kind: TargetKind::Library,
+                    inputs: vec![file],
+                    deps: deps.iter().map(|d| format!("fake:{d}")).collect(),
+                }
+            };
+            let targets = vec![mk("lib", &[]), mk("app", &["lib"]), mk("tool", &[])];
+            let fake = Fake {
+                name: "fake",
+                targets,
+                calls: Arc::default(),
+                broken: None,
+            };
+            Repo { dir, fake }
+        }
+        fn driver(&self) -> Driver {
+            Driver::new(self.dir.path()).with_adapter(self.fake.clone())
+        }
+        fn edit(&self, id: &str, content: &str) {
+            fs::write(self.dir.path().join(format!("{id}.src")), content).unwrap();
+        }
+    }
+
+    fn affected() -> TestRunParams {
+        TestRunParams {
+            selection: Selection::Affected,
+            filter: None,
+        }
+    }
+
+    fn all() -> TestRunParams {
+        TestRunParams {
+            selection: Selection::All,
+            filter: None,
+        }
+    }
+
+    fn outcomes(r: &Report) -> Vec<(&str, ItemOutcome)> {
+        r.items
+            .iter()
+            .map(|i| (i.name.as_str(), i.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_run_tests_every_node_in_dependency_order() {
+        let repo = Repo::new();
+        let r = repo.driver().test(&affected()).unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.items.len(), 6);
+        let calls = repo.fake.calls();
+        let pos = |c: &str| calls.iter().position(|x| x == c).unwrap();
+        assert!(pos("test fake:lib") < pos("test fake:app"), "{calls:?}");
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn a_rerun_with_no_changes_skips_every_test_and_names_the_hash() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        let r = d.test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.items.len(), 6);
+        let graph = d.graph().unwrap();
+        for i in &r.items {
+            assert_eq!(i.outcome, ItemOutcome::Skipped, "{i:?}");
+            let target = i.name.split("::").next().unwrap();
+            let hash = &graph.node_of(target).unwrap().hash;
+            assert!(
+                i.reason.as_deref().unwrap().contains(hash.as_str()),
+                "{i:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn editing_one_target_reruns_it_and_its_dependents_only() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        repo.edit("lib", "lib v2");
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:lib", "test fake:app"]);
+
+        repo.edit("app", "app v2");
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:app"]);
+        let skipped = r.items.iter().filter(|i| i.outcome == ItemOutcome::Skipped);
+        assert_eq!(skipped.count(), 4);
+    }
+
+    #[test]
+    fn a_failing_node_reruns_even_when_unchanged() {
+        let repo = Repo::new();
+        repo.edit("tool", "FAIL");
+        let d = repo.driver();
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(r.outcome, Outcome::Fail);
+        repo.fake.calls();
+
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+        assert_eq!(r.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn results_survive_a_new_driver() {
+        let repo = Repo::new();
+        repo.driver().test(&affected()).unwrap();
+        repo.fake.calls();
+        repo.driver().test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+    }
+
+    #[test]
+    fn selection_all_ignores_the_graph() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+        let r = d.test(&all()).unwrap();
+        assert_eq!(repo.fake.calls().len(), 3);
+        assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Pass));
+    }
+
+    #[test]
+    fn a_filter_keeps_matching_targets() {
+        let repo = Repo::new();
+        let r = repo
+            .driver()
+            .test(&TestRunParams {
+                selection: Selection::All,
+                filter: Some("app".into()),
+            })
+            .unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:app"]);
+        assert_eq!(
+            outcomes(&r),
+            [
+                ("fake:app::one", ItemOutcome::Pass),
+                ("fake:app::two", ItemOutcome::Pass)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_adapter_failure_is_a_tool_error_item_and_is_not_remembered() {
+        let mut repo = Repo::new();
+        repo.fake.broken = Some("fake:tool");
+        let d = repo.driver();
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(r.outcome, Outcome::ToolError);
+        let tool: Vec<_> = r.items.iter().filter(|i| i.name == "fake:tool").collect();
+        assert_eq!(tool.len(), 1);
+        assert_eq!(tool[0].outcome, ItemOutcome::ToolError);
+        assert_eq!(tool[0].reason.as_deref(), Some("runner crashed"));
+        repo.fake.calls();
+
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+    }
+
+    #[test]
+    fn builds_every_target_or_the_named_ones() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let r = d.build(&BuildRunParams::default()).unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(repo.fake.calls(), ["build fake:lib,fake:app,fake:tool"]);
+
+        repo.edit("tool", "FAIL");
+        let r = d
+            .build(&BuildRunParams {
+                targets: Some(vec!["fake:tool".into()]),
+            })
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Fail);
+        assert_eq!(outcomes(&r), [("fake:tool", ItemOutcome::Fail)]);
+    }
+
+    #[test]
+    fn building_an_unknown_target_is_a_tool_error() {
+        let repo = Repo::new();
+        let err = repo
+            .driver()
+            .build(&BuildRunParams {
+                targets: Some(vec!["fake:ghost".into()]),
+            })
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Internal(m) if m.contains("fake:ghost")));
+    }
+
+    #[test]
+    fn ci_builds_then_tests_everything() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+        let r = d.ci().unwrap();
+        let calls = repo.fake.calls();
+        assert_eq!(calls[0], "build fake:lib,fake:app,fake:tool");
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.items.len(), 3 + 6);
+    }
+
+    #[test]
+    fn targets_from_every_adapter_join_one_graph() {
+        let repo = Repo::new();
+        let other_file = repo.dir.path().join("web.src");
+        fs::write(&other_file, "web").unwrap();
+        let other = Fake {
+            name: "other",
+            targets: vec![Target {
+                id: "other:web".into(),
+                kind: TargetKind::Library,
+                inputs: vec![other_file],
+                deps: vec!["fake:lib".into()],
+            }],
+            calls: Arc::default(),
+            broken: None,
+        };
+        let d = repo.driver().with_adapter(other.clone());
+        assert_eq!(d.adapters(), ["fake", "other"]);
+        let g = d.graph().unwrap();
+        assert_eq!(g.node("other:web").unwrap().deps, ["fake:lib"]);
+        d.test(&affected()).unwrap();
+        assert_eq!(other.calls(), ["test other:web"]);
+    }
+
+    #[test]
+    fn the_outcome_prefers_fail_then_tool_error() {
+        let item = |o| RunItem {
+            name: "x".into(),
+            outcome: o,
+            reason: None,
+        };
+        use ItemOutcome::*;
+        let o = |v: Vec<ItemOutcome>| Report::from_items(v.into_iter().map(item).collect()).outcome;
+        assert_eq!(o(vec![]), Outcome::Pass);
+        assert_eq!(o(vec![Pass, Skipped]), Outcome::Pass);
+        assert_eq!(o(vec![Pass, ToolError]), Outcome::ToolError);
+        assert_eq!(o(vec![ToolError, Fail]), Outcome::Fail);
+    }
+
+    #[test]
+    fn for_repo_picks_adapters_by_what_the_root_holds() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(Driver::for_repo(t.path()).adapters().is_empty());
+        fs::write(t.path().join("Cargo.toml"), "").unwrap();
+        fs::write(t.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo"]);
+        fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+    }
+}

@@ -5,6 +5,7 @@
 //! [`Unimplemented`] answers with a tool error.
 
 pub mod cargo;
+pub mod driver;
 pub mod files;
 pub mod graph;
 pub mod junit;
