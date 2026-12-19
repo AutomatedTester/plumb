@@ -1,0 +1,349 @@
+//! Fakes of the neighbouring workstreams, so the pipeline is tested without
+//! a browser: a page that is both the browser session and the tree source,
+//! a resolver, and an in-memory timeline.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use plumb_browser::BrowserSession;
+use plumb_protocol::{
+    protocol::{Bounds, Candidate, HistoryPredicate, Locator, Node, ProbeMessage},
+    timeline::{Event, RunOutcome, Stream},
+    tool::{ToolError, ToolResult},
+};
+use plumb_semantic::{Resolution, TreeSource};
+use plumb_timeline::{Hash, Query, TimelineReader, TimelineWriter};
+use serde_json::Value;
+
+/// Builds a node with no children.
+pub fn node(id: &str, role: &str, name: &str, b: (f64, f64, f64, f64)) -> Node {
+    Node {
+        id: id.into(),
+        role: role.into(),
+        name: name.into(),
+        value: None,
+        states: vec![],
+        actions: if matches!(role, "button" | "link" | "option") {
+            vec!["press".into()]
+        } else if role == "textbox" {
+            vec!["type".into()]
+        } else {
+            vec![]
+        },
+        bounds: Bounds {
+            x: b.0,
+            y: b.1,
+            width: b.2,
+            height: b.3,
+        },
+        owner: None,
+        children: vec![],
+    }
+}
+
+/// An 800x600 document holding these children.
+pub fn page(children: Vec<Node>) -> Node {
+    let mut root = node("root", "document", "", (0.0, 0.0, 800.0, 600.0));
+    root.children = children;
+    root
+}
+
+pub fn by_role_name(role: &str, name: &str) -> Locator {
+    Locator {
+        role: Some(role.into()),
+        name: Some(name.into()),
+        ..Locator::default()
+    }
+}
+
+/// Matches role and name exactly, the way W4's resolver will for these
+/// simple trees.
+pub fn resolve(tree: &Node, locator: &Locator) -> ToolResult<Resolution> {
+    fn walk<'a>(n: &'a Node, l: &Locator, out: &mut Vec<&'a Node>) {
+        let role_ok = l.role.as_deref().map_or(true, |r| r == n.role);
+        let name_ok = l.name.as_deref().map_or(true, |r| r == n.name);
+        let handle_ok = l.handle.as_deref().map_or(true, |h| h == n.id);
+        if role_ok && name_ok && handle_ok {
+            out.push(n);
+        }
+        for c in &n.children {
+            walk(c, l, out);
+        }
+    }
+    let mut found = vec![];
+    walk(tree, locator, &mut found);
+    Ok(match found.as_slice() {
+        [] => Resolution::None,
+        [one] => Resolution::One(one.id.clone()),
+        many => Resolution::Ambiguous(
+            many.iter()
+                .map(|n| Candidate {
+                    node: n.id.clone(),
+                    locator: Locator {
+                        handle: Some(n.id.clone()),
+                        ..Locator::default()
+                    },
+                })
+                .collect(),
+        ),
+    })
+}
+
+/// What the page does when input arrives.
+type Reaction = Box<dyn FnOnce(&mut PageState) + Send>;
+
+pub struct PageState {
+    pub version: u64,
+    pub root: Node,
+    pub messages: VecDeque<ProbeMessage>,
+    /// Every `input.performActions` payload, in order.
+    pub inputs: Vec<Value>,
+    /// Run in order, one per input call, before the probe reports.
+    pub reactions: VecDeque<Reaction>,
+    /// Run on every snapshot, in order, one per call (to change the tree
+    /// between aiming and pressing).
+    pub on_snapshot: VecDeque<Reaction>,
+    /// When set, the probe reports busy with these reasons and never idle.
+    pub stuck: Option<Vec<String>>,
+    pub snapshots: usize,
+}
+
+impl PageState {
+    /// Replaces the tree and bumps the version, as a re-render would.
+    pub fn rerender(&mut self, root: Node) {
+        self.root = root;
+        self.version += 1;
+    }
+}
+
+/// A page: the browser session and the tree source in one, with a probe
+/// that reports busy then idle after every committing input, as
+/// `probe/web` does.
+pub struct FakePage {
+    pub state: Mutex<PageState>,
+}
+
+impl FakePage {
+    pub fn new(root: Node) -> Self {
+        FakePage {
+            state: Mutex::new(PageState {
+                version: 1,
+                root,
+                messages: VecDeque::new(),
+                inputs: vec![],
+                reactions: VecDeque::new(),
+                on_snapshot: VecDeque::new(),
+                stuck: None,
+                snapshots: 0,
+            }),
+        }
+    }
+
+    pub fn on_input(&self, f: impl FnOnce(&mut PageState) + Send + 'static) {
+        self.state.lock().unwrap().reactions.push_back(Box::new(f));
+    }
+
+    /// The next input does nothing to the page.
+    pub fn skip_input(&self) {
+        self.on_input(|_| {});
+    }
+
+    pub fn on_snapshot(&self, f: impl FnOnce(&mut PageState) + Send + 'static) {
+        self.state
+            .lock()
+            .unwrap()
+            .on_snapshot
+            .push_back(Box::new(f));
+    }
+
+    pub fn inputs(&self) -> Vec<Value> {
+        self.state.lock().unwrap().inputs.clone()
+    }
+
+    /// The flattened list of primitive actions sent, as `type` strings
+    /// (`pointerMove`, `pointerDown`, `keyDown`, `scroll`, ...).
+    pub fn primitive_kinds(&self) -> Vec<String> {
+        self.inputs()
+            .iter()
+            .flat_map(|payload| payload.as_array().cloned().unwrap_or_default())
+            .flat_map(|source| source["actions"].as_array().cloned().unwrap_or_default())
+            .filter_map(|a| a["type"].as_str().map(str::to_owned))
+            .filter(|t| t != "pause")
+            .collect()
+    }
+}
+
+fn contains(b: &Bounds, x: f64, y: f64) -> bool {
+    x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height
+}
+
+/// The deepest, last-painted node at a point: later siblings paint over
+/// earlier ones, children over parents.
+fn hit(n: &Node, x: f64, y: f64) -> Option<String> {
+    if n.states.iter().any(|s| s == "hidden") || !contains(&n.bounds, x, y) {
+        return None;
+    }
+    for c in n.children.iter().rev() {
+        if let Some(id) = hit(c, x, y) {
+            return Some(id);
+        }
+    }
+    Some(n.id.clone())
+}
+
+#[async_trait]
+impl BrowserSession for FakePage {
+    async fn navigate(&self, _: &str) -> ToolResult<()> {
+        Ok(())
+    }
+    async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
+        Ok("preload-1".into())
+    }
+    async fn probe_call(&self, _: Value) -> ToolResult<Value> {
+        Err(ToolError::Internal(
+            "the fake page takes no probe calls".into(),
+        ))
+    }
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        let next = self.state.lock().unwrap().messages.pop_front();
+        match next {
+            Some(m) => Ok(m),
+            // A quiet page: nothing more will ever arrive.
+            None => std::future::pending().await,
+        }
+    }
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        let mut s = self.state.lock().unwrap();
+        s.inputs.push(actions);
+        if let Some(r) = s.reactions.pop_front() {
+            r(&mut s);
+        }
+        // Like probe/web, only committing input (press, key, wheel) makes
+        // the probe report busy; a bare pointer move does not.
+        let text = s.inputs.last().map(Value::to_string).unwrap_or_default();
+        if !["pointerDown", "keyDown", "\"scroll\""]
+            .iter()
+            .any(|k| text.contains(k))
+        {
+            return Ok(());
+        }
+        s.messages.push_back(ProbeMessage::Busy {
+            reasons: vec!["input".into()],
+        });
+        match s.stuck.clone() {
+            Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
+            None => {
+                let version = s.version;
+                s.messages.push_back(ProbeMessage::Idle { version });
+            }
+        }
+        Ok(())
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        Ok(vec![0x89, b'P', b'N', b'G'])
+    }
+}
+
+#[async_trait]
+impl TreeSource for FakePage {
+    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
+        let mut s = self.state.lock().unwrap();
+        s.snapshots += 1;
+        if let Some(r) = s.on_snapshot.pop_front() {
+            r(&mut s);
+        }
+        Ok((s.version, s.root.clone()))
+    }
+    async fn hit_test(&self, x: f64, y: f64) -> ToolResult<Option<String>> {
+        Ok(hit(&self.state.lock().unwrap().root, x, y))
+    }
+}
+
+/// An in-memory timeline for one run.
+#[derive(Default)]
+pub struct FakeTimeline {
+    pub events: Mutex<Vec<Event>>,
+}
+
+impl FakeTimeline {
+    pub fn with(events: Vec<(Stream, Value)>) -> Self {
+        let t = FakeTimeline::default();
+        for (stream, body) in events {
+            t.append(stream, None, body).unwrap();
+        }
+        t
+    }
+
+    pub fn streams(&self) -> Vec<Stream> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.stream)
+            .collect()
+    }
+}
+
+impl TimelineWriter for FakeTimeline {
+    fn run(&self) -> &str {
+        "r1"
+    }
+    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+        let mut events = self.events.lock().unwrap();
+        let seq = events.len() as u64;
+        events.push(Event {
+            seq,
+            t: seq * 1000,
+            stream,
+            run: "r1".into(),
+            cause: cause.map(str::to_owned),
+            body,
+        });
+        Ok(seq)
+    }
+    fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
+        Ok(Hash(format!("sha256:{}", "0".repeat(64))))
+    }
+    fn declare_nondeterminism(&self, _: &str) -> ToolResult<()> {
+        Ok(())
+    }
+    fn finish(&self, _: RunOutcome) -> ToolResult<()> {
+        Ok(())
+    }
+}
+
+impl TimelineReader for FakeTimeline {
+    fn events(&self, _: &str, _: &Query) -> ToolResult<Vec<Event>> {
+        Ok(self.events.lock().unwrap().clone())
+    }
+    fn blob(&self, _: &Hash) -> ToolResult<Vec<u8>> {
+        Ok(vec![])
+    }
+    fn history(
+        &self,
+        _: &str,
+        predicate: HistoryPredicate,
+        subject: &dyn Fn(&Event) -> bool,
+        other: Option<&dyn Fn(&Event) -> bool>,
+    ) -> ToolResult<(bool, Vec<u64>)> {
+        let events = self.events.lock().unwrap();
+        let hits: Vec<u64> = events
+            .iter()
+            .filter(|e| subject(e))
+            .map(|e| e.seq)
+            .collect();
+        Ok(match predicate {
+            HistoryPredicate::Once => (hits.len() == 1, hits),
+            HistoryPredicate::Never => (hits.is_empty(), hits),
+            HistoryPredicate::Before => {
+                let other = other.expect("before needs another matcher");
+                let first_other = events.iter().find(|e| other(e)).map(|e| e.seq);
+                match (hits.first(), first_other) {
+                    (Some(&s), Some(o)) => (s < o, vec![s, o]),
+                    (s, o) => (false, s.copied().into_iter().chain(o).collect()),
+                }
+            }
+        })
+    }
+}
