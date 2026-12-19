@@ -265,7 +265,35 @@ impl<'a> Watcher<'a> {
     /// One step. The first step treats every node as changed. Returns
     /// `None` when nothing changed.
     pub fn poll(&mut self) -> ToolResult<Option<WatchReport>> {
-        todo!()
+        let graph = self.driver.graph()?;
+        let now: BTreeMap<String, String> = graph
+            .nodes()
+            .map(|n| (n.id.clone(), n.hash.clone()))
+            .collect();
+        let changed: Vec<&crate::graph::Node> = graph
+            .nodes()
+            .filter(|n| self.seen.as_ref().and_then(|s| s.get(&n.id)) != Some(&n.hash))
+            .collect();
+        let first = self.seen.is_none();
+        self.seen = Some(now);
+        if changed.is_empty() && !first {
+            return Ok(None);
+        }
+        // A node's hash covers its dependencies', so every dependent of a
+        // change has changed too.
+        let targets = changed.iter().flat_map(|n| n.members.clone()).collect();
+        let build = self.driver.build(&BuildRunParams {
+            targets: Some(targets),
+        })?;
+        let test = self.driver.test(&TestRunParams {
+            selection: Selection::Affected,
+            filter: None,
+        })?;
+        Ok(Some(WatchReport {
+            changed: changed.iter().map(|n| n.id.clone()).collect(),
+            build,
+            test,
+        }))
     }
 
     /// Polls every `interval` until `on_step` returns false. Steps where
