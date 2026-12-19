@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plumb.dev/spec/timeline.schema.json",
+  "title": "Plumb timeline",
+  "description": "One append-only log per run, ordered by the run clock. In phase 1 the clock is wall time and every run is declared nondeterministic; the field becomes virtual time when the world controller lands, with no format change.",
+  "$defs": {
+    "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame"] },
+    "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "Event": {
+      "type": "object",
+      "required": ["seq", "t", "stream", "run", "body"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0, "description": "Position in the run, starting at 0, with no gaps." },
+        "t": { "type": "integer", "minimum": 0, "description": "Nanoseconds since the run started, on the run clock." },
+        "stream": { "$ref": "#/$defs/Stream" },
+        "run": { "type": "string" },
+        "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
+        "body": {
+          "oneOf": [
+            { "type": "object", "not": { "required": ["blob"] } },
+            {
+              "type": "object",
+              "required": ["blob"],
+              "properties": { "blob": { "$ref": "#/$defs/Hash" }, "media_type": { "type": "string" } },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Run": {
+      "type": "object",
+      "required": ["id", "started_at", "outcome", "nondeterminism"],
+      "properties": {
+        "id": { "type": "string" },
+        "started_at": { "type": "string", "format": "date-time" },
+        "outcome": { "enum": ["pass", "fail", "tool_error", "running"] },
+        "nondeterminism": {
+          "description": "Every source of nondeterminism this run declared. An empty list means the run is fully controlled.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "dep_hash": { "$ref": "#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

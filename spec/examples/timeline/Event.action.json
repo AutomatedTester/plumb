@@ -1,0 +1,1 @@
+{"seq":0,"t":1500000,"stream":"action","run":"r1","cause":"a1","body":{"intent":"tap","locator":{"role":"button","name":"Pay"},"node":"n12"}}
