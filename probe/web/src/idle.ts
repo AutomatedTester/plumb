@@ -7,9 +7,19 @@
 // work (setInterval, infinite animations, `register(work, true)`) never
 // keeps it busy.
 //
-// Every committing input (pointerdown, keydown, wheel) is reported at once
-// as busy with reason "input", before the page's own handlers run, so the
-// daemon can tell the idle that follows an input from an older one.
+// Every committing input (pointerdown, keydown, wheel) is marked at once
+// with a busy whose only reason is "input", before the page's own handlers
+// run. The daemon counts the marks for the inputs it sent and only accepts
+// the idle after the last one. A pressed button or key stays pending until
+// it is released, so the click or keyup handlers run before idle.
+//
+// Only the top-level document reports: frames share the channel and their
+// messages could not be told apart. Leaving the page is busy until the next
+// page's probe takes over. A fetch stays pending until its body is read.
+//
+// Work re-armed from its own callback (a polling setTimeout, an animation
+// loop) counts as periodic, so it cannot keep the page busy forever. Timers
+// further out than TIMER_HORIZON_MS are background work too.
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[] }
@@ -130,6 +140,7 @@ interface IdleWindow {
   requestAnimationFrame: (cb: (t: number) => void) => number;
   cancelAnimationFrame: (id: number) => void;
   addEventListener: (type: string, cb: () => void, options?: unknown) => void;
+  top?: unknown;
   document?: {
     readyState?: string;
     getAnimations?: () => Array<{
@@ -148,6 +159,7 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
  */
 export function installIdle(target: Window, tracker: IdleTracker): void {
   const win = target as unknown as IdleWindow;
+  if (win.top !== undefined && win.top !== target) return;
   const raf = win.requestAnimationFrame.bind(win);
 
   if (win.document?.readyState !== undefined && win.document.readyState !== "complete") {
@@ -158,10 +170,12 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   const fetch = win.fetch;
   if (fetch) {
     win.fetch = function (input, init) {
-      const end = tracker.begin(`fetch ${describeRequest(input, init)}`);
+      const what = describeRequest(input, init);
+      const end = tracker.begin(`fetch ${what}`);
       try {
         return fetch.call(win, input, init).then(
           (r) => {
+            trackBody(r, what, tracker);
             end();
             return r;
           },
@@ -201,18 +215,21 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   const setTimeout = win.setTimeout.bind(win);
   const clearTimeout = win.clearTimeout.bind(win);
   const timers = new Map<number, () => void>();
+  let inTimer = false;
   win.setTimeout = (cb: unknown, ms?: number, ...args: unknown[]) => {
     const delay = Number(ms ?? 0) || 0;
-    if (typeof cb !== "function" || delay > TIMER_HORIZON_MS) {
+    if (typeof cb !== "function" || delay > TIMER_HORIZON_MS || inTimer) {
       return setTimeout(cb, ms, ...args);
     }
     const end = tracker.begin(`timer ${delay}ms`);
     const id = setTimeout(
       (...a: unknown[]) => {
         timers.delete(id);
+        inTimer = true;
         try {
           (cb as (...a: unknown[]) => void)(...a);
         } finally {
+          inTimer = false;
           end();
         }
       },
@@ -232,13 +249,17 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
 
   const cancelAnimationFrame = win.cancelAnimationFrame.bind(win);
   const frames = new Map<number, () => void>();
+  let inFrame = false;
   win.requestAnimationFrame = (cb) => {
+    if (inFrame) return raf(cb);
     const end = tracker.begin("render");
     const id = raf((t) => {
       frames.delete(id);
+      inFrame = true;
       try {
         cb(t);
       } finally {
+        inFrame = false;
         end();
       }
     });
@@ -265,11 +286,63 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     });
   }
 
+  const capture = { capture: true, passive: true };
   for (const type of COMMITTING_INPUTS) {
-    win.addEventListener(type, () => tracker.input(), { capture: true, passive: true });
+    win.addEventListener(type, () => tracker.input(), capture);
   }
+  // A pressed button or key is pending until released, so idle cannot
+  // fall between pointerdown and the click, or keydown and keyup.
+  const held = (press: string, releases: string[], reason: string) => {
+    let release: (() => void) | undefined;
+    win.addEventListener(
+      press,
+      () => {
+        release ??= tracker.begin(reason);
+      },
+      capture,
+    );
+    for (const type of releases) {
+      win.addEventListener(
+        type,
+        () => {
+          release?.();
+          release = undefined;
+        },
+        capture,
+      );
+    }
+  };
+  held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
+  held("keydown", ["keyup"], "key pressed");
+  held("scroll", ["scrollend"], "scroll");
+
+  // The next page's probe reports from its own load.
+  win.addEventListener("pagehide", () => void tracker.begin("navigation"), capture);
 
   tracker.announce();
+}
+
+const BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
+
+/** Keeps a response pending while the app reads its body. */
+function trackBody(response: unknown, what: string, tracker: IdleTracker): void {
+  if (typeof response !== "object" || response === null) return;
+  const r = response as Record<string, unknown>;
+  for (const name of BODY_READERS) {
+    const read = r[name];
+    if (typeof read !== "function") continue;
+    r[name] = (...args: unknown[]) => {
+      const end = tracker.begin(`read ${what}`);
+      try {
+        const reading = (read as (...a: unknown[]) => Promise<unknown>).apply(response, args);
+        reading.then(end, end);
+        return reading;
+      } catch (e) {
+        end();
+        throw e;
+      }
+    };
+  }
 }
 
 function describeRequest(input: unknown, init?: { method?: string }): string {
@@ -293,11 +366,13 @@ export function startIdle(
   const channel = new MessageChannel();
   const queue: Array<() => void> = [];
   channel.port1.onmessage = () => queue.shift()?.();
+  const task = (cb: () => void) => {
+    queue.push(cb);
+    channel.port2.postMessage(null);
+  };
+  // A hidden page gets no frames: fall back to a task.
   const afterFrame = (cb: () => void) =>
-    raf(() => {
-      queue.push(cb);
-      channel.port2.postMessage(null);
-    });
+    target.document.hidden ? task(cb) : void raf(() => task(cb));
   const tracker = new IdleTracker(send, version, afterFrame);
   installIdle(target, tracker);
   return tracker;

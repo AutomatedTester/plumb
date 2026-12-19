@@ -175,27 +175,22 @@ fn agrees(want: &Option<String>, found: Option<&Value>) -> bool {
         .map_or(true, |w| found.and_then(Value::as_str) == Some(w))
 }
 
-/// Whether a body mentions what the locator describes: an action's own
-/// `locator`, or any node (an object with a `role`) anywhere in it.
+/// Whether a body mentions a node the locator describes: any object with a
+/// `role`, anywhere in it, whose role, name and id (`id`, or `node` in an
+/// action record) agree. An action's own `locator` says how a test found
+/// the node, not what it reached, so it is never searched.
 fn mentions(body: &Value, l: &Locator) -> bool {
-    let has = |obj: &serde_json::Map<String, Value>, key: &str, want: &Option<String>| {
-        agrees(want, obj.get(key))
-    };
     match body {
         Value::Object(obj) => {
-            let is_locator = obj
-                .get("locator")
-                .and_then(Value::as_object)
-                .is_some_and(|loc| {
-                    has(loc, "role", &l.role)
-                        && has(loc, "name", &l.name)
-                        && has(loc, "handle", &l.handle)
-                });
+            let id = obj.get("id").or_else(|| obj.get("node"));
             let is_node = obj.get("role").is_some_and(Value::is_string)
-                && has(obj, "role", &l.role)
-                && has(obj, "name", &l.name)
-                && has(obj, "id", &l.handle);
-            is_locator || is_node || obj.values().any(|v| mentions(v, l))
+                && agrees(&l.role, obj.get("role"))
+                && agrees(&l.name, obj.get("name"))
+                && agrees(&l.handle, id);
+            is_node
+                || obj
+                    .iter()
+                    .any(|(key, v)| key != "locator" && mentions(v, l))
         }
         Value::Array(items) => items.iter().any(|v| mentions(v, l)),
         _ => false,
@@ -393,7 +388,8 @@ mod tests {
         FakeTimeline::with(vec![
             (
                 Stream::Action,
-                json!({"intent": "tap", "locator": {"role": "button", "name": "Pay"}, "node": "b1"}),
+                json!({"intent": "tap", "locator": {"role": "button", "name": "Pay"},
+                       "node": "b1", "role": "button", "name": "Pay"}),
             ),
             (
                 Stream::Network,

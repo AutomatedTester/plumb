@@ -16,6 +16,8 @@ use crate::{diff::diff, settle, ActResult, Actor, SettleFrom};
 /// Where the pipeline will press, once it has aimed on a still tree.
 struct Aim {
     target: String,
+    role: String,
+    name: String,
     point: Option<(f64, f64)>,
 }
 
@@ -32,6 +34,7 @@ pub(crate) async fn perform(
     let session = params.session.as_str();
     let mut first: Option<(u64, Node)> = None;
     let mut attempts = 0;
+    let mut scrolled_from: Option<Bounds> = None;
     let aim = loop {
         if attempts == actor.config.max_attempts {
             return Err(not_actionable(
@@ -51,12 +54,21 @@ pub(crate) async fn perform(
 
         let viewport = root.bounds;
         if !in_view(&target.bounds, &viewport) {
+            if scrolled_from == Some(target.bounds) {
+                return Err(not_actionable(
+                    format!("could not scroll {} into view", describe(target)),
+                    session,
+                ));
+            }
+            scrolled_from = Some(target.bounds);
             scroll_towards(actor, &target.bounds, &viewport).await?;
             continue; // Scrolling can re-render: resolve again.
         }
         if params.intent == Intent::Scroll {
             break Aim {
                 target: target.id.clone(),
+                role: target.role.clone(),
+                name: target.name.clone(),
                 point: None,
             };
         }
@@ -71,6 +83,8 @@ pub(crate) async fn perform(
         if params.intent == Intent::Hover {
             break Aim {
                 target: target.id.clone(),
+                role: target.role.clone(),
+                name: target.name.clone(),
                 point: Some(point),
             };
         }
@@ -80,6 +94,8 @@ pub(crate) async fn perform(
         if now == version {
             break Aim {
                 target: target.id.clone(),
+                role: target.role.clone(),
+                name: target.name.clone(),
                 point: Some(point),
             };
         }
@@ -92,6 +108,8 @@ pub(crate) async fn perform(
             "intent": params.intent,
             "locator": params.locator,
             "node": aim.target,
+            "role": aim.role,
+            "name": aim.name,
             "point": aim.point.map(|(x, y)| json!({"x": x, "y": y})),
         }),
     )?;
@@ -107,18 +125,23 @@ pub(crate) async fn perform(
                 .unwrap_or_default()
                 .chars()
                 .flat_map(|c| {
-                    let c = c.to_string();
+                    let key = webdriver_key(c);
                     [
-                        json!({"type": "keyDown", "value": c}),
-                        json!({"type": "keyUp", "value": c}),
+                        json!({"type": "keyDown", "value": key}),
+                        json!({"type": "keyUp", "value": key}),
                     ]
                 })
                 .collect();
-            actor
-                .browser
-                .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
-                .await?;
-            settle_and_log(actor, &cause).await?;
+            if !keys.is_empty() {
+                let presses = keys.len() / 2;
+                actor
+                    .browser
+                    .perform_input(
+                        json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]),
+                    )
+                    .await?;
+                settle_and_log(actor, presses, &cause).await?;
+            }
         }
         // Hover only moves; scroll already settled after each wheel turn.
         Intent::Hover | Intent::Scroll => {}
@@ -146,13 +169,22 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
             json!({"type": "pointerUp", "button": 0}),
         ]))
         .await?;
-    settle_and_log(actor, cause).await
+    settle_and_log(actor, 1, cause).await
 }
 
-async fn settle_and_log(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
+/// The WebDriver key for a character: Enter and Tab have their own codes.
+fn webdriver_key(c: char) -> String {
+    match c {
+        '\n' => "\u{E007}".into(),
+        '\t' => "\u{E004}".into(),
+        c => c.to_string(),
+    }
+}
+
+async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<()> {
     let settled = settle(
         actor.browser,
-        SettleFrom::Input { inputs: 1 },
+        SettleFrom::Input { inputs },
         actor.config.idle_ceiling,
     )
     .await?;

@@ -1,6 +1,6 @@
 //! The tree diff an action replies with: what changed, by node id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use plumb_protocol::protocol::{Node, NodeFields, TreeDiff, TreeOp};
 
@@ -17,7 +17,8 @@ fn index<'a>(n: &'a Node, parent: Option<&'a str>, out: &mut Index<'a>, order: &
 
 /// The operations that turn `from` into `to`. A removed or added subtree is
 /// reported once, at its root. A node that moved to another parent is a
-/// remove and an add. Removes come first, then adds, then changes, each in
+/// remove and an add, and so is a node whose siblings were reordered
+/// around it. Removes come first, then adds, then changes, each in
 /// document order.
 pub fn diff(from_version: u64, from: &Node, to_version: u64, to: &Node) -> TreeDiff {
     let (mut before, mut before_order) = (Index::new(), Vec::new());
@@ -25,11 +26,36 @@ pub fn diff(from_version: u64, from: &Node, to_version: u64, to: &Node) -> TreeD
     index(from, None, &mut before, &mut before_order);
     index(to, None, &mut after, &mut after_order);
 
-    // A node survives if it is in both trees under the same parent.
-    let survives = |id: &str| match (before.get(id), after.get(id)) {
+    let same_parent = |id: &str| match (before.get(id), after.get(id)) {
         (Some((p1, _)), Some((p2, _))) => p1 == p2,
         _ => false,
     };
+    // Siblings that kept their parent but not their order: the longest run
+    // that kept its order stays, the rest move (a remove and an add).
+    let mut moved = HashSet::new();
+    for &id in &before_order {
+        let (Some((_, old)), Some((_, new))) = (before.get(id), after.get(id)) else {
+            continue;
+        };
+        let kept = |n: &&Node| same_parent(&n.id);
+        let old: Vec<&str> = old
+            .children
+            .iter()
+            .filter(kept)
+            .map(|c| c.id.as_str())
+            .collect();
+        let new: Vec<&str> = new
+            .children
+            .iter()
+            .filter(kept)
+            .map(|c| c.id.as_str())
+            .collect();
+        let stay = longest_common_subsequence(&old, &new);
+        moved.extend(old.into_iter().filter(|id| !stay.contains(id)));
+    }
+    // A node survives if it is in both trees under the same parent, in the
+    // same order among its surviving siblings.
+    let survives = |id: &str| same_parent(id) && !moved.contains(id);
     // Only the root of a gone or new subtree is reported.
     let reported_root = |id: &str, tree: &Index| match tree[id].0 {
         Some(parent) => survives(parent),
@@ -73,6 +99,33 @@ pub fn diff(from_version: u64, from: &Node, to_version: u64, to: &Node) -> TreeD
         to_version,
         ops,
     }
+}
+
+/// The longest run of ids that appears in the same order in both lists.
+fn longest_common_subsequence<'a>(a: &[&'a str], b: &[&'a str]) -> HashSet<&'a str> {
+    let mut len = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            len[i][j] = if a[i] == b[j] {
+                len[i + 1][j + 1] + 1
+            } else {
+                len[i + 1][j].max(len[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, HashSet::new());
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.insert(a[i]);
+            i += 1;
+            j += 1;
+        } else if len[i + 1][j] >= len[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 fn changed(a: &Node, b: &Node) -> NodeFields {

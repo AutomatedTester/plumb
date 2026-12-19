@@ -30,14 +30,21 @@ pub struct Settled {
 
 /// Reads probe messages until the app is idle. If it is still busy at the
 /// ceiling, fails with `not_idle` naming what was pending.
+///
+/// The wait ends by dropping the `next_probe_message` future at the
+/// ceiling, so the browser session must not lose a message when that
+/// future is dropped (a `tokio::sync::mpsc` receiver is safe).
 pub async fn settle(
     browser: &dyn BrowserSession,
     from: SettleFrom,
     ceiling: Duration,
 ) -> ActResult<Settled> {
     let deadline = tokio::time::Instant::now() + ceiling;
-    let mut seen_input = from == SettleFrom::Load;
-    let _ = from;
+    // Input marks still to see before an idle counts.
+    let mut marks_left = match from {
+        SettleFrom::Input { inputs } => inputs,
+        SettleFrom::Load => 0,
+    };
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
     loop {
@@ -47,12 +54,12 @@ pub async fn settle(
         };
         match message {
             ProbeMessage::Busy { reasons } => {
-                if reasons.iter().any(|r| r == INPUT) {
-                    seen_input = true;
+                if reasons.len() == 1 && reasons[0] == INPUT {
+                    marks_left = marks_left.saturating_sub(1);
                 }
                 pending = reasons;
             }
-            ProbeMessage::Idle { version } if seen_input => {
+            ProbeMessage::Idle { version } if marks_left == 0 => {
                 return Ok(Settled { version, logs });
             }
             ProbeMessage::Idle { .. } => pending.clear(),
@@ -62,7 +69,8 @@ pub async fn settle(
     }
 }
 
-/// The busy reason the probe gives for an input it saw.
+/// The probe's mark for an input it saw: a busy with this as its only
+/// reason.
 const INPUT: &str = "input";
 
 /// The error for an app that never went idle.
