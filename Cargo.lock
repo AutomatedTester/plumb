@@ -640,7 +640,6 @@ dependencies = [
  "base64",
  "futures-util",
  "plumb-protocol",
- "serde",
  "serde_json",
  "thiserror",
  "tokio",

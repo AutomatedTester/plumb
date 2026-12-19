@@ -89,14 +89,30 @@ fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// A daemon-owned headless Chromium with one top-level browsing context.
-/// Dropping it without [`Chromium::close`] kills chromedriver, which takes
-/// Chrome down with it.
+/// Dropping it without [`Chromium::close`] kills Chrome and chromedriver.
 #[derive(Debug)]
 pub struct Chromium {
     bidi: BidiClient,
     context: String,
     probe: Mutex<broadcast::Receiver<BidiEvent>>,
     driver: Child,
+    browser_pid: Option<u32>,
+    closed: bool,
+}
+
+impl Drop for Chromium {
+    fn drop(&mut self) {
+        // Chrome outlives a killed chromedriver, so stop it directly.
+        // chromedriver itself is killed on drop.
+        #[cfg(unix)]
+        if let (false, Some(pid)) = (self.closed, self.browser_pid) {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 fn internal(what: impl std::fmt::Display) -> ToolError {
@@ -118,11 +134,15 @@ impl Chromium {
         if let Some(chrome) = &options.chrome {
             chrome_options["binary"] = json!(chrome);
         }
-        bidi.command(
-            "session.new",
-            json!({"capabilities": {"alwaysMatch": {"goog:chromeOptions": chrome_options}}}),
-        )
-        .await?;
+        let session = bidi
+            .command(
+                "session.new",
+                json!({"capabilities": {"alwaysMatch": {"goog:chromeOptions": chrome_options}}}),
+            )
+            .await?;
+        let browser_pid = session["capabilities"]["goog:processID"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok());
         let tree = bidi
             .command("browsingContext.getTree", json!({"maxDepth": 0}))
             .await?;
@@ -140,6 +160,8 @@ impl Chromium {
             context,
             probe,
             driver,
+            browser_pid,
+            closed: false,
         })
     }
 
@@ -150,7 +172,7 @@ impl Chromium {
 
     /// Chrome's process id, as chromedriver reported it.
     pub fn browser_pid(&self) -> Option<u32> {
-        None
+        self.browser_pid
     }
 
     /// The top-level browsing context this session drives.
@@ -161,6 +183,7 @@ impl Chromium {
     /// Ends the BiDi session, which closes Chrome, then stops chromedriver.
     pub async fn close(mut self) -> ToolResult<()> {
         let ended = self.bidi.command("session.end", json!({})).await;
+        self.closed = ended.is_ok();
         let _ = self.driver.kill().await;
         ended.map(drop).map_err(Into::into)
     }
