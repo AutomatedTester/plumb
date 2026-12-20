@@ -1,0 +1,51 @@
+//! The world a test runs in, controlled.
+//!
+//! Plumb gates every request the browser makes and gives each test its own
+//! browser state and device. `spec/world.md` is the contract; the shapes
+//! are in `plumb_protocol::world`.
+//!
+//! This crate holds the parts that need no browser: matching requests to
+//! the `[world]` table ([`gate`]), URL globs ([`glob`]), pass-through hosts
+//! ([`host`]), per-test overrides ([`overrides`]) and where tapes live
+//! ([`tape`]).
+
+pub mod gate;
+pub mod glob;
+pub mod host;
+pub mod overrides;
+pub mod tape;
+
+use plumb_protocol::tool::ToolError;
+
+/// A `[world]` table or tape Plumb cannot use. Each is a tool error: the
+/// test neither passes nor fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WorldError {
+    /// Two fixtures fit a request equally well.
+    #[error("fixtures {} both answer {method} {url} equally well; make one's url glob more specific", .fixtures.join(" and "))]
+    FixtureTie {
+        fixtures: Vec<String>,
+        method: String,
+        url: String,
+    },
+    /// A `pass_through` entry is not a host pattern.
+    #[error("pass_through entry {0:?} is not a host pattern (spec/world.md)")]
+    BadHost(String),
+    /// A tape path would leave its package: `tapes.dir` or the suite path
+    /// is absolute or has a `..` part.
+    #[error("tape path {0:?} must stay inside its package: no absolute path and no ..")]
+    BadTapePath(String),
+    /// Two tests of one suite would record to the same tape.
+    #[error("tests {first:?} and {second:?} would both record to {path}")]
+    TapeClash {
+        first: String,
+        second: String,
+        path: String,
+    },
+}
+
+impl From<WorldError> for ToolError {
+    fn from(e: WorldError) -> Self {
+        ToolError::Internal(e.to_string())
+    }
+}
