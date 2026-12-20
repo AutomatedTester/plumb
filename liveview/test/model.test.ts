@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyDiff, clockAt, exchangesAt, frameAt, formatTime, parseEvents, summary, treeAt, type SemanticNode } from "../src/model.ts";
+import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, parseEvents, summary, treeAt, type SemanticNode } from "../src/model.ts";
 import { fixture } from "./helpers.ts";
 
 const names = (node: SemanticNode): string[] => [`${node.role} ${node.name}`, ...node.children.flatMap(names)];
@@ -162,4 +162,22 @@ test("summary describes each step of a request", () => {
   assert.equal(net({ phase: "response", status: 200, duration_ms: 9, answered_by: { kind: "pass_through", host: "fonts.example" } }), "GET /a 200 (9 ms) from pass-through fonts.example");
   assert.equal(net({ phase: "error", error: "net::ERR_ABORTED", duration_ms: 2 }), "GET /a failed: net::ERR_ABORTED");
   assert.equal(net({ phase: "refused" }), "GET /a refused: no fixture, tape or pass-through answers it");
+});
+
+test("startingSnapshot finds the snapshot a run was restored from before the app opened", () => {
+  const { events } = fixture("runs-from-snapshot");
+  assert.deepEqual(startingSnapshot(events), {
+    seq: 1,
+    name: "two-runs-one-failed",
+    id: "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa",
+    state: "sha256:4395405765e2f716af331de94cec6bc1c99a2f2ebcf95f1eee27f13c29abaa7b",
+    bytes: 152,
+  });
+  assert.equal(startingSnapshot(fixture("checkout-pass").events), undefined);
+});
+
+test("summary describes Plumb's own records on the action stream", () => {
+  const { events } = fixture("runs-from-snapshot");
+  assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (152 bytes)");
+  assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "session.reaped", idle_ms: 5000 } }), "plumb: session.reaped");
 });

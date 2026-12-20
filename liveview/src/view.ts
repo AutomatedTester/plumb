@@ -3,6 +3,7 @@
 import {
   STREAMS,
   clockAt,
+  startingSnapshot,
   describeAnswer,
   exchangesAt,
   formatTime,
@@ -132,7 +133,25 @@ const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
   running: "This run has not finished.",
 };
 
-function runHeader(run: Run): ChildArg[] {
+/** What the run's browser held when the app opened. */
+function startingState(run: Run, events: TimelineEvent[]): ChildArg[] {
+  const snapshot = startingSnapshot(events);
+  // A run still going may restore a snapshot before its first action.
+  const opened = events.some((e) => e.stream === "action" && e.body["source"] !== "plumb");
+  return [
+    h("h3", {}, "Starting state"),
+    snapshot
+      ? [
+          note(`Snapshot ${snapshot.name}, restored at event ${snapshot.seq} before the app opened`),
+          note(`Snapshot id ${snapshot.id}, ${snapshot.bytes} bytes of browser state`),
+        ]
+      : run.outcome === "running" && !opened
+        ? note("Not known yet: the app has not opened.")
+        : note("An empty browser: this run did not start from a snapshot."),
+  ];
+}
+
+function runHeader(run: Run, events: TimelineEvent[]): ChildArg[] {
   const note_ = OUTCOME_NOTES[run.outcome];
   return [
     h("h2", {}, `Run ${run.id}`),
@@ -143,6 +162,7 @@ function runHeader(run: Run): ChildArg[] {
     run.nondeterminism.length === 0
       ? note("None: this run was fully controlled.")
       : h("ul", { "aria-labelledby": "nondeterminism-heading" }, run.nondeterminism.map((n) => h("li", { "aria-label": n }, n))),
+    ...startingState(run, events),
   ];
 }
 
@@ -417,7 +437,7 @@ export function render(state: State, blobUrl: (hash: string) => string): VNode {
         {},
         current
           ? [
-              ...runHeader(current.run),
+              ...runHeader(current.run, current.events),
               current.divergence ? divergenceView(current.divergence, blobUrl) : null,
               streamFilter(state),
               eventTable(state, current.events),
