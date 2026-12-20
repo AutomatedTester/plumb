@@ -163,6 +163,14 @@ async fn serve() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
                     let _ = socket.shutdown().await;
                     return;
                 }
+                if path == "/redirect307" {
+                    let reply = "HTTP/1.1 307 Temporary Redirect\r\nlocation: /api\r\n\
+                                 access-control-allow-origin: *\r\ncontent-length: 0\r\n\
+                                 connection: close\r\n\r\n";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
                 if path == "/gzip" {
                     // "zipped text", gzipped.
                     let gz: &[u8] = &[
@@ -511,10 +519,12 @@ async fn record_mode_tapes_request_bodies() {
              body: JSON.stringify({{name: 'run', n: 1}})}})).text();\
            await (await fetch({bytes:?}, {{method: 'PUT', \
              body: new Uint8Array([0, 159, 146, 150])}})).text();\
+           await (await fetch({moved:?}, {{method: 'POST', body: 'again'}})).text();\
            return 'done';\
          }})()",
         json = format!("{origin}/api"),
         bytes = format!("{origin}/api?bytes"),
+        moved = format!("{origin}/redirect307"),
     );
     let done = within(browser.bidi().command(
         "script.evaluate",
@@ -560,6 +570,9 @@ async fn record_mode_tapes_request_bodies() {
                 Some("AJ+Slg==".to_owned()),
                 bytes_encoding
             ),
+            // A 307 resends the body, and both hops are taped with it.
+            ("POST".to_owned(), Some("again".to_owned()), None),
+            ("POST".to_owned(), Some("again".to_owned()), None),
         ]
     );
 }

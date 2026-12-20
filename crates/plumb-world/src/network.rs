@@ -221,16 +221,25 @@ impl Interceptor {
             "network.responseCompleted",
             "network.fetchError",
         ];
+        let mut request_bodies = false;
         if options.mode == Mode::Record {
-            let collector = bidi
-                .command(
+            let collect = |types: Value| {
+                bidi.command(
                     "network.addDataCollector",
                     scope(json!({
-                        "dataTypes": ["request", "response"],
+                        "dataTypes": types,
                         "maxEncodedDataSize": MAX_RECORDED_BODY,
                     })),
                 )
-                .await?;
+            };
+            // A browser that can't keep request data still tapes responses.
+            let collector = match collect(json!(["request", "response"])).await {
+                Ok(collector) => {
+                    request_bodies = true;
+                    collector
+                }
+                Err(_) => collect(json!(["response"])).await?,
+            };
             me.collector = collector["collector"].as_str().map(str::to_owned);
         }
         let subscribed = bidi
@@ -256,6 +265,7 @@ impl Interceptor {
             gate,
             intercept: me.intercept.clone(),
             collector: me.collector.clone(),
+            request_bodies,
             fixtures: Fixtures { root: options.root },
             bodies: JoinSet::new(),
             seen: HashSet::new(),
@@ -577,7 +587,6 @@ fn bytes_text(v: &Value) -> Option<String> {
     }
 }
 
-/// A BiDi `BytesValue` as a tape body: UTF-8 text when it is, else base64.
 /// Whether a request with this method can carry a body worth taping.
 fn has_request_body(method: &str) -> bool {
     !["GET", "HEAD", "OPTIONS"]
@@ -585,6 +594,7 @@ fn has_request_body(method: &str) -> bool {
         .any(|m| m.eq_ignore_ascii_case(method))
 }
 
+/// A BiDi `BytesValue` as a tape body: UTF-8 text when it is, else base64.
 fn tape_body(v: &Value) -> (Option<String>, Option<BodyEncoding>) {
     let Some(value) = v["value"].as_str() else {
         return (None, None);
@@ -610,6 +620,8 @@ struct Task {
     gate: Gate,
     intercept: Option<String>,
     collector: Option<String>,
+    /// Whether the collector keeps request data.
+    request_bodies: bool,
     fixtures: Fixtures,
     /// Record mode: response bodies being fetched, off the event path so a
     /// slow `network.getData` never holds up answering a request.
@@ -870,17 +882,23 @@ impl Task {
                 .headers
                 .as_ref()
                 .is_some_and(|h| h.contains_key("location"));
-        let data = |data_type: &str| {
+        // Request data is kept, not disowned: every hop of a redirect that
+        // resends its body (307, 308) shares the request's id. Removing the
+        // collector at stop frees it.
+        let data = |data_type: &str, disown: bool| {
             let mut data = json!({"dataType": data_type, "request": id});
             if let Some(collector) = &self.collector {
                 data["collector"] = json!(collector);
-                data["disown"] = json!(true);
+                data["disown"] = json!(disown);
             }
             data
         };
         // Only a request that carries a body has request data.
-        let request_data = has_request_body(&entry.request.method).then(|| data("request"));
-        let response_data = (!redirect).then(|| data("response"));
+        let body_size = params["request"]["bodySize"].as_u64().unwrap_or(0);
+        let request_data = (self.request_bodies && has_request_body(&entry.request.method))
+            .then(|| data("request", false));
+        let response_data = (!redirect).then(|| data("response", true));
+        let what = format!("{} {}", entry.request.method, entry.request.url);
         let owner = self.owner.clone();
         let state = self.state.clone();
         self.bodies.spawn(async move {
@@ -901,6 +919,12 @@ impl Task {
                 (entry.request.body, entry.request.encoding) = get(data).await;
                 if entry.request.body.is_none() {
                     entry.request.encoding = None;
+                    // Too big to keep, or gone: a replay would send no body.
+                    if body_size > 0 {
+                        lock(&state).tool_errors.push(format!(
+                            "{what}: its {body_size}-byte request body could not be taped"
+                        ));
+                    }
                 }
             }
             if let Some(data) = response_data {
