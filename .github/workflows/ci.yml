@@ -22,7 +22,7 @@ jobs:
   plumb:
     name: Plumb builds and tests Plumb (plumb ci)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml

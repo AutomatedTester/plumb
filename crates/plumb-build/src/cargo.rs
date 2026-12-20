@@ -162,8 +162,18 @@ impl BuildAdapter for Cargo {
             .into_iter()
             .map(|(name, args)| {
                 let out = self.run(&args.iter().map(OsString::from).collect::<Vec<_>>())?;
-                Ok(if out.status.success() {
-                    item(name, ItemOutcome::Pass, None)
+                if out.status.success() {
+                    return Ok(item(name, ItemOutcome::Pass, None));
+                }
+                let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+                Ok(if stderr.contains("no library targets found") {
+                    // A workspace of binaries has no doctests to run.
+                    item(name, ItemOutcome::Skipped, Some("no library".into()))
+                } else if stderr.contains("no such command")
+                    || stderr.contains("is not installed for the toolchain")
+                {
+                    // The tool is missing, not the code wrong.
+                    item(name, ItemOutcome::ToolError, Some(first_error(&out.stderr)))
                 } else {
                     item(name, ItemOutcome::Fail, Some(check_failure(&out)))
                 })
@@ -423,8 +433,17 @@ fn check_failure(out: &Output) -> String {
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with("Diff in ") || l.starts_with("error") || l.ends_with("FAILED"));
-    match line {
-        Some(l) => l.to_string(),
+    if let Some(l) = line {
+        return l.to_string();
+    }
+    // A compiler or clippy error, with the `--> file:line` under it.
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let mut lines = stderr.lines().map(str::trim);
+    match lines.find(|l| l.starts_with("error")) {
+        Some(e) => match lines.next().and_then(|l| l.strip_prefix("--> ")) {
+            Some(at) => format!("{e} at {at}"),
+            None => e.to_string(),
+        },
         None => first_error(&out.stderr),
     }
 }

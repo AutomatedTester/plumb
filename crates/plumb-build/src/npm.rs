@@ -184,12 +184,13 @@ impl BuildAdapter for Npm {
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
-                // tsc writes its errors to stdout.
+                // tsc writes its errors to stdout; npm echoes the script
+                // after `>`.
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let why = stdout
                     .lines()
                     .map(str::trim)
-                    .find(|l| l.contains("error"))
+                    .find(|l| !l.starts_with('>') && l.contains("error"))
                     .map_or_else(|| failure(&out), str::to_string);
                 item(&name, ItemOutcome::Fail, Some(why))
             });
