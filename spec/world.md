@@ -80,8 +80,11 @@ A test's tape is `<package>/<tapes.dir>/<suite>/<test>.json`, where
 `e2e`), `<suite>` is the suite file's path within the package without its
 extension (so `suite/runs.test.ts` gives `suite/runs.test`), and `<test>`
 is the test's name with each character outside `A-Za-z0-9._-` replaced by
-`-`. Two tests of one suite that map to the same tape path are a tool error
-when recording. The build graph hashes tapes as their package's inputs, so
+`-`. When a test's name does not say which suite file it is in (the names
+`node:test` reports, such as `@plumb/e2e::runs > lists them`, do not), the
+tape is `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of
+the name after `::`. Two tests that map to the same tape path are a tool
+error when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
 
 A tape (`Tape`) lists its exchanges in the order they were recorded. A body
