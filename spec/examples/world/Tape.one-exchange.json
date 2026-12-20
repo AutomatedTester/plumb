@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "test": "npm:@plumb/e2e::live view lists runs",
+  "recorded_at": "2026-12-20T15:00:00Z",
+  "entries": [
+    {
+      "request": { "method": "GET", "url": "http://127.0.0.1:7778/timelines/index.json", "headers": { "accept": "application/json" } },
+      "response": {
+        "status": 200,
+        "headers": { "content-type": "application/json" },
+        "body": "{\"runs\":[{\"id\":\"r1\"}]}"
+      }
+    },
+    {
+      "request": { "method": "POST", "url": "http://127.0.0.1:7778/api/upload", "body": "aGVsbG8=", "encoding": "base64" },
+      "response": { "status": 204 }
+    }
+  ]
+}

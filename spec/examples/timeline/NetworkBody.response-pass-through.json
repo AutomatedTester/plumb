@@ -1,0 +1,10 @@
+{
+  "phase": "response",
+  "request": "4",
+  "method": "POST",
+  "url": "https://fonts.googleapis.com/css2",
+  "status": 200,
+  "from_cache": false,
+  "answered_by": { "kind": "pass_through", "host": "*.googleapis.com" },
+  "request_body": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+}

@@ -1,0 +1,2 @@
+{ "run": "r9", "baseline": "r7", "outcome": "diverged", "aligned": 3, "same_inputs": false, "bytes": 10,
+  "first": { "kind": "missing", "line": "x", "event": { "seq": 3, "t": 0, "stream": "log", "run": "r9", "body": {} }, "frames": {} } }

@@ -57,6 +57,9 @@ globalThis.__plumbProbe = {
   | `snapshot` | `ProbeSnapshot`: `{ version, root }` |
   | `hitTest` | `ProbeHitTest`: a node id, or `null` |
   | `register` | `null` |
+  | `mark` | `null` |
+  | `clock.advance` | `ProbeClockState`: `{ now_ms, fired, pending, next_due_ms }` |
+  | `clock.now` | `ProbeClockState` |
 
   `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
   `Node`'s `bounds`. `register` declares app work: periodic work is never
@@ -84,9 +87,53 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   produces exactly one `busy` whose only reason is `input`, sent at once,
   before the page's own handlers run. The daemon counts these against the
   inputs it sent.
+- `timer`: a timer is due at or before the clock's position and has not
+  finished running. Under a virtual clock this holds only while
+  `clock.advance` runs what fell due; under a real clock it covers a timer
+  the event loop has not reached yet. Idle's last condition is that no
+  timer is due.
+
+## The clock probe
+
+Under a virtual clock (`clock.mode = "virtual"` in `[world]`, see
+[`world.md`](world.md)), the clock probe takes over `Date`,
+`performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame`,
+the animations the page drives, `Math.random` and
+`crypto.getRandomValues`, so that time moves only when the daemon moves it.
+
+- **Starting.** The daemon writes a `ProbeClockConfig`, `{ now_ms, seed }`,
+  into the clock probe's preload function text, such as
+  `(send) => installClock(send, {"now_ms": 946684800000, "seed": 0})`.
+  `now_ms` is the clock's current position as a `Date.now` value, so a
+  document loaded after the clock moved starts where the clock is. The
+  daemon replaces this preload script each time the clock moves.
+  `performance.now()` is 0 at the document's start. Random numbers come
+  from a fixed generator seeded with `seed` in each document.
+- **Due now.** A timer due at or before the clock's position, such as
+  `setTimeout(f, 0)`, runs as an ordinary task without waiting for the
+  clock to move, and the probe reports busy with `timer` until it has
+  finished. `requestIdleCallback` callbacks are timers due now. A timer due
+  later waits for `clock.advance`, and does not keep the page busy.
+- **Moving.** `clock.advance` with `to_ms` runs every timer and animation
+  frame due at or before `to_ms`, in due order (ties in the order they were
+  scheduled), with the clock set to each one's due time while it runs, then
+  leaves the clock at `to_ms`. Animation frames fall due every 1000/60 ms
+  while a callback is waiting. A `to_ms` before the clock's position is a
+  tool error. `clock.now` reads the clock and runs nothing. Every document
+  of the page has its own probe; the daemon advances each one to the same
+  `to_ms`, the top-level document first, then frames in document order.
+- **Replies.** Both reply `ProbeClockState`: the clock's position, the
+  number of timers and frames this command ran, the number still pending,
+  and when the earliest is due (`null` when none is).
+- **What escapes.** Time the probe cannot take over, such as a worker's
+  timers or the compositor's own animations, keeps running on real time.
+  The probe reports each kind once per document as
+  `{"type": "clock.escaped", "api": ..., "detail": ...}`, and the daemon
+  records it on the clock stream and declares it as nondeterminism.
 
 ## Changing it
 
 The channel name and the global's name are fixed. Adding a command means
 adding a `ProbeCommand` variant and its reply shape here and in the schema,
-in a contract pull request.
+in a contract pull request. Command types are names like `hitTest` or, for a
+family of commands, dotted names like `clock.advance`.

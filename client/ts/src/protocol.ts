@@ -12,6 +12,11 @@ export const METHODS = [
   "timeline.query",
   "build.run",
   "test.run",
+  "clock.advance",
+  "clock.now",
+  "snapshot.save",
+  "snapshot.restore",
+  "timeline.diverge",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -73,8 +78,11 @@ export const PROBE_CHANNEL = "plumb.probe";
 /** The property of globalThis that holds the probe hook. */
 export const PROBE_GLOBAL = "__plumbProbe";
 
-/** Busy reasons with a fixed meaning: a fresh page before its load event, and unhandled input. */
-export const BUSY_REASONS = ["load", "input"] as const;
+/**
+ * Busy reasons with a fixed meaning: a fresh page before its load event,
+ * unhandled input, and a timer due at or before the clock's position.
+ */
+export const BUSY_REASONS = ["load", "input", "timer"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
@@ -84,13 +92,20 @@ export type ProbeMessage =
   | { type: "idle"; version: number }
   | { type: "busy"; reasons: string[] }
   | { type: "version"; version: number }
-  | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string };
+  | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
+  /** A timer or time source the clock probe could not take over. */
+  | { type: "clock.escaped"; api: string; detail?: string };
 
 /** Sent by the daemon to the in-page probe through globalThis.__plumbProbe.call. */
 export type ProbeCommand =
   | { type: "snapshot" }
   | { type: "hitTest"; x: number; y: number }
-  | { type: "register"; work: string; periodic: boolean };
+  | { type: "register"; work: string; periodic: boolean }
+  /** Marks an input the page may not have seen as one, such as a hover. */
+  | { type: "mark" }
+  /** Moves the page's virtual clock to to_ms (a Date.now value), running what falls due. */
+  | { type: "clock.advance"; to_ms: number }
+  | { type: "clock.now" };
 
 /** The reply to a snapshot command. */
 export interface ProbeSnapshot {
@@ -101,11 +116,30 @@ export interface ProbeSnapshot {
 /** The reply to a hitTest command: the node id at the point, or null. */
 export type ProbeHitTest = string | null;
 
+/** The clock probe's reply to clock.advance and clock.now. Times are Date.now values. */
+export interface ProbeClockState {
+  now_ms: number;
+  /** Timers and animation frames this command ran (0 for clock.now). */
+  fired: number;
+  pending: number;
+  /** When the earliest pending timer is due, or null. */
+  next_due_ms: number | null;
+}
+
+/** What the clock probe starts from in a new document, written into its preload function. */
+export interface ProbeClockConfig {
+  now_ms: number;
+  seed: number;
+}
+
 /** The reply each command type gets. */
 export interface ProbeReplies {
   snapshot: ProbeSnapshot;
   hitTest: ProbeHitTest;
   register: null;
+  mark: null;
+  "clock.advance": ProbeClockState;
+  "clock.now": ProbeClockState;
 }
 
 /** globalThis.__plumbProbe: shared by every probe in a page. */
@@ -132,6 +166,82 @@ export interface Event {
   cause?: string;
   body: Record<string, unknown>;
 }
+
+/** What answered a request in a gated world. */
+export type AnsweredBy =
+  | { kind: "fixture"; name: string }
+  | { kind: "tape"; tape: string; entry: number }
+  | { kind: "pass_through"; host: string };
+
+/** The body of an event on the network stream: one step of one request. */
+export interface NetworkBody {
+  phase: "request" | "response" | "error" | "refused";
+  /** The request's id, the same on each of its steps. */
+  request: string;
+  method: string;
+  url: string;
+  redirect_count?: number;
+  /** Required for a response. */
+  status?: number;
+  mime_type?: string;
+  from_cache?: boolean;
+  /** Required for an error. */
+  error?: string;
+  duration_ms?: number;
+  /** Never on a refused request. */
+  answered_by?: AnsweredBy;
+  periodic?: boolean;
+  request_body?: string;
+  response_body?: string;
+}
+
+/** The body of an event on the clock stream. from and to are nanoseconds on the run clock. */
+export type ClockBody =
+  | { kind: "start"; mode: "virtual" | "real"; wall: string; seed?: number }
+  | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
+  | { kind: "escaped"; api: string; detail?: string };
+
+/** A run's record. test and commit let divergence find the accepted baseline. */
+export interface Run {
+  id: string;
+  started_at: string;
+  outcome: Outcome | "running";
+  nondeterminism: string[];
+  dep_hash?: string;
+  /** The test this run checked, as RunResult item names give it. */
+  test?: string;
+  /** The full git commit the run was built from. */
+  commit?: string;
+}
+
+/** A frame event of a run, fetchable from the blob store by its hash. */
+export interface FrameRef {
+  run: string;
+  seq: number;
+  blob: string;
+}
+
+/** The first difference: event is this run's, counterpart the baseline's. */
+export type Divergence = {
+  line: string;
+  frames: { before?: FrameRef; after?: FrameRef; baseline_before?: FrameRef; baseline_after?: FrameRef };
+} & (
+  | { kind: "changed"; event: Event; counterpart: Event }
+  | { kind: "missing"; counterpart: Event; event?: never }
+  | { kind: "extra"; event: Event; counterpart?: never }
+);
+
+/** The reply to timeline.diverge. first is present exactly when the outcome is diverged. */
+export type DivergeResult = {
+  run: string;
+  baseline: string;
+  aligned: number;
+  same_inputs: boolean;
+  bytes: number;
+} & (
+  | { outcome: "same"; first?: never; nondeterminism?: never }
+  | { outcome: "diverged"; first: Divergence; nondeterminism?: { escaped?: string } }
+);
 
 export interface EventMatcher {
   stream: Stream;
@@ -160,6 +270,83 @@ export interface RunResult {
   outcome: Outcome;
   run: string;
   items: { name: string; outcome: Outcome | "skipped"; reason?: string }[];
+}
+
+/** The session's clock. t and next_due are nanoseconds on the run clock; wall_ms is Date.now's value. */
+export interface ClockState {
+  mode: "virtual" | "real";
+  t: number;
+  wall_ms: number;
+  pending: number;
+  next_due?: number;
+}
+
+export interface ClockAdvanceResult {
+  from: number;
+  to: number;
+  fired: number;
+  wall_ms: number;
+  pending: number;
+  next_due?: number;
+}
+
+/** What a snapshot is built from: its name, its setup function and the dependency hash of both with the device. */
+export interface SnapshotKey {
+  name: string;
+  setup: string;
+  inputs: string;
+}
+
+/** A snapshot's id: sha256 of "plumb.snapshot.v1", name, setup and inputs, joined by newlines. */
+export async function snapshotId(key: SnapshotKey): Promise<string> {
+  const text = ["plumb.snapshot.v1", key.name, key.setup, key.inputs].join("\n");
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `sha256:${hex}`;
+}
+
+/** A saved snapshot and the blob holding its SnapshotState. */
+export interface SnapshotInfo {
+  id: string;
+  name: string;
+  blob: string;
+  bytes: number;
+}
+
+/** An IndexedDB key path: one path, several, or null for out-of-line keys. */
+export type KeyPath = string | string[] | null;
+
+/** The browser state a snapshot holds. */
+export interface SnapshotState {
+  cookies: {
+    name: string;
+    value: string;
+    domain: string;
+    path: string;
+    http_only: boolean;
+    secure: boolean;
+    same_site: "strict" | "lax" | "none" | "default";
+    /** How value is written: UTF-8 text when absent, or base64 bytes. */
+    encoding?: "utf8" | "base64";
+    /** Seconds since the epoch; absent for a session cookie. */
+    expiry?: number;
+  }[];
+  origins: {
+    origin: string;
+    local_storage: Record<string, string>;
+    session_storage: Record<string, string>;
+    indexed_db: {
+      name: string;
+      version: number;
+      stores: {
+        name: string;
+        key_path: KeyPath;
+        auto_increment: boolean;
+        indexes: { name: string; key_path: KeyPath; unique: boolean; multi_entry: boolean }[];
+        records: { key: unknown; value: unknown }[];
+      }[];
+    }[];
+  }[];
 }
 
 export interface AssertResult {
@@ -209,6 +396,15 @@ export interface Methods {
   };
   "build.run": { params: { targets?: string[] }; result: RunResult };
   "test.run": { params: { selection: "all" | "affected"; filter?: string }; result: RunResult };
+  "clock.advance": {
+    /** Exactly one of ms and to. */
+    params: { session: string; ms: number; to?: never } | { session: string; to: "next_timer"; ms?: never };
+    result: ClockAdvanceResult;
+  };
+  "clock.now": { params: { session: string }; result: ClockState };
+  "snapshot.save": { params: SnapshotKey & { session: string }; result: SnapshotInfo };
+  "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
+  "timeline.diverge": { params: { run: string; baseline?: string; max_bytes?: number }; result: DivergeResult };
 }
 
 export interface Request<M extends Method = Method> {

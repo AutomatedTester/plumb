@@ -6,7 +6,10 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request } from "../src/index.ts";
+import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId, snapshotInputs } from "../src/index.ts";
+import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
+import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
+import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
 
 const spec = join(import.meta.dirname, "../../../spec");
@@ -17,6 +20,7 @@ const ajv = new Ajv2020({ strict: false, allErrors: true });
 addFormats(ajv);
 ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
 ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
+ajv.addSchema(read(join(spec, "world.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
   const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
@@ -24,8 +28,8 @@ function validate(schema: string, def: string, value: unknown): boolean {
   return fn(value) as boolean;
 }
 
-for (const schema of ["protocol", "timeline"]) {
-  for (const file of readdirSync(join(spec, "examples", schema))) {
+for (const schema of ["protocol", "timeline", "world"]) {
+  for (const file of readdirSync(join(spec, "examples", schema)).filter((f) => f.endsWith(".json"))) {
     test(`${schema}/${file} is valid`, () => {
       const def = file.split(".")[0]!;
       assert.ok(validate(schema, def, read(join(spec, "examples", schema, file))));
@@ -99,4 +103,134 @@ test("ProbeHook types each handler by its command and reply", () => {
   // @ts-expect-error snapshot must answer with a ProbeSnapshot
   hook.handlers.snapshot = () => "n1";
   assert.equal(hook.handlers.hitTest?.({ type: "hitTest", x: 1, y: 1 }), "n1");
+});
+
+test("the world types describe schema-valid declarations and tapes", () => {
+  const world: World = {
+    network: "gated",
+    fixtures: {
+      index: { match: { method: "GET", url: "http://127.0.0.1:*/timelines/index.json" }, response: { json: { runs: [] } } },
+    },
+    tapes: { dir: "tapes" },
+    pass_through: ["localhost:*"],
+    polls: [{ url: "http://127.0.0.1:*/poll" }],
+    clock: { mode: "virtual", start: "2026-01-01T00:00:00Z" },
+    seed: 7,
+    device: { locale: "fr-FR", timezone: "Europe/Paris", viewport: { width: 800, height: 600 } },
+    snapshots: { empty: { setup: "e2e/snapshots/empty.ts" } },
+    snapshot: "empty",
+    overrides: [{ tests: "npm:@plumb/e2e::*", clock: { mode: "real" } }],
+  };
+  assert.ok(validate("world", "World", world));
+  const tape: Tape = {
+    version: 1,
+    test: "t",
+    recorded_at: "2026-12-20T15:00:00Z",
+    entries: [{ request: { method: "GET", url: "https://x.test/" }, response: { status: 200, body: "ok" } }],
+  };
+  assert.ok(validate("world", "Tape", tape));
+});
+
+test("the network and clock body types describe schema-valid bodies", () => {
+  const network: NetworkBody[] = [
+    { phase: "request", request: "1", method: "GET", url: "https://x.test/" },
+    {
+      phase: "response",
+      request: "1",
+      method: "GET",
+      url: "https://x.test/",
+      status: 200,
+      answered_by: { kind: "tape", tape: "e2e/tapes/a/b.json", entry: 0 },
+    },
+    { phase: "refused", request: "2", method: "GET", url: "https://y.test/" },
+  ];
+  for (const b of network) assert.ok(validate("timeline", "NetworkBody", b), JSON.stringify(b));
+  const clock: ClockBody[] = [
+    { kind: "start", mode: "virtual", wall: "2000-01-01T00:00:00Z", seed: 0 },
+    { kind: "advance", from: 0, to: 5, reason: "next_timer", fired: 1 },
+    { kind: "escaped", api: "Worker setTimeout" },
+  ];
+  for (const b of clock) assert.ok(validate("timeline", "ClockBody", b), JSON.stringify(b));
+});
+
+test("clock requests and probe clock hooks are schema-valid", () => {
+  const advance = request(4, "clock.advance", { session: "s1", to: "next_timer" });
+  assert.ok(validate("protocol", "Request", advance));
+  assert.ok(validate("protocol", "ClockAdvanceParams", advance.params));
+  assert.ok(validate("protocol", "ClockAdvanceParams", request(5, "clock.advance", { session: "s1", ms: 250 }).params));
+  assert.ok(validate("protocol", "SessionRef", request(6, "clock.now", { session: "s1" }).params));
+  const commands: ProbeCommand[] = [{ type: "clock.advance", to_ms: 1000 }, { type: "clock.now" }];
+  for (const c of commands) assert.ok(validate("protocol", "ProbeCommand", c), JSON.stringify(c));
+  const state: ProbeClockState = { now_ms: 1000, fired: 1, pending: 0, next_due_ms: null };
+  assert.ok(validate("protocol", "ProbeClockState", state));
+  const config: ProbeClockConfig = { now_ms: 0, seed: 9 };
+  assert.ok(validate("protocol", "ProbeClockConfig", config));
+  const escaped: ProbeMessage = { type: "clock.escaped", api: "Worker setTimeout" };
+  assert.ok(validate("protocol", "ProbeMessage", escaped));
+});
+
+test("a snapshot id is the hash of its key, as in Rust", async () => {
+  const key = read(join(spec, "examples/protocol/SnapshotKey.two-runs.json")) as SnapshotKey;
+  assert.equal(await snapshotId(key), "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa");
+  assert.notEqual(await snapshotId({ ...key, name: "other" }), await snapshotId(key));
+});
+
+test("snapshot requests and state are schema-valid", () => {
+  const inputs = `sha256:${"ab".repeat(32)}`;
+  const save = request(1, "snapshot.save", { session: "s1", name: "empty", setup: "e2e/snapshots/empty.ts", inputs });
+  assert.ok(validate("protocol", "Request", save));
+  assert.ok(validate("protocol", "SnapshotSaveParams", save.params));
+  assert.ok(validate("protocol", "SnapshotRestoreParams", request(2, "snapshot.restore", { session: "s1", id: inputs }).params));
+  const state: SnapshotState = {
+    cookies: [{ name: "a", value: "b", domain: "x.test", path: "/", http_only: true, secure: true, same_site: "strict" }],
+    origins: [{ origin: "https://x.test", local_storage: { k: "v" }, session_storage: {}, indexed_db: [] }],
+  };
+  assert.ok(validate("protocol", "SnapshotState", state));
+});
+
+test("timeline.diverge requests and replies are schema-valid", () => {
+  const msg = request(9, "timeline.diverge", { run: "r9", baseline: "r7", max_bytes: 4096 });
+  assert.ok(validate("protocol", "Request", msg));
+  assert.ok(validate("protocol", "DivergeParams", msg.params));
+  const replies: DivergeResult[] = [
+    { run: "r9", baseline: "r7", outcome: "same", aligned: 4, same_inputs: true, bytes: 80 },
+    {
+      run: "r9",
+      baseline: "r7",
+      outcome: "diverged",
+      aligned: 4,
+      same_inputs: true,
+      bytes: 300,
+      first: {
+        kind: "missing",
+        line: "event 4 (log): the baseline logged a warning this run did not",
+        counterpart: { seq: 4, t: 0, stream: "log", run: "r7", body: { level: "warn", text: "slow" } },
+        frames: { baseline_after: { run: "r7", seq: 5, blob: `sha256:${"ab".repeat(32)}` } },
+      },
+      nondeterminism: {},
+    },
+  ];
+  for (const r of replies) assert.ok(validate("protocol", "DivergeResult", r), JSON.stringify(r));
+  const run: Run = {
+    id: "r1",
+    started_at: "2026-12-20T15:00:00Z",
+    outcome: "pass",
+    nondeterminism: [],
+    test: "npm:@plumb/e2e::t",
+    commit: "5eeb30a0f1c3d6e2b9a4c7d8e1f2a3b4c5d6e7f8",
+  };
+  assert.ok(validate("timeline", "Run", run));
+});
+
+test("snapshot inputs fold in the device, clock and seed, as in Rust", async () => {
+  const setup = `sha256:${"ab".repeat(32)}`;
+  assert.equal(await snapshotInputs(setup, {}), "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28");
+  assert.equal(
+    await snapshotInputs(setup, {
+      device: { locale: "en-GB", timezone: "Europe/London", viewport: { width: 1280, height: 720, device_pixel_ratio: 1.5 } },
+      clock: { mode: "virtual", start: "2026-01-01T09:00:00Z" },
+      seed: 1234,
+    }),
+    "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac",
+  );
 });

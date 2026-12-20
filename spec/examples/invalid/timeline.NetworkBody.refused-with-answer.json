@@ -1,0 +1,1 @@
+{ "phase": "refused", "request": "1", "method": "GET", "url": "https://x.test/", "answered_by": { "kind": "fixture", "name": "x" } }

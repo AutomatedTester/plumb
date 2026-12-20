@@ -136,6 +136,31 @@ impl BuildAdapter for Cargo {
         }
     }
 
+    /// With nextest, every node's crates build and run in one `cargo
+    /// nextest run`, so the build is shared and slow tests in one crate
+    /// overlap with the rest. When that run builds nothing to report on,
+    /// some crate did not compile: each node then runs on its own so the
+    /// failure lands on the crate that has it.
+    ///
+    /// One run resolves features across every crate in it, as `cargo test
+    /// --workspace` does, so a crate that leans on a feature only a sibling
+    /// turns on passes here but would fail tested alone.
+    fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
+        if self.runner != TestRunner::Nextest || nodes.len() < 2 {
+            return nodes.iter().map(|targets| self.test(targets)).collect();
+        }
+        let targets: Vec<String> = nodes.iter().flat_map(|n| n.iter().cloned()).collect();
+        let packages = match packages(&targets) {
+            Ok(p) => p,
+            Err(e) => return nodes.iter().map(|_| Err(e.clone())).collect(),
+        };
+        match self.nextest_report(&packages) {
+            Ok(Some(items)) => split_by_node(items, nodes).into_iter().map(Ok).collect(),
+            Ok(None) => nodes.iter().map(|targets| self.test(targets)).collect(),
+            Err(e) => nodes.iter().map(|_| Err(e.clone())).collect(),
+        }
+    }
+
     /// `cargo fmt --check`, clippy with warnings denied, and doctests,
     /// which nextest does not run, over the whole workspace.
     fn check(&self) -> ToolResult<Vec<RunItem>> {
@@ -313,8 +338,8 @@ impl Cargo {
         cmd.env("CARGO_TERM_COLOR", "never")
             .args(args)
             .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        crate::timing::output("cargo", &mut cmd)
             .map_err(|e| internal(format!("cannot run cargo: {e}")))
     }
 
@@ -356,6 +381,33 @@ impl Cargo {
     }
 
     fn nextest(&self, targets: &[String], packages: &[&str]) -> ToolResult<Vec<RunItem>> {
+        let (report, out) = self.nextest_run(packages)?;
+        match report {
+            Some(items) => Ok(items),
+            None if !out.status.success() => {
+                let reason = first_error(&out.stderr);
+                Ok(targets
+                    .iter()
+                    .map(|t| item(t, ItemOutcome::Fail, Some(reason.clone())))
+                    .collect())
+            }
+            None => Err(internal("nextest passed but wrote no report")),
+        }
+    }
+
+    /// One nextest run's items, or `None` when it failed without a report
+    /// (a crate did not compile).
+    fn nextest_report(&self, packages: &[&str]) -> ToolResult<Option<Vec<RunItem>>> {
+        let (report, out) = self.nextest_run(packages)?;
+        match report {
+            None if out.status.success() => Err(internal("nextest passed but wrote no report")),
+            report => Ok(report),
+        }
+    }
+
+    /// Runs nextest over `packages`, with its JUnit report read back if
+    /// it wrote one.
+    fn nextest_run(&self, packages: &[&str]) -> ToolResult<(Option<Vec<RunItem>>, Output)> {
         #[derive(Deserialize)]
         struct Dirs {
             target_directory: PathBuf,
@@ -378,21 +430,35 @@ impl Cargo {
             Ok(xml) => {
                 let mut items = junit::parse(&xml)?;
                 items.sort_by(|a, b| a.name.cmp(&b.name));
-                Ok(items)
+                Ok((Some(items), out))
             }
-            Err(_) if !out.status.success() => {
-                let reason = first_error(&out.stderr);
-                Ok(targets
-                    .iter()
-                    .map(|t| item(t, ItemOutcome::Fail, Some(reason.clone())))
-                    .collect())
-            }
+            Err(_) if !out.status.success() => Ok((None, out)),
             Err(e) => Err(internal(format!(
                 "nextest wrote no report at {}: {e}",
                 report.display()
             ))),
         }
     }
+}
+
+/// Hands each item of a run over several nodes back to the node of its
+/// crate: nextest names every test `<package>` or `<package>::<binary>`
+/// before its own name.
+/// An item no node claims stays with the first, so it is still reported.
+fn split_by_node(items: Vec<RunItem>, nodes: &[&[String]]) -> Vec<Vec<RunItem>> {
+    let mut split: Vec<Vec<RunItem>> = nodes.iter().map(|_| Vec::new()).collect();
+    for i in items {
+        let package = i.name.split([':', ' ']).next().unwrap_or_default();
+        let at = nodes
+            .iter()
+            .position(|n| {
+                n.iter()
+                    .any(|t| t.strip_prefix(PREFIX) == Some(package) || *t == i.name)
+            })
+            .unwrap_or(0);
+        split[at].push(i);
+    }
+    split
 }
 
 fn packages(targets: &[String]) -> ToolResult<Vec<&str>> {
@@ -712,6 +778,85 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 ("core::tests::slow", ItemOutcome::Skipped),
             ]
         );
+    }
+
+    #[test]
+    fn items_from_one_run_go_back_to_the_node_of_their_crate() {
+        let run = |name: &str| item(name, ItemOutcome::Pass, None);
+        let items = vec![
+            run("plumb-build::cargo::tests::a"),
+            run("plumb::clients b"),
+            run("plumb-build c"),
+            run("plumb"),
+            run("elsewhere::d"),
+        ];
+        let nodes: [&[String]; 2] = [
+            &["cargo:plumb".into()],
+            &["cargo:plumb-build".into(), "cargo:other".into()],
+        ];
+        let names =
+            |items: &[RunItem]| -> Vec<String> { items.iter().map(|i| i.name.clone()).collect() };
+        let split = split_by_node(items, &nodes);
+        assert_eq!(
+            names(&split[0]),
+            ["plumb::clients b", "plumb", "elsewhere::d"],
+            "an item no crate claims stays with the first node"
+        );
+        assert_eq!(
+            names(&split[1]),
+            ["plumb-build::cargo::tests::a", "plumb-build c"]
+        );
+    }
+
+    #[test]
+    #[ignore = "needs cargo-nextest; run with --ignored where it is installed"]
+    fn nextest_runs_every_node_in_one_go_and_splits_the_items() {
+        let t = workspace("assert_eq!(1, 2);");
+        let mut cargo = Cargo::new(t.path());
+        // Count the nextest runs by putting a logging cargo in front.
+        let log = t.path().join("runs.log");
+        let shim = t.path().join("cargo-shim.sh");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n[ \"$1 $2\" = \"nextest run\" ] && echo run >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                cargo.cargo.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&shim).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&shim, perms).unwrap();
+        cargo.cargo = shim.into();
+        let core = ["cargo:core".to_string()];
+        let app = ["cargo:app".to_string()];
+        let split = cargo.test_nodes(&[&core, &app]);
+        let runs = fs::read_to_string(&log).unwrap();
+        assert_eq!(runs.lines().count(), 1, "both nodes in one nextest run");
+        let core_items = split[0].as_ref().unwrap();
+        assert!(
+            core_items.iter().all(|i| i.name.starts_with("core::")),
+            "{core_items:?}"
+        );
+        assert_eq!(core_items.len(), 2);
+        assert!(split[1]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|i| !i.name.starts_with("core::")));
+
+        // A crate that does not build fails only its own node.
+        fs::write(t.path().join("app/src/main.rs"), "fn main() { nope }").unwrap();
+        let split = cargo.test_nodes(&[&core, &app]);
+        assert!(split[0]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|i| i.outcome == ItemOutcome::Pass));
+        let app_items = split[1].as_ref().unwrap();
+        assert_eq!(app_items[0].name, "cargo:app");
+        assert_eq!(app_items[0].outcome, ItemOutcome::Fail);
     }
 
     #[test]

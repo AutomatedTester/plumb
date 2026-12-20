@@ -126,6 +126,8 @@ impl Store {
             outcome: RunOutcome::Running,
             nondeterminism,
             dep_hash: options.dep_hash.map(|h| h.0),
+            test: None,
+            commit: None,
         };
         // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()

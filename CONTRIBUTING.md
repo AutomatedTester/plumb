@@ -45,7 +45,9 @@ PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
 static checks: `cargo fmt --check`, clippy with warnings denied, doctests
 (nextest skips them) and each npm package's `typecheck` script. `plumb test`
 runs them too; `plumb test --affected` and `--filter` leave them out. It
-records the run as a timeline under `target/plumb/timelines`.
+records the run as a timeline under `target/plumb/timelines`. With
+`PLUMB_TIMINGS=1` it also logs how long each cargo and npm command took,
+as CI does.
 `plumb test --affected` skips tests whose dependency hash has not changed
 since they last passed, and `plumb query <run>` prints a run's events.
 

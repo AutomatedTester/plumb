@@ -1,0 +1,32 @@
+{
+  "cookies": [
+    { "name": "sid", "value": "abc123", "domain": "127.0.0.1", "path": "/", "http_only": true, "secure": false, "same_site": "lax" },
+    { "name": "theme", "value": "dark", "domain": ".example.com", "path": "/", "http_only": false, "secure": true, "same_site": "none", "expiry": 1798761600 }
+  ],
+  "origins": [
+    {
+      "origin": "http://127.0.0.1:7778",
+      "local_storage": { "plumb.view.selected": "r2" },
+      "session_storage": {},
+      "indexed_db": [
+        {
+          "name": "plumb-cache",
+          "version": 2,
+          "stores": [
+            {
+              "name": "runs",
+              "key_path": "id",
+              "auto_increment": false,
+              "indexes": [{ "name": "by-outcome", "key_path": "outcome", "unique": false, "multi_entry": false }],
+              "records": [
+                { "key": "r1", "value": { "id": "r1", "outcome": "pass" } },
+                { "key": "r2", "value": { "id": "r2", "outcome": "fail" } }
+              ]
+            },
+            { "name": "log", "key_path": null, "auto_increment": true, "indexes": [], "records": [{ "key": 1, "value": "opened" }] }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -868,7 +868,9 @@ dependencies = [
  "jsonschema",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -876,6 +878,7 @@ name = "plumb-semantic"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "plumb-browser",
  "plumb-protocol",
  "serde",

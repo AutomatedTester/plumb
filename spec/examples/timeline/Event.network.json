@@ -1,0 +1,2 @@
+{ "seq": 12, "t": 1500000000, "stream": "network", "run": "r1", "cause": "a3",
+  "body": { "phase": "refused", "request": "31", "method": "GET", "url": "https://api.example.com/v1/me" } }

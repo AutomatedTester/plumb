@@ -1,0 +1,7 @@
+{
+  "cookies": [
+    { "name": "plain", "value": "x", "domain": "127.0.0.1", "path": "/", "http_only": false, "secure": false, "same_site": "default" },
+    { "name": "bytes", "value": "/w==", "encoding": "base64", "domain": "127.0.0.1", "path": "/", "http_only": false, "secure": false, "same_site": "lax" }
+  ],
+  "origins": []
+}

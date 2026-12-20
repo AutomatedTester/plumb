@@ -1,0 +1,16 @@
+{
+  "run": "r12",
+  "baseline": "r7",
+  "outcome": "diverged",
+  "aligned": 17,
+  "same_inputs": true,
+  "first": {
+    "kind": "extra",
+    "line": "event 17 (network): GET https://api.example.com/v1/me was refused; the baseline r7 never made it",
+    "event": { "seq": 17, "t": 900000000, "stream": "network", "run": "r12",
+      "body": { "phase": "refused", "request": "31", "method": "GET", "url": "https://api.example.com/v1/me" } },
+    "frames": {}
+  },
+  "nondeterminism": { "escaped": "network GET https://api.example.com/v1/me" },
+  "bytes": 610
+}

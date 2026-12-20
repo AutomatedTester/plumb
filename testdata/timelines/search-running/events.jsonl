@@ -1,7 +1,7 @@
-{"seq":0,"t":0,"stream":"clock","run":"search-running","body":{"source":"wall-clock"}}
+{"seq":0,"t":0,"stream":"clock","run":"search-running","body":{"kind":"start","mode":"real","wall":"2026-12-19T22:15:00Z"}}
 {"seq":1,"t":1000000,"stream":"action","run":"search-running","cause":"a1","body":{"intent":"open","url":"http://127.0.0.1:4300/","outcome":"pass"}}
-{"seq":2,"t":16000000,"stream":"network","run":"search-running","cause":"a1","body":{"method":"GET","url":"http://127.0.0.1:4300/","status":200,"duration_ms":14}}
+{"seq":2,"t":16000000,"stream":"network","run":"search-running","cause":"a1","body":{"phase":"response","request":"2","method":"GET","url":"http://127.0.0.1:4300/","status":200,"duration_ms":14}}
 {"seq":3,"t":26000000,"stream":"tree","run":"search-running","cause":"a1","body":{"version":1,"root":{"id":"n0","role":"document","name":"Search","states":[],"actions":[],"bounds":{"x":0,"y":0,"width":480,"height":300},"children":[{"id":"n1","role":"searchbox","name":"Search parts","value":"","states":["focusable","editable"],"actions":["focus","type"],"bounds":{"x":24,"y":90,"width":300,"height":32},"children":[]}]}}}
 {"seq":4,"t":226000000,"stream":"action","run":"search-running","cause":"a2","body":{"intent":"type","locator":{"role":"searchbox","name":"Search parts"},"text":"valve","node":"n1","outcome":"pass"}}
 {"seq":5,"t":229000000,"stream":"tree","run":"search-running","cause":"a2","body":{"diff":{"from_version":1,"to_version":2,"ops":[{"op":"change","id":"n1","fields":{"value":"valve"}}]}}}
-{"seq":6,"t":233000000,"stream":"network","run":"search-running","cause":"a2","body":{"method":"GET","url":"/api/search?q=valve","status":200,"duration_ms":90}}
+{"seq":6,"t":233000000,"stream":"network","run":"search-running","cause":"a2","body":{"phase":"response","request":"6","method":"GET","url":"/api/search?q=valve","status":200,"duration_ms":90}}
