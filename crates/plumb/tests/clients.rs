@@ -461,3 +461,135 @@ fn passing() -> Arc<Fake> {
         ..Fake::default()
     })
 }
+
+// ---------------------------------------------------------------- watch
+
+/// A running `plumb watch`, killed when dropped.
+struct Watch {
+    child: std::process::Child,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    seen: String,
+}
+
+impl Watch {
+    fn start(dir: &std::path::Path, args: &[&str]) -> Watch {
+        let mut child = plumb()
+            .arg("watch")
+            .args(["--interval", "20"])
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Watch {
+            child,
+            lines,
+            seen: String::new(),
+        }
+    }
+
+    /// Reads output up to the end of the next step: the line that says it
+    /// is watching again. Returns the step's lines.
+    fn step(&mut self) -> String {
+        let mut step = String::new();
+        for line in self.lines.by_ref() {
+            let line = line.unwrap();
+            self.seen.push_str(&line);
+            self.seen.push('\n');
+            if line.starts_with("watching ") {
+                return step;
+            }
+            step.push_str(&line);
+            step.push('\n');
+        }
+        panic!("watch ended early:\n{}", self.seen);
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn watch_sends_each_change_to_the_daemon_as_a_build_then_its_affected_tests() {
+    let repo = tiny_repo();
+    let fake = passing();
+    let url = daemon(fake.clone());
+    let mut watch = Watch::start(repo.path(), &["--daemon", &url]);
+
+    let first = watch.step();
+    assert!(first.contains("changed: cargo:tiny"), "{first}");
+    assert!(first.contains("test r-"), "{first}");
+    assert_eq!(
+        std::mem::take(&mut *fake.calls.lock().unwrap()),
+        [
+            r#"build.run {"targets":["cargo:tiny"]}"#,
+            r#"test.run {"selection":"affected"}"#,
+        ]
+    );
+
+    std::fs::write(
+        repo.path().join("src/lib.rs"),
+        "#[test]\nfn adds() { assert_eq!(2 + 2, 4); }\n",
+    )
+    .unwrap();
+    let second = watch.step();
+    assert!(second.contains("changed: cargo:tiny"), "{second}");
+    assert_eq!(
+        std::mem::take(&mut *fake.calls.lock().unwrap()),
+        [
+            r#"build.run {"targets":["cargo:tiny"]}"#,
+            r#"test.run {"selection":"affected"}"#,
+        ]
+    );
+}
+
+#[test]
+fn watch_does_not_test_a_broken_build() {
+    let repo = tiny_repo();
+    let fake = Arc::new(Fake {
+        build_items: vec![item("cargo:tiny", ItemOutcome::Fail, Some("E0308"))],
+        test_items: vec![item("unit::adds", ItemOutcome::Pass, None)],
+        ..Fake::default()
+    });
+    let url = daemon(fake.clone());
+    let mut watch = Watch::start(repo.path(), &["--daemon", &url]);
+
+    let step = watch.step();
+    assert!(step.contains("fail       cargo:tiny: E0308"), "{step}");
+    assert_eq!(
+        *fake.calls.lock().unwrap(),
+        [r#"build.run {"targets":["cargo:tiny"]}"#]
+    );
+}
+
+#[test]
+fn without_daemon_watch_records_each_run_in_the_repo() {
+    let repo = tiny_repo();
+    let mut watch = Watch::start(repo.path(), &[]);
+    let step = watch.step();
+    assert!(
+        step.contains("build r-") && step.contains(": pass"),
+        "{step}"
+    );
+    drop(watch);
+    let runs = std::fs::read_dir(repo.path().join("target/plumb/timelines/runs"))
+        .unwrap()
+        .count();
+    assert_eq!(runs, 2, "a build run and a test run");
+}
+
+#[test]
+fn watch_with_an_unreachable_daemon_is_a_tool_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let repo = tiny_repo();
+    let (code, _, err) = run_in(repo.path(), &["watch", "--daemon", &format!("ws://{addr}")]);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("cannot reach"), "{err}");
+}
