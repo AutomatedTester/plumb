@@ -916,7 +916,10 @@ mod tests {
             .with_adapter(Npm::new(root.canonicalize().unwrap()));
         let g = d.graph().unwrap();
         let client = g.node("npm:@plumb/client").unwrap();
-        assert!(client.deps.contains(&"cargo:plumb".to_string()), "{client:?}");
+        assert!(
+            client.deps.contains(&"cargo:plumb".to_string()),
+            "{client:?}"
+        );
         let config = d.config().unwrap();
         for id in ["cargo:plumb-protocol", "npm:@plumb/client"] {
             let t = &config.build.targets[id];
