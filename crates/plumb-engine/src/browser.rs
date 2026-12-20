@@ -41,7 +41,8 @@ pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js"
 pub fn idle_preload_script() -> String {
     format!(
         r#"(send) => {{
-if (window !== window.top) return;
+// In every document: in a frame the idle probe only forwards inputs to the
+// top window and never sends on the channel itself.
 {IDLE_PROBE}
 const plumb = (globalThis.__plumbProbe ??= {{
   handlers: {{}},
