@@ -21,6 +21,7 @@ use plumb_protocol::{
 use serde_json::{json, Value};
 
 const FAIL: u8 = 1;
+const BAD_REQUEST: u8 = 2;
 const TOOL_ERROR: u8 = 3;
 
 #[derive(Parser)]

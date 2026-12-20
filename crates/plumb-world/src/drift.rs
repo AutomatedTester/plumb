@@ -357,14 +357,26 @@ pub async fn replay<B: HasBidi>(
 /// sees it.
 const REPLAY_PAGE: &str = "/__plumb_replay__";
 
-/// `scheme://host[:port]` of an absolute URL.
-fn origin(url: &str) -> Option<&str> {
-    let start = url.find("://")? + 3;
-    let end = url[start..]
-        .find(['/', '?', '#'])
-        .map_or(url.len(), |i| start + i);
-    (end > start).then(|| &url[..end])
+/// The origin of an absolute URL as the browser writes it: lower-case
+/// scheme and host, no user info, and no port when it is the scheme's
+/// default.
+fn origin(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let (host, port) = crate::host::host_and_port(url)?;
+    let default = match scheme.as_str() {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    };
+    Some(match port {
+        Some(p) if Some(p) != default => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    })
 }
+
+/// How long one replayed request may take, body included.
+const REPLAY_TIMEOUT_MS: u64 = 30_000;
 
 /// Sends one taped request from a page on its own origin, with the gate
 /// in record mode to read the response.
@@ -374,6 +386,11 @@ async fn replay_one<B: HasBidi>(
     request: &TapeRequest,
 ) -> ToolResult<Result<TapeResponse, String>> {
     let method = request.method.to_ascii_uppercase();
+    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Ok(Err(format!(
+            "a page cannot send {method}, so it is not replayed"
+        )));
+    }
     let Some(origin) = origin(&request.url) else {
         return Ok(Err(format!(
             "{} has no origin to replay it from",
@@ -422,17 +439,37 @@ async fn replay_one<B: HasBidi>(
         return Err(e.into());
     }
     let base64 = request.encoding == Some(BodyEncoding::Base64);
+    // The taped headers that shape the answer, such as content-type.
+    let headers: serde_json::Map<String, Value> = request
+        .headers
+        .iter()
+        .flatten()
+        .map(|(name, value)| {
+            let value = match value {
+                HeaderValue::One(v) => v.clone(),
+                HeaderValue::Many(vs) => vs.join(", "),
+            };
+            (name.clone(), Value::from(value))
+        })
+        .collect();
+    // GET and HEAD carry no body in a browser.
+    let body = match method.as_str() {
+        "GET" | "HEAD" => Value::Null,
+        _ => request.body.as_deref().map_or(Value::Null, Value::from),
+    };
     let expression = format!(
         "(async () => {{ \
-           const init = {{method: {method}, credentials: 'omit', \
-                          cache: 'no-store', redirect: 'follow'}}; \
+           const init = {{method: {method}, headers: {headers}, credentials: 'omit', \
+                          cache: 'no-store', redirect: 'follow', \
+                          signal: AbortSignal.timeout({REPLAY_TIMEOUT_MS})}}; \
            const body = {body}; \
            if (body !== null) init.body = {base64} \
              ? Uint8Array.from(atob(body), c => c.charCodeAt(0)) : body; \
-           try {{ const r = await fetch({url}, init); await r.arrayBuffer(); return ''; }} catch (e) {{ return String(e); }} \
+           try {{ const r = await fetch({url}, init); await r.arrayBuffer(); return ''; }} \
+           catch (e) {{ return String(e); }} \
          }})()",
         method = Value::from(method.as_str()),
-        body = request.body.as_deref().map_or(Value::Null, Value::from),
+        headers = Value::Object(headers),
         url = Value::from(request.url.as_str()),
     );
     let fetched = owner
@@ -451,10 +488,10 @@ async fn replay_one<B: HasBidi>(
     if let Some(e) = report.tool_errors.first() {
         return Err(ToolError::Internal(e.clone()));
     }
-    let found = report
-        .recorded
-        .into_iter()
-        .find(|e| e.request.method.eq_ignore_ascii_case(&method) && e.request.url == request.url);
+    // The gate saw this one fetch (the page is a fixture's, and never
+    // taped), so its first recorded exchange is the request's first hop,
+    // whatever form the tape wrote the URL in.
+    let found = report.recorded.into_iter().next();
     Ok(match found {
         Some(entry) => Ok(entry.response),
         None => Err(fetched["result"]["value"]

@@ -10,7 +10,7 @@ use std::{
 use plumb_browser::browser::{Browser, LaunchOptions};
 use plumb_world::{drift, tape};
 
-use crate::{FAIL, TOOL_ERROR};
+use crate::{BAD_REQUEST, FAIL, TOOL_ERROR};
 
 /// Directories never searched for tapes: build output and dependencies.
 const SKIPPED: [&str; 3] = ["target", "node_modules", ".git"];
@@ -52,32 +52,41 @@ fn walk(dir: &Path, in_tapes: bool, found: &mut Vec<PathBuf>) {
 }
 
 /// Checks the tapes under `paths` (the repository when empty) and gives
-/// the exit code: 0 when every tape still holds, 1 when one drifted, 3
-/// when Plumb could not check.
+/// the exit code: 0 when every tape still holds, 1 when one drifted, 2
+/// when a path given is not there, 3 when Plumb could not check one.
 pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
     let paths = if paths.is_empty() {
         vec![root.to_path_buf()]
     } else {
         paths
     };
+    // Every problem is reported, and the run goes on with the tapes it
+    // can read: one bad file must not hide drift in the rest.
+    let mut failed = false;
+    for path in &paths {
+        if !path.exists() {
+            eprintln!("plumb: {} does not exist", shown(root, path));
+            return BAD_REQUEST;
+        }
+    }
     let mut tapes = Vec::new();
     for path in find(&paths) {
         match tape::read(&path) {
             Ok(Some(t)) => tapes.push((path, t)),
             Ok(None) => {
                 eprintln!("plumb: no tape at {}", shown(root, &path));
-                return TOOL_ERROR;
+                failed = true;
             }
             Err(e) => {
-                eprintln!(
-                    "plumb: {}",
-                    e.to_string().replace(&format!("{}/", root.display()), "")
-                );
-                return TOOL_ERROR;
+                eprintln!("plumb: {e}");
+                failed = true;
             }
         }
     }
     if tapes.is_empty() {
+        if failed {
+            return TOOL_ERROR;
+        }
         println!("no tapes to check");
         return 0;
     }
@@ -115,7 +124,7 @@ pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
             }
             Err(e) => {
                 eprintln!("plumb: checking {}: {e}", shown(root, path));
-                return TOOL_ERROR;
+                failed = true;
             }
         }
     }
@@ -126,7 +135,9 @@ pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
         plural(tapes.len(), "tape", "tapes"),
         plural(entries, "request", "requests")
     );
-    if drifted > 0 {
+    if failed {
+        TOOL_ERROR
+    } else if drifted > 0 {
         FAIL
     } else {
         0

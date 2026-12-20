@@ -4,6 +4,9 @@
 # in Chrome over BiDi, and fails when a response's shape (status, content
 # type, JSON keys and types) no longer matches its tape. Values may change;
 # shapes may not. Re-record the tape with the test change that needs it.
+# Every taped request is sent for real, POSTs and DELETEs included, so
+# tapes should only reach sources where that is safe (test or staging
+# services, or read-only endpoints).
 name: Tape drift
 
 on:
