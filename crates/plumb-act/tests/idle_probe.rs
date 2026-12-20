@@ -222,3 +222,28 @@ async fn work_a_click_starts_inside_a_cross_origin_frame_is_waited_for() {
     assert_eq!(done, json!(true), "settled before the frame's timer ran");
     within(browser.close()).await.unwrap();
 }
+
+/// Opens a page around this frame and waits for its load to settle.
+async fn opens_and_settles(frame_attr: &str) {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let page = page_with_frame(frame_attr);
+    open(&browser, page).await;
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_hidden_cross_origin_frame_does_not_keep_the_page_busy() {
+    // Chrome runs no animation frames in a hidden cross-origin frame.
+    let frame = serve("<p>Analytics</p>")
+        .await
+        .replace("127.0.0.1", "localhost");
+    opens_and_settles(&format!("src='{frame}' hidden")).await;
+}
+
+#[tokio::test]
+async fn a_frame_that_may_not_run_scripts_does_not_keep_the_page_busy() {
+    // The probe starts in the frame, but the frame's own events never run.
+    opens_and_settles("sandbox srcdoc='<p>Ad</p>'").await;
+}

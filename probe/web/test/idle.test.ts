@@ -465,6 +465,23 @@ test("a frame that is removed while busy no longer keeps the page busy", async (
   assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
 });
 
+test("a frame's load and navigation end when its iframe element has loaded", async () => {
+  // A frame whose own scripts cannot run (sandbox without allow-scripts), or
+  // that navigated to a page the probe never reaches, says nothing more.
+  const top = installed();
+  const source = { closed: false };
+  top.fire("message", { data: { plumbFrame: ["load", "timer 5ms"] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame load", "frame timer 5ms"] });
+  top.fire("load", { target: { contentWindow: source } });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame timer 5ms"] });
+  top.fire("message", { data: { plumbFrame: ["navigation"] }, source });
+  top.fire("load", { target: { contentWindow: source } });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
 test("a frame leaving its page reports navigation at once", async () => {
   const frame = installedFrame();
   await tick();
