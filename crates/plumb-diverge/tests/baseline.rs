@@ -172,3 +172,15 @@ fn git_failing_is_a_tool_error_not_no_baseline() {
     let (a, b) = ("1".repeat(40), "2".repeat(40));
     assert!(g.distance(&a, &b).is_err());
 }
+
+#[test]
+fn git_names_the_commit_checked_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert_eq!(Git::new(d).head(), None);
+    git(d, &["init", "-q"]);
+    assert_eq!(Git::new(d).head(), None, "no commit yet");
+    git(d, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+    let c0 = git(d, &["rev-parse", "HEAD"]);
+    assert_eq!(Git::new(d).head(), Some(c0));
+}

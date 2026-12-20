@@ -1,0 +1,226 @@
+//! `timeline.diverge` through the wired engine: runs from the timeline
+//! store, the accepted baseline from git history, and replies cut to fit.
+
+use std::{path::Path, process::Command};
+
+use plumb_daemon::engine::Engine;
+use plumb_engine::Wired;
+use plumb_protocol::{
+    protocol::{DivergeOutcome, DivergeParams, DivergenceKind, ErrorKind},
+    timeline::{RunOutcome, Stream},
+};
+use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
+use serde_json::json;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A repository with two commits, and the engine for it.
+struct Repo {
+    dir: tempfile::TempDir,
+    commits: Vec<String>,
+    engine: Wired,
+    store: Store,
+}
+
+fn repo() -> Repo {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q"]);
+    let mut commits = vec![];
+    for i in 0..2 {
+        git(
+            d,
+            &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")],
+        );
+        commits.push(git(d, &["rev-parse", "HEAD"]));
+    }
+    let timelines = d.join("timelines");
+    let engine = Wired::new(plumb_build::driver::Driver::new(d), &timelines).unwrap();
+    let store = Store::open(&timelines).unwrap();
+    Repo {
+        dir,
+        commits,
+        engine,
+        store,
+    }
+}
+
+/// Records a run of `test` at `commit` whose tree ends with `status`.
+fn record(
+    store: &Store,
+    id: &str,
+    test: Option<&str>,
+    commit: Option<&str>,
+    status: &str,
+    outcome: RunOutcome,
+) {
+    let w = store
+        .create_run(
+            id,
+            RunOptions {
+                started_at: "2026-12-20T10:00:00Z".into(),
+                dep_hash: Some(Hash(format!("sha256:{}", "d".repeat(64)))),
+                test: test.map(str::to_string),
+                commit: commit.map(str::to_string),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    w.append(
+        Stream::Action,
+        Some("a1"),
+        json!({"intent": "tap", "role": "button", "name": "Run"}),
+    )
+    .unwrap();
+    let png = w.put_blob(format!("frame of {id}").as_bytes()).unwrap();
+    w.append(
+        Stream::Frame,
+        Some("a1"),
+        json!({"blob": png.0, "media_type": "image/png"}),
+    )
+    .unwrap();
+    w.append(
+        Stream::Tree,
+        Some("a1"),
+        json!({"diff": {"from_version": 1, "to_version": 2,
+            "ops": [{"op": "change", "id": "n12", "fields": {"name": status}}]}}),
+    )
+    .unwrap();
+    w.finish(outcome).unwrap();
+}
+
+fn params(run: &str, baseline: Option<&str>) -> DivergeParams {
+    DivergeParams {
+        run: run.into(),
+        baseline: baseline.map(str::to_string),
+        max_bytes: None,
+    }
+}
+
+#[tokio::test]
+async fn a_run_is_compared_with_the_baseline_it_names() {
+    let r = repo();
+    record(&r.store, "r7", None, None, "failed", RunOutcome::Pass);
+    record(&r.store, "r9", None, None, "passed", RunOutcome::Fail);
+    let result = r.engine.diverge(&params("r9", Some("r7"))).await.unwrap();
+    assert_eq!(result.baseline, "r7");
+    assert_eq!(result.outcome, DivergeOutcome::Diverged);
+    assert_eq!(result.aligned, 1);
+    assert!(result.same_inputs);
+    assert!(result.bytes > 0);
+    let first = result.first.unwrap();
+    assert_eq!(first.kind, DivergenceKind::Changed);
+    assert_eq!(
+        first.line,
+        "event 2 (tree): diff.ops[0].fields.name is \"passed\"; \
+         the baseline r7 had \"failed\" at event 2"
+    );
+    assert_eq!(first.frames.before.map(|f| f.seq), Some(1));
+    // Same inputs, another outcome, and nothing Plumb can point at.
+    assert_eq!(result.nondeterminism.map(|n| n.escaped), Some(None));
+}
+
+#[tokio::test]
+async fn without_a_baseline_it_is_the_last_passing_run_at_the_nearest_ancestor() {
+    let r = repo();
+    let (c0, c1) = (r.commits[0].as_str(), r.commits[1].as_str());
+    record(&r.store, "r1", Some("t"), Some(c0), "x", RunOutcome::Pass);
+    record(&r.store, "r2", Some("t"), Some(c1), "x", RunOutcome::Fail);
+    record(&r.store, "r3", Some("u"), Some(c1), "x", RunOutcome::Pass);
+    record(&r.store, "r4", Some("t"), Some(c1), "y", RunOutcome::Fail);
+    let result = r.engine.diverge(&params("r4", None)).await.unwrap();
+    assert_eq!(result.baseline, "r1");
+    assert_eq!(result.outcome, DivergeOutcome::Diverged);
+}
+
+#[tokio::test]
+async fn no_accepted_baseline_is_not_found() {
+    let r = repo();
+    let c1 = r.commits[1].as_str();
+    record(&r.store, "r4", Some("t"), Some(c1), "y", RunOutcome::Fail);
+    record(&r.store, "r5", None, None, "y", RunOutcome::Fail);
+    for run in ["r4", "r5"] {
+        let e = r.engine.diverge(&params(run, None)).await.unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::NotFound, "{run}: {e:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_run_or_baseline_is_not_found() {
+    let r = repo();
+    record(&r.store, "r7", None, None, "x", RunOutcome::Pass);
+    let e = r
+        .engine
+        .diverge(&params("nope", Some("r7")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::NotFound);
+    assert!(e.message.contains("nope"), "{}", e.message);
+    let e = r
+        .engine
+        .diverge(&params("r7", Some("nope")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn bodies_over_the_budget_are_stored_as_blobs() {
+    let r = repo();
+    for (id, text) in [("r7", "a"), ("r9", "b")] {
+        let w = r
+            .store
+            .create_run(
+                id,
+                RunOptions {
+                    started_at: "2026-12-20T10:00:00Z".into(),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        w.append(Stream::Log, None, json!({"text": text.repeat(20_000)}))
+            .unwrap();
+        w.finish(RunOutcome::Pass).unwrap();
+    }
+    let result = r
+        .engine
+        .diverge(&DivergeParams {
+            max_bytes: Some(4096),
+            ..params("r9", Some("r7"))
+        })
+        .await
+        .unwrap();
+    assert!(result.bytes <= 4096, "{}", result.bytes);
+    let body = result.first.unwrap().event.unwrap().body;
+    let hash = body["blob"].as_str().expect("a blob ref");
+    let stored = r.store.blobs().get(&Hash(hash.into())).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["text"].as_str().map(str::len), Some(20_000));
+}
+
+#[tokio::test]
+async fn a_recorded_run_keeps_the_commit_it_ran_at() {
+    let r = repo();
+    r.engine
+        .build(
+            "b1",
+            plumb_protocol::protocol::BuildRunParams { targets: None },
+        )
+        .await
+        .ok();
+    let run = r.engine.run_info("b1").unwrap();
+    assert_eq!(run.commit.as_deref(), Some(r.commits[1].as_str()));
+    let _ = &r.dir;
+}

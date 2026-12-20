@@ -1,4 +1,4 @@
-//! `plumb up` and the thin clients: build, test, ci and query. Each client
+//! `plumb up` and the thin clients: build, test, ci, query and diverge. Each client
 //! test points the binary at a daemon running a fake engine in this process,
 //! so it checks what the CLI sends and how it reports what comes back.
 
@@ -17,7 +17,8 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, Error, ErrorKind, ItemOutcome, RunItem, TestRunParams, TimelineQueryParams,
+        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, ItemOutcome, RunItem,
+        TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Stream},
 };
@@ -89,6 +90,36 @@ impl Engine for Shared {
                 body: json!({"text": format!("event number {seq}")}),
             })
             .collect())
+    }
+    async fn diverge(&self, p: &DivergeParams) -> EngineResult<DivergeResult> {
+        self.calls.lock().unwrap().push(format!(
+            "timeline.diverge {}",
+            serde_json::to_string(p).unwrap()
+        ));
+        let reply = match p.run.as_str() {
+            "r9" => json!({
+                "run": "r9", "baseline": "r7", "outcome": "diverged", "aligned": 41,
+                "same_inputs": true,
+                "first": {
+                    "kind": "changed",
+                    "line": "event 41 (tree): diff.ops[0].fields.name is \"passed\"; the baseline r7 had \"failed\" at event 41",
+                    "frames": {}
+                },
+                "nondeterminism": {"escaped": "clock Worker setTimeout"},
+                "bytes": 300
+            }),
+            "r10" => json!({
+                "run": "r10", "baseline": "r7", "outcome": "same", "aligned": 52,
+                "same_inputs": false, "bytes": 96
+            }),
+            other => {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    format!("no baseline for run {other:?}"),
+                ))
+            }
+        };
+        Ok(serde_json::from_value(reply).unwrap())
     }
 }
 
@@ -360,6 +391,63 @@ fn query_for_an_unknown_run_is_a_usage_error() {
     let (code, _, err) = run(&["query", "nope", "--daemon", &url]);
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("no run \"nope\""), "{err}");
+}
+
+// ---------------------------------------------------------------- diverge
+
+#[test]
+fn diverge_prints_the_first_divergence_in_one_line_and_exits_one() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let (code, out, err) = run(&["diverge", "r9", "--daemon", &url]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        out,
+        "r9 diverged from r7 after 41 matching events\n\
+         event 41 (tree): diff.ops[0].fields.name is \"passed\"; the baseline r7 had \"failed\" at event 41\n\
+         undeclared nondeterminism: same inputs, another outcome; escaped: clock Worker setTimeout\n"
+    );
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        ["timeline.diverge {\"run\":\"r9\"}"]
+    );
+}
+
+#[test]
+fn diverge_passes_baseline_and_budget_through() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let (code, _, err) = run(&[
+        "diverge",
+        "r10",
+        "--baseline",
+        "r7",
+        "--max-bytes",
+        "4096",
+        "--daemon",
+        &url,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        ["timeline.diverge {\"run\":\"r10\",\"baseline\":\"r7\",\"max_bytes\":4096}"]
+    );
+}
+
+#[test]
+fn diverge_says_when_a_run_matches_its_baseline() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, out, err) = run(&["diverge", "r10", "--daemon", &url]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "r10 matches r7: 52 events, no divergence\n");
+}
+
+#[test]
+fn diverge_without_a_baseline_is_a_usage_error() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, _, err) = run(&["diverge", "r1", "--daemon", &url]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("no baseline for run \"r1\""), "{err}");
 }
 
 // ---------------------------------------------------------------- the daemon itself
