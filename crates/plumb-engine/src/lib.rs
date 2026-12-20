@@ -1,0 +1,209 @@
+//! The wired engine: what the daemon's methods do, joined to the crates that
+//! do the work. Integration (W8) grows it one method at a time; every method
+//! it does not override still answers `not_implemented`.
+//!
+//! Today: `build.run` and `test.run` through the build driver, and
+//! `timeline.query` from the timeline store. Every build and test run is
+//! recorded, one `log` event per item, so a run's evidence outlives it.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use plumb_build::driver::{Driver, Report};
+use plumb_daemon::engine::{Engine, EngineResult};
+use plumb_protocol::{
+    protocol::{
+        BuildRunParams, Error, ErrorKind, Method, NextCall, Outcome, RunItem, TestRunParams,
+        TimelineQueryParams,
+    },
+    timeline::{Event, Run, RunOutcome, Stream},
+    tool::{ToolError, ToolResult},
+};
+use plumb_timeline::{Query, RunOptions, Store, TimelineWriter};
+use serde_json::json;
+
+/// The engine `plumb up` and the built-in daemon run.
+pub struct Wired {
+    /// The driver keeps state on disk (test results, nextest reports), so
+    /// runs take turns on it.
+    driver: Arc<Mutex<Driver>>,
+    store: Store,
+}
+
+impl Wired {
+    /// An engine for the repository at `root`: adapters for whatever it
+    /// contains, and timelines under `target/plumb/timelines`.
+    pub fn for_repo(root: impl Into<PathBuf>) -> ToolResult<Wired> {
+        let root = root.into();
+        let timelines = root.join("target").join("plumb").join("timelines");
+        Wired::new(Driver::for_repo(root), timelines)
+    }
+
+    pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
+        Ok(Wired {
+            driver: Arc::new(Mutex::new(driver)),
+            store: Store::open(timelines.into())?,
+        })
+    }
+
+    /// Where timelines are kept.
+    pub fn timelines(&self) -> &Path {
+        self.store.root()
+    }
+
+    /// A run's record, such as its outcome.
+    pub fn run_info(&self, run: &str) -> ToolResult<Run> {
+        self.store.run_info(run)
+    }
+
+    /// Runs `work` on the driver off the async threads, recording each item
+    /// it reports under `run`.
+    async fn recorded<F>(&self, run: &str, work: F) -> EngineResult<Vec<RunItem>>
+    where
+        F: FnOnce(&Driver) -> ToolResult<Report> + Send + 'static,
+    {
+        let driver = self.driver.clone();
+        let writer = self.store.create_run(
+            run,
+            RunOptions {
+                started_at: now_rfc3339(),
+                ..RunOptions::default()
+            },
+        )?;
+        let report = tokio::task::spawn_blocking(move || {
+            let driver = driver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            work(&driver)
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}"))));
+        match report {
+            Ok(report) => {
+                for item in &report.items {
+                    writer.append(
+                        Stream::Log,
+                        None,
+                        json!({"item": item.name, "outcome": item.outcome, "reason": item.reason}),
+                    )?;
+                }
+                // Match the daemon's verdict: a run that checked nothing
+                // proves nothing, so it is a tool error, not a pass.
+                writer.finish(match report.outcome {
+                    Outcome::Fail => RunOutcome::Fail,
+                    Outcome::Pass if !report.items.is_empty() => RunOutcome::Pass,
+                    _ => RunOutcome::ToolError,
+                })?;
+                Ok(report.items)
+            }
+            Err(e) => {
+                writer.append(Stream::Log, None, json!({"tool_error": e.to_string()}))?;
+                writer.finish(RunOutcome::ToolError)?;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Refuses a build of targets the repository does not have, naming the
+    /// ones it does: that is the caller's mistake, not the tool's.
+    async fn check_targets(&self, params: &BuildRunParams) -> EngineResult<()> {
+        let Some(named) = params.targets.clone() else {
+            return Ok(());
+        };
+        let driver = self.driver.clone();
+        let known: Vec<String> = tokio::task::spawn_blocking(move || {
+            let driver = driver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            driver
+                .graph()
+                .map(|g| g.nodes().flat_map(|n| n.members.clone()).collect())
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}"))))?;
+        match named.iter().find(|t| !known.contains(t)) {
+            None => Ok(()),
+            Some(t) => Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!("no target named {t:?}; targets: {}", known.join(", ")),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl Engine for Wired {
+    async fn events(&self, params: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
+        if self.store.run_info(&params.run).is_err() {
+            return Err(
+                Error::new(ErrorKind::NotFound, format!("no run {:?}", params.run)).with_next(
+                    vec![NextCall {
+                        method: Method::TestRun,
+                        params: Some(json!({"selection": "affected"})),
+                    }],
+                ),
+            );
+        }
+        let query = Query {
+            streams: params.streams.clone(),
+            from_seq: params.from_seq,
+            to_seq: params.to_seq,
+            ..Query::default()
+        };
+        Ok(self.store.query(&params.run, &query)?.events)
+    }
+
+    async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {
+        self.check_targets(&params).await?;
+        self.recorded(run, move |d| d.build(&params)).await
+    }
+
+    async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {
+        self.recorded(run, move |d| d.test(&params)).await
+    }
+}
+
+/// The current UTC time as RFC 3339, to the second.
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let (y, m, d) = civil_from_days(days as i64);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
+/// algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_convert_across_eras_and_leap_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_807), (2026, 12, 20));
+    }
+}

@@ -10,7 +10,8 @@ use std::{net::SocketAddr, process::ExitCode, sync::Arc};
 
 use clap::{Args, Parser, Subcommand};
 use client::{Client, Failure};
-use plumb_daemon::{engine::Unwired, Daemon};
+use plumb_daemon::Daemon;
+use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{ItemOutcome, Method, Outcome, RunResult, TimelineQueryResult},
     timeline::Stream,
@@ -112,18 +113,48 @@ fn parse_stream(s: &str) -> Result<Stream, String> {
     serde_json::from_value(Value::from(s)).map_err(|_| format!("no stream named {s:?}"))
 }
 
-/// The engine behind `plumb up` and the built-in daemon. Workstreams are
-/// wired in here as they land; until then every call is not_implemented.
-fn engine() -> Unwired {
-    Unwired
+/// The engine behind `plumb up` and the built-in daemon, for the repository
+/// the command runs in: the nearest directory up from here holding a
+/// `plumb.toml`, or else the current directory.
+fn engine() -> Result<Wired, String> {
+    let here =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let root = repo_root(&here).to_path_buf();
+    Wired::for_repo(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))
+}
+
+/// The repository `here` belongs to: the nearest directory up with a
+/// `plumb.toml`, else the nearest Cargo or npm workspace root, else the
+/// nearest `.git`, else `here`. Run from a subdirectory, Plumb still works on
+/// (and keeps its state in) the whole repository.
+fn repo_root(here: &std::path::Path) -> &std::path::Path {
+    let contains = |file: &std::path::Path, needle: &str| {
+        std::fs::read_to_string(file).is_ok_and(|text| text.contains(needle))
+    };
+    let tests: [&dyn Fn(&std::path::Path) -> bool; 3] = [
+        &|dir| dir.join("plumb.toml").is_file(),
+        &|dir| {
+            contains(&dir.join("Cargo.toml"), "[workspace]")
+                || contains(&dir.join("package.json"), "\"workspaces\"")
+        },
+        &|dir| dir.join(".git").exists(),
+    ];
+    tests
+        .iter()
+        .find_map(|found| here.ancestors().find(|dir| found(dir)))
+        .unwrap_or(here)
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let code = match Cli::parse().command {
-        Command::Up { listen } => {
-            serve(listen, "plumb daemon", Arc::new(Daemon::new(engine()))).await
-        }
+        Command::Up { listen } => match engine() {
+            Ok(engine) => serve(listen, "plumb daemon", Arc::new(Daemon::new(engine))).await,
+            Err(e) => {
+                eprintln!("plumb: {e}");
+                TOOL_ERROR
+            }
+        },
         Command::MockServer { listen } => {
             serve(
                 listen,
@@ -244,13 +275,13 @@ where
 }
 
 /// Starts a daemon on a free local port for the life of this process.
-async fn in_process() -> std::io::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    tokio::spawn(plumb_daemon::serve(
-        listener,
-        Arc::new(Daemon::new(engine())),
-    ));
+async fn in_process() -> Result<String, String> {
+    let engine = engine()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    tokio::spawn(plumb_daemon::serve(listener, Arc::new(Daemon::new(engine))));
     Ok(format!("ws://{addr}"))
 }
 

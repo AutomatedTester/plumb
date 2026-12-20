@@ -1,0 +1,225 @@
+//! `build.run` and `test.run` go through the build driver, and every run
+//! leaves a timeline that `timeline.query` reads back.
+
+use std::sync::{Arc, Mutex};
+
+use plumb_build::{BuildAdapter, Target, TargetKind};
+use plumb_daemon::engine::Engine;
+use plumb_engine::Wired;
+use plumb_protocol::{
+    protocol::{
+        BuildRunParams, ErrorKind, ItemOutcome, RunItem, Selection, TestRunParams,
+        TimelineQueryParams,
+    },
+    timeline::{RunOutcome, Stream},
+    tool::{ToolError, ToolResult},
+};
+
+/// One library and its test target, with outcomes the test chooses.
+#[derive(Clone, Default)]
+struct Fake {
+    test_outcome: Arc<Mutex<Option<ItemOutcome>>>,
+    broken: bool,
+    /// How many test calls were running at once, at most.
+    max_overlap: Arc<std::sync::atomic::AtomicUsize>,
+    running: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BuildAdapter for Fake {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn targets(&self) -> ToolResult<Vec<Target>> {
+        if self.broken {
+            return Err(ToolError::Internal(
+                "fake adapter cannot list targets".into(),
+            ));
+        }
+        Ok(vec![
+            Target {
+                id: "fake:lib".into(),
+                kind: TargetKind::Library,
+                inputs: vec![],
+                deps: vec![],
+                stamps: vec![],
+            },
+            Target {
+                id: "fake:lib-tests".into(),
+                kind: TargetKind::Test,
+                inputs: vec![],
+                deps: vec!["fake:lib".into()],
+                stamps: vec![],
+            },
+        ])
+    }
+    fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        Ok(targets
+            .iter()
+            .map(|t| RunItem {
+                name: t.clone(),
+                outcome: ItemOutcome::Pass,
+                reason: None,
+            })
+            .collect())
+    }
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.max_overlap.fetch_max(now, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        self.running.fetch_sub(1, SeqCst);
+        let outcome = self
+            .test_outcome
+            .lock()
+            .unwrap()
+            .unwrap_or(ItemOutcome::Pass);
+        Ok(targets
+            .iter()
+            .map(|t| RunItem {
+                name: t.clone(),
+                outcome,
+                reason: Some("fake".into()),
+            })
+            .collect())
+    }
+}
+
+fn engine(dir: &tempfile::TempDir, fake: Fake) -> Wired {
+    let driver = plumb_build::driver::Driver::new(dir.path()).with_adapter(fake);
+    Wired::new(driver, dir.path().join("timelines")).unwrap()
+}
+
+fn query(run: &str) -> TimelineQueryParams {
+    TimelineQueryParams {
+        run: run.into(),
+        streams: None,
+        from_seq: None,
+        to_seq: None,
+        max_bytes: None,
+    }
+}
+
+#[tokio::test]
+async fn a_test_run_is_recorded_item_by_item_with_its_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    *fake.test_outcome.lock().unwrap() = Some(ItemOutcome::Fail);
+    let e = engine(&dir, fake);
+
+    let items = e
+        .test(
+            "r-1",
+            TestRunParams {
+                selection: Selection::All,
+                filter: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!items.is_empty());
+    assert!(
+        items.iter().all(|i| i.outcome == ItemOutcome::Fail),
+        "{items:#?}"
+    );
+
+    let events = e.events(&query("r-1")).await.unwrap();
+    let logged: Vec<_> = events
+        .iter()
+        .filter(|ev| ev.stream == Stream::Log)
+        .collect();
+    assert_eq!(logged.len(), items.len(), "one event per item: {events:#?}");
+    for (event, item) in logged.iter().zip(&items) {
+        assert_eq!(event.body["item"], item.name.as_str());
+        assert_eq!(event.body["outcome"], "fail");
+    }
+    assert_eq!(e.run_info("r-1").unwrap().outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_build_run_passes_and_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(&dir, Fake::default());
+    let items = e.build("r-2", BuildRunParams::default()).await.unwrap();
+    assert!(
+        items.iter().all(|i| i.outcome == ItemOutcome::Pass),
+        "{items:#?}"
+    );
+    assert_eq!(e.events(&query("r-2")).await.unwrap().len(), items.len());
+    assert_eq!(e.run_info("r-2").unwrap().outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_driver_failure_is_a_tool_error_and_the_run_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(
+        &dir,
+        Fake {
+            broken: true,
+            ..Fake::default()
+        },
+    );
+    let err = e.build("r-3", BuildRunParams::default()).await.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::ToolError);
+    assert_eq!(e.run_info("r-3").unwrap().outcome, RunOutcome::ToolError);
+}
+
+#[tokio::test]
+async fn querying_a_run_that_does_not_exist_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(&dir, Fake::default());
+    let err = e.events(&query("r-nope")).await.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn a_run_with_nothing_in_it_is_recorded_as_a_tool_error() {
+    // No adapters: nothing was built, so nothing was checked.
+    let dir = tempfile::tempdir().unwrap();
+    let e = Wired::new(
+        plumb_build::driver::Driver::new(dir.path()),
+        dir.path().join("t"),
+    )
+    .unwrap();
+    let items = e.build("r-4", BuildRunParams::default()).await.unwrap();
+    assert!(items.is_empty());
+    assert_eq!(e.run_info("r-4").unwrap().outcome, RunOutcome::ToolError);
+}
+
+#[tokio::test]
+async fn building_a_target_that_does_not_exist_is_a_bad_request_naming_the_real_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(&dir, Fake::default());
+    let err = e
+        .build(
+            "r-5",
+            BuildRunParams {
+                targets: Some(vec!["fake:typo".into()]),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::InvalidParams);
+    assert!(err.message.contains("fake:lib"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn runs_on_one_engine_take_turns_on_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let e = std::sync::Arc::new(engine(&dir, fake.clone()));
+    let (a, b) = (e.clone(), e.clone());
+    let all = || TestRunParams {
+        selection: Selection::All,
+        filter: None,
+    };
+    let (x, y) = tokio::join!(
+        tokio::spawn(async move { a.test("r-6", all()).await }),
+        tokio::spawn(async move { b.test("r-7", all()).await }),
+    );
+    x.unwrap().unwrap();
+    y.unwrap().unwrap();
+    assert_eq!(
+        fake.max_overlap.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
