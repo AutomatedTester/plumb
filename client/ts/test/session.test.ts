@@ -36,6 +36,8 @@ const paramsDef: Record<Method, string> = {
   "timeline.query": "TimelineQueryParams",
   "build.run": "BuildRunParams",
   "test.run": "TestRunParams",
+  "clock.advance": "ClockAdvanceParams",
+  "clock.now": "SessionRef",
 };
 
 interface Call {

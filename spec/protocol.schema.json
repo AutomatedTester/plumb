@@ -50,7 +50,9 @@
         "assert.history",
         "timeline.query",
         "build.run",
-        "test.run"
+        "test.run",
+        "clock.advance",
+        "clock.now"
       ]
     },
     "Error": {
@@ -256,6 +258,17 @@
             "text": { "type": "string" }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "A timer or time source the clock probe could not take over, such as a worker's timers. It runs on real time; the daemon records it as an escaped clock event.",
+          "type": "object",
+          "required": ["type", "api"],
+          "properties": {
+            "type": { "const": "clock.escaped" },
+            "api": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string" }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -268,11 +281,11 @@
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
-      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. See spec/probe.md.",
-      "enum": ["load", "input"]
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. See spec/probe.md.",
+      "enum": ["load", "input", "timer"]
     },
     "ProbeCommand": {
-      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest and null for register.",
+      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register and mark.",
       "oneOf": [
         {
           "type": "object",
@@ -303,6 +316,20 @@
             "periodic": { "type": "boolean" }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Moves the page's virtual clock to to_ms (a Date.now value), running each timer and animation frame due on the way in due order. to_ms before the clock's position is a tool error. Replies ProbeClockState.",
+          "type": "object",
+          "required": ["type", "to_ms"],
+          "properties": { "type": { "const": "clock.advance" }, "to_ms": { "type": "number" } },
+          "additionalProperties": false
+        },
+        {
+          "description": "Reads the page's virtual clock. Replies ProbeClockState.",
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "clock.now" } },
+          "additionalProperties": false
         }
       ]
     },
@@ -319,6 +346,25 @@
     "ProbeHitTest": {
       "description": "The probe's reply to a hitTest command: the id of the node at the point, or null when no node is there.",
       "type": ["string", "null"]
+    },
+    "ProbeClockState": {
+      "description": "The clock probe's reply to clock.advance and clock.now. Times are Date.now values. fired counts the timers and animation frames this command ran (0 for clock.now). next_due_ms is when the earliest pending timer is due, or null when none is.",
+      "type": "object",
+      "required": ["now_ms", "fired", "pending", "next_due_ms"],
+      "properties": {
+        "now_ms": { "type": "number" },
+        "fired": { "type": "integer", "minimum": 0 },
+        "pending": { "type": "integer", "minimum": 0 },
+        "next_due_ms": { "type": ["number", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "ProbeClockConfig": {
+      "description": "What the clock probe starts from in a new document: the virtual clock's position (a Date.now value) and the random seed. The daemon writes it into the clock probe's preload function and replaces that preload script whenever the clock moves. See spec/probe.md.",
+      "type": "object",
+      "required": ["now_ms", "seed"],
+      "properties": { "now_ms": { "type": "number" }, "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 } },
+      "additionalProperties": false
     },
     "SessionNewParams": {
       "type": "object",
@@ -498,6 +544,41 @@
             "additionalProperties": false
           }
         }
+      },
+      "additionalProperties": false
+    },
+    "ClockAdvanceParams": {
+      "description": "Moves the session's virtual clock forward by ms milliseconds, or to the next due timer. Timers due on the way run in due order, and the call returns once the app is settled. On a session whose clock is real, it fails with invalid_params.",
+      "type": "object",
+      "required": ["session"],
+      "properties": { "session": { "type": "string" }, "ms": { "type": "number", "minimum": 0 }, "to": { "const": "next_timer" } },
+      "oneOf": [{ "required": ["ms"] }, { "required": ["to"] }],
+      "additionalProperties": false
+    },
+    "ClockState": {
+      "description": "The session's clock. t is nanoseconds on the run clock (the space of Event.t), wall_ms what Date.now returns in the page, pending the number of timers waiting, and next_due the t of the earliest, absent when none is waiting or the clock is real.",
+      "type": "object",
+      "required": ["mode", "t", "wall_ms", "pending"],
+      "properties": {
+        "mode": { "enum": ["virtual", "real"] },
+        "t": { "type": "integer", "minimum": 0 },
+        "wall_ms": { "type": "number" },
+        "pending": { "type": "integer", "minimum": 0 },
+        "next_due": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "ClockAdvanceResult": {
+      "description": "Where the clock moved, on the run clock, how many timers fired, and the clock afterwards. It is recorded as an advance event on the clock stream.",
+      "type": "object",
+      "required": ["from", "to", "fired", "wall_ms", "pending"],
+      "properties": {
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 },
+        "fired": { "type": "integer", "minimum": 0 },
+        "wall_ms": { "type": "number" },
+        "pending": { "type": "integer", "minimum": 0 },
+        "next_due": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     }

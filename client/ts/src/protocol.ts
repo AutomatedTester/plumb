@@ -12,6 +12,8 @@ export const METHODS = [
   "timeline.query",
   "build.run",
   "test.run",
+  "clock.advance",
+  "clock.now",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -73,8 +75,11 @@ export const PROBE_CHANNEL = "plumb.probe";
 /** The property of globalThis that holds the probe hook. */
 export const PROBE_GLOBAL = "__plumbProbe";
 
-/** Busy reasons with a fixed meaning: a fresh page before its load event, and unhandled input. */
-export const BUSY_REASONS = ["load", "input"] as const;
+/**
+ * Busy reasons with a fixed meaning: a fresh page before its load event,
+ * unhandled input, and a timer due at or before the clock's position.
+ */
+export const BUSY_REASONS = ["load", "input", "timer"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
@@ -84,13 +89,20 @@ export type ProbeMessage =
   | { type: "idle"; version: number }
   | { type: "busy"; reasons: string[] }
   | { type: "version"; version: number }
-  | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string };
+  | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
+  /** A timer or time source the clock probe could not take over. */
+  | { type: "clock.escaped"; api: string; detail?: string };
 
 /** Sent by the daemon to the in-page probe through globalThis.__plumbProbe.call. */
 export type ProbeCommand =
   | { type: "snapshot" }
   | { type: "hitTest"; x: number; y: number }
-  | { type: "register"; work: string; periodic: boolean };
+  | { type: "register"; work: string; periodic: boolean }
+  /** Marks an input the page may not have seen as one, such as a hover. */
+  | { type: "mark" }
+  /** Moves the page's virtual clock to to_ms (a Date.now value), running what falls due. */
+  | { type: "clock.advance"; to_ms: number }
+  | { type: "clock.now" };
 
 /** The reply to a snapshot command. */
 export interface ProbeSnapshot {
@@ -101,11 +113,30 @@ export interface ProbeSnapshot {
 /** The reply to a hitTest command: the node id at the point, or null. */
 export type ProbeHitTest = string | null;
 
+/** The clock probe's reply to clock.advance and clock.now. Times are Date.now values. */
+export interface ProbeClockState {
+  now_ms: number;
+  /** Timers and animation frames this command ran (0 for clock.now). */
+  fired: number;
+  pending: number;
+  /** When the earliest pending timer is due, or null. */
+  next_due_ms: number | null;
+}
+
+/** What the clock probe starts from in a new document, written into its preload function. */
+export interface ProbeClockConfig {
+  now_ms: number;
+  seed: number;
+}
+
 /** The reply each command type gets. */
 export interface ProbeReplies {
   snapshot: ProbeSnapshot;
   hitTest: ProbeHitTest;
   register: null;
+  mark: null;
+  "clock.advance": ProbeClockState;
+  "clock.now": ProbeClockState;
 }
 
 /** globalThis.__plumbProbe: shared by every probe in a page. */
@@ -196,6 +227,24 @@ export interface RunResult {
   items: { name: string; outcome: Outcome | "skipped"; reason?: string }[];
 }
 
+/** The session's clock. t and next_due are nanoseconds on the run clock; wall_ms is Date.now's value. */
+export interface ClockState {
+  mode: "virtual" | "real";
+  t: number;
+  wall_ms: number;
+  pending: number;
+  next_due?: number;
+}
+
+export interface ClockAdvanceResult {
+  from: number;
+  to: number;
+  fired: number;
+  wall_ms: number;
+  pending: number;
+  next_due?: number;
+}
+
 export interface AssertResult {
   outcome: Outcome;
   detail: string;
@@ -243,6 +292,12 @@ export interface Methods {
   };
   "build.run": { params: { targets?: string[] }; result: RunResult };
   "test.run": { params: { selection: "all" | "affected"; filter?: string }; result: RunResult };
+  "clock.advance": {
+    /** Exactly one of ms and to. */
+    params: { session: string; ms: number; to?: never } | { session: string; to: "next_timer"; ms?: never };
+    result: ClockAdvanceResult;
+  };
+  "clock.now": { params: { session: string }; result: ClockState };
 }
 
 export interface Request<M extends Method = Method> {
