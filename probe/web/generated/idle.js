@@ -28,6 +28,7 @@ var __plumbIdle = (() => {
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
+    WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
     frameSender: () => frameSender,
     installIdle: () => installIdle,
     registerIdleHandlers: () => registerIdleHandlers,
@@ -131,6 +132,7 @@ var __plumbIdle = (() => {
   };
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var WHEEL_FRAMES = 2;
+  var WHEEL_SCROLL_FRAMES = 60;
   var SCROLL_QUIET_FRAMES = 5;
   function isGecko(win) {
     return win.CSS?.supports?.("-moz-appearance", "none") === true;
@@ -376,7 +378,9 @@ var __plumbIdle = (() => {
     let wheel;
     const watchWheel = () => {
       if (!wheel) return;
-      if (++wheel.frames >= WHEEL_FRAMES) {
+      const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
+      const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+      if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
         wheel.end();
         wheel = void 0;
       } else {
@@ -385,12 +389,13 @@ var __plumbIdle = (() => {
     };
     win.addEventListener(
       "wheel",
-      () => {
+      (event) => {
+        const boxes = scrollableBy(win, event).map((b) => [b, b.scrollTop, b.scrollLeft]);
         if (wheel) {
-          wheel.frames = 0;
+          Object.assign(wheel, { frames: 0, event, boxes });
           return;
         }
-        wheel = { end: tracker.begin("wheel"), frames: 0 };
+        wheel = { end: tracker.begin("wheel"), frames: 0, event, boxes };
         later(watchWheel);
       },
       capture
@@ -423,6 +428,52 @@ var __plumbIdle = (() => {
       capture
     );
     tracker.announce();
+  }
+  function isScrollBox(n) {
+    return typeof n === "object" && n !== null && typeof n.scrollHeight === "number";
+  }
+  function cancelled(event) {
+    return event?.defaultPrevented === true;
+  }
+  function room(position, shown, content, delta) {
+    if (delta > 0) return position + shown < content - 1;
+    if (delta < 0) return position >= 1;
+    return false;
+  }
+  function hasRoom(box, s, dx, dy, scrolls) {
+    const left = s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
+    return scrolls(s.overflowX) && room(left, box.clientWidth, box.scrollWidth, dx) || scrolls(s.overflowY) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy);
+  }
+  function stopsChaining(s, dx, dy) {
+    const stops = (o) => o === "contain" || o === "none";
+    return dy !== 0 && stops(s.overscrollBehaviorY) || dx !== 0 && stops(s.overscrollBehaviorX);
+  }
+  var boxScrolls = (o) => o === "auto" || o === "scroll" || o === "overlay";
+  var pageScrolls = (o) => o !== "hidden" && o !== "clip";
+  function scrollableBy(win, event) {
+    const e = event;
+    const style = win.getComputedStyle;
+    if (!e || typeof e.composedPath !== "function" || !style) return [];
+    const read = (n) => style.call(win, n);
+    const dx = e.deltaX ?? 0;
+    const dy = e.deltaY ?? 0;
+    const doc = win.document;
+    const page = doc?.scrollingElement;
+    for (const n of e.composedPath()) {
+      if (!isScrollBox(n) || n === page || n === doc?.documentElement) continue;
+      const s2 = read(n);
+      if (!boxScrolls(s2.overflowX) && !boxScrolls(s2.overflowY)) continue;
+      if (hasRoom(n, s2, dx, dy, boxScrolls)) return [n];
+      if (stopsChaining(s2, dx, dy)) return [];
+    }
+    if (!isScrollBox(page)) return [];
+    const root = doc?.documentElement;
+    let s = read(isScrollBox(root) ? root : page);
+    if (s.overflowX === "visible" && s.overflowY === "visible" && isScrollBox(doc?.body)) {
+      const body = read(doc.body);
+      s = { ...s, overflowX: body.overflowX, overflowY: body.overflowY };
+    }
+    return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
   function trackBody(response, what, tracker) {
