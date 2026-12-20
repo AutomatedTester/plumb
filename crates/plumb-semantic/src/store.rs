@@ -47,7 +47,8 @@ impl TreeStore {
 
     /// Applies a diff from the current version. Either every op applies or
     /// none does; a diff from any other version is a tool error, after which
-    /// the caller takes a fresh snapshot.
+    /// the caller takes a fresh snapshot. A diff must go forward, except a
+    /// navigation's (a lone root op), which restarts the version.
     pub fn apply(&mut self, diff: &TreeDiff) -> ToolResult<()> {
         if diff.from_version != self.version {
             return Err(err(format!(
@@ -55,7 +56,16 @@ impl TreeStore {
                 diff.from_version, self.version
             )));
         }
-        if diff.to_version <= diff.from_version {
+        // A lone root op is a navigation: the new page's probe numbers its
+        // versions from 1 again, so its diff may go backwards.
+        let restart = matches!(diff.ops.as_slice(), [TreeOp::Root { .. }]);
+        if !restart && diff.ops.iter().any(|o| matches!(o, TreeOp::Root { .. })) {
+            return Err(err("a root op must be the only op in its diff".into()));
+        }
+        if restart && diff.to_version == 0 {
+            return Err(err("a root diff must go to version 1 or later".into()));
+        }
+        if !restart && diff.to_version <= diff.from_version {
             return Err(err(format!(
                 "diff goes from version {} to {}, not forward",
                 diff.from_version, diff.to_version
