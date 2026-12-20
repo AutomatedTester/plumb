@@ -26,6 +26,10 @@ after leaving out the fields that differ between any two runs:
 - on every event: `seq`, `t`, `run` and `cause`;
 - on the network stream: `request` (the browser's id), `duration_ms` and
   `from_cache`.
+- on the network stream, each run's own app origin in `url`: the origin
+  of the run's first request (the page its first `app.open` loaded) reads
+  as `{app}`, as tapes store it, so runs that serve the app on different
+  ports compare. Only a whole origin is replaced.
 - on the clock stream, a `start` event's `wall` when its `mode` is `real`:
   a real clock starts at whatever the time was. A virtual clock's start is
   pinned, so it is compared in full.
