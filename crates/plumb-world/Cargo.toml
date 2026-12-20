@@ -1,0 +1,16 @@
+[package]
+name = "plumb-world"
+description = "Plumb's world controller: the gated network, fixtures and tapes (phase 2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+plumb-protocol.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

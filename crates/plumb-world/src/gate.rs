@@ -1,0 +1,289 @@
+//! Which part of a gated world answers a request (spec/world.md,
+//! "Answering a request"): a fixture, then a pass-through host, then the
+//! test's tape, and otherwise nothing, so the request is refused.
+
+use plumb_protocol::world::{Fixture, RequestMatch, Tape, World};
+
+use crate::{glob, host::HostPattern, WorldError};
+
+/// Whether the test replays its tape or records a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Answer from fixtures, pass-through hosts and the tape; refuse the rest.
+    Replay,
+    /// Answer from fixtures and pass-through hosts; send the rest to the
+    /// real network and write it to the tape.
+    Record,
+}
+
+/// What answers one request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    /// The fixture of this name.
+    Fixture { name: String, fixture: Fixture },
+    /// The real network, because the pattern `host` names its host. Never
+    /// taped.
+    PassThrough { host: String },
+    /// The tape's entry at this index.
+    Tape { entry: usize },
+    /// The real network, and the exchange goes on the tape (record mode).
+    Record,
+    /// Nothing declared answers it: the test fails with its name.
+    Refused,
+}
+
+/// One test's gate: its world's fixtures, pass-through hosts and polls,
+/// and in replay its tape, with the entries already used.
+#[derive(Debug, Clone)]
+pub struct Gate {
+    mode: Mode,
+    fixtures: Vec<(String, Fixture)>,
+    pass_through: Vec<HostPattern>,
+    polls: Vec<RequestMatch>,
+    tape: Vec<(String, String)>,
+    used: Vec<bool>,
+}
+
+impl Gate {
+    /// The gate for a test whose world (after overrides) is `world`. In
+    /// replay, `tape` is the test's tape, or `None` when it has none.
+    pub fn new(world: &World, mode: Mode, tape: Option<&Tape>) -> Result<Self, WorldError> {
+        let _ = (world, tape);
+        Ok(Self {
+            mode,
+            fixtures: Vec::new(),
+            pass_through: Vec::new(),
+            polls: Vec::new(),
+            tape: Vec::new(),
+            used: Vec::new(),
+        })
+    }
+
+    /// Decides what answers a request, and in replay marks the tape entry
+    /// it uses as used.
+    pub fn decide(&mut self, method: &str, url: &str) -> Result<Decision, WorldError> {
+        let _ = (
+            method,
+            url,
+            &self.fixtures,
+            &self.pass_through,
+            &self.tape,
+            &mut self.used,
+            self.mode,
+        );
+        Ok(Decision::Refused)
+    }
+
+    /// Whether a request is a declared poll: periodic work that settling
+    /// does not wait for.
+    pub fn is_poll(&self, method: &str, url: &str) -> bool {
+        let _ = (method, url, &self.polls);
+        false
+    }
+}
+
+/// Whether a request fits a `match`: the method without regard to case,
+/// when given, and the URL glob over the whole URL.
+pub fn fits(m: &RequestMatch, method: &str, url: &str) -> bool {
+    let _ = (m, method, url);
+    glob::matches("", "x")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumb_protocol::world::{FixtureResponse, TapeEntry, TapeRequest, TapeResponse};
+    use std::collections::BTreeMap;
+
+    fn fixture(method: Option<&str>, url: &str) -> Fixture {
+        Fixture {
+            matches: RequestMatch {
+                method: method.map(Into::into),
+                url: url.into(),
+            },
+            response: FixtureResponse::default(),
+        }
+    }
+
+    fn world() -> World {
+        World {
+            fixtures: Some(BTreeMap::from([
+                (
+                    "index".into(),
+                    fixture(Some("get"), "http://127.0.0.1:*/timelines/index.json"),
+                ),
+                ("any-local".into(), fixture(None, "http://127.0.0.1:*")),
+                ("blobs".into(), fixture(None, "http://127.0.0.1:*/blobs/*")),
+            ])),
+            pass_through: Some(vec!["fonts.test".into(), "*.cdn.test".into()]),
+            polls: Some(vec![RequestMatch {
+                method: Some("GET".into()),
+                url: "http://127.0.0.1:*/timelines/*/events.json?from=*".into(),
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn entry(method: &str, url: &str) -> TapeEntry {
+        TapeEntry {
+            request: TapeRequest {
+                method: method.into(),
+                url: url.into(),
+                headers: None,
+                body: None,
+                encoding: None,
+            },
+            response: TapeResponse {
+                status: 200,
+                headers: None,
+                body: None,
+                encoding: None,
+            },
+        }
+    }
+
+    fn tape(entries: Vec<TapeEntry>) -> Tape {
+        Tape {
+            version: 1,
+            test: "t".into(),
+            recorded_at: "2026-12-20T15:00:00Z".into(),
+            entries,
+        }
+    }
+
+    fn fixture_name(d: Decision) -> String {
+        match d {
+            Decision::Fixture { name, .. } => name,
+            other => panic!("expected a fixture, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_most_specific_fixture_wins() {
+        let mut gate = Gate::new(&world(), Mode::Replay, None).unwrap();
+        let d = gate.decide("GET", "http://127.0.0.1:7778/timelines/index.json");
+        assert_eq!(fixture_name(d.unwrap()), "index");
+        let d = gate.decide("GET", "http://127.0.0.1:7778/blobs/sha256:ab");
+        assert_eq!(fixture_name(d.unwrap()), "blobs");
+        let d = gate.decide("POST", "http://127.0.0.1:7778/timelines/index.json");
+        assert_eq!(fixture_name(d.unwrap()), "any-local");
+    }
+
+    #[test]
+    fn methods_compare_without_regard_to_case() {
+        let mut gate = Gate::new(&world(), Mode::Replay, None).unwrap();
+        let d = gate.decide("Get", "http://127.0.0.1:1/timelines/index.json");
+        assert_eq!(fixture_name(d.unwrap()), "index");
+    }
+
+    #[test]
+    fn an_equal_tie_is_a_tool_error() {
+        let mut w = world();
+        let fixtures = w.fixtures.as_mut().unwrap();
+        fixtures.insert("x".into(), fixture(None, "https://a.test/*/b"));
+        fixtures.insert("y".into(), fixture(None, "https://a.test/a/*"));
+        let mut gate = Gate::new(&w, Mode::Replay, None).unwrap();
+        assert_eq!(
+            gate.decide("GET", "https://a.test/a/b"),
+            Err(WorldError::FixtureTie {
+                fixtures: vec!["x".into(), "y".into()],
+                method: "GET".into(),
+                url: "https://a.test/a/b".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_fixture_beats_a_pass_through_host_which_beats_the_tape() {
+        let mut w = world();
+        w.fixtures
+            .as_mut()
+            .unwrap()
+            .insert("font".into(), fixture(None, "https://fonts.test/a.woff2"));
+        let t = tape(vec![entry("GET", "https://fonts.test/b.woff2")]);
+        let mut gate = Gate::new(&w, Mode::Replay, Some(&t)).unwrap();
+        assert_eq!(
+            fixture_name(gate.decide("GET", "https://fonts.test/a.woff2").unwrap()),
+            "font"
+        );
+        assert_eq!(
+            gate.decide("GET", "https://fonts.test/b.woff2"),
+            Ok(Decision::PassThrough {
+                host: "fonts.test".into()
+            })
+        );
+        assert_eq!(
+            gate.decide("GET", "https://img.cdn.test/x.png"),
+            Ok(Decision::PassThrough {
+                host: "*.cdn.test".into()
+            })
+        );
+    }
+
+    #[test]
+    fn the_tape_answers_in_order_and_each_entry_once() {
+        let t = tape(vec![
+            entry("GET", "https://api.test/runs"),
+            entry("POST", "https://api.test/runs"),
+            entry("GET", "https://api.test/runs"),
+        ]);
+        let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
+        let mut next = |m: &str| gate.decide(m, "https://api.test/runs").unwrap();
+        assert_eq!(next("GET"), Decision::Tape { entry: 0 });
+        assert_eq!(next("GET"), Decision::Tape { entry: 2 });
+        assert_eq!(next("GET"), Decision::Refused);
+        assert_eq!(next("post"), Decision::Tape { entry: 1 });
+        assert_eq!(next("POST"), Decision::Refused);
+    }
+
+    #[test]
+    fn without_a_tape_an_undeclared_request_is_refused() {
+        let mut gate = Gate::new(&world(), Mode::Replay, None).unwrap();
+        assert_eq!(
+            gate.decide("GET", "https://api.test/runs"),
+            Ok(Decision::Refused)
+        );
+        assert_eq!(
+            gate.decide("GET", "data:text/plain,hi"),
+            Ok(Decision::Refused)
+        );
+    }
+
+    #[test]
+    fn record_mode_sends_what_no_fixture_or_host_answers_to_the_tape() {
+        let t = tape(vec![entry("GET", "https://api.test/runs")]);
+        let mut gate = Gate::new(&world(), Mode::Record, Some(&t)).unwrap();
+        assert_eq!(
+            gate.decide("GET", "https://api.test/runs"),
+            Ok(Decision::Record)
+        );
+        assert_eq!(
+            gate.decide("GET", "https://fonts.test/a"),
+            Ok(Decision::PassThrough {
+                host: "fonts.test".into()
+            })
+        );
+        assert_eq!(
+            fixture_name(gate.decide("GET", "http://127.0.0.1:1/x").unwrap()),
+            "any-local"
+        );
+    }
+
+    #[test]
+    fn a_bad_pass_through_host_is_a_tool_error() {
+        let mut w = world();
+        w.pass_through = Some(vec!["https://x.test/".into()]);
+        assert_eq!(
+            Gate::new(&w, Mode::Replay, None).err(),
+            Some(WorldError::BadHost("https://x.test/".into()))
+        );
+    }
+
+    #[test]
+    fn polls_are_recognised() {
+        let gate = Gate::new(&world(), Mode::Replay, None).unwrap();
+        assert!(gate.is_poll("get", "http://127.0.0.1:9/timelines/r1/events.json?from=3"));
+        assert!(!gate.is_poll("POST", "http://127.0.0.1:9/timelines/r1/events.json?from=3"));
+        assert!(!gate.is_poll("GET", "http://127.0.0.1:9/timelines/index.json"));
+    }
+}
