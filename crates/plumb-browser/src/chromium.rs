@@ -84,6 +84,33 @@ impl LaunchOptions {
     }
 }
 
+impl LaunchOptions {
+    /// Adds Plumb's Chrome settings to `session.new` capabilities: headless,
+    /// the extra arguments, and the binary unless the caller chose one.
+    pub(crate) fn apply(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        if !capabilities["alwaysMatch"].is_object() {
+            capabilities["alwaysMatch"] = json!({});
+        }
+        let chrome = &mut capabilities["alwaysMatch"]["goog:chromeOptions"];
+        if !chrome.is_object() {
+            *chrome = json!({});
+        }
+        if !chrome["args"].is_array() {
+            chrome["args"] = json!([]);
+        }
+        if let Some(args) = chrome["args"].as_array_mut() {
+            args.push(json!("--headless=new"));
+            args.extend(self.args.iter().map(|a| json!(a)));
+        }
+        if let (Some(binary), None) = (&self.chrome, chrome.get("binary")) {
+            chrome["binary"] = json!(binary);
+        }
+    }
+}
+
 fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
@@ -109,12 +136,21 @@ pub struct Chromium {
 /// Stops Chrome when dropped, unless the session ended cleanly. Chrome
 /// outlives a killed chromedriver, so it has to be stopped directly.
 #[derive(Debug)]
-struct BrowserGuard {
+pub(crate) struct BrowserGuard {
     pid: Option<u32>,
 }
 
 impl BrowserGuard {
-    fn disarm(&mut self) {
+    /// Guards the Chrome that a `session.new` result names.
+    pub(crate) fn from_session(session: &Value) -> Self {
+        Self {
+            pid: session["capabilities"]["goog:processID"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok()),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
         self.pid = None;
     }
 }
@@ -151,7 +187,7 @@ fn looks_like_chrome(_pid: u32) -> bool {
     true
 }
 
-fn internal(what: impl std::fmt::Display) -> ToolError {
+pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
     ToolError::Internal(what.to_string())
 }
 
@@ -162,26 +198,13 @@ impl Chromium {
         let bidi = BidiClient::connect(&format!("ws://127.0.0.1:{port}/session")).await?;
         let probe = Mutex::new(bidi.events());
 
-        let mut chrome_options = json!({
-            "args": std::iter::once("--headless=new".to_owned())
-                .chain(options.args.iter().cloned())
-                .collect::<Vec<_>>(),
-        });
-        if let Some(chrome) = &options.chrome {
-            chrome_options["binary"] = json!(chrome);
-        }
+        let mut capabilities = json!({});
+        options.apply(&mut capabilities);
         let session = bidi
-            .command(
-                "session.new",
-                json!({"capabilities": {"alwaysMatch": {"goog:chromeOptions": chrome_options}}}),
-            )
+            .command("session.new", json!({"capabilities": capabilities}))
             .await?;
         // From here on, a failure or a cancelled launch stops Chrome.
-        let browser = BrowserGuard {
-            pid: session["capabilities"]["goog:processID"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok()),
-        };
+        let browser = BrowserGuard::from_session(&session);
         let tree = bidi
             .command("browsingContext.getTree", json!({"maxDepth": 0}))
             .await?;
@@ -235,7 +258,7 @@ const DRIVER_STARTUP: Duration = Duration::from_secs(30);
 /// Starts chromedriver on a free local port and waits until it says it is
 /// listening. The port is picked by binding and releasing it, so another
 /// process can take it first; chromedriver then exits and we try again.
-async fn start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
+pub(crate) async fn start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
     let mut failures = Vec::new();
     for _ in 0..3 {
         match timeout(DRIVER_STARTUP, try_start_chromedriver(binary)).await {
