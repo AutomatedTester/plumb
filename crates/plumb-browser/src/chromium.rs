@@ -84,6 +84,58 @@ impl LaunchOptions {
     }
 }
 
+impl LaunchOptions {
+    /// Adds Plumb's Chrome settings to `session.new` capabilities: headless,
+    /// the extra arguments, and the binary unless the caller chose one.
+    pub(crate) fn apply(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let in_first_match = capabilities["firstMatch"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c.get("goog:chromeOptions").is_some()));
+        if in_first_match {
+            // chromedriver refuses a key in both alwaysMatch and firstMatch,
+            // so extend each firstMatch entry instead.
+            for entry in capabilities["firstMatch"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                self.extend(entry);
+            }
+        } else {
+            if !capabilities["alwaysMatch"].is_object() {
+                capabilities["alwaysMatch"] = json!({});
+            }
+            self.extend(&mut capabilities["alwaysMatch"]);
+        }
+    }
+
+    /// Adds Plumb's settings to one capabilities object's
+    /// `goog:chromeOptions`. Chrome is always headless: the browser belongs
+    /// to the daemon, not to a desktop.
+    fn extend(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let chrome = &mut capabilities["goog:chromeOptions"];
+        if !chrome.is_object() {
+            *chrome = json!({});
+        }
+        if !chrome["args"].is_array() {
+            chrome["args"] = json!([]);
+        }
+        if let Some(args) = chrome["args"].as_array_mut() {
+            args.push(json!("--headless=new"));
+            args.extend(self.args.iter().map(|a| json!(a)));
+        }
+        if let (Some(binary), None) = (&self.chrome, chrome.get("binary")) {
+            chrome["binary"] = json!(binary);
+        }
+    }
+}
+
 fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
@@ -109,12 +161,21 @@ pub struct Chromium {
 /// Stops Chrome when dropped, unless the session ended cleanly. Chrome
 /// outlives a killed chromedriver, so it has to be stopped directly.
 #[derive(Debug)]
-struct BrowserGuard {
+pub(crate) struct BrowserGuard {
     pid: Option<u32>,
 }
 
 impl BrowserGuard {
-    fn disarm(&mut self) {
+    /// Guards the Chrome that a `session.new` result names.
+    pub(crate) fn from_session(session: &Value) -> Self {
+        Self {
+            pid: session["capabilities"]["goog:processID"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok()),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
         self.pid = None;
     }
 }
@@ -151,7 +212,7 @@ fn looks_like_chrome(_pid: u32) -> bool {
     true
 }
 
-fn internal(what: impl std::fmt::Display) -> ToolError {
+pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
     ToolError::Internal(what.to_string())
 }
 
@@ -162,26 +223,13 @@ impl Chromium {
         let bidi = BidiClient::connect(&format!("ws://127.0.0.1:{port}/session")).await?;
         let probe = Mutex::new(bidi.events());
 
-        let mut chrome_options = json!({
-            "args": std::iter::once("--headless=new".to_owned())
-                .chain(options.args.iter().cloned())
-                .collect::<Vec<_>>(),
-        });
-        if let Some(chrome) = &options.chrome {
-            chrome_options["binary"] = json!(chrome);
-        }
+        let mut capabilities = json!({});
+        options.apply(&mut capabilities);
         let session = bidi
-            .command(
-                "session.new",
-                json!({"capabilities": {"alwaysMatch": {"goog:chromeOptions": chrome_options}}}),
-            )
+            .command("session.new", json!({"capabilities": capabilities}))
             .await?;
         // From here on, a failure or a cancelled launch stops Chrome.
-        let browser = BrowserGuard {
-            pid: session["capabilities"]["goog:processID"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok()),
-        };
+        let browser = BrowserGuard::from_session(&session);
         let tree = bidi
             .command("browsingContext.getTree", json!({"maxDepth": 0}))
             .await?;
@@ -235,7 +283,7 @@ const DRIVER_STARTUP: Duration = Duration::from_secs(30);
 /// Starts chromedriver on a free local port and waits until it says it is
 /// listening. The port is picked by binding and releasing it, so another
 /// process can take it first; chromedriver then exits and we try again.
-async fn start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
+pub(crate) async fn start_chromedriver(binary: &Path) -> ToolResult<(Child, u16)> {
     let mut failures = Vec::new();
     for _ in 0..3 {
         match timeout(DRIVER_STARTUP, try_start_chromedriver(binary)).await {
@@ -443,6 +491,56 @@ pub fn remote_value_to_json(value: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn options() -> LaunchOptions {
+        LaunchOptions {
+            chromedriver: "chromedriver".into(),
+            chrome: Some("/opt/chrome".into()),
+            args: vec!["--no-sandbox".into()],
+        }
+    }
+
+    #[test]
+    fn plumb_settings_join_the_callers_chrome_options() {
+        let mut caps = json!({"alwaysMatch": {"goog:chromeOptions": {"args": ["--lang=fr"]}}});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps,
+            json!({"alwaysMatch": {"goog:chromeOptions": {
+                "args": ["--lang=fr", "--headless=new", "--no-sandbox"],
+                "binary": "/opt/chrome"
+            }}})
+        );
+    }
+
+    #[test]
+    fn chrome_options_in_first_match_are_extended_there_not_duplicated() {
+        let mut caps = json!({"firstMatch": [
+            {"goog:chromeOptions": {"binary": "/mine"}},
+            {"browserName": "chrome"}
+        ]});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps["alwaysMatch"].get("goog:chromeOptions"),
+            None,
+            "{caps}"
+        );
+        assert_eq!(
+            caps["firstMatch"][0]["goog:chromeOptions"],
+            json!({"binary": "/mine", "args": ["--headless=new", "--no-sandbox"]})
+        );
+        assert_eq!(
+            caps["firstMatch"][1]["goog:chromeOptions"],
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]})
+        );
+    }
+
+    #[test]
+    fn capabilities_that_are_not_an_object_are_replaced() {
+        let mut caps = json!("nonsense");
+        options().apply(&mut caps);
+        assert!(caps["alwaysMatch"]["goog:chromeOptions"]["args"].is_array());
+    }
 
     #[test]
     fn remote_values_become_plain_json() {

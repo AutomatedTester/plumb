@@ -16,7 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use plumb_protocol::tool::ToolError;
 use serde_json::{json, Value};
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -88,6 +88,7 @@ pub struct BidiClient {
     outgoing: mpsc::UnboundedSender<Message>,
     events: broadcast::Sender<BidiEvent>,
     reader: JoinHandle<()>,
+    closed: watch::Receiver<bool>,
 }
 
 impl Drop for BidiClient {
@@ -124,9 +125,12 @@ impl BidiClient {
         }));
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (outgoing, mut queue) = mpsc::unbounded_channel::<Message>();
+        let (close, closed) = watch::channel(false);
+        let close = Arc::new(close);
 
         {
             let pending = Arc::clone(&pending);
+            let close = Arc::clone(&close);
             tokio::spawn(async move {
                 while let Some(message) = queue.recv().await {
                     let closing = matches!(message, Message::Close(_));
@@ -137,6 +141,7 @@ impl BidiClient {
                 let _ = sink.close().await;
                 // Whatever was queued or in flight will never be answered.
                 lock(&pending).close();
+                close.send_replace(true);
             });
         }
 
@@ -156,6 +161,7 @@ impl BidiClient {
                     dispatch(value, &pending, &events);
                 }
                 lock(&pending).close();
+                close.send_replace(true);
             })
         };
 
@@ -165,6 +171,7 @@ impl BidiClient {
             outgoing,
             events,
             reader,
+            closed,
         })
     }
 
@@ -188,6 +195,12 @@ impl BidiClient {
             return Err(BidiError::Closed);
         }
         rx.await.unwrap_or(Err(BidiError::Closed))
+    }
+
+    /// Resolves once the connection has closed, for whatever reason.
+    pub async fn closed(&self) {
+        let mut closed = self.closed.clone();
+        let _ = closed.wait_for(|closed| *closed).await;
     }
 
     /// Every event sent after this call.
