@@ -49,8 +49,13 @@ const SETUP_TOP: &str = r#"(async () => {
   return "ok";
 })()"#;
 
-const SETUP_FRAME: &str =
-    r#"localStorage.setItem("frame", "yes"); sessionStorage.setItem("frame-tab", "1"); "ok""#;
+/// A frame from another site gets storage partitioned under the page's
+/// site, which a snapshot does not keep (its origins are first-party).
+const SETUP_FRAME: &str = r#"localStorage.setItem("frame", "yes"); "ok""#;
+
+/// A second tab, at the other origin as a top-level page.
+const SETUP_SECOND: &str =
+    r#"localStorage.setItem("second", "tab"); sessionStorage.setItem("s2", "1"); "ok""#;
 
 /// Reads back everything `SETUP_TOP` stored, as the app would see it.
 const READ_TOP: &str = r#"(async () => {
@@ -82,8 +87,7 @@ const READ_TOP: &str = r#"(async () => {
   return JSON.stringify(out);
 })()"#;
 
-const READ_FRAME: &str =
-    r#"JSON.stringify([localStorage.getItem("frame"), sessionStorage.getItem("frame-tab")])"#;
+const READ_SECOND: &str = r#"JSON.stringify([localStorage.getItem("second"), sessionStorage.getItem("s2"), localStorage.getItem("frame")])"#;
 
 #[tokio::test]
 async fn a_restored_user_context_starts_with_the_saved_state() {
@@ -106,6 +110,18 @@ async fn a_restored_user_context_starts_with_the_saved_state() {
     navigate(bidi, &ctx, &app).await;
     eval(bidi, &ctx, SETUP_TOP).await;
     eval(bidi, &child(bidi, &ctx).await, SETUP_FRAME).await;
+    let second = within(bidi.command(
+        "browsingContext.create",
+        json!({"type": "tab", "userContext": uc}),
+    ))
+    .await
+    .unwrap()["context"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = format!("http://localhost:{port}/page");
+    navigate(bidi, &second, &other).await;
+    assert_eq!(eval(bidi, &second, SETUP_SECOND).await, "ok");
     let state = within(capture(bidi, &uc)).await.unwrap();
 
     // The state survives being stored as JSON.
@@ -135,7 +151,12 @@ async fn a_restored_user_context_starts_with_the_saved_state() {
     let notes = db.stores.iter().find(|s| s.name == "notes").unwrap();
     assert_eq!(notes.key_path, None);
     assert_eq!(notes.records[0].key, json!(["k", 1]));
-    assert_eq!(state.origins[1].local_storage["frame"], "yes");
+    let second_origin = &state.origins[1];
+    assert_eq!(
+        second_origin.local_storage,
+        [("second".to_string(), "tab".to_string())].into()
+    );
+    assert_eq!(second_origin.session_storage["s2"], "1");
     let mut cookies: Vec<(&str, SameSite, bool)> = state
         .cookies
         .iter()
@@ -155,9 +176,21 @@ async fn a_restored_user_context_starts_with_the_saved_state() {
         .await
         .unwrap();
     navigate(bidi, &fresh_ctx, &app).await;
-    assert_eq!(eval(bidi, &fresh_ctx, READ_TOP).await, expected);
-    let frame = child(bidi, &fresh_ctx).await;
-    assert_eq!(eval(bidi, &frame, READ_FRAME).await, r#"["yes","1"]"#);
+    // Compared as JSON: object fields come back in sorted order.
+    let parse = |v: serde_json::Value| -> serde_json::Value {
+        serde_json::from_str(v.as_str().unwrap()).unwrap()
+    };
+    assert_eq!(
+        parse(eval(bidi, &fresh_ctx, READ_TOP).await),
+        parse(expected)
+    );
+    // Session storage belongs to a tab: every saved tab's comes back in
+    // the one the test drives.
+    navigate(bidi, &fresh_ctx, &other).await;
+    assert_eq!(
+        eval(bidi, &fresh_ctx, READ_SECOND).await,
+        r#"["tab","1",null]"#
+    );
     // The state went only where it was put.
     assert_eq!(
         within(capture(bidi, &saved_uc))
