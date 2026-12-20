@@ -58,9 +58,16 @@ pub const PROBE_CHANNEL: &str = "plumb.probe";
 /// Calls the probe's hook with a command passed as JSON text and returns
 /// its reply as JSON text, so no value is cut short by BiDi's
 /// serialisation depth.
-const PROBE_CALL: &str =
-    "(json) => Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
-    .then((reply) => JSON.stringify(reply === undefined ? null : reply))";
+const PROBE_CALL: &str = "(json) => {\
+    if (typeof globalThis.__plumbProbe?.call !== 'function') \
+      throw new Error('there is no probe in this document');\
+    return Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
+      .then((reply) => JSON.stringify(reply === undefined ? null : reply));\
+    }";
+
+/// The windows of a document's frame elements, in document order.
+const FRAME_WINDOWS: &str =
+    "() => Array.from(document.querySelectorAll('iframe, frame'), (f) => f.contentWindow)";
 
 /// Which browser Plumb drives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -428,6 +435,63 @@ pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
 }
 
 impl Browser {
+    /// A browsing context's id, then its frames', depth first. getTree
+    /// lists frames in the order they were created; they are put in
+    /// document order by their frame elements in the parent. Frames the
+    /// parent's document does not hold as elements (in a shadow root, say)
+    /// follow, in getTree's order.
+    fn documents<'a>(
+        &'a self,
+        info: &'a Value,
+        out: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(id) = info["context"].as_str() else {
+                return;
+            };
+            out.push(id.to_owned());
+            let mut children: Vec<&Value> =
+                info["children"].as_array().into_iter().flatten().collect();
+            if children.len() > 1 {
+                let order = self.frame_order(id).await;
+                let rank = |c: &&Value| {
+                    let ctx = c["context"].as_str().unwrap_or_default();
+                    order.iter().position(|o| o == ctx).unwrap_or(usize::MAX)
+                };
+                children.sort_by_key(rank);
+            }
+            for child in children {
+                self.documents(child, out).await;
+            }
+        })
+    }
+
+    /// The contexts of a document's frame elements, in document order, or
+    /// nothing if the document cannot say.
+    async fn frame_order(&self, context: &str) -> Vec<String> {
+        let Ok(result) = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": FRAME_WINDOWS,
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        result["result"]["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["value"]["context"].as_str().map(str::to_owned))
+            .collect()
+    }
+
     /// Calls the probe hook in one browsing context.
     async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
         let result = self
@@ -784,7 +848,7 @@ impl BrowserSession for Browser {
             .await?;
         let mut contexts = Vec::new();
         for root in tree["contexts"].as_array().into_iter().flatten() {
-            documents(root, &mut contexts);
+            self.documents(root, &mut contexts).await;
         }
         let mut replies = Vec::with_capacity(contexts.len());
         for context in contexts {
@@ -830,17 +894,6 @@ impl BrowserSession for Browser {
         base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| internal(format!("screenshot is not base64: {e}")))
-    }
-}
-
-/// A browsing context's id and its children's, depth first, in the order
-/// `browsingContext.getTree` lists them (document order).
-fn documents(info: &Value, out: &mut Vec<String>) {
-    if let Some(id) = info["context"].as_str() {
-        out.push(id.to_owned());
-    }
-    for child in info["children"].as_array().into_iter().flatten() {
-        documents(child, out);
     }
 }
 
