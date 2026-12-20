@@ -26,6 +26,7 @@ var __plumbIdle = (() => {
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
+    WHEEL_FRAMES: () => WHEEL_FRAMES,
     installIdle: () => installIdle,
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
@@ -123,6 +124,7 @@ var __plumbIdle = (() => {
     }
   };
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
+  var WHEEL_FRAMES = 2;
   var FORWARDED_INPUT = { plumbInput: true };
   function isForwardedInput(data) {
     return typeof data === "object" && data !== null && data["plumbInput"] === true;
@@ -297,6 +299,36 @@ var __plumbIdle = (() => {
     held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
     held("keydown", ["keyup"], "key pressed");
     held("scroll", ["scrollend"], "scroll");
+    let wheel;
+    const watchWheel = () => {
+      if (!wheel) return;
+      if (++wheel.frames >= WHEEL_FRAMES) {
+        wheel.end();
+        wheel = void 0;
+      } else {
+        raf(watchWheel);
+      }
+    };
+    win.addEventListener(
+      "wheel",
+      () => {
+        if (wheel) {
+          wheel.frames = 0;
+          return;
+        }
+        wheel = { end: tracker.begin("wheel"), frames: 0 };
+        raf(watchWheel);
+      },
+      capture
+    );
+    win.addEventListener(
+      "scroll",
+      () => {
+        wheel?.end();
+        wheel = void 0;
+      },
+      capture
+    );
     win.addEventListener("pagehide", () => void tracker.begin("navigation"), capture);
     tracker.announce();
   }
