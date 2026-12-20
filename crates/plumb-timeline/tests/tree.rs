@@ -580,6 +580,25 @@ fn duplicate_ids_are_tool_errors_not_crashes() {
         Err(ToolError::Internal(_))
     ));
 
+    // So is a new root that repeats an id.
+    let w = store.create_run("r3", stepped()).unwrap();
+    w.append(
+        Stream::Tree,
+        None,
+        json!({"root": node("root", "document"), "version": 0}),
+    )
+    .unwrap();
+    let d = TreeDiff {
+        from_version: 0,
+        to_version: 1,
+        ops: vec![TreeOp::Root { node: dup.clone() }],
+    };
+    w.append(Stream::Tree, None, json!({"diff": d})).unwrap();
+    assert!(matches!(
+        store.tree_at("r3", 1),
+        Err(ToolError::Internal(_))
+    ));
+
     // And diffing such trees directly gives no diff rather than a panic.
     let empty = Tree {
         version: 0,
