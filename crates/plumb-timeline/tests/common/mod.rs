@@ -29,8 +29,8 @@ impl Clock for StepClock {
 pub fn stepped() -> RunOptions {
     RunOptions {
         started_at: "2026-12-19T23:00:00Z".into(),
-        dep_hash: None,
         clock: Some(Box::new(StepClock::new(1_000))),
+        ..RunOptions::default()
     }
 }
 
