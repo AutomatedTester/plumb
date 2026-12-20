@@ -434,15 +434,39 @@ async fn the_gate_leaves_snapshot_restore_pages_to_restore() {
     ))
     .await
     .unwrap();
+    // Without restore, the app's own request for that path is gated.
+    let page = format!(
+        "fetch('http://restored.test:8123{}?q').then(r => 'answered', e => 'refused')",
+        plumb_world::snapshot::RESTORE_PATH
+    );
+    let fetched = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": page,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(fetched["result"]["value"], "refused", "{fetched}");
     let report = within(gate.stop()).await;
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
-    assert!(
-        report
-            .handled
-            .iter()
-            .all(|h| !h.url.ends_with(plumb_world::snapshot::RESTORE_PATH)),
-        "{:?}",
-        report.handled
+    let verdicts: Vec<_> = report
+        .handled
+        .iter()
+        .filter(|h| h.url.contains(plumb_world::snapshot::RESTORE_PATH))
+        .map(|h| (h.url.clone(), h.verdict.clone()))
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![(
+            format!(
+                "http://restored.test:8123{}?q",
+                plumb_world::snapshot::RESTORE_PATH
+            ),
+            Verdict::Refused
+        )]
     );
 }
 

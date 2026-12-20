@@ -698,6 +698,14 @@ impl Task {
                 .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(mine)))
     }
 
+    /// Whether another intercept, besides the gate's, holds the request.
+    fn held_by_another(&self, params: &Value) -> bool {
+        params["intercepts"].as_array().is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id.as_str().is_some() && id.as_str() != self.intercept.as_deref())
+        })
+    }
+
     async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
         let hop = (
             params["request"]["request"]
@@ -717,8 +725,9 @@ impl Task {
             ));
             return Ok(());
         }
-        // Snapshot restore answers its own pages with its own intercept.
-        if !self.ours(params) || is_restore_page(params) {
+        // Snapshot restore answers its own pages with its own intercept;
+        // one that no other intercept holds is the gate's to answer.
+        if !self.ours(params) || (is_restore_page(params) && self.held_by_another(params)) {
             return Ok(());
         }
         let request = &params["request"];
