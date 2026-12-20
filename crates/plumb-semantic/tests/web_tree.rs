@@ -1,12 +1,13 @@
-//! The web tree probe in real Chrome, driven only through Plumb's own
-//! WebDriver BiDi driver (`plumb-browser`). One fixture per common pattern.
+//! The web tree probe in a real browser (Chrome, or Firefox with
+//! `PLUMB_BROWSER=firefox`), driven only through Plumb's own WebDriver BiDi
+//! driver (`plumb-browser`). One fixture per common pattern.
 //!
-//! These need chromedriver and a Chrome of the same major version; see
-//! `support::launch`. Without them a test says so and passes, unless
-//! `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+//! These need the browser; see `web::Page::launch`. Without it a test says
+//! so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
 
 mod web;
 
+use plumb_browser::browser::BrowserKind;
 use plumb_protocol::protocol::{Node, ProbeMessage, TreeDiff, TreeOp};
 use plumb_semantic::{
     web::{cross_check, Difference, Disagreement},
@@ -18,6 +19,49 @@ struct Fixture {
     name: &'static str,
     html: &'static str,
     tree: &'static str,
+}
+
+/// A fixture whose tree really differs in one browser, and why. The
+/// fixture's own tree is what every other browser gives.
+struct BrowserTree {
+    fixture: &'static str,
+    browser: BrowserKind,
+    tree: &'static str,
+    why: &'static str,
+}
+
+const BROWSER_TREES: &[BrowserTree] = &[BrowserTree {
+    fixture: "a modal dialog hides what is behind it",
+    browser: BrowserKind::Firefox,
+    tree: r##"
+button "Behind" [hidden focusable] {press}
+dialog "" [focusable modal]
+  button "Pay" [focusable focused] {press}
+"##,
+    why: "Firefox makes a dialog focusable (its tabIndex is 0); Chrome's is -1",
+}];
+
+/// The tree `f` should give in `browser`.
+fn expected(f: &Fixture, browser: BrowserKind) -> &'static str {
+    BROWSER_TREES
+        .iter()
+        .find(|t| t.fixture == f.name && t.browser == browser)
+        .map_or(f.tree, |t| t.tree)
+}
+
+#[test]
+fn every_browser_tree_names_a_fixture_and_says_why() {
+    for t in BROWSER_TREES {
+        let f = FIXTURES.iter().find(|f| f.name == t.fixture);
+        assert!(f.is_some(), "no fixture named {:?}", t.fixture);
+        assert!(!t.why.is_empty(), "{:?} gives no reason", t.fixture);
+        assert_ne!(
+            f.unwrap().tree,
+            t.tree,
+            "{:?} is not a difference",
+            t.fixture
+        );
+    }
 }
 
 const FIXTURES: &[Fixture] = &[
@@ -594,7 +638,7 @@ async fn every_fixture_produces_its_expected_tree() {
         page.load(f.html).await;
         let (_, root) = within(page.tree.snapshot()).await.unwrap();
         let got = outline_children(&root);
-        let want = f.tree.trim_matches('\n');
+        let want = expected(f, page.browser.kind()).trim_matches('\n');
         if got != want {
             failures.push(format!("{}\n--- want\n{want}\n--- got\n{got}\n", f.name));
         }
@@ -937,6 +981,7 @@ async fn every_fixture_agrees_with_the_browsers_own_tree_or_says_why_not() {
         let found = within(cross_check(
             page.browser.bidi(),
             page.browser.context(),
+            page.browser.kind(),
             &root,
         ))
         .await
@@ -964,6 +1009,7 @@ async fn the_cross_check_reports_known_differences_with_their_reason() {
     let found = within(cross_check(
         page.browser.bidi(),
         page.browser.context(),
+        page.browser.kind(),
         &root,
     ))
     .await
@@ -975,14 +1021,18 @@ async fn the_cross_check_reports_known_differences_with_their_reason() {
             && d.explained.is_some()),
         "{found:?}"
     );
-    assert!(
-        found
-            .iter()
-            .any(|d| d.difference == Difference::OnlyInBrowser
-                && d.name == "Gone"
-                && d.explained.is_some()),
-        "{found:?}"
-    );
+    let gone: Vec<_> = found.iter().filter(|d| d.name == "Gone").collect();
+    match page.browser.kind() {
+        // Chrome's locator still matches aria-hidden content; the probe
+        // knows why.
+        BrowserKind::Chrome => assert!(
+            gone.iter()
+                .any(|d| d.difference == Difference::OnlyInBrowser && d.explained.is_some()),
+            "{found:?}"
+        ),
+        // Firefox's leaves it out, as the probe does.
+        BrowserKind::Firefox => assert!(gone.is_empty(), "{found:?}"),
+    }
     page.close().await;
 }
 
@@ -1000,6 +1050,7 @@ async fn the_cross_check_catches_a_tree_that_is_wrong() {
     let found = within(cross_check(
         page.browser.bidi(),
         page.browser.context(),
+        page.browser.kind(),
         &root,
     ))
     .await
@@ -1033,6 +1084,7 @@ async fn unexplained_after(
     let found = within(cross_check(
         page.browser.bidi(),
         page.browser.context(),
+        page.browser.kind(),
         &root,
     ))
     .await
