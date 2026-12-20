@@ -29,7 +29,7 @@ function fakeWindow() {
   const escaped: string[] = [];
   const realFrames: Array<() => void> = [];
   const win = {
-    Date,
+    Date: class extends Date {} as DateConstructor,
     performance: { now: () => 99_999 } as { now(): number },
     Math: Object.create(Math) as Math,
     crypto: {
@@ -262,15 +262,131 @@ test("the probe answers clock.advance and clock.now on __plumbProbe", async () =
   });
 });
 
-test("an advance that runs something marks the page busy with timer first", async () => {
+test("every advance marks the page busy with timer first, so the daemon can settle after it", async () => {
   const p = installed();
   const marks: string[] = [];
   clockLink(p.win).mark = (r) => marks.push(r);
   await p.clock.advance(START + 10);
-  assert.deepEqual(marks, [], "nothing ran, so nothing to wait for");
   p.win.setTimeout(() => {}, 10);
   await p.clock.advance(START + 100);
-  assert.deepEqual(marks, ["timer"]);
+  assert.deepEqual(marks, ["timer", "timer"]);
+});
+
+test("a zero-delay timer awaited in a loop is clamped after five levels too", async () => {
+  const p = installed();
+  let runs = 0;
+  void (async () => {
+    for (;;) {
+      await new Promise((r) => p.win.setTimeout(r, 0));
+      runs++;
+    }
+  })();
+  await ticks(50);
+  assert.equal(runs, 5);
+  assert.deepEqual(clockLink(p.win).reasons(), []);
+  assert.equal(p.clock.state().next_due_ms, START + 4);
+});
+
+test("fractional delays are truncated, as WebIDL does", async () => {
+  const p = installed();
+  let ran = false;
+  p.win.setTimeout(() => (ran = true), 1.9);
+  await p.clock.advance(START + 1);
+  assert.equal(ran, true);
+});
+
+test("a frame callback can cancel a later one in the same frame, and microtasks run between them", async () => {
+  const p = installed();
+  const seen: string[] = [];
+  let b = 0;
+  p.win.requestAnimationFrame(() => {
+    seen.push("a");
+    void Promise.resolve().then(() => seen.push("a micro"));
+    p.win.cancelAnimationFrame(b);
+  });
+  b = p.win.requestAnimationFrame(() => seen.push("b"));
+  p.win.requestAnimationFrame(() => seen.push("c"));
+  await p.clock.advance(START + 20);
+  assert.deepEqual(seen, ["a", "a micro", "c"]);
+});
+
+test("an idle callback's time runs out", async () => {
+  const p = installed();
+  let steps = 0;
+  p.win.requestIdleCallback!((d) => {
+    while (d.timeRemaining() > 0 && steps < 1e9) steps++;
+  });
+  await ticks();
+  assert.ok(steps < 1e9, "timeRemaining never reached 0");
+});
+
+test("Date's prototype points back at the virtual Date", () => {
+  const p = installed();
+  const d = new p.win.Date();
+  assert.equal(d.constructor, p.win.Date);
+});
+
+/** A fake animation, enough for the clock to drive it. */
+function animation(opts: { currentTime: number; startTime: number; end: number; scroll?: boolean }) {
+  const a = {
+    playState: "running",
+    startTime: opts.startTime,
+    playbackRate: 1,
+    timeline: opts.scroll ? {} : undefined,
+    effect: { getComputedTiming: () => ({ endTime: opts.end }) },
+    finished: false,
+    _currentTime: opts.currentTime,
+    get currentTime(): number {
+      return a._currentTime;
+    },
+    set currentTime(t: number) {
+      if (opts.scroll) throw new TypeError("progress based animations");
+      a._currentTime = t;
+    },
+    pause() {
+      a.playState = "paused";
+    },
+    finish() {
+      a.playState = "finished";
+      a.finished = true;
+    },
+  };
+  return a;
+}
+
+function withAnimations(list: Array<ReturnType<typeof animation>>, timelineNow: () => number) {
+  const p = installed();
+  const timeline = { get currentTime() { return timelineNow(); } };
+  for (const a of list) if (a.timeline === undefined) a.timeline = timeline as never;
+  (p.win as Record<string, unknown>)["document"] = { timeline, getAnimations: () => list };
+  // The idle probe looks on every check; the clock adopts animations then.
+  return p;
+}
+
+test("an animation that started since the last look starts from 0, however late the probe sees it", () => {
+  let real = 1000;
+  const old = animation({ currentTime: 400, startTime: 600, end: 10_000 });
+  const p = withAnimations([old], () => real);
+  clockLink(p.win).reasons(); // first look: an animation older than the probe keeps its time
+  assert.equal(old.currentTime, 400);
+  real = 1017;
+  const fresh = animation({ currentTime: 12, startTime: 1005, end: 10_000 });
+  // The same page: look again with the new animation in it.
+  (p.win as unknown as { document: { getAnimations: () => unknown[] } }).document.getAnimations = () => [old, fresh];
+  clockLink(p.win).reasons();
+  assert.equal(fresh.playState, "paused");
+  assert.equal(fresh.currentTime, 0);
+});
+
+test("a scroll-driven animation is left alone and cannot break settling", async () => {
+  const scroll = animation({ currentTime: 50, startTime: 0, end: 100, scroll: true });
+  const p = withAnimations([scroll], () => 0);
+  assert.deepEqual(clockLink(p.win).reasons(), []);
+  assert.equal(scroll.playState, "running");
+  p.win.setTimeout(() => {}, 10);
+  const state = await p.clock.advance(START + 10);
+  assert.equal(state.fired, 1);
+  assert.deepEqual(clockLink(p.win).reasons(), []);
 });
 
 test("random numbers come from a generator seeded per document", () => {
