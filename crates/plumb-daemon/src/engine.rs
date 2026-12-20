@@ -28,6 +28,9 @@ pub struct Session {
     pub id: String,
     /// The run this session's events are recorded under.
     pub run: String,
+    /// The test this session checks, as `RunItem::name` gives it, if the
+    /// client said (`session.new`'s `test`).
+    pub test: Option<String>,
 }
 
 fn ni<T>(what: &'static str) -> EngineResult<T> {

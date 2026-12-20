@@ -396,3 +396,25 @@ async fn a_session_that_could_not_start_leaves_no_run_behind() {
         .unwrap();
     assert!(runs.is_empty(), "{runs:?}");
 }
+
+#[tokio::test]
+async fn a_session_records_the_test_it_checks_on_its_run() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let named = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@plumb/e2e::shows a failed run"}),
+        )
+        .await;
+    let unnamed = c.ok(Method::SessionNew, json!({})).await;
+    for new in [&named, &unnamed] {
+        c.ok(Method::SessionEnd, json!({"session": new["session"]}))
+            .await;
+    }
+    assert_eq!(
+        c.run(named["run"].as_str().unwrap()).test.as_deref(),
+        Some("@plumb/e2e::shows a failed run")
+    );
+    assert_eq!(c.run(unnamed["run"].as_str().unwrap()).test, None);
+}

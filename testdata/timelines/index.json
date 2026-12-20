@@ -4,6 +4,7 @@
     "checkout-fail",
     "login-tool-error",
     "search-running",
-    "runs-gated"
+    "runs-gated",
+    "runs-from-snapshot"
   ]
 }

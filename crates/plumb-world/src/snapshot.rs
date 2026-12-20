@@ -20,8 +20,8 @@
 //!   `Date`, `Blob` or `Map` is refused rather than changed.
 //! - Session storage is read from the first top-level tab at each origin,
 //!   and comes back in the one tab restored into.
-//! - Cookie expiry times are wall-clock times, so a cookie that has
-//!   expired by the time its snapshot is restored is gone.
+//! - A cookie keeps the time it had left when the snapshot was saved, in
+//!   whole seconds, so a cookie restored later lasts that long again.
 //! - Each restore page stays in the tab's session history.
 //!
 //! Capture and restore run in a script sandbox, so an app that replaces
@@ -52,11 +52,12 @@ pub async fn capture(bidi: &BidiClient, user_context: &str) -> ToolResult<Snapsh
             json!({"partition": {"type": "storageKey", "userContext": user_context}}),
         )
         .await?;
+    let now = unix_now();
     let mut cookies = found["cookies"]
         .as_array()
         .map(|all| {
             all.iter()
-                .map(cookie_from_bidi)
+                .map(|c| cookie_from_bidi(c, now))
                 .collect::<ToolResult<Vec<_>>>()
         })
         .transpose()?
@@ -103,11 +104,12 @@ pub async fn restore(
     context: &str,
     state: &SnapshotState,
 ) -> ToolResult<()> {
+    let now = unix_now();
     for c in &state.cookies {
         bidi.command(
             "storage.setCookie",
             json!({
-                "cookie": cookie_to_bidi(c),
+                "cookie": cookie_to_bidi(c, now),
                 "partition": {"type": "storageKey", "userContext": user_context},
             }),
         )
@@ -287,7 +289,8 @@ fn origin_of(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("{scheme}://{}", host.to_ascii_lowercase()))
 }
 
-fn cookie_from_bidi(c: &Value) -> ToolResult<SnapshotCookie> {
+/// `now` is the time of the save, in seconds since the epoch.
+fn cookie_from_bidi(c: &Value, now: u64) -> ToolResult<SnapshotCookie> {
     let text = |field: &str| {
         c[field]
             .as_str()
@@ -314,11 +317,12 @@ fn cookie_from_bidi(c: &Value) -> ToolResult<SnapshotCookie> {
         secure: c["secure"].as_bool().unwrap_or(false),
         same_site,
         encoding,
-        expiry: c["expiry"].as_u64(),
+        expires_in: c["expiry"].as_u64().map(|at| at.saturating_sub(now)),
     })
 }
 
-fn cookie_to_bidi(c: &SnapshotCookie) -> Value {
+/// `now` is the time of the restore, in seconds since the epoch.
+fn cookie_to_bidi(c: &SnapshotCookie, now: u64) -> Value {
     let kind = match c.encoding {
         Some(BodyEncoding::Base64) => "base64",
         _ => "string",
@@ -338,10 +342,16 @@ fn cookie_to_bidi(c: &SnapshotCookie) -> Value {
         "secure": c.secure,
         "sameSite": same_site,
     });
-    if let Some(expiry) = c.expiry {
-        cookie["expiry"] = json!(expiry);
+    if let Some(left) = c.expires_in {
+        cookie["expiry"] = json!(now.saturating_add(left));
     }
     cookie
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn internal(msg: impl Into<String>) -> ToolError {
@@ -487,13 +497,24 @@ mod tests {
             "name": "n", "value": {"type": "base64", "value": "AA=="}, "domain": "x.test",
             "path": "/", "httpOnly": true, "secure": true, "sameSite": "lax", "expiry": 99, "size": 3,
         });
-        let c = cookie_from_bidi(&bidi).unwrap();
+        let c = cookie_from_bidi(&bidi, 40).unwrap();
         assert_eq!(c.encoding, Some(BodyEncoding::Base64));
         assert_eq!(c.same_site, SameSite::Lax);
-        assert_eq!(c.expiry, Some(99));
-        let back = cookie_to_bidi(&c);
+        assert_eq!(c.expires_in, Some(59));
+        let back = cookie_to_bidi(&c, 1000);
         assert_eq!(back["value"], bidi["value"]);
         assert_eq!(back["sameSite"], "lax");
-        assert_eq!(back["expiry"], 99);
+        assert_eq!(back["expiry"], 1059);
+    }
+
+    #[test]
+    fn a_session_cookie_stays_one() {
+        let bidi = json!({
+            "name": "n", "value": {"type": "string", "value": "v"}, "domain": "x.test",
+            "path": "/", "httpOnly": false, "secure": false, "sameSite": "none",
+        });
+        let c = cookie_from_bidi(&bidi, 40).unwrap();
+        assert_eq!(c.expires_in, None);
+        assert!(cookie_to_bidi(&c, 1000).get("expiry").is_none());
     }
 }
