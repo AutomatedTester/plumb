@@ -11,9 +11,11 @@ plumb-protocol.workspace = true
 plumb-browser.workspace = true
 plumb-semantic.workspace = true
 plumb-timeline.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+async-trait.workspace = true
 
 [lints]
 workspace = true
