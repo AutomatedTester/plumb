@@ -157,6 +157,8 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
 }
 
 /// The modifier that selects all with A: Command on a Mac, else Control.
+/// The daemon launches Chrome on its own machine, so its OS is the
+/// browser's. The Mac path has not been run against a real browser yet.
 const SELECT_ALL_MODIFIER: &str = if cfg!(target_os = "macos") {
     "\u{E03D}"
 } else {
@@ -730,12 +732,7 @@ mod tests {
 
     /// Select all: Control+A, or Command+A on a Mac.
     fn select_all() -> [Value; 2] {
-        let modifier = if cfg!(target_os = "macos") {
-            "\u{E03D}"
-        } else {
-            "\u{E009}"
-        };
-        [json!(modifier), json!("a")]
+        [json!(SELECT_ALL_MODIFIER), json!("a")]
     }
 
     #[tokio::test]
