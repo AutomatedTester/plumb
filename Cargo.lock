@@ -776,8 +776,10 @@ dependencies = [
  "clap",
  "futures-util",
  "plumb-daemon",
+ "plumb-engine",
  "plumb-protocol",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
 ]
@@ -838,6 +840,20 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "plumb-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plumb-build",
+ "plumb-daemon",
+ "plumb-protocol",
+ "plumb-timeline",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

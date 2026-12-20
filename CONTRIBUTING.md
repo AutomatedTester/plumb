@@ -34,6 +34,17 @@ npm run build
 PLUMB_BIN=$PWD/target/debug/plumb npm test
 ```
 
+Or let Plumb do it, as CI does: build `plumb` with cargo, then
+
+```sh
+PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
+```
+
+`plumb ci` builds every Cargo and npm target, runs every test, and records
+the run as a timeline under `target/plumb/timelines`. `plumb test --affected`
+skips tests whose dependency hash has not changed since they last passed,
+and `plumb query <run>` prints a run's events.
+
 ### Browser tests
 
 The `plumb-browser` tests drive a real headless Chrome through chromedriver,
@@ -55,6 +66,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `crates/plumb-act`, `probe/web` (idle) | W5 settling, actions, assertions |
 | `crates/plumb-build` | W6 build driver and hashed graph |
 | `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
+| `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
 
 Stubs answer with a `not_implemented` tool error until their workstream
 replaces them. A tool error is never a pass or a fail.

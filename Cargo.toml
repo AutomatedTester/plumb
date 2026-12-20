@@ -16,6 +16,7 @@ plumb-semantic = { path = "crates/plumb-semantic" }
 plumb-act = { path = "crates/plumb-act" }
 plumb-build = { path = "crates/plumb-build" }
 plumb-daemon = { path = "crates/plumb-daemon" }
+plumb-engine = { path = "crates/plumb-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
