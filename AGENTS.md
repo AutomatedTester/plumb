@@ -52,6 +52,7 @@ CONTRIBUTING.md; change both together.
 | `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
 | `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
 | `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
+| `crates/plumb-diverge` | P4 first divergence |
 
 ## End-to-end suite (`e2e/`)
 
