@@ -1,6 +1,6 @@
 [package]
 name = "plumb-act"
-description = "Plumb's action pipeline, settling and assertions (workstream W5)"
+description = "Plumb's action pipeline, settling and assertions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

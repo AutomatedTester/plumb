@@ -2,7 +2,7 @@
 //
 //   node liveview/dist/server.js --timelines testdata/timelines [--listen 127.0.0.1:0]
 //
-// Prints "listening on http://HOST:PORT/" once ready. Integration (W8) moves
+// Prints "listening on http://HOST:PORT/" once ready. The wired engine moves
 // serving into the daemon; until then the e2e suite starts this server.
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";

@@ -1,4 +1,4 @@
-# Phase 1 CI is the self-hosting bootstrap: build plumb with cargo, then let
+# CI is the self-hosting bootstrap: build plumb with cargo, then let
 # it build, check and test the whole repo with `./plumb ci`. It runs once per
 # browser: Plumb drives Chrome (through chromedriver) and Firefox (over its
 # own BiDi server, with geckodriver for classic WebDriver clients), and

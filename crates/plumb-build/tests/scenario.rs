@@ -1,4 +1,4 @@
-//! The W6 acceptance scenario on a generated repo with real tools: a Cargo
+//! The build driver's acceptance scenario on a generated repo with real tools: a Cargo
 //! workspace (`app` depends on `core`) and an npm workspace (`@x/web`).
 //!
 //! 1. The first `test affected` runs every test.

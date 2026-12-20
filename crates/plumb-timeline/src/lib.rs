@@ -69,7 +69,7 @@ pub trait TimelineReader: Send + Sync {
     ) -> ToolResult<(bool, Vec<u64>)>;
 }
 
-/// The stub every caller uses until W2 lands.
+/// The stub for callers with no timeline store.
 #[derive(Debug, Default)]
 pub struct Unimplemented;
 

@@ -24,7 +24,7 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> u64;
 }
 
-/// The phase 1 run clock. Runs that use it declare `wall-clock`.
+/// The wall-clock run clock. Runs that use it declare `wall-clock`.
 #[derive(Debug)]
 pub struct WallClock(std::time::Instant);
 

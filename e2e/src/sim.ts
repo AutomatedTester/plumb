@@ -1,12 +1,13 @@
-// A simulated daemon for the e2e suite until integration (W8). It plays the
-// daemon, the browser and the live view in one process: app.open renders the
-// live view for the URL's #run=&event= deep link over testdata/timelines, and
-// locators resolve against the view's semantic outline by role and name, as
-// the real daemon will against Chromium. Taps dispatch the element's own
-// click message, so the suite exercises the live view's real behaviour.
+// A simulated daemon for the e2e suite until it runs on the real daemon.
+// It plays the daemon, the browser and the live view in one process:
+// app.open renders the live view for the URL's #run=&event= deep link over
+// testdata/timelines, and locators resolve against the view's semantic
+// outline by role and name, as the real daemon will against Chromium. Taps
+// dispatch the element's own click message, so the suite exercises the live
+// view's real behaviour.
 //
 // It is a test double, not a second implementation: no settling, no frames,
-// no timeline. W8 points the suite at the real daemon instead.
+// no timeline. Pointing the suite at the real daemon replaces it.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {

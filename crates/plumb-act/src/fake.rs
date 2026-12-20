@@ -1,4 +1,4 @@
-//! Fakes of the neighbouring workstreams, so the pipeline is tested without
+//! Fakes of the neighbouring crates, so the pipeline is tested without
 //! a browser: a page that is both the browser session and the tree source,
 //! a resolver, and an in-memory timeline.
 
@@ -57,7 +57,7 @@ pub fn by_role_name(role: &str, name: &str) -> Locator {
     }
 }
 
-/// Matches role and name exactly, the way W4's resolver will for these
+/// Matches role and name exactly, the way `plumb-semantic`'s resolver does for these
 /// simple trees.
 pub fn resolve(tree: &Node, locator: &Locator) -> ToolResult<Resolution> {
     fn walk<'a>(n: &'a Node, l: &Locator, out: &mut Vec<&'a Node>) {

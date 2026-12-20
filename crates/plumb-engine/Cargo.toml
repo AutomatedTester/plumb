@@ -1,6 +1,6 @@
 [package]
 name = "plumb-engine"
-description = "Plumb's wired engine: the daemon's methods joined to the timeline, build driver, browser and actions (workstream W8)"
+description = "Plumb's wired engine: the daemon's methods joined to the timeline, build driver, browser and actions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

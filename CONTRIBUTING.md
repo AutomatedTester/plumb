@@ -17,8 +17,8 @@ message. To change the protocol:
    fail until the types in `crates/plumb-protocol` and `client/ts` match.
 3. Update the types.
 
-Contract changes go in their own small pull request, because every
-workstream builds on them.
+Contract changes go in their own small pull request, because all other
+work builds on them.
 
 ## Running everything
 
@@ -113,18 +113,18 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 
 ## Who owns what
 
-| Path | Workstream |
+| Path | Area |
 | --- | --- |
-| `spec/`, `crates/plumb-protocol` | W0 (contracts) |
-| `crates/plumb-daemon`, `crates/plumb` | W1 daemon, protocol server, CLI |
-| `crates/plumb-timeline` | W2 timeline store and queries |
-| `crates/plumb-browser` | W3 browser driver and BiDi endpoint |
-| `crates/plumb-semantic`, `probe/web` (tree) | W4 semantic model for web |
-| `crates/plumb-act`, `probe/web` (idle) | W5 settling, actions, assertions |
-| `crates/plumb-build` | W6 build driver and hashed graph |
-| `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
-| `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
-| `crates/plumb-diverge` | P4 first divergence |
+| `spec/`, `crates/plumb-protocol` | Contracts |
+| `crates/plumb-daemon`, `crates/plumb` | Daemon, protocol server, CLI |
+| `crates/plumb-timeline` | Timeline store and queries |
+| `crates/plumb-browser` | Browser driver and BiDi endpoint |
+| `crates/plumb-semantic`, `probe/web` (tree) | Semantic model for web |
+| `crates/plumb-act`, `probe/web` (idle) | Settling, actions, assertions |
+| `crates/plumb-build` | Build driver and hashed graph |
+| `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
+| `crates/plumb-engine`, `.github/workflows` | Integration: the wired engine and CI |
+| `crates/plumb-diverge` | First divergence |
 
-Stubs answer with a `not_implemented` tool error until their workstream
-replaces them. A tool error is never a pass or a fail.
+Stubs answer with a `not_implemented` tool error until the crate that
+owns them replaces them. A tool error is never a pass or a fail.

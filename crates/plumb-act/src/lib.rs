@@ -11,7 +11,7 @@
 //! [`Actor::assert_state`] reads the settled tree once. [`assert_history`]
 //! asks the timeline.
 //!
-//! The node vocabulary this crate reads (agreed with workstream W4): a node
+//! The node vocabulary this crate reads (agreed with `plumb-semantic`): a node
 //! is not visible if its states include `hidden` or its box has no area, and
 //! not enabled if they include `disabled`. Tapping and choosing need the
 //! `press` action, typing needs `type`. The root node's bounds are the
@@ -79,7 +79,7 @@ pub struct Actor<'a> {
 }
 
 impl<'a> Actor<'a> {
-    /// An actor using W4's locator resolution and the default limits.
+    /// An actor using `plumb-semantic`'s locator resolution and the default limits.
     pub fn new(
         browser: &'a dyn BrowserSession,
         tree: &'a dyn TreeSource,

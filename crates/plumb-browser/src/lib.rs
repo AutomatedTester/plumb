@@ -1,6 +1,6 @@
 //! The browser the daemon owns, driven over WebDriver BiDi.
 //!
-//! Workstream W3 implements [`BrowserSession`] for headless Chrome and
+//! This crate implements [`BrowserSession`] for headless Chrome and
 //! Firefox ([`browser::Browser`]) and the BiDi endpoint that lets existing
 //! suites connect through Plumb. [`Unimplemented`] answers every call with a
 //! tool error, for callers with no browser.
@@ -39,7 +39,7 @@ pub trait BrowserSession: Send + Sync {
     async fn capture_frame(&self) -> ToolResult<Vec<u8>>;
 }
 
-/// The stub every caller uses until W3 lands.
+/// The stub for callers with no browser.
 #[derive(Debug, Default)]
 pub struct Unimplemented;
 

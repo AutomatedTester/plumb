@@ -1,5 +1,5 @@
 //! Browser sessions: one Chrome per session, driven over WebDriver BiDi by
-//! `plumb-browser`, with the tree probe (W4) and the idle probe (W5) in every
+//! `plumb-browser`, with the tree probe and the idle probe in every
 //! page, actions through `plumb-act`, and everything recorded in the
 //! session's run.
 

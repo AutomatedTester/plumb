@@ -82,8 +82,8 @@ pub async fn settle(
             }
             ProbeMessage::Idle { .. } => pending.clear(),
             ProbeMessage::Log { level, text } => logs.push((level, text)),
-            // Escaped clock sources are recorded by the clock work (phase 2,
-            // P2); they say nothing about settling.
+            // Escaped clock sources are recorded by the clock work; they
+            // say nothing about settling.
             ProbeMessage::TreeDiff { .. }
             | ProbeMessage::Version { .. }
             | ProbeMessage::ClockEscaped { .. } => {}

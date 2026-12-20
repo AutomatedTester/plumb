@@ -1,4 +1,4 @@
-//! Runs the build driver on a repo until the CLI wires it in (W8).
+//! Runs the build driver on a repo without the CLI.
 //!
 //! ```sh
 //! cargo run -p plumb-build --example drive -- graph|build|test [--all]|ci|watch [ROOT]

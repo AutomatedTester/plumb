@@ -1,5 +1,5 @@
 //! The wired engine: what the daemon's methods do, joined to the crates that
-//! do the work. Integration (W8) grows it one method at a time; every method
+//! do the work. It grows one method at a time; every method
 //! it does not override still answers `not_implemented`.
 //!
 //! Today: `build.run` and `test.run` through the build driver,
