@@ -2,7 +2,7 @@
 
 A test's world is everything outside the app's code that can change what
 it does: the network, the clock, randomness, the device and the browser's
-stored state. Phase 2 controls it. The shapes are in
+stored state. The `[world]` table controls it. The shapes are in
 [`world.schema.json`](world.schema.json) (the `[world]` table and tapes),
 [`timeline.schema.json`](timeline.schema.json) (network and clock events)
 and [`protocol.schema.json`](protocol.schema.json) (clock and snapshot
@@ -12,8 +12,8 @@ methods); the names below are their `$defs`. The clock probe is in
 ## The `[world]` table
 
 `plumb.toml`'s `[world]` table (`World`) declares the world. Zero config
-is still the default: with no `[world]` table nothing is controlled, as in
-phase 1, and every run declares its nondeterminism. With the table, every
+is still the default: with no `[world]` table nothing is controlled
+and every run declares its nondeterminism. With the table, every
 field has a default that controls its part of the world:
 
 | Field | Default | Means |
