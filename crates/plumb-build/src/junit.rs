@@ -70,7 +70,7 @@ pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<
 /// The failure's message, or the first non-blank line of its text. A
 /// message that only says where a test panicked (nextest's) gets the
 /// panic's message from `output`, the failure's text and the test's
-/// captured output (up to the backtrace note, on one line), so a reason
+/// captured output (up to its backtrace or backtrace note, on one line), so a reason
 /// says why as well as where.
 fn reason<'a, 'i: 'a>(
     n: roxmltree::Node<'a, 'i>,
@@ -99,7 +99,10 @@ fn reason<'a, 'i: 'a>(
         let mut lines = text.lines().map(str::trim);
         if lines.any(|l| l == header) {
             let why: Vec<&str> = lines
-                .take_while(|l| !l.starts_with("note: run with `RUST_BACKTRACE"))
+                .take_while(|l| {
+                    *l != "stack backtrace:"
+                        && !(l.starts_with("note: ") && l.contains("RUST_BACKTRACE"))
+                })
                 .filter(|l| !l.is_empty())
                 .collect();
             if !why.is_empty() {
