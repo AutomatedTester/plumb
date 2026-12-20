@@ -5,8 +5,9 @@
 //! Today: `build.run` and `test.run` through the build driver,
 //! `timeline.query` from the timeline store, and browser sessions
 //! (`app.open`, `act.perform`, `tree.get`, `assert.state`,
-//! `assert.history`) in real Chrome over WebDriver BiDi. Every run is
-//! recorded, so a run's evidence outlives it.
+//! `assert.history`) in real Chrome over WebDriver BiDi, and
+//! `timeline.diverge` through plumb-diverge. Every run is recorded with the
+//! commit it ran at, so a run's evidence outlives it.
 
 mod browser;
 pub mod view;
@@ -25,8 +26,8 @@ use plumb_daemon::engine::{Engine, EngineResult, Session};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, Error, ErrorKind, Method, NextCall, Node,
-        Outcome, RunItem, TestRunParams, TimelineQueryParams,
+        AssertResult, AssertStateParams, BuildRunParams, DivergeParams, DivergeResult, Error,
+        ErrorKind, Method, NextCall, Node, Outcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -41,6 +42,9 @@ pub struct Wired {
     driver: Arc<Mutex<Driver>>,
     store: Store,
     browsers: browser::Browsers,
+    /// The repository: its git history gives each run's commit and the
+    /// accepted baseline.
+    root: PathBuf,
 }
 
 impl Wired {
@@ -56,6 +60,7 @@ impl Wired {
 
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         Ok(Wired {
+            root: driver.root().to_path_buf(),
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None),
@@ -81,6 +86,22 @@ impl Wired {
         self.store.run_info(run)
     }
 
+    /// How every run starts: now, at the commit checked out.
+    pub(crate) fn run_options(&self) -> RunOptions {
+        RunOptions {
+            started_at: now_rfc3339(),
+            commit: plumb_diverge::baseline::Git::new(&self.root).head(),
+            ..RunOptions::default()
+        }
+    }
+
+    /// A run's record, or `not_found` naming it.
+    fn known_run(&self, run: &str) -> EngineResult<Run> {
+        self.store
+            .run_info(run)
+            .map_err(|_| Error::new(ErrorKind::NotFound, format!("no run {run:?}")))
+    }
+
     /// Runs `work` on the driver off the async threads, recording each item
     /// it reports under `run`.
     async fn recorded<F>(&self, run: &str, work: F) -> EngineResult<Vec<RunItem>>
@@ -88,13 +109,7 @@ impl Wired {
         F: FnOnce(&Driver) -> ToolResult<Report> + Send + 'static,
     {
         let driver = self.driver.clone();
-        let writer = self.store.create_run(
-            run,
-            RunOptions {
-                started_at: now_rfc3339(),
-                ..RunOptions::default()
-            },
-        )?;
+        let writer = self.store.create_run(run, self.run_options())?;
         let report = tokio::task::spawn_blocking(move || {
             let driver = driver
                 .lock()
@@ -159,7 +174,9 @@ impl Wired {
 #[async_trait]
 impl Engine for Wired {
     async fn session_started(&self, session: &Session) -> EngineResult<()> {
-        self.browsers.start(&self.store, session).await
+        self.browsers
+            .start(&self.store, session, self.run_options())
+            .await
     }
 
     async fn session_ended(&self, session: &Session) -> EngineResult<()> {
@@ -222,6 +239,56 @@ impl Engine for Wired {
             ..Query::default()
         };
         Ok(self.store.query(&params.run, &query)?.events)
+    }
+
+    async fn diverge(&self, params: &DivergeParams) -> EngineResult<DivergeResult> {
+        let run = self.known_run(&params.run)?;
+        let baseline = match &params.baseline {
+            Some(id) => self.known_run(id)?,
+            None => {
+                let (store, root, me) = (self.store.clone(), self.root.clone(), run.clone());
+                let found = tokio::task::spawn_blocking(move || {
+                    let runs = store.runs()?;
+                    let git = plumb_diverge::baseline::Git::new(root);
+                    plumb_diverge::baseline::accepted(&me, &runs, &git).map(|r| r.cloned())
+                })
+                .await
+                .unwrap_or_else(|e| Err(ToolError::Internal(format!("baseline lookup: {e}"))))?;
+                found.ok_or_else(|| {
+                    let why = match (&run.test, &run.commit) {
+                        (None, _) => "it records no test".to_string(),
+                        (_, None) => "it records no commit".to_string(),
+                        (Some(test), Some(_)) => {
+                            format!("no passing run of {test:?} at its commit or an ancestor")
+                        }
+                    };
+                    Error::new(
+                        ErrorKind::NotFound,
+                        format!("no accepted baseline for run {:?}: {why}", run.id),
+                    )
+                })?
+            }
+        };
+        let all = Query::default();
+        let events = self.store.query(&run.id, &all)?.events;
+        let baseline_events = self.store.query(&baseline.id, &all)?.events;
+        let result = plumb_diverge::compare(
+            plumb_diverge::Side {
+                run: &run,
+                events: &events,
+            },
+            plumb_diverge::Side {
+                run: &baseline,
+                events: &baseline_events,
+            },
+        );
+        let max = params
+            .max_bytes
+            .unwrap_or(plumb_daemon::bound::DEFAULT_MAX_BYTES);
+        let blobs = self.store.blobs().clone();
+        Ok(plumb_diverge::fit(result, max, &mut |bytes| {
+            blobs.put(bytes).map(|h| h.0)
+        })?)
     }
 
     async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {

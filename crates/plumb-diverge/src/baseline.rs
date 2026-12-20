@@ -118,6 +118,19 @@ impl Git {
 }
 
 impl Git {
+    /// The commit checked out, in full, or `None` outside a repository or
+    /// before its first commit.
+    pub fn head(&self) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+            .output()
+            .ok()?;
+        let id = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !id.is_empty()).then_some(id)
+    }
+
     fn is_repo(&self) -> ToolResult<bool> {
         Command::new("git")
             .arg("-C")
