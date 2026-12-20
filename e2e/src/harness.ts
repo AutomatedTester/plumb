@@ -12,6 +12,11 @@
 //   ws://host:port   a running daemon; the live view URL
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
 //
+// With "plumb", the live view's data comes from the tapes in e2e/tapes: no
+// live view server runs, and the view is opened at an origin nothing
+// serves. PLUMB_E2E_RECORD=1 records them instead: the daemon runs with
+// --record-tapes and a local live view server answers.
+//
 // Each test gets its own session, named after the test, and opens the live
 // view at a deep link.
 // Tests come from this module's test(): a tool error is reported as a TODO
@@ -29,6 +34,9 @@ import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
 
 const target = process.env["PLUMB_E2E_DAEMON"] ?? "sim";
 const bin = process.env["PLUMB_BIN"];
+const recording = target === "plumb" && process.env["PLUMB_E2E_RECORD"] === "1";
+/** Where the view opens when tapes answer it: an origin nothing serves. */
+const TAPED_VIEW = "http://liveview.test/";
 
 const skip =
   (target === "mock" || target === "plumb") && !bin ? `set PLUMB_BIN to run the suite against ${target}` : false;
@@ -78,7 +86,8 @@ const repo = resolve(import.meta.dirname, "../..");
 /** Starts `plumb <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
 async function startPlumb(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
   const cwd = command === "up" ? repo : undefined;
-  const child = spawn(path, [command, "--listen", "127.0.0.1:0"], { cwd, stdio: ["ignore", "pipe", "inherit"] });
+  const args = [command, "--listen", "127.0.0.1:0", ...(command === "up" && recording ? ["--record-tapes"] : [])];
+  const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
@@ -127,6 +136,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
     caller = client;
     const given = process.env["PLUMB_LIVEVIEW_URL"];
     if (given) base = given;
+    else if (target === "plumb" && !recording) base = TAPED_VIEW;
     else {
       const assets = join(import.meta.dirname, "../../liveview/dist");
       server = await startServer({ timelines: TIMELINES, assets, host: "127.0.0.1", port: 0 });
