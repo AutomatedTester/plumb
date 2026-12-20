@@ -118,6 +118,33 @@ impl Git {
 }
 
 impl Git {
+    /// The commit checked out, in full, or `None` outside a repository or
+    /// before its first commit.
+    pub fn head(&self) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+            .output()
+            .ok()?;
+        let id = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !id.is_empty()).then_some(id)
+    }
+
+    /// [`Git::head`] when no tracked file differs from it, so the run is of
+    /// that commit's code; `None` otherwise. Untracked files do not count.
+    pub fn clean_head(&self) -> Option<String> {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["status", "--porcelain", "--untracked-files=no"])
+            .output()
+            .ok()?;
+        (status.status.success() && status.stdout.is_empty())
+            .then(|| self.head())
+            .flatten()
+    }
+
     fn is_repo(&self) -> ToolResult<bool> {
         Command::new("git")
             .arg("-C")
