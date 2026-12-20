@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use plumb_protocol::protocol::{
     DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult,
-    SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams,
+    SessionNewParams, SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -76,10 +76,11 @@ impl Daemon {
     /// Session set-up and tear-down run on their own task, so a caller that
     /// disconnects halfway cannot leave the engine holding a session the
     /// daemon has forgotten.
-    async fn session_new(&self) -> EngineResult<Value> {
+    async fn session_new(&self, params: SessionNewParams) -> EngineResult<Value> {
         let session = Session {
             id: self.next_id("s"),
             run: self.next_id("r"),
+            test: params.test,
         };
         let result = SessionNewResult {
             session: session.id.clone(),
@@ -200,7 +201,7 @@ impl Daemon {
 impl Dispatch for Daemon {
     async fn call(&self, method: Method, params: Value) -> Result<Value, Error> {
         match method {
-            Method::SessionNew => self.session_new().await,
+            Method::SessionNew => self.session_new(decode(params)?).await,
             Method::SessionEnd => self.session_end(decode(params)?).await,
             Method::AppOpen
             | Method::ActPerform
@@ -295,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_that_looked_up_its_session_before_it_ended_is_not_found() {
         let daemon = Daemon::new(Unwired);
-        let created = daemon.session_new().await.unwrap();
+        let created = daemon.session_new(Default::default()).await.unwrap();
         let id = created["session"].as_str().unwrap().to_string();
         // The call found its entry, then lost the race to session.end.
         let stale = daemon.entry(&id).unwrap();
