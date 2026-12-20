@@ -1,0 +1,1 @@
+{ "version": 1, "test": "t", "recorded_at": "2026-12-20T15:00:00Z", "entries": [{ "request": { "method": "GET", "url": "https://x.test/" }, "response": { "status": 42 } }] }

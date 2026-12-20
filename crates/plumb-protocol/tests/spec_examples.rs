@@ -10,6 +10,7 @@ use plumb_protocol::{
         ProbeMessage, ProbeSnapshot, Request, Response, RunResult, TreeDiff, TreeGetResult,
     },
     timeline::{Event, Run},
+    world::{Tape, World},
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -71,6 +72,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "RunResult" => roundtrip_as::<RunResult>(value),
         "Event" => roundtrip_as::<Event>(value),
         "Run" => roundtrip_as::<Run>(value),
+        "World" => roundtrip_as::<World>(value),
+        "Tape" => roundtrip_as::<Tape>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
     }
 }
@@ -126,6 +129,30 @@ fn protocol_examples_are_valid_and_round_trip() {
 #[test]
 fn timeline_examples_are_valid_and_round_trip() {
     check_valid("timeline");
+}
+
+#[test]
+fn world_examples_are_valid_and_round_trip() {
+    check_valid("world");
+}
+
+/// The `[world]` table is written in TOML. Its TOML twin must parse to the
+/// same value as the JSON example, and into the Rust types.
+#[test]
+fn the_world_table_in_toml_matches_its_json_example() {
+    let dir = spec_dir().join("examples/world");
+    let text = std::fs::read_to_string(dir.join("World.full.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("World.full.toml parses");
+    let from_toml = serde_json::to_value(&doc["world"]).unwrap();
+    assert_eq!(
+        numbers_as_f64(from_toml.clone()),
+        numbers_as_f64(read_json(&dir.join("World.full.json")))
+    );
+    let typed: World = doc["world"].clone().try_into().expect("[world] fits World");
+    assert_eq!(
+        numbers_as_f64(serde_json::to_value(typed).unwrap()),
+        numbers_as_f64(from_toml)
+    );
 }
 
 #[test]

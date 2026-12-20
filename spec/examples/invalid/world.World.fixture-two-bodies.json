@@ -1,0 +1,1 @@
+{ "fixtures": { "both": { "match": { "url": "https://x.test/" }, "response": { "body": "a", "json": {} } } } }
