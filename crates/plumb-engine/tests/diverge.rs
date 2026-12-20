@@ -307,3 +307,75 @@ async fn opening_a_repo_prunes_passes_that_can_never_be_a_baseline_again() {
     let frame = plumb_timeline::Hash::of(b"frame of r1");
     assert!(!store.blobs().contains(&frame).unwrap());
 }
+
+fn item(
+    name: &str,
+    outcome: plumb_protocol::protocol::ItemOutcome,
+) -> plumb_protocol::protocol::RunItem {
+    plumb_protocol::protocol::RunItem {
+        name: name.into(),
+        outcome,
+        reason: Some("it broke".into()),
+    }
+}
+
+#[tokio::test]
+async fn a_failing_test_names_its_first_divergence_from_its_baseline() {
+    use plumb_protocol::protocol::ItemOutcome;
+    let r = repo();
+    let (c0, c1) = (r.commits[0].as_str(), r.commits[1].as_str());
+    record(
+        &r.store,
+        "r1",
+        Some("t"),
+        Some(c0),
+        "passed",
+        RunOutcome::Pass,
+    );
+    record(
+        &r.store,
+        "r2",
+        Some("t"),
+        Some(c1),
+        "failed",
+        RunOutcome::Fail,
+    );
+    record(
+        &r.store,
+        "r3",
+        Some("u"),
+        Some(c1),
+        "failed",
+        RunOutcome::Fail,
+    );
+    record(
+        &r.store,
+        "r4",
+        Some("v"),
+        Some(c1),
+        "passed",
+        RunOutcome::Fail,
+    );
+    let items = vec![
+        item("t", ItemOutcome::Fail),
+        item("u", ItemOutcome::Fail),
+        item("v", ItemOutcome::Pass),
+    ];
+    // Only the runs this test run made count: r1 is an earlier run's.
+    let runs = ["r2", "r3", "r4"].map(String::from);
+    let items = r.engine.first_divergences(items, &runs).await;
+    assert_eq!(
+        items[0].reason.as_deref(),
+        Some(
+            "it broke; first divergence from r1 in run r2: event 2 (tree): \
+             diff.ops[0].fields.name is \"failed\"; the baseline r1 had \"passed\" at event 2"
+        )
+    );
+    // No passing run of u to compare with: it says why.
+    assert_eq!(
+        items[1].reason.as_deref(),
+        Some("it broke; run r3 has no accepted baseline: no passing run of \"u\" at its commit or an ancestor")
+    );
+    // A passing item is left as it was.
+    assert_eq!(items[2].reason.as_deref(), Some("it broke"));
+}
