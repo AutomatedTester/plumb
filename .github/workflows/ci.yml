@@ -52,10 +52,12 @@ jobs:
           firefox-version: latest
       - name: Point Plumb at Firefox and the runner's geckodriver
         if: matrix.browser == 'firefox'
+        env:
+          FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
         run: |
-          echo "PLUMB_FIREFOX=${{ steps.firefox.outputs.firefox-path }}" >> "$GITHUB_ENV"
+          echo "PLUMB_FIREFOX=$FIREFOX_PATH" >> "$GITHUB_ENV"
           echo "PLUMB_GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
-          "${{ steps.firefox.outputs.firefox-path }}" --version
+          "$FIREFOX_PATH" --version
           "$GECKOWEBDRIVER/geckodriver" --version
       - uses: actions/setup-node@v4
         with:

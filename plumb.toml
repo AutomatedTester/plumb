@@ -23,15 +23,16 @@ env = [
 ]
 
 # The browser tests drive whichever browser PLUMB_BROWSER names, so a
-# result on one browser says nothing about the other.
+# result on one browser says nothing about the other, or about another
+# Firefox.
 [build.targets."cargo:plumb-browser"]
-env = ["PLUMB_BROWSER"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
 [build.targets."cargo:plumb-semantic"]
-env = ["PLUMB_BROWSER"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
 [build.targets."cargo:plumb-act"]
-env = ["PLUMB_BROWSER"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
 [build.targets."cargo:plumb-engine"]
-env = ["PLUMB_BROWSER"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
