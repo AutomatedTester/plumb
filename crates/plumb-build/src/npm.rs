@@ -643,6 +643,29 @@ mod tests {
     }
 
     #[test]
+    fn a_test_script_that_runs_node_test_twice_reports_both_runs() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"test":"node --test test/a.test.mjs && node --test test/b.test.mjs"}}"#,
+        );
+        write(
+            t.path(),
+            "packages/a/test/a.test.mjs",
+            "import test from 'node:test';\ntest('first run', () => {});\n",
+        );
+        write(
+            t.path(),
+            "packages/a/test/b.test.mjs",
+            "import test from 'node:test';\ntest('second run', () => {});\n",
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["@x/a::first run", "@x/a::second run"]);
+    }
+
+    #[test]
     fn tests_run_against_a_fresh_build() {
         let t = workspace();
         write(
