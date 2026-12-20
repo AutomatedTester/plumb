@@ -4,7 +4,7 @@
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
-        NextCall, Node, Outcome, TreeDiff, TreeOp,
+        NextCall, Node, Outcome, ProbeCommand, TreeDiff, TreeOp,
     },
     timeline::Stream,
 };
@@ -153,8 +153,16 @@ pub(crate) async fn perform(
                 .await?;
             settle_and_log(actor, presses, &cause).await? || pressed_to_new_page
         }
-        // Hover only moves; scroll already settled after each wheel turn.
-        Intent::Hover | Intent::Scroll => false,
+        Intent::Hover => {
+            // The probe marks no pointer move, and the browser sends none
+            // when the pointer is already there: ask it to mark this one.
+            let mark =
+                serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
+            actor.browser.probe_call(mark).await?;
+            settle_and_log(actor, 1, &cause).await?
+        }
+        // Scroll already settled after each wheel turn.
+        Intent::Scroll => false,
     };
 
     let (to_version, after) = actor.tree.snapshot().await?;
@@ -1193,6 +1201,45 @@ mod tests {
             .unwrap();
         assert_eq!(r.outcome, Outcome::Pass);
         assert_eq!(kinds(&p), ["pointerMove"]);
+    }
+
+    #[tokio::test]
+    async fn hover_asks_the_probe_to_mark_it_and_settles_on_what_it_opened() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        // Hovering opens a tooltip once a fetch ends: the page reports
+        // busy with the fetch, then idle on the new tree.
+        p.on_input(|s| {
+            let tip = node("t1", "tooltip", "Pay now", (100.0, 140.0, 80.0, 20.0));
+            s.rerender(page(vec![pay(), tip]));
+        });
+        p.state.lock().unwrap().after_mark = Some(vec!["fetch GET /api/tip".into()]);
+
+        let r = actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+
+        assert_eq!(p.probe_calls(), [json!({"type": "mark"})]);
+        assert!(p.state.lock().unwrap().messages.is_empty());
+        assert!(
+            matches!(&r.diff.ops[..], [TreeOp::Add { node, .. }] if node.id == "t1"),
+            "{:?}",
+            r.diff.ops
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hover_still_busy_at_the_ceiling_fails_not_idle() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.state.lock().unwrap().stuck = Some(vec!["timer 300ms".into()]);
+        let err = actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert!(err.message.contains("timer 300ms"), "{}", err.message);
     }
 
     #[tokio::test]
