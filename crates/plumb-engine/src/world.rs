@@ -1,6 +1,6 @@
 //! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
-//! reads it at startup. Today only the clock and the seed are used; the
-//! network, device and snapshots are read but not yet applied.
+//! reads it at startup. The clock, the seed and the device are used; the
+//! network and snapshots are read but not yet applied.
 
 use std::path::Path;
 
