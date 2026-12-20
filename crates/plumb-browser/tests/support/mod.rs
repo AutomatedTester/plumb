@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use plumb_browser::{
     chromium::{Chromium, LaunchOptions},
-    endpoint::{Endpoint, Timelines},
+    endpoint::{Endpoint, EndpointConfig, Timelines},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     time::timeout,
 };
 
@@ -21,6 +21,7 @@ use plumb_protocol::{
 };
 use plumb_timeline::{Hash, TimelineWriter};
 use serde_json::Value;
+
 
 /// Launches Chrome for a browser test.
 ///
@@ -68,6 +69,11 @@ pub async fn serve(html: &'static str) -> String {
 
 /// Starts a BiDi endpoint whose sessions all record into one fake timeline.
 pub async fn endpoint() -> Option<(Endpoint, Arc<FakeTimeline>)> {
+    endpoint_with(EndpointConfig::default()).await
+}
+
+/// Like [`endpoint`], with its configuration.
+pub async fn endpoint_with(config: EndpointConfig) -> Option<(Endpoint, Arc<FakeTimeline>)> {
     let Some(options) = LaunchOptions::from_env() else {
         assert!(
             std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
@@ -79,7 +85,7 @@ pub async fn endpoint() -> Option<(Endpoint, Arc<FakeTimeline>)> {
     let timeline = Arc::new(FakeTimeline::default());
     let shared = timeline.clone();
     let timelines: Timelines = Arc::new(move || Ok(shared.clone() as Arc<dyn TimelineWriter>));
-    let endpoint = Endpoint::bind("127.0.0.1:0", options, timelines)
+    let endpoint = Endpoint::bind_with("127.0.0.1:0", options, timelines, config)
         .await
         .unwrap();
     Some((endpoint, timeline))
@@ -138,4 +144,46 @@ impl TimelineWriter for FakeTimeline {
     fn finish(&self, _: RunOutcome) -> ToolResult<()> {
         Ok(())
     }
+}
+
+/// One plain HTTP/1.1 request, as any WebDriver client would send it.
+pub async fn http(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    http_with(addr, method, path, body, &[]).await
+}
+
+/// Like [`http`], with extra headers; a `host` header replaces the default.
+pub async fn http_with(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (u16, Value) {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let host = headers
+        .iter()
+        .find(|(name, _)| *name == "host")
+        .map_or_else(|| addr.to_string(), |(_, value)| (*value).to_owned());
+    let extra: String = headers
+        .iter()
+        .filter(|(name, _)| *name != "host")
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nhost: {host}\r\n{extra}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tcp.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let body = response.split_once("\r\n\r\n").unwrap().1;
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
