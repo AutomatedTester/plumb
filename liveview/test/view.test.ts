@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { find, outline, type AxNode } from "../src/outline.ts";
 import type { Locator } from "../src/outline.ts";
 import { formatHash, initial, loaded, parseHash, render, update, type State } from "../src/view.ts";
+import type { DivergeResult } from "../src/model.ts";
 import { fixture, fixtureIds } from "./helpers.ts";
 
 const blobUrl = (hash: string) => `timelines/blobs/${hash.slice(7)}`;
@@ -15,8 +16,8 @@ function withRuns(): State {
 }
 
 function open(id: string, seq?: number): State {
-  const { run, events } = fixture(id);
-  let state = loaded(withRuns(), run, events);
+  const { run, events, divergence } = fixture(id);
+  let state = loaded(withRuns(), run, events, divergence);
   if (seq !== undefined) state = update(state, { type: "event", seq });
   return state;
 }
@@ -209,4 +210,70 @@ test("node ids with spaces still give valid description ids", () => {
   const ax = view(loaded(withRuns(), run, renamed));
   const item = one(ax, { role: "listitem", name: 'searchbox "Search parts" = "valve"' }).el!;
   assert.doesNotMatch(String(item.attrs["aria-describedby"]), /\s/);
+});
+
+test("a run that diverged from its baseline leads with the first difference", () => {
+  const ax = view(open("checkout-fail"));
+  const region = one(ax, { role: "region", name: "First divergence from checkout-pass" });
+  one(region, { role: "note", name: "event 12 (network): POST /api/pay answered 502; the baseline checkout-pass answered 200 at event 12" });
+  one(region, { role: "note", name: "This run, event 12: POST /api/pay 502 (31 ms)" });
+  one(region, { role: "note", name: "Baseline checkout-pass, event 12: POST /api/pay 200 (27 ms)" });
+  one(region, { role: "note", name: "10 events matched before it." });
+  for (const name of ["This run before, event 8", "This run after, event 15", "Baseline before, event 8", "Baseline after, event 15"]) {
+    one(region, { role: "img", name });
+  }
+  // It comes before the event list, so it is the first thing read.
+  const main = one(ax, { role: "main" });
+  const order = main.children.map((c) => `${c.role} ${c.name}`);
+  assert.ok(order.indexOf("region First divergence from checkout-pass") < order.indexOf("table Events"), order.join(" | "));
+});
+
+test("the divergence's button selects the differing event", () => {
+  const state = open("checkout-fail");
+  const button = one(view(state), { role: "button", name: "Show event 12", within: { role: "region", name: "First divergence from checkout-pass" } });
+  const msg = button.el!.onClick!;
+  assert.deepEqual(msg, { type: "event", seq: 12 });
+  one(view(update(state, msg)), { role: "region", name: "Event 12" });
+});
+
+test("a run with no recorded divergence shows none", () => {
+  const ax = view(open("checkout-pass"));
+  assert.equal(find(ax, { role: "region", name: "First divergence from checkout-fail" }).length, 0);
+  assert.equal(find(ax, { role: "region" }).filter((r) => r.name.startsWith("First divergence")).length, 0);
+});
+
+test("a run that matches its baseline says so", () => {
+  const { run, events } = fixture("checkout-pass");
+  const same: DivergeResult = { run: run.id, baseline: "checkout-pass-earlier", outcome: "same", aligned: 17, same_inputs: true, bytes: 120 };
+  const region = one(view(loaded(withRuns(), run, events, same)), { role: "region", name: "First divergence from checkout-pass-earlier" });
+  one(region, { role: "note", name: "None: all 17 events match the baseline." });
+});
+
+test("a missing or extra event says which run lacks it", () => {
+  const { run, events, divergence } = fixture("checkout-fail");
+  const { event, ...rest } = divergence!.first!;
+  const missing: DivergeResult = { ...divergence!, first: { ...rest, kind: "missing" } };
+  let region = one(view(loaded(withRuns(), run, events, missing)), { role: "region", name: "First divergence from checkout-pass" });
+  one(region, { role: "note", name: "This run has no event here." });
+  assert.equal(find(region, { role: "button" }).length, 0, "there is no event of this run to show");
+  const { counterpart, ...rest2 } = divergence!.first!;
+  const extra: DivergeResult = { ...divergence!, first: { ...rest2, kind: "extra", event: event! } };
+  void counterpart;
+  region = one(view(loaded(withRuns(), run, events, extra)), { role: "region", name: "First divergence from checkout-pass" });
+  one(region, { role: "note", name: "Baseline checkout-pass has no event here." });
+});
+
+test("the same inputs with a different result is called undeclared nondeterminism", () => {
+  const { run, events, divergence } = fixture("checkout-fail");
+  const flaky: DivergeResult = { ...divergence!, same_inputs: true, nondeterminism: { escaped: "network POST /api/pay" } };
+  const region = one(view(loaded(withRuns(), run, events, flaky)), { role: "region", name: "First divergence from checkout-pass" });
+  one(region, { role: "alert", name: "Undeclared nondeterminism: the same inputs as checkout-pass gave a different result. Escaped: network POST /api/pay" });
+});
+
+test("a divergence that could not be read says so and still shows the run", () => {
+  const { run, events } = fixture("checkout-fail");
+  const ax = view(loaded(withRuns(), run, events, { error: "diverge.json: 500 Internal Server Error" }));
+  const region = one(ax, { role: "region", name: "First divergence" });
+  one(region, { role: "note", name: "The divergence could not be read: diverge.json: 500 Internal Server Error" });
+  one(ax, { role: "table", name: "Events" });
 });

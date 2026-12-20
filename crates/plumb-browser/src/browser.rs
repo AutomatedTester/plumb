@@ -29,6 +29,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -58,9 +59,16 @@ pub const PROBE_CHANNEL: &str = "plumb.probe";
 /// Calls the probe's hook with a command passed as JSON text and returns
 /// its reply as JSON text, so no value is cut short by BiDi's
 /// serialisation depth.
-const PROBE_CALL: &str =
-    "(json) => Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
-    .then((reply) => JSON.stringify(reply === undefined ? null : reply))";
+const PROBE_CALL: &str = "(json) => {\
+    if (typeof globalThis.__plumbProbe?.call !== 'function') \
+      throw new Error('there is no probe in this document');\
+    return Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
+      .then((reply) => JSON.stringify(reply === undefined ? null : reply));\
+    }";
+
+/// The windows of a document's frame elements, in document order.
+const FRAME_WINDOWS: &str =
+    "() => Array.from(document.querySelectorAll('iframe, frame'), (f) => f.contentWindow)";
 
 /// Which browser Plumb drives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -506,12 +514,98 @@ pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
 }
 
 impl Browser {
+    /// A browsing context's id, then its frames', depth first. getTree
+    /// lists frames in the order they were created; they are put in
+    /// document order by their frame elements in the parent. Frames the
+    /// parent's document does not hold as elements (in a shadow root, say)
+    /// follow, in getTree's order.
+    fn documents<'a>(
+        &'a self,
+        info: &'a Value,
+        out: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(id) = info["context"].as_str() else {
+                return;
+            };
+            out.push(id.to_owned());
+            let mut children: Vec<&Value> =
+                info["children"].as_array().into_iter().flatten().collect();
+            if children.len() > 1 {
+                let order = self.frame_order(id).await;
+                let rank = |c: &&Value| {
+                    let ctx = c["context"].as_str().unwrap_or_default();
+                    order.iter().position(|o| o == ctx).unwrap_or(usize::MAX)
+                };
+                children.sort_by_key(rank);
+            }
+            for child in children {
+                self.documents(child, out).await;
+            }
+        })
+    }
+
+    /// The contexts of a document's frame elements, in document order, or
+    /// nothing if the document cannot say.
+    async fn frame_order(&self, context: &str) -> Vec<String> {
+        let Ok(result) = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": FRAME_WINDOWS,
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        result["result"]["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["value"]["context"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Calls the probe hook in one browsing context.
+    async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": PROBE_CALL,
+                    "arguments": [{"type": "string", "value": command.to_string()}],
+                    "target": {"context": context},
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if result["type"] == "exception" {
+            return Err(internal(format!(
+                "the probe threw: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            )));
+        }
+        let text = result["result"]["value"]
+            .as_str()
+            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
+        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+    }
+
     /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
     /// session.
     pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
         let server = start_bidi_server(options).await?;
         let bidi = BidiClient::connect(&server.url).await?;
-        let probe = Mutex::new(bidi.events_where(is_probe_message));
+        let probe =
+            Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -595,6 +689,126 @@ impl Browser {
             self.server.stop().await;
         }
         ended.map(drop).map_err(Into::into)
+    }
+}
+
+/// A tab in a BiDi user context of its own: cookies, storage and cache
+/// that no other tab sees. One per test isolates tests that share a
+/// browser, so they can run side by side. [`Tab::close`] removes the user
+/// context, which closes the tab; dropping the tab without closing it
+/// removes it too, in the background.
+#[derive(Debug)]
+pub struct Tab {
+    browser: Arc<Browser>,
+    user_context: String,
+    context: String,
+    probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    input: crate::input::Router,
+    closed: bool,
+}
+
+impl Browser {
+    /// Opens a tab in a new user context, listening to its probe.
+    pub async fn isolated(self: &Arc<Self>) -> ToolResult<Tab> {
+        let created = self
+            .bidi
+            .command("browser.createUserContext", json!({}))
+            .await?;
+        let user_context = created["userContext"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "createUserContext named no user context: {created}"
+                ))
+            })?
+            .to_owned();
+        // From here on, dropping the tab removes the user context.
+        let owned = user_context.clone();
+        let mut tab = Tab {
+            browser: Arc::clone(self),
+            probe: Mutex::new(
+                self.bidi
+                    .events_where(move |e| is_probe_message_from(e, &owned)),
+            ),
+            user_context,
+            context: String::new(),
+            input: crate::input::Router::default(),
+            closed: false,
+        };
+        let opened = self
+            .bidi
+            .command(
+                "browsingContext.create",
+                json!({"type": "tab", "userContext": tab.user_context}),
+            )
+            .await?;
+        tab.context = opened["context"]
+            .as_str()
+            .ok_or_else(|| internal(format!("browsingContext.create named no context: {opened}")))?
+            .to_owned();
+        self.bidi
+            .command(
+                "session.subscribe",
+                json!({"events": ["script.message"], "userContexts": [tab.user_context]}),
+            )
+            .await?;
+        Ok(tab)
+    }
+}
+
+impl Tab {
+    /// The BiDi connection, shared with the browser.
+    pub fn bidi(&self) -> &BidiClient {
+        self.browser.bidi()
+    }
+
+    /// The browser this tab is in.
+    pub fn browser(&self) -> &Arc<Browser> {
+        &self.browser
+    }
+
+    /// The user context this tab owns.
+    pub fn user_context(&self) -> &str {
+        &self.user_context
+    }
+
+    /// The tab's top-level browsing context.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Removes the tab's user context, which closes the tab and discards
+    /// its cookies and storage.
+    pub async fn close(mut self) -> ToolResult<()> {
+        self.bidi()
+            .command(
+                "browser.removeUserContext",
+                json!({"userContext": self.user_context}),
+            )
+            .await?;
+        self.closed = true;
+        Ok(())
+    }
+
+    fn driving(&self) -> Driving<'_> {
+        Driving {
+            bidi: self.browser.bidi(),
+            context: &self.context,
+            scope: json!({"userContexts": [self.user_context]}),
+            probe: &self.probe,
+            input: &self.input,
+        }
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.browser.bidi.send_and_forget(
+                "browser.removeUserContext",
+                json!({"userContext": self.user_context}),
+            );
+        }
     }
 }
 
@@ -737,9 +951,20 @@ fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
     true
 }
 
-/// Whether an event is a message from the probe.
-fn is_probe_message(event: &BidiEvent) -> bool {
-    event.method == "script.message" && event.params["channel"] == PROBE_CHANNEL
+/// The user context every browser starts with, which the browser's own
+/// session drives.
+const DEFAULT_USER_CONTEXT: &str = "default";
+
+/// Whether an event is a message from the probe in a page of
+/// `user_context`. A browser that does not name the source's user context
+/// is taken to mean the default one.
+fn is_probe_message_from(event: &BidiEvent, user_context: &str) -> bool {
+    event.method == "script.message"
+        && event.params["channel"] == PROBE_CHANNEL
+        && event.params["source"]["userContext"]
+            .as_str()
+            .unwrap_or(DEFAULT_USER_CONTEXT)
+            == user_context
 }
 
 /// How long a driver or browser may take to say it is listening.
@@ -962,8 +1187,20 @@ async fn try_start_driver(
     Ok((driver, port))
 }
 
-#[async_trait]
-impl BrowserSession for Browser {
+/// What a session drives: a top-level browsing context over a connection,
+/// and the queue of its probe's messages.
+struct Driving<'a> {
+    bidi: &'a BidiClient,
+    context: &'a str,
+    /// Where preload scripts run: the context and its frames, or a whole
+    /// user context (popups included).
+    scope: Value,
+    probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    /// Which frame input goes to.
+    input: &'a crate::input::Router,
+}
+
+impl Driving<'_> {
     /// Waits until the new document is interactive (DOMContentLoaded).
     /// Settling beyond that is the probe's job.
     async fn navigate(&self, url: &str) -> ToolResult<()> {
@@ -980,17 +1217,19 @@ impl BrowserSession for Browser {
     async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
         let result = self
             .bidi
-            .command(
-                "script.addPreloadScript",
-                json!({
+            .command("script.addPreloadScript", {
+                let mut params = json!({
                     "functionDeclaration": source,
                     "arguments": [{"type": "channel", "value": {
                         "channel": PROBE_CHANNEL,
                         "serializationOptions": {"maxObjectDepth": null},
                     }}],
-                    "contexts": [self.context],
-                }),
-            )
+                });
+                if let (Value::Object(p), Value::Object(scope)) = (&mut params, &self.scope) {
+                    p.extend(scope.clone());
+                }
+                params
+            })
             .await?;
         result["script"]
             .as_str()
@@ -999,30 +1238,30 @@ impl BrowserSession for Browser {
     }
 
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
-        let result = self
-            .bidi
-            .command(
-                "script.callFunction",
-                json!({
-                    "functionDeclaration": PROBE_CALL,
-                    "arguments": [{"type": "string", "value": command.to_string()}],
-                    "target": {"context": self.context},
-                    "awaitPromise": true,
-                }),
-            )
+        self.probe_call_in(&self.context, &command).await
+    }
+
+    async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+        self.bidi
+            .command("script.removePreloadScript", json!({"script": id}))
             .await?;
-        if result["type"] == "exception" {
-            return Err(internal(format!(
-                "the probe threw: {}",
-                result["exceptionDetails"]["text"]
-                    .as_str()
-                    .unwrap_or("unknown exception")
-            )));
+        Ok(())
+    }
+
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        let tree = self
+            .bidi
+            .command("browsingContext.getTree", json!({"root": self.context}))
+            .await?;
+        let mut contexts = Vec::new();
+        for root in tree["contexts"].as_array().into_iter().flatten() {
+            self.documents(root, &mut contexts).await;
         }
-        let text = result["result"]["value"]
-            .as_str()
-            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
-        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+        let mut replies = Vec::with_capacity(contexts.len());
+        for context in contexts {
+            replies.push(self.probe_call_in(&context, &command).await);
+        }
+        Ok(replies)
     }
 
     /// Cancel-safe: an unread message stays queued if the caller gives up.
@@ -1038,7 +1277,7 @@ impl BrowserSession for Browser {
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         // Firefox delivers input only to the frame it is sent to, and
         // Chrome on macOS only sometimes reaches a cross-origin frame.
-        let (context, actions) = self.input.route(&self.bidi, &self.context, actions).await?;
+        let (context, actions) = self.input.route(self.bidi, self.context, actions).await?;
         self.bidi
             .command(
                 "input.performActions",
@@ -1062,6 +1301,52 @@ impl BrowserSession for Browser {
         base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| internal(format!("screenshot is not base64: {e}")))
+    }
+}
+
+/// Implements [`BrowserSession`] by handing each call to [`Driving`].
+macro_rules! drive_session {
+    ($t:ty) => {
+        #[async_trait]
+        impl BrowserSession for $t {
+            /// Waits until the new document is interactive
+            /// (DOMContentLoaded). Settling beyond that is the probe's job.
+            async fn navigate(&self, url: &str) -> ToolResult<()> {
+                self.driving().navigate(url).await
+            }
+            async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+                self.driving().add_preload_script(source).await
+            }
+            async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+                self.driving().probe_call(command).await
+            }
+            /// Cancel-safe: an unread message stays queued if the caller
+            /// gives up.
+            async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+                self.driving().next_probe_message().await
+            }
+            async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+                self.driving().perform_input(actions).await
+            }
+            async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+                self.driving().capture_frame().await
+            }
+        }
+    };
+}
+
+drive_session!(Browser);
+drive_session!(Tab);
+
+impl Browser {
+    fn driving(&self) -> Driving<'_> {
+        Driving {
+            bidi: &self.bidi,
+            context: &self.context,
+            scope: json!({"contexts": [self.context]}),
+            probe: &self.probe,
+            input: &self.input,
+        }
     }
 }
 

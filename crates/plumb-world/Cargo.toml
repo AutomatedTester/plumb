@@ -1,0 +1,23 @@
+[package]
+name = "plumb-world"
+description = "Plumb's world controller: the gated network, fixtures and tapes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+plumb-browser.workspace = true
+plumb-protocol.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+base64 = "0.22"
+futures-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

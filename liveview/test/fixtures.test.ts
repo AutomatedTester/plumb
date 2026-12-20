@@ -28,6 +28,7 @@ const validRun = def("timeline", "Run");
 const validEvent = def("timeline", "Event");
 const validNode = def("protocol", "Node");
 const validDiff = def("protocol", "TreeDiff");
+const validDivergence = def("protocol", "DivergeResult");
 
 interface Index {
   runs: string[];
@@ -85,6 +86,74 @@ for (const id of index.runs) {
     });
   });
 }
+
+test("a run's diverge.json is a valid divergence whose events and frames are the runs' own", () => {
+  const found = index.runs.filter((id) => existsSync(join(timelines, id, "diverge.json")));
+  assert.ok(found.length >= 1, "at least one run records its first divergence");
+  const eventOf = (run: string, seq: number): unknown => JSON.parse(readFileSync(join(timelines, run, "events.jsonl"), "utf8").split("\n")[seq]!);
+  for (const id of found) {
+    const result = read(join(timelines, id, "diverge.json")) as {
+      run: string;
+      baseline: string;
+      first?: { event?: { seq: number }; counterpart?: { seq: number }; frames: Record<string, { run: string; seq: number; blob: string }> };
+    };
+    assert.ok(validDivergence(result), `${id}: ${JSON.stringify(validDivergence.errors)}`);
+    assert.equal(result.run, id);
+    assert.ok(index.runs.includes(result.baseline), `${id}: its baseline ${result.baseline} is a fixture run`);
+    const first = result.first;
+    if (!first) continue;
+    if (first.event) assert.deepEqual(first.event, eventOf(id, first.event.seq));
+    if (first.counterpart) assert.deepEqual(first.counterpart, eventOf(result.baseline, first.counterpart.seq));
+    for (const frame of Object.values(first.frames)) {
+      assert.deepEqual((eventOf(frame.run, frame.seq) as { body: { blob: string } }).body.blob, frame.blob);
+    }
+  }
+});
+
+/** The first divergence as spec/diverge.md defines it, walked here so the
+ * fixtures say what timeline.diverge would. A wall-clock run's clock
+ * start leaves out `wall`, as plumb-diverge does, or two such runs would
+ * always differ at their first event. */
+function firstDivergence(run: Ev[], baseline: Ev[]): { aligned: number; kind?: string; seq?: number } {
+  const takesPart = (e: Ev) => e.stream !== "frame" && e.body["periodic"] !== true && !(e.stream === "clock" && e.body["kind"] === "escaped");
+  const comparable = (e: Ev): unknown => {
+    const body = { ...e.body };
+    if (e.stream === "network") for (const k of ["request", "duration_ms", "from_cache"]) delete body[k];
+    if (e.stream === "clock" && body["kind"] === "start" && body["mode"] === "real") delete body["wall"];
+    return [e.stream, body];
+  };
+  const a = run.filter(takesPart);
+  const b = baseline.filter(takesPart);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!x) return { aligned: i, kind: "missing" };
+    if (!y) return { aligned: i, kind: "extra", seq: x.seq };
+    if (JSON.stringify(comparable(x)) !== JSON.stringify(comparable(y))) return { aligned: i, kind: "changed", seq: x.seq };
+  }
+  return { aligned: a.length };
+}
+
+interface Ev {
+  seq: number;
+  stream: string;
+  body: Record<string, unknown>;
+}
+
+const eventsOf = (run: string): Ev[] =>
+  readFileSync(join(timelines, run, "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Ev);
+
+test("each diverge.json says what the divergence contract gives for its two runs", () => {
+  for (const id of index.runs.filter((r) => existsSync(join(timelines, r, "diverge.json")))) {
+    const result = read(join(timelines, id, "diverge.json")) as { baseline: string; outcome: string; aligned: number; first?: { kind: string; event?: { seq: number } } };
+    const want = firstDivergence(eventsOf(id), eventsOf(result.baseline));
+    assert.deepEqual(
+      { outcome: result.outcome, aligned: result.aligned, kind: result.first?.kind, seq: result.first?.event?.seq },
+      { outcome: want.kind ? "diverged" : "same", aligned: want.aligned, kind: want.kind, seq: want.seq },
+      id,
+    );
+  }
+});
 
 test("every blob is stored under its own SHA-256", () => {
   for (const name of readdirSync(join(timelines, "blobs"))) {

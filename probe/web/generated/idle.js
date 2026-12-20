@@ -28,11 +28,37 @@ var __plumbIdle = (() => {
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
+    WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
     frameSender: () => frameSender,
     installIdle: () => installIdle,
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
+
+  // src/probe.ts
+  function probeGlobal(win) {
+    const g = win;
+    return g.__plumbProbe ??= {
+      handlers: {},
+      call(command) {
+        const handle = this.handlers[command.type];
+        if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
+        return handle(command);
+      }
+    };
+  }
+  function clockLink(win) {
+    return probeGlobal(win).clock ??= {
+      virtual: false,
+      reasons: () => [],
+      changed: () => {
+      },
+      mark: () => {
+      }
+    };
+  }
+
+  // src/idle.ts
   var INPUT = "input";
   var LOAD = "load";
   var TIMER_HORIZON_MS = 5e3;
@@ -72,8 +98,15 @@ var __plumbIdle = (() => {
     }
     /** Reports an input at once, then re-checks. */
     input() {
-      this.#send({ type: "busy", reasons: [INPUT] });
-      this.#last = JSON.stringify([INPUT]);
+      this.mark(INPUT);
+    }
+    /**
+     * Reports a busy with this single reason at once, then re-checks: an
+     * input, or the virtual clock starting to run what fell due.
+     */
+    mark(reason) {
+      this.#send({ type: "busy", reasons: [reason] });
+      this.#last = JSON.stringify([reason]);
       this.#schedule();
     }
     /**
@@ -131,6 +164,7 @@ var __plumbIdle = (() => {
   };
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var WHEEL_FRAMES = 2;
+  var WHEEL_SCROLL_FRAMES = 60;
   var SCROLL_QUIET_FRAMES = 5;
   function isGecko(win) {
     return win.CSS?.supports?.("-moz-appearance", "none") === true;
@@ -203,7 +237,12 @@ var __plumbIdle = (() => {
   function installIdle(target, tracker) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
-    const raf = win.requestAnimationFrame.bind(win);
+    const clock = clockLink(target);
+    clock.changed = () => tracker.recheck();
+    clock.mark = (reason) => tracker.mark(reason);
+    tracker.addCheck(() => clock.reasons());
+    const virtual = clock.virtual;
+    const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
       const end = isChild ? tracker.begin(LOAD) : tracker.loading();
       if (win.document.readyState === "complete") end();
@@ -252,18 +291,34 @@ var __plumbIdle = (() => {
         }
       };
     }
-    const setTimeout = win.setTimeout.bind(win);
+    const setTimeout = clock.native?.setTimeout ?? win.setTimeout.bind(win);
     const clearTimeout = win.clearTimeout.bind(win);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
+    if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+    const getAnimations = win.document?.getAnimations;
+    if (getAnimations) {
+      tracker.addCheck(() => {
+        if (clock.virtual) return [];
+        const running = (win.document?.getAnimations?.() ?? []).some(
+          (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
+        );
+        if (running) later(() => tracker.recheck());
+        return running ? ["animation"] : [];
+      });
+    }
+    installInputs(win, tracker, isChild, later);
+  }
+  function trackTimers(win, tracker, setTimeout, clearTimeout, raf) {
     const timers = /* @__PURE__ */ new Map();
     let inTimer = false;
+    const nativeSetTimeout = setTimeout;
     win.setTimeout = (cb, ms, ...args) => {
       const delay = Number(ms ?? 0) || 0;
       if (typeof cb !== "function" || delay > TIMER_HORIZON_MS || inTimer) {
-        return setTimeout(cb, ms, ...args);
+        return nativeSetTimeout(cb, ms, ...args);
       }
       const end = tracker.begin(`timer ${delay}ms`);
-      const id = setTimeout(
+      const id = nativeSetTimeout(
         (...a) => {
           timers.delete(id);
           inTimer = true;
@@ -311,16 +366,8 @@ var __plumbIdle = (() => {
       frames.delete(id);
       cancelAnimationFrame(id);
     };
-    const getAnimations = win.document?.getAnimations;
-    if (getAnimations) {
-      tracker.addCheck(() => {
-        const running = (win.document?.getAnimations?.() ?? []).some(
-          (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
-        );
-        if (running) later(() => tracker.recheck());
-        return running ? ["animation"] : [];
-      });
-    }
+  }
+  function installInputs(win, tracker, isChild, later) {
     const capture = { capture: true, passive: true };
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(type, () => tracker.input(), capture);
@@ -376,7 +423,9 @@ var __plumbIdle = (() => {
     let wheel;
     const watchWheel = () => {
       if (!wheel) return;
-      if (++wheel.frames >= WHEEL_FRAMES) {
+      const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
+      const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+      if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
         wheel.end();
         wheel = void 0;
       } else {
@@ -385,12 +434,13 @@ var __plumbIdle = (() => {
     };
     win.addEventListener(
       "wheel",
-      () => {
+      (event) => {
+        const boxes = scrollableBy(win, event).map((b) => [b, b.scrollTop, b.scrollLeft]);
         if (wheel) {
-          wheel.frames = 0;
+          Object.assign(wheel, { frames: 0, event, boxes });
           return;
         }
-        wheel = { end: tracker.begin("wheel"), frames: 0 };
+        wheel = { end: tracker.begin("wheel"), frames: 0, event, boxes };
         later(watchWheel);
       },
       capture
@@ -424,6 +474,52 @@ var __plumbIdle = (() => {
     );
     tracker.announce();
   }
+  function isScrollBox(n) {
+    return typeof n === "object" && n !== null && typeof n.scrollHeight === "number";
+  }
+  function cancelled(event) {
+    return event?.defaultPrevented === true;
+  }
+  function room(position, shown, content, delta) {
+    if (delta > 0) return position + shown < content - 1;
+    if (delta < 0) return position >= 1;
+    return false;
+  }
+  function hasRoom(box, s, dx, dy, scrolls) {
+    const left = s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
+    return scrolls(s.overflowX) && room(left, box.clientWidth, box.scrollWidth, dx) || scrolls(s.overflowY) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy);
+  }
+  function stopsChaining(s, dx, dy) {
+    const stops = (o) => o === "contain" || o === "none";
+    return dy !== 0 && stops(s.overscrollBehaviorY) || dx !== 0 && stops(s.overscrollBehaviorX);
+  }
+  var boxScrolls = (o) => o === "auto" || o === "scroll" || o === "overlay";
+  var pageScrolls = (o) => o !== "hidden" && o !== "clip";
+  function scrollableBy(win, event) {
+    const e = event;
+    const style = win.getComputedStyle;
+    if (!e || typeof e.composedPath !== "function" || !style) return [];
+    const read = (n) => style.call(win, n);
+    const dx = e.deltaX ?? 0;
+    const dy = e.deltaY ?? 0;
+    const doc = win.document;
+    const page = doc?.scrollingElement;
+    for (const n of e.composedPath()) {
+      if (!isScrollBox(n) || n === page || n === doc?.documentElement) continue;
+      const s2 = read(n);
+      if (!boxScrolls(s2.overflowX) && !boxScrolls(s2.overflowY)) continue;
+      if (hasRoom(n, s2, dx, dy, boxScrolls)) return [n];
+      if (stopsChaining(s2, dx, dy)) return [];
+    }
+    if (!isScrollBox(page)) return [];
+    const root = doc?.documentElement;
+    let s = read(isScrollBox(root) ? root : page);
+    if (s.overflowX === "visible" && s.overflowY === "visible" && isScrollBox(doc?.body)) {
+      const body = read(doc.body);
+      s = { ...s, overflowX: body.overflowX, overflowY: body.overflowY };
+    }
+    return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
+  }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
   function trackBody(response, what, tracker) {
     if (typeof response !== "object" || response === null) return;
@@ -451,7 +547,8 @@ var __plumbIdle = (() => {
     return `${method} ${url}`;
   }
   function startIdle(target, send, version) {
-    const raf = target.requestAnimationFrame.bind(target);
+    const native = clockLink(target).native;
+    const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
     const channel = new MessageChannel();
     const queue = [];
     channel.port1.onmessage = () => queue.shift()?.();
@@ -461,7 +558,7 @@ var __plumbIdle = (() => {
     };
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
-    const setTimer = target.setTimeout.bind(target);
+    const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
     const afterFrame = (cb) => {
       if (target.document.hidden) return task(cb);
       if (!inFrame) return void raf(() => task(cb));
@@ -477,16 +574,7 @@ var __plumbIdle = (() => {
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
     installIdle(target, tracker);
     if (!inFrame) {
-      const g = globalThis;
-      const probe = g.__plumbProbe ??= {
-        handlers: {},
-        call(command) {
-          const handle = this.handlers[command.type];
-          if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
-          return handle(command);
-        }
-      };
-      registerIdleHandlers(probe, tracker);
+      registerIdleHandlers(probeGlobal(target), tracker);
     }
     return tracker;
   }
