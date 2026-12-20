@@ -92,12 +92,16 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   `clock.advance` runs what fell due; under a real clock it covers a timer
   the event loop has not reached yet. Idle's last condition is that no
   timer is due.
-- `clock`: the virtual clock has just moved. Each `clock.advance` produces
-  exactly one `busy` whose only reason is `clock`, sent at once, before
-  anything that fell due runs, and whether or not anything did. The
-  daemon settles on the idle after it, as it does after an input's mark.
-  No other signal uses this reason, so a timer that falls due on its own
-  (`timer`) cannot be taken for the clock's move.
+- `clock`: the daemon has just called `clock.advance` in the top-level
+  document. Each such call that does not fail produces exactly one `busy`
+  whose only reason is `clock`, sent at once, before anything that fell
+  due runs, and whether or not anything did (`to_ms` may equal the
+  clock's position). The daemon settles on the idle after it, as it does
+  after an input's mark. No other signal uses this reason, so a due-now
+  timer's `timer` busy cannot be taken for the clock's move. Only the
+  top-level document sends it: a frame's advance reports only what it
+  then has pending, which reaches the daemon as a `frame …` reason. The
+  daemon advances every document before it settles.
 
 ## The clock probe
 
