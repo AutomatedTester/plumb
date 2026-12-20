@@ -206,7 +206,7 @@ async fn probe_messages_survive_a_flood_of_other_browser_events() {
     ))
     .await
     .unwrap();
-    let url = serve("<script>for (let i = 0; i < 6000; i++) console.log(i)</script>").await;
+    let url = serve("<script>for (let i = 0; i < 20000; i++) console.log(i)</script>").await;
     within(browser.navigate(&url)).await.unwrap();
     // BiDi keeps order on a connection: this reply comes after every
     // console event the page's script raised.
