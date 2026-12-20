@@ -1,0 +1,256 @@
+//! Browser sessions through the wired engine, driven the way a client drives
+//! the daemon: JSON-RPC calls on `plumb_daemon::Daemon`. Real Chrome, over
+//! WebDriver BiDi only, through Plumb's own driver.
+//!
+//! These need chromedriver and a Chrome of the same major version
+//! (`PLUMB_CHROMEDRIVER`, `PLUMB_CHROME`, `PLUMB_CHROME_ARGS`). Without them
+//! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as in CI.
+
+use std::time::Duration;
+
+use plumb_browser::chromium::LaunchOptions;
+use plumb_build::driver::Driver;
+use plumb_daemon::{Daemon, Dispatch};
+use plumb_engine::Wired;
+use plumb_protocol::{
+    protocol::{ErrorKind, Method},
+    timeline::{RunOutcome, Stream},
+};
+use serde_json::{json, Value};
+
+/// A page whose button adds a paragraph a little later, so an action only
+/// settles once the page's own timer has run.
+const PAGE: &str = r#"<button onclick="setTimeout(() => {
+  const p = document.createElement('p');
+  p.textContent = 'Added';
+  document.body.append(p);
+}, 100)">Add</button>"#;
+
+fn url(html: &str) -> String {
+    let mut out = String::from("data:text/html;charset=utf-8,");
+    for b in html.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn browser() -> Option<LaunchOptions> {
+    let options = LaunchOptions::from_env();
+    if options.is_none() {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
+    }
+    options
+}
+
+struct Client {
+    daemon: Daemon,
+    engine_timelines: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Client {
+    fn new(options: Option<LaunchOptions>) -> Client {
+        let dir = tempfile::tempdir().unwrap();
+        let timelines = dir.path().join("timelines");
+        let engine = Wired::new(Driver::new(dir.path()), &timelines)
+            .unwrap()
+            .with_browser(options);
+        Client {
+            daemon: Daemon::new(engine),
+            engine_timelines: timelines,
+            _dir: dir,
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        params: Value,
+    ) -> Result<Value, plumb_protocol::protocol::Error> {
+        tokio::time::timeout(Duration::from_secs(60), self.daemon.call(method, params))
+            .await
+            .expect("timed out")
+    }
+
+    async fn ok(&self, method: Method, params: Value) -> Value {
+        self.call(method, params.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
+    }
+
+    fn run(&self, run: &str) -> plumb_protocol::timeline::Run {
+        plumb_timeline::Store::open(self.engine_timelines.clone())
+            .unwrap()
+            .run_info(run)
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_session_opens_the_app_acts_on_it_and_checks_what_happened() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+
+    let opened = c
+        .ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    assert!(opened["version"].as_u64().unwrap() >= 1, "{opened}");
+
+    let tree = c.ok(Method::TreeGet, json!({"session": s})).await;
+    assert!(tree.to_string().contains(r#""name":"Add""#), "{tree}");
+
+    let tapped = c
+        .ok(
+            Method::ActPerform,
+            json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Add"}}),
+        )
+        .await;
+    assert_eq!(tapped["outcome"], "pass", "{tapped}");
+
+    // The action settled after the page's timer, so the paragraph is there.
+    let seen = c
+        .ok(
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "text", "name": "Added"}, "expect": {"visible": true}}),
+        )
+        .await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+
+    let once = c
+        .ok(
+            Method::AssertHistory,
+            json!({"session": s, "predicate": "once", "subject": {"stream": "action", "locator": {"role": "button", "name": "Add"}}}),
+        )
+        .await;
+    assert_eq!(once["outcome"], "pass", "{once}");
+
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let record = c.run(run);
+    assert_eq!(record.outcome, RunOutcome::Pass);
+    let events = c.ok(Method::TimelineQuery, json!({"run": run})).await;
+    let streams: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["stream"].as_str().unwrap())
+        .collect();
+    for want in [Stream::Tree, Stream::Action] {
+        let name = serde_json::to_value(want).unwrap();
+        assert!(
+            streams.contains(&name.as_str().unwrap()),
+            "no {name} event in {streams:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_check_makes_the_session_run_fail() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let seen = c
+        .ok(
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "button", "name": "Add"}, "expect": {"enabled": false}}),
+        )
+        .await;
+    assert_eq!(seen["outcome"], "fail", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.run(run).outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn without_a_browser_a_session_is_a_tool_error_that_says_what_is_missing() {
+    let c = Client::new(None);
+    let err = c.call(Method::SessionNew, json!({})).await.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::ToolError, "{err:?}");
+    assert!(
+        err.message.contains("PLUMB_CHROMEDRIVER"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn opening_a_second_page_waits_for_that_page_not_the_last_one() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let s = new["session"].as_str().unwrap();
+    // The first page keeps doing small bits of work after it settles, so
+    // its busy and idle signals are still arriving when the second opens.
+    let restless = r#"<p>First</p><script>
+      let n = 0;
+      const tick = () => { if (++n < 20) setTimeout(tick, 10); };
+      addEventListener("load", () => setTimeout(tick, 10));
+    </script>"#;
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(restless)}))
+        .await;
+    let late = r#"<p>Second</p><script>
+      setTimeout(() => document.body.append(Object.assign(document.createElement("p"), {textContent: "Ready"})), 300);
+    </script>"#;
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(late)}))
+        .await;
+    let ready = c
+        .ok(
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "text", "name": "Ready"}, "expect": {"visible": true}}),
+        )
+        .await;
+    assert_eq!(ready["outcome"], "pass", "{ready}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn a_bad_request_is_the_callers_mistake_and_does_not_fail_the_run() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let err = c
+        .call(
+            Method::ActPerform,
+            json!({"session": s, "intent": "type", "locator": {"role": "button", "name": "Add"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{err:?}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.run(run).outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_session_that_could_not_start_leaves_no_run_behind() {
+    let c = Client::new(None);
+    c.call(Method::SessionNew, json!({})).await.unwrap_err();
+    let runs = plumb_timeline::Store::open(c.engine_timelines.clone())
+        .unwrap()
+        .runs()
+        .unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
+}

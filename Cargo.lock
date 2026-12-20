@@ -848,9 +848,12 @@ name = "plumb-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "plumb-act",
+ "plumb-browser",
  "plumb-build",
  "plumb-daemon",
  "plumb-protocol",
+ "plumb-semantic",
  "plumb-timeline",
  "serde_json",
  "tempfile",

@@ -11,7 +11,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p .",
+    "build": "tsc -p . && node scripts/write-page.ts",
     "typecheck": "tsc -p tsconfig.check.json",
     "test": "node --test \"test/**/*.test.ts\"",
     "serve": "node dist/server.js --timelines ../testdata/timelines"
