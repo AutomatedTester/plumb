@@ -33,3 +33,33 @@ fn mock_server_reports_the_address_it_listens_on() {
         "got {line:?}"
     );
 }
+
+#[test]
+fn tapes_check_with_no_tapes_says_so_and_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("plumb.toml"), "").unwrap();
+    let out = plumb()
+        .args(["tapes", "check"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "no tapes to check\n");
+}
+
+#[test]
+fn tapes_check_reports_a_file_that_is_not_a_tape_as_a_tool_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("plumb.toml"), "").unwrap();
+    let tapes = dir.path().join("e2e/tapes");
+    std::fs::create_dir_all(&tapes).unwrap();
+    std::fs::write(tapes.join("t.json"), "{\"version\": 1}").unwrap();
+    let out = plumb()
+        .args(["tapes", "check"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("e2e/tapes/t.json"), "{err}");
+}

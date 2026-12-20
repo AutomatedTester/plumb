@@ -5,6 +5,7 @@
 //! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
 
 mod client;
+mod tapes;
 mod watch;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
@@ -106,11 +107,28 @@ enum Command {
         #[command(flatten)]
         daemon: DaemonArg,
     },
+    /// Work with the tapes that answer tests' requests in a gated world.
+    Tapes {
+        #[command(subcommand)]
+        action: TapesCommand,
+    },
     /// Serve canned, schema-valid protocol replies for building clients.
     MockServer {
         /// Address to listen on. Port 0 picks a free port.
         #[arg(long, default_value = "127.0.0.1:7777")]
         listen: SocketAddr,
+    },
+}
+
+#[derive(Subcommand)]
+enum TapesCommand {
+    /// Replay each tape's requests against the real source, in the browser
+    /// PLUMB_BROWSER names, and report responses whose shape drifted.
+    /// Exits 1 on drift.
+    Check {
+        /// Tape files, or directories to search for tapes/ directories.
+        /// Default: the whole repository.
+        paths: Vec<std::path::PathBuf>,
     },
 }
 
@@ -246,6 +264,9 @@ async fn main() -> ExitCode {
             },
             Err(code) => code,
         },
+        Command::Tapes {
+            action: TapesCommand::Check { paths },
+        } => tapes::check(&here_root(), paths).await,
         Command::MockServer { listen } => {
             serve(
                 listen,
