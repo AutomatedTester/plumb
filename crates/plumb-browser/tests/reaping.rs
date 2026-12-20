@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 fn idle_after(seconds: f64) -> EndpointConfig {
     EndpointConfig {
-        idle_timeout: Duration::from_secs_f64(seconds),
+        idle_timeout: Some(Duration::from_secs_f64(seconds)),
     }
 }
 
@@ -34,7 +34,10 @@ async fn new_session(addr: std::net::SocketAddr, bidi: bool) -> (String, Value) 
 #[test]
 fn the_default_idle_timeout_is_five_minutes() {
     assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_secs(300));
-    assert_eq!(EndpointConfig::default().idle_timeout, DEFAULT_IDLE_TIMEOUT);
+    assert_eq!(
+        EndpointConfig::default().idle_timeout,
+        Some(DEFAULT_IDLE_TIMEOUT)
+    );
 }
 
 #[tokio::test]
@@ -79,7 +82,7 @@ async fn a_session_whose_client_keeps_talking_is_not_reaped() {
 
 #[tokio::test]
 async fn an_open_bidi_socket_keeps_its_session_until_it_closes() {
-    let Some((endpoint, _)) = endpoint_with(idle_after(1.0)).await else {
+    let Some((endpoint, _)) = endpoint_with(idle_after(3.0)).await else {
         return;
     };
     let addr = endpoint.local_addr();
@@ -92,7 +95,7 @@ async fn an_open_bidi_socket_keeps_its_session_until_it_closes() {
         .await
         .unwrap();
     // A quiet socket is still a client that is there.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     socket
         .send(Message::Text(
             json!({"id": 1, "method": "session.status", "params": {}})

@@ -82,7 +82,7 @@ pub(crate) struct Classic {
     addr: SocketAddr,
     ends: Ends,
     http: Client<HttpConnector, Body>,
-    idle_timeout: Duration,
+    idle_timeout: Option<Duration>,
 }
 
 /// What ending a session needs, shared with the task that notices Chrome
@@ -113,24 +113,20 @@ impl Ends {
     /// means the session has ended. Checked under the table's lock, which
     /// [`Classic::session`] marks a session busy under, so no command can
     /// start on a session that is being taken.
-    fn take_if_idle(
-        &self,
-        id: &str,
-        timeout: Duration,
-    ) -> Option<Result<(Arc<Session>, Duration), Duration>> {
+    fn take_if_idle(&self, id: &str, timeout: Duration) -> Option<Idle> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions.get(id)?;
         let activity = session.activity.lock().unwrap_or_else(|e| e.into_inner());
         if activity.open > 0 {
-            return Some(Err(timeout));
+            return Some(Idle::InUse(Arc::clone(session)));
         }
         let idle = activity.last.elapsed();
         if idle < timeout {
-            return Some(Err(timeout - idle));
+            return Some(Idle::For(timeout - idle));
         }
         drop(activity);
         let session = sessions.remove(id)?;
-        Some(Ok((session, idle)))
+        Some(Idle::Taken(session, idle))
     }
 
     /// Finishes a session's recording and stops its chromedriver.
@@ -150,6 +146,16 @@ impl Ends {
 /// The largest request body Plumb accepts.
 const MAX_BODY: usize = 64 << 20;
 
+/// What the reaper finds when it looks at a session.
+enum Idle {
+    /// A command or socket is using it: wait until they end.
+    InUse(Arc<Session>),
+    /// Not idle for long enough yet: look again after this long.
+    For(Duration),
+    /// Idle for this long, and taken out of the table.
+    Taken(Arc<Session>, Duration),
+}
+
 /// When a session was last used, and how many commands and BiDi sockets
 /// are using it now.
 struct Activity {
@@ -158,7 +164,7 @@ struct Activity {
 }
 
 /// Marks a session in use until dropped.
-struct Busy(Arc<Session>);
+pub(crate) struct Busy(Arc<Session>);
 
 impl Busy {
     fn new(session: Arc<Session>) -> Self {
@@ -176,6 +182,10 @@ impl Drop for Busy {
         let mut activity = self.0.activity.lock().unwrap_or_else(|e| e.into_inner());
         activity.open -= 1;
         activity.last = Instant::now();
+        if activity.open == 0 {
+            // Stores a permit if the reaper is not waiting yet.
+            self.0.unused.notify_one();
+        }
     }
 }
 
@@ -183,6 +193,8 @@ impl Drop for Busy {
 struct Session {
     port: u16,
     activity: Mutex<Activity>,
+    /// Signalled when the last command or socket using the session ends.
+    unused: tokio::sync::Notify,
     recorder: Arc<Recorder>,
     next_id: AtomicU64,
     /// Plumb's own BiDi connection, for recording.
@@ -223,7 +235,7 @@ impl Classic {
         timelines: Timelines,
         addr: SocketAddr,
         finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
-        idle_timeout: Duration,
+        idle_timeout: Option<Duration>,
     ) -> Self {
         Self {
             options,
@@ -238,17 +250,9 @@ impl Classic {
         }
     }
 
-    /// Whether a classic session with this id exists.
-    pub(crate) fn has_session(&self, id: &str) -> bool {
-        self.ends
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(id)
-    }
-
-    /// A session, marked busy until the guard drops.
-    fn session(&self, id: &str) -> Option<Busy> {
+    /// A session, marked busy until the guard drops, so it cannot be
+    /// reaped while it is in use. `None` if there is no such session.
+    pub(crate) fn claim(&self, id: &str) -> Option<Busy> {
         self.ends
             .sessions
             .lock()
@@ -272,6 +276,8 @@ impl Classic {
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
             .map(str::to_owned);
+        // Claimed before the body is read, so a slow upload is not idle.
+        let claimed = session_id(&path).map(|id| (id.to_owned(), self.claim(id)));
         let body = match http_body_util::Limited::new(request.into_body(), MAX_BODY)
             .collect()
             .await
@@ -292,25 +298,22 @@ impl Classic {
                     &e.to_string(),
                 ),
             },
-            _ if session_id(&path).is_none() => error(
-                StatusCode::NOT_FOUND,
-                "unknown command",
-                &format!("{method} {path} is not a WebDriver command"),
-            ),
-            _ => {
-                match session_id(&path).and_then(|id| self.session(id).map(|s| (id.to_owned(), s)))
-                {
-                    Some((id, busy)) => {
-                        self.command(&id, &busy.0, method, &path, &target, body)
-                            .await
-                    }
-                    None => error(
-                        StatusCode::NOT_FOUND,
-                        "invalid session id",
-                        "no such session",
-                    ),
+            _ => match claimed {
+                None => error(
+                    StatusCode::NOT_FOUND,
+                    "unknown command",
+                    &format!("{method} {path} is not a WebDriver command"),
+                ),
+                Some((id, Some(busy))) => {
+                    self.command(&id, &busy.0, method, &path, &target, body)
+                        .await
                 }
-            }
+                Some((_, None)) => error(
+                    StatusCode::NOT_FOUND,
+                    "invalid session id",
+                    "no such session",
+                ),
+            },
         }
     }
 
@@ -420,6 +423,7 @@ impl Classic {
                         last: Instant::now(),
                         open: 0,
                     }),
+                    unused: tokio::sync::Notify::new(),
                     recorder,
                     next_id: AtomicU64::new(1),
                     _bidi: Arc::clone(&bidi),
@@ -437,12 +441,9 @@ impl Classic {
         });
         // A client that just stops talking loses its session once it has
         // been idle for the timeout.
-        tokio::spawn(reap(
-            self.ends.clone(),
-            self.http.clone(),
-            id,
-            self.idle_timeout,
-        ));
+        if let Some(timeout) = self.idle_timeout {
+            tokio::spawn(reap(self.ends.clone(), self.http.clone(), id, timeout));
+        }
         Ok(json_response(StatusCode::OK, value))
     }
 
@@ -522,10 +523,9 @@ impl Classic {
 
     /// Passes a client's BiDi socket for a classic session through to
     /// chromedriver, recording commands and replies.
-    pub(crate) async fn bidi(&self, id: &str, client: Socket) {
-        let Some(busy) = self.session(id) else {
-            return;
-        };
+    /// The socket was claimed before the upgrade, so the session cannot
+    /// be reaped between the upgrade and this call.
+    pub(crate) async fn bidi(&self, busy: Busy, id: &str, client: Socket) {
         let session = Arc::clone(&busy.0);
         let url = format!("ws://127.0.0.1:{}/session/{id}", session.port);
         let Ok((upstream, _)) = tokio_tungstenite::connect_async(&url).await else {
@@ -633,8 +633,10 @@ async fn reap(ends: Ends, http: Client<HttpConnector, Body>, id: String, timeout
     let (session, idle) = loop {
         match ends.take_if_idle(&id, timeout) {
             None => return,
-            Some(Ok(taken)) => break taken,
-            Some(Err(wait)) => tokio::time::sleep(wait).await,
+            Some(Idle::Taken(session, idle)) => break (session, idle),
+            Some(Idle::For(wait)) => tokio::time::sleep(wait).await,
+            // Every user holds a `Busy`, whose drop wakes this.
+            Some(Idle::InUse(session)) => session.unused.notified().await,
         }
     };
     session.recorder.set_cause(None).await;
