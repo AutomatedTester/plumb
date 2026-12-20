@@ -628,6 +628,12 @@ pub(crate) fn remove_profile(profile: tempfile::TempDir) {
     let deadline = std::time::Instant::now() + BROWSER_EXIT;
     loop {
         match std::fs::remove_dir_all(&path) {
+            // A process caught mid-exec (its command line briefly empty)
+            // can be missed by the scan and write the profile back; look
+            // again, and remove again if anything still names it.
+            Ok(()) if still_named(&path) && std::time::Instant::now() < deadline => {
+                end_processes_naming(&path);
+            }
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) if std::time::Instant::now() >= deadline => {
@@ -651,16 +657,28 @@ fn end_processes_naming(path: &Path) {
     if users.is_empty() {
         return;
     }
-    signal_all(&users, "TERM");
+    signal_all(path, &users, "TERM");
     if wait_for(|| processes_naming(path).is_empty(), BROWSER_EXIT) {
         return;
     }
-    signal_all(&processes_naming(path), "KILL");
-    wait_for(|| processes_naming(path).is_empty(), BROWSER_EXIT);
+    signal_all(path, &processes_naming(path), "KILL");
+    // A killed process is gone in moments.
+    wait_for(|| processes_naming(path).is_empty(), Duration::from_secs(1));
 }
 
 #[cfg(not(target_os = "linux"))]
 fn end_processes_naming(_path: &Path) {}
+
+/// Whether a running process still names `path`, or `path` is back.
+#[cfg(target_os = "linux")]
+fn still_named(path: &Path) -> bool {
+    path.exists() || !processes_naming(path).is_empty()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn still_named(_path: &Path) -> bool {
+    false
+}
 
 /// The running processes, other than this one, whose command line names
 /// `path`.
@@ -674,22 +692,33 @@ fn processes_naming(path: &Path) -> Vec<u32> {
     entries
         .flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|&pid| pid != me && is_alive(pid))
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|cmdline| cmdline.windows(wanted.len()).any(|w| w == wanted))
-        })
+        .filter(|&pid| pid != me && names(pid, wanted) && is_alive(pid))
         .collect()
 }
 
+/// Whether a process's command line holds `wanted`.
 #[cfg(target_os = "linux")]
-fn signal_all(pids: &[u32], name: &str) {
+fn names(pid: u32, wanted: &[u8]) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmdline| cmdline.windows(wanted.len()).any(|w| w == wanted))
+}
+
+/// Signals the processes in `pids` that still name `path`, checked just
+/// before, so a pid that exited and was reused is left alone.
+#[cfg(target_os = "linux")]
+fn signal_all(path: &Path, pids: &[u32], name: &str) {
+    let wanted = path.as_os_str().as_encoded_bytes();
+    let pids: Vec<String> = pids
+        .iter()
+        .filter(|&&pid| names(pid, wanted))
+        .map(u32::to_string)
+        .collect();
     if pids.is_empty() {
         return;
     }
     let _ = std::process::Command::new("kill")
         .arg(format!("-{name}"))
-        .args(pids.iter().map(u32::to_string))
+        .args(pids)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -1082,6 +1111,7 @@ pub fn remote_value_to_json(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// A browser's helper processes can outlive it and keep writing into
     /// its profile, putting back what a removal took away. Removing the
@@ -1103,7 +1133,12 @@ mod tests {
             .arg(&path)
             .spawn()
             .unwrap();
+        let started = std::time::Instant::now();
         while !path.join("Default/x").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the writer never wrote"
+            );
             std::thread::yield_now();
         }
         remove_profile(profile);
@@ -1116,7 +1151,6 @@ mod tests {
         }
         assert!(!path.exists(), "{}", path.display());
     }
-    use serde_json::json;
 
     fn options() -> LaunchOptions {
         LaunchOptions {
