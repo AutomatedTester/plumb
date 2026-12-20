@@ -1012,6 +1012,40 @@ pub fn remote_value_to_json(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser's helper processes can outlive it and keep writing into
+    /// its profile, putting back what a removal took away. Removing the
+    /// profile must stop every process that still names it first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_a_profile_stops_the_processes_still_writing_to_it() {
+        let profile = tempfile::Builder::new()
+            .prefix("plumb-test-profile-")
+            .tempdir()
+            .unwrap();
+        let path = profile.path().to_owned();
+        // Like Chrome's helpers, it names the profile on its command line.
+        let mut writer = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "while :; do mkdir -p \"$0/Default\"; touch \"$0/Default/x\"; done",
+            ])
+            .arg(&path)
+            .spawn()
+            .unwrap();
+        while !path.join("Default/x").exists() {
+            std::thread::yield_now();
+        }
+        remove_profile(profile);
+        let stopped = writer.try_wait().unwrap();
+        if stopped.is_none() {
+            let _ = writer.kill();
+            let _ = writer.wait();
+            let _ = std::fs::remove_dir_all(&path);
+            panic!("the process writing to the profile still runs");
+        }
+        assert!(!path.exists(), "{}", path.display());
+    }
     use serde_json::json;
 
     fn options() -> LaunchOptions {
