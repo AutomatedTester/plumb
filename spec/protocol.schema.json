@@ -380,7 +380,24 @@
     "SessionNewResult": {
       "type": "object",
       "required": ["session"],
-      "properties": { "session": { "type": "string" }, "run": { "type": "string" } },
+      "properties": {
+        "session": { "type": "string" },
+        "run": { "type": "string" },
+        "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
+      },
+      "additionalProperties": false
+    },
+    "SessionSnapshot": {
+      "description": "The snapshot the session's test starts from, when its world names one (world.schema.json snapshot, after the test's overrides): its key, its id, and whether the session was restored from it before session.new answered. restored is false when nothing has saved that id yet: the client then builds the state with the setup function in this session, saves it with snapshot.save and this key, and starts a new session for the test, which is restored from it.",
+      "type": "object",
+      "required": ["name", "setup", "inputs", "id", "restored"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "id": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "restored": { "type": "boolean" }
+      },
       "additionalProperties": false
     },
     "SessionRef": {
