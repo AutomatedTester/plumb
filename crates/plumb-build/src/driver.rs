@@ -224,7 +224,19 @@ impl Driver {
         // share one build and one pool of workers across them does.
         let mut tested = Vec::new();
         for (adapter, nodes) in runs {
-            let members: Vec<&[String]> = nodes.iter().map(|(_, n)| n.members.as_slice()).collect();
+            // A world node can share a cycle with a target; only the
+            // adapter's own targets go to it.
+            let owned: Vec<Vec<String>> = nodes
+                .iter()
+                .map(|(_, n)| {
+                    n.members
+                        .iter()
+                        .filter(|m| owner.get(m.as_str()) == Some(&adapter))
+                        .cloned()
+                        .collect()
+                })
+                .collect();
+            let members: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
             let mut found = self.adapters[adapter].test_nodes(&members).into_iter();
             for (slot, node) in nodes {
                 let found = found.next().unwrap_or_else(|| {

@@ -5,7 +5,10 @@
 //!   inputs are the setup module and every module it imports by relative
 //!   path, and it depends on the packages it imports by name. Its hash is
 //!   the setup hash that [`snapshot_inputs`] folds into the snapshot's key,
-//!   so a changed setup function gives a new snapshot id.
+//!   so a changed setup function gives a new snapshot id. An imported
+//!   workspace package counts as a whole, through its own node: a change
+//!   anywhere in it (or in the Node version the npm adapter stamps) gives
+//!   new snapshot ids, which is safe but not minimal.
 //! - `world:fixture:<name>` stands for a fixture whose response is a file.
 //! - `world:table` stands for the `[world]` table itself, so a changed
 //!   device, clock, seed or inline fixture changes it.
@@ -65,13 +68,18 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
     let mut out = Vec::new();
     for (name, decl) in &snapshots {
         let module = setup_module(&decl.setup);
-        let entry = root.join(module);
+        let entry = normalize(&root.join(module));
+        if !entry.starts_with(normalize(root)) {
+            return Err(internal(format!(
+                "plumb.toml: the setup module of snapshot {name}, {module}, is outside the repository"
+            )));
+        }
         if !entry.is_file() {
             return Err(internal(format!(
                 "plumb.toml: the setup module of snapshot {name}, {module}, does not exist"
             )));
         }
-        let (inputs, packages) = closure(&entry);
+        let (inputs, packages) = closure(&normalize(root), &entry);
         out.push(Target {
             id: format!("{SNAPSHOT}{name}"),
             kind: TargetKind::Library,
@@ -185,9 +193,11 @@ pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
     }
 }
 
-/// Every file a module reaches through relative imports, itself included,
-/// sorted, and the packages they import by name.
-fn closure(entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
+/// Every file under `root` a module reaches through relative imports,
+/// itself included, sorted, and the packages they import by name. Files
+/// outside the repository are left out, so no hash depends on where it is
+/// checked out.
+fn closure(root: &Path, entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
     let mut seen = BTreeSet::new();
     let mut packages = BTreeSet::new();
     let mut todo = vec![normalize(entry)];
@@ -204,7 +214,7 @@ fn closure(entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
             if let Some(name) = package_of(&spec) {
                 packages.insert(name.to_string());
             } else if spec.starts_with('.') {
-                if let Some(found) = resolve(&dir.join(&spec)) {
+                if let Some(found) = resolve(&dir.join(&spec)).filter(|f| f.starts_with(root)) {
                     todo.push(found);
                 }
             }

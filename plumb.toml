@@ -62,10 +62,9 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 #
 # The build graph hashes each snapshot's setup module and what it imports,
 # each fixture file and the table itself. A target whose tests run in the
-# world says so, and then reruns when any of those it can use changes:
-#
-# [build.targets."npm:@plumb/e2e"]
-# world = true
+# world says so with `world = true` in its [build.targets."…"] entry above
+# (such as npm:@plumb/e2e's), and then reruns when any of those it can use
+# changes.
 #
 # [[world.overrides]]
 # tests = "npm:@plumb/e2e::network log*"
