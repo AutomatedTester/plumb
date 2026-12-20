@@ -57,6 +57,11 @@ pub trait BuildAdapter: Send + Sync {
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
     /// Runs the named test targets.
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+    /// Runs the project's static checks (formatting, lints, type checks)
+    /// over the whole project, one item per check. None by default.
+    fn check(&self) -> ToolResult<Vec<RunItem>> {
+        Ok(Vec::new())
+    }
 }
 
 /// The stub every caller uses until W6 lands.

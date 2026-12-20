@@ -79,7 +79,7 @@ impl Client {
 }
 
 #[tokio::test]
-async fn a_bidi_client_drives_chrome_through_plumb_and_the_session_is_recorded() {
+async fn a_bidi_client_drives_the_browser_through_plumb_and_the_session_is_recorded() {
     let Some((endpoint, timeline)) = endpoint().await else {
         return;
     };
@@ -89,7 +89,11 @@ async fn a_bidi_client_drives_chrome_through_plumb_and_the_session_is_recorded()
         .call("session.new", json!({"capabilities": {}}))
         .await;
     assert_eq!(new["type"], "success", "{new}");
-    assert_eq!(new["result"]["capabilities"]["browserName"], "chrome");
+    let configured = support::options().unwrap().browser;
+    assert_eq!(
+        new["result"]["capabilities"]["browserName"],
+        configured.name()
+    );
 
     let tree = client
         .call("browsingContext.getTree", json!({"maxDepth": 0}))
@@ -302,7 +306,7 @@ async fn unsubscribing_the_client_does_not_stop_the_recording() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_client_that_leaves_without_ending_its_session_does_not_leave_chrome_running() {
+async fn a_client_that_leaves_without_ending_its_session_does_not_leave_the_browser_running() {
     let Some((endpoint, _)) = endpoint().await else {
         return;
     };
@@ -310,9 +314,11 @@ async fn a_client_that_leaves_without_ending_its_session_does_not_leave_chrome_r
     let new = client
         .call("session.new", json!({"capabilities": {}}))
         .await;
-    let pid = new["result"]["capabilities"]["goog:processID"]
+    let caps = &new["result"]["capabilities"];
+    let pid = caps["goog:processID"]
         .as_u64()
-        .expect("chromedriver reports Chrome's pid");
+        .or_else(|| caps["moz:processID"].as_u64())
+        .expect("the session reports the browser's pid");
     let tree = client.call("browsingContext.getTree", json!({})).await;
     let context = tree["result"]["contexts"][0]["context"].clone();
     // A command that never finishes is still in flight when the client goes.

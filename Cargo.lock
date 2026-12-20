@@ -812,6 +812,7 @@ dependencies = [
  "plumb-protocol",
  "plumb-timeline",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite",

@@ -5,7 +5,7 @@
 //! 2. A rerun with no changes skips 100% of tests, naming the hash.
 //! 3. Editing `core` reruns `core` and its dependent `app` only.
 //! 4. Editing `app` reruns `app` only.
-//! 5. `ci` runs everything regardless.
+//! 5. `ci` runs everything regardless, and every static check.
 
 use std::fs;
 use std::path::Path;
@@ -37,7 +37,7 @@ fn repo() -> tempfile::TempDir {
     write(
         r,
         "core/src/lib.rs",
-        "pub fn two() -> u32 { 2 }\n#[cfg(test)]\nmod tests {\n#[test]\nfn two() { assert_eq!(super::two(), 2); }\n}\n",
+        "pub fn two() -> u32 {\n    2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn two() {\n        assert_eq!(super::two(), 2);\n    }\n}\n",
     );
     write(
         r,
@@ -47,7 +47,7 @@ fn repo() -> tempfile::TempDir {
     write(
         r,
         "app/src/main.rs",
-        "fn main() { println!(\"{}\", core::two()); }\n#[cfg(test)]\nmod tests {\n#[test]\nfn uses_core() { assert_eq!(core::two(), 2); }\n}\n",
+        "fn main() {\n    println!(\"{}\", core::two());\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_core() {\n        assert_eq!(core::two(), 2);\n    }\n}\n",
     );
     write(
         r,
@@ -110,7 +110,7 @@ fn skips_unchanged_tests_and_reruns_dependents_of_an_edit() {
     write(
         t.path(),
         "core/src/lib.rs",
-        "pub fn two() -> u32 { 1 + 1 }\n#[cfg(test)]\nmod tests {\n#[test]\nfn two() { assert_eq!(super::two(), 2); }\n}\n",
+        "pub fn two() -> u32 {\n    1 + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn two() {\n        assert_eq!(super::two(), 2);\n    }\n}\n",
     );
     let third = d.test(&affected()).unwrap();
     assert_eq!(ran(&third.items), ["core", "app"]);
@@ -118,7 +118,7 @@ fn skips_unchanged_tests_and_reruns_dependents_of_an_edit() {
     write(
         t.path(),
         "app/src/main.rs",
-        "fn main() { println!(\"{}!\", core::two()); }\n#[cfg(test)]\nmod tests {\n#[test]\nfn uses_core() { assert_eq!(core::two(), 2); }\n}\n",
+        "fn main() {\n    println!(\"{}!\", core::two());\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_core() {\n        assert_eq!(core::two(), 2);\n    }\n}\n",
     );
     let fourth = d.test(&affected()).unwrap();
     assert_eq!(ran(&fourth.items), ["app"]);
@@ -129,5 +129,19 @@ fn skips_unchanged_tests_and_reruns_dependents_of_an_edit() {
     assert!(
         tests.iter().all(|i| i.outcome == ItemOutcome::Pass),
         "{ci:?}"
+    );
+    let checks: Vec<_> = ci
+        .items
+        .iter()
+        .filter(|i| i.name.starts_with("check: "))
+        .map(|i| (i.name.as_str(), i.outcome))
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            ("check: cargo fmt", ItemOutcome::Pass),
+            ("check: cargo clippy", ItemOutcome::Pass),
+            ("check: cargo doctest", ItemOutcome::Pass),
+        ]
     );
 }
