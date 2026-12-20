@@ -19,7 +19,7 @@
 //! disk is the engine's job.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -198,9 +198,14 @@ impl Interceptor {
             }
             params
         };
-        let mut wanted = vec!["network.beforeRequestSent"];
+        // Responses too, in replay as well: a redirect hop the browser never
+        // announced shows up only as its response (see `Task::unseen`).
+        let wanted = vec![
+            "network.beforeRequestSent",
+            "network.responseCompleted",
+            "network.fetchError",
+        ];
         if options.mode == Mode::Record {
-            wanted.extend(["network.responseCompleted", "network.fetchError"]);
             let collector = bidi
                 .command(
                     "network.addDataCollector",
@@ -236,6 +241,7 @@ impl Interceptor {
             collector: me.collector.clone(),
             fixtures: Fixtures { root: options.root },
             bodies: JoinSet::new(),
+            seen: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
         };
@@ -401,12 +407,14 @@ fn is_browser_favicon(params: &Value) -> bool {
 /// intercept held: it reached the real network ungated.
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
-    let network = ["http://", "https://", "ws://", "wss://"]
+    on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// Whether a request for `url` goes to the network, where the gate applies.
+fn on_the_network(url: &str) -> bool {
+    ["http://", "https://", "ws://", "wss://"]
         .iter()
-        .any(|scheme| {
-            url.len() >= scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme)
-        });
-    network && params["isBlocked"].as_bool() != Some(true)
+        .any(|scheme| url.len() >= scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme))
 }
 
 /// `network.provideResponse` params.
@@ -475,6 +483,17 @@ fn from_tape(request: &str, entry: &TapeEntry) -> Value {
         _ => ("string", b),
     });
     provide(request, r.status, &headers, body)
+}
+
+/// The request headers a recorded tape keeps: only what shapes the
+/// answer, so cookies and the like stay out.
+fn recorded_request_headers(headers: &Value) -> Option<TapeHeaders> {
+    tape_headers(headers)
+        .map(|mut h| {
+            h.retain(|k, _| k == "content-type" || k == "accept");
+            h
+        })
+        .filter(|h| !h.is_empty())
 }
 
 /// BiDi headers (`[{name, value: {type, value}}]`) as tape headers.
@@ -548,6 +567,9 @@ struct Task {
     bodies: JoinSet<()>,
     tape: Option<Tape>,
     tape_path: Option<String>,
+    /// Every request and redirect hop the browser announced with
+    /// `network.beforeRequestSent`, ours or not.
+    seen: HashSet<(String, u64)>,
 }
 
 impl Task {
@@ -606,6 +628,13 @@ impl Task {
     }
 
     async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
+        self.seen.insert((
+            params["request"]["request"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            params["redirectCount"].as_u64().unwrap_or(0),
+        ));
         if escaped(params) {
             let request = &params["request"];
             lock(&self.state).tool_errors.push(format!(
@@ -672,11 +701,7 @@ impl Task {
                 let mut state = lock(&self.state);
                 let slot = state.slots.len();
                 state.slots.push(None);
-                let headers = tape_headers(&request["headers"]).map(|mut h| {
-                    // Only what shapes the answer; cookies and the like stay out.
-                    h.retain(|k, _| k == "content-type" || k == "accept");
-                    h
-                });
+                let headers = recorded_request_headers(&request["headers"]);
                 state.waiting.insert(
                     (id.clone(), redirect_count),
                     (
@@ -684,7 +709,7 @@ impl Task {
                         TapeRequest {
                             method: method.clone(),
                             url: url.clone(),
-                            headers: headers.filter(|h| !h.is_empty()),
+                            headers,
                             body: None,
                             encoding: None,
                         },
@@ -746,10 +771,10 @@ impl Task {
     async fn completed(&mut self, params: &Value) -> ToolResult<()> {
         let id = params["request"]["request"].as_str().unwrap_or_default();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
-        let Some((slot, request)) = lock(&self.state)
+        let waiting = lock(&self.state)
             .waiting
-            .remove(&(id.to_owned(), redirect_count))
-        else {
+            .remove(&(id.to_owned(), redirect_count));
+        let Some((slot, request)) = waiting.or_else(|| self.unseen(params)) else {
             return Ok(());
         };
         let response = &params["response"];
@@ -796,6 +821,59 @@ impl Task {
             lock(&state).slots[slot] = Some(entry);
         });
         Ok(())
+    }
+
+    /// A response to a request the gate never saw. Chrome sometimes
+    /// follows a redirect without sending `network.beforeRequestSent` for
+    /// the next hop, and without blocking it. If the gate would have sent
+    /// that request to the network and the tape, nothing was lost and the
+    /// exchange is taped (the returned slot); if it would have let it
+    /// through to a pass-through host, nothing is taped; otherwise the
+    /// request escaped the gate, and that is a tool error. The hop's slot
+    /// is taken when its response completes, so on a busy page it can land
+    /// after requests sent later.
+    fn unseen(&mut self, params: &Value) -> Option<(usize, TapeRequest)> {
+        let request = &params["request"];
+        let id = request["request"].as_str().unwrap_or_default();
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let url = request["url"].as_str().unwrap_or_default().to_owned();
+        let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
+        // Only a redirect hop whose previous hop the browser announced: a
+        // request already in flight when the gate started is not ours.
+        let follows_announced =
+            redirect_count > 0 && self.seen.contains(&(id.to_owned(), redirect_count - 1));
+        if !follows_announced
+            || self.seen.contains(&(id.to_owned(), redirect_count))
+            || !on_the_network(&url)
+        {
+            return None;
+        }
+        let mut state = lock(&self.state);
+        // A copy, so asking uses up no tape entry.
+        match self.gate.clone().decide(&method, &url) {
+            // The gate would have sent it to the network as well.
+            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
+            Ok(Decision::Record) => {
+                let slot = state.slots.len();
+                state.slots.push(None);
+                Some((
+                    slot,
+                    TapeRequest {
+                        method,
+                        url,
+                        headers: recorded_request_headers(&request["headers"]),
+                        body: None,
+                        encoding: None,
+                    },
+                ))
+            }
+            _ => {
+                state.tool_errors.push(format!(
+                    "{method} {url} reached the network without passing the gate (a browser gap)"
+                ));
+                None
+            }
+        }
     }
 
     fn failed(&mut self, params: &Value) {
