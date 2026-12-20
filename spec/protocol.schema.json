@@ -388,7 +388,7 @@
       "additionalProperties": false
     },
     "SessionSnapshot": {
-      "description": "The snapshot the session's test starts from, when its world names one (world.schema.json snapshot, after the test's overrides): its key, its id, and whether the session was restored from it before session.new answered. restored is false when nothing has saved that id yet: the client then builds the state with the setup function in this session, saves it with snapshot.save and this key, and starts a new session for the test, which is restored from it.",
+      "description": "The snapshot the session's test starts from, when its world names one (world.schema.json snapshot, after the test's overrides): its key, its id, and whether the session was restored from it before session.new answered. restored is false when nothing has saved that id yet: this session then only builds the snapshot, and its run is not recorded as a run of the test. The client builds the state with the setup function in this session, saves it with snapshot.save and this key, ends this session, and starts a new session for the test, which is restored from it.",
       "type": "object",
       "required": ["name", "setup", "inputs", "id", "restored"],
       "properties": {

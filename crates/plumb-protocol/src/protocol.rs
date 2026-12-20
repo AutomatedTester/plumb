@@ -519,9 +519,11 @@ pub struct SessionNewResult {
 
 /// The snapshot a session's test starts from: its key, its id, and whether
 /// the session was restored from it before `session.new` answered. When
-/// `restored` is false nothing has saved that id yet: the client builds the
-/// state with the setup function in this session, saves it with
-/// `snapshot.save` and this key, and starts a new session for the test.
+/// `restored` is false nothing has saved that id yet, and this session only
+/// builds it (its run is not recorded as a run of the test): the client
+/// builds the state with the setup function in this session, saves it with
+/// `snapshot.save` and this key, ends this session, and starts a new
+/// session for the test, which is restored from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSnapshot {
@@ -1053,4 +1055,22 @@ pub struct FrameRef {
     pub run: String,
     pub seq: u64,
     pub blob: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_snapshot_carries_its_keys_id_and_gives_the_key_back() {
+        let key = SnapshotKey {
+            name: "two-runs-one-failed".into(),
+            setup: "e2e/snapshots/runs.ts#twoRunsOneFailed".into(),
+            inputs: format!("sha256:{}", "ab".repeat(32)),
+        };
+        let snapshot = SessionSnapshot::new(&key, true);
+        assert_eq!(snapshot.id, key.id());
+        assert!(snapshot.restored);
+        assert_eq!(snapshot.key(), key);
+    }
 }

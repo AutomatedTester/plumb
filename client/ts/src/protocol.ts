@@ -313,9 +313,11 @@ export interface SnapshotKey {
 /**
  * The snapshot a session's test starts from: its key, its id, and whether
  * the session was restored from it before session.new answered. When
- * restored is false nothing has saved that id yet: build the state with the
- * setup function in this session, save it with snapshot.save and this key,
- * and start a new session for the test.
+ * restored is false nothing has saved that id yet, and this session only
+ * builds it (its run is not recorded as a run of the test): build the state
+ * with the setup function in this session, save it with snapshot.save and
+ * this key, end this session, and start a new session for the test, which
+ * is restored from it.
  */
 export interface SessionSnapshot extends SnapshotKey {
   id: string;
