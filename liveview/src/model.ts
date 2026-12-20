@@ -111,7 +111,9 @@ export function treeAt(events: readonly TimelineEvent[], seq: number): Tree | un
     if (event.stream !== "tree") continue;
     if ("root" in event.body) {
       tree = { version: event.body["version"] as number, root: structuredClone(event.body["root"] as SemanticNode) };
-    } else if (tree) {
+    } else if (tree && "diff" in event.body) {
+      // A tree body stored as a blob reference cannot be replayed here; it is
+      // skipped, and the next snapshot brings the tree back.
       tree = applyDiff(tree, event.body["diff"] as TreeDiff);
     }
   }
@@ -171,6 +173,9 @@ function countOps(diff: TreeDiff): string {
 /** One line describing an event, for the event list. */
 export function summary(event: TimelineEvent): string {
   const b = event.body;
+  if (typeof b["blob"] === "string") {
+    return `${event.stream === "frame" ? "frame" : "stored body"} ${String(b["media_type"] ?? "")}`.trim();
+  }
   switch (event.stream) {
     case "action":
       return summarizeAction(b);

@@ -7,8 +7,8 @@
   "scripts": {
     "build": "true",
     "typecheck": "tsc -p tsconfig.json",
-    "lint": "node src/lint.ts suite",
-    "test": "node src/lint.ts suite && node --test \"test/**/*.test.ts\" \"suite/**/*.e2e.ts\" && PLUMB_E2E_DAEMON=mock node --test \"suite/**/*.e2e.ts\"",
+    "lint": "node src/lint.ts suite src/liveview.ts src/harness.ts",
+    "test": "node src/lint.ts suite src/liveview.ts src/harness.ts && node --test \"test/**/*.test.ts\" \"suite/**/*.e2e.ts\" && PLUMB_E2E_DAEMON=mock node --test \"suite/**/*.e2e.ts\"",
     "e2e": "node --test \"suite/**/*.e2e.ts\""
   }
 }

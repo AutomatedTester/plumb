@@ -65,7 +65,7 @@ test("the e2e suite itself is lint-clean and has at least 10 tests", () => {
 test("the helpers every suite file imports are lint-clean too", () => {
   const src = join(import.meta.dirname, "../src");
   for (const file of ["liveview.ts", "harness.ts"]) {
-    const { findings } = lintDir(src, (name) => name === file, false);
+    const { findings } = lintDir(src, (name) => name === file);
     assert.deepEqual(findings, [], file);
   }
 });

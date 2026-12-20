@@ -159,7 +159,7 @@ test("a tree event whose body is a blob reference does not break the view", () =
 
 test("node ids with spaces still give valid description ids", () => {
   const { run, events } = fixture("search-running");
-  const renamed = events.map((e) => (e.seq === 3 ? { ...e, body: JSON.parse(JSON.stringify(e.body).replaceAll('"n1"', '"n 1"')) } : e));
+  const renamed = events.map((e) => ({ ...e, body: JSON.parse(JSON.stringify(e.body).replaceAll('"n1"', '"n 1"')) as typeof e.body }));
   const ax = view(loaded(withRuns(), run, renamed));
   const item = one(ax, { role: "listitem", name: 'searchbox "Search parts" = "valve"' }).el!;
   assert.doesNotMatch(String(item.attrs["aria-describedby"]), /\s/);

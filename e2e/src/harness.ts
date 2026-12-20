@@ -7,7 +7,9 @@
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
 //
 // Each test gets its own session and opens the live view at a deep link.
-import { after, before } from "node:test";
+// Tests come from this module's test(): a tool error is reported as a TODO
+// naming the tool error, never as a pass or a fail of the live view.
+import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -15,23 +17,48 @@ import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts"
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
+import { toolErrorOf } from "./outcome.ts";
 
 const target = process.env["PLUMB_E2E_DAEMON"] ?? "sim";
 const bin = process.env["PLUMB_BIN"];
 
-/** Options for each test: skipped when the chosen daemon is unavailable. */
-export const options: { skip: string | false } = {
-  skip: target === "mock" && !bin ? "set PLUMB_BIN to run the suite against the mock server" : false,
-};
+const skip = target === "mock" && !bin ? "set PLUMB_BIN to run the suite against the mock server" : false;
+
+/** A suite test. Skipped when the chosen daemon is unavailable; a tool error
+ * marks it TODO with the tool error's detail instead of failing it. */
+export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
+  nodeTest(name, { skip }, async (t) => {
+    try {
+      await fn(t);
+    } catch (error) {
+      const detail = toolErrorOf(error);
+      if (detail === undefined) throw error;
+      t.diagnostic(`tool_error: ${detail}`);
+      t.todo(`tool_error: ${detail}`);
+    }
+  });
+}
 
 async function startMock(path: string, children: ChildProcess[]): Promise<string> {
   const child = spawn(path, ["mock-server", "--listen", "127.0.0.1:0"], { stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
-  for await (const line of createInterface({ input: child.stdout! })) {
-    const match = /listening on (ws:\/\/\S+)/.exec(line);
-    if (match) return match[1]!;
-  }
-  throw new Error("mock server exited before listening");
+  const exited = new Promise<never>((_, reject) => {
+    child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
+    child.once("exit", (code) => reject(new Error(`mock server exited with ${code} before listening`)));
+  });
+  const listening = (async () => {
+    const lines = createInterface({ input: child.stdout! });
+    for await (const line of lines) {
+      const match = /listening on (ws:\/\/\S+)/.exec(line);
+      if (match) {
+        lines.close();
+        child.stdout!.resume(); // keep draining, so a chatty server never blocks
+        return match[1]!;
+      }
+    }
+    throw new Error("mock server closed its output before listening");
+  })();
+  return Promise.race([listening, exited]);
 }
 
 export interface Opened {
@@ -49,7 +76,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   let base = "http://liveview.sim/";
 
   before(async () => {
-    if (options.skip) return;
+    if (skip) return;
     if (target === "sim") {
       caller = new SimDaemon();
       return;
@@ -67,10 +94,13 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   });
 
   after(async () => {
-    for (const session of sessions) await session.end();
-    client?.close();
-    await server?.close();
-    for (const child of children) child.kill();
+    try {
+      for (const session of sessions) await session.end().catch(() => undefined);
+      client?.close();
+      await server?.close();
+    } finally {
+      for (const child of children) child.kill();
+    }
   });
 
   return async (link = {}) => {

@@ -2,8 +2,8 @@
 // signal, never by sleeping, waiting, retrying or polling. Every suite file
 // also declares its one live dependency in its header.
 //
-//   node e2e/src/lint.ts <dir>    exits 1 and prints file:line findings
-import { readFileSync, readdirSync } from "node:fs";
+//   node e2e/src/lint.ts <dir or file>...    exits 1 and prints file:line findings
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -18,17 +18,48 @@ const RULES: [Finding["rule"], RegExp, string][] = [
   ["sleep", /\bset(Timeout|Interval|Immediate)\b|\b(sleep|delay)\s*\(/, "sleeping guesses at timing; act and assert through Plumb, which settles first"],
   ["wait", /\bwait(For\w*|Until)?\s*\(|\bAtomics\.wait\b/, "waiting guesses at timing; Plumb settles before every action and assertion"],
   ["retry", /\bretr(y|ies)\b|\battempts?\b/i, "retries hide flakiness; a deterministic test needs none"],
-  ["poll", /\bwhile\s*\(|\bpoll\w*\s*\(/i, "polling is waiting in a loop; let Plumb settle"],
+  ["poll", /\bwhile\s*\(|\bfor\s*\(\s*;\s*;|\bpoll\w*\s*\(/i, "polling is waiting in a loop; let Plumb settle"],
 ];
 
-const TIMERS_IMPORT = /from\s+["']node:timers(\/promises)?["']|require\(\s*["']node:timers/;
+/** Static, dynamic or CommonJS loads of Node's timer modules. */
+const TIMERS_IMPORT = /(from|import\s*\(|require\s*\()\s*["'](node:)?timers(\/promises)?["']/;
 
-/** Blanks out comments and string contents, keeping line breaks, so rules
- * only see code. */
+/** Characters after which a `/` starts a regular expression, not a division. */
+const BEFORE_REGEX = "(,=:[!&|?{};+-*%<>~^";
+
+/** Blanks out comments, string and regex contents and the text of template
+ * literals, keeping line breaks and the code inside `${...}`, so rules only
+ * see code. */
 export function codeOnly(source: string): string {
   let out = "";
   let i = 0;
+  let depth = 0;
+  let last = "";
+  const templates: number[] = []; // brace depth at each open `${`
   const blank = (s: string) => s.replace(/[^\n]/g, " ");
+
+  /** Reads template text from i up to the closing backtick or the next `${`. */
+  const template = () => {
+    let j = i;
+    while (j < source.length) {
+      if (source[j] === "\\") j += 2;
+      else if (source[j] === "`") {
+        out += blank(source.slice(i, j)) + "`";
+        i = j + 1;
+        last = "`";
+        return;
+      } else if (source[j] === "$" && source[j + 1] === "{") {
+        out += blank(source.slice(i, j)) + "${";
+        i = j + 2;
+        templates.push(depth++);
+        last = "{";
+        return;
+      } else j++;
+    }
+    out += blank(source.slice(i));
+    i = source.length;
+  };
+
   while (i < source.length) {
     const c = source[i]!;
     const next = source[i + 1];
@@ -42,29 +73,57 @@ export function codeOnly(source: string): string {
       const stop = end === -1 ? source.length : end + 2;
       out += blank(source.slice(i, stop));
       i = stop;
-    } else if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < source.length && source[j] !== c) j += source[j] === "\\" ? 2 : 1;
-      out += c + blank(source.slice(i + 1, j)) + (j < source.length ? c : "");
-      i = j + 1;
-    } else {
+    } else if (c === "`") {
       out += c;
+      i++;
+      template();
+    } else if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < source.length && source[j] !== c && source[j] !== "\n") j += source[j] === "\\" ? 2 : 1;
+      out += c + blank(source.slice(i + 1, j)) + (j < source.length ? source[j] : "");
+      i = j + 1;
+      last = c;
+    } else if (c === "/" && (last === "" || BEFORE_REGEX.includes(last))) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < source.length && source[j] !== "\n" && (inClass || source[j] !== "/")) {
+        if (source[j] === "\\") j++;
+        else if (source[j] === "[") inClass = true;
+        else if (source[j] === "]") inClass = false;
+        j++;
+      }
+      out += "/" + blank(source.slice(i + 1, j)) + (j < source.length ? source[j] : "");
+      i = j + 1;
+      last = "/";
+    } else if (c === "}" && templates.length > 0 && templates.at(-1) === depth - 1) {
+      templates.pop();
+      depth--;
+      out += c;
+      i++;
+      template();
+    } else {
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+      out += c;
+      if (!/\s/.test(c)) last = c;
       i++;
     }
   }
   return out;
 }
 
+/** Suite files (*.e2e.ts) must also declare their live dependency. */
 export function lintFile(file: string, source: string): Finding[] {
   const findings: Finding[] = [];
-  const header = source.split("\n").filter((l) => l.trim() !== "");
-  const comments: string[] = [];
-  for (const line of header) {
-    if (!line.trimStart().startsWith("//")) break;
-    comments.push(line.trim());
-  }
-  if (!comments.some((l) => /^\/\/ @live \S+: \S/.test(l))) {
-    findings.push({ file, line: 1, rule: "live-header", text: "the first comment lines must declare `// @live <dependency>: <why>`" });
+  if (file.endsWith(".e2e.ts")) {
+    const comments: string[] = [];
+    for (const line of source.split("\n").filter((l) => l.trim() !== "")) {
+      if (!line.trimStart().startsWith("//")) break;
+      comments.push(line.trim());
+    }
+    if (!comments.some((l) => /^\/\/ @live \S+: \S/.test(l))) {
+      findings.push({ file, line: 1, rule: "live-header", text: "the first comment lines must declare `// @live <dependency>: <why>`" });
+    }
   }
   const raw = source.split("\n");
   codeOnly(source)
@@ -84,8 +143,9 @@ export function lintFile(file: string, source: string): Finding[] {
   return findings;
 }
 
-/** Lints every *.ts file under a directory and counts its tests. */
-export function lintDir(dir: string): { findings: Finding[]; files: number; tests: number } {
+/** Lints every *.ts file under a directory (or a single file) that `include`
+ * accepts, and counts its tests. */
+export function lintDir(dir: string, include: (name: string) => boolean = () => true): { findings: Finding[]; files: number; tests: number } {
   const findings: Finding[] = [];
   let files = 0;
   let tests = 0;
@@ -93,7 +153,7 @@ export function lintDir(dir: string): { findings: Finding[]; files: number; test
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const full = join(path, entry.name);
       if (entry.isDirectory()) visit(full);
-      else if (entry.name.endsWith(".ts")) {
+      else if (entry.name.endsWith(".ts") && include(entry.name)) {
         const source = readFileSync(full, "utf8");
         files++;
         tests += (codeOnly(source).match(/\btest\s*\(/g) ?? []).length;
@@ -108,12 +168,14 @@ export function lintDir(dir: string): { findings: Finding[]; files: number; test
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dirs = process.argv.slice(2);
   if (dirs.length === 0) {
-    console.error("usage: lint.ts <dir>...");
+    console.error("usage: lint.ts <dir or file>...");
     process.exit(2);
   }
   let failed = false;
   for (const dir of dirs) {
-    const { findings, files, tests } = lintDir(dir);
+    const { findings, files, tests } = statSync(dir).isFile()
+      ? { findings: lintFile(relative(process.cwd(), dir), readFileSync(dir, "utf8")), files: 1, tests: 0 }
+      : lintDir(dir);
     for (const f of findings) console.error(`${f.file}:${f.line}: ${f.rule}: ${f.text}`);
     failed ||= findings.length > 0;
     console.log(`no-sleep lint: ${dir}: ${files} files, ${tests} tests, ${findings.length} findings`);

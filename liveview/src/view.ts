@@ -67,7 +67,15 @@ export function formatHash(state: State): string {
   return `#${params.toString()}`;
 }
 
-const pressed = (on: boolean): string => (on ? "true" : "false");
+/** Marks the chosen run or event. aria-current, not aria-pressed: these are
+ * choices, not toggles. */
+const current = (on: boolean): string | undefined => (on ? "true" : undefined);
+
+/** An id-safe form of any string. */
+const idPart = (s: string): string => s.replace(/[^\w-]/g, (c) => `_${c.codePointAt(0)!.toString(16)}`);
+
+/** A short message, named so it can be found by role and name. */
+const note = (text: string): VNode => h("p", { role: "note", "aria-label": text }, text);
 
 function runList(state: State): VNode {
   return h(
@@ -83,11 +91,17 @@ function runList(state: State): VNode {
           {},
           h(
             "button",
-            { type: "button", "data-key": `run:${run.id}`, "aria-pressed": pressed(state.current?.run.id === run.id), onClick: { type: "run", id: run.id } },
+            {
+              type: "button",
+              "data-key": `run:${run.id}`,
+              "aria-current": current(state.current?.run.id === run.id),
+              "aria-describedby": `run-outcome-${idPart(run.id)}`,
+              onClick: { type: "run", id: run.id },
+            },
             run.id,
           ),
           " ",
-          h("span", { class: `badge ${run.outcome}`, "aria-hidden": "true" }, run.outcome),
+          h("span", { id: `run-outcome-${idPart(run.id)}`, class: `badge ${run.outcome}` }, run.outcome),
         ),
       ),
     ),
@@ -100,15 +114,15 @@ const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
 };
 
 function runHeader(run: Run): ChildArg[] {
-  const note = OUTCOME_NOTES[run.outcome];
+  const note_ = OUTCOME_NOTES[run.outcome];
   return [
     h("h2", {}, `Run ${run.id}`),
     h("p", { role: "status", "aria-label": `Outcome: ${run.outcome}`, class: `outcome ${run.outcome}` }, `Outcome: ${run.outcome}`),
-    note ? h("p", {}, note) : null,
+    note_ ? note(note_) : null,
     h("p", {}, `Started ${run.started_at}`),
     h("h3", { id: "nondeterminism-heading" }, "Declared nondeterminism"),
     run.nondeterminism.length === 0
-      ? h("p", {}, "None: this run was fully controlled.")
+      ? note("None: this run was fully controlled.")
       : h("ul", { "aria-labelledby": "nondeterminism-heading" }, run.nondeterminism.map((n) => h("li", { "aria-label": n }, n))),
   ];
 }
@@ -152,7 +166,7 @@ function eventTable(state: State, events: TimelineEvent[]): VNode {
             {},
             h(
               "button",
-              { type: "button", "data-key": `event:${event.seq}`, "aria-pressed": pressed(event.seq === state.seq), onClick: { type: "event", seq: event.seq } },
+              { type: "button", "data-key": `event:${event.seq}`, "aria-current": current(event.seq === state.seq), onClick: { type: "event", seq: event.seq } },
               `Event ${event.seq}`,
             ),
           ),
@@ -174,7 +188,7 @@ function describeNode(node: SemanticNode): string {
 
 function treeItem(node: SemanticNode): VNode {
   const label = describeNode(node);
-  const statesId = `node-states-${node.id}`;
+  const statesId = `node-states-${idPart(node.id)}`;
   return h(
     "li",
     { "aria-label": label, "aria-describedby": node.states.length > 0 ? statesId : undefined },
@@ -195,14 +209,12 @@ function eventDetail(events: TimelineEvent[], seq: number, blobUrl: (hash: strin
     { "aria-labelledby": "event-heading", class: "detail" },
     h("h3", { id: "event-heading" }, `Event ${seq}`),
     h("p", {}, `${event.stream} at ${formatTime(event.t)}${event.cause ? `, caused by ${event.cause}` : ""}: ${summary(event)}`),
-    h("h4", {}, "Semantic tree"),
-    tree
-      ? [h("p", {}, `Tree version ${tree.version}`), h("ul", { "aria-label": "Semantic tree", class: "tree" }, treeItem(tree.root))]
-      : h("p", {}, "No tree recorded yet."),
+    h("h4", {}, tree ? `Semantic tree (version ${tree.version})` : "Semantic tree"),
+    tree ? h("ul", { "aria-label": "Semantic tree", class: "tree" }, treeItem(tree.root)) : note("No tree recorded yet."),
     h("h4", {}, "Frame"),
     frame && typeof blob === "string"
       ? h("img", { src: blobUrl(blob), alt: `Frame from event ${frame.seq}`, class: "frame" })
-      : h("p", {}, "No frame recorded yet."),
+      : note("No frame recorded yet."),
     h("h4", {}, "Body"),
     h("pre", { class: "body" }, JSON.stringify(event.body, null, 2)),
   );
@@ -215,7 +227,7 @@ function networkLog(events: TimelineEvent[]): VNode {
     { "aria-labelledby": "network-heading", class: "network" },
     h("h3", { id: "network-heading" }, "Network"),
     exchanges.length === 0
-      ? h("p", {}, "No network exchanges recorded.")
+      ? note("No network exchanges recorded.")
       : h(
           "table",
           { "aria-label": "Network log" },
@@ -229,14 +241,12 @@ function networkLog(events: TimelineEvent[]): VNode {
             {},
             exchanges.map((e) => {
               const status = Number(e.body["status"]);
+              const cells = [`Event ${e.seq}`, String(e.body["method"]), String(e.body["url"]), String(status), `${String(e.body["duration_ms"])} ms`];
+              // Chromium does not name rows from their cells, so each row is labelled.
               return h(
                 "tr",
-                { class: status >= 400 ? "failed" : undefined },
-                h("td", {}, `Event ${e.seq}`),
-                h("td", {}, String(e.body["method"])),
-                h("td", {}, String(e.body["url"])),
-                h("td", {}, String(status)),
-                h("td", {}, `${String(e.body["duration_ms"])} ms`),
+                { class: status >= 400 ? "failed" : undefined, "aria-label": cells.join(" ") },
+                cells.map((cell) => h("td", {}, cell)),
               );
             }),
           ),
@@ -263,10 +273,10 @@ export function render(state: State, blobUrl: (hash: string) => string): VNode {
               ...runHeader(current.run),
               streamFilter(state),
               eventTable(state, current.events),
-              state.seq === undefined ? h("p", {}, "This run has no events yet.") : eventDetail(current.events, state.seq, blobUrl),
+              state.seq === undefined ? note("This run has no events yet.") : eventDetail(current.events, state.seq, blobUrl),
               networkLog(current.events),
             ]
-          : h("p", {}, "Choose a run to see its timeline."),
+          : note("Choose a run to see its timeline."),
       ),
     ),
   );

@@ -19,7 +19,7 @@ h1 { font-size: 1.25rem; margin: 0; }
 .runs ul { list-style: none; padding: 0; margin: 0; }
 .runs li { margin-bottom: 0.25rem; }
 button { font: inherit; cursor: pointer; }
-button[aria-pressed="true"] { font-weight: bold; outline: 2px solid #2563eb; }
+button[aria-current="true"] { font-weight: bold; outline: 2px solid #2563eb; }
 .outcome { display: inline-block; }
 .badge, .outcome { font-size: 0.85em; padding: 0 0.4em; border-radius: 0.3em; }
 .pass { background: #16a34a33; } .fail { background: #dc262633; }
@@ -104,6 +104,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       res.writeHead(status, { "x-content-type-options": "nosniff", "cache-control": "no-store", ...headers });
       res.end(body);
     };
+    // Only answer for our own address, so a web page cannot read recorded
+    // timelines through DNS rebinding.
+    if (!allowedHosts.has((req.headers.host ?? "").toLowerCase())) return send(421, "wrong host\n");
     if (req.method !== "GET" && req.method !== "HEAD") return send(405, "read-only\n", { allow: "GET, HEAD" });
 
     let segments: string[];
@@ -131,7 +134,14 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     try {
       if (!(await stat(file)).isFile()) return send(404, "not found\n");
       const bytes = await readFile(file);
-      if (isBlob) return send(200, bytes, { "content-type": blobType(bytes), "content-security-policy": BLOB_CSP });
+      if (isBlob) {
+        // Blobs are content-addressed, so they never change.
+        return send(200, bytes, {
+          "content-type": blobType(bytes),
+          "content-security-policy": BLOB_CSP,
+          "cache-control": "public, max-age=31536000, immutable",
+        });
+      }
       const ext = /\.[a-z]+$/.exec(file)?.[0] ?? "";
       return send(200, bytes, { "content-type": TYPES[ext] ?? "application/octet-stream" });
     } catch {
@@ -140,16 +150,27 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   });
 
   const host = options.host ?? "127.0.0.1";
+  const allowedHosts = new Set<string>();
   await new Promise<void>((done, fail) => {
     server.once("error", fail);
     server.listen(options.port ?? 0, host, done);
   });
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("server has no TCP address");
+  const shown = host.includes(":") ? `[${host}]` : host;
+  for (const name of [shown, "localhost", "127.0.0.1", "[::1]"]) allowedHosts.add(`${name}:${address.port}`.toLowerCase());
   return {
-    url: `http://${host}:${address.port}/`,
+    url: `http://${shown}:${address.port}/`,
     close: () => new Promise((done, fail) => server.close((e) => (e ? fail(e) : done()))),
   };
+}
+
+/** Parses HOST:PORT, [IPv6]:PORT or a bare PORT (on 127.0.0.1). */
+export function parseListen(listen: string): { host: string; port: number } {
+  const match = /^(?:(\[[^\]]+\]|[^:]+):)?([^:]+)$/.exec(listen);
+  const port = Number(match?.[2]);
+  if (!match || !Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`--listen ${listen}: expected HOST:PORT or a port`);
+  return { host: (match[1] ?? "127.0.0.1").replace(/^\[|\]$/g, ""), port };
 }
 
 function parseArgs(argv: string[]): { timelines: string; host: string; port: number } {
@@ -161,8 +182,7 @@ function parseArgs(argv: string[]): { timelines: string; host: string; port: num
     else throw new Error(`unknown argument ${argv[i]}`);
   }
   if (!timelines) throw new Error("usage: server.js --timelines DIR [--listen HOST:PORT]");
-  const colon = listen.lastIndexOf(":");
-  return { timelines, host: listen.slice(0, colon), port: Number(listen.slice(colon + 1)) };
+  return { timelines, ...parseListen(listen) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

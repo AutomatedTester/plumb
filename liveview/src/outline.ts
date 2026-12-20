@@ -18,8 +18,10 @@ export type Locator = { role: string; name?: string; within?: Locator } | { hand
 
 const HEADINGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 /** Roles whose name comes from their content when no label is given. */
+/** Rows and paragraphs are left out on purpose: Chromium does not name them
+ * from content (and ARIA forbids naming a paragraph at all). */
 const NAME_FROM_CONTENT = new Set([
-  "button", "cell", "checkbox", "columnheader", "heading", "link", "paragraph", "row", "rowheader", "tab", "treeitem",
+  "button", "cell", "checkbox", "columnheader", "heading", "link", "rowheader", "tab", "treeitem",
 ]);
 
 function implicitRole(node: VNode): string | undefined {

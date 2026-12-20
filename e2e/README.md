@@ -8,7 +8,8 @@ suite/*.e2e.ts     the suite: runs, events, tree and frame, network log
 src/liveview.ts    the live view described by meaning (roles and names)
 src/harness.ts     starts the daemon the suite talks to; one session per test
 src/sim.ts         a simulated daemon over testdata/timelines (until W8)
-src/lint.ts        the no-sleep lint; also requires each file's `// @live` header
+src/lint.ts        the no-sleep lint; also requires each suite file's `// @live` header
+src/outcome.ts     tells tool errors apart from the app's failures
 ```
 
 ## Running
@@ -30,3 +31,12 @@ node e2e/src/lint.ts e2e/suite               # the lint on its own
 | `ws://...` | A running daemon (integration, W8) | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.
+
+Suite files take `test` from `src/harness.ts`, not `node:test`. A tool error
+(`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented` or
+`not_idle`) is neither a pass nor a fail, so the harness reports it as a TODO
+naming the tool error. Locator errors (`not_found`, `ambiguous`) are the live
+view's, and fail the test.
+
+The no-sleep lint covers the suite and the helpers every suite file imports
+(`src/liveview.ts`, `src/harness.ts`).
