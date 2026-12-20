@@ -32,7 +32,7 @@ use serde_json::{json, Map, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{broadcast, Mutex},
+    sync::{broadcast, mpsc, Mutex},
     time::timeout,
 };
 
@@ -148,13 +148,14 @@ fn on_path(name: &str) -> Option<PathBuf> {
 /// Dropping it without [`Chromium::close`] kills Chrome and chromedriver.
 ///
 /// Probe messages are buffered from launch, across navigations, until
-/// [`BrowserSession::next_probe_message`] reads them. A caller that never
-/// reads them eventually gets a "missed events" tool error.
+/// [`BrowserSession::next_probe_message`] reads them. They are sorted from
+/// the connection's other events as they arrive, so no amount of other
+/// traffic (network, console) crowds them out.
 #[derive(Debug)]
 pub struct Chromium {
     bidi: BidiClient,
     context: String,
-    probe: Mutex<broadcast::Receiver<BidiEvent>>,
+    probe: Mutex<mpsc::UnboundedReceiver<Result<Value, String>>>,
     // Field order matters: the browser is stopped before chromedriver.
     browser: BrowserGuard,
     driver: Child,
@@ -223,7 +224,7 @@ impl Chromium {
     pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
         let (driver, port) = start_chromedriver(&options.chromedriver).await?;
         let bidi = BidiClient::connect(&format!("ws://127.0.0.1:{port}/session")).await?;
-        let probe = Mutex::new(bidi.events());
+        let probe = Mutex::new(probe_messages(bidi.events()));
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -277,6 +278,33 @@ impl Chromium {
         let _ = self.driver.kill().await;
         ended.map(drop).map_err(Into::into)
     }
+}
+
+/// Sorts the probe's messages out of the connection's events, on a task of
+/// its own that keeps up with the connection, into an unbounded queue.
+fn probe_messages(
+    mut events: broadcast::Receiver<BidiEvent>,
+) -> mpsc::UnboundedReceiver<Result<Value, String>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    let _ = tx.send(Err(format!("missed {n} browser events")));
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            if event.method == "script.message" && event.params["channel"] == PROBE_CHANNEL {
+                let data = remote_value_to_json(&event.params["data"]);
+                if tx.send(Ok(data)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    rx
 }
 
 /// How long chromedriver may take to say it is listening.
@@ -398,25 +426,15 @@ impl BrowserSession for Chromium {
         serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
     }
 
+    /// Cancel-safe: an unread message stays queued if the caller gives up.
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
-        let mut events = self.probe.lock().await;
-        loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    return Err(internal(format!("missed {n} browser events")))
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(internal("the browser connection closed"))
-                }
-            };
-            if event.method != "script.message" || event.params["channel"] != PROBE_CHANNEL {
-                continue;
-            }
-            let data = remote_value_to_json(&event.params["data"]);
-            return serde_json::from_value(data.clone())
-                .map_err(|e| internal(format!("bad probe message {data}: {e}")));
-        }
+        let data = match self.probe.lock().await.recv().await {
+            Some(Ok(data)) => data,
+            Some(Err(e)) => return Err(internal(e)),
+            None => return Err(internal("the browser connection closed")),
+        };
+        serde_json::from_value(data.clone())
+            .map_err(|e| internal(format!("bad probe message {data}: {e}")))
     }
 
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
