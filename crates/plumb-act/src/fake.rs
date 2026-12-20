@@ -106,6 +106,10 @@ pub struct PageState {
     pub on_snapshot: VecDeque<Reaction>,
     /// When set, the probe reports busy with these reasons and never idle.
     pub stuck: Option<Vec<String>>,
+    /// Work a `mark` probe call finds pending before the page goes idle.
+    pub after_mark: Option<Vec<String>>,
+    /// Every probe call, in order.
+    pub probe_calls: Vec<Value>,
     pub snapshots: usize,
 }
 
@@ -135,6 +139,8 @@ impl FakePage {
                 reactions: VecDeque::new(),
                 on_snapshot: VecDeque::new(),
                 stuck: None,
+                after_mark: None,
+                probe_calls: vec![],
                 snapshots: 0,
             }),
         }
@@ -155,6 +161,10 @@ impl FakePage {
             .unwrap()
             .on_snapshot
             .push_back(Box::new(f));
+    }
+
+    pub fn probe_calls(&self) -> Vec<Value> {
+        self.state.lock().unwrap().probe_calls.clone()
     }
 
     pub fn inputs(&self) -> Vec<Value> {
@@ -200,10 +210,30 @@ impl BrowserSession for FakePage {
     async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
         Ok("preload-1".into())
     }
-    async fn probe_call(&self, _: Value) -> ToolResult<Value> {
-        Err(ToolError::Internal(
-            "the fake page takes no probe calls".into(),
-        ))
+    /// Like probe/web: `mark` reports busy ["input"] at once, then busy
+    /// with any work the input started, then idle (or stays busy if stuck).
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        let mut s = self.state.lock().unwrap();
+        s.probe_calls.push(command.clone());
+        if command != serde_json::json!({"type": "mark"}) {
+            return Err(ToolError::Internal(format!(
+                "the fake page takes no probe call {command}"
+            )));
+        }
+        s.messages.push_back(ProbeMessage::Busy {
+            reasons: vec!["input".into()],
+        });
+        if let Some(reasons) = s.after_mark.take() {
+            s.messages.push_back(ProbeMessage::Busy { reasons });
+        }
+        match s.stuck.clone() {
+            Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
+            None => {
+                let version = s.version;
+                s.messages.push_back(ProbeMessage::Idle { version });
+            }
+        }
+        Ok(Value::Null)
     }
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
         let next = self.state.lock().unwrap().messages.pop_front();
