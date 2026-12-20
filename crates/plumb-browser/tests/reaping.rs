@@ -75,8 +75,8 @@ async fn a_session_whose_client_keeps_talking_is_not_reaped() {
         let (status, body) = within(http(addr, "GET", &format!("/session/{id}/title"), None)).await;
         assert_eq!(status, 200, "{body}");
     }
-    let (status, _) = within(http(addr, "DELETE", &format!("/session/{id}"), None)).await;
-    assert_eq!(status, 200);
+    let (status, body) = within(http(addr, "DELETE", &format!("/session/{id}"), None)).await;
+    assert_eq!(status, 200, "{body}");
     within(endpoint.next_finished()).await.unwrap();
 }
 
