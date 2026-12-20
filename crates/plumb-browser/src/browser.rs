@@ -514,91 +514,6 @@ pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
 }
 
 impl Browser {
-    /// A browsing context's id, then its frames', depth first. getTree
-    /// lists frames in the order they were created; they are put in
-    /// document order by their frame elements in the parent. Frames the
-    /// parent's document does not hold as elements (in a shadow root, say)
-    /// follow, in getTree's order.
-    fn documents<'a>(
-        &'a self,
-        info: &'a Value,
-        out: &'a mut Vec<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            let Some(id) = info["context"].as_str() else {
-                return;
-            };
-            out.push(id.to_owned());
-            let mut children: Vec<&Value> =
-                info["children"].as_array().into_iter().flatten().collect();
-            if children.len() > 1 {
-                let order = self.frame_order(id).await;
-                let rank = |c: &&Value| {
-                    let ctx = c["context"].as_str().unwrap_or_default();
-                    order.iter().position(|o| o == ctx).unwrap_or(usize::MAX)
-                };
-                children.sort_by_key(rank);
-            }
-            for child in children {
-                self.documents(child, out).await;
-            }
-        })
-    }
-
-    /// The contexts of a document's frame elements, in document order, or
-    /// nothing if the document cannot say.
-    async fn frame_order(&self, context: &str) -> Vec<String> {
-        let Ok(result) = self
-            .bidi
-            .command(
-                "script.callFunction",
-                json!({
-                    "functionDeclaration": FRAME_WINDOWS,
-                    "target": {"context": context},
-                    "awaitPromise": false,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await
-        else {
-            return Vec::new();
-        };
-        result["result"]["value"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|w| w["value"]["context"].as_str().map(str::to_owned))
-            .collect()
-    }
-
-    /// Calls the probe hook in one browsing context.
-    async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
-        let result = self
-            .bidi
-            .command(
-                "script.callFunction",
-                json!({
-                    "functionDeclaration": PROBE_CALL,
-                    "arguments": [{"type": "string", "value": command.to_string()}],
-                    "target": {"context": context},
-                    "awaitPromise": true,
-                }),
-            )
-            .await?;
-        if result["type"] == "exception" {
-            return Err(internal(format!(
-                "the probe threw: {}",
-                result["exceptionDetails"]["text"]
-                    .as_str()
-                    .unwrap_or("unknown exception")
-            )));
-        }
-        let text = result["result"]["value"]
-            .as_str()
-            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
-        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
-    }
-
     /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
     /// session.
     pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
@@ -1201,6 +1116,91 @@ struct Driving<'a> {
 }
 
 impl Driving<'_> {
+    /// A browsing context's id, then its frames', depth first. getTree
+    /// lists frames in the order they were created; they are put in
+    /// document order by their frame elements in the parent. Frames the
+    /// parent's document does not hold as elements (in a shadow root, say)
+    /// follow, in getTree's order.
+    fn documents<'a>(
+        &'a self,
+        info: &'a Value,
+        out: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(id) = info["context"].as_str() else {
+                return;
+            };
+            out.push(id.to_owned());
+            let mut children: Vec<&Value> =
+                info["children"].as_array().into_iter().flatten().collect();
+            if children.len() > 1 {
+                let order = self.frame_order(id).await;
+                let rank = |c: &&Value| {
+                    let ctx = c["context"].as_str().unwrap_or_default();
+                    order.iter().position(|o| o == ctx).unwrap_or(usize::MAX)
+                };
+                children.sort_by_key(rank);
+            }
+            for child in children {
+                self.documents(child, out).await;
+            }
+        })
+    }
+
+    /// The contexts of a document's frame elements, in document order, or
+    /// nothing if the document cannot say.
+    async fn frame_order(&self, context: &str) -> Vec<String> {
+        let Ok(result) = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": FRAME_WINDOWS,
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        result["result"]["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["value"]["context"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Calls the probe hook in one browsing context.
+    async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": PROBE_CALL,
+                    "arguments": [{"type": "string", "value": command.to_string()}],
+                    "target": {"context": context},
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if result["type"] == "exception" {
+            return Err(internal(format!(
+                "the probe threw: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            )));
+        }
+        let text = result["result"]["value"]
+            .as_str()
+            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
+        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+    }
+
     /// Waits until the new document is interactive (DOMContentLoaded).
     /// Settling beyond that is the probe's job.
     async fn navigate(&self, url: &str) -> ToolResult<()> {
@@ -1238,7 +1238,7 @@ impl Driving<'_> {
     }
 
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
-        self.probe_call_in(&self.context, &command).await
+        self.probe_call_in(self.context, &command).await
     }
 
     async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
@@ -1319,6 +1319,15 @@ macro_rules! drive_session {
             }
             async fn probe_call(&self, command: Value) -> ToolResult<Value> {
                 self.driving().probe_call(command).await
+            }
+            async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+                self.driving().remove_preload_script(id).await
+            }
+            async fn probe_call_documents(
+                &self,
+                command: Value,
+            ) -> ToolResult<Vec<ToolResult<Value>>> {
+                self.driving().probe_call_documents(command).await
             }
             /// Cancel-safe: an unread message stays queued if the caller
             /// gives up.
