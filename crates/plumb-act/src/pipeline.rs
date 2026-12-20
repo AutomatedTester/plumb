@@ -36,7 +36,11 @@ pub(crate) async fn perform(
     let session = params.session.as_str();
     let mut first: Option<(u64, Node)> = None;
     let mut attempts = 0;
+    // Where the target was when the wheel last turned, and the points
+    // already tried from there.
     let mut scrolled_from: Option<Bounds> = None;
+    let mut tried: Vec<(f64, f64)> = Vec::new();
+    let mut wheels = 0;
     let aim = loop {
         if attempts == actor.config.max_attempts {
             return Err(not_actionable(
@@ -47,7 +51,6 @@ pub(crate) async fn perform(
                 session,
             ));
         }
-        attempts += 1;
 
         let (version, root) = actor.tree.snapshot().await?;
         first.get_or_insert_with(|| (version, root.clone()));
@@ -56,16 +59,27 @@ pub(crate) async fn perform(
 
         let viewport = root.bounds;
         if !in_view(&target.bounds, &viewport) {
-            if scrolled_from == Some(target.bounds) {
+            // A turn that moved the target starts afresh; one that did not
+            // is tried again from another point, until none is left.
+            if scrolled_from != Some(target.bounds) {
+                tried.clear();
+            }
+            let points = wheel_points(actor, &root, target).await?;
+            let next = points.into_iter().find(|p| !tried.contains(p));
+            let Some(point) = next.filter(|_| wheels < MAX_WHEELS) else {
                 return Err(not_actionable(
                     format!("could not scroll {} into view", describe(target)),
                     session,
                 ));
-            }
+            };
+            wheels += 1;
+            tried.push(point);
             scrolled_from = Some(target.bounds);
-            scroll_towards(actor, &target.bounds, &viewport).await?;
+            scroll_towards(actor, &target.bounds, point).await?;
             continue; // Scrolling can re-render: resolve again.
         }
+        // Only aiming counts against a tree that will not hold still.
+        attempts += 1;
         if params.intent == Intent::Scroll {
             break Aim {
                 target: target.id.clone(),
@@ -317,11 +331,14 @@ fn in_view(b: &Bounds, viewport: &Bounds) -> bool {
     inside(viewport, centre(b))
 }
 
-/// Turns the wheel at the viewport's centre to bring the node's centre
-/// there, then settles.
-async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> ActResult<()> {
+/// The most wheel turns one action makes to bring its target into view.
+const MAX_WHEELS: u32 = 20;
+
+/// Turns the wheel at `at`, by enough to bring the target's centre there,
+/// then settles.
+async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, at: (f64, f64)) -> ActResult<()> {
     let (tx, ty) = centre(b);
-    let (vx, vy) = centre(viewport);
+    let (vx, vy) = at;
     actor
         .browser
         .perform_input(json!([{
@@ -343,6 +360,53 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> Act
     )
     .await?;
     Ok(())
+}
+
+/// Where to turn the wheel to scroll the target into view, best first: the
+/// visible centre of each container around it, nearest first, where a
+/// hit-test reaches that container (so the scroller holding the target
+/// takes the turn), then the viewport's centre. Points are rounded, as the
+/// wheel takes whole pixels.
+async fn wheel_points(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResult<Vec<(f64, f64)>> {
+    let mut around = vec![];
+    path_to(root, &target.id, &mut around);
+    let mut points = vec![];
+    // around[0] is the root, whose box is the viewport: it comes last.
+    for container in around.iter().skip(1).rev() {
+        let b = clip(&container.bounds, &root.bounds);
+        if b.width < 1.0 || b.height < 1.0 {
+            continue;
+        }
+        let (x, y) = centre(&b);
+        let point = (x.round(), y.round());
+        if points.contains(&point) {
+            continue;
+        }
+        if let Some(id) = actor.tree.hit_test(point.0, point.1).await? {
+            if find(container, &id).is_some() {
+                points.push(point);
+            }
+        }
+    }
+    let (x, y) = centre(&root.bounds);
+    let point = (x.round(), y.round());
+    if !points.contains(&point) {
+        points.push(point);
+    }
+    Ok(points)
+}
+
+/// Pushes the nodes from `n` down to, not including, the one with this id.
+fn path_to<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+    if n.id == id {
+        return true;
+    }
+    out.push(n);
+    if n.children.iter().any(|c| path_to(c, id, out)) {
+        return true;
+    }
+    out.pop();
+    false
 }
 
 /// Where to try, as fractions of the node's visible box: the centre first,
@@ -915,7 +979,7 @@ mod tests {
     /// right under the viewport's centre that takes any wheel turned over
     /// it (a nested scroller), as in the Live view.
     fn events_page(row_y: f64) -> Node {
-        let mut row = node("e12", "button", "Event 12", (20.0, row_y, 200.0, 20.0));
+        let row = node("e12", "button", "Event 12", (20.0, row_y, 200.0, 20.0));
         let mut table = node("t1", "table", "Events", (0.0, 50.0, 300.0, 550.0));
         table.children = vec![row];
         let detail = node("d1", "region", "Detail", (300.0, 0.0, 500.0, 600.0));
