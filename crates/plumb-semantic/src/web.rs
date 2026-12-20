@@ -46,7 +46,12 @@ const plumb = (globalThis.__plumbProbe ??= {{
     return handle(command);
   }},
 }});
-const tree = createTreeProbe(document, send);
+// The idle probe reports the tree version with each idle; keep the latest.
+plumb.version = 1;
+const tree = createTreeProbe(document, (message) => {{
+  if (message.type === "tree.diff") plumb.version = message.diff.to_version;
+  send(message);
+}});
 plumb.handlers.snapshot = () => tree.snapshot();
 plumb.handlers.hitTest = (command) => tree.hitTest(command.x, command.y);
 }}"#
