@@ -268,3 +268,15 @@ async fn an_unreadable_run_record_is_the_tools_fault_not_the_callers() {
         .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
+
+#[tokio::test]
+async fn the_engine_prunes_passes_that_can_never_be_a_baseline_again() {
+    let r = repo();
+    let c1 = r.commits[1].as_str();
+    record(&r.store, "r1", Some("t"), Some(c1), "x", RunOutcome::Pass);
+    record(&r.store, "r2", Some("t"), Some(c1), "x", RunOutcome::Pass);
+    // r2 started in the same second; it was written last, so it stays.
+    let pruned = r.engine.prune(std::time::Duration::ZERO).unwrap();
+    assert_eq!(pruned.runs, ["r1"]);
+    assert!(r.engine.run_info("r2").is_ok());
+}
