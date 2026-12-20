@@ -29,6 +29,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -504,6 +505,69 @@ impl Browser {
             self.server.stop().await;
         }
         ended.map(drop).map_err(Into::into)
+    }
+}
+
+/// A tab in a BiDi user context of its own: cookies, storage and cache
+/// that no other tab sees. One per test isolates tests that share a
+/// browser, so they can run side by side. [`Tab::close`] removes the user
+/// context; dropping the tab without closing it removes it too, in the
+/// background.
+#[derive(Debug)]
+pub struct Tab {
+    browser: Arc<Browser>,
+    user_context: String,
+    context: String,
+}
+
+impl Browser {
+    /// Opens a tab in a new user context.
+    pub async fn isolated(self: &Arc<Self>) -> ToolResult<Tab> {
+        Err(internal("not yet"))
+    }
+}
+
+impl Tab {
+    /// The BiDi connection, shared with the browser.
+    pub fn bidi(&self) -> &BidiClient {
+        self.browser.bidi()
+    }
+
+    /// The user context this tab owns.
+    pub fn user_context(&self) -> &str {
+        &self.user_context
+    }
+
+    /// The tab's top-level browsing context.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Closes the tab and removes its user context.
+    pub async fn close(self) -> ToolResult<()> {
+        Err(internal("not yet"))
+    }
+}
+
+#[async_trait]
+impl BrowserSession for Tab {
+    async fn navigate(&self, _: &str) -> ToolResult<()> {
+        Err(internal("not yet"))
+    }
+    async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
+        Err(internal("not yet"))
+    }
+    async fn probe_call(&self, _: Value) -> ToolResult<Value> {
+        Err(internal("not yet"))
+    }
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Err(internal("not yet"))
+    }
+    async fn perform_input(&self, _: Value) -> ToolResult<()> {
+        Err(internal("not yet"))
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        Err(internal("not yet"))
     }
 }
 
