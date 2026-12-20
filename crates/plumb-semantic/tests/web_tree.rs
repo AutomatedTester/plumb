@@ -100,13 +100,15 @@ contentinfo ""
         <tr><td>Socks</td><td>£3</td></tr></table>"##,
         tree: r##"
 table "Prices"
-  text "Prices"
-  row "Item Cost"
-    columnheader "Item"
-    columnheader "Cost"
-  row "Socks £3"
-    cell "Socks"
-    cell "£3"
+  caption ""
+    text "Prices"
+  rowgroup ""
+    row "Item Cost"
+      columnheader "Item"
+      columnheader "Cost"
+    row "Socks £3"
+      cell "Socks"
+      cell "£3"
 "##,
     },
     Fixture {
@@ -149,11 +151,10 @@ button "Help" [focusable] {press}
 "##,
     },
     Fixture {
-        name: "names from content include nested elements' names",
+        name: "names from content include nested elements' names; a button's children are presentational",
         html: r##"<button><img alt="Cart" width="8" height="8"> (3)</button>"##,
         tree: r##"
 button "Cart (3)" [focusable] {press}
-  img "Cart"
 "##,
     },
     Fixture {
@@ -177,6 +178,8 @@ text "Free"
         tree: r##"
 text "Country"
 combobox "Country" = "Spain" [focusable] {press}
+  option "France" [hidden] {press}
+  option "Spain" [hidden selected] {press}
 "##,
     },
     Fixture {
@@ -442,10 +445,11 @@ paragraph ""
 "##,
     },
     Fixture {
-        name: "inert content is hidden and cannot take focus",
-        html: r##"<div inert><button>Off</button></div>"##,
+        name: "inert content is left out, as in the browser's own tree",
+        html: r##"<div inert><button>Off</button></div><p>On</p>"##,
         tree: r##"
-button "Off" [hidden] {press}
+paragraph ""
+  text "On"
 "##,
     },
     Fixture {
@@ -454,6 +458,22 @@ button "Off" [hidden] {press}
         tree: r##"
 button "Upload" [focusable] {press}
 combobox "City" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "generated content counts toward names",
+        html: r##"<style>.search::before{content:"Search"}</style><button class="search"></button>"##,
+        tree: r##"
+button "Search" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "a header inside a shadow root's article is not a banner",
+        html: r##"<x-post></x-post><script>customElements.define("x-post", class extends HTMLElement {
+          constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<article><header>By Ada</header></article>"; } });</script>"##,
+        tree: r##"
+article ""
+  text "By Ada"
 "##,
     },
     Fixture {
