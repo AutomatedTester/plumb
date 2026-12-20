@@ -221,7 +221,8 @@ impl Recorder {
 
     /// Records every event already received, then stops. Returns the first
     /// failure to write, if any.
-    pub async fn stop(self) -> ToolResult<()> {
+    /// Stopping twice is a tool error.
+    pub async fn stop(&self) -> ToolResult<()> {
         let (done, wait) = oneshot::channel();
         self.ops.send(Op::Stop(done)).map_err(|_| stopped())?;
         match wait.await.map_err(|_| stopped())? {

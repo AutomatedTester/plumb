@@ -111,18 +111,24 @@ async fn an_unchanged_webdriverio_script_runs_through_plumb_and_is_recorded() {
         "{webdriver:?}"
     );
     assert!(
-        webdriver.iter().any(|c| c.ends_with("/url")),
+        webdriver.iter().any(|c| c.ends_with("/click")),
         "{webdriver:?}"
     );
     assert!(
         webdriver.last().unwrap().starts_with("DELETE /session/"),
         "{webdriver:?}"
     );
+    // In BiDi mode WebdriverIO navigates over BiDi, not classic /url.
+    let navigate = events
+        .iter()
+        .find(|e| e.stream == Stream::Action && e.body["command"] == "browsingContext.navigate")
+        .unwrap_or_else(|| panic!("WebdriverIO's BiDi navigate was not recorded: {events:?}"));
+    assert_eq!(navigate.body["source"], "bidi");
     assert!(
-        events.iter().any(|e| e.stream == Stream::Action
-            && e.body["source"] == "bidi"
-            && e.body["command"].is_string()),
-        "WebdriverIO's BiDi commands were not recorded: {events:?}"
+        events
+            .iter()
+            .any(|e| e.stream == Stream::Frame && e.cause == navigate.cause),
+        "no frame after the navigation: {events:?}"
     );
     assert!(
         events
