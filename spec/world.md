@@ -160,6 +160,13 @@ has its cookies, each for the time it had left. `snapshot.restore` answers
 `not_found` (next: `snapshot.save`) for an id nothing has saved. Snapshots
 hold browser state only; server state comes from tapes.
 
+`snapshot` (after the test's overrides) names the snapshot a session's test
+starts from. `session.new` computes its key from the build graph, restores it
+when it has been saved, and says which in its result (`SessionSnapshot`).
+When it has not been saved, the client builds the state with the setup
+function in that session, saves it with `snapshot.save` and that key, ends
+the session and starts a new one for the test, which is restored from it.
+
 A run that starts from a snapshot records it on the action stream when the
 restore finishes, before the app opens: `SnapshotRestoredBody` in
 [`timeline.schema.json`](timeline.schema.json), `{"source": "plumb",

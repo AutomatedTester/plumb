@@ -511,6 +511,47 @@ pub struct SessionNewResult {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// The snapshot the session's test starts from, when its world names
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SessionSnapshot>,
+}
+
+/// The snapshot a session's test starts from: its key, its id, and whether
+/// the session was restored from it before `session.new` answered. When
+/// `restored` is false nothing has saved that id yet: the client builds the
+/// state with the setup function in this session, saves it with
+/// `snapshot.save` and this key, and starts a new session for the test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSnapshot {
+    pub name: String,
+    pub setup: String,
+    pub inputs: String,
+    pub id: String,
+    pub restored: bool,
+}
+
+impl SessionSnapshot {
+    /// The snapshot `key` names, restored or not.
+    pub fn new(key: &SnapshotKey, restored: bool) -> Self {
+        SessionSnapshot {
+            name: key.name.clone(),
+            setup: key.setup.clone(),
+            inputs: key.inputs.clone(),
+            id: key.id(),
+            restored,
+        }
+    }
+
+    /// Its key, as `snapshot.save` takes it.
+    pub fn key(&self) -> SnapshotKey {
+        SnapshotKey {
+            name: self.name.clone(),
+            setup: self.setup.clone(),
+            inputs: self.inputs.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

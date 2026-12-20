@@ -310,6 +310,18 @@ export interface SnapshotKey {
   inputs: string;
 }
 
+/**
+ * The snapshot a session's test starts from: its key, its id, and whether
+ * the session was restored from it before session.new answered. When
+ * restored is false nothing has saved that id yet: build the state with the
+ * setup function in this session, save it with snapshot.save and this key,
+ * and start a new session for the test.
+ */
+export interface SessionSnapshot extends SnapshotKey {
+  id: string;
+  restored: boolean;
+}
+
 /** A snapshot's id: sha256 of "plumb.snapshot.v1", name, setup and inputs, joined by newlines. */
 export async function snapshotId(key: SnapshotKey): Promise<string> {
   const text = ["plumb.snapshot.v1", key.name, key.setup, key.inputs].join("\n");
@@ -374,7 +386,10 @@ export interface AssertResult {
 
 /** Params and result for each method. */
 export interface Methods {
-  "session.new": { params: { capabilities?: string[]; test?: string }; result: { session: string; run?: string } };
+  "session.new": {
+    params: { capabilities?: string[]; test?: string };
+    result: { session: string; run?: string; snapshot?: SessionSnapshot };
+  };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };
   "act.perform": {
