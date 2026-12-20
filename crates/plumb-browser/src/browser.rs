@@ -338,6 +338,8 @@ pub struct Browser {
     bidi: BidiClient,
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    /// Which frame input goes to.
+    input: crate::input::Router,
     // Field order matters: the browser is stopped before its driver.
     browser: BrowserGuard,
     server: BidiServer,
@@ -466,6 +468,7 @@ impl Browser {
             bidi,
             context,
             probe,
+            input: crate::input::Router::default(),
             browser,
             server,
         })
@@ -844,6 +847,7 @@ impl Driving<'_> {
     /// Waits until the new document is interactive (DOMContentLoaded).
     /// Settling beyond that is the probe's job.
     async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.input.reset();
         self.bidi
             .command(
                 "browsingContext.navigate",
@@ -914,10 +918,13 @@ impl Driving<'_> {
     }
 
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        // Firefox delivers input only to the frame it is sent to, and
+        // Chrome on macOS only sometimes reaches a cross-origin frame.
+        let (context, actions) = self.input.route(&self.bidi, &self.context, actions).await?;
         self.bidi
             .command(
                 "input.performActions",
-                json!({"context": self.context, "actions": actions}),
+                json!({"context": context, "actions": actions}),
             )
             .await?;
         Ok(())
