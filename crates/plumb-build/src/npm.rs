@@ -253,6 +253,16 @@ fn read_manifest(path: &Path) -> ToolResult<Manifest> {
 }
 
 impl Npm {
+    /// The directory of the workspace package called `name`, or `None` when
+    /// no workspace package has that name.
+    pub fn package_dir(&self, name: &str) -> ToolResult<Option<PathBuf>> {
+        Ok(self
+            .packages()?
+            .into_iter()
+            .find(|p| p.name == name)
+            .map(|p| p.dir))
+    }
+
     fn packages(&self) -> ToolResult<Vec<Package>> {
         let root = read_manifest(&self.root.join("package.json"))?;
         let patterns = match root.workspaces {
