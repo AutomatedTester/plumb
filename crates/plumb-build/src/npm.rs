@@ -1,0 +1,700 @@
+//! The TypeScript adapter: npm workspace packages, with edges from their
+//! declared dependencies and from the imports in their sources. Builds run
+//! each package's `build` script (its own `tsc`); tests run its `test`
+//! script with `node:test` reporting JUnit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use plumb_protocol::{
+    protocol::{ItemOutcome, RunItem},
+    tool::{ToolError, ToolResult},
+};
+use serde::Deserialize;
+
+use crate::{files, junit, BuildAdapter, Target, TargetKind};
+
+/// Files at the workspace root that feed every package's hash.
+pub const ROOT_INPUTS: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "tsconfig.base.json",
+    "tsconfig.json",
+];
+
+/// Source extensions scanned for imports.
+pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+#[derive(Debug, Clone)]
+pub struct Npm {
+    root: PathBuf,
+    npm: OsString,
+}
+
+impl Npm {
+    pub fn new(root: impl Into<PathBuf>) -> Npm {
+        Npm {
+            root: root.into(),
+            npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
+        }
+    }
+}
+
+impl BuildAdapter for Npm {
+    fn name(&self) -> &str {
+        "npm"
+    }
+
+    fn targets(&self) -> ToolResult<Vec<Target>> {
+        let packages = self.packages()?;
+        let node = Command::new("node")
+            .arg("--version")
+            .current_dir(&self.root)
+            .output()
+            .map_err(|e| internal(format!("cannot run node: {e}")))?;
+        let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
+        let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        let mut root_inputs: Vec<PathBuf> = ROOT_INPUTS
+            .iter()
+            .map(|f| self.root.join(f))
+            .filter(|p| p.is_file())
+            .collect();
+        root_inputs.sort();
+        packages
+            .iter()
+            .map(|p| {
+                let files = files::walk(&p.dir, "package.json")?;
+                let mut deps: BTreeSet<String> = p
+                    .manifest
+                    .declared()
+                    .filter(|d| names.contains(d))
+                    .map(|d| format!("{PREFIX}{d}"))
+                    .collect();
+                for f in files.iter().filter(|f| is_source(f)) {
+                    let text = std::fs::read_to_string(f).unwrap_or_default();
+                    for spec in imports(&text) {
+                        if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
+                            deps.insert(format!("{PREFIX}{name}"));
+                        }
+                    }
+                }
+                deps.remove(&format!("{PREFIX}{}", p.name));
+                let mut inputs = files;
+                inputs.extend(root_inputs.iter().cloned());
+                inputs.sort();
+                inputs.dedup();
+                Ok(Target {
+                    id: format!("{PREFIX}{}", p.name),
+                    kind: if p.manifest.bin.is_some() {
+                        TargetKind::Binary
+                    } else {
+                        TargetKind::Library
+                    },
+                    inputs,
+                    deps: deps.into_iter().collect(),
+                    stamps: vec![node.clone()],
+                })
+            })
+            .collect()
+    }
+
+    fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
+        targets
+            .iter()
+            .map(|t| {
+                let p = find(&packages, t)?;
+                if !p.manifest.scripts.contains_key("build") {
+                    return Ok(item(
+                        t,
+                        ItemOutcome::Skipped,
+                        Some("no build script".into()),
+                    ));
+                }
+                let out = self.npm(&["run", "build"], p, None)?;
+                Ok(if out.status.success() {
+                    item(t, ItemOutcome::Pass, None)
+                } else {
+                    item(t, ItemOutcome::Fail, Some(failure(&out)))
+                })
+            })
+            .collect()
+    }
+
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
+        let mut items = Vec::new();
+        for t in targets {
+            let p = find(&packages, t)?;
+            if !p.manifest.scripts.contains_key("test") {
+                continue;
+            }
+            // Tests import the package's build output, so build it first.
+            if p.manifest.scripts.contains_key("build") {
+                let out = self.npm(&["run", "build"], p, None)?;
+                if !out.status.success() {
+                    let why = format!("build failed: {}", failure(&out));
+                    items.push(item(t, ItemOutcome::Fail, Some(why)));
+                    continue;
+                }
+            }
+            let report = report_path();
+            let _ = std::fs::remove_file(&report);
+            let out = self.npm(&["test"], p, Some(&report))?;
+            let xml = std::fs::read_to_string(&report).unwrap_or_default();
+            let _ = std::fs::remove_file(&report);
+            let mut found = if xml.trim().is_empty() {
+                Vec::new()
+            } else {
+                junit::parse_named(&xml, |case| {
+                    let mut parts = case.suites.to_vec();
+                    parts.push(case.name);
+                    format!("{}::{}", p.name, parts.join(" > "))
+                })?
+            };
+            if found.is_empty() {
+                // No node:test report: the script's exit status is the result.
+                found.push(if out.status.success() {
+                    item(t, ItemOutcome::Pass, None)
+                } else {
+                    item(t, ItemOutcome::Fail, Some(failure(&out)))
+                });
+            } else if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail)
+            {
+                found.push(item(t, ItemOutcome::Fail, Some(failure(&out))));
+            }
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            items.extend(found);
+        }
+        Ok(items)
+    }
+}
+
+const PREFIX: &str = "npm:";
+
+struct Package {
+    name: String,
+    dir: PathBuf,
+    manifest: Manifest,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    workspaces: Option<Workspaces>,
+    #[serde(default)]
+    scripts: BTreeMap<String, String>,
+    #[serde(default)]
+    bin: Option<serde_json::Value>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    dev_dependencies: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    peer_dependencies: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    optional_dependencies: BTreeMap<String, serde_json::Value>,
+}
+
+impl Manifest {
+    fn declared(&self) -> impl Iterator<Item = &str> {
+        self.dependencies
+            .keys()
+            .chain(self.dev_dependencies.keys())
+            .chain(self.peer_dependencies.keys())
+            .chain(self.optional_dependencies.keys())
+            .map(String::as_str)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Workspaces {
+    List(Vec<String>),
+    Object { packages: Vec<String> },
+}
+
+fn read_manifest(path: &Path) -> ToolResult<Manifest> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(|e| internal(format!("bad {}: {e}", path.display())))
+}
+
+impl Npm {
+    fn packages(&self) -> ToolResult<Vec<Package>> {
+        let root = read_manifest(&self.root.join("package.json"))?;
+        let patterns = match root.workspaces {
+            Some(Workspaces::List(l)) | Some(Workspaces::Object { packages: l }) => l,
+            None => return Err(internal("the root package.json has no workspaces")),
+        };
+        let mut dirs = BTreeSet::new();
+        for pattern in &patterns {
+            let pattern = pattern.trim_end_matches('/');
+            if let Some(parent) = pattern.strip_suffix("/*") {
+                let parent = self.root.join(parent);
+                let entries = std::fs::read_dir(&parent)
+                    .map_err(|e| internal(format!("cannot read {}: {e}", parent.display())))?;
+                for e in entries.flatten() {
+                    if e.path().join("package.json").is_file() {
+                        dirs.insert(e.path());
+                    }
+                }
+            } else if pattern.contains('*') {
+                return Err(internal(format!(
+                    "unsupported workspaces pattern {pattern}: use a path or dir/*"
+                )));
+            } else {
+                dirs.insert(self.root.join(pattern));
+            }
+        }
+        dirs.into_iter()
+            .map(|dir| {
+                let manifest = read_manifest(&dir.join("package.json"))?;
+                let name = manifest
+                    .name
+                    .clone()
+                    .ok_or_else(|| internal(format!("{} has no name", dir.display())))?;
+                Ok(Package {
+                    name,
+                    dir,
+                    manifest,
+                })
+            })
+            .collect()
+    }
+
+    fn npm(&self, args: &[&str], p: &Package, report: Option<&Path>) -> ToolResult<Output> {
+        let mut cmd = Command::new(&self.npm);
+        cmd.args(args)
+            .arg(format!("--workspace={}", p.name))
+            .current_dir(&self.root)
+            .stdin(Stdio::null());
+        if let Some(report) = report {
+            let mut options = std::env::var_os("NODE_OPTIONS").unwrap_or_default();
+            if !options.is_empty() {
+                options.push(" ");
+            }
+            options.push("--test-reporter=junit \"--test-reporter-destination=");
+            options.push(report);
+            options.push("\"");
+            cmd.env("NODE_OPTIONS", options);
+        }
+        cmd.output()
+            .map_err(|e| internal(format!("cannot run npm: {e}")))
+    }
+}
+
+fn find<'a>(packages: &'a [Package], target: &str) -> ToolResult<&'a Package> {
+    let name = target
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| internal(format!("{target} is not an npm target")))?;
+    packages
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| internal(format!("no workspace package named {name}")))
+}
+
+fn report_path() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("plumb-junit-{}-{n}.xml", std::process::id()))
+}
+
+fn is_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
+}
+
+fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {
+    RunItem {
+        name: name.to_string(),
+        outcome,
+        reason,
+    }
+}
+
+/// The first error-looking line of a failed npm run.
+fn failure(out: &Output) -> String {
+    let code = out
+        .status
+        .code()
+        .map_or("a signal".to_string(), |c| format!("code {c}"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("npm warn"));
+    match line {
+        Some(l) => format!("exited with {code}: {l}"),
+        None => format!("exited with {code}"),
+    }
+}
+
+fn internal(msg: impl Into<String>) -> ToolError {
+    ToolError::Internal(msg.into())
+}
+
+/// The module specifiers a source file imports, re-exports or requires, in
+/// order of appearance.
+pub fn imports(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let keyword = ["import", "from", "require"]
+            .into_iter()
+            .find(|k| bytes[i..].starts_with(k.as_bytes()));
+        let Some(keyword) = keyword else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        i += keyword.len();
+        let bounded_before = start == 0 || !(ident(bytes[start - 1]) || bytes[start - 1] == b'.');
+        let bounded_after = i >= bytes.len() || !ident(bytes[i]);
+        if !(bounded_before && bounded_after) {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if keyword != "from" && j < bytes.len() && bytes[j] == b'(' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+            let quote = bytes[j];
+            if let Some(len) = bytes[j + 1..]
+                .iter()
+                .position(|&b| b == quote || b == b'\n')
+            {
+                if bytes[j + 1 + len] == quote {
+                    found.push(source[j + 1..j + 1 + len].to_string());
+                    i = j + 2 + len;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The package a bare specifier names: `@scope/name` or `name`, without any
+/// subpath. `None` for relative and absolute specifiers.
+pub fn package_of(specifier: &str) -> Option<&str> {
+    if specifier.starts_with('.') || specifier.starts_with('/') || specifier.contains(':') {
+        return None;
+    }
+    let mut parts = specifier.splitn(3, '/');
+    let first = parts.next()?;
+    if first.is_empty() {
+        return None;
+    }
+    if first.starts_with('@') {
+        let second = parts.next().filter(|s| !s.is_empty())?;
+        Some(&specifier[..first.len() + 1 + second.len()])
+    } else {
+        Some(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(root: &Path, p: &str, c: &str) {
+        let p = root.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, c).unwrap();
+    }
+
+    /// `@x/a` with tests; `@x/b` imports `@x/a` without declaring it;
+    /// `cli` declares `@x/b` and has no scripts.
+    fn workspace() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        write(
+            r,
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*","tools/cli"]}"#,
+        );
+        write(r, "tsconfig.base.json", "{}");
+        write(
+            r,
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"build":"node -e \"\"","test":"node --test"}}"#,
+        );
+        write(r, "packages/a/src/index.ts", "export const a = 1;\n");
+        write(
+            r,
+            "packages/a/test/a.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert';\n\
+             test('adds', () => assert.equal(1 + 1, 2));\n\
+             test('breaks', () => assert.equal(1, 2));\n",
+        );
+        write(r, "packages/a/node_modules/dep/index.js", "junk");
+        write(r, "packages/a/dist/index.js", "built");
+        write(
+            r,
+            "packages/b/package.json",
+            r#"{"name":"@x/b","scripts":{"build":"node -e \"process.exit(3)\""}}"#,
+        );
+        write(
+            r,
+            "packages/b/src/index.ts",
+            "import { a } from \"@x/a/deep\";\nimport fs from 'node:fs';\nexport const b = a;\n",
+        );
+        write(
+            r,
+            "tools/cli/package.json",
+            r#"{"name":"cli","bin":{"cli":"cli.js"},"dependencies":{"@x/b":"*","left-pad":"1"}}"#,
+        );
+        write(r, "tools/cli/cli.js", "");
+        t
+    }
+
+    fn sorted_targets(root: &Path) -> Vec<Target> {
+        let mut t = Npm::new(root).targets().unwrap();
+        t.sort_by(|a, b| a.id.cmp(&b.id));
+        t
+    }
+
+    fn rel(root: &Path, p: &Path) -> String {
+        p.strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    #[test]
+    fn reads_packages_edges_and_inputs_from_the_workspace() {
+        let t = workspace();
+        let targets = sorted_targets(t.path());
+        let ids: Vec<_> = targets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["npm:@x/a", "npm:@x/b", "npm:cli"]);
+
+        let (a, b, cli) = (&targets[0], &targets[1], &targets[2]);
+        assert!(a.deps.is_empty());
+        assert_eq!(b.deps, ["npm:@x/a"], "import edge");
+        assert_eq!(cli.deps, ["npm:@x/b"], "declared edge");
+        assert_eq!(a.kind, TargetKind::Library);
+        assert_eq!(cli.kind, TargetKind::Binary);
+
+        let inputs: Vec<_> = a.inputs.iter().map(|p| rel(t.path(), p)).collect();
+        assert_eq!(
+            inputs,
+            [
+                "package.json",
+                "packages/a/package.json",
+                "packages/a/src/index.ts",
+                "packages/a/test/a.test.mjs",
+                "tsconfig.base.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn import_cycles_are_kept_for_the_graph_to_collapse() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        write(r, "package.json", r#"{"workspaces":["p/*"]}"#);
+        write(r, "p/a/package.json", r#"{"name":"a"}"#);
+        write(r, "p/a/index.js", "require('b')");
+        write(r, "p/b/package.json", r#"{"name":"b"}"#);
+        write(r, "p/b/index.js", "export * from 'a';");
+        let targets = sorted_targets(r);
+        assert_eq!(targets[0].deps, ["npm:b"]);
+        assert_eq!(targets[1].deps, ["npm:a"]);
+        let g = crate::graph::Graph::new(r, &targets).unwrap();
+        assert_eq!(g.node_of("npm:a").unwrap().id, "npm:a+npm:b");
+    }
+
+    #[test]
+    fn a_root_without_workspaces_is_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "package.json", r#"{"name":"solo"}"#);
+        assert!(matches!(
+            Npm::new(t.path()).targets(),
+            Err(ToolError::Internal(m)) if m.contains("workspaces")
+        ));
+    }
+
+    #[test]
+    fn finds_every_kind_of_import() {
+        let src = r#"
+            import a from "a";
+            import { b } from 'b/sub';
+            import 'side-effect';
+            export * from "@s/c";
+            export { d } from '@s/d/deep/x.js';
+            const e = await import('e');
+            const f = require ( "f" );
+            import type { G } from "g";
+            const notAnImport = "from";
+            myimport("nope");
+            import x from './local';
+        "#;
+        assert_eq!(
+            imports(src),
+            [
+                "a",
+                "b/sub",
+                "side-effect",
+                "@s/c",
+                "@s/d/deep/x.js",
+                "e",
+                "f",
+                "g",
+                "./local",
+            ]
+        );
+    }
+
+    #[test]
+    fn names_the_package_of_a_specifier() {
+        assert_eq!(package_of("a"), Some("a"));
+        assert_eq!(package_of("a/b/c"), Some("a"));
+        assert_eq!(package_of("@s/n"), Some("@s/n"));
+        assert_eq!(package_of("@s/n/deep"), Some("@s/n"));
+        assert_eq!(package_of("./x"), None);
+        assert_eq!(package_of("../x"), None);
+        assert_eq!(package_of("/abs"), None);
+        assert_eq!(package_of("@broken"), None);
+    }
+
+    #[test]
+    fn reads_the_plumb_repo_itself() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = root.canonicalize().unwrap();
+        let ids: Vec<_> = sorted_targets(&root).into_iter().map(|t| t.id).collect();
+        for id in [
+            "npm:@plumb/client",
+            "npm:@plumb/liveview",
+            "npm:@plumb/probe-web",
+        ] {
+            assert!(ids.contains(&id.to_string()), "{id} in {ids:?}");
+        }
+    }
+
+    #[test]
+    fn tests_report_each_node_test_case() {
+        let t = workspace();
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("@x/a::adds", ItemOutcome::Pass),
+                ("@x/a::breaks", ItemOutcome::Fail)
+            ]
+        );
+        assert!(items[1].reason.is_some());
+    }
+
+    #[test]
+    fn test_names_include_their_describe_blocks() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/test/a.test.mjs",
+            "import { describe, it } from 'node:test';\n\
+             describe('X', () => it('same', () => {}));\n\
+             describe('Y', () => it('same', () => {}));\n",
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["@x/a::X > same", "@x/a::Y > same"]);
+    }
+
+    #[test]
+    fn tests_run_against_a_fresh_build() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"build":"node -e \"require('fs').writeFileSync('built.txt','v2')\"","test":"node --test"}}"#,
+        );
+        write(
+            t.path(),
+            "packages/a/test/a.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert';\nimport fs from 'node:fs';\n\
+             test('sees the build', () => assert.equal(fs.readFileSync('built.txt', 'utf8'), 'v2'));\n",
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].outcome, ItemOutcome::Pass, "{items:?}");
+    }
+
+    #[test]
+    fn a_failed_build_fails_the_tests_without_running_them() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/b/package.json",
+            r#"{"name":"@x/b","scripts":{"build":"node -e \"process.exit(3)\"","test":"node -e \"process.exit(0)\""}}"#,
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/b".into()]).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "npm:@x/b");
+        assert_eq!(items[0].outcome, ItemOutcome::Fail);
+        assert!(
+            items[0].reason.as_deref().unwrap().contains("build"),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn every_package_is_stamped_with_the_node_version() {
+        let t = workspace();
+        for target in sorted_targets(t.path()) {
+            assert!(
+                target.stamps.iter().any(|s| s.starts_with("node v")),
+                "{:?}",
+                target.stamps
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_without_a_test_script_has_no_tests() {
+        let t = workspace();
+        let items = Npm::new(t.path()).test(&["npm:cli".into()]).unwrap();
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    #[test]
+    fn builds_run_the_build_script() {
+        let t = workspace();
+        let npm = Npm::new(t.path());
+        let items = npm
+            .build(&["npm:@x/a".into(), "npm:@x/b".into(), "npm:cli".into()])
+            .unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("npm:@x/a", ItemOutcome::Pass),
+                ("npm:@x/b", ItemOutcome::Fail),
+                ("npm:cli", ItemOutcome::Skipped),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_package_is_a_tool_error() {
+        let t = workspace();
+        assert!(Npm::new(t.path()).test(&["npm:ghost".into()]).is_err());
+        assert!(Npm::new(t.path()).test(&["cargo:core".into()]).is_err());
+    }
+}

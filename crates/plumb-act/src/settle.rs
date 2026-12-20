@@ -1,0 +1,220 @@
+//! Settling: waiting for the probe's idle signal, never for a timer.
+
+use std::time::Duration;
+
+use plumb_browser::BrowserSession;
+use plumb_protocol::protocol::{Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage};
+
+use crate::ActResult;
+
+/// Which idle signal ends the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleFrom {
+    /// After `inputs` committing inputs (presses, key presses, wheel
+    /// turns). The probe marks each one with a `busy` whose only reason is
+    /// `input`, so an `idle` before the last mark was sent before the last
+    /// input landed and is ignored.
+    Input { inputs: usize },
+    /// After a page load. The fresh probe's first `idle` ends the wait.
+    Load,
+}
+
+/// What the app reported while it settled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settled {
+    /// The tree version the probe reported with its idle signal.
+    pub version: u64,
+    /// Log lines the probe sent on the way.
+    pub logs: Vec<(LogLevel, String)>,
+}
+
+/// Reads probe messages until the app is idle. If it is still busy at the
+/// ceiling, fails with `not_idle` naming what was pending.
+///
+/// The wait ends by dropping the `next_probe_message` future at the
+/// ceiling, so the browser session must not lose a message when that
+/// future is dropped (a `tokio::sync::mpsc` receiver is safe).
+pub async fn settle(
+    browser: &dyn BrowserSession,
+    from: SettleFrom,
+    ceiling: Duration,
+) -> ActResult<Settled> {
+    let deadline = tokio::time::Instant::now() + ceiling;
+    // Input marks still to see before an idle counts.
+    let mut marks_left = match from {
+        SettleFrom::Input { inputs } => inputs,
+        SettleFrom::Load => 0,
+    };
+    let mut pending: Vec<String> = Vec::new();
+    let mut logs = Vec::new();
+    loop {
+        let message = match tokio::time::timeout_at(deadline, browser.next_probe_message()).await {
+            Ok(message) => message?,
+            Err(_) => return Err(not_idle(ceiling, &pending)),
+        };
+        match message {
+            ProbeMessage::Busy { reasons } => {
+                if reasons.len() == 1 && reasons[0] == INPUT {
+                    marks_left = marks_left.saturating_sub(1);
+                }
+                pending = reasons;
+            }
+            ProbeMessage::Idle { version } if marks_left == 0 => {
+                return Ok(Settled { version, logs });
+            }
+            ProbeMessage::Idle { .. } => pending.clear(),
+            ProbeMessage::Log { level, text } => logs.push((level, text)),
+            ProbeMessage::TreeDiff { .. } | ProbeMessage::Version { .. } => {}
+        }
+    }
+}
+
+/// The probe's mark for an input it saw: a busy with this as its only
+/// reason.
+const INPUT: &str = "input";
+
+/// The error for an app that never went idle.
+fn not_idle(ceiling: Duration, pending: &[String]) -> Error {
+    let what = if pending.is_empty() {
+        "no signal from the probe".to_string()
+    } else {
+        format!("still pending: {}", pending.join(", "))
+    };
+    Error::new(
+        ErrorKind::NotIdle,
+        format!("not idle after {}ms: {what}", ceiling.as_millis()),
+    )
+    .with_next(vec![NextCall {
+        method: Method::TreeGet,
+        params: None,
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{page, FakePage};
+
+    fn page_saying(messages: Vec<ProbeMessage>) -> FakePage {
+        let p = FakePage::new(page(vec![]));
+        p.state.lock().unwrap().messages.extend(messages);
+        p
+    }
+
+    fn busy(reasons: &[&str]) -> ProbeMessage {
+        ProbeMessage::Busy {
+            reasons: reasons.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn after_input_it_ends_on_idle_following_the_input_busy() {
+        let p = page_saying(vec![
+            busy(&["input"]),
+            busy(&["fetch GET /api/orders"]),
+            ProbeMessage::Idle { version: 7 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.version, 7);
+    }
+
+    #[tokio::test]
+    async fn an_idle_from_before_the_input_is_ignored() {
+        let p = page_saying(vec![
+            ProbeMessage::Idle { version: 3 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 4 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.version, 4);
+    }
+
+    #[tokio::test]
+    async fn it_waits_for_the_idle_after_the_last_of_several_inputs() {
+        // Typing "42": a frame passed between the two keys.
+        let p = page_saying(vec![
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 2 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 2 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.version, 3);
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_that_merely_includes_input_is_not_an_input_mark() {
+        let p = page_saying(vec![
+            busy(&["key pressed", "input"]),
+            ProbeMessage::Idle { version: 2 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.version, 3);
+    }
+
+    #[tokio::test]
+    async fn after_a_load_the_first_idle_ends_the_wait() {
+        let p = page_saying(vec![ProbeMessage::Idle { version: 1 }]);
+        let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
+        assert_eq!(s.version, 1);
+    }
+
+    #[tokio::test]
+    async fn logs_on_the_way_are_kept() {
+        let p = page_saying(vec![
+            busy(&["input"]),
+            ProbeMessage::Log {
+                level: LogLevel::Warn,
+                text: "slow".into(),
+            },
+            ProbeMessage::Idle { version: 2 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(s.logs, vec![(LogLevel::Warn, "slow".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn still_busy_at_the_ceiling_is_not_idle_naming_what_is_pending() {
+        let p = page_saying(vec![
+            busy(&["input"]),
+            busy(&["fetch GET /api/orders", "timer 300ms"]),
+        ]);
+        let err = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert!(
+            err.message.contains("fetch GET /api/orders"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("timer 300ms"), "{}", err.message);
+        assert!(err.message.contains("50ms"), "{}", err.message);
+        assert_eq!(err.data.next[0].method, Method::TreeGet);
+    }
+
+    #[tokio::test]
+    async fn a_silent_probe_is_not_idle_and_says_so() {
+        let p = page_saying(vec![]);
+        let err = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert!(err.message.contains("no signal"), "{}", err.message);
+    }
+}

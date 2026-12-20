@@ -1,0 +1,210 @@
+// The fluent API: app.button("Pay").tap(), expect(el).toBeVisible(),
+// history.once(el). Each method is exactly one protocol call. The client
+// resolves nothing, waits for nothing and retries nothing: the daemon does
+// all of that, so every language behaves the same.
+import type { AssertResult, EventMatcher, Locator, Method, Methods, Outcome, Stream } from "./protocol.ts";
+
+/** Anything that can make a protocol call: a PlumbClient, or a fake in tests. */
+export interface Caller {
+  call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]>;
+}
+
+/** The daemon judged the app wrong: an action or assertion failed. */
+export class PlumbFailure extends Error {
+  readonly events: number[];
+  constructor(detail: string, events: number[] = []) {
+    super(detail);
+    this.name = "PlumbFailure";
+    this.events = events;
+  }
+}
+
+/** Plumb itself failed. This is neither a pass nor a fail of the app. */
+export class PlumbToolError extends Error {
+  readonly events: number[];
+  constructor(detail: string, events: number[] = []) {
+    super(detail);
+    this.name = "PlumbToolError";
+    this.events = events;
+  }
+}
+
+function verdict(outcome: Outcome, detail: string, events?: number[]): void {
+  if (outcome === "fail") throw new PlumbFailure(detail, events);
+  if (outcome === "tool_error") throw new PlumbToolError(detail, events);
+}
+
+function assertion(result: AssertResult): AssertResult {
+  verdict(result.outcome, result.detail, result.events);
+  return result;
+}
+
+type ActResult = Methods["act.perform"]["result"];
+
+/** A place to look for elements: the whole app, or inside another element. */
+export class Scope {
+  readonly session: Session;
+  readonly #within: Locator | undefined;
+
+  constructor(session: Session, within?: Locator) {
+    this.session = session;
+    this.#within = within;
+  }
+
+  /** Any element by its role and, optionally, its accessible name. */
+  role(role: string, name?: string): Element {
+    const locator: Locator = { role };
+    if (name !== undefined) locator.name = name;
+    if (this.#within) locator.within = this.#within;
+    return new Element(this.session, locator);
+  }
+
+  /** The escape hatch: an element with a declared test handle. */
+  handle(handle: string): Element {
+    const locator: Locator = { handle };
+    if (this.#within) locator.within = this.#within;
+    return new Element(this.session, locator);
+  }
+
+  alert(name?: string): Element { return this.role("alert", name); }
+  button(name?: string): Element { return this.role("button", name); }
+  checkbox(name?: string): Element { return this.role("checkbox", name); }
+  dialog(name?: string): Element { return this.role("dialog", name); }
+  heading(name?: string): Element { return this.role("heading", name); }
+  img(name?: string): Element { return this.role("img", name); }
+  link(name?: string): Element { return this.role("link", name); }
+  list(name?: string): Element { return this.role("list", name); }
+  navigation(name?: string): Element { return this.role("navigation", name); }
+  region(name?: string): Element { return this.role("region", name); }
+  row(name?: string): Element { return this.role("row", name); }
+  searchbox(name?: string): Element { return this.role("searchbox", name); }
+  status(name?: string): Element { return this.role("status", name); }
+  table(name?: string): Element { return this.role("table", name); }
+  textbox(name?: string): Element { return this.role("textbox", name); }
+  tree(name?: string): Element { return this.role("tree", name); }
+  treeitem(name?: string): Element { return this.role("treeitem", name); }
+}
+
+/** One element, found by meaning. Look inside it with the Scope methods. */
+export class Element extends Scope {
+  readonly locator: Locator;
+
+  constructor(session: Session, locator: Locator) {
+    super(session, locator);
+    this.locator = locator;
+  }
+
+  tap(): Promise<ActResult> { return this.#act("tap"); }
+  type(text: string): Promise<ActResult> { return this.#act("type", text); }
+  choose(option: string): Promise<ActResult> { return this.#act("choose", option); }
+  scroll(): Promise<ActResult> { return this.#act("scroll"); }
+  hover(): Promise<ActResult> { return this.#act("hover"); }
+
+  async #act(intent: Methods["act.perform"]["params"]["intent"], text?: string): Promise<ActResult> {
+    const params: Methods["act.perform"]["params"] = { session: this.session.id, intent, locator: this.locator };
+    if (text !== undefined) params.text = text;
+    const result = await this.session.caller.call("act.perform", params);
+    verdict(result.outcome, `${intent} on ${describe(this.locator)}: ${result.outcome}`);
+    return result;
+  }
+}
+
+function describe(locator: Locator): string {
+  const self = "handle" in locator ? `handle "${locator.handle}"` : `${locator.role}${locator.name === undefined ? "" : ` "${locator.name}"`}`;
+  return locator.within ? `${self} in ${describe(locator.within)}` : self;
+}
+
+type Expected = Methods["assert.state"]["params"]["expect"];
+
+/** State assertions on one element, each read once from the settled tree. */
+export class Expectation {
+  readonly #element: Element;
+  constructor(element: Element) {
+    this.#element = element;
+  }
+  toBeVisible(): Promise<AssertResult> { return this.#check({ visible: true }); }
+  toBeHidden(): Promise<AssertResult> { return this.#check({ visible: false }); }
+  toBeEnabled(): Promise<AssertResult> { return this.#check({ enabled: true }); }
+  toBeDisabled(): Promise<AssertResult> { return this.#check({ enabled: false }); }
+  toHaveValue(value: string): Promise<AssertResult> { return this.#check({ value }); }
+  toHaveName(name: string): Promise<AssertResult> { return this.#check({ name }); }
+
+  async #check(expected: Expected): Promise<AssertResult> {
+    const { session, locator } = this.#element;
+    return assertion(await session.caller.call("assert.state", { session: session.id, locator, expect: expected }));
+  }
+}
+
+/** Assert on the element's settled state. */
+export function expect(element: Element): Expectation {
+  return new Expectation(element);
+}
+
+/** An event to look for: an element means "an action on it". */
+export type Subject = Element | EventMatcher;
+
+function matcher(subject: Subject): EventMatcher {
+  return subject instanceof Element ? { stream: "action", locator: subject.locator } : subject;
+}
+
+/** History assertions, answered from the run's timeline. */
+export class History {
+  readonly #session: Session;
+  constructor(session: Session) {
+    this.#session = session;
+  }
+  once(subject: Subject): Promise<AssertResult> { return this.#check("once", subject); }
+  never(subject: Subject): Promise<AssertResult> { return this.#check("never", subject); }
+  before(subject: Subject, other: Subject): Promise<AssertResult> { return this.#check("before", subject, other); }
+
+  async #check(predicate: "once" | "never" | "before", subject: Subject, other?: Subject): Promise<AssertResult> {
+    const params: Methods["assert.history"]["params"] = { session: this.#session.id, predicate, subject: matcher(subject) };
+    if (other !== undefined) params.other = matcher(other);
+    return assertion(await this.#session.caller.call("assert.history", params));
+  }
+}
+
+/** One session with the daemon: one app, one run. */
+export class Session {
+  readonly caller: Caller;
+  readonly id: string;
+  readonly run: string | undefined;
+  readonly app: Scope;
+  readonly history: History;
+
+  private constructor(caller: Caller, id: string, run: string | undefined) {
+    this.caller = caller;
+    this.id = id;
+    this.run = run;
+    this.app = new Scope(this);
+    this.history = new History(this);
+  }
+
+  static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
+    const { session, run } = await caller.call("session.new", options);
+    return new Session(caller, session, run);
+  }
+
+  open(url: string): Promise<Methods["app.open"]["result"]> {
+    return this.caller.call("app.open", { session: this.id, url });
+  }
+
+  expect(element: Element): Expectation {
+    return expect(element);
+  }
+
+  tree(options: Omit<Methods["tree.get"]["params"], "session"> = {}): Promise<Methods["tree.get"]["result"]> {
+    return this.caller.call("tree.get", { session: this.id, ...options });
+  }
+
+  timeline(options: { streams?: Stream[]; from_seq?: number; to_seq?: number; max_bytes?: number } = {}): Promise<
+    Methods["timeline.query"]["result"]
+  > {
+    if (this.run === undefined) return Promise.reject(new Error("this session has no run to query"));
+    return this.caller.call("timeline.query", { run: this.run, ...options });
+  }
+
+  async end(): Promise<void> {
+    await this.caller.call("session.end", { session: this.id });
+  }
+}

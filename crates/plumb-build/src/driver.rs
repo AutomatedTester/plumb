@@ -1,0 +1,968 @@
+//! The build driver: joins every adapter's targets into one hashed graph,
+//! builds, and runs tests, skipping a node whose hash and last result are
+//! unchanged.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use plumb_protocol::{
+    protocol::{
+        BuildRunParams, ItemOutcome, Outcome, RunItem, RunResult, Selection, TestRunParams,
+    },
+    tool::{ToolError, ToolResult},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::cargo::Cargo;
+use crate::graph::Graph;
+use crate::npm::Npm;
+use crate::{files, BuildAdapter, Target};
+
+/// What one build or test call did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub outcome: Outcome,
+    pub items: Vec<RunItem>,
+}
+
+impl Report {
+    /// Fail if anything failed, else tool error if Plumb itself failed
+    /// anywhere, else pass.
+    pub fn from_items(items: Vec<RunItem>) -> Report {
+        let any = |o| items.iter().any(|i| i.outcome == o);
+        let outcome = if any(ItemOutcome::Fail) {
+            Outcome::Fail
+        } else if any(ItemOutcome::ToolError) {
+            Outcome::ToolError
+        } else {
+            Outcome::Pass
+        };
+        Report { outcome, items }
+    }
+
+    pub fn into_result(self, run: impl Into<String>) -> RunResult {
+        RunResult {
+            outcome: self.outcome,
+            run: run.into(),
+            items: self.items,
+        }
+    }
+}
+
+pub struct Driver {
+    root: PathBuf,
+    state_dir: PathBuf,
+    adapters: Vec<Box<dyn BuildAdapter>>,
+}
+
+impl Driver {
+    /// A driver with no adapters, keeping its state in `target/plumb`.
+    pub fn new(root: impl Into<PathBuf>) -> Driver {
+        let root = root.into();
+        Driver {
+            state_dir: root.join("target").join("plumb"),
+            root,
+            adapters: Vec::new(),
+        }
+    }
+
+    /// A driver with an adapter for each ecosystem found at the root: Cargo
+    /// for a `Cargo.toml`, npm for a `package.json` with workspaces.
+    pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
+        let mut driver = Driver::new(root);
+        let root = driver.root.clone();
+        if root.join("Cargo.toml").is_file() {
+            driver = driver.with_adapter(Cargo::new(&root));
+        }
+        let has_workspaces = std::fs::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|v| v.get("workspaces").is_some());
+        if has_workspaces {
+            driver = driver.with_adapter(Npm::new(&root));
+        }
+        driver
+    }
+
+    pub fn with_adapter(mut self, adapter: impl BuildAdapter + 'static) -> Driver {
+        self.adapters.push(Box::new(adapter));
+        self
+    }
+
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Driver {
+        self.state_dir = dir.into();
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The names of the adapters in use.
+    pub fn adapters(&self) -> Vec<&str> {
+        self.adapters.iter().map(|a| a.name()).collect()
+    }
+
+    /// Every adapter's targets, hashed into one graph.
+    pub fn graph(&self) -> ToolResult<Graph> {
+        Ok(self.plan()?.0)
+    }
+
+    /// Builds the named targets, or every target.
+    pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
+        let (graph, owner) = self.plan()?;
+        let targets: Vec<String> = match &params.targets {
+            Some(named) => {
+                if let Some(t) = named.iter().find(|t| !owner.contains_key(t.as_str())) {
+                    return Err(ToolError::Internal(format!("no target named {t}")));
+                }
+                named.clone()
+            }
+            None => graph.nodes().flat_map(|n| n.members.clone()).collect(),
+        };
+        let mut items = Vec::new();
+        for (i, adapter) in self.adapters.iter().enumerate() {
+            let mine: Vec<String> = targets
+                .iter()
+                .filter(|t| owner[t.as_str()] == i)
+                .cloned()
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            match adapter.build(&mine) {
+                Ok(found) => items.extend(found),
+                Err(e) => items.extend(mine.iter().map(|t| tool_error(t, &e))),
+            }
+        }
+        Ok(Report::from_items(items))
+    }
+
+    /// Runs tests. `all` runs every test; `affected` skips each node whose
+    /// hash is unchanged since a run where all its tests passed. `filter`
+    /// keeps the targets whose id contains it.
+    pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
+        let (graph, owner) = self.plan()?;
+        let mut results = self.load();
+        let mut items = Vec::new();
+        let mut tested = Vec::new();
+        for node in graph.nodes() {
+            if let Some(f) = &params.filter {
+                if !node.members.iter().any(|m| m.contains(f.as_str())) {
+                    continue;
+                }
+            }
+            if params.selection == Selection::Affected {
+                if let Some(last) = results
+                    .nodes
+                    .get(&node.id)
+                    .filter(|r| r.hash == node.hash && r.passed())
+                {
+                    let reason = format!("unchanged at {}; passed last run", node.hash);
+                    items.extend(last.items.iter().map(|i| RunItem {
+                        name: i.name.clone(),
+                        outcome: ItemOutcome::Skipped,
+                        reason: Some(reason.clone()),
+                    }));
+                    continue;
+                }
+            }
+            let adapter = &self.adapters[owner[node.members[0].as_str()]];
+            match adapter.test(&node.members) {
+                Ok(found) => {
+                    results.nodes.insert(
+                        node.id.clone(),
+                        NodeResult {
+                            hash: node.hash.clone(),
+                            items: found.clone(),
+                        },
+                    );
+                    items.extend(found);
+                }
+                Err(e) => {
+                    results.nodes.remove(&node.id);
+                    items.push(tool_error(&node.id, &e));
+                }
+            }
+            tested.push((node.id.clone(), node.hash.clone()));
+        }
+        // A result only counts for the content it ran against: forget any
+        // node whose inputs moved while the tests ran.
+        if !tested.is_empty() {
+            let after = self.graph().ok();
+            for (id, hash) in tested {
+                let same = after
+                    .as_ref()
+                    .and_then(|g| g.node(&id))
+                    .is_some_and(|n| n.hash == hash);
+                if !same {
+                    results.nodes.remove(&id);
+                }
+            }
+        }
+        self.save(&results)?;
+        Ok(Report::from_items(items))
+    }
+
+    /// What CI runs: build everything, then test everything, ignoring the
+    /// graph's skips.
+    pub fn ci(&self) -> ToolResult<Report> {
+        let mut items = self.build(&BuildRunParams::default())?.items;
+        items.extend(
+            self.test(&TestRunParams {
+                selection: Selection::All,
+                filter: None,
+            })?
+            .items,
+        );
+        Ok(Report::from_items(items))
+    }
+
+    /// The graph, and which adapter owns each target.
+    fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
+        let mut targets = Vec::new();
+        let mut owner = BTreeMap::new();
+        for (i, adapter) in self.adapters.iter().enumerate() {
+            for t in adapter.targets()? {
+                owner.insert(t.id.clone(), i);
+                targets.push(t);
+            }
+        }
+        self.config()?.apply(&self.root, &mut targets)?;
+        Ok((Graph::new(&self.root, &targets)?, owner))
+    }
+
+    fn config(&self) -> ToolResult<Config> {
+        let path = self.root.join("plumb.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|e| ToolError::Internal(format!("bad plumb.toml: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(ToolError::Internal(format!("cannot read plumb.toml: {e}"))),
+        }
+    }
+
+    fn results_path(&self) -> PathBuf {
+        self.state_dir.join("test-results.json")
+    }
+
+    /// Unreadable or missing results mean nothing is known: run everything.
+    fn load(&self) -> Results {
+        std::fs::read_to_string(self.results_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, results: &Results) -> ToolResult<()> {
+        let io = |e: std::io::Error| ToolError::Internal(format!("cannot save test results: {e}"));
+        std::fs::create_dir_all(&self.state_dir).map_err(io)?;
+        let json =
+            serde_json::to_vec_pretty(results).map_err(|e| ToolError::Internal(e.to_string()))?;
+        // Write then rename, so an interrupted run never leaves half a file.
+        let tmp = self
+            .results_path()
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, json).map_err(io)?;
+        std::fs::rename(&tmp, self.results_path()).map_err(io)
+    }
+}
+
+/// What one watch step saw and did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchReport {
+    /// Nodes whose hash changed since the last step, in dependency order.
+    pub changed: Vec<String>,
+    /// The rebuild of the changed nodes and their dependents.
+    pub build: Report,
+    /// The affected tests.
+    pub test: Report,
+}
+
+/// `plumb watch`: polls the graph, and when a hash moves, rebuilds the
+/// changed targets and their dependents and reruns the affected tests.
+pub struct Watcher<'a> {
+    driver: &'a Driver,
+    seen: Option<BTreeMap<String, String>>,
+}
+
+impl<'a> Watcher<'a> {
+    pub fn new(driver: &'a Driver) -> Watcher<'a> {
+        Watcher { driver, seen: None }
+    }
+
+    /// One step. The first step treats every node as changed. Returns
+    /// `None` when nothing changed.
+    pub fn poll(&mut self) -> ToolResult<Option<WatchReport>> {
+        let graph = self.driver.graph()?;
+        let now: BTreeMap<String, String> = graph
+            .nodes()
+            .map(|n| (n.id.clone(), n.hash.clone()))
+            .collect();
+        let changed: Vec<&crate::graph::Node> = graph
+            .nodes()
+            .filter(|n| self.seen.as_ref().and_then(|s| s.get(&n.id)) != Some(&n.hash))
+            .collect();
+        if changed.is_empty() && self.seen.is_some() {
+            return Ok(None);
+        }
+        // A node's hash covers its dependencies', so every dependent of a
+        // change has changed too.
+        let targets = changed.iter().flat_map(|n| n.members.clone()).collect();
+        let build = self.driver.build(&BuildRunParams {
+            targets: Some(targets),
+        })?;
+        let test = self.driver.test(&TestRunParams {
+            selection: Selection::Affected,
+            filter: None,
+        })?;
+        // Only now, so a step that fails is retried on the next poll.
+        self.seen = Some(now);
+        Ok(Some(WatchReport {
+            changed: changed.iter().map(|n| n.id.clone()).collect(),
+            build,
+            test,
+        }))
+    }
+
+    /// Polls every `interval` until `on_step` returns false. Steps where
+    /// nothing changed are not reported.
+    pub fn run(
+        &mut self,
+        interval: std::time::Duration,
+        mut on_step: impl FnMut(ToolResult<WatchReport>) -> bool,
+    ) {
+        loop {
+            let keep_going = match self.poll() {
+                Ok(None) => true,
+                Ok(Some(report)) => on_step(Ok(report)),
+                Err(e) => on_step(Err(e)),
+            };
+            if !keep_going {
+                return;
+            }
+            std::thread::sleep(interval);
+        }
+    }
+}
+
+/// The `[build]` table of `plumb.toml`. Other tables belong to other parts
+/// of Plumb and are ignored here.
+///
+/// ```toml
+/// [build.targets."cargo:plumb-protocol"]
+/// inputs = ["spec"]          # files or directories, from the repo root
+/// deps = ["npm:@plumb/x"]    # extra edges, such as across ecosystems
+/// env = ["PLUMB_BIN"]        # variables whose values feed the hash
+/// ```
+#[derive(Debug, Default, Deserialize)]
+struct Config {
+    #[serde(default)]
+    build: BuildConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildConfig {
+    #[serde(default)]
+    targets: BTreeMap<String, TargetConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetConfig {
+    #[serde(default)]
+    inputs: Vec<PathBuf>,
+    #[serde(default)]
+    deps: Vec<String>,
+    #[serde(default)]
+    env: Vec<String>,
+}
+
+impl Config {
+    fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
+        for (id, extra) in &self.build.targets {
+            let t = targets.iter_mut().find(|t| &t.id == id).ok_or_else(|| {
+                ToolError::Internal(format!("plumb.toml names unknown target {id}"))
+            })?;
+            for input in &extra.inputs {
+                let path = root.join(input);
+                if path.is_dir() {
+                    t.inputs.extend(files::walk(&path, "")?);
+                } else if path.is_file() {
+                    t.inputs.push(path);
+                } else {
+                    return Err(ToolError::Internal(format!(
+                        "plumb.toml: input {} of {id} does not exist",
+                        input.display()
+                    )));
+                }
+            }
+            t.deps.extend(extra.deps.iter().cloned());
+            for var in &extra.env {
+                t.stamps.push(match std::env::var(var) {
+                    Ok(v) => format!("env {var}={v}"),
+                    Err(_) => format!("env {var} unset"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The last test result of each node, kept between runs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Results {
+    nodes: BTreeMap<String, NodeResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeResult {
+    hash: String,
+    items: Vec<RunItem>,
+}
+
+impl NodeResult {
+    fn passed(&self) -> bool {
+        self.items
+            .iter()
+            .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
+    }
+}
+
+fn tool_error(name: &str, e: &ToolError) -> RunItem {
+    RunItem {
+        name: name.to_string(),
+        outcome: ItemOutcome::ToolError,
+        reason: Some(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TargetKind;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    /// An adapter over fixed targets whose tests pass unless the target's
+    /// first input contains `FAIL`, and which records every call.
+    #[derive(Clone)]
+    struct Fake {
+        name: &'static str,
+        targets: Vec<Target>,
+        calls: Arc<Mutex<Vec<String>>>,
+        broken: Option<&'static str>,
+        /// A file to write while tests run, as an editor saving mid-run.
+        edit_during_test: Option<(PathBuf, &'static str)>,
+        /// Counts down on each `targets` call; the call that reaches zero
+        /// fails.
+        fail_targets_in: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl Fake {
+        fn calls(&self) -> Vec<String> {
+            std::mem::take(&mut self.calls.lock().unwrap())
+        }
+        fn outcome(&self, target: &str) -> ItemOutcome {
+            let t = self.targets.iter().find(|t| t.id == target).unwrap();
+            if fs::read_to_string(&t.inputs[0]).unwrap().contains("FAIL") {
+                ItemOutcome::Fail
+            } else {
+                ItemOutcome::Pass
+            }
+        }
+    }
+
+    impl BuildAdapter for Fake {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn targets(&self) -> ToolResult<Vec<Target>> {
+            let mut left = self.fail_targets_in.lock().unwrap();
+            if let Some(n) = left.as_mut() {
+                *n -= 1;
+                if *n == 0 {
+                    *left = None;
+                    return Err(ToolError::Internal("half-saved manifest".into()));
+                }
+            }
+            Ok(self.targets.clone())
+        }
+        fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("build {}", targets.join(",")));
+            Ok(targets
+                .iter()
+                .map(|t| RunItem {
+                    name: t.clone(),
+                    outcome: self.outcome(t),
+                    reason: None,
+                })
+                .collect())
+        }
+        fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("test {}", targets.join(",")));
+            if let Some((path, content)) = &self.edit_during_test {
+                fs::write(path, content).unwrap();
+            }
+            if self.broken.is_some_and(|b| targets.iter().any(|t| t == b)) {
+                return Err(ToolError::Internal("runner crashed".into()));
+            }
+            Ok(targets
+                .iter()
+                .flat_map(|t| {
+                    ["one", "two"].map(|n| RunItem {
+                        name: format!("{t}::{n}"),
+                        outcome: self.outcome(t),
+                        reason: None,
+                    })
+                })
+                .collect())
+        }
+    }
+
+    struct Repo {
+        dir: tempfile::TempDir,
+        fake: Fake,
+    }
+
+    impl Repo {
+        /// lib <- app, and tool on its own.
+        fn new() -> Repo {
+            let dir = tempfile::tempdir().unwrap();
+            let mk = |id: &str, deps: &[&str]| {
+                let file = dir.path().join(format!("{id}.src"));
+                fs::write(&file, id).unwrap();
+                Target {
+                    id: format!("fake:{id}"),
+                    kind: TargetKind::Library,
+                    inputs: vec![file],
+                    deps: deps.iter().map(|d| format!("fake:{d}")).collect(),
+                    stamps: Vec::new(),
+                }
+            };
+            let targets = vec![mk("lib", &[]), mk("app", &["lib"]), mk("tool", &[])];
+            let fake = Fake {
+                name: "fake",
+                targets,
+                calls: Arc::default(),
+                broken: None,
+                edit_during_test: None,
+                fail_targets_in: Arc::default(),
+            };
+            Repo { dir, fake }
+        }
+        fn driver(&self) -> Driver {
+            Driver::new(self.dir.path()).with_adapter(self.fake.clone())
+        }
+        fn edit(&self, id: &str, content: &str) {
+            fs::write(self.dir.path().join(format!("{id}.src")), content).unwrap();
+        }
+    }
+
+    fn affected() -> TestRunParams {
+        TestRunParams {
+            selection: Selection::Affected,
+            filter: None,
+        }
+    }
+
+    fn all() -> TestRunParams {
+        TestRunParams {
+            selection: Selection::All,
+            filter: None,
+        }
+    }
+
+    fn outcomes(r: &Report) -> Vec<(&str, ItemOutcome)> {
+        r.items
+            .iter()
+            .map(|i| (i.name.as_str(), i.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_run_tests_every_node_in_dependency_order() {
+        let repo = Repo::new();
+        let r = repo.driver().test(&affected()).unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.items.len(), 6);
+        let calls = repo.fake.calls();
+        let pos = |c: &str| calls.iter().position(|x| x == c).unwrap();
+        assert!(pos("test fake:lib") < pos("test fake:app"), "{calls:?}");
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn a_rerun_with_no_changes_skips_every_test_and_names_the_hash() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        let r = d.test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.items.len(), 6);
+        let graph = d.graph().unwrap();
+        for i in &r.items {
+            assert_eq!(i.outcome, ItemOutcome::Skipped, "{i:?}");
+            let target = i.name.split("::").next().unwrap();
+            let hash = &graph.node_of(target).unwrap().hash;
+            assert!(
+                i.reason.as_deref().unwrap().contains(hash.as_str()),
+                "{i:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn editing_one_target_reruns_it_and_its_dependents_only() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        repo.edit("lib", "lib v2");
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:lib", "test fake:app"]);
+
+        repo.edit("app", "app v2");
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:app"]);
+        let skipped = r.items.iter().filter(|i| i.outcome == ItemOutcome::Skipped);
+        assert_eq!(skipped.count(), 4);
+    }
+
+    #[test]
+    fn a_failing_node_reruns_even_when_unchanged() {
+        let repo = Repo::new();
+        repo.edit("tool", "FAIL");
+        let d = repo.driver();
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(r.outcome, Outcome::Fail);
+        repo.fake.calls();
+
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+        assert_eq!(r.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn results_survive_a_new_driver() {
+        let repo = Repo::new();
+        repo.driver().test(&affected()).unwrap();
+        repo.fake.calls();
+        repo.driver().test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+    }
+
+    #[test]
+    fn selection_all_ignores_the_graph() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+        let r = d.test(&all()).unwrap();
+        assert_eq!(repo.fake.calls().len(), 3);
+        assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Pass));
+    }
+
+    #[test]
+    fn a_filter_keeps_matching_targets() {
+        let repo = Repo::new();
+        let r = repo
+            .driver()
+            .test(&TestRunParams {
+                selection: Selection::All,
+                filter: Some("app".into()),
+            })
+            .unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:app"]);
+        assert_eq!(
+            outcomes(&r),
+            [
+                ("fake:app::one", ItemOutcome::Pass),
+                ("fake:app::two", ItemOutcome::Pass)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_adapter_failure_is_a_tool_error_item_and_is_not_remembered() {
+        let mut repo = Repo::new();
+        repo.fake.broken = Some("fake:tool");
+        let d = repo.driver();
+        let r = d.test(&affected()).unwrap();
+        assert_eq!(r.outcome, Outcome::ToolError);
+        let tool: Vec<_> = r.items.iter().filter(|i| i.name == "fake:tool").collect();
+        assert_eq!(tool.len(), 1);
+        assert_eq!(tool[0].outcome, ItemOutcome::ToolError);
+        assert_eq!(tool[0].reason.as_deref(), Some("runner crashed"));
+        repo.fake.calls();
+
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+    }
+
+    #[test]
+    fn builds_every_target_or_the_named_ones() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let r = d.build(&BuildRunParams::default()).unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(repo.fake.calls(), ["build fake:lib,fake:app,fake:tool"]);
+
+        repo.edit("tool", "FAIL");
+        let r = d
+            .build(&BuildRunParams {
+                targets: Some(vec!["fake:tool".into()]),
+            })
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Fail);
+        assert_eq!(outcomes(&r), [("fake:tool", ItemOutcome::Fail)]);
+    }
+
+    #[test]
+    fn building_an_unknown_target_is_a_tool_error() {
+        let repo = Repo::new();
+        let err = repo
+            .driver()
+            .build(&BuildRunParams {
+                targets: Some(vec!["fake:ghost".into()]),
+            })
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Internal(m) if m.contains("fake:ghost")));
+    }
+
+    #[test]
+    fn ci_builds_then_tests_everything() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+        let r = d.ci().unwrap();
+        let calls = repo.fake.calls();
+        assert_eq!(calls[0], "build fake:lib,fake:app,fake:tool");
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.items.len(), 3 + 6);
+    }
+
+    #[test]
+    fn targets_from_every_adapter_join_one_graph() {
+        let repo = Repo::new();
+        let other_file = repo.dir.path().join("web.src");
+        fs::write(&other_file, "web").unwrap();
+        let other = Fake {
+            name: "other",
+            targets: vec![Target {
+                id: "other:web".into(),
+                kind: TargetKind::Library,
+                inputs: vec![other_file],
+                deps: vec!["fake:lib".into()],
+                stamps: Vec::new(),
+            }],
+            calls: Arc::default(),
+            broken: None,
+            edit_during_test: None,
+            fail_targets_in: Arc::default(),
+        };
+        let d = repo.driver().with_adapter(other.clone());
+        assert_eq!(d.adapters(), ["fake", "other"]);
+        let g = d.graph().unwrap();
+        assert_eq!(g.node("other:web").unwrap().deps, ["fake:lib"]);
+        d.test(&affected()).unwrap();
+        assert_eq!(other.calls(), ["test other:web"]);
+    }
+
+    #[test]
+    fn watch_runs_affected_tests_first_then_only_on_change() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut w = Watcher::new(&d);
+
+        let first = w.poll().unwrap().expect("first step runs");
+        assert_eq!(first.changed, ["fake:lib", "fake:app", "fake:tool"]);
+        assert_eq!(first.test.items.len(), 6);
+        repo.fake.calls();
+
+        assert_eq!(w.poll().unwrap(), None);
+        assert!(repo.fake.calls().is_empty());
+
+        repo.edit("lib", "lib v2");
+        let step = w.poll().unwrap().expect("a change");
+        assert_eq!(step.changed, ["fake:lib", "fake:app"]);
+        assert_eq!(
+            repo.fake.calls(),
+            ["build fake:lib,fake:app", "test fake:lib", "test fake:app"]
+        );
+        assert_eq!(step.build.outcome, Outcome::Pass);
+        let skipped = step
+            .test
+            .items
+            .iter()
+            .filter(|i| i.outcome == ItemOutcome::Skipped);
+        assert_eq!(skipped.count(), 2, "tool is unchanged");
+
+        assert_eq!(w.poll().unwrap(), None);
+    }
+
+    #[test]
+    fn a_watch_step_that_fails_keeps_its_changes_for_the_next_step() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut w = Watcher::new(&d);
+        w.poll().unwrap();
+        repo.fake.calls();
+
+        repo.edit("lib", "lib v2");
+        // The step's own graph() succeeds; the build's fails.
+        *repo.fake.fail_targets_in.lock().unwrap() = Some(2);
+        assert!(w.poll().is_err());
+        repo.fake.calls();
+
+        let step = w.poll().unwrap().expect("the change is still pending");
+        assert_eq!(step.changed, ["fake:lib", "fake:app"]);
+    }
+
+    #[test]
+    fn a_result_is_not_remembered_if_the_inputs_moved_during_the_run() {
+        let mut repo = Repo::new();
+        let lib = repo.dir.path().join("lib.src");
+        repo.fake.edit_during_test = Some((lib, "lib v2"));
+        repo.driver().test(&affected()).unwrap();
+        repo.fake.edit_during_test = None;
+        // Back to the content that was hashed, which the tests never saw.
+        repo.edit("lib", "lib");
+        let d = repo.driver();
+        repo.fake.calls();
+
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:lib", "test fake:app"]);
+        d.test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+    }
+
+    #[test]
+    fn plumb_toml_adds_inputs_edges_and_env_to_targets() {
+        let repo = Repo::new();
+        let root = repo.dir.path();
+        fs::create_dir_all(root.join("spec/examples")).unwrap();
+        fs::write(root.join("spec/schema.json"), "{}").unwrap();
+        fs::write(root.join("spec/examples/one.json"), "{}").unwrap();
+        fs::write(
+            root.join("plumb.toml"),
+            r#"
+            [daemon]
+            port = 1
+
+            [build.targets."fake:tool"]
+            inputs = ["spec", "spec/schema.json"]
+            deps = ["fake:lib"]
+            env = ["PLUMB_BUILD_TEST_STAMP"]
+            "#,
+        )
+        .unwrap();
+        let d = repo.driver();
+        let g = d.graph().unwrap();
+        assert_eq!(g.node("fake:tool").unwrap().deps, ["fake:lib"]);
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        fs::write(root.join("spec/examples/one.json"), "{\"changed\":1}").unwrap();
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+
+        std::env::set_var("PLUMB_BUILD_TEST_STAMP", "on");
+        d.test(&affected()).unwrap();
+        std::env::remove_var("PLUMB_BUILD_TEST_STAMP");
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+
+        repo.edit("lib", "lib v2");
+        d.test(&affected()).unwrap();
+        assert_eq!(
+            repo.fake.calls(),
+            ["test fake:lib", "test fake:app", "test fake:tool"]
+        );
+    }
+
+    #[test]
+    fn plumb_toml_naming_an_unknown_target_is_a_tool_error() {
+        let repo = Repo::new();
+        fs::write(
+            repo.dir.path().join("plumb.toml"),
+            "[build.targets.\"fake:ghost\"]\ninputs = [\"x\"]\n",
+        )
+        .unwrap();
+        let err = repo.driver().graph().unwrap_err();
+        assert!(matches!(err, ToolError::Internal(m) if m.contains("fake:ghost")));
+    }
+
+    #[test]
+    fn the_plumb_repo_declares_what_its_tests_read_beyond_their_package() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let d = Driver::new(root.canonicalize().unwrap())
+            .with_adapter(crate::cargo::Cargo::with_runner(
+                root.canonicalize().unwrap(),
+                crate::cargo::TestRunner::Libtest,
+            ))
+            .with_adapter(Npm::new(root.canonicalize().unwrap()));
+        let g = d.graph().unwrap();
+        let client = g.node("npm:@plumb/client").unwrap();
+        assert!(
+            client.deps.contains(&"cargo:plumb".to_string()),
+            "{client:?}"
+        );
+        let config = d.config().unwrap();
+        for id in ["cargo:plumb-protocol", "npm:@plumb/client"] {
+            let t = &config.build.targets[id];
+            assert!(t.inputs.contains(&PathBuf::from("spec")), "{id}");
+        }
+    }
+
+    #[test]
+    fn watch_run_stops_when_told() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut steps = 0;
+        Watcher::new(&d).run(std::time::Duration::ZERO, |r| {
+            assert!(r.is_ok());
+            steps += 1;
+            false
+        });
+        assert_eq!(steps, 1);
+    }
+
+    #[test]
+    fn the_outcome_prefers_fail_then_tool_error() {
+        let item = |o| RunItem {
+            name: "x".into(),
+            outcome: o,
+            reason: None,
+        };
+        use ItemOutcome::*;
+        let o = |v: Vec<ItemOutcome>| Report::from_items(v.into_iter().map(item).collect()).outcome;
+        assert_eq!(o(vec![]), Outcome::Pass);
+        assert_eq!(o(vec![Pass, Skipped]), Outcome::Pass);
+        assert_eq!(o(vec![Pass, ToolError]), Outcome::ToolError);
+        assert_eq!(o(vec![ToolError, Fail]), Outcome::Fail);
+    }
+
+    #[test]
+    fn for_repo_picks_adapters_by_what_the_root_holds() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(Driver::for_repo(t.path()).adapters().is_empty());
+        fs::write(t.path().join("Cargo.toml"), "").unwrap();
+        fs::write(t.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo"]);
+        fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+    }
+}

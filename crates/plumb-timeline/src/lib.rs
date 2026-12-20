@@ -1,8 +1,9 @@
 //! The timeline: one append-only log per run, ordered by the run clock, with
 //! large bodies stored once in a content-addressed blob store.
 //!
-//! Workstream W2 implements [`TimelineWriter`] and [`TimelineReader`]. Until
-//! then [`Unimplemented`] answers every call with a tool error.
+//! [`Store`] is the implementation: a directory holding one append-only log
+//! per run and a blob store shared by every run. [`Unimplemented`] remains
+//! for callers that want a stub which answers every call with a tool error.
 
 use plumb_protocol::{
     protocol::HistoryPredicate,
@@ -11,16 +12,31 @@ use plumb_protocol::{
 };
 use serde_json::Value;
 
+mod blob;
+pub mod history;
+mod store;
+pub mod tree;
+
+pub use blob::BlobStore;
+pub use store::{Clock, RunOptions, RunWriter, Store, WallClock};
+pub use tree::{Tree, TreeChanges};
+
 /// A content hash, written `sha256:<64 hex digits>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hash(pub String);
 
-/// Which events to read back.
+/// Which events to read back. Every bound is inclusive and every filter
+/// that is `None` matches everything.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Query {
     pub streams: Option<Vec<Stream>>,
     pub from_seq: Option<u64>,
     pub to_seq: Option<u64>,
+    /// Run-clock time bounds, in nanoseconds since the run started.
+    pub from_t: Option<u64>,
+    pub to_t: Option<u64>,
+    /// Stop once the serialized events would pass this many bytes. The
+    /// first matching event is always returned, however large.
     pub max_bytes: Option<u64>,
 }
 

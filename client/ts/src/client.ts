@@ -1,6 +1,7 @@
 // A deliberately thin client: one protocol call per method, no logic of its
 // own. Resolution, settling and assertions all live in the daemon, so every
 // language behaves the same.
+import type { Caller } from "./session.ts";
 import { request, type Method, type Methods, type ProtocolError, type Response } from "./protocol.ts";
 
 /** A protocol error, with its candidates and valid next calls. */
@@ -25,7 +26,7 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
-export class PlumbClient {
+export class PlumbClient implements Caller {
   readonly #socket: WebSocket;
   readonly #pending = new Map<number, Pending>();
   #nextId = 1;

@@ -1,0 +1,2 @@
+# Blobs are stored under their SHA-256; never rewrite their bytes.
+blobs/** -text

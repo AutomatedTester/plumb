@@ -1,0 +1,8 @@
+{
+  "runs": [
+    "checkout-pass",
+    "checkout-fail",
+    "login-tool-error",
+    "search-running"
+  ]
+}

@@ -2,22 +2,38 @@
 //!
 //! [`serve`] owns the transport, request parsing, params validation against
 //! the spec, and error shaping. What each method does is up to a
-//! [`Dispatch`] implementation: [`mock::Mock`] today, the real daemon from
-//! workstream W1 onwards. Keeping the two apart means every client sees the
-//! same errors whichever dispatcher answers.
+//! [`Dispatch`] implementation: [`Daemon`] in front of an
+//! [`engine::Engine`], or [`mock::Mock`] for building clients. Keeping the
+//! two apart means every client sees the same errors whichever dispatcher
+//! answers.
+//!
+//! Each connection serves its requests concurrently, so a long `test.run`
+//! does not hold up a `timeline.query`. Calls on one session still run one
+//! at a time. Closing a connection cancels every call it has in flight.
 
+pub mod bound;
+mod daemon;
+pub mod engine;
 pub mod mock;
+
+pub use daemon::Daemon;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use std::panic::AssertUnwindSafe;
+
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use plumb_protocol::{
     protocol::{Error, ErrorKind, Method, NextCall, Request, Response},
     validate::{errors, Schema},
 };
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, Semaphore},
+    task::JoinSet,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Answers one method call. Params have already been checked against the
@@ -27,31 +43,98 @@ pub trait Dispatch: Send + Sync + 'static {
     async fn call(&self, method: Method, params: Value) -> Result<Value, Error>;
 }
 
-/// Accepts WebSocket connections until the listener fails. Each connection
-/// is served on its own task.
+/// Calls one connection may have in flight. Past this, the daemon stops
+/// reading from the connection until a call finishes, and a client that
+/// stops reading replies stops the daemon reading its requests.
+pub const MAX_CALLS_PER_CONNECTION: usize = 64;
+
+/// Accepts WebSocket connections for as long as the process runs. Each
+/// connection is served on its own task. A failed accept, such as running
+/// out of file descriptors, is reported and retried rather than ending
+/// every session.
 pub async fn serve(listener: TcpListener, dispatch: Arc<dyn Dispatch>) -> std::io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(connection(stream, dispatch.clone()));
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(connection(stream, dispatch.clone()));
+            }
+            Err(e) => {
+                eprintln!("plumb: cannot accept a connection: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
 async fn connection(stream: TcpStream, dispatch: Arc<dyn Dispatch>) {
-    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+    let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
-    while let Some(Ok(message)) = socket.next().await {
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let reply = handle(&text, dispatch.as_ref()).await;
-        let json = serde_json::to_string(&reply).expect("responses always serialize");
-        if socket.send(Message::Text(json.into())).await.is_err() {
-            break;
+    let (mut sink, mut source) = socket.split();
+    let (replies, mut outbox) = mpsc::channel::<String>(MAX_CALLS_PER_CONNECTION);
+    let writer = tokio::spawn(async move {
+        while let Some(json) = outbox.recv().await {
+            if sink.send(Message::Text(json.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let slots = Arc::new(Semaphore::new(MAX_CALLS_PER_CONNECTION));
+    let mut calls = JoinSet::new();
+    loop {
+        tokio::select! {
+            message = source.next() => {
+                let reply_to = |response: Response| {
+                    serde_json::to_string(&response).expect("responses always serialize")
+                };
+                let text = match message {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Binary(_))) => {
+                        let error = Error::new(
+                            ErrorKind::InvalidRequest,
+                            "requests are JSON text frames, not binary",
+                        );
+                        if replies.send(reply_to(Response::err(None, error))).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => continue,
+                };
+                let Ok(slot) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                let dispatch = dispatch.clone();
+                let replies = replies.clone();
+                calls.spawn(async move {
+                    let reply = AssertUnwindSafe(handle(&text, dispatch.as_ref()))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| {
+                            let id = serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .and_then(|v| v.get("id").and_then(Value::as_u64));
+                            Response::err(
+                                id,
+                                Error::new(
+                                    ErrorKind::ToolError,
+                                    "the daemon failed while answering this call",
+                                ),
+                            )
+                        });
+                    let _ = replies.send(reply_to(reply)).await;
+                    drop(slot);
+                });
+            }
+            Some(_) = calls.join_next(), if !calls.is_empty() => {}
         }
     }
+    // The client is gone: nobody is left to read these replies.
+    calls.shutdown().await;
+    drop(replies);
+    writer.abort();
 }
 
 /// Turns one request text into one response. Public so other transports

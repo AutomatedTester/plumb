@@ -1,0 +1,14 @@
+{
+  "name": "@plumb/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Plumb's own end-to-end tests of the live view (workstream W7)",
+  "type": "module",
+  "scripts": {
+    "build": "true",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "node src/lint.ts suite src/liveview.ts src/harness.ts",
+    "test": "node src/lint.ts suite src/liveview.ts src/harness.ts && node --test \"test/**/*.test.ts\" \"suite/**/*.e2e.ts\" && PLUMB_E2E_DAEMON=mock node --test \"suite/**/*.e2e.ts\"",
+    "e2e": "node --test \"suite/**/*.e2e.ts\""
+  }
+}
