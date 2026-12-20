@@ -269,3 +269,43 @@ fn a_snapshot_id_is_the_hash_of_its_key() {
     };
     assert_ne!(other.id(), key.id(), "changed inputs give a new id");
 }
+
+/// Fields the schema requires but allows to be null must be present in
+/// Rust too: a missing one is not read as null.
+#[test]
+fn required_nullable_fields_must_be_present() {
+    let missing = serde_json::json!({"now_ms": 0, "fired": 0, "pending": 0});
+    assert!(serde_json::from_value::<ProbeClockState>(missing).is_err());
+    let null = serde_json::json!({"now_ms": 0, "fired": 0, "pending": 0, "next_due_ms": null});
+    assert!(serde_json::from_value::<ProbeClockState>(null).is_ok());
+}
+
+/// A snapshot's inputs fold the device, the clock and the seed into the
+/// setup function's hash, the same in every language. The vectors are
+/// also in spec/world.md.
+#[test]
+fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
+    use plumb_protocol::world::{snapshot_inputs, ClockDecl, ClockMode, Device, Viewport};
+    let setup = format!("sha256:{}", "ab".repeat(32));
+    assert_eq!(
+        snapshot_inputs(&setup, None, None, None),
+        "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28"
+    );
+    let device = Device {
+        locale: Some("en-GB".into()),
+        timezone: Some("Europe/London".into()),
+        viewport: Some(Viewport {
+            width: 1280,
+            height: 720,
+            device_pixel_ratio: Some(1.5),
+        }),
+    };
+    let clock = ClockDecl {
+        mode: Some(ClockMode::Virtual),
+        start: Some("2026-01-01T09:00:00Z".into()),
+    };
+    assert_eq!(
+        snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
+        "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac"
+    );
+}

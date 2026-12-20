@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId } from "../src/index.ts";
+import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId, snapshotInputs } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
@@ -220,4 +220,17 @@ test("timeline.diverge requests and replies are schema-valid", () => {
     commit: "5eeb30a0f1c3d6e2b9a4c7d8e1f2a3b4c5d6e7f8",
   };
   assert.ok(validate("timeline", "Run", run));
+});
+
+test("snapshot inputs fold in the device, clock and seed, as in Rust", async () => {
+  const setup = `sha256:${"ab".repeat(32)}`;
+  assert.equal(await snapshotInputs(setup, {}), "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28");
+  assert.equal(
+    await snapshotInputs(setup, {
+      device: { locale: "en-GB", timezone: "Europe/London", viewport: { width: 1280, height: 720, device_pixel_ratio: 1.5 } },
+      clock: { mode: "virtual", start: "2026-01-01T09:00:00Z" },
+      seed: 1234,
+    }),
+    "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac",
+  );
 });
