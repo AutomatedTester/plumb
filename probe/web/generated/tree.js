@@ -2034,7 +2034,7 @@ var __plumbTree = (() => {
       if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
       if (this.clipped(el, r)) return true;
       if (getComputedStyle(el).pointerEvents === "none") return false;
-      const root = this.doc.scrollingElement ?? this.doc.documentElement;
+      const root = this.doc.scrollingElement ?? (this.doc.compatMode === "CSS1Compat" ? this.doc.documentElement : null);
       const width = root?.clientWidth || win.innerWidth;
       const height = root?.clientHeight || win.innerHeight;
       let inView = false;
