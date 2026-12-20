@@ -428,6 +428,34 @@ pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
 }
 
 impl Browser {
+    /// Calls the probe hook in one browsing context.
+    async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": PROBE_CALL,
+                    "arguments": [{"type": "string", "value": command.to_string()}],
+                    "target": {"context": context},
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if result["type"] == "exception" {
+            return Err(internal(format!(
+                "the probe threw: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            )));
+        }
+        let text = result["result"]["value"]
+            .as_str()
+            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
+        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+    }
+
     /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
     /// session.
     pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
@@ -739,30 +767,30 @@ impl BrowserSession for Browser {
     }
 
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
-        let result = self
-            .bidi
-            .command(
-                "script.callFunction",
-                json!({
-                    "functionDeclaration": PROBE_CALL,
-                    "arguments": [{"type": "string", "value": command.to_string()}],
-                    "target": {"context": self.context},
-                    "awaitPromise": true,
-                }),
-            )
+        self.probe_call_in(&self.context, &command).await
+    }
+
+    async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+        self.bidi
+            .command("script.removePreloadScript", json!({"script": id}))
             .await?;
-        if result["type"] == "exception" {
-            return Err(internal(format!(
-                "the probe threw: {}",
-                result["exceptionDetails"]["text"]
-                    .as_str()
-                    .unwrap_or("unknown exception")
-            )));
+        Ok(())
+    }
+
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        let tree = self
+            .bidi
+            .command("browsingContext.getTree", json!({"root": self.context}))
+            .await?;
+        let mut contexts = Vec::new();
+        for root in tree["contexts"].as_array().into_iter().flatten() {
+            documents(root, &mut contexts);
         }
-        let text = result["result"]["value"]
-            .as_str()
-            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
-        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+        let mut replies = Vec::with_capacity(contexts.len());
+        for context in contexts {
+            replies.push(self.probe_call_in(&context, &command).await);
+        }
+        Ok(replies)
     }
 
     /// Cancel-safe: an unread message stays queued if the caller gives up.
@@ -802,6 +830,17 @@ impl BrowserSession for Browser {
         base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| internal(format!("screenshot is not base64: {e}")))
+    }
+}
+
+/// A browsing context's id and its children's, depth first, in the order
+/// `browsingContext.getTree` lists them (document order).
+fn documents(info: &Value, out: &mut Vec<String>) {
+    if let Some(id) = info["context"].as_str() {
+        out.push(id.to_owned());
+    }
+    for child in info["children"].as_array().into_iter().flatten() {
+        documents(child, out);
     }
 }
 
