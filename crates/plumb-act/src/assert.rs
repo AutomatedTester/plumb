@@ -6,7 +6,7 @@ use plumb_protocol::{
         AssertHistoryParams, AssertResult, AssertStateParams, Error, ErrorKind, EventMatcher,
         HistoryPredicate, Locator, Node, Outcome, StateExpectation,
     },
-    timeline::Event,
+    timeline::{Event, Stream},
 };
 use plumb_semantic::Resolution;
 use plumb_timeline::TimelineReader;
@@ -112,6 +112,17 @@ pub fn assert_history(
     run: &str,
     params: &AssertHistoryParams,
 ) -> ActResult<AssertResult> {
+    for m in std::iter::once(&params.subject).chain(&params.other) {
+        let within = m.locator.as_ref().is_some_and(|l| l.within.is_some());
+        if within && m.stream != Stream::Action {
+            // A diff names an added node's parent only by id, so what is
+            // around it cannot be told from the event alone.
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                "within is only supported on action matchers",
+            ));
+        }
+    }
     let other = match (params.predicate, &params.other) {
         (HistoryPredicate::Before, None) => {
             return Err(Error::new(
@@ -215,12 +226,23 @@ fn describes(obj: &Obj, l: &Locator) -> bool {
     let id = obj.get("id").or_else(|| obj.get("node"));
     obj.get("role").is_some_and(Value::is_string)
         && agrees(&l.role, obj.get("role"))
-        && agrees(&l.name, obj.get("name"))
+        && l.name.as_deref().map_or(true, |want| {
+            obj.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| normalize(name) == normalize(want))
+        })
         && agrees(&l.handle, id)
 }
 
+/// Whitespace collapsed, as the resolver compares names.
+fn normalize(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Whether some node in `chain` (nearest first) agrees with `within`, with
-/// its own `within` agreeing further out.
+/// its own `within` agreeing further out: what `within` means to the
+/// resolver (`plumb_semantic::resolve`), kept in step with it. Action
+/// records written before they listed ancestors match no `within`.
 fn inside(within: Option<&Locator>, chain: &[&Obj]) -> bool {
     let Some(w) = within else { return true };
     (0..chain.len()).any(|i| describes(chain[i], w) && inside(w.within.as_deref(), &chain[i + 1..]))
