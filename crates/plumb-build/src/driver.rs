@@ -492,6 +492,8 @@ mod tests {
         /// Counts down on each `targets` call; the call that reaches zero
         /// fails.
         fail_targets_in: Arc<Mutex<Option<usize>>>,
+        /// Whether `check` fails as a tool error.
+        broken_check: bool,
     }
 
     impl Fake {
@@ -559,6 +561,17 @@ mod tests {
                 })
                 .collect())
         }
+        fn check(&self) -> ToolResult<Vec<RunItem>> {
+            self.calls.lock().unwrap().push("check".into());
+            if self.broken_check {
+                return Err(ToolError::Internal("linter crashed".into()));
+            }
+            Ok(vec![RunItem {
+                name: "check: fake lint".into(),
+                outcome: ItemOutcome::Pass,
+                reason: None,
+            }])
+        }
     }
 
     struct Repo {
@@ -589,6 +602,7 @@ mod tests {
                 broken: None,
                 edit_during_test: None,
                 fail_targets_in: Arc::default(),
+                broken_check: false,
             };
             Repo { dir, fake }
         }
@@ -704,8 +718,45 @@ mod tests {
         d.test(&affected()).unwrap();
         repo.fake.calls();
         let r = d.test(&all()).unwrap();
-        assert_eq!(repo.fake.calls().len(), 3);
+        assert_eq!(repo.fake.calls().len(), 3 + 1);
         assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Pass));
+    }
+
+    #[test]
+    fn testing_everything_also_runs_the_checks() {
+        let repo = Repo::new();
+        let r = repo.driver().test(&all()).unwrap();
+        assert_eq!(repo.fake.calls().last().unwrap(), "check");
+        assert_eq!(
+            outcomes(&r).last().unwrap(),
+            &("check: fake lint", ItemOutcome::Pass)
+        );
+    }
+
+    #[test]
+    fn affected_or_filtered_tests_leave_the_checks_out() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        d.test(&TestRunParams {
+            selection: Selection::All,
+            filter: Some("lib".into()),
+        })
+        .unwrap();
+        assert!(!repo.fake.calls().contains(&"check".to_string()));
+    }
+
+    #[test]
+    fn a_check_that_cannot_run_is_a_tool_error_item() {
+        let mut repo = Repo::new();
+        repo.fake.broken_check = true;
+        let r = repo.driver().test(&all()).unwrap();
+        let last = r.items.last().unwrap();
+        assert_eq!(
+            (last.name.as_str(), last.outcome),
+            ("check: fake", ItemOutcome::ToolError)
+        );
+        assert_eq!(r.outcome, Outcome::ToolError);
     }
 
     #[test]
@@ -784,9 +835,9 @@ mod tests {
         let r = d.ci().unwrap();
         let calls = repo.fake.calls();
         assert_eq!(calls[0], "build fake:lib,fake:app,fake:tool");
-        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls.len(), 1 + 3 + 1, "{calls:?}");
         assert_eq!(r.outcome, Outcome::Pass);
-        assert_eq!(r.items.len(), 3 + 6);
+        assert_eq!(r.items.len(), 3 + 6 + 1);
     }
 
     #[test]
@@ -807,6 +858,7 @@ mod tests {
             broken: None,
             edit_during_test: None,
             fail_targets_in: Arc::default(),
+            broken_check: false,
         };
         let d = repo.driver().with_adapter(other.clone());
         assert_eq!(d.adapters(), ["fake", "other"]);

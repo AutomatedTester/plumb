@@ -697,4 +697,37 @@ mod tests {
         assert!(Npm::new(t.path()).test(&["npm:ghost".into()]).is_err());
         assert!(Npm::new(t.path()).test(&["cargo:core".into()]).is_err());
     }
+
+    #[test]
+    fn checks_run_each_package_typecheck_script() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        write(
+            r,
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write(
+            r,
+            "packages/a/package.json",
+            r#"{"name":"@x/a","scripts":{"typecheck":"node -e \"\""}}"#,
+        );
+        write(
+            r,
+            "packages/b/package.json",
+            r#"{"name":"@x/b","scripts":{"typecheck":"node -e \"console.log('src/b.ts(1,7): error TS2322: no'); process.exit(2)\""}}"#,
+        );
+        write(r, "packages/c/package.json", r#"{"name":"@x/c"}"#);
+        let items = Npm::new(r).check().unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("check: npm typecheck @x/a", ItemOutcome::Pass),
+                ("check: npm typecheck @x/b", ItemOutcome::Fail),
+            ]
+        );
+        let reason = items[1].reason.as_deref().unwrap();
+        assert!(reason.contains("error TS2322"), "{reason:?}");
+    }
 }

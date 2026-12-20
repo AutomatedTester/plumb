@@ -777,4 +777,65 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
         assert!(cargo.build(&["npm:x".into()]).is_err());
     }
+
+    /// A one-crate workspace named `lint` whose library is `lib`.
+    fn lint_crate(lib: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("Cargo.toml"),
+            "[package]\nname = \"lint\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(t.path().join("src")).unwrap();
+        fs::write(t.path().join("src/lib.rs"), lib).unwrap();
+        t
+    }
+
+    fn names_and_outcomes(items: &[RunItem]) -> Vec<(&str, ItemOutcome)> {
+        items.iter().map(|i| (i.name.as_str(), i.outcome)).collect()
+    }
+
+    #[test]
+    fn checks_pass_on_a_clean_crate() {
+        let t = lint_crate(
+            "//! A crate for the checks.\n\n\
+             /// Two.\n///\n/// ```\n/// assert_eq!(lint::two(), 2);\n/// ```\n\
+             pub fn two() -> u32 {\n    2\n}\n",
+        );
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::Pass),
+                ("check: cargo clippy", ItemOutcome::Pass),
+                ("check: cargo doctest", ItemOutcome::Pass),
+            ]
+        );
+    }
+
+    #[test]
+    fn checks_fail_on_formatting_lints_and_doctests() {
+        let t = lint_crate(
+            "/// ```\n/// assert_eq!(lint::two(), 3);\n/// ```\n\
+             pub fn two() -> u32 { 2 }\n\n\
+             pub fn len(x: &Vec<u32>) -> usize {\n    x.len()\n}\n",
+        );
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::Fail),
+                ("check: cargo clippy", ItemOutcome::Fail),
+                ("check: cargo doctest", ItemOutcome::Fail),
+            ]
+        );
+        let reason = |i: usize| items[i].reason.clone().unwrap_or_default();
+        assert!(reason(0).contains("lib.rs"), "{:?}", reason(0));
+        assert!(reason(1).contains("error"), "{:?}", reason(1));
+        assert!(reason(2).contains("src/lib.rs"), "{:?}", reason(2));
+    }
 }
