@@ -96,14 +96,60 @@ test("the network log lists every exchange with its status", () => {
   const log = one(ax, { role: "table", name: "Network log" });
   assert.equal(find(log, { role: "row" }).length, 4); // header and three exchanges
   // Chromium does not name rows from their content, so each row says what it is.
-  one(log, { role: "row", name: "Event 12 POST /api/pay 502 31 ms" });
-  one(log, { role: "cell", name: "502", within: { role: "row", name: "Event 12 POST /api/pay 502 31 ms" } });
+  one(log, { role: "row", name: "Event 12 POST /api/pay 502 31 ms, answered by the network" });
+  one(log, { role: "cell", name: "502", within: { role: "row", name: "Event 12 POST /api/pay 502 31 ms, answered by the network" } });
+});
+
+const BASE = "http://127.0.0.1:7778/timelines";
+const TAPE = "e2e/tapes/suite/runs.e2e/the-live-view-lists-every-recorded-run.json";
+
+test("the network log says what answered each request in a gated world", () => {
+  const log = one(view(open("runs-gated")), { role: "table", name: "Network log" });
+  assert.equal(find(log, { role: "row" }).length, 5); // header and four requests, one row each
+  one(log, { role: "row", name: `Event 2 GET ${BASE}/index.json 200 0 ms, answered by tape ${TAPE}, entry 0` });
+  one(log, { role: "row", name: `Event 4 GET ${BASE}/checkout-pass/run.json 200 0 ms, answered by fixture checkout-pass-run` });
+  one(log, { role: "row", name: `Event 10 GET ${BASE}/index.json 200 0 ms, answered by tape ${TAPE}, entry 1, a poll` });
+});
+
+test("a refused request is named in an alert and in the network log", () => {
+  const ax = view(open("runs-gated"));
+  one(ax, { role: "alert", name: `Refused at event 6: GET ${BASE}/search-running/run.json: no fixture, tape or pass-through answers it` });
+  one(ax, { role: "row", name: `Event 6 GET ${BASE}/search-running/run.json refused`, within: { role: "table", name: "Network log" } });
+});
+
+test("the network log is scrubbed with the timeline", () => {
+  let ax = view(open("runs-gated", 11));
+  one(ax, { role: "heading", name: "Network at event 11" });
+  one(ax, { role: "row", name: `Event 10 GET ${BASE}/index.json pending, a poll` });
+  ax = view(open("runs-gated", 5));
+  assert.equal(find(ax, { role: "row", name: `Event 6 GET ${BASE}/search-running/run.json refused` }).length, 0);
+  assert.equal(find(ax, { role: "alert" }).length, 0, "nothing is refused yet");
+  one(ax, { role: "row", name: `Event 4 GET ${BASE}/checkout-pass/run.json 200 0 ms, answered by fixture checkout-pass-run` });
+  ax = view(open("runs-gated", 1));
+  one(ax, { role: "note", name: "No network exchanges by event 1." });
+});
+
+test("the clock shows a virtual run's wall time at the chosen event", () => {
+  let clock = one(view(open("runs-gated", 8)), { role: "region", name: "Clock" });
+  one(clock, { role: "note", name: "Virtual clock from 2026-01-01T09:00:00Z, seed 42" });
+  one(clock, { role: "note", name: "At event 8: 2026-01-01T09:00:00.000Z, 0 ms after the start" });
+  one(clock, { role: "note", name: "Nothing has escaped the clock by event 8." });
+  clock = one(view(open("runs-gated", 13)), { role: "region", name: "Clock" });
+  one(clock, { role: "note", name: "At event 13: 2026-01-01T09:00:30.000Z, 30000 ms after the start" });
+  const escaped = one(clock, { role: "list", name: "Escaped the clock" });
+  one(escaped, { role: "listitem", name: "Event 11: Worker setTimeout, a timer in a dedicated worker runs on real time" });
+});
+
+test("a wall-clock run says its time was not controlled", () => {
+  const clock = one(view(open("checkout-pass")), { role: "region", name: "Clock" });
+  one(clock, { role: "note", name: "Wall clock from 2026-12-19T22:00:00Z: this run's time was not controlled." });
 });
 
 test("a run with no network exchanges says so", () => {
   const { run, events } = fixture("checkout-pass");
-  const ax = view(loaded(withRuns(), run, events.filter((e) => e.stream !== "network").map((e, seq) => ({ ...e, seq }))));
-  one(ax, { role: "note", name: "No network exchanges recorded." });
+  const quiet = events.filter((e) => e.stream !== "network").map((e, seq) => ({ ...e, seq }));
+  const ax = view(loaded(withRuns(), run, quiet));
+  one(ax, { role: "note", name: `No network exchanges by event ${quiet.length - 1}.` });
 });
 
 test("stream checkboxes hide and show events", () => {

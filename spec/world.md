@@ -144,6 +144,12 @@ the app's. `snapshot.restore` answers `not_found` (next: `snapshot.save`)
 for an id nothing has saved. Snapshots hold browser state only; server state comes from
 tapes.
 
+A run that starts from a snapshot records it on the action stream when the
+restore finishes, before the app opens: `SnapshotRestoredBody` in
+[`timeline.schema.json`](timeline.schema.json), `{"source": "plumb",
+"event": "snapshot.restored"}` with the snapshot's name and id, `state`
+(the blob holding its `SnapshotState`) and that blob's size in `bytes`.
+
 ## Changing it
 
 The `[world]` table, the tape format and the event bodies change only in a
