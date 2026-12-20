@@ -24,7 +24,7 @@ blobs/<sha256 hex>      large bodies (frames), stored once under their own hash
 | `login-tool-error` | tool_error | The browser disconnects during a tap: neither a pass nor a fail |
 | `search-running` | running | A run still in progress |
 | `runs-gated` | fail | Phase 2: the live view in a gated world on a virtual clock. Requests answered by a tape and a fixture, one refused, a poll answered after the clock advances 30 s, a worker timer that escaped the clock |
-| `runs-from-snapshot` | pass | Phase 2: a run that starts from the snapshot `two-runs-one-failed`, recorded as a `snapshot.restored` action before the app opens; its state is in the blob store |
+| `runs-from-snapshot` | pass | A run that starts from the snapshot `two-runs-one-failed`, recorded as a `snapshot.restored` action before the app opens; its state is in the blob store |
 
 `checkout-pass` and `checkout-fail` share frames, so their blobs are stored once.
 
