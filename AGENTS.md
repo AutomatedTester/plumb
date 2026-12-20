@@ -51,6 +51,7 @@ CONTRIBUTING.md; change both together.
 | `crates/plumb-build` | W6 build driver and hashed graph |
 | `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
 | `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
+| `crates/plumb-diverge` | P4 first divergence |
 
 ## End-to-end suite (`e2e/`)
 
