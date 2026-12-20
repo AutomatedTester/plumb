@@ -123,6 +123,44 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_names_its_message_not_only_where_it_happened() {
+        // nextest's message is only the panic's location; the panic's own
+        // first line follows it in the captured output.
+        let xml = r#"<testsuites><testsuite name="plumb-browser">
+    <testcase name="browser::profile_goes" classname="plumb-browser">
+      <failure message="thread 'profile_goes' (12) panicked at tests/browser.rs:394:5" type="test failure">
+running 1 test
+thread 'profile_goes' (12) panicked at tests/browser.rs:394:5:
+the profile is still there after 30s: /tmp/x
+left: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</failure>
+    </testcase>
+    <testcase name="browser::silent" classname="plumb-browser">
+      <failure message="thread 'silent' (13) panicked at tests/browser.rs:9:1" type="test failure">no panic text here</failure>
+    </testcase>
+  </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![
+                item(
+                    "plumb-browser::browser::profile_goes",
+                    ItemOutcome::Fail,
+                    Some(
+                        "thread 'profile_goes' (12) panicked at tests/browser.rs:394:5: \
+                         the profile is still there after 30s: /tmp/x"
+                    )
+                ),
+                item(
+                    "plumb-browser::browser::silent",
+                    ItemOutcome::Fail,
+                    Some("thread 'silent' (13) panicked at tests/browser.rs:9:1")
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn reads_a_node_test_report_with_nested_suites() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <testsuites>
