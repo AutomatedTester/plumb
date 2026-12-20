@@ -133,6 +133,11 @@ fn node_hash(
     };
     for m in members {
         field("target", m.as_bytes());
+        let mut stamps: Vec<&String> = by_id[m.as_str()].stamps.iter().collect();
+        stamps.sort();
+        for stamp in stamps {
+            field("stamp", stamp.as_bytes());
+        }
         let mut inputs: Vec<(String, &Path)> = by_id[m.as_str()]
             .inputs
             .iter()

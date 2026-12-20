@@ -38,7 +38,7 @@ impl Npm {
     pub fn new(root: impl Into<PathBuf>) -> Npm {
         Npm {
             root: root.into(),
-            npm: "npm".into(),
+            npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
         }
     }
 }
@@ -50,6 +50,12 @@ impl BuildAdapter for Npm {
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
         let packages = self.packages()?;
+        let node = Command::new("node")
+            .arg("--version")
+            .current_dir(&self.root)
+            .output()
+            .map_err(|e| internal(format!("cannot run node: {e}")))?;
+        let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
         let mut root_inputs: Vec<PathBuf> = ROOT_INPUTS
             .iter()
@@ -89,7 +95,7 @@ impl BuildAdapter for Npm {
                     },
                     inputs,
                     deps: deps.into_iter().collect(),
-                    stamps: Vec::new(),
+                    stamps: vec![node.clone()],
                 })
             })
             .collect()
@@ -126,14 +132,28 @@ impl BuildAdapter for Npm {
             if !p.manifest.scripts.contains_key("test") {
                 continue;
             }
+            // Tests import the package's build output, so build it first.
+            if p.manifest.scripts.contains_key("build") {
+                let out = self.npm(&["run", "build"], p, None)?;
+                if !out.status.success() {
+                    let why = format!("build failed: {}", failure(&out));
+                    items.push(item(t, ItemOutcome::Fail, Some(why)));
+                    continue;
+                }
+            }
             let report = report_path();
+            let _ = std::fs::remove_file(&report);
             let out = self.npm(&["test"], p, Some(&report))?;
             let xml = std::fs::read_to_string(&report).unwrap_or_default();
             let _ = std::fs::remove_file(&report);
             let mut found = if xml.trim().is_empty() {
                 Vec::new()
             } else {
-                junit::parse_named(&xml, |case| format!("{}::{}", p.name, case.name))?
+                junit::parse_named(&xml, |case| {
+                    let mut parts = case.suites.to_vec();
+                    parts.push(case.name);
+                    format!("{}::{}", p.name, parts.join(" > "))
+                })?
             };
             if found.is_empty() {
                 // No node:test report: the script's exit status is the result.
@@ -260,8 +280,9 @@ impl Npm {
             if !options.is_empty() {
                 options.push(" ");
             }
-            options.push("--test-reporter=junit --test-reporter-destination=");
+            options.push("--test-reporter=junit \"--test-reporter-destination=");
             options.push(report);
+            options.push("\"");
             cmd.env("NODE_OPTIONS", options);
         }
         cmd.output()

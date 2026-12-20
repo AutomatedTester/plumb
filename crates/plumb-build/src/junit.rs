@@ -34,7 +34,12 @@ pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<
         .descendants()
         .filter(|n| n.has_tag_name("testcase"))
         .map(|case| {
-            let suites: Vec<&str> = Vec::new();
+            let mut suites: Vec<&str> = case
+                .ancestors()
+                .filter(|a| a.has_tag_name("testsuite"))
+                .filter_map(|a| a.attribute("name"))
+                .collect();
+            suites.reverse();
             let name = item_name(Case {
                 class: case.attribute("classname"),
                 suites: &suites,

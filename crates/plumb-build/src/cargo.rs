@@ -76,7 +76,23 @@ impl BuildAdapter for Cargo {
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
-        targets_from_metadata(&self.metadata()?)
+        let mut targets = targets_from_metadata(&self.metadata()?)?;
+        let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("-vV")
+            .current_dir(&self.root)
+            .output()
+            .map_err(|e| internal(format!("cannot run rustc: {e}")))?;
+        let stamps = [
+            String::from_utf8_lossy(&rustc.stdout).trim().to_string(),
+            format!(
+                "RUSTFLAGS={}",
+                std::env::var("RUSTFLAGS").unwrap_or_default()
+            ),
+        ];
+        for t in &mut targets {
+            t.stamps.extend(stamps.iter().cloned());
+        }
+        Ok(targets)
     }
 
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
@@ -217,11 +233,14 @@ pub fn nextest_args(packages: &[&str], config: &Path) -> Vec<OsString> {
         "run",
         "--no-fail-fast",
         "--no-tests=pass",
-        "--config-file",
+        "--all-features",
     ]
     .map(OsString::from)
     .into();
-    args.push(config.into());
+    // Layered over the repo's own nextest config rather than replacing it.
+    let mut tool = OsString::from("plumb:");
+    tool.push(config);
+    args.extend(["--tool-config-file".into(), tool]);
     args.extend(["--profile".into(), NEXTEST_PROFILE.into()]);
     for p in packages {
         args.extend(["-p".into(), (*p).into()]);
@@ -257,7 +276,9 @@ impl Cargo {
     }
 
     fn libtest(&self, target: &str, package: &str) -> ToolResult<Vec<RunItem>> {
-        let out = self.run(&["test", "--no-fail-fast", "-p", package].map(OsString::from))?;
+        let out = self.run(
+            &["test", "--no-fail-fast", "--all-features", "-p", package].map(OsString::from),
+        )?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() && !stdout.contains("test result:") {
             return Ok(vec![item(
@@ -268,6 +289,14 @@ impl Cargo {
         }
         let mut items = parse_libtest(package, &stdout);
         items.sort_by(|a, b| a.name.cmp(&b.name));
+        // A test binary that crashed reports no FAILED line for its tests.
+        if !out.status.success() && items.iter().all(|i| i.outcome != ItemOutcome::Fail) {
+            items.push(item(
+                target,
+                ItemOutcome::Fail,
+                Some(first_error(&out.stderr)),
+            ));
+        }
         Ok(items)
     }
 

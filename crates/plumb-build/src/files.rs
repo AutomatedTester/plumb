@@ -4,36 +4,46 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::tool::{ToolError, ToolResult};
 
-/// Directories never walked: build output, dependencies and VCS data.
-pub const SKIP_DIRS: &[&str] = &["target", "node_modules", "dist", ".git"];
+/// Directories skipped at the top of a package: build output and
+/// dependencies.
+pub const SKIP_DIRS: &[&str] = &["target", "node_modules", "dist"];
 
-/// Every file under `dir`, sorted. Skips [`SKIP_DIRS`], hidden entries, and
-/// subdirectories holding a `marker` file (another package's root).
+/// Directories skipped at any depth: version control data.
+pub const SKIP_ALWAYS: &[&str] = &[".git", ".hg", ".jj", ".svn"];
+
+/// Every file under `dir`, sorted, following symlinked files. Skips
+/// [`SKIP_DIRS`] directly under `dir`, [`SKIP_ALWAYS`] anywhere, and
+/// subdirectories holding a `marker` file (another package's root). An
+/// empty marker skips no subdirectory.
 pub fn walk(dir: &Path, marker: &str) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
-    visit(dir, marker, &mut out)?;
+    visit(dir, marker, true, &mut out)?;
     out.sort();
     Ok(out)
 }
 
-fn visit(dir: &Path, marker: &str, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+fn visit(dir: &Path, marker: &str, top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| io(dir, e))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') {
-            continue;
-        }
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io(&path, e))?;
         if kind.is_dir() {
-            if SKIP_DIRS.contains(&name.as_ref()) || path.join(marker).is_file() {
-                continue;
+            let skip = SKIP_ALWAYS.contains(&name.as_ref())
+                || (top && SKIP_DIRS.contains(&name.as_ref()))
+                || (!marker.is_empty() && path.join(marker).is_file());
+            if !skip {
+                visit(&path, marker, false, out)?;
             }
-            visit(&path, marker, out)?;
         } else if kind.is_file() {
             out.push(path);
+        } else if kind.is_symlink() {
+            // Follow links to files; links to directories could loop.
+            if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                out.push(path);
+            }
         }
     }
     Ok(())

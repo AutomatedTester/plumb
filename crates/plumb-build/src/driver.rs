@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::cargo::Cargo;
 use crate::graph::Graph;
 use crate::npm::Npm;
-use crate::BuildAdapter;
+use crate::{files, BuildAdapter, Target};
 
 /// What one build or test call did.
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +145,7 @@ impl Driver {
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
         let mut items = Vec::new();
+        let mut tested = Vec::new();
         for node in graph.nodes() {
             if let Some(f) = &params.filter {
                 if !node.members.iter().any(|m| m.contains(f.as_str())) {
@@ -183,6 +184,21 @@ impl Driver {
                     items.push(tool_error(&node.id, &e));
                 }
             }
+            tested.push((node.id.clone(), node.hash.clone()));
+        }
+        // A result only counts for the content it ran against: forget any
+        // node whose inputs moved while the tests ran.
+        if !tested.is_empty() {
+            let after = self.graph().ok();
+            for (id, hash) in tested {
+                let same = after
+                    .as_ref()
+                    .and_then(|g| g.node(&id))
+                    .is_some_and(|n| n.hash == hash);
+                if !same {
+                    results.nodes.remove(&id);
+                }
+            }
         }
         self.save(&results)?;
         Ok(Report::from_items(items))
@@ -212,7 +228,18 @@ impl Driver {
                 targets.push(t);
             }
         }
+        self.config()?.apply(&self.root, &mut targets)?;
         Ok((Graph::new(&self.root, &targets)?, owner))
+    }
+
+    fn config(&self) -> ToolResult<Config> {
+        let path = self.root.join("plumb.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|e| ToolError::Internal(format!("bad plumb.toml: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(ToolError::Internal(format!("cannot read plumb.toml: {e}"))),
+        }
     }
 
     fn results_path(&self) -> PathBuf {
@@ -233,7 +260,9 @@ impl Driver {
         let json =
             serde_json::to_vec_pretty(results).map_err(|e| ToolError::Internal(e.to_string()))?;
         // Write then rename, so an interrupted run never leaves half a file.
-        let tmp = self.results_path().with_extension("json.tmp");
+        let tmp = self
+            .results_path()
+            .with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, json).map_err(io)?;
         std::fs::rename(&tmp, self.results_path()).map_err(io)
     }
@@ -274,9 +303,7 @@ impl<'a> Watcher<'a> {
             .nodes()
             .filter(|n| self.seen.as_ref().and_then(|s| s.get(&n.id)) != Some(&n.hash))
             .collect();
-        let first = self.seen.is_none();
-        self.seen = Some(now);
-        if changed.is_empty() && !first {
+        if changed.is_empty() && self.seen.is_some() {
             return Ok(None);
         }
         // A node's hash covers its dependencies', so every dependent of a
@@ -289,6 +316,8 @@ impl<'a> Watcher<'a> {
             selection: Selection::Affected,
             filter: None,
         })?;
+        // Only now, so a step that fails is retried on the next poll.
+        self.seen = Some(now);
         Ok(Some(WatchReport {
             changed: changed.iter().map(|n| n.id.clone()).collect(),
             build,
@@ -314,6 +343,70 @@ impl<'a> Watcher<'a> {
             }
             std::thread::sleep(interval);
         }
+    }
+}
+
+/// The `[build]` table of `plumb.toml`. Other tables belong to other parts
+/// of Plumb and are ignored here.
+///
+/// ```toml
+/// [build.targets."cargo:plumb-protocol"]
+/// inputs = ["spec"]          # files or directories, from the repo root
+/// deps = ["npm:@plumb/x"]    # extra edges, such as across ecosystems
+/// env = ["PLUMB_BIN"]        # variables whose values feed the hash
+/// ```
+#[derive(Debug, Default, Deserialize)]
+struct Config {
+    #[serde(default)]
+    build: BuildConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildConfig {
+    #[serde(default)]
+    targets: BTreeMap<String, TargetConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetConfig {
+    #[serde(default)]
+    inputs: Vec<PathBuf>,
+    #[serde(default)]
+    deps: Vec<String>,
+    #[serde(default)]
+    env: Vec<String>,
+}
+
+impl Config {
+    fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
+        for (id, extra) in &self.build.targets {
+            let t = targets.iter_mut().find(|t| &t.id == id).ok_or_else(|| {
+                ToolError::Internal(format!("plumb.toml names unknown target {id}"))
+            })?;
+            for input in &extra.inputs {
+                let path = root.join(input);
+                if path.is_dir() {
+                    t.inputs.extend(files::walk(&path, "")?);
+                } else if path.is_file() {
+                    t.inputs.push(path);
+                } else {
+                    return Err(ToolError::Internal(format!(
+                        "plumb.toml: input {} of {id} does not exist",
+                        input.display()
+                    )));
+                }
+            }
+            t.deps.extend(extra.deps.iter().cloned());
+            for var in &extra.env {
+                t.stamps.push(match std::env::var(var) {
+                    Ok(v) => format!("env {var}={v}"),
+                    Err(_) => format!("env {var} unset"),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -348,7 +441,7 @@ fn tool_error(name: &str, e: &ToolError) -> RunItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Target, TargetKind};
+    use crate::TargetKind;
     use std::fs;
     use std::sync::{Arc, Mutex};
 
