@@ -523,6 +523,7 @@ pub struct Tab {
     user_context: String,
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    input: crate::input::Router,
     closed: bool,
 }
 
@@ -551,6 +552,7 @@ impl Browser {
             ),
             user_context,
             context: String::new(),
+            input: crate::input::Router::default(),
             closed: false,
         };
         let opened = self
@@ -614,6 +616,7 @@ impl Tab {
             context: &self.context,
             scope: json!({"userContexts": [self.user_context]}),
             probe: &self.probe,
+            input: &self.input,
         }
     }
 }
@@ -841,6 +844,8 @@ struct Driving<'a> {
     /// user context (popups included).
     scope: Value,
     probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    /// Which frame input goes to.
+    input: &'a crate::input::Router,
 }
 
 impl Driving<'_> {
@@ -920,7 +925,7 @@ impl Driving<'_> {
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         // Firefox delivers input only to the frame it is sent to, and
         // Chrome on macOS only sometimes reaches a cross-origin frame.
-        let (context, actions) = self.input.route(&self.bidi, &self.context, actions).await?;
+        let (context, actions) = self.input.route(self.bidi, self.context, actions).await?;
         self.bidi
             .command(
                 "input.performActions",
@@ -988,6 +993,7 @@ impl Browser {
             context: &self.context,
             scope: json!({"contexts": [self.context]}),
             probe: &self.probe,
+            input: &self.input,
         }
     }
 }
