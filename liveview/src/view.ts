@@ -114,8 +114,10 @@ const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
 };
 
 /** What the run's browser held when the app opened. */
-function startingState(events: TimelineEvent[]): ChildArg[] {
+function startingState(run: Run, events: TimelineEvent[]): ChildArg[] {
   const snapshot = startingSnapshot(events);
+  // A run still going may restore a snapshot before its first action.
+  const opened = events.some((e) => e.stream === "action" && e.body["source"] !== "plumb");
   return [
     h("h3", {}, "Starting state"),
     snapshot
@@ -123,7 +125,9 @@ function startingState(events: TimelineEvent[]): ChildArg[] {
           note(`Snapshot ${snapshot.name}, restored at event ${snapshot.seq} before the app opened`),
           note(`Snapshot id ${snapshot.id}, ${snapshot.bytes} bytes of browser state`),
         ]
-      : note("An empty browser: this run did not start from a snapshot."),
+      : run.outcome === "running" && !opened
+        ? note("Not known yet: the app has not opened.")
+        : note("An empty browser: this run did not start from a snapshot."),
   ];
 }
 
@@ -138,7 +142,7 @@ function runHeader(run: Run, events: TimelineEvent[]): ChildArg[] {
     run.nondeterminism.length === 0
       ? note("None: this run was fully controlled.")
       : h("ul", { "aria-labelledby": "nondeterminism-heading" }, run.nondeterminism.map((n) => h("li", { "aria-label": n }, n))),
-    ...startingState(events),
+    ...startingState(run, events),
   ];
 }
 
