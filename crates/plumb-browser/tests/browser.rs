@@ -144,6 +144,167 @@ async fn perform_input_dispatches_pointer_actions_to_the_page() {
     within(browser.close()).await.unwrap();
 }
 
+/// The probe message a log line sends, the way the test frames report.
+fn log(text: &str) -> ProbeMessage {
+    ProbeMessage::Log {
+        level: LogLevel::Info,
+        text: text.into(),
+    }
+}
+
+/// A page on 127.0.0.1 holding a frame on localhost (another origin, and
+/// in Firefox another process) whose content box starts at (42, 52). Waits
+/// for the frame to say it is ready.
+async fn open_cross_origin_frame(browser: &impl BrowserSession, frame: &'static str) {
+    within(browser.add_preload_script("(send) => { globalThis.__send = send }"))
+        .await
+        .unwrap();
+    let frame = serve(frame).await.replace("127.0.0.1", "localhost");
+    let page = format!(
+        "<body style='margin:0'><iframe style='position:absolute;left:30px;top:40px;\
+         border:5px solid;padding:7px;width:300px;height:200px' src='{frame}'></iframe></body>"
+    );
+    let url = serve(Box::leak(page.into_boxed_str())).await;
+    within(browser.navigate(&url)).await.unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("ready")
+    );
+}
+
+fn click_at(x: f64, y: f64) -> serde_json::Value {
+    json!([{
+        "type": "pointer", "id": "mouse",
+        "actions": [
+            {"type": "pointerMove", "x": x, "y": y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0}
+        ]
+    }])
+}
+
+#[tokio::test]
+async fn a_click_reaches_a_button_inside_a_cross_origin_frame() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open_cross_origin_frame(
+        &browser,
+        "<body style='margin:0'><button style='width:200px;height:100px' \
+         onclick=\"__send({type:'log',level:'info',text:`clicked ${event.clientX},${event.clientY}`})\">\
+         Go</button><script>__send({type:'log',level:'info',text:'ready'})</script></body>",
+    )
+    .await;
+    within(browser.perform_input(click_at(92.0, 102.0)))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("clicked 50,50")
+    );
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_press_after_a_separate_move_reaches_the_frame_the_pointer_is_in() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open_cross_origin_frame(
+        &browser,
+        "<body style='margin:0'><button style='width:200px;height:100px' \
+         onclick=\"__send({type:'log',level:'info',text:`clicked ${event.clientX},${event.clientY}`})\">\
+         Go</button><script>__send({type:'log',level:'info',text:'ready'})</script></body>",
+    )
+    .await;
+    // The action pipeline aims first and presses in a later call.
+    within(browser.perform_input(json!([{
+        "type": "pointer", "id": "mouse",
+        "actions": [{"type": "pointerMove", "x": 92.0, "y": 102.0}]
+    }])))
+    .await
+    .unwrap();
+    within(browser.perform_input(json!([{
+        "type": "pointer", "id": "mouse",
+        "actions": [
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0}
+        ]
+    }])))
+    .await
+    .unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("clicked 50,50")
+    );
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_wheel_over_a_frame_that_cannot_scroll_scrolls_the_page() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    // The page's scroll offset once it has moved, or after two seconds if
+    // it never does.
+    within(browser.add_preload_script(
+        "(send) => { globalThis.__plumbProbe = { call: () => scrollY > 0 ? scrollY : \
+         new Promise((r) => { addEventListener('scroll', () => r(scrollY), {once: true}); \
+         setTimeout(() => r(scrollY), 2000); }) } }",
+    ))
+    .await
+    .unwrap();
+    let frame = serve("<p>ad</p>").await.replace("127.0.0.1", "localhost");
+    let page = format!(
+        "<body style='margin:0;height:5000px'><iframe style='width:300px;height:200px;border:0' \
+         src='{frame}'></iframe></body>"
+    );
+    let url = serve(Box::leak(page.into_boxed_str())).await;
+    within(browser.navigate(&url)).await.unwrap();
+    within(browser.perform_input(json!([{
+        "type": "wheel", "id": "wheel",
+        "actions": [{"type": "scroll", "x": 100, "y": 100, "deltaX": 0, "deltaY": 300}]
+    }])))
+    .await
+    .unwrap();
+    let scrolled = within(browser.probe_call(json!({"type": "scrollY"})))
+        .await
+        .unwrap();
+    assert!(
+        scrolled.as_f64().is_some_and(|y| y > 0.0),
+        "the page did not scroll: scrollY {scrolled}"
+    );
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn keys_reach_a_field_focused_inside_a_cross_origin_frame() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open_cross_origin_frame(
+        &browser,
+        "<body style='margin:0'><input style='width:200px;height:40px' \
+         oninput=\"__send({type:'log',level:'info',text:'typed '+this.value})\">\
+         <script>__send({type:'log',level:'info',text:'ready'})</script></body>",
+    )
+    .await;
+    within(browser.perform_input(click_at(92.0, 72.0)))
+        .await
+        .unwrap();
+    within(browser.perform_input(json!([{
+        "type": "key", "id": "keyboard",
+        "actions": [{"type": "keyDown", "value": "x"}, {"type": "keyUp", "value": "x"}]
+    }])))
+    .await
+    .unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("typed x")
+    );
+    within(browser.close()).await.unwrap();
+}
+
 #[tokio::test]
 async fn capture_frame_returns_a_png() {
     let Some(browser) = launch().await else {
@@ -175,6 +336,116 @@ async fn dropping_the_session_without_closing_still_stops_the_browser() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn closing_the_browser_removes_its_profile() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    assert!(profile.exists());
+    within(browser.close()).await.unwrap();
+    assert!(!profile.exists(), "{}", profile.display());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_the_browser_removes_its_profile_once_it_exits() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    drop(browser);
+    wait_until_removed(&profile).await;
+}
+
+/// Waits for a dropped browser's profile to be removed, which a thread
+/// does once the browser has exited. If it is still there after 30s, fails
+/// with what is left in it and which processes still name it.
+#[cfg(target_os = "linux")]
+async fn wait_until_removed(profile: &std::path::Path) {
+    for _ in 0..600 {
+        if !profile.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let left: Vec<_> = std::fs::read_dir(profile)
+        .map(|dir| dir.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let mut holders = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if cmdline.contains(&*profile.to_string_lossy()) {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            holders.push(format!("{stat:.60} :: {cmdline:.300}"));
+        }
+    }
+    panic!(
+        "the profile is still there after 30s: {}\nleft: {left:#?}\nprocesses naming it: {holders:#?}",
+        profile.display()
+    );
+}
+
+/// Kills the browser outright, as a crash would, and waits until it is gone.
+#[cfg(target_os = "linux")]
+async fn crash(browser: &plumb_browser::browser::Browser) {
+    let pid = browser
+        .browser_pid()
+        .expect("the session reports the browser's pid");
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    within(async {
+        while is_running(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closing_a_crashed_browser_removes_its_profile() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    crash(&browser).await;
+    // Firefox's BiDi connection is gone, so closing fails there; chromedriver
+    // still ends the session. Either way the profile goes.
+    let _ = within(browser.close()).await;
+    assert!(!profile.exists(), "{}", profile.display());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_a_crashed_browser_removes_its_profile() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    crash(&browser).await;
+    drop(browser);
+    wait_until_removed(&profile).await;
 }
 
 #[cfg(target_os = "linux")]
