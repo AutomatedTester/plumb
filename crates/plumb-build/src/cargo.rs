@@ -141,6 +141,10 @@ impl BuildAdapter for Cargo {
     /// overlap with the rest. When that run builds nothing to report on,
     /// some crate did not compile: each node then runs on its own so the
     /// failure lands on the crate that has it.
+    ///
+    /// One run resolves features across every crate in it, as `cargo test
+    /// --workspace` does, so a crate that leans on a feature only a sibling
+    /// turns on passes here but would fail tested alone.
     fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
         if self.runner != TestRunner::Nextest || nodes.len() < 2 {
             return nodes.iter().map(|targets| self.test(targets)).collect();
@@ -438,7 +442,8 @@ impl Cargo {
 }
 
 /// Hands each item of a run over several nodes back to the node of its
-/// crate: nextest names every test `<package>::...` or `<package> ...`.
+/// crate: nextest names every test `<package>` or `<package>::<binary>`
+/// before its own name.
 /// An item no node claims stays with the first, so it is still reported.
 fn split_by_node(items: Vec<RunItem>, nodes: &[&[String]]) -> Vec<Vec<RunItem>> {
     let mut split: Vec<Vec<RunItem>> = nodes.iter().map(|_| Vec::new()).collect();
@@ -807,10 +812,28 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     #[ignore = "needs cargo-nextest; run with --ignored where it is installed"]
     fn nextest_runs_every_node_in_one_go_and_splits_the_items() {
         let t = workspace("assert_eq!(1, 2);");
-        let cargo = Cargo::new(t.path());
+        let mut cargo = Cargo::new(t.path());
+        // Count the nextest runs by putting a logging cargo in front.
+        let log = t.path().join("runs.log");
+        let shim = t.path().join("cargo-shim.sh");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n[ \"$1 $2\" = \"nextest run\" ] && echo run >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                cargo.cargo.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&shim).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&shim, perms).unwrap();
+        cargo.cargo = shim.into();
         let core = ["cargo:core".to_string()];
         let app = ["cargo:app".to_string()];
         let split = cargo.test_nodes(&[&core, &app]);
+        let runs = fs::read_to_string(&log).unwrap();
+        assert_eq!(runs.lines().count(), 1, "both nodes in one nextest run");
         let core_items = split[0].as_ref().unwrap();
         assert!(
             core_items.iter().all(|i| i.name.starts_with("core::")),
