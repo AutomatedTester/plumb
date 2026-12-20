@@ -32,7 +32,7 @@ PLUMB_BROWSER=firefox PLUMB_FIREFOX=/path/to/firefox PLUMB_GECKODRIVER=/path/to/
 PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER),
                                              # or Firefox with PLUMB_BROWSER=firefox (see CONTRIBUTING.md);
-                                             # PLUMB_E2E_KEEP=DIR keeps each daemon's recorded runs
+                                             # its runs land in target/plumb/timelines
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own
 ```
@@ -43,7 +43,7 @@ node e2e/src/lint.ts e2e/suite               # the lint on its own
 | --- | --- | --- |
 | `sim` (default) | `src/sim.ts`: renders the live view over `testdata/timelines` and resolves locators against its semantic outline | The live view behaves as the tests say |
 | `mock` | The Rust mock protocol server (needs `PLUMB_BIN`) | Every call the suite makes is well formed; the mock's answers are canned |
-| `plumb` | `$PLUMB_BIN up`, started in a scratch directory (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes. The page still comes from the Node server over `testdata/timelines`, not `plumb view`, so the fixtures are fixed |
+| `plumb` | `$PLUMB_BIN up`, started in this repository, so the root `plumb.toml`'s `[world]` applies and runs land in `target/plumb/timelines` (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes. The page still comes from the Node server over `testdata/timelines`, not `plumb view`, so the fixtures are fixed |
 | `ws://...` | A running daemon | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.
