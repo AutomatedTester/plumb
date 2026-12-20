@@ -45,6 +45,33 @@ the run as a timeline under `target/plumb/timelines`. `plumb test --affected`
 skips tests whose dependency hash has not changed since they last passed,
 and `plumb query <run>` prints a run's events.
 
+### Plumb on Plumb, as you write
+
+`plumb watch` hashes the build graph every half second (`--interval MS`
+changes that). When a hash moves, it sends the changed targets and their
+dependents to the daemon as a build, then, if they built, runs the affected
+tests. The first step builds everything. Each build and each test is a run
+the daemon records, so it can be read back with `plumb query <run>` while
+you keep editing.
+
+Keep one daemon up and point watch at it:
+
+```sh
+cargo build -p plumb
+cp target/debug/plumb target/plumb-daemon   # watch rebuilds target/debug/plumb
+export PLUMB_BIN=$PWD/target/debug/plumb    # the client's tests drive it
+./target/plumb-daemon up --listen 127.0.0.1:7777 &
+./target/debug/plumb watch --daemon ws://127.0.0.1:7777
+```
+
+The daemon keeps running the Plumb it started with. Restart it to pick up
+changes to the daemon itself; the tests always use the freshly built
+`target/debug/plumb`. Without `--daemon`, `plumb watch` runs its own daemon
+for as long as it runs. Runs are kept under `target/plumb/timelines`.
+
+A test that failed reruns on every change until it passes. A build that
+fails skips the tests until the next edit. Stop watch with Ctrl-C.
+
 ### Browser tests
 
 The `plumb-browser` tests drive a real headless Chrome through chromedriver,
