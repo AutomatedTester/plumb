@@ -92,7 +92,8 @@ origin. A tape therefore replays whatever port the app is served on, and
 in replay the app need not be served at all: the session opens any origin
 nothing else uses, and the tape answers it before the browser connects.
 Requests made before the first `app.open`, and requests to any other
-origin, are taped as they are. Divergence compares URLs the same way. The
+origin, are taped as they are, and an entry that names the app's URL as it
+was still answers that URL. Divergence compares URLs the same way. The
 drift job skips `{app}` entries: the app is the code under test, not a
 source that drifts.
 
