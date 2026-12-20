@@ -211,6 +211,63 @@ async fn dropping_the_browser_removes_its_profile_once_it_exits() {
     .await;
 }
 
+/// Kills the browser outright, as a crash would, and waits until it is gone.
+#[cfg(target_os = "linux")]
+async fn crash(browser: &plumb_browser::browser::Browser) {
+    let pid = browser
+        .browser_pid()
+        .expect("the session reports the browser's pid");
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    within(async {
+        while is_running(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closing_a_crashed_browser_removes_its_profile() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    crash(&browser).await;
+    // Firefox's BiDi connection is gone, so closing fails there; chromedriver
+    // still ends the session. Either way the profile goes.
+    let _ = within(browser.close()).await;
+    assert!(!profile.exists(), "{}", profile.display());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_a_crashed_browser_removes_its_profile() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    crash(&browser).await;
+    drop(browser);
+    // Removal happens on a thread; bound the wait rather than sleep.
+    within(async {
+        while profile.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 #[cfg(target_os = "linux")]
 fn is_running(pid: u32) -> bool {
     // A zombie has exited; it only waits for its parent to reap it.
