@@ -25,6 +25,32 @@ export interface TimelineEvent {
   body: Record<string, unknown>;
 }
 
+/** A frame near a divergence (protocol FrameRef). */
+export interface FrameRef {
+  run: string;
+  seq: number;
+  blob: string;
+}
+
+/** The reply of timeline.diverge (protocol DivergeResult), as the live view
+ * reads it from <run>/diverge.json. */
+export interface DivergeResult {
+  run: string;
+  baseline: string;
+  outcome: "same" | "diverged";
+  aligned: number;
+  same_inputs: boolean;
+  first?: {
+    kind: "changed" | "missing" | "extra";
+    line: string;
+    event?: TimelineEvent;
+    counterpart?: TimelineEvent;
+    frames: { before?: FrameRef; after?: FrameRef; baseline_before?: FrameRef; baseline_after?: FrameRef };
+  };
+  nondeterminism?: { escaped?: string };
+  bytes: number;
+}
+
 export interface SemanticNode {
   id: string;
   role: string;

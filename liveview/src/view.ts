@@ -1,6 +1,6 @@
 // The live view as a pure function of its state. Every control has a role
 // and an accessible name, because Plumb tests this view by meaning.
-import { STREAMS, formatTime, frameAt, summary, treeAt, type Run, type SemanticNode, type TimelineEvent } from "./model.ts";
+import { STREAMS, formatTime, frameAt, summary, treeAt, type DivergeResult, type FrameRef, type Run, type SemanticNode, type TimelineEvent } from "./model.ts";
 import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
 
 export const TITLE = "Plumb live view";
@@ -8,7 +8,7 @@ export const TITLE = "Plumb live view";
 export interface State {
   runs: Run[];
   error?: string;
-  current?: { run: Run; events: TimelineEvent[] };
+  current?: { run: Run; events: TimelineEvent[]; divergence?: DivergeResult };
   /** The selected event of the current run. */
   seq?: number;
   /** Streams the event list hides. */
@@ -19,9 +19,10 @@ export function initial(): State {
   return { runs: [], hidden: [] };
 }
 
-/** The current run has loaded: show it, with its last event selected. */
-export function loaded(state: State, run: Run, events: TimelineEvent[]): State {
-  const next: State = { runs: state.runs, current: { run, events }, hidden: state.hidden };
+/** The current run has loaded: show it, with its last event selected.
+ * `divergence` is its first divergence from its baseline, when recorded. */
+export function loaded(state: State, run: Run, events: TimelineEvent[], divergence?: DivergeResult): State {
+  const next: State = { runs: state.runs, current: divergence ? { run, events, divergence } : { run, events }, hidden: state.hidden };
   const last = events.at(-1);
   if (last) next.seq = last.seq;
   return next;
@@ -254,6 +255,51 @@ function networkLog(events: TimelineEvent[]): VNode {
   );
 }
 
+/** The first divergence from the baseline, read first: the one line CI
+ * prints, the differing event of each run and the frames around it. */
+function divergenceView(result: DivergeResult, blobUrl: (hash: string) => string): VNode {
+  const heading = `First divergence from ${result.baseline}`;
+  const first = result.first;
+  let body: ChildArg[];
+  if (result.outcome === "same" || !first) {
+    body = [note(`None: all ${result.aligned} events match the baseline.`)];
+  } else {
+    const frame = (ref: FrameRef | undefined, name: string): VNode | null =>
+      ref ? h("img", { src: blobUrl(ref.blob), alt: `${name}, event ${ref.seq}`, class: "frame" }) : null;
+    body = [
+      note(first.line),
+      first.event
+        ? note(`This run, event ${first.event.seq}: ${summary(first.event)}`)
+        : note("This run has no event here."),
+      first.counterpart
+        ? note(`Baseline ${result.baseline}, event ${first.counterpart.seq}: ${summary(first.counterpart)}`)
+        : note(`Baseline ${result.baseline} has no event here.`),
+      note(`${result.aligned} events matched before it.`),
+      first.event
+        ? h(
+            "button",
+            { type: "button", "data-key": `diverge:${first.event.seq}`, onClick: { type: "event", seq: first.event.seq } },
+            `Show event ${first.event.seq}`,
+          )
+        : null,
+      h(
+        "div",
+        { class: "frames" },
+        frame(first.frames.before, "This run before"),
+        frame(first.frames.after, "This run after"),
+        frame(first.frames.baseline_before, "Baseline before"),
+        frame(first.frames.baseline_after, "Baseline after"),
+      ),
+    ];
+    if (result.same_inputs) {
+      const escaped = result.nondeterminism?.escaped;
+      const text = `Undeclared nondeterminism: the same inputs as ${result.baseline} gave a different result.${escaped ? ` Escaped: ${escaped}` : ""}`;
+      body.unshift(h("p", { role: "alert", "aria-label": text, class: "nondeterminism" }, text));
+    }
+  }
+  return h("section", { "aria-labelledby": "divergence-heading", class: "divergence" }, h("h3", { id: "divergence-heading" }, heading), body);
+}
+
 export function render(state: State, blobUrl: (hash: string) => string): VNode {
   const current = state.current;
   return h(
@@ -271,6 +317,7 @@ export function render(state: State, blobUrl: (hash: string) => string): VNode {
         current
           ? [
               ...runHeader(current.run),
+              current.divergence ? divergenceView(current.divergence, blobUrl) : null,
               streamFilter(state),
               eventTable(state, current.events),
               state.seq === undefined ? note("This run has no events yet.") : eventDetail(current.events, state.seq, blobUrl),
