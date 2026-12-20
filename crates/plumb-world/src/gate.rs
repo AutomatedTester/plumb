@@ -31,7 +31,7 @@ pub enum Decision {
     /// Nothing declared answers it: the test fails with its name.
     Refused,
     /// The world is open (`network = "open"`): the real network answers,
-    /// as in phase 1, and nothing is taped.
+    /// as with no `[world]` table, and nothing is taped.
     Open,
 }
 
