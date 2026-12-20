@@ -37,7 +37,7 @@ use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use serde_json::{json, Value};
 
-use crate::world::SessionClock;
+use crate::world::{self, SessionClock};
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
 pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
@@ -220,23 +220,15 @@ impl Live {
 /// The sessions an engine has open.
 pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
-    /// The clock each session runs on.
-    clock: SessionClock,
-    /// `plumb.toml`'s `[world]`, which each session's test's overrides
-    /// are applied to.
+    /// `plumb.toml`'s `[world]`, which each session's test runs in.
     world: Option<World>,
     live: Mutex<HashMap<String, Arc<Live>>>,
 }
 
 impl Browsers {
-    pub(crate) fn new(
-        options: Option<LaunchOptions>,
-        clock: SessionClock,
-        world: Option<World>,
-    ) -> Self {
+    pub(crate) fn new(options: Option<LaunchOptions>, world: Option<World>) -> Self {
         Browsers {
             options,
-            clock,
             world,
             live: Mutex::new(HashMap::new()),
         }
@@ -273,18 +265,20 @@ impl Browsers {
                     .into(),
             )
         })?;
+        let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        let session_clock = world::clock(world.as_ref())?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Chromium::launch(options).await?);
         let tab = Arc::new(browser.isolated().await?);
-        if let Some(device) = self.world_for(session).and_then(|w| w.device) {
-            plumb_world::device::emulate(tab.bidi(), tab.user_context(), &device).await?;
+        if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
+            plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await?;
         }
         // Under a virtual clock the run clock is virtual time too (an
         // event's t is where the clock stood), so the run is not
         // nondeterministic for its wall clock.
         let mut run = run;
-        let clock = match &self.clock {
+        let clock = match &session_clock {
             SessionClock::Virtual(config) => {
                 let clock = Arc::new(VirtualClock::new(config.start_ms, config.seed));
                 run.clock = Some(Box::new(RunClock {
@@ -306,7 +300,7 @@ impl Browsers {
             record::subscribe(tab.bidi(), tab.context()).await?;
             let tree = WebTree::install(tab.clone()).await?;
             tab.add_preload_script(&idle_preload_script()).await?;
-            let clock = match (clock, &self.clock) {
+            let clock = match (clock, &session_clock) {
                 (Some(clock), SessionClock::Virtual(config)) => {
                     let id = tab
                         .add_preload_script(&clock_preload_script(&clock.probe_config()))
@@ -358,20 +352,6 @@ impl Browsers {
             .expect("session map lock")
             .insert(session.id.clone(), live);
         Ok(())
-    }
-
-    /// The world `session`'s test runs in: `[world]` with the overrides
-    /// matching the test applied, or none of them for a session that named
-    /// no test.
-    fn world_for(&self, session: &Session) -> Option<World> {
-        let world = self.world.as_ref()?;
-        Some(match &session.test {
-            Some(test) => plumb_world::overrides::for_test(world, test),
-            None => World {
-                overrides: None,
-                ..world.clone()
-            },
-        })
     }
 
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
