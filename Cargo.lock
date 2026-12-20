@@ -902,7 +902,9 @@ name = "plumb-world"
 version = "0.1.0"
 dependencies = [
  "plumb-protocol",
+ "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

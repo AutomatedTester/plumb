@@ -3,6 +3,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use plumb_protocol::world::Tape;
+
 use crate::WorldError;
 
 /// The tapes directory when `[world]` names none.
@@ -67,9 +69,85 @@ pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), 
     Ok(())
 }
 
+/// Reads a tape. `Ok(None)` when there is no file: the test has no tape.
+/// A file that is not a tape is a tool error naming it.
+pub fn read(path: &Path) -> Result<Option<Tape>, WorldError> {
+    let _ = path;
+    Ok(None)
+}
+
+/// Writes a tape, creating its directories. The JSON is pretty-printed
+/// with a final newline, so a re-recorded tape diffs line by line.
+pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
+    let _ = (path, tape);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use plumb_protocol::world::{TapeEntry, TapeRequest, TapeResponse};
+
+    fn tape() -> Tape {
+        Tape {
+            version: 1,
+            test: "npm:@plumb/e2e::lists runs".into(),
+            recorded_at: "2026-12-20T15:00:00Z".into(),
+            entries: vec![TapeEntry {
+                request: TapeRequest {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:7778/timelines/index.json".into(),
+                    headers: None,
+                    body: None,
+                    encoding: None,
+                },
+                response: TapeResponse {
+                    status: 200,
+                    headers: None,
+                    body: Some("{\"runs\":[]}".into()),
+                    encoding: None,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tape_round_trips_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tapes/suite/runs.test/lists-runs.json");
+        assert_eq!(read(&path), Ok(None));
+        write(&path, &tape()).unwrap();
+        assert_eq!(read(&path), Ok(Some(tape())));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("}\n"), "{text}");
+        assert!(text.lines().count() > 5, "pretty-printed: {text}");
+    }
+
+    #[test]
+    fn the_spec_examples_read_as_tapes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/examples/world");
+        for name in ["Tape.one-exchange.json", "Tape.set-cookies.json"] {
+            assert!(read(&root.join(name)).unwrap().is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_tape_is_a_tool_error_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        std::fs::write(&path, "{\"version\": 1}").unwrap();
+        match read(&path) {
+            Err(WorldError::BadTape { path: p, .. }) => assert_eq!(p, path.display().to_string()),
+            other => panic!("expected BadTape, got {other:?}"),
+        }
+        std::fs::write(
+            &path,
+            "{\"version\": 2, \"test\": \"t\", \"recorded_at\": \"x\", \"entries\": []}",
+        )
+        .unwrap();
+        assert!(matches!(read(&path), Err(WorldError::BadTape { .. })));
+    }
 
     #[test]
     fn a_tape_sits_beside_its_suite() {
