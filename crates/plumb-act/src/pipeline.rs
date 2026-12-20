@@ -61,7 +61,7 @@ pub(crate) async fn perform(
                 ));
             }
             scrolled_from = Some(target.bounds);
-            scroll_towards(actor, &target.bounds, &viewport).await?;
+            scroll_towards(actor, &root, target).await?;
             continue; // Scrolling can re-render: resolve again.
         }
         if params.intent == Intent::Scroll {
@@ -294,11 +294,13 @@ fn in_view(b: &Bounds, viewport: &Bounds) -> bool {
     inside(viewport, centre(b))
 }
 
-/// Turns the wheel at the viewport's centre to bring the node's centre
-/// there, then settles.
-async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> ActResult<()> {
-    let (tx, ty) = centre(b);
-    let (vx, vy) = centre(viewport);
+/// Turns the wheel over the nearest container of the target that shows in
+/// the viewport, so the scroller that holds the target takes it, by enough
+/// to bring the target's centre to that container's visible centre; then
+/// settles. With no such container, it turns at the viewport's centre.
+async fn scroll_towards(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResult<()> {
+    let (tx, ty) = centre(&target.bounds);
+    let (vx, vy) = wheel_point(actor, root, target).await?;
     actor
         .browser
         .perform_input(json!([{
@@ -320,6 +322,42 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> Act
     )
     .await?;
     Ok(())
+}
+
+/// The centre of the nearest container's visible box that a hit-test says
+/// reaches the container, nearest container first.
+async fn wheel_point(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResult<(f64, f64)> {
+    let mut around = vec![];
+    path_to(root, &target.id, &mut around);
+    for container in around.iter().rev() {
+        if std::ptr::eq(*container, root) {
+            break;
+        }
+        let b = clip(&container.bounds, &root.bounds);
+        if b.width <= 0.0 || b.height <= 0.0 {
+            continue;
+        }
+        let point = centre(&b);
+        if let Some(id) = actor.tree.hit_test(point.0, point.1).await? {
+            if find(container, &id).is_some() {
+                return Ok(point);
+            }
+        }
+    }
+    Ok(centre(&root.bounds))
+}
+
+/// Pushes the nodes from `n` down to (not including) the one with this id.
+fn path_to<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+    if n.id == id {
+        return true;
+    }
+    out.push(n);
+    if n.children.iter().any(|c| path_to(c, id, out)) {
+        return true;
+    }
+    out.pop();
+    false
 }
 
 /// Where to try, as fractions of the node's visible box: the centre first,
