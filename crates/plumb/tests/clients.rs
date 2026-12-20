@@ -358,13 +358,82 @@ fn query_for_an_unknown_run_is_a_usage_error() {
 
 // ---------------------------------------------------------------- the daemon itself
 
+fn run_in(dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = plumb().args(args).current_dir(dir).output().unwrap();
+    (
+        status.code().expect("exited normally"),
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    )
+}
+
+/// A one-crate Cargo repo with one passing test.
+fn tiny_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
+    )
+    .unwrap();
+    dir
+}
+
 #[test]
-fn without_daemon_the_cli_runs_one_in_process() {
-    // Nothing is wired into the built-in engine yet, so this is an honest
-    // not_implemented tool error rather than a pass.
-    let (code, _, err) = run(&["test"]);
-    assert_eq!(code, 3, "{err}");
-    assert!(err.contains("not implemented"), "{err}");
+fn without_daemon_the_cli_tests_the_repo_it_is_run_in_and_records_the_run() {
+    let repo = tiny_repo();
+    let (code, out, err) = run_in(repo.path(), &["test"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let run = out
+        .lines()
+        .find_map(|l| l.strip_prefix("test "))
+        .and_then(|l| l.split(':').next())
+        .unwrap_or_else(|| panic!("no run id in {out}"))
+        .to_string();
+
+    // The run outlives the daemon that made it: a new one reads it back.
+    let (code, events, err) = run_in(repo.path(), &["query", &run]);
+    assert_eq!(code, 0, "{err}");
+    assert!(events.contains("\"stream\":\"log\""), "{events}");
+    assert!(events.contains("\"outcome\":\"pass\""), "{events}");
+}
+
+#[test]
+fn a_repo_with_nothing_to_build_is_a_tool_error_not_a_pass() {
+    let empty = tempfile::tempdir().unwrap();
+    let (code, out, err) = run_in(empty.path(), &["build"]);
+    assert_eq!(code, 3, "{out}{err}");
+    let runs = empty.path().join("target/plumb/timelines/runs");
+    let run = std::fs::read_dir(&runs)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = std::fs::read_to_string(run.join("run.json")).unwrap();
+    assert!(record.contains("\"outcome\":\"tool_error\""), "{record}");
+}
+
+#[test]
+fn run_from_a_subdirectory_the_cli_works_on_the_whole_repo() {
+    let repo = tiny_repo();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let (code, out, err) = run_in(&repo.path().join("src"), &["test"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(repo.path().join("target/plumb/timelines/runs").is_dir());
+    assert!(
+        !repo.path().join("src/target").exists(),
+        "state leaked into src/"
+    );
 }
 
 #[test]
