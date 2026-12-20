@@ -1,4 +1,4 @@
-// The virtual clock (workstream P2): under `clock.mode = "virtual"` the
+// The virtual clock: under `clock.mode = "virtual"` the
 // clock probe takes over Date, performance.now, timers, animation frames
 // and random numbers, so time moves only when the daemon moves it. See
 // spec/probe.md, "The clock probe".

@@ -1,4 +1,4 @@
-// The clock probe (workstream P2).
+// The clock probe.
 //
 // Under a virtual clock (`clock.mode = "virtual"` in `[world]`) the probe
 // takes over every source of time and chance a page script can reach, so
