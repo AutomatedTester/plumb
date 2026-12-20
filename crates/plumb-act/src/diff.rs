@@ -15,12 +15,21 @@ fn index<'a>(n: &'a Node, parent: Option<&'a str>, out: &mut Index<'a>, order: &
     }
 }
 
-/// The operations that turn `from` into `to`. A removed or added subtree is
+/// The operations that turn `from` into `to`. A new root id (a navigation)
+/// is a single root op carrying `to`. Otherwise a removed or added subtree is
 /// reported once, at its root. A node that moved to another parent is a
 /// remove and an add, and so is a node whose siblings were reordered
 /// around it. Removes come first, then adds, then changes, each in
 /// document order.
 pub fn diff(from_version: u64, from: &Node, to_version: u64, to: &Node) -> TreeDiff {
+    if from.id != to.id {
+        // A new root, as after a navigation: the whole new tree, alone.
+        return TreeDiff {
+            from_version,
+            to_version,
+            ops: vec![TreeOp::Root { node: to.clone() }],
+        };
+    }
     let (mut before, mut before_order) = (Index::new(), Vec::new());
     let (mut after, mut after_order) = (Index::new(), Vec::new());
     index(from, None, &mut before, &mut before_order);
@@ -72,7 +81,7 @@ pub fn diff(from_version: u64, from: &Node, to_version: u64, to: &Node) -> TreeD
         if !survives(id) && reported_root(id, &after) {
             let (parent, node) = after[id];
             let Some(parent) = parent else {
-                // A new root: everything else was removed above.
+                // The root kept its id, so it survives and never gets here.
                 continue;
             };
             let index = after[parent].1.children.iter().position(|c| c.id == id);
@@ -159,6 +168,21 @@ mod tests {
         let d = diff(4, &t, 5, &t);
         assert_eq!((d.from_version, d.to_version), (4, 5));
         assert!(d.ops.is_empty());
+    }
+
+    #[test]
+    fn a_replaced_root_is_one_root_op_carrying_the_new_tree() {
+        let before = page(vec![button("b1", "Pay")]);
+        let mut after = node("p2", "document", "Receipt", (0.0, 0.0, 800.0, 600.0));
+        after.children = vec![node("h1", "heading", "Thank you", (0.0, 0.0, 200.0, 24.0))];
+        let d = diff(1, &before, 2, &after);
+        assert_eq!(
+            d.ops,
+            vec![TreeOp::Root {
+                node: after.clone()
+            }]
+        );
+        assert_eq!(apply(&before, &d), after);
     }
 
     #[test]

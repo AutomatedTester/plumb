@@ -28,6 +28,7 @@ var __plumbIdle = (() => {
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     installIdle: () => installIdle,
+    registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
   var INPUT = "input";
@@ -124,9 +125,26 @@ var __plumbIdle = (() => {
   };
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var WHEEL_FRAMES = 2;
+  var FORWARDED_INPUT = { plumbInput: true };
+  function isForwardedInput(data) {
+    return typeof data === "object" && data !== null && data["plumbInput"] === true;
+  }
+  function forwardInputs(win) {
+    const top = win.top;
+    if (typeof top?.postMessage !== "function") return;
+    for (const type of COMMITTING_INPUTS) {
+      win.addEventListener(type, () => top.postMessage(FORWARDED_INPUT, "*"), {
+        capture: true,
+        passive: true
+      });
+    }
+  }
   function installIdle(target, tracker) {
     const win = target;
-    if (win.top !== void 0 && win.top !== target) return;
+    if (win.top !== void 0 && win.top !== target) {
+      forwardInputs(win);
+      return;
+    }
     const raf = win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
       const end = tracker.loading();
@@ -248,6 +266,16 @@ var __plumbIdle = (() => {
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(type, () => tracker.input(), capture);
     }
+    win.addEventListener(
+      "message",
+      (e) => {
+        const event = e;
+        if (!isForwardedInput(event?.data)) return;
+        event?.stopImmediatePropagation?.();
+        tracker.input();
+      },
+      { capture: true }
+    );
     const held = (press, releases, reason) => {
       let release;
       win.addEventListener(
@@ -342,7 +370,25 @@ var __plumbIdle = (() => {
     const afterFrame = (cb) => target.document.hidden ? task(cb) : void raf(() => task(cb));
     const tracker = new IdleTracker(send, version, afterFrame);
     installIdle(target, tracker);
+    if (target.top === target || target.top === void 0) {
+      const g = globalThis;
+      const probe = g.__plumbProbe ??= {
+        handlers: {},
+        call(command) {
+          const handle = this.handlers[command.type];
+          if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
+          return handle(command);
+        }
+      };
+      registerIdleHandlers(probe, tracker);
+    }
     return tracker;
+  }
+  function registerIdleHandlers(probe, tracker) {
+    probe.handlers["mark"] = () => {
+      tracker.input();
+      return null;
+    };
   }
   return __toCommonJS(idle_exports);
 })();

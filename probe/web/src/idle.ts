@@ -14,9 +14,10 @@
 // it is released, so the click or keyup handlers run before idle.
 //
 // Only the top-level document reports: frames share the channel and their
-// messages could not be told apart. Leaving the page is busy until the next
-// page's probe takes over. A fetch stays pending until its body is read. A
-// wheel stays pending until the scroll it starts ends.
+// messages could not be told apart. A frame's probe posts its committing
+// inputs to the top window instead, which marks them. Leaving the page is
+// busy until the next page's probe takes over. A fetch stays pending until
+// its body is read. A wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
 // loop) counts as periodic, so it cannot keep the page busy forever. Timers
@@ -154,7 +155,7 @@ interface IdleWindow {
   clearTimeout: (id: number | undefined) => void;
   requestAnimationFrame: (cb: (t: number) => void) => number;
   cancelAnimationFrame: (id: number) => void;
-  addEventListener: (type: string, cb: () => void, options?: unknown) => void;
+  addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   top?: unknown;
   document?: {
     readyState?: string;
@@ -171,13 +172,47 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 /** How many quiet frames a wheel that has scrolled nothing stays pending. */
 export const WHEEL_FRAMES = 2;
 
+/** What a frame's probe posts to the top window for each committing input. */
+const FORWARDED_INPUT = { plumbInput: true } as const;
+
+function isForwardedInput(data: unknown): boolean {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    (data as Record<string, unknown>)["plumbInput"] === true
+  );
+}
+
+/**
+ * In a frame, which does not report on the shared channel: posts each
+ * committing input to the top window, whose probe marks it. Posting works
+ * across origins. Only the mark crosses over: work the frame starts (its
+ * fetches, timers, frames) is not tracked, so an action in a frame settles
+ * once the top-level page is quiet. A page that posts the same message adds
+ * a mark, which can end a wait one input early; if the top's probe is not
+ * installed (mid-navigation), the mark is lost and the wait ends not_idle.
+ */
+function forwardInputs(win: IdleWindow): void {
+  const top = win.top as { postMessage?: (data: unknown, origin: string) => void };
+  if (typeof top?.postMessage !== "function") return;
+  for (const type of COMMITTING_INPUTS) {
+    win.addEventListener(type, () => top.postMessage!(FORWARDED_INPUT, "*"), {
+      capture: true,
+      passive: true,
+    });
+  }
+}
+
 /**
  * Instruments a window so the tracker sees its pending work. Run it before
  * any page script, from the preload script.
  */
 export function installIdle(target: Window, tracker: IdleTracker): void {
   const win = target as unknown as IdleWindow;
-  if (win.top !== undefined && win.top !== target) return;
+  if (win.top !== undefined && win.top !== target) {
+    forwardInputs(win);
+    return;
+  }
   const raf = win.requestAnimationFrame.bind(win);
 
   // Every fresh probe marks its page, even one that has already loaded:
@@ -311,6 +346,17 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   for (const type of COMMITTING_INPUTS) {
     win.addEventListener(type, () => tracker.input(), capture);
   }
+  // A frame's probe forwards its inputs here, to be marked like ours.
+  win.addEventListener(
+    "message",
+    (e?: unknown) => {
+      const event = e as { data?: unknown; stopImmediatePropagation?: () => void } | undefined;
+      if (!isForwardedInput(event?.data)) return;
+      event?.stopImmediatePropagation?.();
+      tracker.input();
+    },
+    { capture: true },
+  );
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.
   const held = (press: string, releases: string[], reason: string) => {
@@ -432,5 +478,35 @@ export function startIdle(
     target.document.hidden ? task(cb) : void raf(() => task(cb));
   const tracker = new IdleTracker(send, version, afterFrame);
   installIdle(target, tracker);
+  if (target.top === target || target.top === undefined) {
+    const g = globalThis as { __plumbProbe?: ProbeHandlers };
+    const probe = (g.__plumbProbe ??= {
+      handlers: {},
+      call(command: { type: string }) {
+        const handle = this.handlers[command.type];
+        if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
+        return handle(command);
+      },
+    } as ProbeHandlers);
+    registerIdleHandlers(probe, tracker);
+  }
   return tracker;
+}
+
+/** The part of `globalThis.__plumbProbe` the idle probe adds to. */
+export interface ProbeHandlers {
+  handlers: Record<string, (command: unknown) => unknown>;
+  call?(command: { type: string }): unknown;
+}
+
+/**
+ * Adds the idle probe's commands to the shared probe object: `mark` marks
+ * an input the page may not have seen as one, such as a hover, and replies
+ * null.
+ */
+export function registerIdleHandlers(probe: ProbeHandlers, tracker: IdleTracker): void {
+  probe.handlers["mark"] = () => {
+    tracker.input();
+    return null;
+  };
 }

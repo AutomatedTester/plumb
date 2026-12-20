@@ -28,6 +28,9 @@ pub struct Settled {
     pub version: u64,
     /// Log lines the probe sent on the way.
     pub logs: Vec<(LogLevel, String)>,
+    /// Whether a new page loaded after the last mark: its probe started
+    /// afresh, so its tree has nothing to do with the last one's ids.
+    pub navigated: bool,
 }
 
 /// Reads probe messages until the app is idle. If it is still busy at the
@@ -50,6 +53,7 @@ pub async fn settle(
     };
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
+    let mut navigated = false;
     loop {
         let message = match tokio::time::timeout_at(deadline, browser.next_probe_message()).await {
             Ok(message) => message?,
@@ -64,10 +68,17 @@ pub async fn settle(
                 if marks {
                     marks_left = marks_left.saturating_sub(1);
                 }
+                if marks_left == 0 && reasons.iter().any(|r| r == LOAD) {
+                    navigated = true;
+                }
                 pending = reasons;
             }
             ProbeMessage::Idle { version } if marks_left == 0 => {
-                return Ok(Settled { version, logs });
+                return Ok(Settled {
+                    version,
+                    logs,
+                    navigated,
+                });
             }
             ProbeMessage::Idle { .. } => pending.clear(),
             ProbeMessage::Log { level, text } => logs.push((level, text)),
@@ -130,6 +141,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.version, 7);
+    }
+
+    #[tokio::test]
+    async fn a_load_after_the_input_says_the_page_was_replaced() {
+        let p = page_saying(vec![
+            busy(&["load"]), // the last navigation's, before this input
+            ProbeMessage::Idle { version: 3 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert!(!s.navigated);
+
+        let p = page_saying(vec![
+            busy(&["input"]),
+            busy(&["navigation"]),
+            busy(&["load"]),
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert!(s.navigated);
     }
 
     #[tokio::test]
