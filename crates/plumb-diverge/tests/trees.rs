@@ -190,7 +190,6 @@ fn an_evidence_snapshot_in_one_run_leaves_its_tree_followed() {
     assert_eq!(first.kind, DivergenceKind::Extra);
     assert_eq!(first.event.as_ref().map(|e| e.seq), Some(2));
     // Without the evidence, the last trees differ by the button's name.
-    let mut a = a;
     a.events.remove(2);
     let first = result(&a, &z).first.expect("a divergence");
     assert!(

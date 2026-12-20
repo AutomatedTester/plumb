@@ -11,6 +11,7 @@ license.workspace = true
 plumb-protocol.workspace = true
 plumb-timeline.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 plumb-protocol = { workspace = true, features = ["validate"] }
