@@ -1,36 +1,29 @@
-//! Pruning: keep what first divergence needs, drop the rest.
-//!
-//! The accepted baseline of a run is the last passing run of its test at the
-//! nearest ancestor commit, so at any one commit only the last pass of a
-//! test can ever be chosen. An earlier pass of the same test at the same
-//! commit is never a baseline again; once it is older than the window, it
-//! goes, and so does every blob that no remaining run names.
+//! Pruning, the store's half: removing runs by id, safely, and collecting
+//! blobs that no run names. Which runs may go is decided by whoever knows
+//! what they are still needed for (plumb-diverge's `baseline::superseded`).
 
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    time::SystemTime,
-};
+use std::{collections::HashSet, fs, io, path::Path, time::SystemTime};
 
-use plumb_protocol::{
-    timeline::{Run, RunOutcome},
-    tool::ToolResult,
-};
+use plumb_protocol::{timeline::RunOutcome, tool::ToolResult};
 use serde_json::Value;
 
-use crate::{store::internal, Store};
+use crate::{
+    store::{check_run_id, internal},
+    Store,
+};
 
-/// What [`Store::prune`] removed.
+/// What [`Store::collect_blobs`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pruned {
-    /// Runs removed, by id.
-    pub runs: Vec<String>,
+pub struct BlobGc {
     /// How many blobs were removed.
-    pub blobs: usize,
+    pub removed: usize,
+    /// Set when every blob was kept because some run could not be read,
+    /// saying which.
+    pub kept_all_because: Option<String>,
 }
 
 /// When a file was last written, or `None` when that cannot be read.
-fn modified(path: &std::path::Path) -> Option<SystemTime> {
+fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
@@ -49,73 +42,81 @@ fn hashes(v: &Value, out: &mut HashSet<String>) {
 }
 
 impl Store {
-    /// Removes passing runs that can never be an accepted baseline again,
-    /// and blobs no remaining run names, when they were last written before
-    /// `cutoff`. A run still being written, a failure, a tool error and a
-    /// run without a test or commit are always kept.
-    pub fn prune(&self, cutoff: SystemTime) -> ToolResult<Pruned> {
-        let mut pruned = Pruned::default();
-        let runs = self.runs()?;
-        let run_dir = |id: &str| self.root().join("runs").join(id);
+    fn trash(&self) -> std::path::PathBuf {
+        self.root().join("trash")
+    }
 
-        // The last pass of each test at each commit, by start time and then
-        // by when its record was last written.
-        let order = |r: &Run| (r.started_at.clone(), modified(&run_dir(&r.id).join(RUN)));
-        let mut last: HashMap<(&str, &str), &Run> = HashMap::new();
-        for run in &runs {
-            if let (RunOutcome::Pass, Some(test), Some(commit)) =
-                (run.outcome, &run.test, &run.commit)
-            {
-                let slot = last.entry((test, commit)).or_insert(run);
-                if order(run) > order(slot) {
-                    *slot = run;
-                }
-            }
-        }
-        for run in &runs {
-            let (Some(test), Some(commit)) = (&run.test, &run.commit) else {
+    /// Removes the runs named in `ids` that are finished and whose record
+    /// was last written before `cutoff`, and returns the ids removed. A run
+    /// that is missing, still going or newer is left alone. Each run is
+    /// first moved out of `runs/` in one step, so readers see it whole or
+    /// not at all.
+    pub fn remove_runs(&self, ids: &[&str], cutoff: SystemTime) -> ToolResult<Vec<String>> {
+        let trash = self.trash();
+        // What an earlier prune could not finish deleting.
+        let _ = fs::remove_dir_all(&trash);
+        fs::create_dir_all(&trash).map_err(internal("create trash"))?;
+        let mut removed = vec![];
+        for (n, id) in ids.iter().enumerate() {
+            if check_run_id(id).is_err() {
                 continue;
-            };
-            let superseded = run.outcome == RunOutcome::Pass
-                && last
-                    .get(&(test.as_str(), commit.as_str()))
-                    .is_some_and(|l| l.id != run.id);
-            let old = modified(&run_dir(&run.id).join(RUN)).is_some_and(|t| t < cutoff);
-            if superseded && old {
-                fs::remove_dir_all(run_dir(&run.id)).map_err(internal("remove run"))?;
-                pruned.runs.push(run.id.clone());
+            }
+            let Ok(run) = self.run_info(id) else { continue };
+            let dir = self.root().join("runs").join(id);
+            let old = modified(&dir.join("run.json")).is_some_and(|t| t < cutoff);
+            if run.outcome == RunOutcome::Running || !old {
+                continue;
+            }
+            let gone = trash.join(format!("{n}-{id}"));
+            match fs::rename(&dir, &gone) {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&gone);
+                    removed.push(id.to_string());
+                }
+                // Another prune took it first.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(internal("remove run")(e)),
             }
         }
+        let _ = fs::remove_dir_all(&trash);
+        Ok(removed)
+    }
 
-        // Every blob a remaining run names, in any field of any event.
+    /// Removes every blob last written before `cutoff` that no event of any
+    /// run names, in any field. If some run cannot be read, it may name any
+    /// blob, so every blob is kept and [`BlobGc::kept_all_because`] says
+    /// which run.
+    pub fn collect_blobs(&self, cutoff: SystemTime) -> ToolResult<BlobGc> {
         let mut named = HashSet::new();
         for entry in fs::read_dir(self.root().join("runs")).map_err(internal("list runs"))? {
             let entry = entry.map_err(internal("list runs"))?;
             let Some(id) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if let Ok(events) = self.read_log(&id) {
-                for event in events {
-                    hashes(&event.body, &mut named);
+            if check_run_id(&id).is_err() || !entry.path().is_dir() {
+                continue;
+            }
+            match self.read_log(&id) {
+                Ok(events) => events.iter().for_each(|e| hashes(&e.body, &mut named)),
+                Err(e) => {
+                    return Ok(BlobGc {
+                        removed: 0,
+                        kept_all_because: Some(format!("run {id} cannot be read: {e}")),
+                    })
                 }
-            } else if entry.path().is_dir() {
-                // A log we cannot read may name any blob: keep them all.
-                return Ok(pruned);
             }
         }
+        let mut gc = BlobGc::default();
         let dir = self.blobs().root().join("sha256");
         for entry in fs::read_dir(&dir).map_err(internal("list blobs"))? {
-            let entry = entry.map_err(internal("list blobs"))?;
+            let Ok(entry) = entry else { continue };
             let name = entry.file_name();
             let Some(hex) = name.to_str() else { continue };
             let old = modified(&entry.path()).is_some_and(|t| t < cutoff);
-            if old && !named.contains(hex) {
-                fs::remove_file(entry.path()).map_err(internal("remove blob"))?;
-                pruned.blobs += 1;
+            if old && !named.contains(hex) && fs::remove_file(entry.path()).is_ok() {
+                gc.removed += 1;
             }
         }
-        Ok(pruned)
+        Ok(gc)
     }
 }
-
-const RUN: &str = "run.json";

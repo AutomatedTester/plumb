@@ -39,6 +39,9 @@ use serde_json::json;
 /// recent run can still be read back or compared by name.
 pub const PRUNE_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// How often opening a repo prunes it, at most.
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// The engine `plumb up` and the built-in daemon run.
 pub struct Wired {
     /// The driver keeps state on disk (test results, nextest reports), so
@@ -60,16 +63,50 @@ impl Wired {
         let timelines = root.join("target").join("plumb").join("timelines");
         let wired = Wired::new(Driver::for_repo(root), timelines)?
             .with_browser(plumb_browser::chromium::LaunchOptions::from_env());
-        // Best effort: a store that cannot be pruned still records runs.
-        let _ = wired.prune(PRUNE_WINDOW);
+        wired.prune_now_and_then();
         Ok(wired)
     }
 
-    /// Removes passing runs that can never be an accepted baseline again,
-    /// and blobs nothing names, once they are older than `window`.
-    pub fn prune(&self, window: std::time::Duration) -> ToolResult<plumb_timeline::Pruned> {
+    /// Prunes at most once an hour, so commands that open the repo do not
+    /// each scan the store. Best effort: a store that cannot be pruned still
+    /// records runs, and says why on stderr.
+    fn prune_now_and_then(&self) {
+        let stamp = self.store.root().join(".pruned");
+        let recent = std::fs::metadata(&stamp)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < PRUNE_EVERY);
+        if recent {
+            return;
+        }
+        let _ = std::fs::write(&stamp, b"");
+        match self.prune(PRUNE_WINDOW) {
+            Ok((_, gc)) => {
+                if let Some(why) = gc.kept_all_because {
+                    eprintln!("plumb: kept every blob: {why}");
+                }
+            }
+            Err(e) => eprintln!("plumb: could not prune {}: {e}", self.timelines().display()),
+        }
+    }
+
+    /// Removes passing runs that can never be an accepted baseline again
+    /// (plumb-diverge's `baseline::superseded`), then blobs no remaining run
+    /// names, once they are older than `window`. Returns the runs removed.
+    pub fn prune(
+        &self,
+        window: std::time::Duration,
+    ) -> ToolResult<(Vec<String>, plumb_timeline::BlobGc)> {
         let cutoff = SystemTime::now().checked_sub(window).unwrap_or(UNIX_EPOCH);
-        self.store.prune(cutoff)
+        let runs = self.store.runs()?;
+        let gone: Vec<&str> = plumb_diverge::baseline::superseded(&runs)
+            .into_iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        let removed = self.store.remove_runs(&gone, cutoff)?;
+        let gc = self.store.collect_blobs(cutoff)?;
+        Ok((removed, gc))
     }
 
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {

@@ -60,11 +60,14 @@ impl BlobStore {
         if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
             // Mark it as written now, so pruning never takes a blob that a
             // run is about to name.
-            let _ = fs::File::options()
+            let touched = fs::File::options()
                 .append(true)
                 .open(&path)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            return Ok(hash);
+            // If it went in the meantime, store it again below.
+            if touched.is_ok() {
+                return Ok(hash);
+            }
         }
         // Write beside the target, sync, and rename, so a reader never sees
         // a partial blob and concurrent writers of the same bytes agree.

@@ -19,7 +19,7 @@ mod store;
 pub mod tree;
 
 pub use blob::BlobStore;
-pub use prune::Pruned;
+pub use prune::BlobGc;
 pub use store::{Clock, RunOptions, RunWriter, Store, WallClock};
 pub use tree::{Tree, TreeChanges};
 
