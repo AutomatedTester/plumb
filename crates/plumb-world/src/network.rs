@@ -461,6 +461,15 @@ fn escaped(params: &Value) -> bool {
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
 }
 
+/// Whether a request is for a snapshot restore page
+/// ([`crate::snapshot::RESTORE_PATH`] on any origin), which
+/// [`crate::snapshot::restore`] answers itself: the gate leaves it alone.
+fn is_restore_page(params: &Value) -> bool {
+    let url = params["request"]["url"].as_str().unwrap_or_default();
+    let before_query = url.split(['?', '#']).next().unwrap_or_default();
+    on_the_network(url) && before_query.ends_with(crate::snapshot::RESTORE_PATH)
+}
+
 /// Whether a request for `url` goes to the network, where the gate applies.
 fn on_the_network(url: &str) -> bool {
     ["http://", "https://", "ws://", "wss://"]
@@ -708,7 +717,8 @@ impl Task {
             ));
             return Ok(());
         }
-        if !self.ours(params) {
+        // Snapshot restore answers its own pages with its own intercept.
+        if !self.ours(params) || is_restore_page(params) {
             return Ok(());
         }
         let request = &params["request"];
