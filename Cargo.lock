@@ -901,6 +901,7 @@ dependencies = [
 name = "plumb-world"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "plumb-protocol",
  "serde",
  "serde_json",

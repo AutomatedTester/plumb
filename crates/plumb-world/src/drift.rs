@@ -5,6 +5,9 @@
 //! JSON the keys and the type at each path. Values are expected to change.
 
 use plumb_protocol::world::{BodyEncoding, HeaderValue, Tape, TapeResponse};
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::Engine as _;
 use serde_json::Value;
 
 /// One way a live response's shape differs from its tape's.
@@ -41,7 +44,14 @@ impl std::fmt::Display for Change {
         match self {
             Change::Status { taped, live } => write!(f, "status was {taped}, now {live}"),
             Change::ContentType { taped, live } => {
-                write!(f, "content type was {taped}, now {live}")
+                let none = |t: &str| {
+                    if t.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        t.to_owned()
+                    }
+                };
+                write!(f, "content type was {}, now {}", none(taped), none(live))
             }
             Change::Type { path, taped, live } => write!(f, "{path} was {taped}, now {live}"),
             Change::Removed { path } => write!(f, "{path} is gone"),
@@ -52,6 +62,12 @@ impl std::fmt::Display for Change {
 }
 
 /// How `live` drifted from `taped`; empty when the shape still holds.
+///
+/// JSON is compared as shapes: each path has the kinds of value seen there
+/// (null fits any kind), an array's elements merge into one shape whatever
+/// their order, and an object's keys are required (in every object seen
+/// there) or optional. Drift is a kind the tape never had, a required key
+/// that is gone, or a new key that is always there.
 pub fn compare(taped: &TapeResponse, live: &TapeResponse) -> Vec<Change> {
     let mut changes = Vec::new();
     if taped.status != live.status {
@@ -69,15 +85,22 @@ pub fn compare(taped: &TapeResponse, live: &TapeResponse) -> Vec<Change> {
     }
     // A changed content type says it all; bodies compare only as JSON.
     if is_json(&taped_kind) && taped_kind == live_kind {
-        if let Some(taped) = json_body(taped) {
+        if let Some(Ok(taped_value)) = json_body(taped) {
+            let taped_shape = Shape::of(&taped_value);
             match json_body(live) {
-                Some(live) => diff("$", &taped, &live, &mut changes),
-                None if live.body.is_some() => changes.push(Change::Type {
+                Some(Ok(live_value)) => {
+                    taped_shape.diff("$", &Shape::of(&live_value), &mut changes)
+                }
+                found => changes.push(Change::Type {
                     path: "$".into(),
-                    taped: kind(&taped).into(),
-                    live: "not JSON".into(),
+                    taped: taped_shape.kinds_text(),
+                    live: if found.is_none() {
+                        "no body"
+                    } else {
+                        "not JSON"
+                    }
+                    .into(),
                 }),
-                None => {}
             }
         }
     }
@@ -100,83 +123,170 @@ fn content_type(r: &TapeResponse) -> String {
 }
 
 fn is_json(media_type: &str) -> bool {
-    media_type == "application/json" || media_type.ends_with("+json")
+    matches!(media_type, "application/json" | "text/json") || media_type.ends_with("+json")
 }
 
-fn json_body(r: &TapeResponse) -> Option<Value> {
-    let body = r.body.as_deref()?;
-    match r.encoding {
-        Some(BodyEncoding::Base64) => None,
-        _ => serde_json::from_str(body).ok(),
-    }
-}
-
-fn kind(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-/// The shape every element of an array shares: objects merge key by key,
-/// and the first element of each other kind stands for the rest.
-fn element(items: &[Value]) -> Option<Value> {
-    let mut merged: Option<Value> = None;
-    for item in items {
-        merged = Some(match (merged, item) {
-            (Some(Value::Object(mut acc)), Value::Object(more)) => {
-                for (k, v) in more {
-                    match acc.get_mut(k) {
-                        Some(Value::Null) | None => {
-                            acc.insert(k.clone(), v.clone());
-                        }
-                        Some(Value::Array(a)) => {
-                            if let Value::Array(b) = v {
-                                a.extend(b.iter().cloned());
-                            }
-                        }
-                        Some(_) => {}
-                    }
-                }
-                Value::Object(acc)
+/// The body parsed as JSON: `None` without a body, `Some(Err)` when it is
+/// not JSON. Base64 bodies are decoded first.
+fn json_body(r: &TapeResponse) -> Option<Result<Value, ()>> {
+    let body = r.body.as_deref().filter(|b| !b.is_empty())?;
+    let text = match r.encoding {
+        Some(BodyEncoding::Base64) => {
+            match base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
+                Some(text) => text,
+                None => return Some(Err(())),
             }
-            (Some(acc), _) => acc,
-            (None, item) => item.clone(),
-        });
-    }
-    merged
+        }
+        _ => body.to_owned(),
+    };
+    Some(serde_json::from_str(&text).map_err(|_| ()))
 }
 
-/// Compares two JSON values by shape, writing changes by path in key order.
-fn diff(path: &str, taped: &Value, live: &Value, changes: &mut Vec<Change>) {
-    match (taped, live) {
-        (Value::Object(a), Value::Object(b)) => {
-            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+/// The kinds of JSON value, other than null.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Array,
+    Boolean,
+    Number,
+    Object,
+    String,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Array => "array",
+            Kind::Boolean => "boolean",
+            Kind::Number => "number",
+            Kind::Object => "object",
+            Kind::String => "string",
+        }
+    }
+}
+
+/// What every value seen at one path has in common.
+#[derive(Debug, Clone, Default)]
+struct Shape {
+    /// The kinds seen; null is left out, since it fits any kind.
+    kinds: BTreeSet<Kind>,
+    /// Object keys, each with its shape and whether every object had it.
+    fields: BTreeMap<String, (Shape, bool)>,
+    /// The merged shape of every array element, if any array had one.
+    items: Option<Box<Shape>>,
+}
+
+impl Shape {
+    fn of(v: &Value) -> Shape {
+        let mut shape = Shape::default();
+        match v {
+            Value::Null => {}
+            Value::Bool(_) => {
+                shape.kinds.insert(Kind::Boolean);
+            }
+            Value::Number(_) => {
+                shape.kinds.insert(Kind::Number);
+            }
+            Value::String(_) => {
+                shape.kinds.insert(Kind::String);
+            }
+            Value::Array(items) => {
+                shape.kinds.insert(Kind::Array);
+                shape.items = items
+                    .iter()
+                    .map(Shape::of)
+                    .reduce(Shape::merge)
+                    .map(Box::new);
+            }
+            Value::Object(map) => {
+                shape.kinds.insert(Kind::Object);
+                shape.fields = map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), (Shape::of(v), true)))
+                    .collect();
+            }
+        }
+        shape
+    }
+
+    /// One shape for the values of both. A key that one side's objects
+    /// lack is optional.
+    fn merge(self, other: Shape) -> Shape {
+        let mine = self.kinds.contains(&Kind::Object);
+        let theirs = other.kinds.contains(&Kind::Object);
+        let Shape {
+            mut kinds,
+            fields: mine_fields,
+            items,
+        } = self;
+        let Shape {
+            kinds: other_kinds,
+            fields: mut other_fields,
+            items: other_items,
+        } = other;
+        let mut fields = BTreeMap::new();
+        for (key, (shape, always)) in mine_fields {
+            let merged = match other_fields.remove(&key) {
+                Some((o, other_always)) => (shape.merge(o), always && other_always),
+                None => (shape, always && !theirs),
+            };
+            fields.insert(key, merged);
+        }
+        for (key, (shape, always)) in other_fields {
+            fields.insert(key, (shape, always && !mine));
+        }
+        kinds.extend(other_kinds);
+        let items = match (items, other_items) {
+            (Some(a), Some(b)) => Some(Box::new(a.merge(*b))),
+            (a, b) => a.or(b),
+        };
+        Shape {
+            kinds,
+            fields,
+            items,
+        }
+    }
+
+    fn kinds_text(&self) -> String {
+        if self.kinds.is_empty() {
+            return "null".into();
+        }
+        self.kinds
+            .iter()
+            .map(|k| k.name())
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+
+    /// Writes how `live` drifted from this shape, by path, in key order.
+    fn diff(&self, path: &str, live: &Shape, changes: &mut Vec<Change>) {
+        // Only null seen on either side says nothing about the kind.
+        if !self.kinds.is_empty() && !live.kinds.is_empty() && !live.kinds.is_subset(&self.kinds) {
+            changes.push(Change::Type {
+                path: path.to_owned(),
+                taped: self.kinds_text(),
+                live: live.kinds_text(),
+            });
+            return;
+        }
+        if self.kinds.contains(&Kind::Object) && live.kinds.contains(&Kind::Object) {
+            let keys: BTreeSet<&String> = self.fields.keys().chain(live.fields.keys()).collect();
             for key in keys {
                 let at = format!("{path}.{key}");
-                match (a.get(key), b.get(key)) {
-                    (Some(x), Some(y)) => diff(&at, x, y, changes),
-                    (Some(_), None) => changes.push(Change::Removed { path: at }),
-                    (None, Some(_)) => changes.push(Change::Added { path: at }),
-                    (None, None) => {}
+                match (self.fields.get(key), live.fields.get(key)) {
+                    (Some((x, _)), Some((y, _))) => x.diff(&at, y, changes),
+                    (Some((_, true)), None) => changes.push(Change::Removed { path: at }),
+                    (None, Some((_, true))) => changes.push(Change::Added { path: at }),
+                    _ => {}
                 }
             }
         }
-        (Value::Array(a), Value::Array(b)) => {
-            if let (Some(x), Some(y)) = (element(a), element(b)) {
-                diff(&format!("{path}[]"), &x, &y, changes);
-            }
+        if let (Some(x), Some(y)) = (&self.items, &live.items) {
+            x.diff(&format!("{path}[]"), y, changes);
         }
-        (a, b) if kind(a) != kind(b) => changes.push(Change::Type {
-            path: path.to_owned(),
-            taped: kind(a).into(),
-            live: kind(b).into(),
-        }),
-        _ => {}
     }
 }
 

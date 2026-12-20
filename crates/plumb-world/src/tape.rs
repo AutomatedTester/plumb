@@ -81,14 +81,16 @@ pub fn read(path: &Path) -> Result<Option<Tape>, WorldError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(bad(e.to_string())),
     };
-    let tape: Tape = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
-    if tape.version != 1 {
-        return Err(bad(format!(
-            "version {}, and Plumb reads version 1",
-            tape.version
-        )));
+    // The version first: a later version may have fields this one lacks.
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(1) => {}
+        Some(v) => return Err(bad(format!("version {v}, and Plumb reads version 1"))),
+        None => return Err(bad("no version".into())),
     }
-    Ok(Some(tape))
+    serde_json::from_value::<Tape>(value)
+        .map(Some)
+        .map_err(|e| bad(e.to_string()))
 }
 
 /// Writes a tape, creating its directories. The JSON is pretty-printed
@@ -103,7 +105,13 @@ pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
     }
     let mut text = serde_json::to_string_pretty(tape).map_err(|e| bad(e.to_string()))?;
     text.push('\n');
-    std::fs::write(path, text).map_err(|e| bad(e.to_string()))
+    // Written beside it, then renamed over it: a run stopped half way never
+    // leaves half a tape.
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| bad(e.to_string()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| bad(e.to_string()))?;
+    file.persist(path).map_err(|e| bad(e.to_string()))?;
+    Ok(())
 }
 
 #[cfg(test)]
