@@ -39,7 +39,19 @@ addEventListener('DOMContentLoaded', () => {
 });
 </script>"#;
 
-/// Serves [`PAGE`] at every path; returns the port.
+/// A page that only shows what it stores once a slow request answers, so
+/// it settles well after it is interactive.
+const SLOW_PAGE: &str = r#"<!doctype html><title>slow</title><script>
+addEventListener('DOMContentLoaded', async () => {
+  await fetch('/slow-data');
+  const p = document.createElement('p');
+  p.textContent = 'Theme ' + localStorage.getItem('theme');
+  document.body.append(p);
+});
+</script>"#;
+
+/// Serves [`SLOW_PAGE`] at `/slow`, an empty answer half a second late at
+/// `/slow-data`, and [`PAGE`] at every other path; returns the port.
 async fn serve() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -57,9 +69,19 @@ async fn serve() -> u16 {
                         Ok(n) => read += n,
                     }
                 }
+                let head = String::from_utf8_lossy(&buf[..read]);
+                let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+                let body = match path.as_str() {
+                    "/slow" => SLOW_PAGE,
+                    "/slow-data" => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        ""
+                    }
+                    _ => PAGE,
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PAGE}",
-                    PAGE.len()
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = socket.write_all(reply.as_bytes()).await;
             });
@@ -295,4 +317,38 @@ async fn a_snapshot_cannot_be_restored_once_the_app_is_open() {
         .unwrap_err();
     assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{err:?}");
     c.end(&s).await;
+}
+
+#[tokio::test]
+async fn after_a_restore_opening_the_app_waits_until_it_settles() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::new(dir.path(), options);
+    let port = serve().await;
+    save(&c, port).await;
+    let (s, _) = c.session().await;
+    c.ok(
+        Method::SnapshotRestore,
+        json!({"session": s, "id": key().id()}),
+    )
+    .await;
+    // The restore's own pages must not settle the app's.
+    c.open(&s, &format!("http://127.0.0.1:{port}/slow")).await;
+    assert_eq!(c.stored(&s).await, ["Theme dark"]);
+    c.end(&s).await;
+}
+
+#[tokio::test]
+async fn pruning_keeps_a_saved_snapshot() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve().await;
+    let saved = save(&Client::new(dir.path(), options.clone()), port).await;
+    // Prune everything older than now: every run's passes are superseded
+    // or kept, but no run names the snapshot's state.
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")).unwrap();
+    engine.prune(Duration::ZERO).unwrap();
+    let blob = plumb_timeline::Hash(saved["blob"].as_str().unwrap().to_owned());
+    let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
+    assert!(store.blobs().contains(&blob).unwrap(), "{saved}");
 }
