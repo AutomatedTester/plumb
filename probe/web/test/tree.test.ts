@@ -585,3 +585,157 @@ describe("change notifications", () => {
     await page.close();
   });
 });
+
+describe("review fixes", () => {
+  test("a link that wraps across lines is not hidden", async () => {
+    await expectTree(
+      `<p style="width:200px;font:20px/30px monospace;margin:0">aaaaaaaaaaaaa <a href="#">go home</a> bbbbbbbbbbbbbbbbbbbbbbbbbbbb</p>`,
+      `
+      paragraph ""
+        text "aaaaaaaaaaaaa"
+        link "go home" [focusable] {press}
+        text "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      `,
+    );
+  });
+
+  test("pointer-events: none does not hide", async () => {
+    await expectTree(
+      `<button style="pointer-events:none">Save</button><p><span style="pointer-events:none">Label text</span></p>`,
+      `
+      button "Save" [focusable] {press}
+      paragraph ""
+        text "Label text"
+      `,
+    );
+  });
+
+  test("text slotted into a shadow root is not hidden", async () => {
+    await expectTree(
+      `<my-el>Slotted text</my-el><script>customElements.define("my-el", class extends HTMLElement {
+        constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>"; } });</script>`,
+      `text "Slotted text"`,
+    );
+  });
+
+  test("password values are masked", async () => {
+    await expectTree(
+      `<input type="password" aria-label="Password" value="s3cret">`,
+      `textbox "Password" = "••••••" [focusable] {type}`,
+    );
+  });
+
+  test("labels name controls from images, aria-label and blocks", async () => {
+    await expectTree(
+      `<label><img alt="Search" width="8" height="8"> <input></label>
+       <label><div>First</div><div>Name</div><input></label>`,
+      `
+      img "Search"
+      textbox "Search" = "" [focusable] {type}
+      text "First"
+      text "Name"
+      textbox "First Name" = "" [focusable] {type}
+      `,
+    );
+  });
+
+  test("aria-labelledby skips an empty aria-label on the referenced element", async () => {
+    await expectTree(
+      `<span id="l" aria-label="">Quantity</span><input aria-labelledby="l">`,
+      `
+      text "Quantity"
+      textbox "Quantity" = "" [focusable] {type}
+      `,
+    );
+  });
+
+  test("display: contents keeps an element's role", async () => {
+    await expectTree(
+      `<ul style="display:contents"><li>One</li></ul><button style="display:contents">Go</button>`,
+      `
+      list ""
+        listitem ""
+          text "One"
+      button "Go" [focusable] {press}
+      `,
+    );
+  });
+
+  test("content clipped by an overflow container is hidden", async () => {
+    await expectTree(
+      `<div style="width:400px;overflow:hidden"><div style="display:flex;width:1200px">
+        <button style="width:400px;flex:none">Slide1</button>
+        <button style="width:400px;flex:none">Slide2</button>
+        <button style="width:400px;flex:none">Slide3</button></div></div>`,
+      `
+      button "Slide1" [focusable] {press}
+      button "Slide2" [hidden focusable] {press}
+      button "Slide3" [hidden focusable] {press}
+      `,
+    );
+  });
+
+  test("content placed off the page is hidden", async () => {
+    await expectTree(
+      `<a href="#main" style="position:absolute;left:-10000px">Skip</a>`,
+      `link "Skip" [hidden focusable] {press}`,
+    );
+  });
+
+  test("hidden=until-found content is left out", async () => {
+    await expectTree(`<div hidden="until-found"><button>Btn</button></div><p>Seen</p>`, `paragraph ""\n  text "Seen"`);
+  });
+
+  test("inert content is hidden and cannot take focus", async () => {
+    await expectTree(`<div inert><button>Off</button></div>`, `button "Off" [hidden] {press}`);
+  });
+
+  test("file and list inputs", async () => {
+    await expectTree(
+      `<input type="file" aria-label="Upload"><input list="d" aria-label="City"><datalist id="d"><option>Paris</option></datalist>`,
+      `
+      button "Upload" [focusable] {press}
+      combobox "City" = "" [focusable] {type}
+      `,
+    );
+  });
+
+  test("a container whose centre is covered is not hidden", async () => {
+    await expectTree(
+      `<main style="height:400px"><h1>Top</h1></main>
+       <div style="position:fixed;left:0;right:0;top:150px;height:100px;background:white"></div>`,
+      `
+      main ""
+        heading "Top"
+      `,
+    );
+  });
+
+  test("hovering that reveals content sends a diff", async () => {
+    const page = await open(
+      browser,
+      `<style>#m{display:none} #h:hover #m{display:block}</style>
+       <div id="h" style="width:200px;height:50px"><button>Menu</button><a id="m" href="#">Open</a></div>`,
+    );
+    await page.mouse.move(20, 20);
+    const sent = await messages(page, 1);
+    assert.ok(JSON.stringify(sent).includes('"Open"'));
+    await page.close();
+  });
+
+  test("scrolling inside a shadow root sends a diff", async () => {
+    const page = await open(
+      browser,
+      `<x-s></x-s><script>customElements.define("x-s", class extends HTMLElement {
+        constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML =
+          '<div id="s" style="height:50px;overflow:auto"><button style="height:50px">A</button><button style="height:50px">B</button></div>'; } });</script>`,
+    );
+    await snapshot(page);
+    await page.evaluate(() => {
+      document.querySelector("x-s")!.shadowRoot!.getElementById("s")!.scrollTop = 50;
+    });
+    const sent = await messages(page, 1);
+    assert.ok(sent.length >= 1);
+    await page.close();
+  });
+});
