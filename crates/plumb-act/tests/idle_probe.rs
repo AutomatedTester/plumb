@@ -226,9 +226,20 @@ async fn work_a_click_starts_inside_a_cross_origin_frame_is_waited_for() {
         .unwrap();
     match browser.kind() {
         BrowserKind::Chrome => {
+            // Tell a click that never reached the frame (it landed on the
+            // page, which marks it and has nothing to wait for) from one
+            // the frame saw but settling did not wait for.
+            let clicked = within(browser.probe_call(json!({"type": "clicked"})))
+                .await
+                .unwrap();
             let done = within(browser.probe_call(json!({"type": "done"})))
                 .await
                 .unwrap();
+            assert_eq!(
+                clicked,
+                json!(true),
+                "the click never reached the cross-origin frame's button"
+            );
             assert_eq!(done, json!(true), "settled before the frame's timer ran");
         }
         // Firefox: input.performActions on the top context does not reach
