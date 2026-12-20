@@ -646,42 +646,29 @@ mod tests {
     }
 
     #[test]
-    fn a_within_locator_matches_a_node_added_inside_that_ancestor() {
-        let run = FakeTimeline::with(vec![(
-            Stream::Tree,
-            json!({"diff": {"from_version": 1, "to_version": 2, "ops": [{
-                "op": "add", "parent": "root", "index": 0,
-                "node": {"id": "d1", "role": "dialog", "name": "Payment",
-                    "states": [], "actions": [],
-                    "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
-                    "children": [{"id": "a1", "role": "alert", "name": "Declined",
-                        "states": [], "actions": [],
-                        "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
-                        "children": []}]}
-            }]}}),
-        )]);
-        let alert = |outer: &str| {
-            let mut m = on(Stream::Tree);
-            m.locator = Some(within(
-                by_role_name("alert", "Declined"),
-                by_role_name("dialog", outer),
-            ));
-            m
-        };
-        let once = assert_history(
-            &run,
+    fn within_on_anything_but_actions_is_invalid_params() {
+        // A diff names an added node's parent only by id, so what is around
+        // it cannot be told from the event alone.
+        let mut m = on(Stream::Tree);
+        m.locator = Some(within(
+            by_role_name("alert", "Declined"),
+            by_role_name("dialog", "Payment"),
+        ));
+        let err = assert_history(
+            &tapped_in_runs(),
             "r1",
-            &history(HistoryPredicate::Once, alert("Payment"), None),
+            &history(HistoryPredicate::Never, m, None),
         )
-        .unwrap();
-        assert_eq!(once.outcome, Outcome::Pass, "{}", once.detail);
-        let never = assert_history(
-            &run,
-            "r1",
-            &history(HistoryPredicate::Never, alert("Cookies"), None),
-        )
-        .unwrap();
-        assert_eq!(never.outcome, Outcome::Pass, "{}", never.detail);
+        .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::InvalidParams);
+        assert!(err.message.contains("within"), "{}", err.message);
+    }
+
+    #[test]
+    fn names_compare_with_whitespace_collapsed_as_the_resolver_does() {
+        let runs = by_role_name("list", "  Runs ");
+        let in_runs = within(by_role_name("button", "a\n"), runs);
+        assert_eq!(tapped(in_runs, HistoryPredicate::Once), Outcome::Pass);
     }
 
     fn checkout_run_with_node_names() -> FakeTimeline {
