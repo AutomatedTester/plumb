@@ -70,6 +70,13 @@ pub const MAX_RECORDED_BODY: u64 = 16 * 1024 * 1024;
 /// asked not to follow (`redirect: "manual"`) costs this wait once.
 const STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long stop waits, after the last network event, for requests that
+/// are still waiting for their response. The browser can tell the page a
+/// response is done before it sends `network.responseCompleted`; a
+/// request still open after this quiet spell (a stream, a long poll) is
+/// reported incomplete.
+const RESPONSE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Anything that owns a BiDi connection the interceptor can use.
 pub trait HasBidi: Send + Sync + 'static {
     fn bidi(&self) -> &BidiClient;
@@ -300,7 +307,7 @@ impl Interceptor {
         let owner = self.owner.clone();
         let bidi = owner.bidi();
         if self.task.as_ref().is_some_and(|t| !t.is_finished()) {
-            self.wait_for_next_hops().await;
+            self.wait_for_stragglers().await;
         }
         // Barrier: every event sent before this reply is already queued,
         // and the task handles queued events before it ends.
@@ -338,22 +345,28 @@ impl Interceptor {
         }
     }
 
-    /// Waits, up to [`STRAGGLER_GRACE`], until no redirect is waiting
-    /// for its next hop. A request still waiting for its response is not
-    /// waited for: it may never end (a stream, a long poll), and is
-    /// reported incomplete.
-    async fn wait_for_next_hops(&self) {
+    /// Waits, up to [`STRAGGLER_GRACE`] in all, until no redirect is
+    /// waiting for its next hop and no request is waiting for its
+    /// response. A request waiting for its response is waited for only
+    /// until [`RESPONSE_QUIET`] passes with no network event: it may never
+    /// end (a stream, a long poll), and is then reported incomplete.
+    async fn wait_for_stragglers(&self) {
         let deadline = tokio::time::Instant::now() + STRAGGLER_GRACE;
         loop {
             let progress = self.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
-            {
-                if lock(&self.state).next_hops.is_empty() {
+            let until = {
+                let state = lock(&self.state);
+                if !state.next_hops.is_empty() {
+                    deadline
+                } else if !state.waiting.is_empty() {
+                    deadline.min(tokio::time::Instant::now() + RESPONSE_QUIET)
+                } else {
                     return;
                 }
-            }
-            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+            };
+            if tokio::time::timeout_at(until, progress).await.is_err() {
                 return;
             }
         }
