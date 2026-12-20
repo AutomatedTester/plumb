@@ -202,13 +202,38 @@ async fn dropping_the_browser_removes_its_profile_once_it_exits() {
         .expect("the browser has a profile directory")
         .to_owned();
     drop(browser);
-    // The browser exits asynchronously; bound the wait rather than sleep.
-    within(async {
-        while profile.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until_removed(&profile).await;
+}
+
+/// Waits for a dropped browser's profile to be removed, which a thread
+/// does once the browser has exited. If it is still there after 30s, fails
+/// with what is left in it and which processes still name it.
+#[cfg(target_os = "linux")]
+async fn wait_until_removed(profile: &std::path::Path) {
+    for _ in 0..600 {
+        if !profile.exists() {
+            return;
         }
-    })
-    .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let left: Vec<_> = std::fs::read_dir(profile)
+        .map(|dir| dir.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let mut holders = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if cmdline.contains(&*profile.to_string_lossy()) {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            holders.push(format!("{stat:.60} :: {cmdline:.300}"));
+        }
+    }
+    panic!(
+        "the profile is still there after 30s: {}\nleft: {left:#?}\nprocesses naming it: {holders:#?}",
+        profile.display()
+    );
 }
 
 /// Kills the browser outright, as a crash would, and waits until it is gone.
@@ -259,13 +284,7 @@ async fn dropping_a_crashed_browser_removes_its_profile() {
         .to_owned();
     crash(&browser).await;
     drop(browser);
-    // Removal happens on a thread; bound the wait rather than sleep.
-    within(async {
-        while profile.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
+    wait_until_removed(&profile).await;
 }
 
 #[cfg(target_os = "linux")]

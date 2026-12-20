@@ -383,19 +383,53 @@ impl BrowserGuard {
     pub(crate) async fn stop(self) {
         let pid = self.pid;
         drop(self);
-        let Some(pid) = pid else { return };
-        let _ = timeout(BROWSER_EXIT, async {
-            while is_alive(pid) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || wait_until_gone(pid)).await;
+        }
     }
 }
 
-/// How long a stopped browser may take to exit before its profile is
-/// removed anyway.
-const BROWSER_EXIT: Duration = Duration::from_secs(10);
+/// How long a browser asked to stop may take to exit before it is killed,
+/// and then how long it may take to die.
+const BROWSER_EXIT: Duration = Duration::from_secs(5);
+
+/// Waits for a browser that was asked to stop to exit. One that is still
+/// running after [`BROWSER_EXIT`] (Chrome can take its time over a
+/// graceful exit on a busy machine) is killed outright, and waited for as
+/// long again. Blocking.
+fn wait_until_gone(pid: u32) {
+    if wait_for_exit(pid, BROWSER_EXIT) {
+        return;
+    }
+    signal(pid, "KILL");
+    wait_for_exit(pid, BROWSER_EXIT);
+}
+
+/// Whether the process exited within `limit`. Blocking.
+fn wait_for_exit(pid: u32, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while is_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Sends a signal to a browser Plumb drove, and to nothing else: a pid
+/// that no longer names one (it exited and was reused) is left alone.
+fn signal(pid: u32, name: &str) {
+    if !looks_like_a_driven_browser(pid) {
+        return;
+    }
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
 /// Whether a process is still running (a zombie has exited).
 #[cfg(target_os = "linux")]
@@ -427,16 +461,9 @@ fn is_alive(_pid: u32) -> bool {
 
 impl Drop for BrowserGuard {
     fn drop(&mut self) {
-        let Some(pid) = self.pid else { return };
-        if !looks_like_a_driven_browser(pid) {
-            return;
+        if let Some(pid) = self.pid {
+            signal(pid, "TERM");
         }
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -571,9 +598,9 @@ impl Browser {
 impl Drop for Browser {
     /// A browser dropped without [`Browser::close`] is stopped by its guard
     /// and server as they drop, but it exits a moment later, and its
-    /// profile can only be removed once it has. A thread waits for that,
-    /// for at most [`BROWSER_EXIT`]; if this process exits first, the
-    /// profile stays behind.
+    /// profile can only be removed once it has. A thread waits for that
+    /// (killing a browser that is slow to go, see [`wait_until_gone`]);
+    /// if this process exits first, the profile stays behind.
     fn drop(&mut self) {
         let Some(profile) = self.server.profile.take() else {
             return;
@@ -582,10 +609,7 @@ impl Drop for Browser {
             return;
         };
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + BROWSER_EXIT;
-            while is_alive(pid) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_until_gone(pid);
             remove_profile(profile);
         });
     }
