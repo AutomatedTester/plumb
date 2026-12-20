@@ -123,9 +123,15 @@ fn start_ms(wall: &str) -> ToolResult<f64> {
 }
 
 /// Checks what of `world` would otherwise fail only when a session starts:
-/// its clock, and each override's clock start.
+/// its clock, its clock start even under a real clock, and each override's
+/// clock start.
 pub(crate) fn check(world: Option<&World>) -> ToolResult<()> {
     clock(world)?;
+    // A real clock's start is unused, but an override that turns the clock
+    // virtual for some tests starts it there.
+    if let Some(start) = world.and_then(|w| w.clock.as_ref()?.start.as_deref()) {
+        start_ms(start)?;
+    }
     let overrides = world
         .and_then(|w| w.overrides.as_deref())
         .unwrap_or_default();
