@@ -3,7 +3,7 @@
 //!
 //! Under `clock.mode = "virtual"` time in the page moves only when
 //! [`VirtualClock::advance`] moves it. The probe runs what fell due and
-//! marks the page busy with `timer` first; the advance then settles on the
+//! marks the page busy with `clock` first; the advance then settles on the
 //! idle after that mark, as an action does after its input, and records a
 //! `clock` event. Positions are `Date.now` values (`wall_ms`) in the probe,
 //! and nanoseconds since the clock's start on the run clock (`t`, the space
@@ -100,9 +100,9 @@ impl VirtualClock {
     /// advance, whatever it returned.
     ///
     /// The probe marks an advance with a busy whose only reason is
-    /// `timer`, which a timer due now can also send. Signals already
-    /// queued are read and set aside first, so the settle starts from the
-    /// advance; one still in flight from the page can end it early.
+    /// `clock`, which nothing else sends, so a due-now timer's signals
+    /// cannot end the settle early. Signals already queued are read and
+    /// set aside first, recording any escaped time sources among them.
     pub async fn advance(
         &self,
         browser: &dyn BrowserSession,

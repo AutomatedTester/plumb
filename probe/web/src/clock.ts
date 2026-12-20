@@ -51,6 +51,9 @@ export type ClockMessage = { type: "clock.escaped"; api: string; detail?: string
 /** The busy reason for a timer due now that has not finished running. */
 export const TIMER = "timer";
 
+/** The busy reason that marks an advance, and nothing else. */
+export const CLOCK = "clock";
+
 /** How far apart animation frames fall due. */
 export const FRAME_MS = 1000 / 60;
 
@@ -241,10 +244,11 @@ export class VirtualClock {
    * own with the clock at its due time. Throws for a `to` before the
    * clock's position.
    *
-   * Every advance marks the page busy with `timer` first, even one that
+   * Every advance marks the page busy with `clock` first, even one that
    * runs nothing: moving the clock can still finish an animation, whose
    * end events the page handles afterwards. The daemon settles on the
-   * idle that follows the mark.
+   * idle that follows the mark. Nothing else marks with `clock`, so a
+   * due-now timer's `timer` busy cannot be taken for it.
    */
   async advance(to: number): Promise<ProbeClockState> {
     if (!(to >= this.#now)) {
@@ -253,7 +257,7 @@ export class VirtualClock {
     if (this.#advancing) throw new Error("the clock is already moving");
     let fired = 0;
     this.#advancing = true;
-    this.#hooks.mark(TIMER);
+    this.#hooks.mark(CLOCK);
     try {
       let next = this.#next();
       while (next && next.due <= to) {

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use plumb_browser::BrowserSession;
 use plumb_protocol::protocol::{
-    Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage, BUSY_TIMER,
+    Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage, BUSY_CLOCK,
 };
 
 use plumb_timeline::TimelineWriter;
@@ -24,7 +24,7 @@ pub enum SettleFrom {
     /// last page's) are ignored.
     Load,
     /// After `clock.advance`. The clock probe marks every advance with a
-    /// `busy` whose only reason is `timer` before it runs anything, so the
+    /// `busy` whose only reason is `clock` before it runs anything, so the
     /// first `idle` after that mark ends the wait.
     Clock,
 }
@@ -107,7 +107,7 @@ async fn settle_with(
                 let marks = match from {
                     SettleFrom::Input { .. } => reasons.len() == 1 && reasons[0] == INPUT,
                     SettleFrom::Load => reasons.iter().any(|r| r == LOAD),
-                    SettleFrom::Clock => reasons.len() == 1 && reasons[0] == BUSY_TIMER,
+                    SettleFrom::Clock => reasons.len() == 1 && reasons[0] == BUSY_CLOCK,
                 };
                 if marks {
                     marks_left = marks_left.saturating_sub(1);
@@ -311,10 +311,7 @@ mod tests {
     async fn a_due_now_timer_still_in_flight_is_not_the_advance_mark() {
         // The page's own timer signalled just before the advance; its busy
         // ["timer"] and idle arrive first and must not end the settle.
-        let p = page_saying(vec![
-            busy(&["timer"]),
-            ProbeMessage::Idle { version: 3 },
-        ]);
+        let p = page_saying(vec![busy(&["timer"]), ProbeMessage::Idle { version: 3 }]);
         let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
     }
