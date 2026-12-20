@@ -389,21 +389,40 @@ impl Interceptor {
                 .collect()
         };
         let bidi = self.owner.bidi();
-        for ((id, redirect_count), response) in started {
+        // Each asks for the body whole; all share one deadline.
+        let asks = started.iter().map(|((id, _), response)| {
             let mut data = json!({"dataType": "response", "request": id});
             if let Some(collector) = &self.collector {
                 data["collector"] = json!(collector);
                 data["disown"] = json!(true);
             }
-            let got =
-                tokio::time::timeout(UNREAD_BODY_WAIT, bidi.command("network.getData", data)).await;
+            // A redirect's body is never shown, and asking for it can wait
+            // for the final response.
+            let redirect = header(&response["headers"], "location").is_some()
+                && (300..400).contains(&response["status"].as_u64().unwrap_or(0));
+            async move {
+                if redirect {
+                    return None;
+                }
+                tokio::time::timeout(UNREAD_BODY_WAIT, bidi.command("network.getData", data))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+        });
+        let bodies = futures_util::future::join_all(asks).await;
+        let mut state = lock(&self.state);
+        for (((id, redirect_count), response), got) in started.into_iter().zip(bodies) {
             let status = response["status"].as_u64().unwrap_or(0) as u16;
+            let success = (200..300).contains(&status);
+            // A stream is never whole, whatever the browser hands over.
+            let stream = header(&response["headers"], "content-type")
+                .is_some_and(|t| t.to_ascii_lowercase().starts_with("text/event-stream"));
             let (body, encoding) = match got {
-                Ok(Ok(got)) => tape_body(&got["bytes"]),
-                _ if !(200..300).contains(&status) => (None, None),
+                Some(got) if !stream => tape_body(&got["bytes"]),
+                _ if !success => (None, None),
                 _ => continue,
             };
-            let mut state = lock(&self.state);
             let Some((slot, request)) = state.waiting.remove(&(id, redirect_count)) else {
                 continue;
             };
@@ -558,6 +577,17 @@ fn is_browser_favicon(params: &Value) -> bool {
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// The value of a BiDi header list's first header named `name`, as text.
+fn header<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
+    headers.as_array()?.iter().find_map(|h| {
+        h["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            .then(|| h["value"]["value"].as_str())
+            .flatten()
+    })
 }
 
 /// Whether a request for `url` goes to the network, where the gate applies.
@@ -974,6 +1004,7 @@ impl Task {
                     *due = hidden;
                 }
             }
+            state.started.remove(&(id.to_owned(), redirect_count));
             state.waiting.remove(&(id.to_owned(), redirect_count))
         };
         let taped = waiting.or_else(|| self.unseen(params));
@@ -1163,9 +1194,9 @@ impl Task {
     }
 
     /// Keeps the response of a waiting request whose headers arrived, and
-    /// lets it go on. A response the gate answered itself (a fixture, the
-    /// browser's favicon) may already be gone; only one sent to the network
-    /// failing to go on is Plumb's failure.
+    /// lets it go on. A response already gone (the page went away, or the
+    /// gate answered it itself) needs nothing; one the browser will not let
+    /// go on is failed, never left blocked, and is Plumb's failure.
     async fn started(&mut self, params: &Value) -> ToolResult<()> {
         let id = params["request"]["request"].as_str().unwrap_or_default();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
@@ -1173,30 +1204,41 @@ impl Task {
         // A redirect hop the browser never announced, held here: unless its
         // response completes, it reached the network without the gate.
         let hidden = self.hidden_started(&key, params);
-        let sent = {
+        {
             let mut state = lock(&self.state);
             if let Some(hop) = hidden {
                 state.next_hops.insert(key.clone(), Some(hop));
             }
-            let sent = state.waiting.contains_key(&key);
-            if sent {
-                state.started.insert(key, params["response"].clone());
+            if state.waiting.contains_key(&key) {
+                state
+                    .started
+                    .insert(key.clone(), params["response"].clone());
             }
-            sent
-        };
+        }
         if !self.ours(params) {
             return Ok(());
         }
-        let continued = self
-            .owner
-            .bidi()
+        let bidi = self.owner.bidi();
+        match bidi
             .command("network.continueResponse", json!({"request": id}))
-            .await;
-        if let (Err(e), true) = (continued, sent) {
-            let url = params["request"]["url"].as_str().unwrap_or_default();
-            lock(&self.state).tool_errors.push(format!(
-                "{url}: the browser refused network.continueResponse: {e}"
-            ));
+            .await
+        {
+            Ok(_) => {}
+            // Gone: the page went away, or the gate answered it itself.
+            Err(BidiError::Command { error, .. }) if error == "no such request" => {}
+            Err(e) => {
+                // Never leave the response blocked: fail it, and the
+                // failure is Plumb's, not the app's.
+                let _ = bidi
+                    .command("network.failRequest", json!({"request": id}))
+                    .await;
+                let url = params["request"]["url"].as_str().unwrap_or_default();
+                let mut state = lock(&self.state);
+                state.waiting.remove(&key);
+                state.tool_errors.push(format!(
+                    "{url}: the browser refused network.continueResponse: {e}"
+                ));
+            }
         }
         Ok(())
     }
@@ -1208,6 +1250,7 @@ impl Task {
         // and no next hop.
         let mut state = lock(&self.state);
         state.waiting.remove(&(id.to_owned(), redirect_count));
+        state.started.remove(&(id.to_owned(), redirect_count));
         state.next_hops.retain(|(request, _), _| request != id);
     }
 }

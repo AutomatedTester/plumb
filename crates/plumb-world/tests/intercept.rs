@@ -735,9 +735,13 @@ async fn record_mode_tapes_a_response_whose_body_the_page_never_reads() {
         .recorded
         .iter()
         .filter(|e| e.request.url.ends_with("/missing"))
-        .map(|e| e.response.status)
+        .map(|e| {
+            let headers = e.response.headers.clone().unwrap_or_default();
+            (e.response.status, headers.contains_key("cache-control"))
+        })
         .collect();
-    assert_eq!(missing, vec![404]);
+    // Its body, never read, is either taped whole or left out.
+    assert_eq!(missing, vec![(404, true)]);
 }
 
 #[tokio::test]
