@@ -352,3 +352,100 @@ async fn pruning_keeps_a_saved_snapshot() {
     let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
     assert!(store.blobs().contains(&blob).unwrap(), "{saved}");
 }
+
+/// A repository whose `[world]` starts the tests named `themed *` from the
+/// `dark-theme` snapshot, built by `snap/theme.ts#dark`.
+fn themed_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("snap")).unwrap();
+    std::fs::write(
+        dir.path().join("snap/theme.ts"),
+        "export function dark() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        r#"
+[world]
+clock = { mode = "real" }
+
+[world.snapshots.dark-theme]
+setup = "snap/theme.ts#dark"
+
+[[world.overrides]]
+tests = "@plumb/e2e::themed *"
+snapshot = "dark-theme"
+"#,
+    )
+    .unwrap();
+    dir
+}
+
+fn run_info(dir: &Path, run: &str) -> plumb_protocol::timeline::Run {
+    plumb_timeline::Store::open(dir.join("timelines"))
+        .unwrap()
+        .run_info(run)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_test_whose_world_names_a_snapshot_is_restored_from_it_once_saved() {
+    let Some(options) = browser() else { return };
+    let dir = themed_repo();
+    let c = Client::new(dir.path(), options);
+    let port = serve().await;
+    let test = "@plumb/e2e::themed page shows the theme";
+
+    // Nothing has saved it: this session only builds it.
+    let first = c.ok(Method::SessionNew, json!({"test": test})).await;
+    let snapshot = &first["snapshot"];
+    assert_eq!(snapshot["name"], "dark-theme", "{first}");
+    assert_eq!(snapshot["setup"], "snap/theme.ts#dark", "{first}");
+    assert_eq!(snapshot["restored"], false, "{first}");
+    let key = SnapshotKey {
+        name: "dark-theme".into(),
+        setup: "snap/theme.ts#dark".into(),
+        inputs: snapshot["inputs"].as_str().unwrap().into(),
+    };
+    assert_eq!(snapshot["id"], key.id(), "{first}");
+    let s = first["session"].as_str().unwrap();
+    c.open(s, &format!("http://127.0.0.1:{port}/?setup")).await;
+    c.ok(
+        Method::SnapshotSave,
+        json!({"session": s, "name": key.name, "setup": key.setup, "inputs": key.inputs}),
+    )
+    .await;
+    c.end(s).await;
+    // Building the snapshot is not a run of the test.
+    assert_eq!(
+        run_info(dir.path(), first["run"].as_str().unwrap()).test,
+        None
+    );
+
+    // Now the test's session starts from it.
+    let second = c.ok(Method::SessionNew, json!({"test": test})).await;
+    assert_eq!(second["snapshot"]["restored"], true, "{second}");
+    assert_eq!(second["snapshot"]["id"], key.id(), "{second}");
+    let s = second["session"].as_str().unwrap();
+    c.open(s, &format!("http://127.0.0.1:{port}/")).await;
+    assert_eq!(c.stored(s).await, ["Theme dark", "Cookie sid=abc"]);
+    c.end(s).await;
+    let run = second["run"].as_str().unwrap();
+    assert_eq!(run_info(dir.path(), run).test.as_deref(), Some(test));
+    let events = c.events(run).await;
+    let restored = events
+        .iter()
+        .find(|e| e["body"]["event"] == "snapshot.restored")
+        .unwrap_or_else(|| panic!("no snapshot.restored in {events:#?}"));
+    assert_eq!(restored["body"]["id"], key.id());
+
+    // A test the override does not name starts from an empty browser.
+    let plain = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@plumb/e2e::plain page"}),
+        )
+        .await;
+    assert!(plain.get("snapshot").is_none(), "{plain}");
+    c.end(plain["session"].as_str().unwrap()).await;
+}
