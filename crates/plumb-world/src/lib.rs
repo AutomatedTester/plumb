@@ -1,8 +1,8 @@
 //! The world a test runs in, controlled.
 //!
-//! Phase 2 gates every request the browser makes (workstream P1) and gives
-//! each test its own browser state and device (P3). `spec/world.md` is the
-//! contract; the shapes are in `plumb_protocol::world`.
+//! Plumb gates every request the browser makes and gives each test its own
+//! browser state and device. `spec/world.md` is the contract; the shapes
+//! are in `plumb_protocol::world`.
 //!
 //! This crate holds the parts that need no browser: matching requests to
 //! the `[world]` table ([`gate`]), URL globs ([`glob`]), pass-through hosts
