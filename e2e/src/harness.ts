@@ -4,8 +4,9 @@
 //   "mock"           the Rust mock protocol server (needs PLUMB_BIN); its
 //                    canned answers check that every call is well formed
 //   "plumb"          a real daemon, `$PLUMB_BIN up`, started in a scratch
-//                    directory; it drives Chrome over BiDi (needs
-//                    PLUMB_CHROMEDRIVER, like Plumb's own browser tests)
+//                    directory; it drives Chrome over BiDi with
+//                    PLUMB_CHROMEDRIVER (or chromedriver on PATH), like
+//                    Plumb's own browser tests
 //   ws://host:port   a running daemon (integration, W8); the live view URL
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
 //
@@ -15,8 +16,8 @@
 import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
@@ -45,14 +46,24 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   });
 }
 
-/** Scratch directories of real daemons, removed when the suite ends. */
+/** Scratch directories of real daemons, removed when the suite ends unless
+ * PLUMB_E2E_KEEP names a directory to keep them in (their recorded runs are
+ * under target/plumb/timelines). CI keeps them as evidence. */
 const scratch: string[] = [];
+const keep = process.env["PLUMB_E2E_KEEP"] ? resolve(process.env["PLUMB_E2E_KEEP"]) : undefined;
 
 /** Starts `plumb <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
 async function startPlumb(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
   // A real daemon records its sessions; keep them out of the repo's runs.
-  const cwd = command === "up" ? mkdtempSync(join(tmpdir(), "plumb-e2e-")) : undefined;
-  if (cwd) scratch.push(cwd);
+  let cwd: string | undefined;
+  if (command === "up") {
+    mkdirSync(keep ?? tmpdir(), { recursive: true });
+    cwd = mkdtempSync(join(keep ?? tmpdir(), "plumb-e2e-"));
+    // Its own plumb.toml makes the scratch directory the daemon's repo, even
+    // inside this one, so its runs stay here.
+    writeFileSync(join(cwd, "plumb.toml"), "");
+    scratch.push(cwd);
+  }
   const child = spawn(path, [command, "--listen", "127.0.0.1:0"], { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
@@ -116,7 +127,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       await server?.close();
     } finally {
       for (const child of children) child.kill();
-      for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+      if (!keep) for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
     }
   });
 

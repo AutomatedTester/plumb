@@ -79,9 +79,25 @@ jobs:
       - name: Test (including the TS client against the Rust mock server)
         # The runner's own chromedriver matches its Chrome, so rung 1 needs no
         # download.
-        run: CHROMEDRIVER_PATH="$CHROMEWEBDRIVER/chromedriver" npm test
+        # The e2e suite also runs through a real daemon, which drives the
+        # runner's Chrome with its matching chromedriver.
+        run: |
+          export CHROMEDRIVER_PATH="$CHROMEWEBDRIVER/chromedriver"
+          export PLUMB_CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          npm test
         env:
           PLUMB_BIN: ${{ github.workspace }}/bin/plumb
+          PLUMB_CHROME_ARGS: --no-sandbox
+          # The e2e suite's own daemons record its sessions here.
+          PLUMB_E2E_KEEP: ${{ github.workspace }}/e2e-daemons
+      - name: Keep the e2e daemons' timelines
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-daemons-typescript
+          path: e2e-daemons
+          if-no-files-found: ignore
+          retention-days: 7
 
   plumb:
     name: Plumb builds and tests Plumb (plumb ci)
@@ -121,10 +137,14 @@ jobs:
           PLUMB_CHROME_ARGS: --no-sandbox
           CHROMEDRIVER_PATH: ${{ steps.chrome.outputs.chromedriver-path }}
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          # The e2e suite's own daemons record its sessions here.
+          PLUMB_E2E_KEEP: ${{ github.workspace }}/target/plumb/e2e-daemons
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: plumb-timelines
-          path: target/plumb/timelines
+          path: |
+            target/plumb/timelines
+            target/plumb/e2e-daemons
           retention-days: 7

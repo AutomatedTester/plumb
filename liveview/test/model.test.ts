@@ -79,3 +79,21 @@ test("formatTime shows milliseconds since the run started", () => {
   assert.equal(formatTime(1_500_000), "1.5 ms");
   assert.equal(formatTime(1_234_000_000), "1234.0 ms");
 });
+
+test("a root op replaces the whole tree, as a navigation does, even when the version starts again", () => {
+  const { events } = fixture("checkout-pass");
+  const tree = treeAt(events, events.length - 1)!;
+  const page: SemanticNode = {
+    id: "n0",
+    role: "document",
+    name: "Receipt",
+    states: [],
+    actions: [],
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+    children: [],
+  };
+  const next = applyDiff(tree, { from_version: tree.version, to_version: 1, ops: [{ op: "root", node: page }] });
+  assert.equal(next.version, 1);
+  assert.deepEqual(names(next.root), ["document Receipt"]);
+  assert.ok(names(tree.root).includes("heading Order confirmed"), "the input tree is unchanged");
+});
