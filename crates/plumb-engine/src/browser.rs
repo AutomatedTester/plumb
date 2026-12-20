@@ -35,7 +35,10 @@ use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use serde_json::{json, Value};
 
-use crate::world::{self, SessionClock};
+use crate::{
+    gate::{self, SessionGate},
+    world::{self, SessionClock},
+};
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
 pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
@@ -97,6 +100,9 @@ const FAIL: u8 = 2;
 struct Tracked {
     inner: Arc<dyn TimelineWriter>,
     last_action: Mutex<Option<u64>>,
+    /// The gate's decisions, once the session's network is gated: network
+    /// events are written with them (see [`gate::annotate`]).
+    verdicts: std::sync::OnceLock<plumb_world::network::Verdicts>,
 }
 
 impl TimelineWriter for Tracked {
@@ -104,6 +110,12 @@ impl TimelineWriter for Tracked {
         self.inner.run()
     }
     fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+        let mut body = body;
+        if stream == Stream::Network {
+            if let Some(verdicts) = self.verdicts.get() {
+                gate::annotate(verdicts, &mut body);
+            }
+        }
         let seq = self.inner.append(stream, cause, body)?;
         if stream == Stream::Action {
             *self.last_action.lock().expect("last action lock") = Some(seq);
@@ -132,6 +144,10 @@ struct Live {
     started: Instant,
     /// The session's virtual clock; `None` when time is real.
     clock: Option<LiveClock>,
+    /// The session's gated network; `None` without a `[world]`.
+    gate: tokio::sync::Mutex<Option<SessionGate>>,
+    /// How many refused requests a check has already failed for.
+    refusals_told: std::sync::atomic::AtomicUsize,
 }
 
 /// A session's virtual clock and the preload script that starts each new
@@ -218,15 +234,32 @@ pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
     /// `plumb.toml`'s `[world]`, which each session's test runs in.
     world: Option<World>,
+    /// The repository root: fixture files and tapes are found from it.
+    root: std::path::PathBuf,
+    /// Replay, or record each test's tape.
+    tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
 }
 
 impl Browsers {
-    pub(crate) fn new(options: Option<LaunchOptions>, world: Option<World>) -> Self {
+    pub(crate) fn new(
+        options: Option<LaunchOptions>,
+        world: Option<World>,
+        root: std::path::PathBuf,
+    ) -> Self {
         Browsers {
             options,
             world,
+            root,
+            tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn recording_tapes(self) -> Self {
+        Browsers {
+            tapes: plumb_world::gate::Mode::Record,
+            ..self
         }
     }
 
@@ -286,10 +319,28 @@ impl Browsers {
         let writer = Arc::new(Tracked {
             inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
+            verdicts: std::sync::OnceLock::new(),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
             record::subscribe(browser.bidi(), browser.context()).await?;
+            // Before any page loads: every request of the test is gated.
+            let gate = match &world {
+                Some(world) => {
+                    let gate = SessionGate::start(
+                        browser.clone(),
+                        world,
+                        &self.root,
+                        session.test.as_deref(),
+                        self.tapes,
+                        &started_at,
+                    )
+                    .await?;
+                    let _ = writer.verdicts.set(gate.verdicts());
+                    Some(gate)
+                }
+                None => None,
+            };
             let tree = WebTree::install(browser.clone()).await?;
             browser.add_preload_script(&idle_preload_script()).await?;
             let clock = match (clock, &session_clock) {
@@ -318,9 +369,9 @@ impl Browsers {
                 }
                 _ => None,
             };
-            ToolResult::Ok((tree, clock))
+            ToolResult::Ok((tree, clock, gate))
         };
-        let (tree, clock) = match probes.await {
+        let (tree, clock, gate) = match probes.await {
             Ok(probes) => probes,
             Err(e) => {
                 let _ = recorder.stop().await;
@@ -337,6 +388,8 @@ impl Browsers {
             worst: AtomicU8::new(PASS),
             started,
             clock,
+            gate: tokio::sync::Mutex::new(gate),
+            refusals_told: std::sync::atomic::AtomicUsize::new(0),
         });
         self.live
             .lock()
@@ -354,6 +407,23 @@ impl Browsers {
         else {
             return Ok(());
         };
+        // The gate first: it answers what it still holds, and the recorder
+        // then writes those answers. A refused request fails the test,
+        // whether or not a check saw it.
+        if let Some(gate) = live.gate.lock().await.take() {
+            if !gate.refused().is_empty() {
+                live.worst.fetch_max(FAIL, Ordering::SeqCst);
+            }
+            let finished = gate.finish().await;
+            for e in &finished.tool_errors {
+                let _ = live
+                    .writer
+                    .append(Stream::Log, None, json!({"tool_error": e}));
+            }
+            if !finished.tool_errors.is_empty() {
+                live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+            }
+        }
         let stopped = live.recorder.stop().await;
         let outcome = match live.worst.load(Ordering::SeqCst) {
             FAIL => RunOutcome::Fail,
@@ -441,6 +511,7 @@ impl Browsers {
     ) -> EngineResult<AssertResult> {
         let live = self.get(session)?;
         let result = actor(&live).assert_state(&params).await;
+        let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
         with_evidence(&live, result).await
     }
@@ -453,6 +524,7 @@ impl Browsers {
     ) -> EngineResult<AssertResult> {
         let live = self.get(session)?;
         let result = plumb_act::assert_history(store, &session.run, &params);
+        let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
         with_evidence(&live, result).await
     }
@@ -578,6 +650,36 @@ fn to_body(value: &impl serde::Serialize) -> ToolResult<Value> {
 
 /// A failed check names the frame and tree it failed on, after any events
 /// it already named; a failed lookup leaves them as the run's last events.
+impl Live {
+    /// Fails a passing check when the app asked for requests nothing in
+    /// `[world]` answers since the last check that said so: the test fails
+    /// with their names (`spec/world.md`).
+    async fn with_refusals(
+        &self,
+        result: EngineResult<AssertResult>,
+    ) -> EngineResult<AssertResult> {
+        let Ok(mut assert) = result else {
+            return result;
+        };
+        let refused = match self.gate.lock().await.as_ref() {
+            Some(gate) => gate.refused(),
+            None => return Ok(assert),
+        };
+        let told = self.refusals_told.swap(refused.len(), Ordering::SeqCst);
+        let new = refused.get(told..).unwrap_or_default();
+        if !new.is_empty() {
+            let names = new.join(", ");
+            assert.detail = if assert.outcome == Outcome::Fail {
+                format!("{}; and nothing in [world] answers {names}", assert.detail)
+            } else {
+                format!("nothing in [world] answers {names}")
+            };
+            assert.outcome = Outcome::Fail;
+        }
+        Ok(assert)
+    }
+}
+
 async fn with_evidence(
     live: &Live,
     result: EngineResult<AssertResult>,
