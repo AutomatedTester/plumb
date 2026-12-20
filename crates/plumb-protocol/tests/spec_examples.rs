@@ -9,7 +9,7 @@ use plumb_protocol::{
         ActPerformResult, AssertHistoryParams, Locator, Node, ProbeCommand, ProbeHitTest,
         ProbeMessage, ProbeSnapshot, Request, Response, RunResult, TreeDiff, TreeGetResult,
     },
-    timeline::{Event, Run},
+    timeline::{ClockBody, Event, NetworkBody, Run},
     world::{Tape, World},
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -72,6 +72,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "RunResult" => roundtrip_as::<RunResult>(value),
         "Event" => roundtrip_as::<Event>(value),
         "Run" => roundtrip_as::<Run>(value),
+        "NetworkBody" => roundtrip_as::<NetworkBody>(value),
+        "ClockBody" => roundtrip_as::<ClockBody>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),

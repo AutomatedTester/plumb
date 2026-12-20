@@ -1,0 +1,9 @@
+{
+  "phase": "response",
+  "request": "23",
+  "method": "GET",
+  "url": "http://127.0.0.1:7778/timelines/r1/events.json?from=12",
+  "status": 200,
+  "answered_by": { "kind": "fixture", "name": "no-new-events" },
+  "periodic": true
+}

@@ -1,0 +1,11 @@
+{
+  "phase": "response",
+  "request": "17",
+  "method": "GET",
+  "url": "http://127.0.0.1:7778/timelines/index.json",
+  "status": 200,
+  "mime_type": "application/json",
+  "duration_ms": 0,
+  "answered_by": { "kind": "tape", "tape": "e2e/tapes/runs/live-view-lists-runs.json", "entry": 0 },
+  "response_body": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+}

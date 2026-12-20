@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
 import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request } from "../src/index.ts";
-import type { Tape, World } from "../src/index.ts";
+import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
 
 const spec = join(import.meta.dirname, "../../../spec");
@@ -127,4 +127,26 @@ test("the world types describe schema-valid declarations and tapes", () => {
     entries: [{ request: { method: "GET", url: "https://x.test/" }, response: { status: 200, body: "ok" } }],
   };
   assert.ok(validate("world", "Tape", tape));
+});
+
+test("the network and clock body types describe schema-valid bodies", () => {
+  const network: NetworkBody[] = [
+    { phase: "request", request: "1", method: "GET", url: "https://x.test/" },
+    {
+      phase: "response",
+      request: "1",
+      method: "GET",
+      url: "https://x.test/",
+      status: 200,
+      answered_by: { kind: "tape", tape: "e2e/tapes/a/b.json", entry: 0 },
+    },
+    { phase: "refused", request: "2", method: "GET", url: "https://y.test/" },
+  ];
+  for (const b of network) assert.ok(validate("timeline", "NetworkBody", b), JSON.stringify(b));
+  const clock: ClockBody[] = [
+    { kind: "start", mode: "virtual", wall: "2000-01-01T00:00:00Z", seed: 0 },
+    { kind: "advance", from: 0, to: 5, reason: "next_timer", fired: 1 },
+    { kind: "escaped", api: "Worker setTimeout" },
+  ];
+  for (const b of clock) assert.ok(validate("timeline", "ClockBody", b), JSON.stringify(b));
 });
