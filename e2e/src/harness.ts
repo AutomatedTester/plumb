@@ -10,9 +10,11 @@
 //   ws://host:port   a running daemon; the live view URL
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
 //
-// Each test gets its own session and opens the live view at a deep link.
+// Each test gets its own session, named after the test, and opens the live
+// view at a deep link.
 // Tests come from this module's test(): a tool error is reported as a TODO
 // naming the tool error, never as a pass or a fail of the live view.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -37,7 +39,7 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   nodeTest(name, { skip }, async (t) => {
     current = undefined;
     try {
-      await fn(t);
+      await running.run(name, () => fn(t));
     } catch (error) {
       const detail = toolErrorOf(error);
       if (detail === undefined) {
@@ -51,6 +53,17 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
       t.todo(`tool_error: ${detail}`);
     }
   });
+}
+
+/** The title of the suite test whose code is running. */
+const running = new AsyncLocalStorage<string>();
+
+/** What session.new is told about the running test: its name as Plumb
+ * records the test's result (`@plumb/e2e::<title>`), so the session's run
+ * is the run of that test. Outside a suite test, nothing. */
+export function sessionOptions(): { test?: string } {
+  const title = running.getStore();
+  return title === undefined ? {} : { test: `@plumb/e2e::${title}` };
 }
 
 /** The session the running test opened, and its daemon's kept directory. */
@@ -143,7 +156,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   });
 
   return async (link = {}) => {
-    const session = await Session.start(caller!);
+    const session = await Session.start(caller!, sessionOptions());
     sessions.push(session);
     current = { session, dir: target === "plumb" && keep ? scratch.at(-1) : undefined };
     const params = new URLSearchParams();
