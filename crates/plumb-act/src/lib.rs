@@ -18,6 +18,7 @@
 //! viewport.
 
 mod assert;
+mod clock;
 mod diff;
 mod pipeline;
 mod settle;

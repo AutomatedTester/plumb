@@ -114,6 +114,35 @@ pub struct PageState {
     /// old probe reports leaving and the new one its load.
     pub navigates: bool,
     pub snapshots: usize,
+    /// The page's virtual clock, when the clock probe is installed.
+    pub clock: Option<FakeClock>,
+}
+
+/// A clock probe, like probe/web's: timers wait for `clock.advance`, which
+/// marks busy ["timer"] at once and goes idle once what fell due has run.
+#[derive(Debug, Clone, Default)]
+pub struct FakeClock {
+    pub now_ms: f64,
+    /// When each pending timer is due.
+    pub due: Vec<f64>,
+    /// Work the timers start, pending before the page goes idle.
+    pub after_advance: Option<Vec<String>>,
+    /// Sent before the mark, as a page may between two calls.
+    pub escaped: Vec<(String, Option<String>)>,
+}
+
+impl FakeClock {
+    fn state(&self, fired: u64) -> Value {
+        let next = self.due.iter().copied().fold(None, |m: Option<f64>, d| {
+            Some(m.map_or(d, |m| m.min(d)))
+        });
+        serde_json::json!({
+            "now_ms": self.now_ms,
+            "fired": fired,
+            "pending": self.due.len(),
+            "next_due_ms": next,
+        })
+    }
 }
 
 impl PageState {
@@ -146,6 +175,7 @@ impl FakePage {
                 probe_calls: vec![],
                 navigates: false,
                 snapshots: 0,
+                clock: None,
             }),
         }
     }
@@ -188,6 +218,51 @@ impl FakePage {
     }
 }
 
+/// Answers `clock.now` and `clock.advance` when the page has a clock.
+fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
+    let kind = command["type"].as_str()?;
+    if !kind.starts_with("clock.") {
+        return None;
+    }
+    let version = s.version;
+    let stuck = s.stuck.clone();
+    let Some(clock) = s.clock.as_mut() else {
+        return Some(Err(ToolError::Internal(
+            "the probe has no handler for clock commands".into(),
+        )));
+    };
+    if kind == "clock.now" {
+        return Some(Ok(clock.state(0)));
+    }
+    let to = command["to_ms"].as_f64().unwrap_or(f64::NAN);
+    if !(to >= clock.now_ms) {
+        return Some(Err(ToolError::Internal(format!(
+            "the probe threw: cannot move the clock to {to}"
+        ))));
+    }
+    let before = clock.due.len();
+    clock.due.retain(|d| *d > to);
+    let fired = (before - clock.due.len()) as u64;
+    clock.now_ms = to;
+    let reply = clock.state(fired);
+    let escaped = std::mem::take(&mut clock.escaped);
+    let after = clock.after_advance.take();
+    for (api, detail) in escaped {
+        s.messages.push_back(ProbeMessage::ClockEscaped { api, detail });
+    }
+    s.messages.push_back(ProbeMessage::Busy {
+        reasons: vec!["timer".into()],
+    });
+    if let Some(reasons) = after {
+        s.messages.push_back(ProbeMessage::Busy { reasons });
+    }
+    match stuck {
+        Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
+        None => s.messages.push_back(ProbeMessage::Idle { version }),
+    }
+    Some(Ok(reply))
+}
+
 fn contains(b: &Bounds, x: f64, y: f64) -> bool {
     x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height
 }
@@ -219,6 +294,9 @@ impl BrowserSession for FakePage {
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
         let mut s = self.state.lock().unwrap();
         s.probe_calls.push(command.clone());
+        if let Some(reply) = clock_call(&mut s, &command) {
+            return reply;
+        }
         if command != serde_json::json!({"type": "mark"}) {
             return Err(ToolError::Internal(format!(
                 "the fake page takes no probe call {command}"
@@ -320,6 +398,7 @@ impl TreeSource for FakePage {
 #[derive(Default)]
 pub struct FakeTimeline {
     pub events: Mutex<Vec<Event>>,
+    pub declared: Mutex<Vec<String>>,
 }
 
 impl FakeTimeline {
@@ -329,6 +408,10 @@ impl FakeTimeline {
             t.append(stream, None, body).unwrap();
         }
         t
+    }
+
+    pub fn declared(&self) -> Vec<String> {
+        self.declared.lock().unwrap().clone()
     }
 
     pub fn streams(&self) -> Vec<Stream> {
@@ -361,7 +444,8 @@ impl TimelineWriter for FakeTimeline {
     fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
         Ok(Hash(format!("sha256:{}", "0".repeat(64))))
     }
-    fn declare_nondeterminism(&self, _: &str) -> ToolResult<()> {
+    fn declare_nondeterminism(&self, what: &str) -> ToolResult<()> {
+        self.declared.lock().unwrap().push(what.to_owned());
         Ok(())
     }
     fn finish(&self, _: RunOutcome) -> ToolResult<()> {

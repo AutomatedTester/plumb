@@ -244,6 +244,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_an_advance_it_ends_on_the_idle_following_the_timer_mark() {
+        let p = page_saying(vec![
+            ProbeMessage::Idle { version: 3 },
+            busy(&["timer"]),
+            busy(&["fetch GET /api/runs"]),
+            ProbeMessage::Idle { version: 4 },
+        ]);
+        let s = settle(&p, SettleFrom::Clock, SHORT).await.unwrap();
+        assert_eq!(s.version, 4);
+    }
+
+    #[tokio::test]
+    async fn a_busy_that_merely_includes_timer_is_not_the_advance_mark() {
+        let p = page_saying(vec![
+            busy(&["fetch GET /a", "timer"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+    }
+
+    #[tokio::test]
+    async fn escaped_time_sources_on_the_way_are_kept() {
+        let p = page_saying(vec![
+            busy(&["input"]),
+            ProbeMessage::ClockEscaped {
+                api: "Worker".into(),
+                detail: Some("/w.js".into()),
+            },
+            ProbeMessage::Idle { version: 2 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.escaped,
+            vec![("Worker".to_string(), Some("/w.js".to_string()))]
+        );
+    }
+
+    #[tokio::test]
     async fn logs_on_the_way_are_kept() {
         let p = page_saying(vec![
             busy(&["input"]),
