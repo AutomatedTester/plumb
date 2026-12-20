@@ -268,3 +268,42 @@ async fn an_unreadable_run_record_is_the_tools_fault_not_the_callers() {
         .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
+
+/// Makes every file under `dir` look `age` old.
+fn backdate(dir: &Path, age: std::time::Duration) {
+    let then = std::time::SystemTime::now() - age;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            backdate(&path, age);
+        } else {
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn opening_a_repo_prunes_passes_that_can_never_be_a_baseline_again() {
+    let r = repo();
+    let c1 = r.commits[1].as_str();
+    let timelines = r.dir.path().join("target/plumb/timelines");
+    let store = Store::open(&timelines).unwrap();
+    for id in ["r1", "r2", "r3"] {
+        record(&store, id, Some("t"), Some(c1), id, RunOutcome::Pass);
+    }
+    backdate(&timelines, std::time::Duration::from_secs(2 * 24 * 3600));
+    let engine = Wired::for_repo(r.dir.path()).unwrap();
+    // r2 and r3 started in the same second; the later in the store counts
+    // as later, as the baseline does. The last two passes stay.
+    assert!(engine.run_info("r1").is_err());
+    assert!(engine.run_info("r2").is_ok());
+    assert!(engine.run_info("r3").is_ok());
+    // r1's frame was its alone.
+    let frame = plumb_timeline::Hash::of(b"frame of r1");
+    assert!(!store.blobs().contains(&frame).unwrap());
+}

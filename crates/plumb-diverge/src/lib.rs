@@ -276,7 +276,8 @@ const SMALL_BODY: usize = 160;
 
 /// Cuts a reply to `max_bytes`: an event body that does not fit is stored
 /// with `put_blob`, which returns its hash, and replaced by its `BlobRef`,
-/// the larger body first, until the reply fits. Sets `bytes` to the size of
+/// the larger body first, until the reply fits. No event names such a blob,
+/// so the store prunes it once it is older than its window: fetch it soon. Sets `bytes` to the size of
 /// the reply. This is best effort: a reply whose bodies are already blob
 /// refs is returned as it is, even over the budget.
 pub fn fit(
