@@ -22,7 +22,6 @@ use plumb_protocol::{
 use plumb_timeline::{Hash, TimelineWriter};
 use serde_json::Value;
 
-
 /// Launches Chrome for a browser test.
 ///
 /// Browser tests need chromedriver and a Chrome of the same major version

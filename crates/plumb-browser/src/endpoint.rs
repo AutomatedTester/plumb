@@ -86,6 +86,28 @@ const TREE_EVENTS: [&str; 2] = [
     "browsingContext.contextDestroyed",
 ];
 
+/// How long a classic WebDriver session may sit idle before Plumb ends
+/// it, by default. Selenium Grid's session timeout has the same default.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How an [`Endpoint`] treats its sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointConfig {
+    /// A classic WebDriver session with no HTTP command in flight and no
+    /// open BiDi socket is ended once it has been idle this long, as if
+    /// its client had sent DELETE. Clients that leave without one would
+    /// otherwise keep Chrome running until the endpoint is dropped.
+    pub idle_timeout: Duration,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        }
+    }
+}
+
 /// A listening BiDi endpoint. Dropping it stops accepting connections;
 /// sessions already running carry on until their client leaves.
 pub struct Endpoint {
@@ -109,11 +131,22 @@ impl Drop for Endpoint {
 }
 
 impl Endpoint {
-    /// Listens on `addr`, such as `127.0.0.1:0`.
+    /// Listens on `addr`, such as `127.0.0.1:0`, with the default
+    /// [`EndpointConfig`].
     pub async fn bind(
         addr: &str,
         options: LaunchOptions,
         timelines: Timelines,
+    ) -> ToolResult<Self> {
+        Self::bind_with(addr, options, timelines, EndpointConfig::default()).await
+    }
+
+    /// Like [`Endpoint::bind`], with its configuration.
+    pub async fn bind_with(
+        addr: &str,
+        options: LaunchOptions,
+        timelines: Timelines,
+        config: EndpointConfig,
     ) -> ToolResult<Self> {
         let listener = TcpListener::bind(addr).await.map_err(internal)?;
         let addr = listener.local_addr().map_err(internal)?;
@@ -124,6 +157,7 @@ impl Endpoint {
                 Arc::clone(&timelines),
                 addr,
                 report.clone(),
+                config.idle_timeout,
             ),
             options,
             timelines,
