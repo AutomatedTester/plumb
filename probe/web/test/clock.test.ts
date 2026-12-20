@@ -456,7 +456,10 @@ function page(clockFirst: boolean, frame = false) {
   // A frame's window is not its top's.
   if (frame) (w.win as unknown as { top: object }).top = {};
   const sent: IdleMessage[] = [];
-  const tracker = new IdleTracker((m) => sent.push(m), () => 1, queueMicrotask);
+  // A frame's tracker looks again only on a real frame or after 50 ms:
+  // here, never, so only what it reports at once is seen.
+  const defer = frame ? () => {} : queueMicrotask;
+  const tracker = new IdleTracker((m) => sent.push(m), () => 1, defer);
   const clock = () =>
     installClockOn(w.win, () => {}, { now_ms: START, seed: 0 }, (cb) => void setImmediate(cb));
   let c;
@@ -518,6 +521,17 @@ for (const clockFirst of [true, false]) {
     await ticks();
     const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
     assert.deepEqual(clockMarks, [], JSON.stringify(p.sent));
+  });
+
+  test(`a frame reports what its advance left pending before the advance replies (${order})`, async () => {
+    const p = page(clockFirst, true);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => void p.tracker.begin("fetch GET /slow"), 1000);
+    await p.clock.advance(START + 1000);
+    // No ticks: the report must already be out when the daemon moves on
+    // to the top document's advance.
+    assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["fetch GET /slow"] });
   });
 
   test(`a due-now timer never sends the clock mark (${order})`, async () => {

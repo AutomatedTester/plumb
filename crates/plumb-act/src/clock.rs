@@ -799,11 +799,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_with_no_probe_does_not_stop_the_clock() {
-        let p = page_with_frames(&[10.0], &[None]);
+        let p = page_with_frames(&[10.0], &[None, Some(&[5.0, 20.0])]);
         let t = FakeTimeline::default();
         let clock = VirtualClock::new(START, 0);
         let moved = clock.advance(&p, &t, &by_ms(10.0), SHORT).await.unwrap();
-        assert_eq!(moved.fired, 1);
-        assert_eq!(clock.now(&p).await.unwrap().pending, 0);
+        // The top's timer and the second frame's first.
+        assert_eq!(moved.fired, 2);
+        assert_eq!(clock.now(&p).await.unwrap().pending, 1);
     }
 }
