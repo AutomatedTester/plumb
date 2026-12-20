@@ -36,10 +36,14 @@ pub enum Method {
     ClockAdvance,
     #[serde(rename = "clock.now")]
     ClockNow,
+    #[serde(rename = "snapshot.save")]
+    SnapshotSave,
+    #[serde(rename = "snapshot.restore")]
+    SnapshotRestore,
 }
 
 impl Method {
-    pub const ALL: [Method; 12] = [
+    pub const ALL: [Method; 14] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -52,6 +56,8 @@ impl Method {
         Method::TestRun,
         Method::ClockAdvance,
         Method::ClockNow,
+        Method::SnapshotSave,
+        Method::SnapshotRestore,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -70,6 +76,8 @@ impl Method {
             Method::TestRun => Some("TestRunParams"),
             Method::ClockAdvance => Some("ClockAdvanceParams"),
             Method::ClockNow => Some("SessionRef"),
+            Method::SnapshotSave => Some("SnapshotSaveParams"),
+            Method::SnapshotRestore => Some("SnapshotRestoreParams"),
         }
     }
 
@@ -87,6 +95,7 @@ impl Method {
             Method::BuildRun | Method::TestRun => Some("RunResult"),
             Method::ClockAdvance => Some("ClockAdvanceResult"),
             Method::ClockNow => Some("ClockState"),
+            Method::SnapshotSave | Method::SnapshotRestore => Some("SnapshotInfo"),
         }
     }
 
@@ -105,6 +114,8 @@ impl Method {
             Method::TestRun => "test.run",
             Method::ClockAdvance => "clock.advance",
             Method::ClockNow => "clock.now",
+            Method::SnapshotSave => "snapshot.save",
+            Method::SnapshotRestore => "snapshot.restore",
         }
     }
 }
@@ -718,4 +729,155 @@ pub struct ClockAdvanceResult {
     pub pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due: Option<u64>,
+}
+
+/// What a snapshot is built from. Its [`id`](SnapshotKey::id) is a hash of
+/// these three, so a changed setup function or device gives a new snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotKey {
+    pub name: String,
+    /// The setup function: a module path relative to `plumb.toml`,
+    /// optionally `#export`.
+    pub setup: String,
+    /// The dependency hash of the setup function and the device settings.
+    pub inputs: String,
+}
+
+impl SnapshotKey {
+    /// `sha256:<hex>` of `plumb.snapshot.v1\n<name>\n<setup>\n<inputs>`.
+    pub fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let text = format!(
+            "plumb.snapshot.v1\n{}\n{}\n{}",
+            self.name, self.setup, self.inputs
+        );
+        let digest = Sha256::digest(text.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    }
+}
+
+/// Saves the browser state of the session's user context as the snapshot
+/// for this key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSaveParams {
+    pub session: String,
+    pub name: String,
+    pub setup: String,
+    pub inputs: String,
+}
+
+impl SnapshotSaveParams {
+    pub fn key(&self) -> SnapshotKey {
+        SnapshotKey {
+            name: self.name.clone(),
+            setup: self.setup.clone(),
+            inputs: self.inputs.clone(),
+        }
+    }
+}
+
+/// Replaces the session's browser state with a saved snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRestoreParams {
+    pub session: String,
+    pub id: String,
+}
+
+/// A saved snapshot and the blob that holds its [`SnapshotState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub name: String,
+    pub blob: String,
+    pub bytes: u64,
+}
+
+/// The browser state a snapshot holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotState {
+    pub cookies: Vec<SnapshotCookie>,
+    pub origins: Vec<SnapshotOrigin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// A cookie, as BiDi's `network.Cookie` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: SameSite,
+    /// Seconds since the epoch; `None` for a session cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotOrigin {
+    pub origin: String,
+    pub local_storage: std::collections::BTreeMap<String, String>,
+    pub session_storage: std::collections::BTreeMap<String, String>,
+    pub indexed_db: Vec<SnapshotDatabase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotDatabase {
+    pub name: String,
+    pub version: u64,
+    pub stores: Vec<SnapshotStore>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotStore {
+    pub name: String,
+    /// `None` for out-of-line keys.
+    pub key_path: Option<KeyPath>,
+    pub auto_increment: bool,
+    pub indexes: Vec<SnapshotIndex>,
+    pub records: Vec<SnapshotRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotIndex {
+    pub name: String,
+    pub key_path: Option<KeyPath>,
+    pub unique: bool,
+    pub multi_entry: bool,
+}
+
+/// An IndexedDB key path: one path or several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeyPath {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// One IndexedDB record. Keys and values are JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRecord {
+    pub key: Value,
+    pub value: Value,
 }

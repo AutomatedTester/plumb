@@ -187,6 +187,10 @@ impl Daemon {
             }
             Method::ClockAdvance => to_value(engine.clock_advance(session, decode(params)?).await?),
             Method::ClockNow => to_value(engine.clock_now(session).await?),
+            Method::SnapshotSave => to_value(engine.snapshot_save(session, decode(params)?).await?),
+            Method::SnapshotRestore => {
+                to_value(engine.snapshot_restore(session, decode(params)?).await?)
+            }
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -204,7 +208,9 @@ impl Dispatch for Daemon {
             | Method::AssertState
             | Method::AssertHistory
             | Method::ClockAdvance
-            | Method::ClockNow => self.in_session(method, params).await,
+            | Method::ClockNow
+            | Method::SnapshotSave
+            | Method::SnapshotRestore => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::BuildRun => {
                 let run = self.next_id("r");

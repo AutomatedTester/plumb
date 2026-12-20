@@ -192,7 +192,7 @@
       "type": "object",
       "required": ["setup"],
       "properties": {
-        "setup": { "type": "string", "pattern": "^[^#]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" }
+        "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" }
       },
       "additionalProperties": false
     },

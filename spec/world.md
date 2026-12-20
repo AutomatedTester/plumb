@@ -86,8 +86,27 @@ relative to `plumb.toml`, then optionally `#` and an export name (the
 default export when absent). The setup function builds the browser state
 (cookies, storage and IndexedDB) from an empty user context. The build graph
 hashes the module and what it imports, and the snapshot's id is derived from
-that hash (see `SnapshotKey`), so a changed setup function re-runs exactly
-the tests that start from it.
+that hash, so a changed setup function re-runs exactly the tests that start
+from it.
+
+A snapshot's key (`SnapshotKey` in `protocol.schema.json`) is its name, its
+`setup` as written in `[world]`, and `inputs`: the dependency hash the build
+graph gives the setup function together with the test's device settings.
+Its id is `sha256:` and the hex SHA-256 of the UTF-8 text
+
+```
+plumb.snapshot.v1\n<name>\n<setup>\n<inputs>
+```
+
+with no newline at the end. For example, the key
+`{"name": "two-runs-one-failed", "setup": "e2e/snapshots/runs.ts#twoRunsOneFailed", "inputs": "sha256:abab…ab"}`
+(`ab` 32 times) has the id
+`sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa`.
+`snapshot.save` stores the session's browser state under that id;
+`snapshot.restore` puts it back into a fresh user context before the app
+opens, and answers `not_found` (next: `snapshot.save`) for an id nothing
+has saved. Phase 2 snapshots browser state only; server state comes from
+tapes.
 
 ## Changing it
 

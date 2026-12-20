@@ -11,7 +11,8 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, Error, Node, RunItem, TestRunParams, TimelineQueryParams,
+        ClockState, Error, Node, RunItem, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams,
+        TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -96,6 +97,22 @@ pub trait Engine: Send + Sync + 'static {
 
     async fn clock_now(&self, _: &Session) -> EngineResult<ClockState> {
         ni("clock.now")
+    }
+
+    async fn snapshot_save(
+        &self,
+        _: &Session,
+        _: SnapshotSaveParams,
+    ) -> EngineResult<SnapshotInfo> {
+        ni("snapshot.save")
+    }
+
+    async fn snapshot_restore(
+        &self,
+        _: &Session,
+        _: SnapshotRestoreParams,
+    ) -> EngineResult<SnapshotInfo> {
+        ni("snapshot.restore")
     }
 }
 

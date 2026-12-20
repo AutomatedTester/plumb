@@ -14,6 +14,8 @@ export const METHODS = [
   "test.run",
   "clock.advance",
   "clock.now",
+  "snapshot.save",
+  "snapshot.restore",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -245,6 +247,63 @@ export interface ClockAdvanceResult {
   next_due?: number;
 }
 
+/** What a snapshot is built from: its name, its setup function and the dependency hash of both with the device. */
+export interface SnapshotKey {
+  name: string;
+  setup: string;
+  inputs: string;
+}
+
+/** A snapshot's id: sha256 of "plumb.snapshot.v1", name, setup and inputs, joined by newlines. */
+export async function snapshotId(key: SnapshotKey): Promise<string> {
+  const text = ["plumb.snapshot.v1", key.name, key.setup, key.inputs].join("\n");
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `sha256:${hex}`;
+}
+
+/** A saved snapshot and the blob holding its SnapshotState. */
+export interface SnapshotInfo {
+  id: string;
+  name: string;
+  blob: string;
+  bytes: number;
+}
+
+/** An IndexedDB key path: one path, several, or null for out-of-line keys. */
+export type KeyPath = string | string[] | null;
+
+/** The browser state a snapshot holds. */
+export interface SnapshotState {
+  cookies: {
+    name: string;
+    value: string;
+    domain: string;
+    path: string;
+    http_only: boolean;
+    secure: boolean;
+    same_site: "strict" | "lax" | "none";
+    /** Seconds since the epoch; absent for a session cookie. */
+    expiry?: number;
+  }[];
+  origins: {
+    origin: string;
+    local_storage: Record<string, string>;
+    session_storage: Record<string, string>;
+    indexed_db: {
+      name: string;
+      version: number;
+      stores: {
+        name: string;
+        key_path: KeyPath;
+        auto_increment: boolean;
+        indexes: { name: string; key_path: KeyPath; unique: boolean; multi_entry: boolean }[];
+        records: { key: unknown; value: unknown }[];
+      }[];
+    }[];
+  }[];
+}
+
 export interface AssertResult {
   outcome: Outcome;
   detail: string;
@@ -298,6 +357,8 @@ export interface Methods {
     result: ClockAdvanceResult;
   };
   "clock.now": { params: { session: string }; result: ClockState };
+  "snapshot.save": { params: SnapshotKey & { session: string }; result: SnapshotInfo };
+  "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
 }
 
 export interface Request<M extends Method = Method> {

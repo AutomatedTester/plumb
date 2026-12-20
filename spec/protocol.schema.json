@@ -52,7 +52,9 @@
         "build.run",
         "test.run",
         "clock.advance",
-        "clock.now"
+        "clock.now",
+        "snapshot.save",
+        "snapshot.restore"
       ]
     },
     "Error": {
@@ -581,6 +583,135 @@
         "next_due": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
+    },
+    "SnapshotKey": {
+      "description": "What a snapshot is built from: its name, its setup function (as world.schema.json#/$defs/SnapshotDecl writes it) and inputs, the dependency hash the build graph gives the setup function together with the device settings. Its id is sha256 of the UTF-8 text plumb.snapshot.v1, name, setup and inputs, each followed by a newline except the last, written as sha256:<hex>. See spec/world.md for a test vector.",
+      "type": "object",
+      "required": ["name", "setup", "inputs"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotSaveParams": {
+      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id.",
+      "type": "object",
+      "required": ["session", "name", "setup", "inputs"],
+      "properties": {
+        "session": { "type": "string" },
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotRestoreParams": {
+      "description": "Replaces the browser state of the session's user context with a saved snapshot, before the app is opened. An id with no saved snapshot fails with not_found, whose next call is snapshot.save.",
+      "type": "object",
+      "required": ["session", "id"],
+      "properties": { "session": { "type": "string" }, "id": { "$ref": "timeline.schema.json#/$defs/Hash" } },
+      "additionalProperties": false
+    },
+    "SnapshotInfo": {
+      "description": "A saved snapshot: its id, its name, and the blob holding its SnapshotState and that blob's size.",
+      "type": "object",
+      "required": ["id", "name", "blob", "bytes"],
+      "properties": {
+        "id": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "name": { "type": "string" },
+        "blob": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotState": {
+      "description": "The browser state a snapshot holds, as stored in its blob. Values in IndexedDB are JSON; a store holding a value JSON cannot express, such as a Blob, cannot be saved and fails with tool_error.",
+      "type": "object",
+      "required": ["cookies", "origins"],
+      "properties": {
+        "cookies": { "type": "array", "items": { "$ref": "#/$defs/SnapshotCookie" } },
+        "origins": { "type": "array", "items": { "$ref": "#/$defs/SnapshotOrigin" } }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotCookie": {
+      "description": "A cookie, as BiDi's network.Cookie gives it. expiry is seconds since the epoch; absent for a session cookie.",
+      "type": "object",
+      "required": ["name", "value", "domain", "path", "http_only", "secure", "same_site"],
+      "properties": {
+        "name": { "type": "string" },
+        "value": { "type": "string" },
+        "domain": { "type": "string" },
+        "path": { "type": "string" },
+        "http_only": { "type": "boolean" },
+        "secure": { "type": "boolean" },
+        "same_site": { "enum": ["strict", "lax", "none"] },
+        "expiry": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotOrigin": {
+      "type": "object",
+      "required": ["origin", "local_storage", "session_storage", "indexed_db"],
+      "properties": {
+        "origin": { "type": "string" },
+        "local_storage": { "type": "object", "additionalProperties": { "type": "string" } },
+        "session_storage": { "type": "object", "additionalProperties": { "type": "string" } },
+        "indexed_db": { "type": "array", "items": { "$ref": "#/$defs/SnapshotDatabase" } }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotDatabase": {
+      "type": "object",
+      "required": ["name", "version", "stores"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 },
+        "stores": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "key_path", "auto_increment", "indexes", "records"],
+            "properties": {
+              "name": { "type": "string" },
+              "key_path": { "$ref": "#/$defs/KeyPath" },
+              "auto_increment": { "type": "boolean" },
+              "indexes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "key_path", "unique", "multi_entry"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "key_path": { "$ref": "#/$defs/KeyPath" },
+                    "unique": { "type": "boolean" },
+                    "multi_entry": { "type": "boolean" }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "records": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["key", "value"],
+                  "properties": { "key": {}, "value": {} },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeyPath": {
+      "description": "An IndexedDB key path: one path, several, or null for out-of-line keys.",
+      "type": ["string", "array", "null"],
+      "items": { "type": "string" }
     }
   }
 }

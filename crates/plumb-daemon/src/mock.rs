@@ -64,6 +64,12 @@ impl Dispatch for Mock {
                 "from": 0, "to": 1_000_000_000, "fired": 1,
                 "wall_ms": 946_684_801_000_u64, "pending": 0
             }),
+            Method::SnapshotSave | Method::SnapshotRestore => json!({
+                "id": format!("sha256:{}", "cd".repeat(32)),
+                "name": "empty",
+                "blob": format!("sha256:{}", "ef".repeat(32)),
+                "bytes": 2
+            }),
             Method::ClockNow => json!({
                 "mode": "virtual", "t": 0, "wall_ms": 946_684_800_000_u64, "pending": 0
             }),
