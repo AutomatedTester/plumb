@@ -1,4 +1,4 @@
-//! The virtual clock (workstream P2): the daemon's side of the clock probe
+//! The virtual clock: the daemon's side of the clock probe
 //! (`probe/web/src/clock.ts`, contract in `spec/probe.md`).
 //!
 //! Under `clock.mode = "virtual"` time in the page moves only when
