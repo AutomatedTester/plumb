@@ -2,7 +2,7 @@
 
 A test's world is everything outside the app's code that can change what
 it does: the network, the clock, randomness, the device and the browser's
-stored state. Plumb controls it. The shapes are in
+stored state. The `[world]` table controls it. The shapes are in
 [`world.schema.json`](world.schema.json) (the `[world]` table and tapes),
 [`timeline.schema.json`](timeline.schema.json) (network and clock events)
 and [`protocol.schema.json`](protocol.schema.json) (clock and snapshot
