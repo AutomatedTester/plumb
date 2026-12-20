@@ -6,13 +6,16 @@
 //! `timeline.query` from the timeline store, and browser sessions
 //! (`app.open`, `act.perform`, `tree.get`, `assert.state`,
 //! `assert.history`) in real Chrome over WebDriver BiDi, and
-//! `timeline.diverge` through plumb-diverge. Every run is recorded with the
-//! commit it ran at, so a run's evidence outlives it.
+//! `timeline.diverge` through plumb-diverge, and the virtual clock
+//! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares.
+//! Every run is recorded with the commit it ran at, so a run's evidence
+//! outlives it.
 
 mod browser;
 pub mod view;
+pub mod world;
 
-pub use browser::{idle_preload_script, IDLE_PROBE};
+pub use browser::{clock_preload_script, idle_preload_script, CLOCK_PROBE, IDLE_PROBE};
 
 use std::{
     path::{Path, PathBuf},
@@ -26,11 +29,13 @@ use plumb_daemon::engine::{Engine, EngineResult, Session};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, DivergeParams, DivergeResult, Error,
-        ErrorKind, Method, NextCall, Node, Outcome, RunItem, TestRunParams, TimelineQueryParams,
+        AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
+        ClockState, DivergeParams, DivergeResult, Error, ErrorKind, Method, NextCall, Node,
+        Outcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
+    world::World,
 };
 use plumb_timeline::{Query, RunOptions, Store, TimelineWriter};
 use serde_json::json;
@@ -52,6 +57,8 @@ pub struct Wired {
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
+    /// `plumb.toml`'s `[world]` table, read once at startup.
+    world: Option<World>,
 }
 
 impl Wired {
@@ -109,12 +116,19 @@ impl Wired {
         Ok((removed, gc))
     }
 
+    /// An engine over `driver`'s repository. Its `plumb.toml` is read
+    /// now: a `[world]` table that does not parse, or a clock start that is
+    /// not a time, stops the engine here rather than failing every session.
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
+        let root = driver.root().to_path_buf();
+        let world = world::load(&root)?;
+        let clock = world::clock(world.as_ref())?;
         Ok(Wired {
-            root: driver.root().to_path_buf(),
+            root,
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None),
+            browsers: browser::Browsers::new(None, clock),
+            world,
         })
     }
 
@@ -122,9 +136,14 @@ impl Wired {
     /// tool error that says how to configure one.
     pub fn with_browser(self, options: Option<plumb_browser::chromium::LaunchOptions>) -> Wired {
         Wired {
-            browsers: browser::Browsers::new(options),
+            browsers: self.browsers.with_options(options),
             ..self
         }
+    }
+
+    /// `plumb.toml`'s `[world]` table, if it has one.
+    pub fn world(&self) -> Option<&World> {
+        self.world.as_ref()
     }
 
     /// Where timelines are kept.
@@ -273,6 +292,18 @@ impl Engine for Wired {
         self.browsers
             .assert_history(&self.store, session, params)
             .await
+    }
+
+    async fn clock_advance(
+        &self,
+        session: &Session,
+        params: ClockAdvanceParams,
+    ) -> EngineResult<ClockAdvanceResult> {
+        self.browsers.clock_advance(session, params).await
+    }
+
+    async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
+        self.browsers.clock_now(session).await
     }
 
     async fn events(&self, params: &TimelineQueryParams) -> EngineResult<Vec<Event>> {

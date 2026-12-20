@@ -17,7 +17,9 @@ plumb-semantic.workspace = true
 plumb-act.workspace = true
 plumb-diverge.workspace = true
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml = "1"
 tokio = { workspace = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]

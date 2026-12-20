@@ -1,0 +1,177 @@
+//! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
+//! reads it at startup. Today only the clock and the seed are used; the
+//! network, device and snapshots are read but not yet applied.
+
+use std::path::Path;
+
+use plumb_act::wall_ms;
+use plumb_protocol::{
+    timeline::ClockMode,
+    tool::{ToolError, ToolResult},
+    world::{World, DEFAULT_CLOCK_START},
+};
+use serde::Deserialize;
+
+/// `plumb.toml`, for the tables the engine reads. Other tables belong to
+/// other parts of Plumb (`[build]` to the build driver) and are ignored.
+#[derive(Deserialize)]
+struct Config {
+    #[serde(default)]
+    world: Option<World>,
+}
+
+/// The `[world]` table of the repository at `root`, or `None` when there
+/// is no `plumb.toml` or it has no `[world]`.
+///
+/// A `[world]` that does not match `spec/world.schema.json` is a tool
+/// error. A `plumb.toml` that is not TOML at all is one only if it seems to
+/// have a `[world]` table: otherwise the engine starts as it would without
+/// one, and the build driver reports the file when it reads its own table.
+pub fn load(root: &Path) -> ToolResult<Option<World>> {
+    let path = root.join("plumb.toml");
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ToolError::Internal(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    let table: toml::Table = match toml::from_str(&text) {
+        Ok(table) => table,
+        Err(_) if !mentions_world(&text) => return Ok(None),
+        Err(e) => return Err(ToolError::Internal(format!("bad plumb.toml: {e}"))),
+    };
+    if !table.contains_key("world") {
+        return Ok(None);
+    }
+    let config: Config = table
+        .try_into()
+        .map_err(|e| ToolError::Internal(format!("bad plumb.toml: [world]: {e}")))?;
+    Ok(config.world)
+}
+
+/// Whether TOML text that did not parse has a line that opens `[world]` or
+/// one of its subtables, or sets a `world` key.
+fn mentions_world(text: &str) -> bool {
+    text.lines().map(str::trim_start).any(|line| {
+        let key = match line.strip_prefix('[') {
+            Some(rest) => rest.trim_start_matches('[').trim_start(),
+            None => line,
+        };
+        key.strip_prefix("world")
+            .is_some_and(|rest| rest.trim_start().starts_with([']', '.', '=']))
+    })
+}
+
+/// The clock sessions run on.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SessionClock {
+    /// No `[world]`: time is real and the run records no clock events.
+    Unset,
+    /// `[world]` with `clock.mode = "real"`: time is real, and the run says
+    /// so in its first clock event.
+    Real,
+    Virtual(ClockConfig),
+}
+
+/// A virtual clock as `[world]` declares it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClockConfig {
+    /// `clock.start`, as written.
+    pub wall: String,
+    /// `clock.start` as a `Date.now` value.
+    pub start_ms: f64,
+    pub seed: u32,
+}
+
+/// The clock `world` runs sessions on: virtual unless there is no
+/// `[world]` or its `clock.mode` is `real`. A `clock.start` that is not an
+/// RFC 3339 time is a tool error.
+///
+/// Overrides are not applied: a session does not know which test it runs.
+pub(crate) fn clock(world: Option<&World>) -> ToolResult<SessionClock> {
+    let Some(world) = world else {
+        return Ok(SessionClock::Unset);
+    };
+    let decl = world.clock.clone().unwrap_or_default();
+    if decl.mode == Some(ClockMode::Real) {
+        return Ok(SessionClock::Real);
+    }
+    let wall = decl
+        .start
+        .unwrap_or_else(|| DEFAULT_CLOCK_START.to_string());
+    let start_ms = wall_ms(&wall).ok_or_else(|| {
+        ToolError::Internal(format!(
+            "plumb.toml: [world] clock.start {wall:?} is not an RFC 3339 time, such as {DEFAULT_CLOCK_START}"
+        ))
+    })?;
+    Ok(SessionClock::Virtual(ClockConfig {
+        wall,
+        start_ms,
+        seed: world.seed.unwrap_or(0),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world(toml: &str) -> World {
+        toml::from_str::<Config>(toml).unwrap().world.unwrap()
+    }
+
+    #[test]
+    fn a_world_with_no_clock_runs_a_virtual_one_from_the_defaults() {
+        let SessionClock::Virtual(clock) = clock(Some(&world("[world]\n"))).unwrap() else {
+            panic!("a [world] with no clock is not virtual");
+        };
+        assert_eq!(clock.wall, DEFAULT_CLOCK_START);
+        assert_eq!(clock.start_ms, 946_684_800_000.0);
+        assert_eq!(clock.seed, 0);
+    }
+
+    #[test]
+    fn a_real_clock_or_no_world_is_not_virtual() {
+        assert_eq!(clock(None).unwrap(), SessionClock::Unset);
+        let real = world("[world]\nclock = { mode = \"real\" }\n");
+        assert_eq!(clock(Some(&real)).unwrap(), SessionClock::Real);
+    }
+
+    #[test]
+    fn no_plumb_toml_means_no_world() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()).unwrap(), None);
+        std::fs::write(dir.path().join("plumb.toml"), "[build]\n").unwrap();
+        assert_eq!(load(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_plumb_toml_that_does_not_parse_stops_the_engine_only_if_it_has_a_world() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("plumb.toml");
+        std::fs::write(&toml, "[build\n").unwrap();
+        assert_eq!(load(dir.path()).unwrap(), None);
+        std::fs::write(&toml, "[worldly]\n[build\n").unwrap();
+        assert_eq!(load(dir.path()).unwrap(), None);
+        for text in [
+            "[build\n[world]\n",
+            "[world.fixtures.a]\nx = \n",
+            "[[ world.overrides ]]\n=\n",
+            "world = {\n",
+        ] {
+            std::fs::write(&toml, text).unwrap();
+            assert!(load(dir.path()).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_world_that_does_not_match_the_schema_stops_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plumb.toml"), "[world]\nclok = 1\n").unwrap();
+        let err = load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("clok"), "{err}");
+    }
+}
