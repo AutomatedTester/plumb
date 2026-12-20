@@ -492,6 +492,9 @@ impl Subscriptions {
         }
     }
 
+    /// Follows the browsing context tree from Plumb's own events.
+    fn observe(&mut self, _event: &BidiEvent) {}
+
     fn wants(&self, event: &BidiEvent) -> bool {
         let module = event.method.split('.').next().unwrap_or_default();
         let context = event.params["context"]
@@ -578,5 +581,56 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["error"], "invalid argument");
         assert_eq!(reply["id"], Value::Null);
+    }
+
+    #[test]
+    fn unsubscribing_one_event_of_a_subscribed_module_stops_only_that_event() {
+        let mut subs = Subscriptions::default();
+        subs.add(&json!({"events": ["network"]}), &json!({}));
+        subs.remove(&json!({"events": ["network.beforeRequestSent"]}));
+        assert!(!subs.wants(&event("network.beforeRequestSent", json!({"context": "c"}))));
+        assert!(subs.wants(&event("network.responseCompleted", json!({"context": "c"}))));
+    }
+
+    #[test]
+    fn a_context_subscription_covers_its_child_frames_but_not_global_events() {
+        let mut subs = Subscriptions::default();
+        subs.observe(&event(
+            "browsingContext.contextCreated",
+            json!({"context": "frame", "parent": "top", "userContext": "default"}),
+        ));
+        subs.add(&json!({"events": ["log"], "contexts": ["top"]}), &json!({}));
+        assert!(subs.wants(&event(
+            "log.entryAdded",
+            json!({"source": {"context": "frame"}})
+        )));
+        assert!(!subs.wants(&event(
+            "log.entryAdded",
+            json!({"source": {"context": "other"}})
+        )));
+        assert!(!subs.wants(&event("log.entryAdded", json!({"source": {}}))));
+    }
+
+    #[test]
+    fn a_user_context_subscription_only_gets_that_user_contexts_events() {
+        let mut subs = Subscriptions::default();
+        for (context, user) in [("a", "u1"), ("b", "u2")] {
+            subs.observe(&event(
+                "browsingContext.contextCreated",
+                json!({"context": context, "parent": null, "userContext": user}),
+            ));
+        }
+        subs.add(
+            &json!({"events": ["log"], "userContexts": ["u1"]}),
+            &json!({}),
+        );
+        assert!(subs.wants(&event(
+            "log.entryAdded",
+            json!({"source": {"context": "a"}})
+        )));
+        assert!(!subs.wants(&event(
+            "log.entryAdded",
+            json!({"source": {"context": "b"}})
+        )));
     }
 }

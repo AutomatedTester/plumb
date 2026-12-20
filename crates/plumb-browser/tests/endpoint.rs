@@ -229,3 +229,143 @@ async fn text_that_is_not_a_command_gets_an_error_without_an_id() {
     assert_eq!(reply["id"], Value::Null);
     assert_eq!(reply["error"], "invalid argument");
 }
+
+#[tokio::test]
+async fn session_status_works_before_a_session_exists() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let mut client = Client::connect(&endpoint.url()).await;
+    let status = client.call("session.status", json!({})).await;
+    assert_eq!(status["type"], "success", "{status}");
+    assert!(status["result"]["ready"].is_boolean(), "{status}");
+}
+
+#[tokio::test]
+async fn session_new_with_params_that_are_not_an_object_is_an_error_not_a_crash() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let mut client = Client::connect(&endpoint.url()).await;
+    client
+        .send_raw(r#"{"id": 1, "method": "session.new", "params": "nonsense"}"#)
+        .await;
+    let reply = within(client.recv()).await;
+    assert_eq!(reply["type"], "error", "{reply}");
+    assert_eq!(reply["id"], 1);
+}
+
+#[tokio::test]
+async fn pipelined_commands_keep_their_own_causes() {
+    let Some((endpoint, timeline)) = endpoint().await else {
+        return;
+    };
+    let mut client = Client::connect(&endpoint.url()).await;
+    client
+        .call("session.new", json!({"capabilities": {}}))
+        .await;
+    for id in [10, 11, 12] {
+        client
+            .send_raw(
+                &json!({"id": id, "method": "browsingContext.getTree", "params": {}}).to_string(),
+            )
+            .await;
+    }
+    for _ in 0..3 {
+        within(client.recv()).await;
+    }
+    client.call("session.end", json!({})).await;
+    within(endpoint.next_finished()).await.unwrap();
+    for event in timeline.events() {
+        if let Some(id) = event.body["reply_to"].as_u64() {
+            assert_eq!(event.cause, Some(format!("bidi-{id}")), "{event:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsubscribing_the_client_does_not_stop_the_recording() {
+    let Some((endpoint, timeline)) = endpoint().await else {
+        return;
+    };
+    let mut client = Client::connect(&endpoint.url()).await;
+    client
+        .call("session.new", json!({"capabilities": {}}))
+        .await;
+    let tree = client.call("browsingContext.getTree", json!({})).await;
+    let context = tree["result"]["contexts"][0]["context"].clone();
+    client
+        .call("session.subscribe", json!({"events": ["log.entryAdded"]}))
+        .await;
+    let gone = client
+        .call("session.unsubscribe", json!({"events": ["log.entryAdded"]}))
+        .await;
+    assert_eq!(gone["type"], "success", "{gone}");
+    let url = serve("<script>console.log('still recorded')</script>").await;
+    client
+        .call(
+            "browsingContext.navigate",
+            json!({"context": context, "url": url, "wait": "complete"}),
+        )
+        .await;
+    client.call("session.end", json!({})).await;
+    within(endpoint.next_finished()).await.unwrap();
+    assert!(
+        !client.seen.iter().any(|m| m["method"] == "log.entryAdded"),
+        "{:?}",
+        client.seen
+    );
+    assert!(
+        timeline
+            .events()
+            .iter()
+            .any(|e| e.stream == Stream::Log && e.body["text"] == "still recorded"),
+        "{:?}",
+        timeline.events()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_leaves_without_ending_its_session_does_not_leave_chrome_running() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let mut client = Client::connect(&endpoint.url()).await;
+    let new = client
+        .call("session.new", json!({"capabilities": {}}))
+        .await;
+    let pid = new["result"]["capabilities"]["goog:processID"]
+        .as_u64()
+        .expect("chromedriver reports Chrome's pid");
+    let tree = client.call("browsingContext.getTree", json!({})).await;
+    let context = tree["result"]["contexts"][0]["context"].clone();
+    // A command that never finishes is still in flight when the client goes.
+    client
+        .send_raw(
+            &json!({"id": 99, "method": "script.evaluate", "params": {
+                "expression": "new Promise(() => {})", "awaitPromise": true,
+                "target": {"context": context}
+            }})
+            .to_string(),
+        )
+        .await;
+    drop(client);
+    within(endpoint.next_finished()).await.unwrap();
+    within(async {
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| {
+                !stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(false)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}

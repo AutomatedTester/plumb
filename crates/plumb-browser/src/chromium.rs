@@ -467,6 +467,56 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn options() -> LaunchOptions {
+        LaunchOptions {
+            chromedriver: "chromedriver".into(),
+            chrome: Some("/opt/chrome".into()),
+            args: vec!["--no-sandbox".into()],
+        }
+    }
+
+    #[test]
+    fn plumb_settings_join_the_callers_chrome_options() {
+        let mut caps = json!({"alwaysMatch": {"goog:chromeOptions": {"args": ["--lang=fr"]}}});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps,
+            json!({"alwaysMatch": {"goog:chromeOptions": {
+                "args": ["--lang=fr", "--headless=new", "--no-sandbox"],
+                "binary": "/opt/chrome"
+            }}})
+        );
+    }
+
+    #[test]
+    fn chrome_options_in_first_match_are_extended_there_not_duplicated() {
+        let mut caps = json!({"firstMatch": [
+            {"goog:chromeOptions": {"binary": "/mine"}},
+            {"browserName": "chrome"}
+        ]});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps["alwaysMatch"].get("goog:chromeOptions"),
+            None,
+            "{caps}"
+        );
+        assert_eq!(
+            caps["firstMatch"][0]["goog:chromeOptions"],
+            json!({"binary": "/mine", "args": ["--headless=new", "--no-sandbox"]})
+        );
+        assert_eq!(
+            caps["firstMatch"][1]["goog:chromeOptions"],
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]})
+        );
+    }
+
+    #[test]
+    fn capabilities_that_are_not_an_object_are_replaced() {
+        let mut caps = json!("nonsense");
+        options().apply(&mut caps);
+        assert!(caps["alwaysMatch"]["goog:chromeOptions"]["args"].is_array());
+    }
+
     #[test]
     fn remote_values_become_plain_json() {
         let remote = json!({
