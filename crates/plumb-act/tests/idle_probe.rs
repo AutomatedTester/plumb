@@ -1,0 +1,139 @@
+//! The idle probe (`probe/web/generated/idle.js`) in real Chrome, driven
+//! only through Plumb's own WebDriver BiDi driver, settling the way the
+//! action pipeline does.
+//!
+//! These need chromedriver and a Chrome of the same major version (see
+//! `LaunchOptions::from_env`). Without them a test says so and passes,
+//! unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+
+use std::time::Duration;
+
+use plumb_act::{settle, SettleFrom};
+use plumb_browser::{
+    chromium::{Chromium, LaunchOptions},
+    BrowserSession,
+};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
+
+const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
+
+/// The ceiling an action settles within.
+const CEILING: Duration = Duration::from_secs(10);
+
+async fn launch() -> Option<Chromium> {
+    let Some(options) = LaunchOptions::from_env() else {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
+        return None;
+    };
+    let browser = within(Chromium::launch(&options)).await.unwrap();
+    // The idle probe in every document, frames included, the way the
+    // daemon's preload installs it.
+    within(browser.add_preload_script(&format!(
+        "(send) => {{\n{IDLE_PROBE}\n\
+         globalThis.__plumbProbe ??= {{\n\
+           handlers: {{}},\n\
+           call(command) {{ return this.handlers[command.type](command); }},\n\
+         }};\n\
+         __plumbIdle.startIdle(window, send, () => 1);\n}}"
+    )))
+    .await
+    .unwrap();
+    Some(browser)
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    timeout(Duration::from_secs(60), f)
+        .await
+        .expect("timed out")
+}
+
+/// Serves `html` for every request and returns the server's URL.
+async fn serve(html: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// Opens the page and waits for its probe's first idle.
+async fn open(browser: &Chromium, html: &'static str) {
+    let url = serve(html).await;
+    within(browser.navigate(&url)).await.unwrap();
+    within(settle(browser, SettleFrom::Load, CEILING))
+        .await
+        .unwrap();
+}
+
+fn click(x: i64, y: i64) -> Value {
+    json!([{
+        "type": "pointer", "id": "plumb-mouse",
+        "parameters": {"pointerType": "mouse"},
+        "actions": [
+            {"type": "pointerMove", "x": x, "y": y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0}
+        ]
+    }])
+}
+
+#[tokio::test]
+async fn a_click_inside_a_frame_is_marked_and_settles() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open(
+        &browser,
+        "<iframe style='position:fixed;left:0;top:0;width:400px;height:300px;border:0' \
+         srcdoc=\"<button style='width:200px;height:100px'>Go</button>\"></iframe>",
+    )
+    .await;
+    within(browser.perform_input(click(50, 50))).await.unwrap();
+    within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
+        .await
+        .unwrap();
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_mark_command_lets_a_hover_settle() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open(&browser, "<button>Hover me</button>").await;
+    within(browser.perform_input(json!([{
+        "type": "pointer", "id": "plumb-mouse",
+        "parameters": {"pointerType": "mouse"},
+        "actions": [{"type": "pointerMove", "x": 10, "y": 10}]
+    }])))
+    .await
+    .unwrap();
+    let reply = within(browser.probe_call(json!({"type": "mark"})))
+        .await
+        .unwrap();
+    assert_eq!(reply, Value::Null);
+    within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
+        .await
+        .unwrap();
+    within(browser.close()).await.unwrap();
+}
