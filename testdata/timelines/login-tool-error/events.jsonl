@@ -1,6 +1,6 @@
-{"seq":0,"t":0,"stream":"clock","run":"login-tool-error","body":{"source":"wall-clock"}}
+{"seq":0,"t":0,"stream":"clock","run":"login-tool-error","body":{"kind":"start","mode":"real","wall":"2026-12-19T22:10:00Z"}}
 {"seq":1,"t":1000000,"stream":"action","run":"login-tool-error","cause":"a1","body":{"intent":"open","url":"http://127.0.0.1:4200/login","outcome":"pass"}}
-{"seq":2,"t":26000000,"stream":"network","run":"login-tool-error","cause":"a1","body":{"method":"GET","url":"http://127.0.0.1:4200/login","status":200,"duration_ms":22}}
+{"seq":2,"t":26000000,"stream":"network","run":"login-tool-error","cause":"a1","body":{"phase":"response","request":"2","method":"GET","url":"http://127.0.0.1:4200/login","status":200,"duration_ms":22}}
 {"seq":3,"t":36000000,"stream":"tree","run":"login-tool-error","cause":"a1","body":{"version":1,"root":{"id":"n0","role":"document","name":"Sign in","states":[],"actions":[],"bounds":{"x":0,"y":0,"width":480,"height":300},"children":[{"id":"n1","role":"textbox","name":"Email","value":"","states":["focusable","editable"],"actions":["focus","type"],"bounds":{"x":24,"y":90,"width":300,"height":32},"children":[]},{"id":"n2","role":"button","name":"Sign in","states":["focusable"],"actions":["press"],"bounds":{"x":24,"y":140,"width":120,"height":36},"children":[]}]}}}
 {"seq":4,"t":41000000,"stream":"frame","run":"login-tool-error","cause":"a1","body":{"blob":"sha256:77bcdfb2bbb76d2bf7bd1007823f55a333eaa7335b104447b2da399155463a35","media_type":"image/svg+xml"}}
 {"seq":5,"t":441000000,"stream":"action","run":"login-tool-error","cause":"a2","body":{"intent":"tap","locator":{"role":"button","name":"Sign in"},"node":"n2","outcome":"tool_error","detail":"browser disconnected before the tap was confirmed"}}

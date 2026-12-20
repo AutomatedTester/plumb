@@ -113,11 +113,11 @@
       ]
     },
     "ClockBody": {
-      "description": "One change of the run clock, on the clock stream. start: the first clock event of a run, with the clock's mode, the wall time it starts at and the random seed. advance: the virtual clock moved from one position to another (nanoseconds on the run clock, the space of Event.t), by a duration or to the next due timer, firing that many timers. escaped: a timer or time source the probe could not take over, which runs on real time and is declared as nondeterminism.",
+      "description": "One change of the run clock, on the clock stream. start: the first clock event of a run, with the clock's mode, the wall time it starts at and the random seed (absent when random numbers are not seeded). advance: the virtual clock moved from one position to another (nanoseconds on the run clock, the space of Event.t), by a duration or to the next due timer, firing that many timers. escaped: a timer or time source the probe could not take over, which runs on real time and is declared as nondeterminism.",
       "oneOf": [
         {
           "type": "object",
-          "required": ["kind", "mode", "wall", "seed"],
+          "required": ["kind", "mode", "wall"],
           "properties": {
             "kind": { "const": "start" },
             "mode": { "enum": ["virtual", "real"] },

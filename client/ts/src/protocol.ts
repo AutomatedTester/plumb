@@ -197,7 +197,7 @@ export interface NetworkBody {
 
 /** The body of an event on the clock stream. from and to are nanoseconds on the run clock. */
 export type ClockBody =
-  | { kind: "start"; mode: "virtual" | "real"; wall: string; seed: number }
+  | { kind: "start"; mode: "virtual" | "real"; wall: string; seed?: number }
   | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
   | { kind: "escaped"; api: string; detail?: string };
 

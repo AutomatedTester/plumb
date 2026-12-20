@@ -149,7 +149,9 @@ pub enum ClockBody {
         mode: ClockMode,
         /// RFC 3339 wall time the clock starts at.
         wall: String,
-        seed: u32,
+        /// The random seed; absent when random numbers are not seeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u32>,
     },
     /// The virtual clock moved. `from` and `to` are nanoseconds on the run
     /// clock, the space of [`Event::t`].
