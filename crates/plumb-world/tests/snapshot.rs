@@ -160,7 +160,7 @@ async fn a_restored_user_context_starts_with_the_saved_state() {
     let mut cookies: Vec<(&str, SameSite, bool)> = state
         .cookies
         .iter()
-        .map(|c| (c.name.as_str(), c.same_site, c.expiry.is_some()))
+        .map(|c| (c.name.as_str(), c.same_site, c.expires_in.is_some()))
         .collect();
     cookies.sort_by_key(|c| c.0);
     assert_eq!(
@@ -305,7 +305,65 @@ async fn restored_cookies_keep_every_attribute() {
     within(restore(bidi, &fresh_uc, &fresh_ctx, &state))
         .await
         .unwrap();
-    assert_eq!(cookies(bidi, &fresh_uc).await, cookies(bidi, &uc).await);
+    let (mut restored, mut saved) = (cookies(bidi, &fresh_uc).await, cookies(bidi, &uc).await);
+    // A restored cookie expires as long after the restore as it had left
+    // at the save, so its expiry can be a second or two later.
+    let expiry = |c: &mut Vec<serde_json::Value>| -> Vec<Option<u64>> {
+        c.iter_mut()
+            .map(|c| {
+                c.as_object_mut()
+                    .unwrap()
+                    .remove("expiry")
+                    .and_then(|e| e.as_u64())
+            })
+            .collect()
+    };
+    let (restored_expiry, saved_expiry) = (expiry(&mut restored), expiry(&mut saved));
+    assert_eq!(restored, saved);
+    assert_eq!(restored_expiry.len(), saved_expiry.len());
+    for (r, s) in restored_expiry.iter().zip(&saved_expiry) {
+        match (r, s) {
+            (Some(r), Some(s)) => assert!((*s..=s + 5).contains(r), "restored {r}, saved {s}"),
+            _ => assert_eq!(r, s),
+        }
+    }
+    within(browser.close()).await.unwrap();
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn a_restored_cookie_gets_the_time_it_had_left_when_saved() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let bidi = browser.bidi();
+    // Saved long ago: an absolute expiry would be in the past by now.
+    let state: SnapshotState = serde_json::from_value(json!({
+        "cookies": [{"name": "sid", "value": "s", "domain": "127.0.0.1", "path": "/",
+                     "http_only": true, "secure": false, "same_site": "lax", "expires_in": 3600}],
+        "origins": [],
+    }))
+    .unwrap();
+    let (uc, ctx) = fresh(bidi).await;
+    let before = now();
+    within(restore(bidi, &uc, &ctx, &state)).await.unwrap();
+    let after = now();
+    let got = cookies(bidi, &uc).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    let expiry = got[0]["expiry"].as_u64().unwrap();
+    assert!(
+        (before + 3600..=after + 3601).contains(&expiry),
+        "expiry {expiry} not an hour after {before}..{after}"
+    );
+    let again = within(capture(bidi, &uc)).await.unwrap();
+    let left = again.cookies[0].expires_in.unwrap();
+    assert!((3590..=3600).contains(&left), "{left} seconds left");
     within(browser.close()).await.unwrap();
 }
 
