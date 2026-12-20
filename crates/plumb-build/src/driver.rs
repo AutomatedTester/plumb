@@ -815,6 +815,31 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_can_act_on_a_change_itself_and_accept_it_when_done() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut w = Watcher::new(&d);
+
+        let first = w.changes().unwrap().expect("everything is new");
+        assert_eq!(first.changed, ["fake:lib", "fake:app", "fake:tool"]);
+        assert_eq!(first.targets, ["fake:lib", "fake:app", "fake:tool"]);
+        assert!(repo.fake.calls().is_empty(), "looking builds nothing");
+        // Not accepted, so still pending.
+        assert_eq!(w.changes().unwrap(), Some(first.clone()));
+
+        w.accept(first);
+        assert_eq!(w.changes().unwrap(), None);
+
+        repo.edit("lib", "lib v2");
+        let step = w.changes().unwrap().expect("a change");
+        assert_eq!(step.changed, ["fake:lib", "fake:app"]);
+        assert_eq!(step.targets, ["fake:lib", "fake:app"]);
+        w.accept(step);
+        assert_eq!(w.changes().unwrap(), None);
+        assert!(repo.fake.calls().is_empty());
+    }
+
+    #[test]
     fn a_watch_step_that_fails_keeps_its_changes_for_the_next_step() {
         let repo = Repo::new();
         let d = repo.driver();
