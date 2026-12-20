@@ -8,6 +8,19 @@ use serde_json::Value;
 
 /// The longest a value runs in the line before it is cut.
 const MAX_VALUE: usize = 80;
+/// The longest a path, URL or name runs before it is cut.
+const MAX_PART: usize = 100;
+/// The longest the whole line runs.
+const MAX_LINE: usize = 300;
+
+/// `s` cut to `max` characters, ending in `…` when cut.
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
 
 fn stream(s: Stream) -> &'static str {
     match s {
@@ -25,16 +38,12 @@ fn value(v: Option<&Value>) -> String {
     let Some(v) = v else {
         return "absent".into();
     };
-    let s = v.to_string();
-    if s.chars().count() <= MAX_VALUE {
-        return s;
-    }
-    let cut: String = s.chars().take(MAX_VALUE).collect();
-    format!("{cut}…")
+    cut(&v.to_string(), MAX_VALUE)
 }
 
-fn text<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
-    body.get(field)?.as_str()
+/// A string field, cut to [`MAX_PART`].
+fn text(body: &Value, field: &str) -> Option<String> {
+    Some(cut(body.get(field)?.as_str()?, MAX_PART))
 }
 
 /// What the event is about, when its stream says: `GET <url>` for a
@@ -44,7 +53,7 @@ fn subject(e: &Event) -> Option<String> {
     match e.stream {
         Stream::Network => Some(format!("{} {}", text(b, "method")?, text(b, "url")?)),
         Stream::Action => {
-            let mut s = text(b, "intent")?.to_string();
+            let mut s = text(b, "intent")?;
             if let Some(role) = text(b, "role") {
                 s = format!("{s} {role}");
             }
@@ -61,7 +70,7 @@ fn subject(e: &Event) -> Option<String> {
 fn describe(e: &Event) -> String {
     let b = &e.body;
     let what = match e.stream {
-        Stream::Network => subject(e).map(|s| match text(b, "phase") {
+        Stream::Network => subject(e).map(|s| match text(b, "phase").as_deref() {
             Some("request") => format!("{s} was sent"),
             Some("response") => format!("{s} was answered {}", value(b.get("status"))),
             Some("error") => format!("{s} failed: {}", value(b.get("error"))),
@@ -69,7 +78,7 @@ fn describe(e: &Event) -> String {
             _ => s,
         }),
         Stream::Action => subject(e),
-        Stream::Clock => match text(b, "kind") {
+        Stream::Clock => match text(b, "kind").as_deref() {
             Some("start") => Some(format!("the clock started, {}", value(b.get("mode")))),
             Some("advance") => Some(format!(
                 "the clock advanced from {} to {}",
@@ -110,21 +119,14 @@ fn first_difference<'a>(
     }
 }
 
-/// Strips what differs between any two runs, as the comparison does.
+/// What the comparison compares, so the line names the field that broke
+/// the match.
 fn comparable(e: &Event) -> Value {
-    let mut body = e.body.clone();
-    if e.stream == Stream::Network {
-        if let Some(obj) = body.as_object_mut() {
-            for field in super::NETWORK_NOISE {
-                obj.remove(field);
-            }
-        }
-    }
-    body
+    super::key(e).1
 }
 
 fn one_line(s: String) -> String {
-    s.replace(['\n', '\r'], " ")
+    cut(&s.replace(['\n', '\r'], " "), MAX_LINE)
 }
 
 pub(crate) fn report(
@@ -144,6 +146,7 @@ pub(crate) fn report(
                 .filter(|(path, _, _)| !path.is_empty());
             match diff {
                 Some((path, x, y)) => {
+                    let path = cut(&path, MAX_PART);
                     let lead = subject(e).map_or(String::new(), |s| format!("{s}: "));
                     format!(
                         "{at}: {lead}{path} is {}; the baseline {baseline} had {} at event {}",

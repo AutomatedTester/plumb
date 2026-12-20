@@ -1,7 +1,7 @@
 //! The accepted baseline: the last passing run of the same test at the
 //! nearest ancestor commit of the run's commit, never chosen by branch name.
 
-use std::{collections::HashMap, path::PathBuf, process::Command};
+use std::{cmp::Reverse, collections::HashMap, path::PathBuf, process::Command};
 
 use plumb_protocol::{
     timeline::{Run, RunOutcome},
@@ -48,19 +48,60 @@ pub fn accepted<'a>(
             }
         };
         let Some(distance) = distance else { continue };
-        // Nearest commit first; then the last run there, by start time and
-        // then by id.
+        // Nearest commit first; then the last run there by start time, and
+        // among runs that started together, the later one in `runs`.
         let better = best.map_or(true, |(d, b)| {
-            (
-                distance,
-                std::cmp::Reverse((&candidate.started_at, &candidate.id)),
-            ) < (d, std::cmp::Reverse((&b.started_at, &b.id)))
+            (distance, Reverse(instant(&candidate.started_at)))
+                <= (d, Reverse(instant(&b.started_at)))
         });
         if better {
             best = Some((distance, candidate));
         }
     }
     Ok(best.map(|(_, r)| r))
+}
+
+/// An RFC 3339 time as nanoseconds since 1970 in UTC, so times with
+/// fractions or offsets order correctly. `None`, for a time that does not
+/// parse, orders before every time.
+fn instant(s: &str) -> Option<i128> {
+    let num = |r: std::ops::Range<usize>| -> Option<i128> {
+        let part = s.get(r)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let mut rest = s.get(19..)?;
+    let mut nanos = 0i128;
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        let padded = format!("{:0<9}", &frac[..digits.min(9)]);
+        nanos = padded.parse().ok()?;
+        rest = &frac[digits..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let (oh, om) = rest.get(1..)?.split_once(':')?;
+            sign * (oh.parse::<i128>().ok()? * 3600 + om.parse::<i128>().ok()? * 60)
+        }
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset;
+    Some(secs * 1_000_000_000 + nanos)
 }
 
 /// [`Ancestry`] from a git repository, by running `git`.
@@ -76,10 +117,25 @@ impl Git {
     }
 }
 
+impl Git {
+    fn is_repo(&self) -> ToolResult<bool> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .map(|o| o.status.success())
+            .map_err(|e| ToolError::Internal(format!("run git: {e}")))
+    }
+}
+
 impl Ancestry for Git {
     fn distance(&self, ancestor: &str, commit: &str) -> ToolResult<Option<u64>> {
-        // An option or a range is not a commit; never hand one to git.
-        let plain = |c: &str| !c.is_empty() && c.bytes().all(|b| b.is_ascii_hexdigit());
+        // Only a full commit id: a short one or a name could resolve
+        // through a branch, and baselines are never chosen by branch name.
+        let plain = |c: &str| {
+            matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
         if !plain(ancestor) || !plain(commit) {
             return Ok(None);
         }
@@ -91,17 +147,34 @@ impl Ancestry for Git {
                 .output()
                 .map_err(|e| ToolError::Internal(format!("run git: {e}")))
         };
+        let failed = |what: &str, out: &std::process::Output| {
+            ToolError::Internal(format!(
+                "git {what} in {}: {}",
+                self.root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        };
         let is_ancestor = git(&["merge-base", "--is-ancestor", ancestor, commit])?;
-        // 1: not an ancestor; 128: a commit this repository does not have.
-        if !is_ancestor.status.success() {
-            return Ok(None);
+        match is_ancestor.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(None),
+            _ => {
+                // A commit this repository does not have is no ancestor;
+                // anything else (no repository, a broken one) is the tool's.
+                if self.is_repo()? {
+                    for c in [ancestor, commit] {
+                        let has = git(&["cat-file", "-e", &format!("{c}^{{commit}}")])?;
+                        if !has.status.success() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                return Err(failed("merge-base", &is_ancestor));
+            }
         }
         let count = git(&["rev-list", "--count", &format!("{ancestor}..{commit}")])?;
         if !count.status.success() {
-            return Err(ToolError::Internal(format!(
-                "git rev-list: {}",
-                String::from_utf8_lossy(&count.stderr).trim()
-            )));
+            return Err(failed("rev-list", &count));
         }
         String::from_utf8_lossy(&count.stdout)
             .trim()

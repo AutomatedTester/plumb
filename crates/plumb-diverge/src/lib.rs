@@ -32,7 +32,8 @@ const NETWORK_NOISE: [&str; 3] = ["request", "duration_ms", "from_cache"];
 
 /// Whether an event takes part in the comparison: frames are evidence,
 /// declared polls are periodic, and escaped clocks are reported as
-/// nondeterminism.
+/// nondeterminism. A body stored whole as a blob cannot be looked into, so
+/// it always takes part and compares by its hash.
 fn takes_part(e: &Event) -> bool {
     match e.stream {
         Stream::Frame => false,
@@ -45,7 +46,7 @@ fn takes_part(e: &Event) -> bool {
 /// What two events must share to match: their stream and their body without
 /// the fields that differ between any two runs. `seq`, `t`, `run` and
 /// `cause` are never part of it.
-fn key(e: &Event) -> (Stream, Value) {
+pub(crate) fn key(e: &Event) -> (Stream, Value) {
     let mut body = e.body.clone();
     if e.stream == Stream::Network {
         if let Some(obj) = body.as_object_mut() {
@@ -57,11 +58,29 @@ fn key(e: &Event) -> (Stream, Value) {
     (e.stream, body)
 }
 
+/// `events` by reference, in `seq` order.
+fn in_order(events: &[Event]) -> Vec<&Event> {
+    let mut v: Vec<&Event> = events.iter().collect();
+    v.sort_by_key(|e| e.seq);
+    v
+}
+
+/// How far past the first mismatch the walk looks for the two timelines to
+/// line up again, to tell inserted or dropped events from changed ones.
+const LOOKAHEAD: usize = 8;
+
 /// Walks `run` against `baseline` and reports the first event that differs.
 /// `bytes` is left at 0; [`fit`] sets it.
+///
+/// At the first mismatch, the difference is `changed` when the timelines
+/// line up again just after it; `extra` when this run's next few events
+/// (up to [`LOOKAHEAD`]) lead back to the baseline's, as when it made a
+/// request the baseline never made; `missing` when the baseline's do; and
+/// `changed` otherwise.
 pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
-    let a: Vec<&Event> = run.events.iter().filter(|e| takes_part(e)).collect();
-    let b: Vec<&Event> = baseline.events.iter().filter(|e| takes_part(e)).collect();
+    let (all_a, all_b) = (in_order(run.events), in_order(baseline.events));
+    let a: Vec<&Event> = all_a.iter().copied().filter(|e| takes_part(e)).collect();
+    let b: Vec<&Event> = all_b.iter().copied().filter(|e| takes_part(e)).collect();
     let ka: Vec<_> = a.iter().map(|e| key(e)).collect();
     let kb: Vec<_> = b.iter().map(|e| key(e)).collect();
     let n = ka.iter().zip(&kb).take_while(|(x, y)| x == y).count();
@@ -94,12 +113,18 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
         DivergenceKind::Extra
     } else if resumes(n + 1, n + 1) {
         DivergenceKind::Changed
-    } else if resumes(n + 1, n) {
-        DivergenceKind::Extra
-    } else if resumes(n, n + 1) {
-        DivergenceKind::Missing
     } else {
-        DivergenceKind::Changed
+        (1..=LOOKAHEAD)
+            .find_map(|k| {
+                if resumes(n + k, n) {
+                    Some(DivergenceKind::Extra)
+                } else if resumes(n, n + k) {
+                    Some(DivergenceKind::Missing)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(DivergenceKind::Changed)
     };
     let event = (kind != DivergenceKind::Missing).then(|| a[n].clone());
     let counterpart = (kind != DivergenceKind::Extra).then(|| b[n].clone());
@@ -111,8 +136,8 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
         None => side.get(n).map_or(u64::MAX, |e| e.seq),
     };
     let (run_at, base_at) = (here(&a, &event), here(&b, &counterpart));
-    let (before, after) = frames_around(run.events, run_at);
-    let (baseline_before, baseline_after) = frames_around(baseline.events, base_at);
+    let (before, after) = frames_around(&all_a, run_at);
+    let (baseline_before, baseline_after) = frames_around(&all_b, base_at);
 
     let line = line::report(
         kind,
@@ -127,11 +152,7 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     );
     if same_inputs && outcomes_differ {
         result.nondeterminism = Some(Nondeterminism {
-            escaped: escaped(
-                [event.as_ref(), counterpart.as_ref()],
-                run.events,
-                baseline.events,
-            ),
+            escaped: escaped([event.as_ref(), counterpart.as_ref()], &all_a, &all_b),
         });
     }
     result.outcome = DivergeOutcome::Diverged;
@@ -150,8 +171,9 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     result
 }
 
-/// The frame events just before and just after `seq`.
-fn frames_around(events: &[Event], seq: u64) -> (Option<FrameRef>, Option<FrameRef>) {
+/// The frame events just before and just after `seq`, of events in `seq`
+/// order.
+fn frames_around(events: &[&Event], seq: u64) -> (Option<FrameRef>, Option<FrameRef>) {
     let frame = |e: &Event| {
         let blob = e.body.get("blob")?.as_str()?;
         (e.stream == Stream::Frame).then(|| FrameRef {
@@ -160,15 +182,22 @@ fn frames_around(events: &[Event], seq: u64) -> (Option<FrameRef>, Option<FrameR
             blob: blob.to_string(),
         })
     };
-    let before = events.iter().rev().filter(|e| e.seq < seq).find_map(frame);
-    let after = events.iter().filter(|e| e.seq > seq).find_map(frame);
+    let before = events
+        .iter()
+        .rev()
+        .filter(|e| e.seq < seq)
+        .find_map(|e| frame(e));
+    let after = events.iter().filter(|e| e.seq > seq).find_map(|e| frame(e));
     (before, after)
 }
 
 /// The dependency that escaped, where Plumb can tell: the differing
 /// request when it was not answered by a fixture or a tape, then an escaped
 /// clock source, then a pass-through request, in either run.
-fn escaped(differing: [Option<&Event>; 2], run: &[Event], baseline: &[Event]) -> Option<String> {
+///
+/// A refused request counts: the world refused it in one run and not the
+/// other, so what the run asked for escaped its declarations.
+fn escaped(differing: [Option<&Event>; 2], run: &[&Event], baseline: &[&Event]) -> Option<String> {
     let network = |e: &Event| {
         Some(format!(
             "network {} {}",
@@ -189,7 +218,7 @@ fn escaped(differing: [Option<&Event>; 2], run: &[Event], baseline: &[Event]) ->
         .flatten()
         .filter(|e| e.stream == Stream::Network && !controlled(e))
         .find_map(network);
-    let both = || run.iter().chain(baseline);
+    let both = || run.iter().chain(baseline).copied();
     from_differing
         .or_else(|| {
             both().find_map(|e| {
@@ -233,33 +262,42 @@ fn measured(mut result: DivergeResult) -> ToolResult<DivergeResult> {
     Ok(result)
 }
 
+/// A body no bigger than this gains nothing from becoming a `BlobRef`.
+const SMALL_BODY: usize = 160;
+
 /// Cuts a reply to `max_bytes`: an event body that does not fit is stored
 /// with `put_blob`, which returns its hash, and replaced by its `BlobRef`,
-/// this run's event first. Sets `bytes` to the size of the reply.
+/// the larger body first, until the reply fits. Sets `bytes` to the size of
+/// the reply. This is best effort: a reply whose bodies are already blob
+/// refs is returned as it is, even over the budget.
 pub fn fit(
     result: DivergeResult,
     max_bytes: u64,
     put_blob: &mut dyn FnMut(&[u8]) -> ToolResult<String>,
 ) -> ToolResult<DivergeResult> {
     let mut result = measured(result)?;
-    for pick in [0, 1] {
-        if result.bytes <= max_bytes {
-            break;
-        }
+    while result.bytes > max_bytes {
         let Some(first) = result.first.as_mut() else {
             break;
         };
-        let slot = if pick == 0 {
-            first.event.as_mut()
-        } else {
-            first.counterpart.as_mut()
-        };
-        let Some(event) = slot else { continue };
-        if event.body.get("blob").is_some() {
-            continue;
+        let mut bodies: Vec<(Vec<u8>, &mut Event)> = vec![];
+        for event in [first.event.as_mut(), first.counterpart.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if event.body.get("blob").is_some() {
+                continue;
+            }
+            let bytes = serde_json::to_vec(&event.body)
+                .map_err(|e| ToolError::Internal(format!("encode event body: {e}")))?;
+            if bytes.len() > SMALL_BODY {
+                bodies.push((bytes, event));
+            }
         }
-        let bytes = serde_json::to_vec(&event.body)
-            .map_err(|e| ToolError::Internal(format!("encode event body: {e}")))?;
+        // On a tie, this run's event goes first (max_by_key keeps the last).
+        let Some((bytes, event)) = bodies.into_iter().rev().max_by_key(|(b, _)| b.len()) else {
+            break;
+        };
         let hash = put_blob(&bytes)?;
         event.body = json!({"blob": hash, "media_type": "application/json"});
         result = measured(result)?;

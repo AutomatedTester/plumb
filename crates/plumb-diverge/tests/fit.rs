@@ -168,7 +168,7 @@ fn every_kind_of_reply_matches_the_schema() {
 
 fn check(result: &DivergeResult) {
     {
-        let value = serde_json::to_value(&result).unwrap();
+        let value = serde_json::to_value(result).unwrap();
         let errors = plumb_protocol::validate::errors(
             plumb_protocol::validate::Schema::Protocol,
             "DivergeResult",
