@@ -54,11 +54,19 @@ test("a run with no frame names only the run", async () => {
 test("the note says where to open the frame in the live view", () => {
   assert.equal(
     evidenceNote({ run: "r-7", frame: 4, tree: 5 }, "/tmp/plumb-e2e-x"),
-    "evidence: run r-7, frame event 4, tree event 5; open it with `plumb view` in /tmp/plumb-e2e-x at #run=r-7&event=4",
+    "evidence: run r-7, frame event 4, tree event 5; open it with `plumb view` in /tmp/plumb-e2e-x at #run=r-7&event=5",
   );
   assert.equal(evidenceNote({ run: "r-7" }), "evidence: run r-7 (no frame recorded); set PLUMB_E2E_KEEP to keep its timeline");
   assert.equal(
     evidenceNote({ run: "r-7", frame: 4 }),
     "evidence: run r-7, frame event 4; set PLUMB_E2E_KEEP to keep its timeline, then open #run=r-7&event=4",
   );
+});
+
+test("reading the evidence stops if the daemon's pages stop advancing", { timeout: 2000 }, async () => {
+  const stuck = {
+    run: "r-7",
+    timeline: async () => ({ events: [{ seq: 2, stream: "frame" }], next_seq: 0 }),
+  };
+  assert.deepEqual(await evidenceOf(stuck), { run: "r-7", frame: 2 });
 });
