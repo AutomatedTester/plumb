@@ -23,7 +23,7 @@ import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts"
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
-import { toolErrorOf } from "./outcome.ts";
+import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
 
 const target = process.env["PLUMB_E2E_DAEMON"] ?? "sim";
 const bin = process.env["PLUMB_BIN"];
@@ -35,16 +35,27 @@ const skip =
  * marks it TODO with the tool error's detail instead of failing it. */
 export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
   nodeTest(name, { skip }, async (t) => {
+    current = undefined;
     try {
       await fn(t);
     } catch (error) {
       const detail = toolErrorOf(error);
-      if (detail === undefined) throw error;
+      if (detail === undefined) {
+        // The app's failure: say where its frame and tree are.
+        const opened = openedNow();
+        const evidence = opened && (await evidenceOf(opened.session).catch(() => undefined));
+        if (evidence) t.diagnostic(evidenceNote(evidence, opened?.dir));
+        throw error;
+      }
       t.diagnostic(`tool_error: ${detail}`);
       t.todo(`tool_error: ${detail}`);
     }
   });
 }
+
+/** The session the running test opened, and its daemon's kept directory. */
+let current: { session: Session; dir: string | undefined } | undefined;
+const openedNow = () => current;
 
 /** Scratch directories of real daemons, removed when the suite ends unless
  * PLUMB_E2E_KEEP names a directory to keep them in (their recorded runs are
@@ -134,6 +145,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   return async (link = {}) => {
     const session = await Session.start(caller!);
     sessions.push(session);
+    current = { session, dir: target === "plumb" && keep ? scratch.at(-1) : undefined };
     const params = new URLSearchParams();
     if (link.run) params.set("run", link.run);
     if (link.event !== undefined) params.set("event", String(link.event));
