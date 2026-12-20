@@ -30,7 +30,7 @@ function fakeWindow() {
   const realFrames: Array<() => void> = [];
   const win = {
     Date: class extends Date {} as DateConstructor,
-    performance: { now: () => 99_999 } as { now(): number },
+    performance: { now: () => performance.now() } as { now(): number },
     Math: Object.create(Math) as Math,
     crypto: {
       getRandomValues<T extends ArrayBufferView | null>(array: T): T {
@@ -365,12 +365,14 @@ function withAnimations(list: Array<ReturnType<typeof animation>>, timelineNow: 
 
 test("an animation that started since the last look starts from 0, however late the probe sees it", () => {
   let real = 1000;
-  const old = animation({ currentTime: 400, startTime: 600, end: 10_000 });
+  // The page seeked this one, so it looks older than the document.
+  const old = animation({ currentTime: 400, startTime: -400, end: 10_000 });
   const p = withAnimations([old], () => real);
-  clockLink(p.win).reasons(); // first look: an animation older than the probe keeps its time
+  clockLink(p.win).reasons(); // a seeked animation keeps its time
   assert.equal(old.currentTime, 400);
   real = 1017;
   const fresh = animation({ currentTime: 12, startTime: 1005, end: 10_000 });
+  fresh.timeline = old.timeline;
   // The same page: look again with the new animation in it.
   (p.win as unknown as { document: { getAnimations: () => unknown[] } }).document.getAnimations = () => [old, fresh];
   clockLink(p.win).reasons();

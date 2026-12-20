@@ -58,6 +58,7 @@ var __plumbClock = (() => {
   var FRAME_MS = 1e3 / 60;
   var NESTING_LIMIT = 5;
   var CLAMP_MS = 4;
+  var IDLE_MS = 50;
   var MAX_DELAY_MS = 2 ** 31 - 1;
   var VirtualClock = class {
     #start;
@@ -72,6 +73,10 @@ var __plumbClock = (() => {
     #running = false;
     #advancing = false;
     #kicked = false;
+    /** Bumped by each timer run, so a stale nesting reset does nothing. */
+    #runs = 0;
+    /** The frame whose callbacks are running, so they can cancel each other. */
+    #runningFrame;
     constructor(nowMs, hooks) {
       this.#start = nowMs;
       this.#now = nowMs;
@@ -115,6 +120,7 @@ var __plumbClock = (() => {
       return id;
     }
     cancelFrame(id) {
+      this.#runningFrame?.delete(Number(id));
       const frame = this.#frame;
       if (!frame) return;
       frame.callbacks.delete(Number(id));
@@ -140,6 +146,11 @@ var __plumbClock = (() => {
      * animation frame due on the way, in due order, each as a task of its
      * own with the clock at its due time. Throws for a `to` before the
      * clock's position.
+     *
+     * Every advance marks the page busy with `timer` first, even one that
+     * runs nothing: moving the clock can still finish an animation, whose
+     * end events the page handles afterwards. The daemon settles on the
+     * idle that follows the mark.
      */
     async advance(to) {
       if (!(to >= this.#now)) {
@@ -147,29 +158,31 @@ var __plumbClock = (() => {
       }
       if (this.#advancing) throw new Error("the clock is already moving");
       let fired = 0;
-      let next = this.#next();
-      if (next && next.due <= to) {
-        this.#advancing = true;
-        this.#hooks.mark(TIMER);
-      }
+      this.#advancing = true;
+      this.#hooks.mark(TIMER);
       try {
+        let next = this.#next();
         while (next && next.due <= to) {
           if (next.due > this.#now) {
             this.#now = next.due;
             this.#hooks.moved();
           }
-          next.run();
+          await next.run();
           fired++;
-          await new Promise((resolve) => this.#hooks.task(resolve));
+          await this.#yield();
           next = this.#next();
         }
+        this.#now = to;
+        this.#hooks.moved();
       } finally {
         this.#advancing = false;
+        this.#hooks.changed();
       }
-      this.#now = to;
-      this.#hooks.moved();
-      if (fired > 0) this.#hooks.changed();
       return this.state(fired);
+    }
+    /** Waits a task, so the microtasks queued so far run first. */
+    #yield() {
+      return new Promise((resolve) => this.#hooks.task(resolve));
     }
     /** The earliest timer or frame, and how to run it. */
     #next() {
@@ -196,14 +209,42 @@ var __plumbClock = (() => {
       }
       this.#call(timer.nesting, timer.run);
     }
-    #runFrame(frame) {
+    /**
+     * Runs a frame's callbacks in the order they were asked for, a task
+     * apart so each one's microtasks run before the next. One cancelled by
+     * an earlier one does not run.
+     */
+    async #runFrame(frame) {
       this.#frame = void 0;
       const t = frame.index * FRAME_MS;
-      for (const cb of frame.callbacks.values()) this.#call(0, () => cb(t));
+      const callbacks = frame.callbacks;
+      this.#runningFrame = callbacks;
+      try {
+        let first = true;
+        for (const id of [...callbacks.keys()]) {
+          if (!first) await this.#yield();
+          first = false;
+          const cb = callbacks.get(id);
+          if (!cb) continue;
+          callbacks.delete(id);
+          this.#call(0, () => cb(t));
+        }
+      } finally {
+        this.#runningFrame = void 0;
+      }
     }
+    /**
+     * Runs a callback at a timer nesting level. The level holds until the
+     * next task, as a browser's does for the whole task: a timer set from a
+     * promise continuation (`await new Promise(r => setTimeout(r, 0))`) is
+     * nested too.
+     */
     #call(nesting, run) {
-      const outer = this.#nesting;
       this.#nesting = nesting;
+      const runs = ++this.#runs;
+      this.#hooks.task(() => {
+        if (this.#runs === runs) this.#nesting = 0;
+      });
       this.#running = true;
       try {
         run();
@@ -211,7 +252,6 @@ var __plumbClock = (() => {
         this.#hooks.report(e);
       } finally {
         this.#running = false;
-        this.#nesting = outer;
       }
     }
     /** Runs what is due now, one timer per task, unless an advance is. */
@@ -236,7 +276,7 @@ var __plumbClock = (() => {
     }
   };
   function clampDelay(ms, nesting) {
-    let delay = Number(ms);
+    let delay = Math.trunc(Number(ms));
     if (!(delay > 0) || delay > MAX_DELAY_MS) delay = 0;
     if (nesting > NESTING_LIMIT && delay < CLAMP_MS) delay = CLAMP_MS;
     return delay;
@@ -279,7 +319,15 @@ var __plumbClock = (() => {
         throw e;
       });
     };
-    const animations = driveAnimations(win, () => clock.now);
+    const drive = driveAnimations(win, () => clock.now);
+    const animations = () => {
+      try {
+        drive();
+      } catch (e) {
+        report(e);
+      }
+    };
+    const realNow = win.performance ? win.performance.now.bind(win.performance) : () => win.Date.now();
     const clock = new VirtualClock(config.now_ms, {
       task: task ?? messageTask(win),
       report,
@@ -307,7 +355,15 @@ var __plumbClock = (() => {
     win.clearInterval = (id) => clock.clearTimer(id);
     win.requestAnimationFrame = (cb) => clock.requestFrame(cb);
     win.cancelAnimationFrame = (id) => clock.cancelFrame(id);
-    win.requestIdleCallback = (cb) => clock.setTimer(() => cb({ didTimeout: false, timeRemaining: () => 50 }), 0, false, true);
+    win.requestIdleCallback = (cb) => clock.setTimer(
+      () => {
+        const end = realNow() + IDLE_MS;
+        cb({ didTimeout: false, timeRemaining: () => Math.max(0, end - realNow()) });
+      },
+      0,
+      false,
+      true
+    );
     win.cancelIdleCallback = (id) => clock.clearTimer(id, true);
     installRandom(win, seededRandom(config.seed));
     installEscapes(win, send);
@@ -337,6 +393,12 @@ var __plumbClock = (() => {
     }
     Object.setPrototypeOf(VirtualDate, NativeDate);
     VirtualDate.prototype = NativeDate.prototype;
+    Object.defineProperty(NativeDate.prototype, "constructor", {
+      value: VirtualDate,
+      configurable: true,
+      writable: true,
+      enumerable: false
+    });
     Object.defineProperty(VirtualDate, "name", { value: "Date" });
     Object.defineProperty(VirtualDate, "length", { value: 7 });
     Object.defineProperty(VirtualDate, "now", { value: now, configurable: true, writable: true });
@@ -346,11 +408,17 @@ var __plumbClock = (() => {
     const format = Object.getOwnPropertyDescriptor(proto, "format");
     const get = format?.get;
     if (get) {
+      const bound = /* @__PURE__ */ new WeakMap();
       Object.defineProperty(proto, "format", {
         ...format,
         get() {
-          const f = get.call(this);
-          return (d) => f(d === void 0 ? now() : d);
+          let wrapped = bound.get(this);
+          if (!wrapped) {
+            const f = get.call(this);
+            wrapped = (d) => f(d === void 0 ? now() : d);
+            bound.set(this, wrapped);
+          }
+          return wrapped;
         }
       });
     }
@@ -424,15 +492,23 @@ var __plumbClock = (() => {
   }
   function driveAnimations(win, now) {
     const driven = /* @__PURE__ */ new Map();
+    let lastLook = 0;
     return () => {
-      const all = win.document?.getAnimations?.();
-      if (!all) return;
+      const doc = win.document;
+      const all = doc?.getAnimations?.();
+      if (!doc || !all) return;
+      const timeline = doc.timeline;
+      const look = Number(timeline?.currentTime);
       for (const a of all) {
-        if (a.playState !== "running") continue;
-        const c0 = Number(a.currentTime ?? 0) || 0;
+        if (a.playState !== "running" || a.timeline !== timeline || driven.has(a)) continue;
+        const current = a.currentTime;
+        if (typeof current !== "number") continue;
+        const started = a.startTime;
+        const c0 = typeof started === "number" && started >= lastLook ? 0 : current;
         a.pause();
         driven.set(a, { t0: now(), c0 });
       }
+      if (Number.isFinite(look)) lastLook = look;
       for (const [a, { t0, c0 }] of driven) {
         if (a.playState !== "paused") {
           driven.delete(a);

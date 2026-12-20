@@ -244,7 +244,8 @@ async fn a_css_animation_moves_only_with_the_clock() {
     )
     .await;
     let half = width(call(&browser, json!({"type": "width"})).await);
-    assert!((45.0..=55.0).contains(&half), "width {half}");
+    // It starts from 0 at the clock's position, however late the probe saw it.
+    assert!((49.5..=50.5).contains(&half), "width {half}");
     call(
         &browser,
         json!({"type": "clock.advance", "to_ms": START_MS + 10_000}),

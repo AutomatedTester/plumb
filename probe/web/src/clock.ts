@@ -57,6 +57,8 @@ export const FRAME_MS = 1000 / 60;
 /** Timers nested deeper than this are clamped to CLAMP_MS, as in HTML. */
 const NESTING_LIMIT = 5;
 const CLAMP_MS = 4;
+/** How long an idle callback may run, in real time, as in browsers. */
+const IDLE_MS = 50;
 /** Browsers run a timer with a longer delay than this at once. */
 const MAX_DELAY_MS = 2 ** 31 - 1;
 
@@ -71,6 +73,8 @@ interface IdleDeadlineLike {
 interface ClockAnimation {
   readonly playState: string;
   currentTime: unknown;
+  readonly startTime: unknown;
+  readonly timeline: unknown;
   readonly playbackRate: number;
   readonly effect: { getComputedTiming?: () => { endTime?: unknown } } | null;
   pause(): void;
@@ -98,7 +102,7 @@ export interface ClockWindow {
   MessageChannel?: typeof MessageChannel;
   Intl?: typeof Intl;
   navigator?: { serviceWorker?: { register?: (...args: unknown[]) => unknown } };
-  document?: { getAnimations?: () => ClockAnimation[] };
+  document?: { getAnimations?: () => ClockAnimation[]; timeline?: { currentTime: unknown } };
   Worker?: unknown;
   SharedWorker?: unknown;
 }
@@ -153,6 +157,10 @@ export class VirtualClock {
   #running = false;
   #advancing = false;
   #kicked = false;
+  /** Bumped by each timer run, so a stale nesting reset does nothing. */
+  #runs = 0;
+  /** The frame whose callbacks are running, so they can cancel each other. */
+  #runningFrame: Map<number, (t: number) => void> | undefined;
 
   constructor(nowMs: number, hooks: ClockHooks) {
     this.#start = nowMs;
@@ -203,6 +211,7 @@ export class VirtualClock {
   }
 
   cancelFrame(id: unknown): void {
+    this.#runningFrame?.delete(Number(id));
     const frame = this.#frame;
     if (!frame) return;
     frame.callbacks.delete(Number(id));
@@ -231,6 +240,11 @@ export class VirtualClock {
    * animation frame due on the way, in due order, each as a task of its
    * own with the clock at its due time. Throws for a `to` before the
    * clock's position.
+   *
+   * Every advance marks the page busy with `timer` first, even one that
+   * runs nothing: moving the clock can still finish an animation, whose
+   * end events the page handles afterwards. The daemon settles on the
+   * idle that follows the mark.
    */
   async advance(to: number): Promise<ProbeClockState> {
     if (!(to >= this.#now)) {
@@ -238,33 +252,36 @@ export class VirtualClock {
     }
     if (this.#advancing) throw new Error("the clock is already moving");
     let fired = 0;
-    let next = this.#next();
-    if (next && next.due <= to) {
-      this.#advancing = true;
-      this.#hooks.mark(TIMER);
-    }
+    this.#advancing = true;
+    this.#hooks.mark(TIMER);
     try {
+      let next = this.#next();
       while (next && next.due <= to) {
         if (next.due > this.#now) {
           this.#now = next.due;
           this.#hooks.moved();
         }
-        next.run();
+        await next.run();
         fired++;
-        await new Promise<void>((resolve) => this.#hooks.task(resolve));
+        await this.#yield();
         next = this.#next();
       }
+      this.#now = to;
+      this.#hooks.moved();
     } finally {
       this.#advancing = false;
+      this.#hooks.changed();
     }
-    this.#now = to;
-    this.#hooks.moved();
-    if (fired > 0) this.#hooks.changed();
     return this.state(fired);
   }
 
+  /** Waits a task, so the microtasks queued so far run first. */
+  #yield(): Promise<void> {
+    return new Promise<void>((resolve) => this.#hooks.task(resolve));
+  }
+
   /** The earliest timer or frame, and how to run it. */
-  #next(): { due: number; run: () => void } | undefined {
+  #next(): { due: number; run: () => void | Promise<void> } | undefined {
     let first: Timer | undefined;
     for (const t of this.#timers.values()) {
       if (!first || t.due < first.due || (t.due === first.due && t.seq < first.seq)) first = t;
@@ -290,15 +307,43 @@ export class VirtualClock {
     this.#call(timer.nesting, timer.run);
   }
 
-  #runFrame(frame: Frame): void {
+  /**
+   * Runs a frame's callbacks in the order they were asked for, a task
+   * apart so each one's microtasks run before the next. One cancelled by
+   * an earlier one does not run.
+   */
+  async #runFrame(frame: Frame): Promise<void> {
     this.#frame = undefined;
     const t = frame.index * FRAME_MS;
-    for (const cb of frame.callbacks.values()) this.#call(0, () => cb(t));
+    const callbacks = frame.callbacks;
+    this.#runningFrame = callbacks;
+    try {
+      let first = true;
+      for (const id of [...callbacks.keys()]) {
+        if (!first) await this.#yield();
+        first = false;
+        const cb = callbacks.get(id);
+        if (!cb) continue;
+        callbacks.delete(id);
+        this.#call(0, () => cb(t));
+      }
+    } finally {
+      this.#runningFrame = undefined;
+    }
   }
 
+  /**
+   * Runs a callback at a timer nesting level. The level holds until the
+   * next task, as a browser's does for the whole task: a timer set from a
+   * promise continuation (`await new Promise(r => setTimeout(r, 0))`) is
+   * nested too.
+   */
   #call(nesting: number, run: () => void): void {
-    const outer = this.#nesting;
     this.#nesting = nesting;
+    const runs = ++this.#runs;
+    this.#hooks.task(() => {
+      if (this.#runs === runs) this.#nesting = 0;
+    });
     this.#running = true;
     try {
       run();
@@ -306,7 +351,6 @@ export class VirtualClock {
       this.#hooks.report(e);
     } finally {
       this.#running = false;
-      this.#nesting = outer;
     }
   }
 
@@ -334,7 +378,7 @@ export class VirtualClock {
 
 /** A timer's delay, clamped as HTML clamps nested timers. */
 function clampDelay(ms: unknown, nesting: number): number {
-  let delay = Number(ms);
+  let delay = Math.trunc(Number(ms));
   if (!(delay > 0) || delay > MAX_DELAY_MS) delay = 0;
   if (nesting > NESTING_LIMIT && delay < CLAMP_MS) delay = CLAMP_MS;
   return delay;
@@ -394,7 +438,17 @@ export function installClockOn(
       throw e;
     });
   };
-  const animations = driveAnimations(win, () => clock.now);
+  const drive = driveAnimations(win, () => clock.now);
+  // A page's animations must never break settling or the clock.
+  const animations = () => {
+    try {
+      drive();
+    } catch (e) {
+      report(e);
+    }
+  };
+  // The window's own time, for how long an idle callback has run.
+  const realNow = win.performance ? win.performance.now.bind(win.performance) : () => win.Date.now();
   const clock: VirtualClock = new VirtualClock(config.now_ms, {
     task: task ?? messageTask(win),
     report,
@@ -428,7 +482,15 @@ export function installClockOn(
   win.requestAnimationFrame = (cb) => clock.requestFrame(cb);
   win.cancelAnimationFrame = (id) => clock.cancelFrame(id);
   win.requestIdleCallback = (cb) =>
-    clock.setTimer(() => cb({ didTimeout: false, timeRemaining: () => 50 }), 0, false, true);
+    clock.setTimer(
+      () => {
+        const end = realNow() + IDLE_MS;
+        cb({ didTimeout: false, timeRemaining: () => Math.max(0, end - realNow()) });
+      },
+      0,
+      false,
+      true,
+    );
   win.cancelIdleCallback = (id) => clock.clearTimer(id, true);
 
   installRandom(win, seededRandom(config.seed));
@@ -466,6 +528,12 @@ function installDate(win: ClockWindow, now: () => number): void {
   }
   Object.setPrototypeOf(VirtualDate, NativeDate);
   VirtualDate.prototype = NativeDate.prototype;
+  Object.defineProperty(NativeDate.prototype, "constructor", {
+    value: VirtualDate,
+    configurable: true,
+    writable: true,
+    enumerable: false,
+  });
   Object.defineProperty(VirtualDate, "name", { value: "Date" });
   Object.defineProperty(VirtualDate, "length", { value: 7 });
   Object.defineProperty(VirtualDate, "now", { value: now, configurable: true, writable: true });
@@ -477,11 +545,18 @@ function installDate(win: ClockWindow, now: () => number): void {
   const format = Object.getOwnPropertyDescriptor(proto, "format");
   const get = format?.get;
   if (get) {
+    // The same function on every read, as the browser's.
+    const bound = new WeakMap<object, (d?: Date | number) => string>();
     Object.defineProperty(proto, "format", {
       ...format,
       get(this: Intl.DateTimeFormat) {
-        const f = get.call(this) as (d?: Date | number) => string;
-        return (d?: Date | number) => f(d === undefined ? now() : d);
+        let wrapped = bound.get(this);
+        if (!wrapped) {
+          const f = get.call(this) as (d?: Date | number) => string;
+          wrapped = (d?: Date | number) => f(d === undefined ? now() : d);
+          bound.set(this, wrapped);
+        }
+        return wrapped;
       },
     });
   }
@@ -560,21 +635,34 @@ function installEscapes(win: ClockWindow, send: (m: ClockMessage) => void): void
 }
 
 /**
- * Pauses each running animation the page has, then moves the ones it
- * paused with the clock. Returns the function that does both; the clock
- * calls it whenever it moves and the idle probe on every look.
+ * Pauses each running animation the page has on the document's timeline,
+ * then moves the ones it paused with the clock. Returns the function that
+ * does both; the clock calls it whenever it moves and the idle probe on
+ * every look. Virtual time does not move between looks, so an animation
+ * that started since the last look started at the clock's position: it
+ * starts from 0, whatever real time passed before the probe saw it. One
+ * that seems older (the page seeked it) keeps its time. Scroll-driven
+ * animations, on other timelines, are left alone.
  */
 function driveAnimations(win: ClockWindow, now: () => number): () => void {
   const driven = new Map<ClockAnimation, { t0: number; c0: number }>();
+  let lastLook = 0;
   return () => {
-    const all = win.document?.getAnimations?.();
-    if (!all) return;
+    const doc = win.document;
+    const all = doc?.getAnimations?.();
+    if (!doc || !all) return;
+    const timeline = doc.timeline;
+    const look = Number(timeline?.currentTime);
     for (const a of all) {
-      if (a.playState !== "running") continue;
-      const c0 = Number(a.currentTime ?? 0) || 0;
+      if (a.playState !== "running" || a.timeline !== timeline || driven.has(a)) continue;
+      const current = a.currentTime;
+      if (typeof current !== "number") continue;
+      const started = a.startTime;
+      const c0 = typeof started === "number" && started >= lastLook ? 0 : current;
       a.pause();
       driven.set(a, { t0: now(), c0 });
     }
+    if (Number.isFinite(look)) lastLook = look;
     for (const [a, { t0, c0 }] of driven) {
       if (a.playState !== "paused") {
         driven.delete(a);
