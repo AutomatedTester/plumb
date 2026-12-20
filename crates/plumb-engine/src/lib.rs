@@ -9,6 +9,7 @@
 //! recorded, so a run's evidence outlives it.
 
 mod browser;
+pub mod view;
 
 pub use browser::{idle_preload_script, IDLE_PROBE};
 
