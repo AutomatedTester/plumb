@@ -102,7 +102,16 @@ impl Drop for BidiClient {
 
 /// A filtered, unbounded copy of the event stream: see
 /// [`BidiClient::events_where`].
-type Tap = (fn(&BidiEvent) -> bool, mpsc::UnboundedSender<BidiEvent>);
+type Tap = (Keep, mpsc::UnboundedSender<BidiEvent>);
+
+/// Which events a tap keeps.
+struct Keep(Box<dyn Fn(&BidiEvent) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Keep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keep(..)")
+    }
+}
 
 /// Forgets a command's entry if its caller stops waiting for the reply.
 struct Forget<'a> {
@@ -224,12 +233,16 @@ impl BidiClient {
     /// after sending it, so a command's reply is a barrier: everything sent
     /// before it is already in the queue. The queue ends when the
     /// connection closes.
-    pub fn events_where(&self, keep: fn(&BidiEvent) -> bool) -> mpsc::UnboundedReceiver<BidiEvent> {
+    /// Dropping the receiver removes the queue.
+    pub fn events_where(
+        &self,
+        keep: impl Fn(&BidiEvent) -> bool + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<BidiEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.taps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((keep, tx));
+            .push((Keep(Box::new(keep)), tx));
         rx
     }
 }
@@ -258,7 +271,7 @@ fn dispatch(
         };
         taps.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(keep, tx)| !keep(&event) || tx.send(event.clone()).is_ok());
+            .retain(|(keep, tx)| !(keep.0)(&event) || tx.send(event.clone()).is_ok());
         let _ = events.send(event);
         return;
     }

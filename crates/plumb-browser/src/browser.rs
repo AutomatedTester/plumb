@@ -432,7 +432,8 @@ impl Browser {
     pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
         let server = start_bidi_server(options).await?;
         let bidi = BidiClient::connect(&server.url).await?;
-        let probe = Mutex::new(bidi.events_where(is_probe_message));
+        let probe =
+            Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -511,19 +512,62 @@ impl Browser {
 /// A tab in a BiDi user context of its own: cookies, storage and cache
 /// that no other tab sees. One per test isolates tests that share a
 /// browser, so they can run side by side. [`Tab::close`] removes the user
-/// context; dropping the tab without closing it removes it too, in the
-/// background.
+/// context, which closes the tab; dropping the tab without closing it
+/// removes it too, in the background.
 #[derive(Debug)]
 pub struct Tab {
     browser: Arc<Browser>,
     user_context: String,
     context: String,
+    probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    closed: bool,
 }
 
 impl Browser {
-    /// Opens a tab in a new user context.
+    /// Opens a tab in a new user context, listening to its probe.
     pub async fn isolated(self: &Arc<Self>) -> ToolResult<Tab> {
-        Err(internal("not yet"))
+        let created = self
+            .bidi
+            .command("browser.createUserContext", json!({}))
+            .await?;
+        let user_context = created["userContext"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "createUserContext named no user context: {created}"
+                ))
+            })?
+            .to_owned();
+        // From here on, dropping the tab removes the user context.
+        let owned = user_context.clone();
+        let mut tab = Tab {
+            browser: Arc::clone(self),
+            probe: Mutex::new(
+                self.bidi
+                    .events_where(move |e| is_probe_message_from(e, &owned)),
+            ),
+            user_context,
+            context: String::new(),
+            closed: false,
+        };
+        let opened = self
+            .bidi
+            .command(
+                "browsingContext.create",
+                json!({"type": "tab", "userContext": tab.user_context}),
+            )
+            .await?;
+        tab.context = opened["context"]
+            .as_str()
+            .ok_or_else(|| internal(format!("browsingContext.create named no context: {opened}")))?
+            .to_owned();
+        self.bidi
+            .command(
+                "session.subscribe",
+                json!({"events": ["script.message"], "contexts": [tab.context]}),
+            )
+            .await?;
+        Ok(tab)
     }
 }
 
@@ -531,6 +575,11 @@ impl Tab {
     /// The BiDi connection, shared with the browser.
     pub fn bidi(&self) -> &BidiClient {
         self.browser.bidi()
+    }
+
+    /// The browser this tab is in.
+    pub fn browser(&self) -> &Arc<Browser> {
+        &self.browser
     }
 
     /// The user context this tab owns.
@@ -543,37 +592,64 @@ impl Tab {
         &self.context
     }
 
-    /// Closes the tab and removes its user context.
-    pub async fn close(self) -> ToolResult<()> {
-        Err(internal("not yet"))
+    /// Removes the tab's user context, which closes the tab and discards
+    /// its cookies and storage.
+    pub async fn close(mut self) -> ToolResult<()> {
+        self.closed = true;
+        self.bidi()
+            .command(
+                "browser.removeUserContext",
+                json!({"userContext": self.user_context}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn driving(&self) -> Driving<'_> {
+        Driving {
+            bidi: self.browser.bidi(),
+            context: &self.context,
+            probe: &self.probe,
+        }
     }
 }
 
-#[async_trait]
-impl BrowserSession for Tab {
-    async fn navigate(&self, _: &str) -> ToolResult<()> {
-        Err(internal("not yet"))
-    }
-    async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
-        Err(internal("not yet"))
-    }
-    async fn probe_call(&self, _: Value) -> ToolResult<Value> {
-        Err(internal("not yet"))
-    }
-    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
-        Err(internal("not yet"))
-    }
-    async fn perform_input(&self, _: Value) -> ToolResult<()> {
-        Err(internal("not yet"))
-    }
-    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
-        Err(internal("not yet"))
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let browser = Arc::clone(&self.browser);
+        let user_context = std::mem::take(&mut self.user_context);
+        runtime.spawn(async move {
+            let _ = browser
+                .bidi
+                .command(
+                    "browser.removeUserContext",
+                    json!({"userContext": user_context}),
+                )
+                .await;
+        });
     }
 }
 
-/// Whether an event is a message from the probe.
-fn is_probe_message(event: &BidiEvent) -> bool {
-    event.method == "script.message" && event.params["channel"] == PROBE_CHANNEL
+/// The user context every browser starts with, which the browser's own
+/// session drives.
+const DEFAULT_USER_CONTEXT: &str = "default";
+
+/// Whether an event is a message from the probe in a page of
+/// `user_context`. A browser that does not name the source's user context
+/// is taken to mean the default one.
+fn is_probe_message_from(event: &BidiEvent, user_context: &str) -> bool {
+    event.method == "script.message"
+        && event.params["channel"] == PROBE_CHANNEL
+        && event.params["source"]["userContext"]
+            .as_str()
+            .unwrap_or(DEFAULT_USER_CONTEXT)
+            == user_context
 }
 
 /// How long a driver or browser may take to say it is listening.
@@ -763,8 +839,15 @@ async fn try_start_driver(browser: BrowserKind, binary: &Path) -> ToolResult<(Ch
     Ok((driver, port))
 }
 
-#[async_trait]
-impl BrowserSession for Browser {
+/// What a session drives: a top-level browsing context over a connection,
+/// and the queue of its probe's messages.
+struct Driving<'a> {
+    bidi: &'a BidiClient,
+    context: &'a str,
+    probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+}
+
+impl Driving<'_> {
     /// Waits until the new document is interactive (DOMContentLoaded).
     /// Settling beyond that is the probe's job.
     async fn navigate(&self, url: &str) -> ToolResult<()> {
@@ -859,6 +942,50 @@ impl BrowserSession for Browser {
         base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| internal(format!("screenshot is not base64: {e}")))
+    }
+}
+
+/// Implements [`BrowserSession`] by handing each call to [`Driving`].
+macro_rules! drive_session {
+    ($t:ty) => {
+        #[async_trait]
+        impl BrowserSession for $t {
+            /// Waits until the new document is interactive
+            /// (DOMContentLoaded). Settling beyond that is the probe's job.
+            async fn navigate(&self, url: &str) -> ToolResult<()> {
+                self.driving().navigate(url).await
+            }
+            async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+                self.driving().add_preload_script(source).await
+            }
+            async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+                self.driving().probe_call(command).await
+            }
+            /// Cancel-safe: an unread message stays queued if the caller
+            /// gives up.
+            async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+                self.driving().next_probe_message().await
+            }
+            async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+                self.driving().perform_input(actions).await
+            }
+            async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+                self.driving().capture_frame().await
+            }
+        }
+    };
+}
+
+drive_session!(Browser);
+drive_session!(Tab);
+
+impl Browser {
+    fn driving(&self) -> Driving<'_> {
+        Driving {
+            bidi: &self.bidi,
+            context: &self.context,
+            probe: &self.probe,
+        }
     }
 }
 
