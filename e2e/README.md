@@ -8,11 +8,13 @@ Plumb climbs its own adoption ladder on its live view:
 | 2: Probe | `suite/` | The same behaviour through `@plumb/client`, by role and name only, with no sleeps, waits, retries or polling. |
 | 5: Impact graph | W6 | Change-aware reruns of both. |
 
-Rungs 3 (network tapes) and 4 (clock and data) come in phase 2.
+Rungs 3 (network tapes) and 4 (clock and data) come in phase 2. The live
+view already shows a controlled world: `suite/world.e2e.ts` checks it on the
+`runs-gated` fixture run.
 
 ```
 rung1/*.rung1.ts   rung 1: a stock WebdriverIO BiDi suite of the live view
-suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log
+suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log, the world (what answered each request, the clock)
 src/liveview.ts    the live view described by meaning (roles and names)
 src/harness.ts     starts the daemon the suite talks to; one session per test
 src/sim.ts         a simulated daemon over testdata/timelines (until W8)

@@ -60,6 +60,12 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 # [world.snapshots.two-runs-one-failed]
 # setup = "e2e/snapshots/runs.ts#twoRunsOneFailed"
 #
+# The build graph hashes each snapshot's setup module and what it imports,
+# each fixture file and the table itself. A target whose tests run in the
+# world says so with `world = true` in its [build.targets."…"] entry above
+# (such as npm:@plumb/e2e's), and then reruns when any of those it can use
+# changes.
+#
 # [[world.overrides]]
 # tests = "npm:@plumb/e2e::network log*"
 # device = { viewport = { width = 390, height = 844 } }
