@@ -4,11 +4,24 @@
 //! taped one by shape, not by value: the status, the content type, and for
 //! JSON the keys and the type at each path. Values are expected to change.
 
-use plumb_protocol::world::{BodyEncoding, HeaderValue, Tape, TapeResponse};
+use std::sync::Arc;
+
+use plumb_protocol::{
+    tool::{ToolError, ToolResult},
+    world::{
+        BodyEncoding, Fixture, FixtureResponse, HeaderValue, RequestMatch, Tape, TapeRequest,
+        TapeResponse, World,
+    },
+};
+
+use crate::{
+    gate::Mode,
+    network::{HasBidi, Interceptor, Options},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// One way a live response's shape differs from its tape's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +335,171 @@ pub fn check(
             })
         })
         .collect()
+}
+
+/// Sends each of a tape's requests to the real source through the
+/// browser, in `context`, and reports the entries whose responses drifted.
+pub async fn replay<B: HasBidi>(
+    owner: Arc<B>,
+    context: &str,
+    tape: &Tape,
+) -> ToolResult<Vec<Drifted>> {
+    let mut live = Vec::with_capacity(tape.entries.len());
+    for entry in &tape.entries {
+        live.push(replay_one(owner.clone(), context, &entry.request).await?);
+    }
+    let mut live = live.into_iter();
+    Ok(check(tape, |_| live.next().expect("one answer per entry")))
+}
+
+/// The path of the empty page replay opens on each source's origin, so
+/// its requests are same-origin. A fixture answers it: the source never
+/// sees it.
+const REPLAY_PAGE: &str = "/__plumb_replay__";
+
+/// The origin of an absolute URL as the browser writes it: lower-case
+/// scheme and host, no user info, and no port when it is the scheme's
+/// default.
+fn origin(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let (host, port) = crate::host::host_and_port(url)?;
+    let default = match scheme.as_str() {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    };
+    Some(match port {
+        Some(p) if Some(p) != default => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    })
+}
+
+/// How long one replayed request may take, body included.
+const REPLAY_TIMEOUT_MS: u64 = 30_000;
+
+/// Sends one taped request from a page on its own origin, with the gate
+/// in record mode to read the response.
+async fn replay_one<B: HasBidi>(
+    owner: Arc<B>,
+    context: &str,
+    request: &TapeRequest,
+) -> ToolResult<Result<TapeResponse, String>> {
+    let method = request.method.to_ascii_uppercase();
+    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Ok(Err(format!(
+            "a page cannot send {method}, so it is not replayed"
+        )));
+    }
+    let Some(origin) = origin(&request.url) else {
+        return Ok(Err(format!(
+            "{} has no origin to replay it from",
+            request.url
+        )));
+    };
+    let page = format!("{origin}{REPLAY_PAGE}");
+    let world = World {
+        fixtures: Some(std::collections::BTreeMap::from([(
+            "replay-page".to_owned(),
+            Fixture {
+                matches: RequestMatch {
+                    method: Some("GET".into()),
+                    url: page.clone(),
+                },
+                response: FixtureResponse {
+                    headers: Some(std::collections::BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "text/html".to_owned(),
+                    )])),
+                    body: Some("<!doctype html><title>replay</title>".into()),
+                    ..Default::default()
+                },
+            },
+        )])),
+        ..Default::default()
+    };
+    let options = Options {
+        world,
+        mode: Mode::Record,
+        tape: None,
+        tape_path: None,
+        root: std::path::PathBuf::from("."),
+        contexts: Some(vec![context.to_owned()]),
+    };
+    let gate = Interceptor::start(owner.clone(), options).await?;
+    let opened = owner
+        .bidi()
+        .command(
+            "browsingContext.navigate",
+            json!({"context": context, "url": page, "wait": "interactive"}),
+        )
+        .await;
+    if let Err(e) = opened {
+        gate.stop().await;
+        return Err(e.into());
+    }
+    let base64 = request.encoding == Some(BodyEncoding::Base64);
+    // The taped headers that shape the answer, such as content-type.
+    let headers: serde_json::Map<String, Value> = request
+        .headers
+        .iter()
+        .flatten()
+        .map(|(name, value)| {
+            let value = match value {
+                HeaderValue::One(v) => v.clone(),
+                HeaderValue::Many(vs) => vs.join(", "),
+            };
+            (name.clone(), Value::from(value))
+        })
+        .collect();
+    // GET and HEAD carry no body in a browser.
+    let body = match method.as_str() {
+        "GET" | "HEAD" => Value::Null,
+        _ => request.body.as_deref().map_or(Value::Null, Value::from),
+    };
+    let expression = format!(
+        "(async () => {{ \
+           const init = {{method: {method}, headers: {headers}, credentials: 'omit', \
+                          cache: 'no-store', redirect: 'follow', \
+                          signal: AbortSignal.timeout({REPLAY_TIMEOUT_MS})}}; \
+           const body = {body}; \
+           if (body !== null) init.body = {base64} \
+             ? Uint8Array.from(atob(body), c => c.charCodeAt(0)) : body; \
+           try {{ const r = await fetch({url}, init); await r.arrayBuffer(); return ''; }} \
+           catch (e) {{ return String(e); }} \
+         }})()",
+        method = Value::from(method.as_str()),
+        headers = Value::Object(headers),
+        url = Value::from(request.url.as_str()),
+    );
+    let fetched = owner
+        .bidi()
+        .command(
+            "script.evaluate",
+            json!({
+                "expression": expression,
+                "target": {"context": context},
+                "awaitPromise": true,
+            }),
+        )
+        .await;
+    let report = gate.stop().await;
+    let fetched = fetched?;
+    if let Some(e) = report.tool_errors.first() {
+        return Err(ToolError::Internal(e.clone()));
+    }
+    // The gate saw this one fetch (the page is a fixture's, and never
+    // taped), so its first recorded exchange is the request's first hop,
+    // whatever form the tape wrote the URL in.
+    let found = report.recorded.into_iter().next();
+    Ok(match found {
+        Some(entry) => Ok(entry.response),
+        None => Err(fetched["result"]["value"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .unwrap_or("no response")
+            .to_owned()),
+    })
 }
 
 #[cfg(test)]

@@ -1,0 +1,51 @@
+# The nightly tape drift job (spec/world.md, "Tapes"). Tests replay their
+# tapes instead of reaching real services; this job is the one place that
+# reaches them. It replays every tape's requests against the real source,
+# in Chrome over BiDi, and fails when a response's shape (status, content
+# type, JSON keys and types) no longer matches its tape. Values may change;
+# shapes may not. Re-record the tape with the test change that needs it.
+# Every taped request is sent for real, POSTs and DELETEs included, so
+# tapes should only reach sources where that is safe (test or staging
+# services, or read-only endpoints).
+name: Tape drift
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # nightly, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tape-drift
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  drift:
+    name: Tapes still match their sources (plumb tapes check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Chrome and a matching chromedriver
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+          install-chromedriver: true
+      - name: Build plumb
+        run: cargo build --release -p plumb
+      - name: Replay every tape against its real source
+        run: ./target/release/plumb tapes check
+        env:
+          PLUMB_BROWSER: chrome
+          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          PLUMB_CHROME_ARGS: --no-sandbox
