@@ -1564,6 +1564,62 @@ var __plumbTree = (() => {
   var snapshot_default = accessibilitySnapshot;
 
   // src/tree.ts
+  var TEXTLIKE_INPUTS = /* @__PURE__ */ new Set(["date", "datetime-local", "month", "week", "time", "color"]);
+  function departure(el, role, kind) {
+    const t = tag(el);
+    if (isEditableRoot(el) && role === "textbox") {
+      return "Plumb reports an editable region as a textbox; the browser calls it generic";
+    }
+    if (t === "input" && TEXTLIKE_INPUTS.has(el.type)) {
+      return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+    }
+    if (isFileInput(el)) return "the browser names a file input itself";
+    if (t === "summary") return "the browser gives a summary its own disclosure role";
+    if (kind === "name" && role === "row") return "the browser does not name rows from their content";
+    const modal = el.ownerDocument.querySelector(":modal");
+    if (modal && !contains(modal, el)) {
+      return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+    }
+    const select = el.closest("select");
+    if (t === "option" && select && !select.multiple && select.size <= 1) {
+      return "the browser keeps a closed select's options out of its tree";
+    }
+    return null;
+  }
+  function browserOnly(el) {
+    for (let n = el; n; n = flatParent(n)) {
+      if (!isElement2(n)) continue;
+      if (n.getAttribute("aria-hidden") === "true") {
+        return "the browser's accessibility locator still matches aria-hidden content";
+      }
+      if (n === el) continue;
+      if (tag(n) === "input" && TEXTLIKE_INPUTS.has(n.type)) {
+        return "the browser lists the parts of a date, time or colour input's own controls";
+      }
+      const role = n.getAttribute("role");
+      if (role ? PRESENTATIONAL_CHILDREN.has(role) : tag(n) === "button") {
+        return "ARIA makes a button's or image's children presentational; the browser still lists them";
+      }
+    }
+    return null;
+  }
+  var PRESENTATIONAL_CHILDREN = /* @__PURE__ */ new Set([
+    "button",
+    "checkbox",
+    "img",
+    "image",
+    "meter",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "progressbar",
+    "radio",
+    "scrollbar",
+    "separator",
+    "slider",
+    "switch",
+    "tab"
+  ]);
   var STATE_ORDER = [
     "hidden",
     "disabled",
@@ -1947,6 +2003,7 @@ var __plumbTree = (() => {
     const observer = new win.MutationObserver(schedule);
     const options = { subtree: true, childList: true, attributes: true, characterData: true };
     let emitted = /* @__PURE__ */ new Map();
+    let byId = /* @__PURE__ */ new Map();
     let version = 1;
     let current = build();
     let pending;
@@ -1954,6 +2011,7 @@ var __plumbTree = (() => {
       const b = new Builder(doc, ids, counter);
       const root = b.build();
       emitted = b.emitted;
+      byId = new Map([...emitted].map(([n, id]) => [id, n]));
       for (const sr of b.shadowRoots) {
         if (!observed.has(sr)) {
           observed.add(sr);
@@ -1999,6 +2057,17 @@ var __plumbTree = (() => {
     win.addEventListener("resize", schedule);
     doc.fonts?.addEventListener("loadingdone", schedule);
     return {
+      identify(elements) {
+        return elements.map((el) => ({
+          id: emitted.get(el) ?? null,
+          label: collapse(el.getAttribute("aria-label") ?? el.textContent ?? "").slice(0, 80),
+          explained: emitted.has(el) ? null : browserOnly(el)
+        }));
+      },
+      explain(id, role, kind) {
+        const n = byId.get(id);
+        return n && isElement2(n) ? departure(n, role, kind) : null;
+      },
       snapshot() {
         flush();
         return { version, root: structuredClone(current) };

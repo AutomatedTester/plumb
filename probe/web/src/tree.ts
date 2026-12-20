@@ -11,9 +11,12 @@
 // and the actions a user can take, in the vocabulary documented in
 // crates/plumb-semantic, plus change notifications as versioned diffs.
 //
-// Two deliberate departures from the snapshot, matching what Chromium's own
-// tree exposes: an editable root (contenteditable) is a textbox, and a file
-// input is a button.
+// Deliberate departures from the snapshot: an editable root (contenteditable)
+// is a textbox, a file input is a button, and date, time and colour inputs
+// are textboxes. Chromium's own tree differs on the first and last (it calls
+// an editable root generic and gives date inputs their own roles); the
+// cross-check (crates/plumb-semantic, web::cross_check) explains each
+// difference through `explain` and `identify` below.
 //
 // src/tree.ts and the atoms are bundled into generated/tree.js (npm run
 // bundle -w probe/web), which the daemon injects over WebDriver BiDi.
@@ -63,11 +66,80 @@ export interface TreeDiff {
 
 export type ProbeMessage = { type: "tree.diff"; diff: TreeDiff };
 
+/** What the cross-check learns about an element the browser reports. */
+export interface Identified {
+  /** The probe's node id for the element, or null when it has none. */
+  id: string | null;
+  /** A short label for messages: aria-label or text content. */
+  label: string;
+  /** Why the probe is known to leave the element out, if it does. */
+  explained: string | null;
+}
+
 export interface TreeProbe {
   snapshot(): { version: number; root: TreeNode };
   hitTest(x: number, y: number): string | null;
+  /** The probe's ids for elements the browser's accessibility locator found. */
+  identify(elements: Element[]): Identified[];
+  /**
+   * Why the probe's node is known to differ from the browser's tree:
+   * `kind` "role" when the browser lacks it under its role, "name" when the
+   * browser names it differently. Null when there is no known reason.
+   */
+  explain(id: string, role: string, kind: "role" | "name"): string | null;
   stop(): void;
 }
+
+/** Input types Plumb reports as textboxes although ARIA gives them no role. */
+const TEXTLIKE_INPUTS = new Set(["date", "datetime-local", "month", "week", "time", "color"]);
+
+/** Known reasons the probe's node differs from the browser's own tree. */
+function departure(el: Element, role: string, kind: "role" | "name"): string | null {
+  const t = tag(el);
+  if (isEditableRoot(el) && role === "textbox") {
+    return "Plumb reports an editable region as a textbox; the browser calls it generic";
+  }
+  if (t === "input" && TEXTLIKE_INPUTS.has((el as HTMLInputElement).type)) {
+    return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+  }
+  if (isFileInput(el)) return "the browser names a file input itself";
+  if (t === "summary") return "the browser gives a summary its own disclosure role";
+  if (kind === "name" && role === "row") return "the browser does not name rows from their content";
+  const modal = el.ownerDocument.querySelector(":modal");
+  if (modal && !contains(modal, el)) {
+    return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+  }
+  const select = el.closest("select");
+  if (t === "option" && select && !(select as HTMLSelectElement).multiple && (select as HTMLSelectElement).size <= 1) {
+    return "the browser keeps a closed select's options out of its tree";
+  }
+  return null;
+}
+
+/** Known reasons the browser has a node the probe leaves out. */
+function browserOnly(el: Element): string | null {
+  for (let n: Node | null = el; n; n = flatParent(n)) {
+    if (!isElement(n)) continue;
+    if (n.getAttribute("aria-hidden") === "true") {
+      return "the browser's accessibility locator still matches aria-hidden content";
+    }
+    if (n === el) continue;
+    if (tag(n) === "input" && TEXTLIKE_INPUTS.has((n as HTMLInputElement).type)) {
+      return "the browser lists the parts of a date, time or colour input's own controls";
+    }
+    const role = n.getAttribute("role");
+    if (role ? PRESENTATIONAL_CHILDREN.has(role) : tag(n) === "button") {
+      return "ARIA makes a button's or image's children presentational; the browser still lists them";
+    }
+  }
+  return null;
+}
+
+/** Roles whose children ARIA makes presentational (WAI-ARIA 1.2). */
+const PRESENTATIONAL_CHILDREN = new Set([
+  "button", "checkbox", "img", "image", "meter", "menuitemcheckbox", "menuitemradio",
+  "option", "progressbar", "radio", "scrollbar", "separator", "slider", "switch", "tab",
+]);
 
 const STATE_ORDER = [
   "hidden",
@@ -384,8 +456,8 @@ class Builder {
         value = collapse((el as HTMLElement).innerText);
         leaf = true;
       } else if (tag(el) === "input") {
-        // Date, time and colour inputs have no ARIA role; Chromium's own
-        // tree, and Plumb, treat them as text fields.
+        // Date, time and colour inputs have no ARIA role; Plumb treats them
+        // as text fields holding their value.
         role = "textbox";
         value = (el as HTMLInputElement).value;
         leaf = true;
@@ -526,6 +598,7 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
   const options: MutationObserverInit = { subtree: true, childList: true, attributes: true, characterData: true };
 
   let emitted = new Map<Node, string>();
+  let byId = new Map<string, Node>();
   let version = 1;
   let current = build();
   let pending: number | undefined;
@@ -534,6 +607,7 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
     const b = new Builder(doc, ids, counter);
     const root = b.build();
     emitted = b.emitted;
+    byId = new Map([...emitted].map(([n, id]) => [id, n]));
     for (const sr of b.shadowRoots) {
       if (!observed.has(sr)) {
         observed.add(sr);
@@ -587,6 +661,17 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
   doc.fonts?.addEventListener("loadingdone", schedule);
 
   return {
+    identify(elements) {
+      return elements.map((el) => ({
+        id: emitted.get(el) ?? null,
+        label: collapse(el.getAttribute("aria-label") ?? el.textContent ?? "").slice(0, 80),
+        explained: emitted.has(el) ? null : browserOnly(el),
+      }));
+    },
+    explain(id, role, kind) {
+      const n = byId.get(id);
+      return n && isElement(n) ? departure(n, role, kind) : null;
+    },
     snapshot() {
       flush();
       return { version, root: structuredClone(current) };
