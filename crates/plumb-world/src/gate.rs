@@ -144,11 +144,12 @@ impl Gate {
             return Ok(Decision::Record);
         }
         // 3. The first unused tape entry with the same method and URL.
+        // An entry names the app as `{app}`; one taped before the app
+        // was opened, or before tapes wrote `{app}`, names it as it was.
         let taped = crate::tape::to_taped(url, self.app.as_deref());
-        let found =
-            self.tape.iter().enumerate().position(|(i, (m, u))| {
-                !self.used[i] && m.eq_ignore_ascii_case(method) && *u == taped
-            });
+        let found = self.tape.iter().enumerate().position(|(i, (m, u))| {
+            !self.used[i] && m.eq_ignore_ascii_case(method) && (*u == taped || u == url)
+        });
         Ok(match found {
             Some(entry) => {
                 self.used[entry] = true;
@@ -342,6 +343,14 @@ mod tests {
         assert_eq!(
             gate.decide("GET", "https://api.test/runs"),
             Ok(Decision::Tape { entry: 1 })
+        );
+        // An entry taped with the app's URL as it was still answers it.
+        let t = tape(vec![entry("GET", "http://app.test:5/old")]);
+        let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
+        gate.set_app_origin("http://app.test:5");
+        assert_eq!(
+            gate.decide("GET", "http://app.test:5/old"),
+            Ok(Decision::Tape { entry: 0 })
         );
     }
 

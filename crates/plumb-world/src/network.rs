@@ -284,10 +284,10 @@ impl Interceptor {
         Ok(me)
     }
 
-    /// Sets the app's origin from `url`, the URL the session first opens
-    /// the app at; later calls change nothing (spec/world.md, "Tapes").
-    /// Call it before navigating there. A URL with no network origin, such
-    /// as `about:blank`, sets nothing.
+    /// Sets the app's origin from `url`, the URL the session opens the app
+    /// at (spec/world.md, "Tapes"). Call it before navigating there. The
+    /// first URL with a network origin sets it, and later calls change
+    /// nothing; one with none, such as `about:blank`, sets nothing.
     pub fn set_app_origin(&self, url: &str) {
         let mut state = lock(&self.state);
         if state.app_origin.is_none() {
