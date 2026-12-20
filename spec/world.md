@@ -55,6 +55,17 @@ order:
    with that name. A refused request is the app's failure, never a hang and
    never a tool error.
 
+One request is the browser's, not the app's: a browser's own request for
+`/favicon.ico`, which no element, script or navigation asked for (Firefox
+makes one for each page; Chrome headless does not). When nothing above
+answers it, it gets an empty `404`, is never refused and is never written
+to a tape, so a tape recorded in one browser replays in the other. A
+favicon the page itself asks for, through `<link rel="icon">` or `<img>`,
+is the app's and follows the order above.
+
+A request that reaches the network without passing the gate (a gap in the
+browser's interception) is a tool error naming it, never a pass.
+
 In record mode, fixtures and pass-through hosts answer as above, and every
 other request goes to the real network and is written to the test's tape.
 
