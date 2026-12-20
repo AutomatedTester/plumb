@@ -10,7 +10,8 @@
 //! | pass-through, record | `network.continueRequest` |
 //! | refused, or a tool error | `network.failRequest` |
 //!
-//! In record mode a `network.addDataCollector` keeps response bodies, and
+//! In record mode a `network.addDataCollector` keeps request and response
+//! bodies, and
 //! each recorded exchange is written once its `network.responseCompleted`
 //! arrives. An open world (`network = "open"`) intercepts nothing.
 //!
@@ -225,7 +226,7 @@ impl Interceptor {
                 .command(
                     "network.addDataCollector",
                     scope(json!({
-                        "dataTypes": ["response"],
+                        "dataTypes": ["request", "response"],
                         "maxEncodedDataSize": MAX_RECORDED_BODY,
                     })),
                 )
@@ -577,6 +578,13 @@ fn bytes_text(v: &Value) -> Option<String> {
 }
 
 /// A BiDi `BytesValue` as a tape body: UTF-8 text when it is, else base64.
+/// Whether a request with this method can carry a body worth taping.
+fn has_request_body(method: &str) -> bool {
+    !["GET", "HEAD", "OPTIONS"]
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(method))
+}
+
 fn tape_body(v: &Value) -> (Option<String>, Option<BodyEncoding>) {
     let Some(value) = v["value"].as_str() else {
         return (None, None);
@@ -862,23 +870,44 @@ impl Task {
                 .headers
                 .as_ref()
                 .is_some_and(|h| h.contains_key("location"));
-        if redirect {
-            lock(&self.state).slots[slot] = Some(entry);
-            return Ok(());
-        }
-        let mut data = json!({"dataType": "response", "request": id});
-        if let Some(collector) = &self.collector {
-            data["collector"] = json!(collector);
-            data["disown"] = json!(true);
-        }
+        let data = |data_type: &str| {
+            let mut data = json!({"dataType": data_type, "request": id});
+            if let Some(collector) = &self.collector {
+                data["collector"] = json!(collector);
+                data["disown"] = json!(true);
+            }
+            data
+        };
+        // Only a request that carries a body has request data.
+        let request_data = has_request_body(&entry.request.method).then(|| data("request"));
+        let response_data = (!redirect).then(|| data("response"));
         let owner = self.owner.clone();
         let state = self.state.clone();
         self.bodies.spawn(async move {
-            // An empty answer has no data to get.
-            if let Ok(got) = owner.bidi().command("network.getData", data).await {
-                let (body, encoding) = tape_body(&got["bytes"]);
-                entry.response.body = body.filter(|b| !b.is_empty());
-                entry.response.encoding = encoding;
+            // An empty body has no data to get, so a failed getData is one.
+            let get = |data: Value| {
+                let owner = owner.clone();
+                async move {
+                    match owner.bidi().command("network.getData", data).await {
+                        Ok(got) => {
+                            let (body, encoding) = tape_body(&got["bytes"]);
+                            (body.filter(|b| !b.is_empty()), encoding)
+                        }
+                        Err(_) => (None, None),
+                    }
+                }
+            };
+            if let Some(data) = request_data {
+                (entry.request.body, entry.request.encoding) = get(data).await;
+                if entry.request.body.is_none() {
+                    entry.request.encoding = None;
+                }
+            }
+            if let Some(data) = response_data {
+                (entry.response.body, entry.response.encoding) = get(data).await;
+                if entry.response.body.is_none() {
+                    entry.response.encoding = None;
+                }
             }
             lock(&state).slots[slot] = Some(entry);
         });

@@ -541,6 +541,12 @@ async fn record_mode_tapes_request_bodies() {
             )
         })
         .collect();
+    // Known difference: Chrome sends a request body that is not UTF-8
+    // as base64 but labels it a string, so the tape keeps the base64 text.
+    let bytes_encoding = match browser.kind() {
+        BrowserKind::Chrome => None,
+        _ => Some(BodyEncoding::Base64),
+    };
     assert_eq!(
         bodies,
         vec![
@@ -552,7 +558,7 @@ async fn record_mode_tapes_request_bodies() {
             (
                 "PUT".to_owned(),
                 Some("AJ+Slg==".to_owned()),
-                Some(BodyEncoding::Base64)
+                bytes_encoding
             ),
         ]
     );
