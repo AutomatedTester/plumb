@@ -171,3 +171,69 @@ async fn closing_a_tab_removes_its_user_context() {
     assert!(!listed(&after), "{after}");
     Arc::into_inner(browser).unwrap().close().await.unwrap();
 }
+
+#[tokio::test]
+async fn dropping_a_tab_removes_its_user_context_and_lets_the_browser_close() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    let tab = within(browser.isolated()).await.unwrap();
+    let user_context = tab.user_context().to_owned();
+    drop(tab);
+    // Commands on one connection are answered in order of arrival here,
+    // and the drop sent its command first.
+    let after = within(browser.bidi().command("browser.getUserContexts", json!({})))
+        .await
+        .unwrap();
+    assert!(
+        !after["userContexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["userContext"] == user_context.as_str()),
+        "{after}"
+    );
+    // The drop keeps no hold on the browser.
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_popup_in_the_tabs_user_context_runs_its_probe_too() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    let tab = within(browser.isolated()).await.unwrap();
+    within(tab.add_preload_script(
+        "(send) => send({type: 'log', level: 'info', text: location.search || 'opener'})",
+    ))
+    .await
+    .unwrap();
+    // A popup needs a user gesture: a click on a link that opens one.
+    let url = serve(
+        "<a href=\"?popup\" target=\"_blank\" style=\"position:fixed;left:0;top:0;width:100px;height:100px\">open</a>",
+    )
+    .await;
+    within(tab.navigate(&url)).await.unwrap();
+    within(tab.perform_input(json!([{
+        "type": "pointer", "id": "mouse",
+        "actions": [
+            {"type": "pointerMove", "x": 50, "y": 50},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0},
+        ],
+    }])))
+    .await
+    .unwrap();
+    assert_eq!(
+        within(tab.next_probe_message()).await.unwrap(),
+        log("opener")
+    );
+    assert_eq!(
+        within(tab.next_probe_message()).await.unwrap(),
+        log("?popup")
+    );
+    within(tab.close()).await.unwrap();
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}

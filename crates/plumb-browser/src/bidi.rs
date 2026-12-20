@@ -309,3 +309,30 @@ fn dispatch(
     };
     let _ = tx.send(reply);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tap_whose_queue_is_gone_is_dropped_even_if_nothing_matches_it() {
+        let pending = Mutex::new(Pending {
+            open: true,
+            waiting: HashMap::new(),
+        });
+        let (events, _) = broadcast::channel(4);
+        let taps: Mutex<Vec<Tap>> = Mutex::new(Vec::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        taps.lock()
+            .unwrap()
+            .push((Keep(Box::new(|e| e.method == "never.sent")), tx));
+        drop(rx);
+        dispatch(
+            json!({"type": "event", "method": "log.entryAdded", "params": {}}),
+            &pending,
+            &events,
+            &taps,
+        );
+        assert!(taps.lock().unwrap().is_empty());
+    }
+}
