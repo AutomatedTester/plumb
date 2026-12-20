@@ -473,15 +473,20 @@ async fn diverge(client: &mut Client, params: DivergeParams) -> Result<u8, Failu
     let value = client.call(Method::TimelineDiverge, params).await?;
     let result: DivergeResult = serde_json::from_value(value)
         .map_err(|e| Failure::Transport(format!("daemon sent an unreadable divergence: {e}")))?;
-    let Some(first) = result
-        .first
-        .filter(|_| result.outcome == DivergeOutcome::Diverged)
-    else {
-        println!(
-            "{} matches {}: {} events, no divergence",
-            result.run, result.baseline, result.aligned
-        );
-        return Ok(0);
+    let first = match (result.outcome, result.first) {
+        (DivergeOutcome::Same, _) => {
+            println!(
+                "{} matches {}: {} events, no divergence",
+                result.run, result.baseline, result.aligned
+            );
+            return Ok(0);
+        }
+        (DivergeOutcome::Diverged, Some(first)) => first,
+        (DivergeOutcome::Diverged, None) => {
+            return Err(Failure::Transport(
+                "daemon said the run diverged but not where".into(),
+            ))
+        }
     };
     println!(
         "{} diverged from {} after {} matching events",

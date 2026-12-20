@@ -86,20 +86,21 @@ impl Wired {
         self.store.run_info(run)
     }
 
-    /// How every run starts: now, at the commit checked out.
-    pub(crate) fn run_options(&self) -> RunOptions {
+    /// How every run starts: now, at the commit checked out when no tracked
+    /// file has changed (otherwise the run is of no commit's code).
+    pub(crate) async fn run_options(&self) -> RunOptions {
+        let root = self.root.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            plumb_diverge::baseline::Git::new(root).clean_head()
+        })
+        .await
+        .ok()
+        .flatten();
         RunOptions {
             started_at: now_rfc3339(),
-            commit: plumb_diverge::baseline::Git::new(&self.root).head(),
+            commit,
             ..RunOptions::default()
         }
-    }
-
-    /// A run's record, or `not_found` naming it.
-    fn known_run(&self, run: &str) -> EngineResult<Run> {
-        self.store
-            .run_info(run)
-            .map_err(|_| Error::new(ErrorKind::NotFound, format!("no run {run:?}")))
     }
 
     /// Runs `work` on the driver off the async threads, recording each item
@@ -109,7 +110,7 @@ impl Wired {
         F: FnOnce(&Driver) -> ToolResult<Report> + Send + 'static,
     {
         let driver = self.driver.clone();
-        let writer = self.store.create_run(run, self.run_options())?;
+        let writer = self.store.create_run(run, self.run_options().await)?;
         let report = tokio::task::spawn_blocking(move || {
             let driver = driver
                 .lock()
@@ -175,7 +176,7 @@ impl Wired {
 impl Engine for Wired {
     async fn session_started(&self, session: &Session) -> EngineResult<()> {
         self.browsers
-            .start(&self.store, session, self.run_options())
+            .start(&self.store, session, self.run_options().await)
             .await
     }
 
@@ -242,53 +243,10 @@ impl Engine for Wired {
     }
 
     async fn diverge(&self, params: &DivergeParams) -> EngineResult<DivergeResult> {
-        let run = self.known_run(&params.run)?;
-        let baseline = match &params.baseline {
-            Some(id) => self.known_run(id)?,
-            None => {
-                let (store, root, me) = (self.store.clone(), self.root.clone(), run.clone());
-                let found = tokio::task::spawn_blocking(move || {
-                    let runs = store.runs()?;
-                    let git = plumb_diverge::baseline::Git::new(root);
-                    plumb_diverge::baseline::accepted(&me, &runs, &git).map(|r| r.cloned())
-                })
-                .await
-                .unwrap_or_else(|e| Err(ToolError::Internal(format!("baseline lookup: {e}"))))?;
-                found.ok_or_else(|| {
-                    let why = match (&run.test, &run.commit) {
-                        (None, _) => "it records no test".to_string(),
-                        (_, None) => "it records no commit".to_string(),
-                        (Some(test), Some(_)) => {
-                            format!("no passing run of {test:?} at its commit or an ancestor")
-                        }
-                    };
-                    Error::new(
-                        ErrorKind::NotFound,
-                        format!("no accepted baseline for run {:?}: {why}", run.id),
-                    )
-                })?
-            }
-        };
-        let all = Query::default();
-        let events = self.store.query(&run.id, &all)?.events;
-        let baseline_events = self.store.query(&baseline.id, &all)?.events;
-        let result = plumb_diverge::compare(
-            plumb_diverge::Side {
-                run: &run,
-                events: &events,
-            },
-            plumb_diverge::Side {
-                run: &baseline,
-                events: &baseline_events,
-            },
-        );
-        let max = params
-            .max_bytes
-            .unwrap_or(plumb_daemon::bound::DEFAULT_MAX_BYTES);
-        let blobs = self.store.blobs().clone();
-        Ok(plumb_diverge::fit(result, max, &mut |bytes| {
-            blobs.put(bytes).map(|h| h.0)
-        })?)
+        let (store, root, params) = (self.store.clone(), self.root.clone(), params.clone());
+        tokio::task::spawn_blocking(move || diverge(&store, &root, &params))
+            .await
+            .unwrap_or_else(|e| Err(ToolError::Internal(format!("diverge panicked: {e}")).into()))
     }
 
     async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {
@@ -299,6 +257,64 @@ impl Engine for Wired {
     async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {
         self.recorded(run, move |d| d.test(&params)).await
     }
+}
+
+/// A run's record, or `not_found` when the store has no such run. Any
+/// other failure to read it is the tool's.
+fn known_run(store: &Store, run: &str) -> EngineResult<Run> {
+    store.run_info(run).map_err(|e| match &e {
+        ToolError::Internal(m) if m.starts_with("no run ") || m.starts_with("run id ") => {
+            Error::new(ErrorKind::NotFound, format!("no run {run:?}"))
+        }
+        _ => e.into(),
+    })
+}
+
+/// `timeline.diverge`, off the async threads: it reads whole timelines.
+fn diverge(store: &Store, root: &Path, params: &DivergeParams) -> EngineResult<DivergeResult> {
+    let run = known_run(store, &params.run)?;
+    let baseline = match &params.baseline {
+        Some(id) => known_run(store, id)?,
+        None => {
+            let runs = store.runs()?;
+            let git = plumb_diverge::baseline::Git::new(root);
+            let found = plumb_diverge::baseline::accepted(&run, &runs, &git)?;
+            found.cloned().ok_or_else(|| {
+                let why = match (&run.test, &run.commit) {
+                    (None, _) => "it records no test".to_string(),
+                    (_, None) => {
+                        "it records no commit (it ran outside git or on changed files)".to_string()
+                    }
+                    (Some(test), Some(_)) => {
+                        format!("no passing run of {test:?} at its commit or an ancestor")
+                    }
+                };
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!("no accepted baseline for run {:?}: {why}", run.id),
+                )
+            })?
+        }
+    };
+    let all = Query::default();
+    let events = store.query(&run.id, &all)?.events;
+    let baseline_events = store.query(&baseline.id, &all)?.events;
+    let result = plumb_diverge::compare(
+        plumb_diverge::Side {
+            run: &run,
+            events: &events,
+        },
+        plumb_diverge::Side {
+            run: &baseline,
+            events: &baseline_events,
+        },
+    );
+    let max = params
+        .max_bytes
+        .unwrap_or(plumb_daemon::bound::DEFAULT_MAX_BYTES);
+    Ok(plumb_diverge::fit(result, max, &mut |bytes| {
+        store.blobs().put(bytes).map(|h| h.0)
+    })?)
 }
 
 /// The current UTC time as RFC 3339, to the second.

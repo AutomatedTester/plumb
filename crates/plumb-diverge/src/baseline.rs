@@ -131,6 +131,20 @@ impl Git {
         (out.status.success() && !id.is_empty()).then_some(id)
     }
 
+    /// [`Git::head`] when no tracked file differs from it, so the run is of
+    /// that commit's code; `None` otherwise. Untracked files do not count.
+    pub fn clean_head(&self) -> Option<String> {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["status", "--porcelain", "--untracked-files=no"])
+            .output()
+            .ok()?;
+        (status.status.success() && status.stdout.is_empty())
+            .then(|| self.head())
+            .flatten()
+    }
+
     fn is_repo(&self) -> ToolResult<bool> {
         Command::new("git")
             .arg("-C")
