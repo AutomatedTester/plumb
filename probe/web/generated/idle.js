@@ -25,6 +25,7 @@ var __plumbIdle = (() => {
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
+    SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     frameSender: () => frameSender,
@@ -130,6 +131,10 @@ var __plumbIdle = (() => {
   };
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var WHEEL_FRAMES = 2;
+  var SCROLL_QUIET_FRAMES = 5;
+  function isGecko(win) {
+    return win.CSS?.supports?.("-moz-appearance", "none") === true;
+  }
   var FORWARDED_INPUT = { plumbInput: true };
   function isForwardedInput(data) {
     return typeof data === "object" && data !== null && data["plumbInput"] === true;
@@ -343,7 +348,31 @@ var __plumbIdle = (() => {
     };
     held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
     held("keydown", ["keyup"], "key pressed");
-    held("scroll", ["scrollend"], "scroll");
+    const quietEnds = isGecko(win);
+    let scroll;
+    const endScroll = () => {
+      scroll?.end();
+      scroll = void 0;
+    };
+    const watchScroll = (held2) => {
+      if (scroll !== held2) return;
+      if (++held2.frames >= SCROLL_QUIET_FRAMES) endScroll();
+      else later(() => watchScroll(held2));
+    };
+    win.addEventListener(
+      "scroll",
+      () => {
+        if (scroll) {
+          scroll.frames = 0;
+          return;
+        }
+        const held2 = { end: tracker.begin("scroll"), frames: 0 };
+        scroll = held2;
+        if (quietEnds) later(() => watchScroll(held2));
+      },
+      capture
+    );
+    win.addEventListener("scrollend", endScroll, capture);
     let wheel;
     const watchWheel = () => {
       if (!wheel) return;

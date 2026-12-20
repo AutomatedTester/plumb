@@ -1,12 +1,12 @@
-//! Loads pages into a real Chrome through Plumb's own BiDi driver, with the
-//! web tree probe installed, and reads the tree back.
+//! Loads pages into a real browser through Plumb's own BiDi driver, with
+//! the web tree probe installed, and reads the tree back.
 
 #![allow(dead_code)]
 
 use std::{future::Future, sync::Arc, time::Duration};
 
 use plumb_browser::{
-    chromium::{Chromium, LaunchOptions},
+    browser::{Browser, LaunchOptions},
     BrowserSession,
 };
 use plumb_protocol::protocol::{Node, ProbeMessage};
@@ -20,26 +20,29 @@ pub async fn within<T>(f: impl Future<Output = T>) -> T {
         .expect("timed out")
 }
 
-/// One Chrome tab with the tree probe installed.
+/// One browser tab with the tree probe installed.
 pub struct Page {
-    pub browser: Arc<Chromium>,
+    pub browser: Arc<Browser>,
     pub tree: WebTree,
 }
 
 impl Page {
-    /// Launches Chrome with an 800x600 viewport. `None` (and the test passes)
-    /// when no chromedriver is configured, unless `PLUMB_REQUIRE_BROWSER` is
-    /// set, as in CI.
+    /// Launches the browser `PLUMB_BROWSER` names (Chrome by default) with
+    /// an 800x600 viewport. `None` (and the test passes) when that browser
+    /// is not configured, unless `PLUMB_REQUIRE_BROWSER` is set, as in CI.
     pub async fn launch() -> Option<Self> {
-        let Some(options) = LaunchOptions::from_env() else {
-            assert!(
-                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-                "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-            );
-            eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-            return None;
+        let options = match LaunchOptions::try_from_env() {
+            Ok(options) => options,
+            Err(missing) => {
+                assert!(
+                    std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                    "PLUMB_REQUIRE_BROWSER is set but {missing}"
+                );
+                eprintln!("skipped: {missing}");
+                return None;
+            }
         };
-        let browser = Arc::new(within(Chromium::launch(&options)).await.unwrap());
+        let browser = Arc::new(within(Browser::launch(&options)).await.unwrap());
         within(browser.bidi().command(
             "browsingContext.setViewport",
             json!({"context": browser.context(), "viewport": {"width": 800, "height": 600}}),
