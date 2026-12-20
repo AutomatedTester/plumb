@@ -1,49 +1,123 @@
 //! Actions, settling and assertions: the part of the daemon a test talks to.
 //!
-//! Workstream W5 fills in [`Actor`]: resolve, check actionable, aim, press on
-//! an unchanged tree version, confirm delivery, settle. Until then every call
-//! answers with a tool error.
+//! [`Actor::perform`] runs the input pipeline from the architecture doc:
+//! resolve the locator, check the node is actionable, scroll it into view
+//! and re-resolve, pick a point a hit-test says reaches it, move there,
+//! press only if the tree version is unchanged, settle on the probe's idle
+//! signal, and reply with the tree diff. Nothing in it sleeps or retries on
+//! a timer: the only wait is [`settle`], which ends on the probe's signal or
+//! fails at a ceiling naming what was still pending.
+//!
+//! [`Actor::assert_state`] reads the settled tree once. [`assert_history`]
+//! asks the timeline.
+//!
+//! The node vocabulary this crate reads (agreed with workstream W4): a node
+//! is not visible if its states include `hidden` or its box has no area, and
+//! not enabled if they include `disabled`. Tapping and choosing need the
+//! `press` action, typing needs `type`. The root node's bounds are the
+//! viewport.
+
+mod assert;
+mod diff;
+mod pipeline;
+mod settle;
+
+#[cfg(test)]
+mod fake;
+
+use std::time::Duration;
 
 use plumb_browser::BrowserSession;
 use plumb_protocol::{
-    protocol::{ActPerformParams, ActPerformResult, AssertResult, AssertStateParams},
-    tool::{ToolError, ToolResult},
+    protocol::{
+        ActPerformParams, ActPerformResult, AssertResult, AssertStateParams, Error, Locator, Node,
+    },
+    tool::ToolResult,
 };
-use plumb_semantic::TreeSource;
+use plumb_semantic::{Resolution, TreeSource};
 use plumb_timeline::TimelineWriter;
+
+pub use assert::assert_history;
+pub use diff::diff;
+pub use settle::{settle, SettleFrom, Settled};
+
+/// What every call in this crate returns: a value, or an actionable protocol
+/// error (not found, ambiguous, not actionable, not idle, or a tool error).
+pub type ActResult<T> = Result<T, Error>;
+
+/// Resolves a locator against a tree. The daemon passes
+/// [`plumb_semantic::resolve`]; tests pass a fake.
+pub type Resolver = fn(&Node, &Locator) -> ToolResult<Resolution>;
+
+/// Limits on how long and how often the pipeline tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActConfig {
+    /// How long the app may stay busy after an input before the action
+    /// fails with `not_idle`.
+    pub idle_ceiling: Duration,
+    /// How many times the pipeline aims again when the tree changes between
+    /// aiming and pressing, or after scrolling the target into view.
+    pub max_attempts: u32,
+}
+
+impl Default for ActConfig {
+    fn default() -> Self {
+        ActConfig {
+            idle_ceiling: Duration::from_secs(10),
+            max_attempts: 5,
+        }
+    }
+}
 
 /// Performs intents against one app, recording everything it does.
 pub struct Actor<'a> {
     pub browser: &'a dyn BrowserSession,
     pub tree: &'a dyn TreeSource,
     pub timeline: &'a dyn TimelineWriter,
+    pub resolve: Resolver,
+    pub config: ActConfig,
 }
 
-impl Actor<'_> {
+impl<'a> Actor<'a> {
+    /// An actor using W4's locator resolution and the default limits.
+    pub fn new(
+        browser: &'a dyn BrowserSession,
+        tree: &'a dyn TreeSource,
+        timeline: &'a dyn TimelineWriter,
+    ) -> Self {
+        Actor {
+            browser,
+            tree,
+            timeline,
+            resolve: plumb_semantic::resolve,
+            config: ActConfig::default(),
+        }
+    }
+
     /// Runs the full input pipeline for one intent and replies with what
     /// changed in the tree.
-    pub async fn perform(&self, _params: &ActPerformParams) -> ToolResult<ActPerformResult> {
-        Err(ToolError::NotImplemented("act.perform"))
+    pub async fn perform(&self, params: &ActPerformParams) -> ActResult<ActPerformResult> {
+        pipeline::perform(self, params).await
     }
 
     /// Reads the settled tree once and checks it. No retry.
-    pub async fn assert_state(&self, _params: &AssertStateParams) -> ToolResult<AssertResult> {
-        Err(ToolError::NotImplemented("assert.state"))
+    pub async fn assert_state(&self, params: &AssertStateParams) -> ActResult<AssertResult> {
+        assert::assert_state(self, params).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumb_protocol::protocol::{Intent, Locator};
+    use plumb_protocol::protocol::{ErrorKind, Intent};
 
     #[tokio::test]
-    async fn perform_is_a_tool_error_until_implemented() {
-        let actor = Actor {
-            browser: &plumb_browser::Unimplemented,
-            tree: &plumb_semantic::Unimplemented,
-            timeline: &plumb_timeline::Unimplemented,
-        };
+    async fn the_unwired_stubs_surface_as_tool_errors_not_verdicts() {
+        let actor = Actor::new(
+            &plumb_browser::Unimplemented,
+            &plumb_semantic::Unimplemented,
+            &plumb_timeline::Unimplemented,
+        );
         let params = ActPerformParams {
             session: "s1".into(),
             intent: Intent::Tap,
@@ -53,9 +127,7 @@ mod tests {
             },
             text: None,
         };
-        assert_eq!(
-            actor.perform(&params).await,
-            Err(ToolError::NotImplemented("act.perform"))
-        );
+        let err = actor.perform(&params).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotImplemented);
     }
 }
