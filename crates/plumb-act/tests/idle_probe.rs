@@ -116,6 +116,31 @@ async fn a_click_inside_a_frame_is_marked_and_settles() {
 }
 
 #[tokio::test]
+async fn a_click_inside_a_cross_origin_frame_is_marked_and_settles() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    // The page is on 127.0.0.1 and the frame on localhost: another origin,
+    // and in Chrome another process.
+    let frame = serve("<button style='width:200px;height:100px'>Go</button>")
+        .await
+        .replace("127.0.0.1", "localhost");
+    let page: &'static str = Box::leak(
+        format!(
+            "<iframe style='position:fixed;left:0;top:0;width:400px;height:300px;border:0' \
+             src='{frame}'></iframe>"
+        )
+        .into_boxed_str(),
+    );
+    open(&browser, page).await;
+    within(browser.perform_input(click(50, 50))).await.unwrap();
+    within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
+        .await
+        .unwrap();
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
 async fn the_mark_command_lets_a_hover_settle() {
     let Some(browser) = launch().await else {
         return;

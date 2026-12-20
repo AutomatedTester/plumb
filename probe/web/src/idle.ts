@@ -183,8 +183,11 @@ function isForwardedInput(data: unknown): boolean {
 /**
  * In a frame, which does not report on the shared channel: posts each
  * committing input to the top window, whose probe marks it. Posting works
- * across origins. A page could post the same message; that only adds a
- * mark.
+ * across origins. Only the mark crosses over: work the frame starts (its
+ * fetches, timers, frames) is not tracked, so an action in a frame settles
+ * once the top-level page is quiet. A page that posts the same message adds
+ * a mark, which can end a wait one input early; if the top's probe is not
+ * installed (mid-navigation), the mark is lost and the wait ends not_idle.
  */
 function forwardInputs(win: IdleWindow): void {
   const top = win.top as { postMessage?: (data: unknown, origin: string) => void };
