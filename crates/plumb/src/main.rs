@@ -40,6 +40,18 @@ enum Command {
         /// Address to listen on. Port 0 picks a free port.
         #[arg(long, default_value = "127.0.0.1:7777")]
         listen: SocketAddr,
+        /// Also serve the live view on this address, as `plumb view` does.
+        #[arg(long, value_name = "ADDR")]
+        view: Option<SocketAddr>,
+    },
+    /// Serve the live view of this repo's runs, including runs still going.
+    View {
+        /// Address to listen on. Port 0 picks a free port.
+        #[arg(long, default_value = "127.0.0.1:7778")]
+        listen: SocketAddr,
+        /// The built live view. Default: liveview/dist in this repo.
+        #[arg(long, value_name = "DIR")]
+        assets: Option<std::path::PathBuf>,
     },
     /// Build targets with each project's own compiler.
     Build {
@@ -123,6 +135,32 @@ fn engine() -> Result<Wired, String> {
     Wired::for_repo(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))
 }
 
+/// The repository the command runs in, or the current directory.
+fn here_root() -> std::path::PathBuf {
+    let here = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    repo_root(&here).to_path_buf()
+}
+
+/// Binds the live view for the repo at `root` and says where it is. The
+/// returned future serves it.
+async fn start_view(
+    listen: SocketAddr,
+    root: &std::path::Path,
+    assets: Option<std::path::PathBuf>,
+) -> Result<impl std::future::Future<Output = std::io::Result<()>>, u8> {
+    let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| {
+        eprintln!("plumb: cannot listen on {listen}: {e}");
+        TOOL_ERROR
+    })?;
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has an address");
+    println!("plumb live view on {}", plumb_engine::view::url(addr));
+    let timelines = root.join("target").join("plumb").join("timelines");
+    let assets = assets.unwrap_or_else(|| root.join("liveview").join("dist"));
+    Ok(plumb_engine::view::serve(listener, timelines, assets))
+}
+
 /// The repository `here` belongs to: the nearest directory up with a
 /// `plumb.toml`, else the nearest Cargo or npm workspace root, else the
 /// nearest `.git`, else `here`. Run from a subdirectory, Plumb still works on
@@ -148,12 +186,31 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
 #[tokio::main]
 async fn main() -> ExitCode {
     let code = match Cli::parse().command {
-        Command::Up { listen } => match engine() {
-            Ok(engine) => serve(listen, "plumb daemon", Arc::new(Daemon::new(engine))).await,
+        Command::Up { listen, view } => match engine() {
+            Ok(engine) => {
+                if let Some(addr) = view {
+                    let root = here_root();
+                    match start_view(addr, &root, None).await {
+                        Ok(serving) => drop(tokio::spawn(serving)),
+                        Err(code) => return ExitCode::from(code),
+                    }
+                }
+                serve(listen, "plumb daemon", Arc::new(Daemon::new(engine))).await
+            }
             Err(e) => {
                 eprintln!("plumb: {e}");
                 TOOL_ERROR
             }
+        },
+        Command::View { listen, assets } => match start_view(listen, &here_root(), assets).await {
+            Ok(serving) => match serving.await {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("plumb: the live view stopped: {e}");
+                    TOOL_ERROR
+                }
+            },
+            Err(code) => code,
         },
         Command::MockServer { listen } => {
             serve(

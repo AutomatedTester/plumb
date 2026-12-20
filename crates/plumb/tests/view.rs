@@ -12,7 +12,8 @@ fn plumb() -> Command {
     Command::new(env!("CARGO_BIN_EXE_plumb"))
 }
 
-/// Stops a child process even when the test fails first.
+/// Stops a child process even when the test fails first. Keeps reading its
+/// output, so it never writes to a closed pipe.
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
@@ -59,6 +60,7 @@ fn start(dir: &Path, args: &[&str], prefix: &str) -> (KillOnDrop, String) {
             break url.trim().to_string();
         }
     };
+    std::thread::spawn(move || lines.for_each(drop));
     (child, url)
 }
 
@@ -109,6 +111,6 @@ fn up_can_serve_the_live_view_beside_the_protocol() {
         "plumb live view on ",
     );
     let (status, body) = get(&url, "/timelines/index.json");
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "{body}");
     assert_eq!(body, r#"{"runs":[]}"#);
 }
