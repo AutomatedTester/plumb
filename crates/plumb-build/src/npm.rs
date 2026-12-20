@@ -444,6 +444,21 @@ mod tests {
         fs::write(p, c).unwrap();
     }
 
+    #[test]
+    fn a_package_name_finds_its_directory() {
+        let t = workspace();
+        let npm = Npm::new(t.path());
+        assert_eq!(
+            npm.package_dir("@x/a").unwrap(),
+            Some(t.path().join("packages/a"))
+        );
+        assert_eq!(
+            npm.package_dir("cli").unwrap(),
+            Some(t.path().join("tools/cli"))
+        );
+        assert_eq!(npm.package_dir("@x/none").unwrap(), None);
+    }
+
     /// `@x/a` with tests; `@x/b` imports `@x/a` without declaring it;
     /// `cli` declares `@x/b` and has no scripts.
     fn workspace() -> tempfile::TempDir {
