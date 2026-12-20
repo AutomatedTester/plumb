@@ -7,7 +7,8 @@
 //!
 //! These need chromedriver and a Chrome of the same major version (see
 //! `LaunchOptions::from_env`). Without them a test says so and passes,
-//! unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+//! unless `PLUMB_REQUIRE_BROWSER` is set. CI sets it on its Linux runner;
+//! set it on a Mac too, or a missing chromedriver hides the Mac result.
 
 use std::{sync::Arc, time::Duration};
 
@@ -141,6 +142,10 @@ async fn typing_replaces_the_text_already_in_a_field() {
     else {
         return;
     };
+    assert_eq!(
+        value_of(&tree, "textbox", "Card number").await.as_deref(),
+        Some("1111 2222")
+    );
     type_into(&browser, &tree, "textbox", "Card number", "42").await;
     assert_eq!(
         value_of(&tree, "textbox", "Card number").await.as_deref(),
@@ -156,6 +161,10 @@ async fn typing_replaces_every_line_of_a_text_area() {
     else {
         return;
     };
+    assert_eq!(
+        value_of(&tree, "textbox", "Notes").await.as_deref(),
+        Some("first line\nsecond line")
+    );
     type_into(&browser, &tree, "textbox", "Notes", "new").await;
     assert_eq!(
         value_of(&tree, "textbox", "Notes").await.as_deref(),
@@ -169,10 +178,14 @@ async fn typing_nothing_clears_the_field() {
     let Some((browser, tree)) = open("<label>Name <input value='Ada'></label>").await else {
         return;
     };
+    assert_eq!(
+        value_of(&tree, "textbox", "Name").await.as_deref(),
+        Some("Ada")
+    );
     type_into(&browser, &tree, "textbox", "Name", "").await;
     assert_eq!(
-        value_of(&tree, "textbox", "Name").await.unwrap_or_default(),
-        ""
+        value_of(&tree, "textbox", "Name").await.as_deref(),
+        Some("")
     );
     close(browser, tree).await;
 }
