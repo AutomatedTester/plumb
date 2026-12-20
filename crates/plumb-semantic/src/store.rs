@@ -136,6 +136,10 @@ fn apply_op(root: &mut Node, ids: &mut HashSet<String>, op: &TreeOp) -> ToolResu
             p.children.insert(i, node.clone());
             ids.extend(fresh);
         }
+        TreeOp::Root { node } => {
+            *ids = unique_ids(node)?;
+            *root = node.clone();
+        }
         TreeOp::Remove { id } => {
             if *id == root.id {
                 return Err(err("remove: the root cannot be removed".into()));
