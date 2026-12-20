@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
     protocol::{
-        ActPerformResult, AssertHistoryParams, Locator, Node, ProbeCommand, ProbeMessage, Request,
-        Response, RunResult, TreeDiff, TreeGetResult,
+        ActPerformResult, AssertHistoryParams, Locator, Node, ProbeCommand, ProbeHitTest,
+        ProbeMessage, ProbeSnapshot, Request, Response, RunResult, TreeDiff, TreeGetResult,
     },
     timeline::{Event, Run},
 };
@@ -63,6 +63,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "TreeDiff" => roundtrip_as::<TreeDiff>(value),
         "ProbeMessage" => roundtrip_as::<ProbeMessage>(value),
         "ProbeCommand" => roundtrip_as::<ProbeCommand>(value),
+        "ProbeSnapshot" => roundtrip_as::<ProbeSnapshot>(value),
+        "ProbeHitTest" => roundtrip_as::<ProbeHitTest>(value),
         "ActPerformResult" => roundtrip_as::<ActPerformResult>(value),
         "TreeGetResult" => roundtrip_as::<TreeGetResult>(value),
         "AssertHistoryParams" => roundtrip_as::<AssertHistoryParams>(value),
@@ -182,4 +184,24 @@ fn every_method_points_at_definitions_that_exist() {
             );
         }
     }
+}
+
+#[test]
+fn the_probe_channel_and_global_match_the_schema() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    assert_eq!(
+        schema["$defs"]["ProbeChannel"]["const"],
+        plumb_protocol::protocol::PROBE_CHANNEL
+    );
+    assert_eq!(
+        schema["$defs"]["ProbeGlobal"]["const"],
+        plumb_protocol::protocol::PROBE_GLOBAL
+    );
+    assert_eq!(
+        schema["$defs"]["ProbeBusyReason"]["enum"],
+        serde_json::json!([
+            plumb_protocol::protocol::BUSY_LOAD,
+            plumb_protocol::protocol::BUSY_INPUT
+        ])
+    );
 }

@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 plumb-daemon.workspace = true
 plumb-engine.workspace = true
+plumb-build.workspace = true
 plumb-protocol.workspace = true
 clap.workspace = true
 tokio.workspace = true
