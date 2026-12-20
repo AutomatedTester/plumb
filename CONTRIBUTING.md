@@ -130,6 +130,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
 | `crates/plumb-engine`, `.github/workflows` | Integration: the wired engine and CI |
 | `crates/plumb-diverge` | First divergence |
+| `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
 
 Stubs answer with a `not_implemented` tool error until the crate that
 owns them replaces them. A tool error is never a pass or a fail.
