@@ -378,7 +378,8 @@ var __plumbIdle = (() => {
     let wheel;
     const watchWheel = () => {
       if (!wheel) return;
-      if (++wheel.frames >= WHEEL_FRAMES) {
+      const limit = wheelCanScroll(win, wheel.event) && !cancelled(wheel.event) ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES;
+      if (++wheel.frames >= limit) {
         wheel.end();
         wheel = void 0;
       } else {
@@ -387,12 +388,13 @@ var __plumbIdle = (() => {
     };
     win.addEventListener(
       "wheel",
-      () => {
+      (event) => {
         if (wheel) {
           wheel.frames = 0;
+          wheel.event = event;
           return;
         }
-        wheel = { end: tracker.begin("wheel"), frames: 0 };
+        wheel = { end: tracker.begin("wheel"), frames: 0, event };
         later(watchWheel);
       },
       capture
@@ -425,6 +427,36 @@ var __plumbIdle = (() => {
       capture
     );
     tracker.announce();
+  }
+  function isScrollBox(n) {
+    return typeof n === "object" && n !== null && typeof n.scrollHeight === "number";
+  }
+  function cancelled(event) {
+    return event?.defaultPrevented === true;
+  }
+  function room(position, shown, content, delta) {
+    if (delta > 0) return position + shown < content - 1;
+    if (delta < 0) return position > 0;
+    return false;
+  }
+  function wheelCanScroll(win, event) {
+    const e = event;
+    const style = win.getComputedStyle;
+    if (!e || typeof e.composedPath !== "function" || !style) return false;
+    const dx = e.deltaX ?? 0;
+    const dy = e.deltaY ?? 0;
+    const page = win.document?.scrollingElement;
+    const fits = (box, x, y, scrolls) => scrolls(x) && room(box.scrollLeft, box.clientWidth, box.scrollWidth, dx) || scrolls(y) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy);
+    const boxScrolls = (o) => o === "auto" || o === "scroll" || o === "overlay";
+    for (const n of e.composedPath()) {
+      if (!isScrollBox(n) || n === page) continue;
+      const s2 = style.call(win, n);
+      if (fits(n, s2.overflowX, s2.overflowY, boxScrolls)) return true;
+    }
+    if (!isScrollBox(page)) return false;
+    const root = win.document?.documentElement;
+    const s = style.call(win, isScrollBox(root) ? root : page);
+    return fits(page, s.overflowX, s.overflowY, (o) => o !== "hidden" && o !== "clip");
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
   function trackBody(response, what, tracker) {
