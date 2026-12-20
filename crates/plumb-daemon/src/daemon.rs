@@ -12,8 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_protocol::protocol::{
-    Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult, SessionNewResult,
-    SessionRef, TimelineQueryParams, TreeGetParams,
+    DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult,
+    SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -185,6 +185,12 @@ impl Daemon {
             Method::AssertHistory => {
                 to_value(engine.assert_history(session, decode(params)?).await?)
             }
+            Method::ClockAdvance => to_value(engine.clock_advance(session, decode(params)?).await?),
+            Method::ClockNow => to_value(engine.clock_now(session).await?),
+            Method::SnapshotSave => to_value(engine.snapshot_save(session, decode(params)?).await?),
+            Method::SnapshotRestore => {
+                to_value(engine.snapshot_restore(session, decode(params)?).await?)
+            }
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -200,8 +206,16 @@ impl Dispatch for Daemon {
             | Method::ActPerform
             | Method::TreeGet
             | Method::AssertState
-            | Method::AssertHistory => self.in_session(method, params).await,
+            | Method::AssertHistory
+            | Method::ClockAdvance
+            | Method::ClockNow
+            | Method::SnapshotSave
+            | Method::SnapshotRestore => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
+            Method::TimelineDiverge => {
+                let params: DivergeParams = decode(params)?;
+                to_value(self.engine.diverge(&params).await?)
+            }
             Method::BuildRun => {
                 let run = self.next_id("r");
                 let items = self.engine.build(&run, decode(params)?).await?;

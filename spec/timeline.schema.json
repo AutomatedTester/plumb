@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://plumb.dev/spec/timeline.schema.json",
   "title": "Plumb timeline",
-  "description": "One append-only log per run, ordered by the run clock. In phase 1 the clock is wall time and every run is declared nondeterministic; the field becomes virtual time when the world controller lands, with no format change.",
+  "description": "One append-only log per run, ordered by the run clock. Without a world, the clock is wall time and the run declares its nondeterminism; under a virtual clock, t is virtual time, with no format change.",
   "$defs": {
     "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame"] },
     "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
@@ -16,18 +16,21 @@
         "run": { "type": "string" },
         "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
         "body": {
-          "oneOf": [
-            { "type": "object", "not": { "required": ["blob"] } },
-            {
-              "type": "object",
-              "required": ["blob"],
-              "properties": { "blob": { "$ref": "#/$defs/Hash" }, "media_type": { "type": "string" } },
-              "additionalProperties": false
-            }
-          ]
+          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, and on the clock stream a ClockBody.",
+          "oneOf": [{ "type": "object", "not": { "required": ["blob"] } }, { "$ref": "#/$defs/BlobRef" }]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "required": ["stream"], "properties": { "stream": { "const": "network" } } },
+          "then": { "properties": { "body": { "oneOf": [{ "$ref": "#/$defs/NetworkBody" }, { "$ref": "#/$defs/BlobRef" }] } } }
+        },
+        {
+          "if": { "required": ["stream"], "properties": { "stream": { "const": "clock" } } },
+          "then": { "properties": { "body": { "oneOf": [{ "$ref": "#/$defs/ClockBody" }, { "$ref": "#/$defs/BlobRef" }] } } }
+        }
+      ]
     },
     "Run": {
       "type": "object",
@@ -41,9 +44,111 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "dep_hash": { "$ref": "#/$defs/Hash" }
+        "dep_hash": { "$ref": "#/$defs/Hash" },
+        "test": { "description": "The test this run checked, as RunItem.name gives it.", "type": "string" },
+        "commit": { "description": "The git commit the run was built from: a full SHA-1 or SHA-256 object name.", "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
       },
       "additionalProperties": false
+    },
+    "BlobRef": {
+      "description": "A body stored once in the blob store.",
+      "type": "object",
+      "required": ["blob"],
+      "properties": { "blob": { "$ref": "#/$defs/Hash" }, "media_type": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "NetworkBody": {
+      "description": "One step of one request, on the network stream. request pairs the steps of one request. phase request: the browser sent it. response: it was answered, by answered_by when the world is gated. error: it failed in the browser or on the network. refused: the world is gated and nothing declared answers it, which fails the test by name. Times are on the run clock.",
+      "type": "object",
+      "required": ["phase", "request", "method", "url"],
+      "properties": {
+        "phase": { "enum": ["request", "response", "error", "refused"] },
+        "request": { "description": "The request's id, the same on each of its steps.", "type": "string" },
+        "method": { "type": "string" },
+        "url": { "type": "string" },
+        "redirect_count": { "type": "integer", "minimum": 0 },
+        "status": { "description": "The HTTP status; 0 when the browser saw none, as for an opaque response.", "type": "integer", "minimum": 0, "maximum": 599 },
+        "mime_type": { "type": "string" },
+        "from_cache": { "type": "boolean" },
+        "error": { "description": "What went wrong, for phase error.", "type": "string" },
+        "duration_ms": { "description": "From the request step to this one.", "type": "number", "minimum": 0 },
+        "answered_by": { "$ref": "#/$defs/AnsweredBy" },
+        "periodic": { "description": "True when the request matched a declared poll.", "type": "boolean" },
+        "request_body": { "$ref": "#/$defs/Hash" },
+        "response_body": { "$ref": "#/$defs/Hash" }
+      },
+      "allOf": [
+        { "if": { "properties": { "phase": { "const": "response" } } }, "then": { "required": ["status"] } },
+        { "if": { "properties": { "phase": { "const": "error" } } }, "then": { "required": ["error"] } },
+        {
+          "if": { "properties": { "phase": { "const": "refused" } } },
+          "then": {
+            "not": { "anyOf": [{ "required": ["answered_by"] }, { "required": ["status"] }, { "required": ["response_body"] }] }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "AnsweredBy": {
+      "description": "What answered a request in a gated world: a fixture by name, an entry of a tape (its path from the repository root and its index), or a pass-through host pattern.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "properties": { "kind": { "const": "fixture" }, "name": { "type": "string" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "tape", "entry"],
+          "properties": { "kind": { "const": "tape" }, "tape": { "type": "string" }, "entry": { "type": "integer", "minimum": 0 } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "host"],
+          "properties": { "kind": { "const": "pass_through" }, "host": { "type": "string" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ClockBody": {
+      "description": "One change of the run clock, on the clock stream. start: the first clock event of a run, with the clock's mode, the wall time it starts at and the random seed (absent when random numbers are not seeded). advance: the virtual clock moved from one position to another (nanoseconds on the run clock, the space of Event.t), by a duration or to the next due timer, firing that many timers. escaped: a timer or time source the probe could not take over, which runs on real time and is declared as nondeterminism.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "mode", "wall"],
+          "properties": {
+            "kind": { "const": "start" },
+            "mode": { "enum": ["virtual", "real"] },
+            "wall": { "type": "string", "format": "date-time" },
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "from", "to", "reason", "fired"],
+          "properties": {
+            "kind": { "const": "advance" },
+            "from": { "type": "integer", "minimum": 0 },
+            "to": { "type": "integer", "minimum": 0 },
+            "reason": { "$ref": "#/$defs/AdvanceReason" },
+            "fired": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "api"],
+          "properties": { "kind": { "const": "escaped" }, "api": { "type": "string", "minLength": 1 }, "detail": { "type": "string" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AdvanceReason": {
+      "description": "duration: clock.advance by a duration. next_timer: clock.advance to the next due timer.",
+      "enum": ["duration", "next_timer"]
     }
   }
 }

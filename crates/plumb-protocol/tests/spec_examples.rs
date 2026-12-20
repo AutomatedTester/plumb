@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
     protocol::{
-        ActPerformResult, AssertHistoryParams, Locator, Node, ProbeCommand, ProbeHitTest,
-        ProbeMessage, ProbeSnapshot, Request, Response, RunResult, TreeDiff, TreeGetResult,
+        ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        DivergeParams, DivergeResult, Locator, Node, ProbeClockConfig, ProbeClockState,
+        ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request, Response, RunResult,
+        SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
+        TreeDiff, TreeGetResult,
     },
-    timeline::{Event, Run},
+    timeline::{ClockBody, Event, NetworkBody, Run},
+    world::{Tape, World},
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -69,8 +73,24 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "TreeGetResult" => roundtrip_as::<TreeGetResult>(value),
         "AssertHistoryParams" => roundtrip_as::<AssertHistoryParams>(value),
         "RunResult" => roundtrip_as::<RunResult>(value),
+        "ClockAdvanceParams" => roundtrip_as::<ClockAdvanceParams>(value),
+        "ClockAdvanceResult" => roundtrip_as::<ClockAdvanceResult>(value),
+        "ClockState" => roundtrip_as::<ClockState>(value),
+        "ProbeClockConfig" => roundtrip_as::<ProbeClockConfig>(value),
+        "ProbeClockState" => roundtrip_as::<ProbeClockState>(value),
+        "SnapshotKey" => roundtrip_as::<SnapshotKey>(value),
+        "DivergeParams" => roundtrip_as::<DivergeParams>(value),
+        "DivergeResult" => roundtrip_as::<DivergeResult>(value),
+        "SnapshotSaveParams" => roundtrip_as::<SnapshotSaveParams>(value),
+        "SnapshotRestoreParams" => roundtrip_as::<SnapshotRestoreParams>(value),
+        "SnapshotInfo" => roundtrip_as::<SnapshotInfo>(value),
+        "SnapshotState" => roundtrip_as::<SnapshotState>(value),
         "Event" => roundtrip_as::<Event>(value),
         "Run" => roundtrip_as::<Run>(value),
+        "NetworkBody" => roundtrip_as::<NetworkBody>(value),
+        "ClockBody" => roundtrip_as::<ClockBody>(value),
+        "World" => roundtrip_as::<World>(value),
+        "Tape" => roundtrip_as::<Tape>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
     }
 }
@@ -126,6 +146,30 @@ fn protocol_examples_are_valid_and_round_trip() {
 #[test]
 fn timeline_examples_are_valid_and_round_trip() {
     check_valid("timeline");
+}
+
+#[test]
+fn world_examples_are_valid_and_round_trip() {
+    check_valid("world");
+}
+
+/// The `[world]` table is written in TOML. Its TOML twin must parse to the
+/// same value as the JSON example, and into the Rust types.
+#[test]
+fn the_world_table_in_toml_matches_its_json_example() {
+    let dir = spec_dir().join("examples/world");
+    let text = std::fs::read_to_string(dir.join("World.full.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("World.full.toml parses");
+    let from_toml = serde_json::to_value(&doc["world"]).unwrap();
+    assert_eq!(
+        numbers_as_f64(from_toml.clone()),
+        numbers_as_f64(read_json(&dir.join("World.full.json")))
+    );
+    let typed: World = doc["world"].clone().try_into().expect("[world] fits World");
+    assert_eq!(
+        numbers_as_f64(serde_json::to_value(typed).unwrap()),
+        numbers_as_f64(from_toml)
+    );
 }
 
 #[test]
@@ -201,7 +245,67 @@ fn the_probe_channel_and_global_match_the_schema() {
         schema["$defs"]["ProbeBusyReason"]["enum"],
         serde_json::json!([
             plumb_protocol::protocol::BUSY_LOAD,
-            plumb_protocol::protocol::BUSY_INPUT
+            plumb_protocol::protocol::BUSY_INPUT,
+            plumb_protocol::protocol::BUSY_TIMER
         ])
+    );
+}
+
+/// The snapshot id is a hash of its key, the same in every language. The
+/// test vector is also in spec/world.md.
+#[test]
+fn a_snapshot_id_is_the_hash_of_its_key() {
+    let key: SnapshotKey = serde_json::from_value(read_json(
+        &spec_dir().join("examples/protocol/SnapshotKey.two-runs.json"),
+    ))
+    .unwrap();
+    assert_eq!(
+        key.id(),
+        "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa"
+    );
+    let other = SnapshotKey {
+        inputs: format!("sha256:{}", "cd".repeat(32)),
+        ..key.clone()
+    };
+    assert_ne!(other.id(), key.id(), "changed inputs give a new id");
+}
+
+/// Fields the schema requires but allows to be null must be present in
+/// Rust too: a missing one is not read as null.
+#[test]
+fn required_nullable_fields_must_be_present() {
+    let missing = serde_json::json!({"now_ms": 0, "fired": 0, "pending": 0});
+    assert!(serde_json::from_value::<ProbeClockState>(missing).is_err());
+    let null = serde_json::json!({"now_ms": 0, "fired": 0, "pending": 0, "next_due_ms": null});
+    assert!(serde_json::from_value::<ProbeClockState>(null).is_ok());
+}
+
+/// A snapshot's inputs fold the device, the clock and the seed into the
+/// setup function's hash, the same in every language. The vectors are
+/// also in spec/world.md.
+#[test]
+fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
+    use plumb_protocol::world::{snapshot_inputs, ClockDecl, ClockMode, Device, Viewport};
+    let setup = format!("sha256:{}", "ab".repeat(32));
+    assert_eq!(
+        snapshot_inputs(&setup, None, None, None),
+        "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28"
+    );
+    let device = Device {
+        locale: Some("en-GB".into()),
+        timezone: Some("Europe/London".into()),
+        viewport: Some(Viewport {
+            width: 1280,
+            height: 720,
+            device_pixel_ratio: Some(1.5),
+        }),
+    };
+    let clock = ClockDecl {
+        mode: Some(ClockMode::Virtual),
+        start: Some("2026-01-01T09:00:00Z".into()),
+    };
+    assert_eq!(
+        snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
+        "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac"
     );
 }

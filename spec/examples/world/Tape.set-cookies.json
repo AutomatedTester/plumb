@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "test": "npm:@plumb/e2e::sign in",
+  "recorded_at": "2026-12-20T15:00:00Z",
+  "entries": [
+    {
+      "request": { "method": "POST", "url": "https://app.test/login", "body": "{\"user\":\"a\"}" },
+      "response": { "status": 302, "headers": { "location": "/home", "set-cookie": ["sid=1; Path=/", "theme=dark; Path=/"] } }
+    }
+  ]
+}

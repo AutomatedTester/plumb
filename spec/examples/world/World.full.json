@@ -1,0 +1,44 @@
+{
+  "network": "gated",
+  "fixtures": {
+    "empty-index": {
+      "match": { "method": "GET", "url": "http://127.0.0.1:*/timelines/index.json" },
+      "response": { "status": 200, "headers": { "content-type": "application/json" }, "json": { "runs": [] } }
+    },
+    "missing-blob": {
+      "match": { "url": "http://127.0.0.1:*/blobs/*" },
+      "response": { "status": 404, "body": "no such blob" }
+    },
+    "logo": {
+      "match": { "url": "https://cdn.example.com/logo.png" },
+      "response": { "file": "e2e/fixtures/logo.png", "headers": { "content-type": "image/png" } }
+    }
+  },
+  "tapes": { "dir": "tapes" },
+  "pass_through": ["localhost:*", "127.0.0.1:7778", "*.googleapis.com"],
+  "polls": [{ "method": "GET", "url": "http://127.0.0.1:*/timelines/*/events.json?from=*" }],
+  "clock": { "mode": "virtual", "start": "2026-01-01T09:00:00Z" },
+  "seed": 1234,
+  "device": { "locale": "en-GB", "timezone": "Europe/London", "viewport": { "width": 1280, "height": 720, "device_pixel_ratio": 2 } },
+  "snapshots": {
+    "two-runs-one-failed": { "setup": "e2e/snapshots/runs.ts#twoRunsOneFailed" }
+  },
+  "snapshot": "two-runs-one-failed",
+  "overrides": [
+    {
+      "tests": "npm:@plumb/e2e::live view/*",
+      "device": { "viewport": { "width": 390, "height": 844 } },
+      "snapshot": "two-runs-one-failed"
+    },
+    {
+      "tests": "npm:@plumb/e2e::network log shows a failed request",
+      "fixtures": {
+        "server-error": {
+          "match": { "method": "GET", "url": "http://127.0.0.1:*/api/runs" },
+          "response": { "status": 500, "body": "boom" }
+        }
+      },
+      "pass_through": []
+    }
+  ]
+}

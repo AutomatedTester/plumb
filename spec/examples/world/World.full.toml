@@ -1,0 +1,45 @@
+# The TOML twin of World.full.json: the [world] table as it is written in
+# plumb.toml. The tests parse it and check it equals the JSON example.
+# Times are quoted strings, not TOML datetimes.
+
+[world]
+network = "gated"
+pass_through = ["localhost:*", "127.0.0.1:7778", "*.googleapis.com"]
+polls = [{ method = "GET", url = "http://127.0.0.1:*/timelines/*/events.json?from=*" }]
+seed = 1234
+snapshot = "two-runs-one-failed"
+tapes = { dir = "tapes" }
+clock = { mode = "virtual", start = "2026-01-01T09:00:00Z" }
+
+[world.device]
+locale = "en-GB"
+timezone = "Europe/London"
+viewport = { width = 1280, height = 720, device_pixel_ratio = 2 }
+
+[world.fixtures.empty-index]
+match = { method = "GET", url = "http://127.0.0.1:*/timelines/index.json" }
+response = { status = 200, headers = { content-type = "application/json" }, json = { runs = [] } }
+
+[world.fixtures.missing-blob]
+match = { url = "http://127.0.0.1:*/blobs/*" }
+response = { status = 404, body = "no such blob" }
+
+[world.fixtures.logo]
+match = { url = "https://cdn.example.com/logo.png" }
+response = { file = "e2e/fixtures/logo.png", headers = { content-type = "image/png" } }
+
+[world.snapshots.two-runs-one-failed]
+setup = "e2e/snapshots/runs.ts#twoRunsOneFailed"
+
+[[world.overrides]]
+tests = "npm:@plumb/e2e::live view/*"
+snapshot = "two-runs-one-failed"
+device = { viewport = { width = 390, height = 844 } }
+
+[[world.overrides]]
+tests = "npm:@plumb/e2e::network log shows a failed request"
+pass_through = []
+
+[world.overrides.fixtures.server-error]
+match = { method = "GET", url = "http://127.0.0.1:*/api/runs" }
+response = { status = 500, body = "boom" }

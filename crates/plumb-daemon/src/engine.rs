@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, Error, Node, RunItem, TestRunParams,
-        TimelineQueryParams,
+        AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
+        ClockState, DivergeParams, DivergeResult, Error, Node, RunItem, SnapshotInfo,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -84,6 +85,40 @@ pub trait Engine: Send + Sync + 'static {
     /// Runs tests under a run id the daemon allocated.
     async fn test(&self, _run: &str, _: TestRunParams) -> EngineResult<Vec<RunItem>> {
         ni("test.run")
+    }
+
+    async fn clock_advance(
+        &self,
+        _: &Session,
+        _: ClockAdvanceParams,
+    ) -> EngineResult<ClockAdvanceResult> {
+        ni("clock.advance")
+    }
+
+    async fn clock_now(&self, _: &Session) -> EngineResult<ClockState> {
+        ni("clock.now")
+    }
+
+    async fn snapshot_save(
+        &self,
+        _: &Session,
+        _: SnapshotSaveParams,
+    ) -> EngineResult<SnapshotInfo> {
+        ni("snapshot.save")
+    }
+
+    /// Compares a run with its baseline. The daemon passes `max_bytes` on;
+    /// the engine cuts the reply to fit.
+    async fn diverge(&self, _: &DivergeParams) -> EngineResult<DivergeResult> {
+        ni("timeline.diverge")
+    }
+
+    async fn snapshot_restore(
+        &self,
+        _: &Session,
+        _: SnapshotRestoreParams,
+    ) -> EngineResult<SnapshotInfo> {
+        ni("snapshot.restore")
     }
 }
 

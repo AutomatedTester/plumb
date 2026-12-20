@@ -97,3 +97,14 @@ test("a root op replaces the whole tree, as a navigation does, even when the ver
   assert.deepEqual(names(next.root), ["document Receipt"]);
   assert.ok(names(tree.root).includes("heading Order confirmed"), "the input tree is unchanged");
 });
+
+test("summary describes the phase 2 clock events", () => {
+  const clock = (body: Record<string, unknown>) => summary({ seq: 0, t: 0, stream: "clock", run: "r", body });
+  assert.equal(clock({ kind: "start", mode: "real", wall: "2026-12-20T15:00:00Z" }), "wall-clock");
+  assert.equal(
+    clock({ kind: "start", mode: "virtual", wall: "2026-01-01T09:00:00Z", seed: 7 }),
+    "virtual clock from 2026-01-01T09:00:00Z, seed 7",
+  );
+  assert.equal(clock({ kind: "advance", from: 0, to: 30_000_000_000, reason: "duration", fired: 2 }), "advance 30000 ms, 2 timers fired");
+  assert.equal(clock({ kind: "escaped", api: "Worker setTimeout" }), "escaped the clock: Worker setTimeout");
+});

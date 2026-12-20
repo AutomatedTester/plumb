@@ -1,9 +1,19 @@
 //! JSON-RPC messages, the semantic tree and the probe channel.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::timeline::{Event, Stream};
+use crate::timeline::{ClockMode, Event, Stream};
+
+/// A field that must be present but may be `null`: unlike a plain
+/// `Option`, a missing field is an error, as in the schema.
+fn nullable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
+}
 
 /// The protocol's version marker, always `"2.0"`.
 pub const JSONRPC: &str = "2.0";
@@ -32,10 +42,20 @@ pub enum Method {
     BuildRun,
     #[serde(rename = "test.run")]
     TestRun,
+    #[serde(rename = "clock.advance")]
+    ClockAdvance,
+    #[serde(rename = "clock.now")]
+    ClockNow,
+    #[serde(rename = "snapshot.save")]
+    SnapshotSave,
+    #[serde(rename = "snapshot.restore")]
+    SnapshotRestore,
+    #[serde(rename = "timeline.diverge")]
+    TimelineDiverge,
 }
 
 impl Method {
-    pub const ALL: [Method; 10] = [
+    pub const ALL: [Method; 15] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -46,6 +66,11 @@ impl Method {
         Method::TimelineQuery,
         Method::BuildRun,
         Method::TestRun,
+        Method::ClockAdvance,
+        Method::ClockNow,
+        Method::SnapshotSave,
+        Method::SnapshotRestore,
+        Method::TimelineDiverge,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -62,6 +87,11 @@ impl Method {
             Method::TimelineQuery => Some("TimelineQueryParams"),
             Method::BuildRun => Some("BuildRunParams"),
             Method::TestRun => Some("TestRunParams"),
+            Method::ClockAdvance => Some("ClockAdvanceParams"),
+            Method::ClockNow => Some("SessionRef"),
+            Method::SnapshotSave => Some("SnapshotSaveParams"),
+            Method::SnapshotRestore => Some("SnapshotRestoreParams"),
+            Method::TimelineDiverge => Some("DivergeParams"),
         }
     }
 
@@ -77,6 +107,10 @@ impl Method {
             Method::AssertState | Method::AssertHistory => Some("AssertResult"),
             Method::TimelineQuery => Some("TimelineQueryResult"),
             Method::BuildRun | Method::TestRun => Some("RunResult"),
+            Method::ClockAdvance => Some("ClockAdvanceResult"),
+            Method::ClockNow => Some("ClockState"),
+            Method::SnapshotSave | Method::SnapshotRestore => Some("SnapshotInfo"),
+            Method::TimelineDiverge => Some("DivergeResult"),
         }
     }
 
@@ -93,6 +127,11 @@ impl Method {
             Method::TimelineQuery => "timeline.query",
             Method::BuildRun => "build.run",
             Method::TestRun => "test.run",
+            Method::ClockAdvance => "clock.advance",
+            Method::ClockNow => "clock.now",
+            Method::SnapshotSave => "snapshot.save",
+            Method::SnapshotRestore => "snapshot.restore",
+            Method::TimelineDiverge => "timeline.diverge",
         }
     }
 }
@@ -358,6 +397,14 @@ pub enum ProbeMessage {
     Version { version: u64 },
     #[serde(rename = "log")]
     Log { level: LogLevel, text: String },
+    /// A timer or time source the clock probe could not take over. It runs
+    /// on real time; the daemon records it as an escaped clock event.
+    #[serde(rename = "clock.escaped")]
+    ClockEscaped {
+        api: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 /// The BiDi channel the in-page probe sends [`ProbeMessage`]s on: the
@@ -375,9 +422,14 @@ pub const BUSY_LOAD: &str = "load";
 /// The busy reason for an input the page has not finished handling.
 pub const BUSY_INPUT: &str = "input";
 
+/// The busy reason for a timer due at or before the clock's position that
+/// has not finished running.
+pub const BUSY_TIMER: &str = "timer";
+
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
-/// for `snapshot`, a [`ProbeHitTest`] for `hitTest` and `null` for
-/// `register`.
+/// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
+/// for `clock.advance` and `clock.now`, and `null` for `register` and
+/// `mark`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeCommand {
@@ -392,6 +444,13 @@ pub enum ProbeCommand {
     /// busy as usual. Replies null.
     #[serde(rename = "mark")]
     Mark,
+    /// Moves the page's virtual clock to `to_ms` (a `Date.now` value),
+    /// running each timer and animation frame due on the way, in due order.
+    #[serde(rename = "clock.advance")]
+    ClockAdvance { to_ms: f64 },
+    /// Reads the page's virtual clock.
+    #[serde(rename = "clock.now")]
+    ClockNow,
 }
 
 /// The probe's reply to [`ProbeCommand::Snapshot`].
@@ -405,6 +464,31 @@ pub struct ProbeSnapshot {
 /// The probe's reply to [`ProbeCommand::HitTest`]: the id of the node at
 /// the point, or `None` when no node is there.
 pub type ProbeHitTest = Option<String>;
+
+/// The clock probe's reply to `clock.advance` and `clock.now`. Times are
+/// `Date.now` values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeClockState {
+    pub now_ms: f64,
+    /// Timers and animation frames this command ran (0 for `clock.now`).
+    pub fired: u64,
+    pub pending: u64,
+    /// When the earliest pending timer is due; `None` (null) when none is.
+    #[serde(deserialize_with = "nullable")]
+    pub next_due_ms: Option<f64>,
+}
+
+/// What the clock probe starts from in a new document. The daemon writes
+/// it into the clock probe's preload function and replaces that preload
+/// script whenever the clock moves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeClockConfig {
+    /// The virtual clock's position, a `Date.now` value.
+    pub now_ms: f64,
+    pub seed: u32,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -618,4 +702,304 @@ pub struct RunResult {
     pub outcome: Outcome,
     pub run: String,
     pub items: Vec<RunItem>,
+}
+
+/// Where `clock.advance` moves the clock to, besides a duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockTarget {
+    NextTimer,
+}
+
+/// Exactly one of `ms` and `to`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockAdvanceParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<ClockTarget>,
+}
+
+/// The session's clock. `t` and `next_due` are nanoseconds on the run
+/// clock, the space of [`Event::t`]; `wall_ms` is what `Date.now` returns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockState {
+    pub mode: ClockMode,
+    pub t: u64,
+    pub wall_ms: f64,
+    pub pending: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<u64>,
+}
+
+/// Where the clock moved, how many timers fired, and the clock afterwards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockAdvanceResult {
+    pub from: u64,
+    pub to: u64,
+    pub fired: u64,
+    pub wall_ms: f64,
+    pub pending: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<u64>,
+}
+
+/// What a snapshot is built from. Its [`id`](SnapshotKey::id) is a hash of
+/// these three, so a changed setup function or device gives a new snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotKey {
+    pub name: String,
+    /// The setup function: a module path relative to `plumb.toml`,
+    /// optionally `#export`.
+    pub setup: String,
+    /// The dependency hash of the setup function and the device settings.
+    pub inputs: String,
+}
+
+impl SnapshotKey {
+    /// `sha256:<hex>` of `plumb.snapshot.v1\n<name>\n<setup>\n<inputs>`.
+    pub fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let text = format!(
+            "plumb.snapshot.v1\n{}\n{}\n{}",
+            self.name, self.setup, self.inputs
+        );
+        let digest = Sha256::digest(text.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    }
+}
+
+/// Saves the browser state of the session's user context as the snapshot
+/// for this key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSaveParams {
+    pub session: String,
+    pub name: String,
+    pub setup: String,
+    pub inputs: String,
+}
+
+impl SnapshotSaveParams {
+    pub fn key(&self) -> SnapshotKey {
+        SnapshotKey {
+            name: self.name.clone(),
+            setup: self.setup.clone(),
+            inputs: self.inputs.clone(),
+        }
+    }
+}
+
+/// Replaces the session's browser state with a saved snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRestoreParams {
+    pub session: String,
+    pub id: String,
+}
+
+/// A saved snapshot and the blob that holds its [`SnapshotState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub name: String,
+    pub blob: String,
+    pub bytes: u64,
+}
+
+/// The browser state a snapshot holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotState {
+    pub cookies: Vec<SnapshotCookie>,
+    pub origins: Vec<SnapshotOrigin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+    /// The browser's default, for a cookie set without the attribute.
+    Default,
+}
+
+/// A cookie, as BiDi's `network.Cookie` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: SameSite,
+    /// How `value` is written: UTF-8 text when absent, or base64 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<crate::world::BodyEncoding>,
+    /// Seconds since the epoch; `None` for a session cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotOrigin {
+    pub origin: String,
+    pub local_storage: std::collections::BTreeMap<String, String>,
+    pub session_storage: std::collections::BTreeMap<String, String>,
+    pub indexed_db: Vec<SnapshotDatabase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotDatabase {
+    pub name: String,
+    pub version: u64,
+    pub stores: Vec<SnapshotStore>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotStore {
+    pub name: String,
+    /// `None` (null) for out-of-line keys.
+    #[serde(deserialize_with = "nullable")]
+    pub key_path: Option<KeyPath>,
+    pub auto_increment: bool,
+    pub indexes: Vec<SnapshotIndex>,
+    pub records: Vec<SnapshotRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotIndex {
+    pub name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub key_path: Option<KeyPath>,
+    pub unique: bool,
+    pub multi_entry: bool,
+}
+
+/// An IndexedDB key path: one path or several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeyPath {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// One IndexedDB record. Keys and values are JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRecord {
+    pub key: Value,
+    pub value: Value,
+}
+
+/// Compares a run's timeline with a baseline's. `baseline` defaults to the
+/// last passing run of the same test at the nearest ancestor commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergeParams {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DivergeOutcome {
+    Same,
+    Diverged,
+}
+
+/// The reply to `timeline.diverge`. `first` is present exactly when the
+/// outcome is [`DivergeOutcome::Diverged`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergeResult {
+    pub run: String,
+    pub baseline: String,
+    pub outcome: DivergeOutcome,
+    /// Events matched before the first difference, or in all.
+    pub aligned: u64,
+    /// Both runs have the same `dep_hash`.
+    pub same_inputs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Divergence>,
+    /// Present when the same inputs gave different outcomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nondeterminism: Option<Nondeterminism>,
+    pub bytes: u64,
+}
+
+/// Undeclared nondeterminism: the dependency that escaped, where Plumb can
+/// tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nondeterminism {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escaped: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DivergenceKind {
+    /// Both runs have an event here and they differ.
+    Changed,
+    /// The baseline has an event this run lacks.
+    Missing,
+    /// This run has an event the baseline lacks.
+    Extra,
+}
+
+/// The first difference between two timelines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Divergence {
+    pub kind: DivergenceKind,
+    /// The one-line report CI prints.
+    pub line: String,
+    /// This run's event; absent when the kind is `missing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+    /// The baseline's event; absent when the kind is `extra`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterpart: Option<Event>,
+    pub frames: DivergenceFrames,
+}
+
+/// The frames just before and after the difference, in each run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergenceFrames {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<FrameRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<FrameRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_before: Option<FrameRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_after: Option<FrameRef>,
+}
+
+/// A frame event: its run, its seq and the blob holding the image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameRef {
+    pub run: String,
+    pub seq: u64,
+    pub blob: String,
 }

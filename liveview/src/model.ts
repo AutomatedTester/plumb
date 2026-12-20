@@ -195,7 +195,22 @@ export function summary(event: TimelineEvent): string {
     case "frame":
       return `frame ${String(b["media_type"] ?? "")}`.trim();
     case "clock":
-      return String(b["source"] ?? "clock");
+      return summarizeClock(b);
+  }
+}
+
+function summarizeClock(b: Record<string, unknown>): string {
+  switch (b["kind"]) {
+    case "start":
+      return b["mode"] === "real"
+        ? "wall-clock"
+        : `virtual clock from ${String(b["wall"])}${b["seed"] === undefined ? "" : `, seed ${String(b["seed"])}`}`;
+    case "advance":
+      return `advance ${(Number(b["to"]) - Number(b["from"])) / 1_000_000} ms, ${String(b["fired"])} timers fired`;
+    case "escaped":
+      return `escaped the clock: ${String(b["api"])}`;
+    default:
+      return "clock";
   }
 }
 

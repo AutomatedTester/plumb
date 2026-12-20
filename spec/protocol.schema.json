@@ -50,7 +50,12 @@
         "assert.history",
         "timeline.query",
         "build.run",
-        "test.run"
+        "test.run",
+        "clock.advance",
+        "clock.now",
+        "snapshot.save",
+        "snapshot.restore",
+        "timeline.diverge"
       ]
     },
     "Error": {
@@ -256,6 +261,17 @@
             "text": { "type": "string" }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "A timer or time source the clock probe could not take over, such as a worker's timers. It runs on real time; the daemon records it as an escaped clock event.",
+          "type": "object",
+          "required": ["type", "api"],
+          "properties": {
+            "type": { "const": "clock.escaped" },
+            "api": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string" }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -268,11 +284,11 @@
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
-      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. See spec/probe.md.",
-      "enum": ["load", "input"]
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. See spec/probe.md.",
+      "enum": ["load", "input", "timer"]
     },
     "ProbeCommand": {
-      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest and null for register.",
+      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register and mark.",
       "oneOf": [
         {
           "type": "object",
@@ -303,6 +319,20 @@
             "periodic": { "type": "boolean" }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Moves the page's virtual clock to to_ms (a Date.now value), running each timer and animation frame due on the way in due order. to_ms before the clock's position is a tool error. Replies ProbeClockState.",
+          "type": "object",
+          "required": ["type", "to_ms"],
+          "properties": { "type": { "const": "clock.advance" }, "to_ms": { "type": "number" } },
+          "additionalProperties": false
+        },
+        {
+          "description": "Reads the page's virtual clock. Replies ProbeClockState.",
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "clock.now" } },
+          "additionalProperties": false
         }
       ]
     },
@@ -319,6 +349,25 @@
     "ProbeHitTest": {
       "description": "The probe's reply to a hitTest command: the id of the node at the point, or null when no node is there.",
       "type": ["string", "null"]
+    },
+    "ProbeClockState": {
+      "description": "The clock probe's reply to clock.advance and clock.now. Times are Date.now values. fired counts the timers and animation frames this command ran (0 for clock.now). next_due_ms is when the earliest pending timer is due, or null when none is.",
+      "type": "object",
+      "required": ["now_ms", "fired", "pending", "next_due_ms"],
+      "properties": {
+        "now_ms": { "type": "number" },
+        "fired": { "type": "integer", "minimum": 0 },
+        "pending": { "type": "integer", "minimum": 0 },
+        "next_due_ms": { "type": ["number", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "ProbeClockConfig": {
+      "description": "What the clock probe starts from in a new document: the virtual clock's position (a Date.now value) and the random seed. The daemon writes it into the clock probe's preload function and replaces that preload script whenever the clock moves. See spec/probe.md.",
+      "type": "object",
+      "required": ["now_ms", "seed"],
+      "properties": { "now_ms": { "type": "number" }, "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 } },
+      "additionalProperties": false
     },
     "SessionNewParams": {
       "type": "object",
@@ -498,6 +547,241 @@
             "additionalProperties": false
           }
         }
+      },
+      "additionalProperties": false
+    },
+    "ClockAdvanceParams": {
+      "description": "Moves the session's virtual clock forward by ms milliseconds, or to the next due timer. Timers due on the way run in due order, and the call returns once the app is settled. With no timer pending, to next_timer moves nothing and reports fired 0, from equal to to. On a session whose clock is real, it fails with invalid_params.",
+      "type": "object",
+      "required": ["session"],
+      "properties": { "session": { "type": "string" }, "ms": { "type": "number", "minimum": 0 }, "to": { "const": "next_timer" } },
+      "oneOf": [{ "required": ["ms"] }, { "required": ["to"] }],
+      "additionalProperties": false
+    },
+    "ClockState": {
+      "description": "The session's clock. t is nanoseconds on the run clock (the space of Event.t), wall_ms what Date.now returns in the page, pending the number of timers waiting, and next_due the t of the earliest, absent when none is waiting or the clock is real.",
+      "type": "object",
+      "required": ["mode", "t", "wall_ms", "pending"],
+      "properties": {
+        "mode": { "enum": ["virtual", "real"] },
+        "t": { "type": "integer", "minimum": 0 },
+        "wall_ms": { "type": "number" },
+        "pending": { "type": "integer", "minimum": 0 },
+        "next_due": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "ClockAdvanceResult": {
+      "description": "Where the clock moved, on the run clock, how many timers fired, and the clock afterwards. It is recorded as an advance event on the clock stream.",
+      "type": "object",
+      "required": ["from", "to", "fired", "wall_ms", "pending"],
+      "properties": {
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 },
+        "fired": { "type": "integer", "minimum": 0 },
+        "wall_ms": { "type": "number" },
+        "pending": { "type": "integer", "minimum": 0 },
+        "next_due": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotKey": {
+      "description": "What a snapshot is built from: its name, its setup function (as world.schema.json#/$defs/SnapshotDecl writes it) and inputs, the dependency hash the build graph gives the setup function together with the device settings. Its id is sha256 of the UTF-8 text plumb.snapshot.v1, name, setup and inputs, each followed by a newline except the last, written as sha256:<hex>. See spec/world.md for a test vector.",
+      "type": "object",
+      "required": ["name", "setup", "inputs"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotSaveParams": {
+      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id.",
+      "type": "object",
+      "required": ["session", "name", "setup", "inputs"],
+      "properties": {
+        "session": { "type": "string" },
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotRestoreParams": {
+      "description": "Replaces the browser state of the session's user context with a saved snapshot, before the app is opened. An id with no saved snapshot fails with not_found, whose next call is snapshot.save.",
+      "type": "object",
+      "required": ["session", "id"],
+      "properties": { "session": { "type": "string" }, "id": { "$ref": "timeline.schema.json#/$defs/Hash" } },
+      "additionalProperties": false
+    },
+    "SnapshotInfo": {
+      "description": "A saved snapshot: its id, its name, and the blob holding its SnapshotState and that blob's size.",
+      "type": "object",
+      "required": ["id", "name", "blob", "bytes"],
+      "properties": {
+        "id": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "name": { "type": "string" },
+        "blob": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotState": {
+      "description": "The browser state a snapshot holds, as stored in its blob. Values in IndexedDB are JSON; a store holding a value JSON cannot express, such as a Blob, cannot be saved and fails with tool_error.",
+      "type": "object",
+      "required": ["cookies", "origins"],
+      "properties": {
+        "cookies": { "type": "array", "items": { "$ref": "#/$defs/SnapshotCookie" } },
+        "origins": { "type": "array", "items": { "$ref": "#/$defs/SnapshotOrigin" } }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotCookie": {
+      "description": "A cookie, as BiDi's network.Cookie gives it. expiry is seconds since the epoch; absent for a session cookie.",
+      "type": "object",
+      "required": ["name", "value", "domain", "path", "http_only", "secure", "same_site"],
+      "properties": {
+        "name": { "type": "string" },
+        "value": { "type": "string" },
+        "domain": { "type": "string" },
+        "path": { "type": "string" },
+        "http_only": { "type": "boolean" },
+        "secure": { "type": "boolean" },
+        "same_site": { "enum": ["strict", "lax", "none", "default"] },
+          "encoding": { "description": "How value is written: UTF-8 text when absent, or base64 bytes.", "enum": ["utf8", "base64"] },
+        "expiry": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotOrigin": {
+      "type": "object",
+      "required": ["origin", "local_storage", "session_storage", "indexed_db"],
+      "properties": {
+        "origin": { "type": "string" },
+        "local_storage": { "type": "object", "additionalProperties": { "type": "string" } },
+        "session_storage": { "type": "object", "additionalProperties": { "type": "string" } },
+        "indexed_db": { "type": "array", "items": { "$ref": "#/$defs/SnapshotDatabase" } }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotDatabase": {
+      "type": "object",
+      "required": ["name", "version", "stores"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 },
+        "stores": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "key_path", "auto_increment", "indexes", "records"],
+            "properties": {
+              "name": { "type": "string" },
+              "key_path": { "$ref": "#/$defs/KeyPath" },
+              "auto_increment": { "type": "boolean" },
+              "indexes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "key_path", "unique", "multi_entry"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "key_path": { "$ref": "#/$defs/KeyPath" },
+                    "unique": { "type": "boolean" },
+                    "multi_entry": { "type": "boolean" }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "records": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["key", "value"],
+                  "properties": { "key": {}, "value": {} },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeyPath": {
+      "description": "An IndexedDB key path: one path, several, or null for out-of-line keys.",
+      "type": ["string", "array", "null"],
+      "items": { "type": "string" }
+    },
+    "DivergeParams": {
+      "description": "Aligns a run's timeline with a baseline's, event by event, and reports the first event that differs. baseline defaults to the accepted baseline: the last passing run of the same test at the nearest ancestor commit of the run's commit. With no baseline to compare against, it fails with not_found. max_bytes bounds the reply as in tree.get: an event body that does not fit is replaced by a BlobRef. spec/diverge.md says which events and fields are compared.",
+      "type": "object",
+      "required": ["run"],
+      "properties": { "run": { "type": "string" }, "baseline": { "type": "string" }, "max_bytes": { "type": "integer", "minimum": 1 } },
+      "additionalProperties": false
+    },
+    "DivergeResult": {
+      "description": "outcome same: the two timelines align to the end, aligned counting the events matched. diverged: first is the first difference, after aligned matching events. same_inputs is true when both runs have a dep_hash and it is the same. When it is true and their outcomes differ, the difference is undeclared nondeterminism, and nondeterminism names the dependency that escaped where Plumb can tell. bytes is the size of the reply.",
+      "type": "object",
+      "required": ["run", "baseline", "outcome", "aligned", "same_inputs", "bytes"],
+      "properties": {
+        "run": { "type": "string" },
+        "baseline": { "type": "string" },
+        "outcome": { "enum": ["same", "diverged"] },
+        "aligned": { "type": "integer", "minimum": 0 },
+        "same_inputs": { "type": "boolean" },
+        "first": { "$ref": "#/$defs/Divergence" },
+        "nondeterminism": { "type": "object", "properties": { "escaped": { "type": "string" } }, "additionalProperties": false },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "if": { "properties": { "outcome": { "const": "diverged" } } },
+      "then": { "required": ["first"] },
+      "else": { "not": { "anyOf": [{ "required": ["first"] }, { "required": ["nondeterminism"] }] } },
+      "additionalProperties": false
+    },
+    "Divergence": {
+      "description": "The first difference. changed: both runs have an event at this point and they differ. missing: the baseline has an event this run lacks. extra: this run has an event the baseline lacks. event is this run's, counterpart the baseline's. line is the one-line report CI prints. frames are the frames just before and after the difference in each run, each fetchable from the blob store by its hash; a frame that does not exist is absent.",
+      "type": "object",
+      "required": ["kind", "line", "frames"],
+      "properties": {
+        "kind": { "enum": ["changed", "missing", "extra"] },
+        "line": { "type": "string", "minLength": 1 },
+        "event": { "$ref": "timeline.schema.json#/$defs/Event" },
+        "counterpart": { "$ref": "timeline.schema.json#/$defs/Event" },
+        "frames": {
+          "type": "object",
+          "properties": {
+            "before": { "$ref": "#/$defs/FrameRef" },
+            "after": { "$ref": "#/$defs/FrameRef" },
+            "baseline_before": { "$ref": "#/$defs/FrameRef" },
+            "baseline_after": { "$ref": "#/$defs/FrameRef" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "changed" } } }, "then": { "required": ["event", "counterpart"] } },
+        {
+          "if": { "properties": { "kind": { "const": "missing" } } },
+          "then": { "required": ["counterpart"], "not": { "required": ["event"] } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "extra" } } },
+          "then": { "required": ["event"], "not": { "required": ["counterpart"] } }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "FrameRef": {
+      "description": "A frame event of a run: its run, its seq and the blob holding the image.",
+      "type": "object",
+      "required": ["run", "seq", "blob"],
+      "properties": {
+        "run": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "blob": { "$ref": "timeline.schema.json#/$defs/Hash" }
       },
       "additionalProperties": false
     }
