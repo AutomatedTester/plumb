@@ -374,11 +374,20 @@ var __plumbIdle = (() => {
       },
       capture
     );
+    let navigating;
     win.addEventListener(
       "pagehide",
       () => {
-        void tracker.begin("navigation");
+        navigating ??= tracker.begin("navigation");
         if (isChild) tracker.flush();
+      },
+      capture
+    );
+    win.addEventListener(
+      "pageshow",
+      () => {
+        navigating?.();
+        navigating = void 0;
       },
       capture
     );
