@@ -14,8 +14,8 @@ use plumb_browser::{
 use plumb_protocol::{
     timeline::AnsweredBy,
     world::{
-        Fixture, FixtureResponse, HeaderValue, NetworkMode, RequestMatch, Tape, TapeEntry,
-        TapeRequest, TapeResponse, World,
+        BodyEncoding, Fixture, FixtureResponse, HeaderValue, NetworkMode, RequestMatch, Tape,
+        TapeEntry, TapeRequest, TapeResponse, World,
     },
 };
 use plumb_world::{
@@ -486,6 +486,76 @@ async fn an_open_world_intercepts_nothing() {
     assert_eq!(page_text(&browser).await, "served");
     let report = within(gate.stop()).await;
     assert!(report.handled.is_empty());
+}
+
+#[tokio::test]
+async fn record_mode_tapes_request_bodies() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    // A JSON body, then bytes that are not UTF-8.
+    let expression = format!(
+        "(async () => {{\
+           await (await fetch({json:?}, {{method: 'POST', \
+             headers: {{'content-type': 'application/json'}}, \
+             body: JSON.stringify({{name: 'run', n: 1}})}})).text();\
+           await (await fetch({bytes:?}, {{method: 'PUT', \
+             body: new Uint8Array([0, 159, 146, 150])}})).text();\
+           return 'done';\
+         }})()",
+        json = format!("{origin}/api"),
+        bytes = format!("{origin}/api?bytes"),
+    );
+    let done = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": expression,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(done["result"]["value"], "done", "{done}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let bodies: Vec<_> = report
+        .recorded
+        .iter()
+        .filter(|e| e.request.method != "GET")
+        .map(|e| {
+            (
+                e.request.method.clone(),
+                e.request.body.clone(),
+                e.request.encoding,
+            )
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            (
+                "POST".to_owned(),
+                Some(r#"{"name":"run","n":1}"#.to_owned()),
+                None
+            ),
+            (
+                "PUT".to_owned(),
+                Some("AJ+Slg==".to_owned()),
+                Some(BodyEncoding::Base64)
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
