@@ -59,6 +59,9 @@ impl TreeStore {
         // A lone root op is a navigation: the new page's probe numbers its
         // versions from 1 again, so its diff may go backwards.
         let restart = matches!(diff.ops.as_slice(), [TreeOp::Root { .. }]);
+        if !restart && diff.ops.iter().any(|o| matches!(o, TreeOp::Root { .. })) {
+            return Err(err("a root op must be the only op in its diff".into()));
+        }
         if restart && diff.to_version == 0 {
             return Err(err("a root diff must go to version 1 or later".into()));
         }
