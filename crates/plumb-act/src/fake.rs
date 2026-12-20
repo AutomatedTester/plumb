@@ -254,7 +254,7 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
             .push_back(ProbeMessage::ClockEscaped { api, detail });
     }
     s.messages.push_back(ProbeMessage::Busy {
-        reasons: vec!["clock".into()],
+        reasons: vec![plumb_protocol::protocol::BUSY_CLOCK.into()],
     });
     if let Some(reasons) = after {
         s.messages.push_back(ProbeMessage::Busy { reasons });

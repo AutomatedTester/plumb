@@ -272,6 +272,18 @@ test("every advance marks the page busy with clock first, so the daemon can sett
   assert.deepEqual(marks, ["clock", "clock"]);
 });
 
+test("an advance that fails marks nothing", async () => {
+  const p = installed();
+  const marks: string[] = [];
+  clockLink(p.win).mark = (r) => marks.push(r);
+  await assert.rejects(p.clock.advance(START - 1), /before its position/);
+  p.win.setTimeout(() => {}, 10);
+  const first = p.clock.advance(START + 10);
+  await assert.rejects(p.clock.advance(START + 20), /already moving/);
+  await first;
+  assert.deepEqual(marks, ["clock"]);
+});
+
 test("a zero-delay timer awaited in a loop is clamped after five levels too", async () => {
   const p = installed();
   let runs = 0;
@@ -439,8 +451,10 @@ test("a worker's timers escape the clock and are reported once", () => {
 });
 
 /** The idle probe and the clock probe in one fake page, in either order. */
-function page(clockFirst: boolean) {
+function page(clockFirst: boolean, frame = false) {
   const w = fakeWindow();
+  // A frame's window is not its top's.
+  if (frame) (w.win as unknown as { top: object }).top = {};
   const sent: IdleMessage[] = [];
   const tracker = new IdleTracker((m) => sent.push(m), () => 1, queueMicrotask);
   const clock = () =>
@@ -493,6 +507,17 @@ for (const clockFirst of [true, false]) {
     // The mark is the advance's alone: what it runs is busy with timer.
     const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
     assert.equal(clockMarks.length, 1, JSON.stringify(p.sent));
+  });
+
+  test(`a frame's advance sends no clock mark, only what it has pending (${order})`, async () => {
+    const p = page(clockFirst, true);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 1000);
+    await p.clock.advance(START + 1000);
+    await ticks();
+    const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
+    assert.deepEqual(clockMarks, [], JSON.stringify(p.sent));
   });
 
   test(`a due-now timer never sends the clock mark (${order})`, async () => {
