@@ -19,12 +19,16 @@ test everything; read it too.
 ## Pull requests
 
 - Keep pull requests small and against `trunk`. CI must pass before merge.
-- Changes under `spec/` (the protocol and timeline schemas) go in their own
-  pull request, because every workstream builds on them. See "The spec is
-  the source of truth" in CONTRIBUTING.md for the order of steps.
+- Contract changes (`spec/` plus the matching types in
+  `crates/plumb-protocol` and `client/ts`) go in their own pull request, with
+  nothing else in it, because every workstream builds on them. The schema
+  tests fail until the types match, so a schema change alone will not pass
+  CI. See "The spec is the source of truth" in CONTRIBUTING.md for the order
+  of steps.
 - Before handing a pull request over, have an independent review agent
   review it, and push fixes for what it finds.
-- Bring `trunk` into a branch by merging it, not by rebasing.
+- Bring `trunk` into a branch by merging it, not by rebasing, and do not
+  force-push a branch that is under review.
 - Stacked pull requests: before the pull request below yours merges and its
   branch is deleted, retarget yours to `trunk`. Otherwise GitHub can close
   yours when its base branch goes, and a closed pull request cannot be
@@ -52,14 +56,17 @@ CONTRIBUTING.md; change both together.
 See [e2e/README.md](e2e/README.md) for how to run it.
 
 - Find elements by role and accessible name only, never by CSS selector,
-  XPath or test id.
+  XPath, test id or test handle.
 - No sleeps, waits, retries or polling. Plumb tells the test when the app is
-  settled. `e2e/src/lint.ts` enforces this for the suite and the helpers it
-  imports.
+  settled. `e2e/src/lint.ts` enforces this for `e2e/suite/` and the helpers
+  every suite file imports (`src/liveview.ts`, `src/harness.ts`); run it with
+  `npm run lint -w e2e`.
 - Every suite file opens with a `// @live <dependency>: <why>` header that
-  names its one live dependency (the daemon). The lint checks for it.
+  names its one live dependency, for example `// @live plumb-daemon: ...`.
+  The lint checks for it.
 - Suite files take `test` from `e2e/src/harness.ts`, not `node:test`.
 - A tool error (`PlumbToolError`, or a daemon error of kind `tool_error`,
   `not_implemented` or `not_idle`) is never a pass or a fail. The harness
-  reports it as a TODO. Locator errors (`not_found`, `ambiguous`) are the
-  app's, and fail the test.
+  reports it as a TODO. Every other error is the app's and fails the test:
+  locator errors (`not_found`, `ambiguous`), `not_actionable`, and failed
+  actions or assertions (`PlumbFailure`).
