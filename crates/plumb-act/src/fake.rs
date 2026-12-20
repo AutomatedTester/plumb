@@ -119,7 +119,7 @@ pub struct PageState {
 }
 
 /// A clock probe, like probe/web's: timers wait for `clock.advance`, which
-/// marks busy ["timer"] at once and goes idle once what fell due has run.
+/// marks busy ["clock"] at once and goes idle once what fell due has run.
 #[derive(Debug, Clone, Default)]
 pub struct FakeClock {
     pub now_ms: f64,
@@ -254,7 +254,7 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
             .push_back(ProbeMessage::ClockEscaped { api, detail });
     }
     s.messages.push_back(ProbeMessage::Busy {
-        reasons: vec!["timer".into()],
+        reasons: vec!["clock".into()],
     });
     if let Some(reasons) = after {
         s.messages.push_back(ProbeMessage::Busy { reasons });

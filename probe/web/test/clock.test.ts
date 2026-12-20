@@ -262,14 +262,14 @@ test("the probe answers clock.advance and clock.now on __plumbProbe", async () =
   });
 });
 
-test("every advance marks the page busy with timer first, so the daemon can settle after it", async () => {
+test("every advance marks the page busy with clock first, so the daemon can settle after it", async () => {
   const p = installed();
   const marks: string[] = [];
   clockLink(p.win).mark = (r) => marks.push(r);
   await p.clock.advance(START + 10);
   p.win.setTimeout(() => {}, 10);
   await p.clock.advance(START + 100);
-  assert.deepEqual(marks, ["timer", "timer"]);
+  assert.deepEqual(marks, ["clock", "clock"]);
 });
 
 test("a zero-delay timer awaited in a loop is clamped after five levels too", async () => {
@@ -481,17 +481,28 @@ for (const clockFirst of [true, false]) {
     assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
   });
 
-  test(`an advance marks busy with timer, then the page goes idle (${order})`, async () => {
+  test(`an advance marks busy with clock, then the page goes idle (${order})`, async () => {
     const p = page(clockFirst);
     await ticks();
     p.sent.length = 0;
     p.win.setTimeout(() => {}, 1000);
     await p.clock.advance(START + 1000);
     await ticks();
-    assert.deepEqual(p.sent, [
-      { type: "busy", reasons: ["timer"] },
-      { type: "idle", version: 1 },
-    ]);
+    assert.deepEqual(p.sent[0], { type: "busy", reasons: ["clock"] });
+    assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+    // The mark is the advance's alone: what it runs is busy with timer.
+    const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
+    assert.equal(clockMarks.length, 1, JSON.stringify(p.sent));
+  });
+
+  test(`a due-now timer never sends the clock mark (${order})`, async () => {
+    const p = page(clockFirst);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 0);
+    await ticks();
+    const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
+    assert.deepEqual(clockMarks, []);
   });
 }
 

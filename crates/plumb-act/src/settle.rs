@@ -286,10 +286,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_an_advance_it_ends_on_the_idle_following_the_timer_mark() {
+    async fn after_an_advance_it_ends_on_the_idle_following_the_clock_mark() {
         let p = page_saying(vec![
             ProbeMessage::Idle { version: 3 },
-            busy(&["timer"]),
+            busy(&["clock"]),
             busy(&["fetch GET /api/runs"]),
             ProbeMessage::Idle { version: 4 },
         ]);
@@ -298,9 +298,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_that_merely_includes_timer_is_not_the_advance_mark() {
+    async fn a_busy_that_merely_includes_clock_is_not_the_advance_mark() {
         let p = page_saying(vec![
-            busy(&["fetch GET /a", "timer"]),
+            busy(&["fetch GET /a", "clock"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+    }
+
+    #[tokio::test]
+    async fn a_due_now_timer_still_in_flight_is_not_the_advance_mark() {
+        // The page's own timer signalled just before the advance; its busy
+        // ["timer"] and idle arrive first and must not end the settle.
+        let p = page_saying(vec![
+            busy(&["timer"]),
             ProbeMessage::Idle { version: 3 },
         ]);
         let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
