@@ -150,6 +150,17 @@ function isEditableRoot(el: Element): boolean {
   return h.isContentEditable === true && !(h.parentElement?.isContentEditable ?? false);
 }
 
+/** Roles of wrappers that carry no meaning of their own. */
+const PLAIN = new Set(["generic", "none", "presentation"]);
+
+/** Elements whose content is never rendered, whatever the snapshot says. */
+function unrendered(el: Element): boolean {
+  if (["head", "script", "style", "template", "noscript", "title"].includes(tag(el))) return true;
+  if (el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return true;
+  const style = getComputedStyle(el);
+  return style.display === "none" || style.contentVisibility === "hidden";
+}
+
 function isFileInput(el: Element): boolean {
   return tag(el) === "input" && (el as HTMLInputElement).type === "file";
 }
@@ -282,9 +293,11 @@ class Builder {
     const html = this.doc.documentElement;
     if (!html) return root;
     this.findShadowRoots(html);
-    const snapshot = accessibilitySnapshot(this.doc);
+    // Every rendered element, so Plumb can keep unnamed controls the default
+    // snapshot would prune; Plumb prunes plain unnamed wrappers itself.
+    const snapshot = accessibilitySnapshot(this.doc, { interestingOnly: false });
     this.collect(snapshot);
-    root.children = this.children(snapshot, html, "n0");
+    root.children = this.children(snapshot, html, "n0", new Map());
     return root;
   }
 
@@ -304,46 +317,81 @@ class Builder {
 
   /**
    * The rendered text nodes an element holds in the flat tree, stopping at
-   * elements that are nodes of their own. These are the candidates for the
-   * snapshot's text leaves under it.
+   * elements that are nodes of their own and skipping what is not rendered.
+   * These are the candidates for the snapshot's text leaves under it.
    */
   private texts(el: Element, out: Text[] = []): Text[] {
     for (const c of flatChildren(el)) {
       if (isText(c)) {
-        if (collapse(c.data)) out.push(c);
-      } else if (isElement(c) && !this.nodes.has(c)) {
+        if (collapse(c.data) && this.renderedText(c)) out.push(c);
+      } else if (isElement(c) && !this.nodes.has(c) && !unrendered(c)) {
         this.texts(c, out);
       }
     }
     return out;
   }
 
-  private children(n: AccessibilityNode, el: Element, parentId: string): TreeNode[] {
+  private renderedText(t: Text): boolean {
+    const parent = t.parentElement;
+    if (parent && getComputedStyle(parent).visibility !== "visible") return false;
+    const range = this.doc.createRange();
+    range.selectNodeContents(t);
+    return range.getClientRects().length > 0;
+  }
+
+  /**
+   * The tree nodes for a snapshot node's children. A plain unnamed wrapper
+   * gives way to its own children. `fallbacks` counts text leaves with no
+   * text node of their own per parent, to give them ids that do not shift
+   * when a sibling comes or goes.
+   */
+  private children(
+    n: AccessibilityNode,
+    el: Element,
+    parentId: string,
+    fallbacks: Map<string, number>,
+  ): TreeNode[] {
     const candidates = this.texts(el);
     const out: TreeNode[] = [];
-    n.children.forEach((c, i) => {
+    for (const c of n.children) {
       if (c.element) {
-        out.push(this.element(c, c.element));
-        return;
+        const own = this.element(c, c.element);
+        if (own) out.push(own);
+        else out.push(...this.children(c, c.element, parentId, fallbacks));
+        continue;
       }
       // A text leaf: pair it with the next text node that says the same.
       const at = candidates.findIndex((t) => collapse(t.data) === c.name);
       const text = at >= 0 ? candidates.splice(0, at + 1)[at] : undefined;
-      out.push(this.text(c, text, el, `${parentId}.t${i}`));
-    });
+      const key = `${parentId}.t.${c.name}`;
+      const k = fallbacks.get(key) ?? 0;
+      if (!text) fallbacks.set(key, k + 1);
+      out.push(this.text(c, text, el, `${key}.${k}`));
+    }
     return out;
   }
 
-  private element(n: AccessibilityNode, el: Element): TreeNode {
+  /** The tree node for an element, or null for a plain unnamed wrapper. */
+  private element(n: AccessibilityNode, el: Element): TreeNode | null {
     let role = n.role;
     let value = n.value;
     let leaf = false;
-    if (role === "generic" && isEditableRoot(el)) {
-      role = "textbox";
-      value = collapse((el as HTMLElement).innerText);
-      leaf = true;
-    } else if (isFileInput(el)) {
+    if (isFileInput(el)) {
       role = "button";
+    } else if (PLAIN.has(role)) {
+      if (isEditableRoot(el)) {
+        role = "textbox";
+        value = collapse((el as HTMLElement).innerText);
+        leaf = true;
+      } else if (tag(el) === "input") {
+        // Date, time and colour inputs have no ARIA role; Chromium's own
+        // tree, and Plumb, treat them as text fields.
+        role = "textbox";
+        value = (el as HTMLInputElement).value;
+        leaf = true;
+      } else if (!n.name) {
+        return null;
+      }
     }
     // display: contents has no box of its own; use the box of what it holds.
     let boxes: DOMRect[];
@@ -366,7 +414,7 @@ class Builder {
     };
     if (value !== undefined) node.value = value;
     this.emitted.set(el, node.id);
-    if (!leaf) node.children = this.children(n, el, node.id);
+    if (!leaf) node.children = this.children(n, el, node.id, new Map());
     return node;
   }
 
@@ -385,8 +433,11 @@ class Builder {
       const self = t.parentElement && t.parentElement !== owner ? [owner, t.parentElement] : [owner];
       hidden = this.hiddenAt(owner, boxes, self);
     } else {
-      // Generated text with no node of its own: report it where its holder is.
+      // Text the snapshot moved here (aria-owns) with no text node under
+      // this holder: report it where, and as visible as, its holder is.
+      const boxes = [...holder.getClientRects()];
       r = holder.getBoundingClientRect();
+      hidden = this.hiddenAt(holder, boxes, [holder]);
     }
     const node: TreeNode = {
       id: t ? this.id(t) : fallbackId,

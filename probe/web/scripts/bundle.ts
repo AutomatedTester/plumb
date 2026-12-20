@@ -9,12 +9,19 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const HEADER = `// Generated from probe/web/src/tree.ts by \`npm run bundle -w probe/web\`. Do not edit.
-// Includes @selenium/atoms (Apache-2.0, https://github.com/SeleniumHQ/selenium).
+//
+// Includes @selenium/atoms, licensed under the Apache License, Version 2.0
+// (https://www.apache.org/licenses/LICENSE-2.0; a copy is in
+// probe/web/LICENSE.selenium-atoms). Its NOTICE:
+//   Copyright 2011-2026 Software Freedom Conservancy
+//   Copyright 2004-2011 Selenium committers
 `;
 
 export async function bundle(): Promise<string> {
   const result = await build({
-    entryPoints: [fileURLToPath(new URL("../src/tree.ts", import.meta.url))],
+    // Paths in the output are relative to probe/web, wherever this runs from.
+    absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
+    entryPoints: ["src/tree.ts"],
     bundle: true,
     write: false,
     format: "iife",

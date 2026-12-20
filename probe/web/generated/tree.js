@@ -1,5 +1,10 @@
 // Generated from probe/web/src/tree.ts by `npm run bundle -w probe/web`. Do not edit.
-// Includes @selenium/atoms (Apache-2.0, https://github.com/SeleniumHQ/selenium).
+//
+// Includes @selenium/atoms, licensed under the Apache License, Version 2.0
+// (https://www.apache.org/licenses/LICENSE-2.0; a copy is in
+// probe/web/LICENSE.selenium-atoms). Its NOTICE:
+//   Copyright 2011-2026 Software Freedom Conservancy
+//   Copyright 2004-2011 Selenium committers
 "use strict";
 var __plumbTree = (() => {
   var __defProp = Object.defineProperty;
@@ -1625,6 +1630,13 @@ var __plumbTree = (() => {
     const h = el;
     return h.isContentEditable === true && !(h.parentElement?.isContentEditable ?? false);
   }
+  var PLAIN = /* @__PURE__ */ new Set(["generic", "none", "presentation"]);
+  function unrendered(el) {
+    if (["head", "script", "style", "template", "noscript", "title"].includes(tag(el))) return true;
+    if (el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return true;
+    const style = getComputedStyle(el);
+    return style.display === "none" || style.contentVisibility === "hidden";
+  }
   function isFileInput(el) {
     return tag(el) === "input" && el.type === "file";
   }
@@ -1736,9 +1748,9 @@ var __plumbTree = (() => {
       const html = this.doc.documentElement;
       if (!html) return root;
       this.findShadowRoots(html);
-      const snapshot = snapshot_default(this.doc);
+      const snapshot = snapshot_default(this.doc, { interestingOnly: false });
       this.collect(snapshot);
-      root.children = this.children(snapshot, html, "n0");
+      root.children = this.children(snapshot, html, "n0", /* @__PURE__ */ new Map());
       return root;
     }
     /** Every open shadow root, so the probe can watch them for changes. */
@@ -1755,43 +1767,70 @@ var __plumbTree = (() => {
     }
     /**
      * The rendered text nodes an element holds in the flat tree, stopping at
-     * elements that are nodes of their own. These are the candidates for the
-     * snapshot's text leaves under it.
+     * elements that are nodes of their own and skipping what is not rendered.
+     * These are the candidates for the snapshot's text leaves under it.
      */
     texts(el, out = []) {
       for (const c of flatChildren(el)) {
         if (isText(c)) {
-          if (collapse(c.data)) out.push(c);
-        } else if (isElement2(c) && !this.nodes.has(c)) {
+          if (collapse(c.data) && this.renderedText(c)) out.push(c);
+        } else if (isElement2(c) && !this.nodes.has(c) && !unrendered(c)) {
           this.texts(c, out);
         }
       }
       return out;
     }
-    children(n, el, parentId) {
+    renderedText(t) {
+      const parent = t.parentElement;
+      if (parent && getComputedStyle(parent).visibility !== "visible") return false;
+      const range = this.doc.createRange();
+      range.selectNodeContents(t);
+      return range.getClientRects().length > 0;
+    }
+    /**
+     * The tree nodes for a snapshot node's children. A plain unnamed wrapper
+     * gives way to its own children. `fallbacks` counts text leaves with no
+     * text node of their own per parent, to give them ids that do not shift
+     * when a sibling comes or goes.
+     */
+    children(n, el, parentId, fallbacks) {
       const candidates = this.texts(el);
       const out = [];
-      n.children.forEach((c, i) => {
+      for (const c of n.children) {
         if (c.element) {
-          out.push(this.element(c, c.element));
-          return;
+          const own = this.element(c, c.element);
+          if (own) out.push(own);
+          else out.push(...this.children(c, c.element, parentId, fallbacks));
+          continue;
         }
         const at = candidates.findIndex((t) => collapse(t.data) === c.name);
         const text = at >= 0 ? candidates.splice(0, at + 1)[at] : void 0;
-        out.push(this.text(c, text, el, `${parentId}.t${i}`));
-      });
+        const key = `${parentId}.t.${c.name}`;
+        const k = fallbacks.get(key) ?? 0;
+        if (!text) fallbacks.set(key, k + 1);
+        out.push(this.text(c, text, el, `${key}.${k}`));
+      }
       return out;
     }
+    /** The tree node for an element, or null for a plain unnamed wrapper. */
     element(n, el) {
       let role = n.role;
       let value = n.value;
       let leaf = false;
-      if (role === "generic" && isEditableRoot(el)) {
-        role = "textbox";
-        value = collapse(el.innerText);
-        leaf = true;
-      } else if (isFileInput(el)) {
+      if (isFileInput(el)) {
         role = "button";
+      } else if (PLAIN.has(role)) {
+        if (isEditableRoot(el)) {
+          role = "textbox";
+          value = collapse(el.innerText);
+          leaf = true;
+        } else if (tag(el) === "input") {
+          role = "textbox";
+          value = el.value;
+          leaf = true;
+        } else if (!n.name) {
+          return null;
+        }
       }
       let boxes;
       if (getComputedStyle(el).display === "contents") {
@@ -1813,7 +1852,7 @@ var __plumbTree = (() => {
       };
       if (value !== void 0) node.value = value;
       this.emitted.set(el, node.id);
-      if (!leaf) node.children = this.children(n, el, node.id);
+      if (!leaf) node.children = this.children(n, el, node.id, /* @__PURE__ */ new Map());
       return node;
     }
     text(n, t, holder, fallbackId) {
@@ -1830,7 +1869,9 @@ var __plumbTree = (() => {
         const self = t.parentElement && t.parentElement !== owner ? [owner, t.parentElement] : [owner];
         hidden = this.hiddenAt(owner, boxes, self);
       } else {
+        const boxes2 = [...holder.getClientRects()];
         r = holder.getBoundingClientRect();
+        hidden = this.hiddenAt(holder, boxes2, [holder]);
       }
       const node = {
         id: t ? this.id(t) : fallbackId,
