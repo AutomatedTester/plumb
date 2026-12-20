@@ -84,7 +84,8 @@ is the test's name with each character outside `A-Za-z0-9._-` replaced by
 when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
 
-The app's origin is the origin of the session's first `app.open`: the app
+The app's origin is the origin of the session's first `app.open` to a
+network URL (not `about:blank`): the app
 under test, which a suite often serves on a port chosen per run. A tape
 writes that origin as `{app}`, so `http://127.0.0.1:41733/runs` is taped
 as `{app}/runs`, and in replay `{app}` stands for the current session's app
