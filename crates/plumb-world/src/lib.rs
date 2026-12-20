@@ -9,10 +9,12 @@
 //! ([`host`]), per-test overrides ([`overrides`]) and where tapes live
 //! ([`tape`]).
 
+pub mod device;
 pub mod gate;
 pub mod glob;
 pub mod host;
 pub mod overrides;
+pub mod snapshot;
 pub mod tape;
 
 use plumb_protocol::tool::ToolError;

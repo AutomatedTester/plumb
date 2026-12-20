@@ -901,9 +901,11 @@ dependencies = [
 name = "plumb-world"
 version = "0.1.0"
 dependencies = [
+ "plumb-browser",
  "plumb-protocol",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
