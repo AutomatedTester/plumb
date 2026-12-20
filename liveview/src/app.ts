@@ -30,7 +30,10 @@ async function openRun(id: string, seq?: number): Promise<void> {
   const load = ++loads;
   try {
     // A divergence that cannot be read must not hide the run itself.
-    const [events, divergence] = await Promise.all([source.events(id), source.divergence(id).catch(() => undefined)]);
+    const [events, divergence] = await Promise.all([
+      source.events(id),
+      source.divergence(id).catch((e: unknown) => ({ error: (e as Error).message })),
+    ]);
     if (load !== loads) return; // a later choice has superseded this one
     // Read state after the await, so changes made while loading are kept.
     // loaded() starts a fresh state for the run, clearing any earlier error.

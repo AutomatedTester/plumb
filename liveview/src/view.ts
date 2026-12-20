@@ -8,12 +8,15 @@ export const TITLE = "Plumb live view";
 export interface State {
   runs: Run[];
   error?: string;
-  current?: { run: Run; events: TimelineEvent[]; divergence?: DivergeResult };
+  current?: { run: Run; events: TimelineEvent[]; divergence?: Divergence };
   /** The selected event of the current run. */
   seq?: number;
   /** Streams the event list hides. */
   hidden: Stream[];
 }
+
+/** A run's first divergence, or why it could not be read. */
+export type Divergence = DivergeResult | { error: string };
 
 export function initial(): State {
   return { runs: [], hidden: [] };
@@ -21,7 +24,7 @@ export function initial(): State {
 
 /** The current run has loaded: show it, with its last event selected.
  * `divergence` is its first divergence from its baseline, when recorded. */
-export function loaded(state: State, run: Run, events: TimelineEvent[], divergence?: DivergeResult): State {
+export function loaded(state: State, run: Run, events: TimelineEvent[], divergence?: Divergence): State {
   const next: State = { runs: state.runs, current: divergence ? { run, events, divergence } : { run, events }, hidden: state.hidden };
   const last = events.at(-1);
   if (last) next.seq = last.seq;
@@ -257,7 +260,16 @@ function networkLog(events: TimelineEvent[]): VNode {
 
 /** The first divergence from the baseline, read first: the one line CI
  * prints, the differing event of each run and the frames around it. */
-function divergenceView(result: DivergeResult, blobUrl: (hash: string) => string): VNode {
+function divergenceView(divergence: Divergence, blobUrl: (hash: string) => string): VNode {
+  if ("error" in divergence) {
+    return h(
+      "section",
+      { "aria-labelledby": "divergence-heading", class: "divergence" },
+      h("h3", { id: "divergence-heading" }, "First divergence"),
+      note(`The divergence could not be read: ${divergence.error}`),
+    );
+  }
+  const result = divergence;
   const heading = `First divergence from ${result.baseline}`;
   const first = result.first;
   let body: ChildArg[];
