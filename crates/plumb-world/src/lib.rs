@@ -12,6 +12,7 @@
 pub mod gate;
 pub mod glob;
 pub mod host;
+pub mod network;
 pub mod overrides;
 pub mod tape;
 
