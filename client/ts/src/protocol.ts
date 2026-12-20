@@ -65,6 +65,61 @@ export interface TreeDiff {
   ops: TreeOp[];
 }
 
+/** The BiDi channel the in-page probe sends ProbeMessages on. See spec/probe.md. */
+export const PROBE_CHANNEL = "plumb.probe";
+
+/** The property of globalThis that holds the probe hook. */
+export const PROBE_GLOBAL = "__plumbProbe";
+
+/** Busy reasons with a fixed meaning: a fresh page before its load event, and unhandled input. */
+export const BUSY_REASONS = ["load", "input"] as const;
+
+export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
+
+/** Sent by the in-page probe to the daemon on PROBE_CHANNEL. */
+export type ProbeMessage =
+  | { type: "tree.diff"; diff: TreeDiff }
+  | { type: "idle"; version: number }
+  | { type: "busy"; reasons: string[] }
+  | { type: "version"; version: number }
+  | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string };
+
+/** Sent by the daemon to the in-page probe through globalThis.__plumbProbe.call. */
+export type ProbeCommand =
+  | { type: "snapshot" }
+  | { type: "hitTest"; x: number; y: number }
+  | { type: "register"; work: string; periodic: boolean };
+
+/** The reply to a snapshot command. */
+export interface ProbeSnapshot {
+  version: number;
+  root: Node;
+}
+
+/** The reply to a hitTest command: the node id at the point, or null. */
+export type ProbeHitTest = string | null;
+
+/** The reply each command type gets. */
+export interface ProbeReplies {
+  snapshot: ProbeSnapshot;
+  hitTest: ProbeHitTest;
+  register: null;
+}
+
+/** globalThis.__plumbProbe: shared by every probe in a page. */
+export interface ProbeHook {
+  /** By command type. A handler answers with ProbeReplies[type], or a promise of it. */
+  handlers: {
+    [T in ProbeCommand["type"]]?: (
+      command: Extract<ProbeCommand, { type: T }>,
+    ) => ProbeReplies[T] | Promise<ProbeReplies[T]>;
+  };
+  /** Runs the handler for command.type, and throws when there is none. */
+  call(command: ProbeCommand): unknown;
+  /** The latest tree version, while the tree probe is installed. */
+  version?: number;
+}
+
 export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame";
 
 export interface Event {

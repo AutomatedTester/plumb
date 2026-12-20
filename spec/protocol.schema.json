@@ -247,8 +247,20 @@
         }
       ]
     },
+    "ProbeChannel": {
+      "description": "The BiDi channel the preload function's send argument posts on. Every ProbeMessage arrives as a script.message event on it. See spec/probe.md.",
+      "const": "plumb.probe"
+    },
+    "ProbeGlobal": {
+      "description": "The property of globalThis that holds the probe hook: { handlers, call, version }, where version is set only while the tree probe is installed. See spec/probe.md.",
+      "const": "__plumbProbe"
+    },
+    "ProbeBusyReason": {
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. See spec/probe.md.",
+      "enum": ["load", "input"]
+    },
     "ProbeCommand": {
-      "description": "Sent by the daemon to the in-page probe.",
+      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest and null for register.",
       "oneOf": [
         {
           "type": "object",
@@ -259,6 +271,7 @@
         {
           "type": "object",
           "required": ["type", "x", "y"],
+          "description": "x and y are viewport CSS pixels, the space of Node bounds.",
           "properties": { "type": { "const": "hitTest" }, "x": { "type": "number" }, "y": { "type": "number" } },
           "additionalProperties": false
         },
@@ -273,6 +286,20 @@
           "additionalProperties": false
         }
       ]
+    },
+    "ProbeSnapshot": {
+      "description": "The probe's reply to a snapshot command: the whole tree and the version it was taken at.",
+      "type": "object",
+      "required": ["version", "root"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "root": { "$ref": "#/$defs/Node" }
+      },
+      "additionalProperties": false
+    },
+    "ProbeHitTest": {
+      "description": "The probe's reply to a hitTest command: the id of the node at the point, or null when no node is there.",
+      "type": ["string", "null"]
     },
     "SessionNewParams": {
       "type": "object",
