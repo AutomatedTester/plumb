@@ -1,5 +1,6 @@
 {
   "name": "plumb-workspace",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "workspaces": ["client/ts", "probe/web", "liveview", "e2e"],

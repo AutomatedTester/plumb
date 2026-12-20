@@ -1,5 +1,6 @@
 {
   "name": "@plumb/probe-web",
+  "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
   "description": "In-page web probe: semantic tree and idle signal (workstreams W4 and W5)",
