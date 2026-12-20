@@ -377,7 +377,7 @@ fn run_in(dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// A one-crate Cargo repo with one passing test.
+/// A one-crate Cargo repo with one passing test, clean for every check.
 fn tiny_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -388,7 +388,7 @@ fn tiny_repo() -> tempfile::TempDir {
     std::fs::create_dir(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("src/lib.rs"),
-        "#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
+        "#[test]\nfn adds() {\n    assert_eq!(1 + 1, 2);\n}\n",
     )
     .unwrap();
     dir

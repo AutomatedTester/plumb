@@ -34,17 +34,20 @@ npm run build
 PLUMB_BIN=$PWD/target/debug/plumb npm test
 ```
 
-Or let Plumb do it, as CI does: build `plumb` with cargo, then
+Or let Plumb do it, as CI does: build `plumb` with cargo (CI builds it with
+`--release`), then
 
 ```sh
 PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
 ```
 
-`plumb ci` builds every Cargo and npm target, runs every test, and records
-the run as a timeline under `target/plumb/timelines`. `plumb test --affected`
-skips tests whose dependency hash has not changed since they last passed,
-and `plumb query <run>` prints a run's events. It does not run `cargo fmt`,
-clippy, doctests or `npm run typecheck` yet; CI runs those in its lint job.
+`plumb ci` builds every Cargo and npm target, runs every test, then runs the
+static checks: `cargo fmt --check`, clippy with warnings denied, doctests
+(nextest skips them) and each npm package's `typecheck` script. `plumb test`
+runs them too; `plumb test --affected` and `--filter` leave them out. It
+records the run as a timeline under `target/plumb/timelines`.
+`plumb test --affected` skips tests whose dependency hash has not changed
+since they last passed, and `plumb query <run>` prints a run's events.
 `plumb view` serves the live view of those runs (including runs still going)
 at http://127.0.0.1:7778/; build it first with `npm run build -w liveview`.
 
