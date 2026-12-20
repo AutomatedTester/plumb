@@ -169,3 +169,52 @@ pub enum ClockBody {
         detail: Option<String>,
     },
 }
+
+/// Plumb's record, on the action stream, that a run's browser state was
+/// restored from a snapshot before the app opened. `name` and `id` are the
+/// snapshot's, `state` the blob holding its `SnapshotState`, `bytes` that
+/// blob's size. Serialized with `source: "plumb"` and
+/// `event: "snapshot.restored"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRestoredBody {
+    pub source: PlumbSource,
+    pub event: SnapshotRestoredEvent,
+    pub name: String,
+    pub id: String,
+    pub state: String,
+    pub bytes: u64,
+}
+
+/// The `source` of a record Plumb writes itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlumbSource {
+    Plumb,
+}
+
+/// The `event` of a [`SnapshotRestoredBody`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotRestoredEvent {
+    #[serde(rename = "snapshot.restored")]
+    SnapshotRestored,
+}
+
+impl SnapshotRestoredBody {
+    /// The record for a restored snapshot.
+    pub fn new(
+        name: impl Into<String>,
+        id: impl Into<String>,
+        state: impl Into<String>,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            source: PlumbSource::Plumb,
+            event: SnapshotRestoredEvent::SnapshotRestored,
+            name: name.into(),
+            id: id.into(),
+            state: state.into(),
+            bytes,
+        }
+    }
+}
