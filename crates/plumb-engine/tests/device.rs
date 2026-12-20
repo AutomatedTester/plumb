@@ -173,4 +173,10 @@ async fn a_device_the_browser_refuses_is_a_tool_error_naming_it() {
         "{err:?}"
     );
     assert!(err.message.contains("Nowhere/Atlantis"), "{err:?}");
+    // A session that could not start leaves no run behind.
+    let runs = plumb_timeline::Store::open(c._dir.path().join("timelines"))
+        .unwrap()
+        .runs()
+        .unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
 }
