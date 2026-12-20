@@ -185,8 +185,10 @@ function inputRole(el: HTMLInputElement): string {
       return "searchbox";
     case "hidden":
       return GENERIC;
+    case "file":
+      return "button";
     default:
-      return "textbox";
+      return el.hasAttribute("list") ? "combobox" : "textbox";
   }
 }
 
@@ -285,14 +287,21 @@ function rootOf(el: Node): Document | ShadowRoot {
   return el.getRootNode() as Document | ShadowRoot;
 }
 
-/** Whether an element takes part in rendering and the accessibility tree. */
+/** Whether an element and its subtree are left out: not rendered, or aria-hidden. */
 function excluded(el: Element): boolean {
   if (el.getAttribute("aria-hidden") === "true") return true;
-  return getComputedStyle(el).display === "none";
+  const style = getComputedStyle(el);
+  return style.display === "none" || style.contentVisibility === "hidden";
 }
 
-/** The text an element contributes to a name computed from content. */
-function contentText(n: Node, top: boolean): string {
+/** What a control shows as its value; passwords are masked as browsers do. */
+function controlValue(el: HTMLInputElement | HTMLTextAreaElement): string {
+  return el.type === "password" ? "•".repeat(el.value.length) : el.value;
+}
+
+/** The text an element contributes to a name computed from content, leaving out `skip`. */
+function contentText(n: Node, top: boolean, skip?: Node): string {
+  if (n === skip) return "";
   if (isText(n)) return n.data;
   if (!isElement(n)) return "";
   if (!top) {
@@ -302,14 +311,11 @@ function contentText(n: Node, top: boolean): string {
     if (label) return label;
     const t = tag(n);
     if (t === "img") return n.getAttribute("alt") ?? "";
-    if (t === "input" || t === "textarea") {
-      const i = n as HTMLInputElement;
-      return i.value;
-    }
+    if (t === "input" || t === "textarea") return controlValue(n as HTMLInputElement);
     if (t === "select") return (n as HTMLSelectElement).selectedOptions[0]?.text ?? "";
   }
   const inner = flatChildren(n)
-    .map((c) => contentText(c, false))
+    .map((c) => contentText(c, false, skip))
     .join("");
   const display = getComputedStyle(n).display;
   return display.startsWith("inline") || top ? inner : ` ${inner} `;
@@ -323,7 +329,7 @@ function labelledBy(el: Element): string | undefined {
     .split(/\s+/)
     .map((id) => root.getElementById(id))
     .filter((e): e is HTMLElement => e !== null)
-    .map((e) => collapse(e.getAttribute("aria-label") ?? contentText(e, true)));
+    .map((e) => collapse(e.getAttribute("aria-label")?.trim() || contentText(e, true)));
   const name = collapse(parts.join(" "));
   return name || undefined;
 }
@@ -339,7 +345,7 @@ function nativeName(el: Element): string | undefined {
   }
   if (t === "input" || t === "select" || t === "textarea") {
     const labels = [...((el as HTMLInputElement).labels ?? [])];
-    const name = collapse(labels.map((l) => labelText(l, el)).join(" "));
+    const name = collapse(labels.map((l) => contentText(l, true, el)).join(" "));
     if (name) return name;
   }
   if (t === "img") return el.getAttribute("alt") || undefined;
@@ -358,17 +364,6 @@ function nativeName(el: Element): string | undefined {
     return cap ? collapse(contentText(cap, true)) || undefined : undefined;
   }
   return undefined;
-}
-
-/** A label's text, leaving out the control it labels. */
-function labelText(label: Element, control: Element): string {
-  const walk = (n: Node): string => {
-    if (n === control) return "";
-    if (isText(n)) return n.data;
-    if (!isElement(n) || excluded(n)) return "";
-    return flatChildren(n).map(walk).join("");
-  };
-  return walk(label);
 }
 
 function nameOf(el: Element, role: string): string {
@@ -396,7 +391,7 @@ function valueOf(el: Element, role: string): string | undefined {
   }
   if (t === "input" || t === "textarea") {
     if (["textbox", "searchbox", "spinbutton", "slider", "combobox"].includes(role)) {
-      return (el as HTMLInputElement).value;
+      return controlValue(el as HTMLInputElement);
     }
     return undefined;
   }
@@ -421,9 +416,12 @@ function statesOf(el: Element, role: string, hidden: boolean, focused: Element |
   const s = new Set<string>();
   if (hidden) s.add("hidden");
   const disabled = el.matches(":disabled") || aria(el, "aria-disabled");
+  const inert = el.closest("[inert]") !== null;
   if (disabled) s.add("disabled");
   const h = el as HTMLElement;
-  if (!disabled && (h.tabIndex >= 0 || el.hasAttribute("tabindex") || isEditableRoot(el))) s.add("focusable");
+  if (!disabled && !inert && (h.tabIndex >= 0 || el.hasAttribute("tabindex") || isEditableRoot(el))) {
+    s.add("focusable");
+  }
   if (el === focused) s.add("focused");
   const t = tag(el);
   if (t === "input" && ["checkbox", "radio"].includes((el as HTMLInputElement).type)) {
@@ -461,6 +459,23 @@ function actionsOf(el: Element, role: string): string[] {
   if (PRESS.has(role)) return ["press"];
   if (TYPE.has(role)) return ["type"];
   return [];
+}
+
+/** Where in a box the visibility check hit-tests: centre first, then inset corners. */
+const SAMPLES: [number, number][] = [
+  [0.5, 0.5],
+  [0.25, 0.25],
+  [0.75, 0.25],
+  [0.25, 0.75],
+  [0.75, 0.75],
+];
+
+function union(boxes: DOMRect[]): DOMRect {
+  const left = Math.min(...boxes.map((b) => b.left));
+  const top = Math.min(...boxes.map((b) => b.top));
+  const right = Math.max(...boxes.map((b) => b.right));
+  const bottom = Math.max(...boxes.map((b) => b.bottom));
+  return new DOMRect(left, top, right - left, bottom - top);
 }
 
 function boundsOf(r: DOMRect): Bounds {
@@ -533,16 +548,50 @@ class Builder {
     return t;
   }
 
-  /** Rendered but not really visible: zero size, transparent, or covered at its centre. */
-  private hiddenAt(el: Element, r: DOMRect): boolean {
-    if (r.width === 0 || r.height === 0) return true;
+  /**
+   * Rendered but not really visible: zero size, transparent, inert, placed
+   * off the page, clipped away by an overflow container, or covered at every
+   * sample point. `boxes` are the element's client rects (several when
+   * inline content wraps); `self` is what a hit-test must land in.
+   */
+  private hiddenAt(el: Element, boxes: DOMRect[], self: Node[]): boolean {
+    const sized = boxes.filter((b) => b.width > 0 && b.height > 0);
+    if (sized.length === 0) return true;
     if (this.transparent(el)) return true;
+    if (el.closest("[inert]")) return true;
     const win = this.doc.defaultView!;
-    const cx = r.x + r.width / 2;
-    const cy = r.y + r.height / 2;
-    if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return false;
-    const hit = deepElementFromPoint(this.doc, cx, cy);
-    return !contains(el, hit);
+    const r = union(sized);
+    if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
+    if (this.clipped(el, r)) return true;
+    if (getComputedStyle(el).pointerEvents === "none") return false;
+    let inView = false;
+    for (const b of sized) {
+      for (const [fx, fy] of SAMPLES) {
+        const x = b.x + b.width * fx;
+        const y = b.y + b.height * fy;
+        if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) continue;
+        inView = true;
+        const hit = deepElementFromPoint(this.doc, x, y);
+        if (self.some((s) => contains(s, hit))) return false;
+      }
+    }
+    // Out of the viewport entirely: scrolling can bring it into view.
+    return inView;
+  }
+
+  /** Whether an overflow-clipping ancestor cuts the box away entirely. */
+  private clipped(el: Element, r: DOMRect): boolean {
+    const scroller = this.doc.scrollingElement;
+    for (let p = flatParent(el); p && isElement(p); p = flatParent(p)) {
+      if (p === scroller || p === this.doc.body) continue;
+      const st = getComputedStyle(p);
+      if (st.overflowX === "visible" && st.overflowY === "visible") continue;
+      const c = p.getBoundingClientRect();
+      const outX = st.overflowX !== "visible" && (r.right <= c.left || r.left >= c.right);
+      const outY = st.overflowY !== "visible" && (r.bottom <= c.top || r.top >= c.bottom);
+      if (outX || outY) return true;
+    }
+    return false;
   }
 
   private visit(n: Node, out: TreeNode[], absorbText: boolean): void {
@@ -555,17 +604,27 @@ class Builder {
     const style = getComputedStyle(n);
     if (n.shadowRoot) this.shadowRoots.push(n.shadowRoot);
     const role = roleOf(n);
-    const rendered = style.display === "contents" || n.checkVisibility({ visibilityProperty: true });
-    if (role === GENERIC || !rendered || style.display === "contents") {
+    const contents = style.display === "contents";
+    const rendered = contents || n.checkVisibility({ visibilityProperty: true });
+    if (role === GENERIC || !rendered) {
       for (const c of flatChildren(n)) this.visit(c, out, absorbText);
       return;
     }
-    const r = n.getBoundingClientRect();
+    // display: contents has no box of its own; use the box of what it holds.
+    let boxes: DOMRect[];
+    if (contents) {
+      const range = this.doc.createRange();
+      range.selectNodeContents(n);
+      boxes = [...range.getClientRects()];
+    } else {
+      boxes = [...n.getClientRects()];
+    }
+    const r = boxes.length ? union(boxes) : n.getBoundingClientRect();
     const node: TreeNode = {
       id: this.id(n),
       role,
       name: nameOf(n, role),
-      states: statesOf(n, role, this.hiddenAt(n, r), this.focused),
+      states: statesOf(n, role, this.hiddenAt(n, boxes, [n]), this.focused),
       actions: actionsOf(n, role),
       bounds: boundsOf(r),
       children: [],
@@ -587,13 +646,16 @@ class Builder {
     if (getComputedStyle(parent).visibility !== "visible") return;
     const range = this.doc.createRange();
     range.selectNodeContents(t);
-    if (range.getClientRects().length === 0) return;
+    const boxes = [...range.getClientRects()];
+    if (boxes.length === 0) return;
     const r = range.getBoundingClientRect();
+    // The hit-test lands on the light-DOM parent even when the text is slotted.
+    const self = t.parentElement && t.parentElement !== parent ? [parent, t.parentElement] : [parent];
     const node: TreeNode = {
       id: this.id(t),
       role: "text",
       name,
-      states: this.hiddenAt(parent, r) ? ["hidden"] : [],
+      states: this.hiddenAt(parent, boxes, self) ? ["hidden"] : [],
       actions: [],
       bounds: boundsOf(r),
       children: [],
@@ -629,6 +691,8 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
       if (!observed.has(sr)) {
         observed.add(sr);
         observer.observe(sr, options);
+        // Scroll does not cross shadow boundaries, so listen in each root.
+        sr.addEventListener("scroll", schedule, true);
       }
     }
     return root;
@@ -653,9 +717,27 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
   }
 
   observer.observe(doc, options);
-  const docEvents = ["input", "change", "focusin", "focusout", "scroll", "toggle", "transitionend", "animationend", "load"];
+  // Changes that mutate nothing in the DOM. Property writes from script
+  // (input.value = ...) and late custom-element upgrades raise no event at
+  // all; snapshot() and hitTest() always rebuild, so they still see them.
+  const docEvents = [
+    "input",
+    "change",
+    "focusin",
+    "focusout",
+    "scroll",
+    "toggle",
+    "pointerover",
+    "pointerout",
+    "transitionstart",
+    "transitionend",
+    "animationstart",
+    "animationend",
+    "load",
+  ];
   for (const e of docEvents) doc.addEventListener(e, schedule, true);
   win.addEventListener("resize", schedule);
+  doc.fonts?.addEventListener("loadingdone", schedule);
 
   return {
     snapshot() {
@@ -676,6 +758,7 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
       observer.disconnect();
       for (const e of docEvents) doc.removeEventListener(e, schedule, true);
       win.removeEventListener("resize", schedule);
+      doc.fonts?.removeEventListener("loadingdone", schedule);
       if (pending !== undefined) win.clearTimeout(pending);
     },
   };

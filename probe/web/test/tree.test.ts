@@ -728,7 +728,7 @@ describe("review fixes", () => {
       browser,
       `<x-s></x-s><script>customElements.define("x-s", class extends HTMLElement {
         constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML =
-          '<div id="s" style="height:50px;overflow:auto"><button style="height:50px">A</button><button style="height:50px">B</button></div>'; } });</script>`,
+          '<div id="s" style="height:50px;overflow:auto"><button style="display:block;height:50px">A</button><button style="display:block;height:50px">B</button></div>'; } });</script>`,
     );
     await snapshot(page);
     await page.evaluate(() => {
