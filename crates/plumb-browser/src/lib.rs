@@ -46,7 +46,8 @@ pub trait BrowserSession: Send + Sync {
     }
     /// Like [`probe_call_documents`](Self::probe_call_documents) without
     /// the top-level document: every frame, in document order, depth
-    /// first. By default, none.
+    /// first. One reply per frame, an error for a frame whose probe did
+    /// not answer. By default, none.
     async fn probe_call_frames(&self, _command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
         Ok(Vec::new())
     }
