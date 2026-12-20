@@ -91,10 +91,35 @@ impl LaunchOptions {
         if !capabilities.is_object() {
             *capabilities = json!({});
         }
-        if !capabilities["alwaysMatch"].is_object() {
-            capabilities["alwaysMatch"] = json!({});
+        let in_first_match = capabilities["firstMatch"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c.get("goog:chromeOptions").is_some()));
+        if in_first_match {
+            // chromedriver refuses a key in both alwaysMatch and firstMatch,
+            // so extend each firstMatch entry instead.
+            for entry in capabilities["firstMatch"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                self.extend(entry);
+            }
+        } else {
+            if !capabilities["alwaysMatch"].is_object() {
+                capabilities["alwaysMatch"] = json!({});
+            }
+            self.extend(&mut capabilities["alwaysMatch"]);
         }
-        let chrome = &mut capabilities["alwaysMatch"]["goog:chromeOptions"];
+    }
+
+    /// Adds Plumb's settings to one capabilities object's
+    /// `goog:chromeOptions`. Chrome is always headless: the browser belongs
+    /// to the daemon, not to a desktop.
+    fn extend(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let chrome = &mut capabilities["goog:chromeOptions"];
         if !chrome.is_object() {
             *chrome = json!({});
         }

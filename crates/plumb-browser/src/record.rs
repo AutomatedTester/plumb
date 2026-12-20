@@ -60,7 +60,7 @@ enum Op {
     Cause(Option<String>, oneshot::Sender<()>),
     /// A frame, with the cause to use instead of the current one, if any.
     Frame(Vec<u8>, Option<String>, oneshot::Sender<ToolResult<u64>>),
-    Action(Value, oneshot::Sender<ToolResult<u64>>),
+    Action(Value, Option<String>, oneshot::Sender<ToolResult<u64>>),
     Stop(oneshot::Sender<Option<ToolError>>),
 }
 
@@ -126,8 +126,9 @@ impl Task {
                         Some(Op::Frame(png, cause, done)) => {
                             let _ = done.send(self.frame(&png, cause.as_deref()));
                         }
-                        Some(Op::Action(body, done)) => {
-                            let _ = done.send(self.writer.append(Stream::Action, self.cause.as_deref(), body));
+                        Some(Op::Action(body, cause, done)) => {
+                            let cause = cause.as_deref().or(self.cause.as_deref());
+                            let _ = done.send(self.writer.append(Stream::Action, cause, body));
                         }
                         Some(Op::Stop(done)) => {
                             let _ = done.send(self.failure.take());
@@ -205,9 +206,15 @@ impl Recorder {
     /// Appends an action event, with the current cause, after every event
     /// already received.
     pub async fn action(&self, body: Value) -> ToolResult<u64> {
+        self.action_caused_by(body, None).await
+    }
+
+    /// Like [`Recorder::action`], but caused by `cause` rather than the
+    /// current cause, for a reply that arrives after the cause moved on.
+    pub async fn action_caused_by(&self, body: Value, cause: Option<String>) -> ToolResult<u64> {
         let (done, wait) = oneshot::channel();
         self.ops
-            .send(Op::Action(body, done))
+            .send(Op::Action(body, cause, done))
             .map_err(|_| stopped())?;
         wait.await.map_err(|_| stopped())?
     }

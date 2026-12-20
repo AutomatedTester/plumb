@@ -19,8 +19,10 @@
 //! and `no-probe` nondeterminism.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -32,6 +34,7 @@ use tokio::{
     process::Child,
     sync::{broadcast, mpsc},
     task::{JoinHandle, JoinSet},
+    time::timeout,
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -50,6 +53,20 @@ const CHANGES_SCREEN: [&str; 4] = [
     "browsingContext.reload",
     "browsingContext.traverseHistory",
     "input.performActions",
+];
+
+/// How long Chrome may take to start a session.
+const SESSION_START: Duration = Duration::from_secs(60);
+/// How long a frame may take; an open dialog can stall a screenshot.
+const FRAME: Duration = Duration::from_secs(5);
+/// How long ending an abandoned session may take before Chrome is killed.
+const SESSION_END: Duration = Duration::from_secs(10);
+
+/// Events Plumb follows to know the browsing context tree, so that the
+/// client's context-scoped subscriptions also cover child frames.
+const TREE_EVENTS: [&str; 2] = [
+    "browsingContext.contextCreated",
+    "browsingContext.contextDestroyed",
 ];
 
 /// A listening BiDi endpoint. Dropping it stops accepting connections;
@@ -186,13 +203,28 @@ async fn connection(
 
     // Until the client asks for a session there is no browser.
     let first = loop {
-        let text = match incoming.next().await? {
-            Ok(Message::Text(text)) => text,
+        let message = match incoming.next().await? {
+            Ok(Message::Text(message)) => message,
             Ok(Message::Close(_)) | Err(_) => return None,
             Ok(_) => continue,
         };
-        match parse(&text) {
-            Ok(command) if command.method == "session.new" => break command,
+        match parse(&message) {
+            Ok(command) if command.method == "session.new" && command.params.is_object() => {
+                break command
+            }
+            Ok(command) if command.method == "session.new" => {
+                let _ = to_client.send(error_reply(
+                    Some(command.id),
+                    "invalid argument",
+                    "session.new params must be an object",
+                ));
+            }
+            Ok(command) if command.method == "session.status" => {
+                let _ = to_client.send(text(json!({
+                    "type": "success", "id": command.id,
+                    "result": {"ready": true, "message": "Plumb starts a browser on session.new"},
+                })));
+            }
             Ok(command) => {
                 let _ = to_client.send(error_reply(
                     Some(command.id),
@@ -206,9 +238,15 @@ async fn connection(
         }
     };
 
-    let mut session = match Session::start(&options, &timelines, &first, &to_client).await {
+    let session = match Session::start(&options, &timelines, &first, &to_client).await {
         Ok(session) => session,
-        Err(e) => {
+        Err(Failed::Refused { error, message }) => {
+            let _ = to_client.send(error_reply(Some(first.id), &error, &message));
+            return Some(Err(internal(format!(
+                "session.new failed with {error}: {message}"
+            ))));
+        }
+        Err(Failed::Tool(e)) => {
             let _ = to_client.send(error_reply(
                 Some(first.id),
                 "session not created",
@@ -217,7 +255,39 @@ async fn connection(
             return Some(Err(e));
         }
     };
-    Some(session.run(incoming, to_client).await)
+    Some(session.run(incoming).await)
+}
+
+/// Why a session could not start: Chrome refused it (passed to the client
+/// as is) or Plumb failed.
+enum Failed {
+    Refused { error: String, message: String },
+    Tool(plumb_protocol::tool::ToolError),
+}
+
+impl From<plumb_protocol::tool::ToolError> for Failed {
+    fn from(e: plumb_protocol::tool::ToolError) -> Self {
+        Failed::Tool(e)
+    }
+}
+
+impl From<BidiError> for Failed {
+    fn from(e: BidiError) -> Self {
+        match e {
+            BidiError::Command { error, message, .. } => Failed::Refused { error, message },
+            e => Failed::Tool(e.into()),
+        }
+    }
+}
+
+/// Plumb's own subscriptions: what it records, and the context tree.
+async fn subscribe_plumb(bidi: &BidiClient) -> Result<(), BidiError> {
+    record::subscribe_everywhere(bidi)
+        .await
+        .map_err(|e| BidiError::Transport(e.to_string()))?;
+    bidi.command("session.subscribe", json!({"events": TREE_EVENTS}))
+        .await?;
+    Ok(())
 }
 
 /// A client's BiDi session and the Chrome behind it.
@@ -225,6 +295,8 @@ struct Session {
     bidi: Arc<BidiClient>,
     recorder: Arc<Recorder>,
     subscriptions: Arc<Mutex<Subscriptions>>,
+    /// Replies to the client, sent in order with the events before them.
+    replies: mpsc::UnboundedSender<Message>,
     forward: JoinHandle<()>,
     // Field order matters: Chrome is stopped before chromedriver.
     browser: BrowserGuard,
@@ -237,7 +309,7 @@ impl Session {
         timelines: &Timelines,
         new: &Command,
         to_client: &mpsc::UnboundedSender<Message>,
-    ) -> ToolResult<Self> {
+    ) -> Result<Self, Failed> {
         let writer = timelines()?;
         writer.declare_nondeterminism("wall-clock")?;
         writer.declare_nondeterminism("no-probe")?;
@@ -252,21 +324,28 @@ impl Session {
         recorder
             .action(json!({"source": "bidi", "command": new.method, "id": new.id, "params": new.params}))
             .await?;
-        let result = bidi.command("session.new", params).await;
-        let browser = match &result {
-            Ok(session) => BrowserGuard::from_session(session),
-            Err(_) => BrowserGuard::from_session(&Value::Null),
-        };
+        let result = timeout(SESSION_START, bidi.command("session.new", params))
+            .await
+            .unwrap_or_else(|_| Err(BidiError::Transport("Chrome did not start in time".into())));
+        let browser = BrowserGuard::from_session(result.as_ref().unwrap_or(&Value::Null));
         recorder.action(reply_body(new.id, &result)).await?;
-        let result = result?;
-        record::subscribe_everywhere(&bidi).await?;
+        let mut result = result?;
+        timeout(SESSION_START, subscribe_plumb(&bidi))
+            .await
+            .unwrap_or_else(|_| Err(BidiError::Transport("subscribing took too long".into())))?;
+        // chromedriver's own socket would let the client bypass Plumb.
+        if let Some(caps) = result["capabilities"].as_object_mut() {
+            caps.remove("webSocketUrl");
+        }
         let _ = to_client.send(text(
             json!({"type": "success", "id": new.id, "result": result}),
         ));
 
         let subscriptions = Arc::new(Mutex::new(Subscriptions::default()));
-        let forward = tokio::spawn(forward_events(
+        let (replies, ordered) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(forward(
             events,
+            ordered,
             Arc::clone(&subscriptions),
             to_client.clone(),
         ));
@@ -274,6 +353,7 @@ impl Session {
             bidi,
             recorder,
             subscriptions,
+            replies,
             forward,
             browser,
             driver,
@@ -281,26 +361,29 @@ impl Session {
     }
 
     /// Passes commands through until the client ends the session or
-    /// leaves, then finishes the recording.
+    /// leaves, or Chrome goes away, then finishes the recording.
     async fn run(
-        &mut self,
+        mut self,
         mut incoming: futures_util::stream::SplitStream<
             tokio_tungstenite::WebSocketStream<TcpStream>,
         >,
-        to_client: mpsc::UnboundedSender<Message>,
     ) -> ToolResult<()> {
         let mut commands = JoinSet::new();
         let mut ended = false;
-        while let Some(Ok(message)) = incoming.next().await {
+        loop {
+            let message = tokio::select! {
+                message = incoming.next() => message,
+                _ = self.bidi.closed() => break,
+            };
             let text = match message {
-                Message::Text(text) => text,
-                Message::Close(_) => break,
-                _ => continue,
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => continue,
             };
             let command = match parse(&text) {
                 Ok(command) => command,
                 Err(reply) => {
-                    let _ = to_client.send(reply);
+                    let _ = self.replies.send(reply);
                     continue;
                 }
             };
@@ -317,7 +400,7 @@ impl Session {
                 Arc::clone(&self.bidi),
                 Arc::clone(&self.recorder),
                 Arc::clone(&self.subscriptions),
-                to_client.clone(),
+                self.replies.clone(),
             ));
             if ending {
                 // Wait for every reply, including session.end's, then stop.
@@ -327,58 +410,78 @@ impl Session {
                 break;
             }
         }
-        while commands.join_next().await.is_some() {}
         if !ended {
-            // The client left without ending its session.
-            ended = self.bidi.command("session.end", json!({})).await.is_ok();
+            // The client left, or Chrome went away, without ending the
+            // session. Commands still in flight may never finish.
+            ended = matches!(
+                timeout(SESSION_END, self.bidi.command("session.end", json!({}))).await,
+                Ok(Ok(_))
+            );
+            commands.abort_all();
         }
+        while commands.join_next().await.is_some() {}
         if ended {
             self.browser.disarm();
         }
-        self.forward.abort();
         let _ = self.driver.kill().await;
-        drop(to_client);
-        let recorder = std::mem::replace(
-            &mut self.recorder,
-            Arc::new(Recorder::start(broadcast::channel(1).1, Arc::new(Discard))),
-        );
-        match Arc::try_unwrap(recorder) {
+        // Closing the reply channel lets the forwarder flush and close the
+        // client's socket.
+        drop(self.replies);
+        let _ = (&mut self.forward).await;
+        match Arc::try_unwrap(self.recorder) {
             Ok(recorder) => recorder.stop().await,
             Err(_) => Err(internal("the recording was still in use")),
         }
     }
 }
 
-/// Sends one command upstream, records and returns its reply, and takes a
-/// frame if it changed the screen. Returns whether it ended the session.
+/// Sends one command upstream, records its reply, takes a frame if it
+/// changed the screen, and queues the reply for the client. Returns
+/// whether it ended the session.
 async fn pass_through(
     command: Command,
     bidi: Arc<BidiClient>,
     recorder: Arc<Recorder>,
     subscriptions: Arc<Mutex<Subscriptions>>,
-    to_client: mpsc::UnboundedSender<Message>,
+    replies: mpsc::UnboundedSender<Message>,
 ) -> bool {
     let result = bidi.command(&command.method, command.params.clone()).await;
     if let Ok(result) = &result {
-        let mut subs = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
-        match command.method.as_str() {
-            "session.subscribe" => subs.add(&command.params, result),
-            "session.unsubscribe" => subs.remove(&command.params),
-            _ => {}
+        let unsubscribed = {
+            let mut subs = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+            match command.method.as_str() {
+                "session.subscribe" => subs.add(&command.params, result),
+                "session.unsubscribe" => subs.remove(&command.params),
+                _ => {}
+            }
+            command.method == "session.unsubscribe"
+        };
+        if unsubscribed {
+            // The client and Plumb share one upstream session, so the
+            // client's unsubscribe may have removed what Plumb records.
+            let _ = subscribe_plumb(&bidi).await;
         }
     }
+    let _ = recorder
+        .action_caused_by(reply_body(command.id, &result), Some(cause(command.id)))
+        .await;
+
     // Take the frame before replying, so that the client cannot end the
-    // session or change the page first.
+    // session or change the page first. Bounded, since a dialog can stall
+    // a screenshot.
     if result.is_ok() && CHANGES_SCREEN.contains(&command.method.as_str()) {
         if let Some(context) = command.params["context"].as_str() {
-            let shot = bidi
-                .command(
+            let shot = timeout(
+                FRAME,
+                bidi.command(
                     "browsingContext.captureScreenshot",
                     json!({"context": context}),
-                )
-                .await;
+                ),
+            )
+            .await;
             if let Some(png) = shot
                 .ok()
+                .and_then(Result::ok)
                 .and_then(|r| r["data"].as_str().map(str::to_owned))
                 .and_then(|data| {
                     use base64::Engine as _;
@@ -391,7 +494,7 @@ async fn pass_through(
             }
         }
     }
-    let _ = recorder.action(reply_body(command.id, &result)).await;
+
     let reply = match &result {
         Ok(result) => text(json!({"type": "success", "id": command.id, "result": result})),
         Err(BidiError::Command { error, message, .. }) => {
@@ -399,8 +502,7 @@ async fn pass_through(
         }
         Err(e) => error_reply(Some(command.id), "unknown error", &e.to_string()),
     };
-    let _ = to_client.send(reply);
-
+    let _ = replies.send(reply);
     command.method == "session.end" && result.is_ok()
 }
 
@@ -420,29 +522,47 @@ fn reply_body(id: u64, result: &Result<Value, BidiError>) -> Value {
     }
 }
 
-/// Sends the client the events it subscribed to, and no others.
-async fn forward_events(
+/// Sends the client the events it subscribed to, and no others, and its
+/// replies. Before a reply it sends every event received before it, so the
+/// client sees them in the order the browser sent them.
+async fn forward(
     mut events: broadcast::Receiver<BidiEvent>,
+    mut replies: mpsc::UnboundedReceiver<Message>,
     subscriptions: Arc<Mutex<Subscriptions>>,
     to_client: mpsc::UnboundedSender<Message>,
 ) {
+    let pass = |event: BidiEvent| {
+        let mut subs = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        subs.observe(&event);
+        if subs.wants(&event) {
+            let _ = to_client.send(text(
+                json!({"type": "event", "method": event.method, "params": event.params}),
+            ));
+        }
+    };
     loop {
-        match events.recv().await {
-            Ok(event) => {
-                let wanted = subscriptions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wants(&event);
-                if wanted
-                    && to_client
-                        .send(text(json!({"type": "event", "method": event.method, "params": event.params})))
-                        .is_err()
-                {
-                    return;
+        tokio::select! {
+            reply = replies.recv() => {
+                while let Ok(event) = events.try_recv() {
+                    pass(event);
+                }
+                match reply {
+                    Some(reply) => {
+                        let _ = to_client.send(reply);
+                    }
+                    None => return,
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return,
+            event = events.recv() => match event {
+                Ok(event) => pass(event),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => {
+                    while let Some(reply) = replies.recv().await {
+                        let _ = to_client.send(reply);
+                    }
+                    return;
+                }
+            },
         }
     }
 }
@@ -450,15 +570,22 @@ async fn forward_events(
 /// What the client subscribed to, so that Plumb's own subscriptions for
 /// recording do not leak events to it.
 #[derive(Debug, Default)]
-struct Subscriptions(Vec<Subscription>);
+struct Subscriptions {
+    subs: Vec<Subscription>,
+    /// Each known context's parent and user context.
+    tree: HashMap<String, (Option<String>, Option<String>)>,
+}
 
 #[derive(Debug)]
 struct Subscription {
     id: Option<String>,
     /// Event names, or module names such as `log`.
     events: Vec<String>,
-    /// `None` means every context.
+    /// Events of a subscribed module that were unsubscribed one by one.
+    excluded: Vec<String>,
+    /// Top-level contexts; `None` means every context.
     contexts: Option<Vec<String>>,
+    user_contexts: Option<Vec<String>>,
 }
 
 fn strings(value: &Value) -> Option<Vec<String>> {
@@ -470,70 +597,98 @@ fn strings(value: &Value) -> Option<Vec<String>> {
     })
 }
 
+fn module(event: &str) -> &str {
+    event.split('.').next().unwrap_or_default()
+}
+
 impl Subscriptions {
     fn add(&mut self, params: &Value, result: &Value) {
-        self.0.push(Subscription {
+        self.subs.push(Subscription {
             id: result["subscription"].as_str().map(str::to_owned),
             events: strings(&params["events"]).unwrap_or_default(),
+            excluded: Vec::new(),
             contexts: strings(&params["contexts"]),
+            user_contexts: strings(&params["userContexts"]),
         });
     }
 
     fn remove(&mut self, params: &Value) {
         if let Some(ids) = strings(&params["subscriptions"]) {
-            self.0
+            self.subs
                 .retain(|s| !s.id.as_ref().is_some_and(|id| ids.contains(id)));
         }
         if let Some(events) = strings(&params["events"]) {
-            for sub in &mut self.0 {
-                sub.events.retain(|e| !events.contains(e));
+            for sub in &mut self.subs {
+                for event in &events {
+                    if sub.events.contains(event) {
+                        sub.events.retain(|e| e != event);
+                    } else if sub.events.iter().any(|e| e == module(event)) {
+                        sub.excluded.push(event.clone());
+                    }
+                }
             }
-            self.0.retain(|s| !s.events.is_empty());
+            self.subs.retain(|s| !s.events.is_empty());
         }
     }
 
     /// Follows the browsing context tree from Plumb's own events.
-    fn observe(&mut self, _event: &BidiEvent) {}
+    fn observe(&mut self, event: &BidiEvent) {
+        let p = &event.params;
+        let Some(context) = p["context"].as_str() else {
+            return;
+        };
+        match event.method.as_str() {
+            "browsingContext.contextCreated" => {
+                let parent = p["parent"].as_str().map(str::to_owned);
+                let user = p["userContext"].as_str().map(str::to_owned);
+                self.tree.insert(context.to_owned(), (parent, user));
+            }
+            "browsingContext.contextDestroyed" => {
+                self.tree.remove(context);
+            }
+            _ => {}
+        }
+    }
+
+    /// The top-level context a context belongs to.
+    fn top<'a>(&'a self, mut context: &'a str) -> &'a str {
+        for _ in 0..64 {
+            match self
+                .tree
+                .get(context)
+                .and_then(|(parent, _)| parent.as_deref())
+            {
+                Some(parent) => context = parent,
+                None => break,
+            }
+        }
+        context
+    }
 
     fn wants(&self, event: &BidiEvent) -> bool {
-        let module = event.method.split('.').next().unwrap_or_default();
         let context = event.params["context"]
             .as_str()
             .or_else(|| event.params["source"]["context"].as_str());
-        self.0.iter().any(|sub| {
-            sub.events.iter().any(|e| *e == event.method || e == module)
-                && match (&sub.contexts, context) {
-                    (Some(contexts), Some(context)) => contexts.iter().any(|c| c == context),
-                    _ => true,
-                }
+        let top = context.map(|c| self.top(c));
+        let user = top
+            .and_then(|t| self.tree.get(t))
+            .and_then(|(_, u)| u.as_deref());
+        self.subs.iter().any(|sub| {
+            let named = sub
+                .events
+                .iter()
+                .any(|e| *e == event.method || e == module(&event.method))
+                && !sub.excluded.contains(&event.method);
+            let in_context = match &sub.contexts {
+                None => true,
+                Some(contexts) => top.is_some_and(|t| contexts.iter().any(|c| c == t)),
+            };
+            let in_user_context = match &sub.user_contexts {
+                None => true,
+                Some(users) => user.is_some_and(|u| users.iter().any(|c| c == u)),
+            };
+            named && in_context && in_user_context
         })
-    }
-}
-
-/// A timeline that keeps nothing, used only to replace the recorder once
-/// it has been stopped.
-struct Discard;
-
-impl TimelineWriter for Discard {
-    fn run(&self) -> &str {
-        ""
-    }
-    fn append(
-        &self,
-        _: plumb_protocol::timeline::Stream,
-        _: Option<&str>,
-        _: Value,
-    ) -> ToolResult<u64> {
-        Ok(0)
-    }
-    fn put_blob(&self, _: &[u8]) -> ToolResult<plumb_timeline::Hash> {
-        Ok(plumb_timeline::Hash(String::new()))
-    }
-    fn declare_nondeterminism(&self, _: &str) -> ToolResult<()> {
-        Ok(())
-    }
-    fn finish(&self, _: plumb_protocol::timeline::RunOutcome) -> ToolResult<()> {
-        Ok(())
     }
 }
 
