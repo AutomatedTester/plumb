@@ -663,6 +663,34 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_own_entries_are_not_checked() {
+        let entry = |url: &str| TapeEntry {
+            request: TapeRequest {
+                method: "GET".into(),
+                url: url.into(),
+                headers: None,
+                body: None,
+                encoding: None,
+            },
+            response: json(r#"{"a":1}"#),
+        };
+        let tape = Tape {
+            version: 1,
+            test: "t".into(),
+            recorded_at: "2026-12-20T15:00:00Z".into(),
+            entries: vec![entry("{app}/index.json"), entry("https://a.test/down")],
+        };
+        let mut asked = Vec::new();
+        let drifted = check(&tape, |i| {
+            asked.push(i);
+            Err("connection refused".into())
+        });
+        assert_eq!(asked, vec![1]);
+        assert_eq!(drifted.len(), 1);
+        assert_eq!(drifted[0].entry, 1);
+    }
+
+    #[test]
     fn the_order_of_array_elements_never_matters() {
         let same = |a: &str, b: &str| assert_eq!(compare(&json(a), &json(b)), vec![], "{a} vs {b}");
         same(

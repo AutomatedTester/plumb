@@ -403,6 +403,72 @@ async fn a_tape_answers_in_replay() {
     );
 }
 
+/// The app is served on a port chosen per run: its origin is taped as
+/// `{app}`, and the tape replays on another origin with no server at all.
+#[tokio::test]
+async fn a_tape_replays_the_app_on_any_origin() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    gate.set_app_origin(&format!("{origin}/"));
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let urls: Vec<_> = report
+        .recorded
+        .iter()
+        .map(|e| e.request.url.clone())
+        .collect();
+    assert_eq!(urls, vec!["{app}/", "{app}/api"]);
+
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: report.recorded,
+    };
+    // Nothing listens on port 9: only the tape can answer.
+    let elsewhere = "http://127.0.0.1:9";
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, Some(tape)),
+    ))
+    .await
+    .unwrap();
+    gate.set_app_origin(&format!("{elsewhere}/"));
+    within(browser.navigate(&format!("{elsewhere}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+    assert_eq!(
+        fetch(&browser, &format!("{elsewhere}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(
+        report
+            .handled
+            .iter()
+            .all(|h| matches!(h.verdict, Verdict::Answered(Some(AnsweredBy::Tape { .. })))),
+        "{:?}",
+        report.handled
+    );
+}
+
 #[tokio::test]
 async fn record_mode_writes_a_tape_that_replays_without_the_server() {
     let Some(browser) = launch().await else {

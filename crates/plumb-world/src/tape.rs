@@ -144,6 +144,49 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_origin_is_taped_as_a_placeholder() {
+        let app = Some("http://127.0.0.1:41733");
+        assert_eq!(
+            to_taped("http://127.0.0.1:41733/runs?x=1", app),
+            "{app}/runs?x=1"
+        );
+        assert_eq!(to_taped("http://127.0.0.1:41733", app), "{app}");
+        // Another port, another origin, or no app yet: as it is.
+        assert_eq!(
+            to_taped("http://127.0.0.1:417331/runs", app),
+            "http://127.0.0.1:417331/runs"
+        );
+        assert_eq!(
+            to_taped("https://api.test/runs", app),
+            "https://api.test/runs"
+        );
+        assert_eq!(
+            to_taped("http://127.0.0.1:41733/runs", None),
+            "http://127.0.0.1:41733/runs"
+        );
+        assert_eq!(
+            from_taped("{app}/runs", Some("http://127.0.0.1:5")),
+            "http://127.0.0.1:5/runs"
+        );
+        assert_eq!(from_taped("{app}/runs", None), "{app}/runs");
+        assert!(is_app_url("{app}/runs"));
+        assert!(!is_app_url("https://api.test/{app}"));
+    }
+
+    #[test]
+    fn an_apps_origin_comes_from_the_url_it_opens() {
+        assert_eq!(
+            app_origin("http://127.0.0.1:41733/#/runs").as_deref(),
+            Some("http://127.0.0.1:41733")
+        );
+        assert_eq!(
+            app_origin("HTTPS://App.Test:443/x?y").as_deref(),
+            Some("https://app.test")
+        );
+        assert_eq!(app_origin("about:blank"), None);
+    }
+
+    #[test]
     fn a_tape_round_trips_through_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tapes/suite/runs.test/lists-runs.json");

@@ -308,6 +308,29 @@ mod tests {
     }
 
     #[test]
+    fn the_tape_answers_the_apps_origin_whatever_its_port() {
+        let t = tape(vec![
+            entry("GET", "{app}/api"),
+            entry("GET", "https://api.test/runs"),
+        ]);
+        let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
+        // Before the app is opened, `{app}` stands for nothing.
+        assert_eq!(
+            gate.decide("GET", "http://127.0.0.1:5/api"),
+            Ok(Decision::Refused)
+        );
+        gate.set_app_origin("http://127.0.0.1:5");
+        assert_eq!(
+            gate.decide("GET", "http://127.0.0.1:5/api"),
+            Ok(Decision::Tape { entry: 0 })
+        );
+        assert_eq!(
+            gate.decide("GET", "https://api.test/runs"),
+            Ok(Decision::Tape { entry: 1 })
+        );
+    }
+
+    #[test]
     fn without_a_tape_an_undeclared_request_is_refused() {
         let mut gate = Gate::new(&world(), Mode::Replay, None).unwrap();
         assert_eq!(
