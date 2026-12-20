@@ -71,6 +71,25 @@ impl Page {
         assert_ne!(result["type"], "exception", "{result}");
     }
 
+    /// Evaluates an expression in the page and returns it as a string.
+    pub async fn eval_value(&self, expression: &str) -> String {
+        let result = within(self.browser.bidi().command(
+            "script.evaluate",
+            json!({
+                "expression": format!("String({expression})"),
+                "target": {"context": self.browser.context()},
+                "awaitPromise": true,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result["type"], "exception", "{result}");
+        result["result"]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     /// Types text with real key input.
     pub async fn type_text(&self, text: &str) {
         let actions: Vec<_> = text

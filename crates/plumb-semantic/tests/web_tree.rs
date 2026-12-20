@@ -626,14 +626,11 @@ async fn a_changed_attribute_sends_a_change_op() {
     page.eval(r#"document.querySelector("button").setAttribute("disabled", "")"#)
         .await;
     let d = diffs_after(&page, v).await.remove(0);
-    let TreeOp::Change { id, fields } = &d.ops[0] else {
-        panic!("{d:?}");
-    };
-    assert_eq!(id, &pay);
-    assert_eq!(
-        fields.states.as_deref(),
-        Some(&["disabled".to_string()][..])
-    );
+    let states = d.ops.iter().find_map(|o| match o {
+        TreeOp::Change { id, fields } if *id == pay => fields.states.clone(),
+        _ => None,
+    });
+    assert_eq!(states, Some(vec!["disabled".to_string()]), "{d:?}");
     page.close().await;
 }
 
@@ -647,13 +644,19 @@ async fn typing_sends_the_new_value() {
         .await;
     let (v, _) = within(page.tree.snapshot()).await.unwrap();
     page.type_text("Ada").await;
-    let (_, root) = within(page.tree.snapshot()).await.unwrap();
-    assert_eq!(
-        find(&root, "textbox", "Name").unwrap().value.as_deref(),
-        Some("Ada")
-    );
-    let sent = diffs_after(&page, v).await;
-    assert!(!sent.is_empty());
+    // No snapshot in between: a snapshot flushes and would send a diff
+    // itself. The probe must notice the input on its own.
+    let mut version = v;
+    loop {
+        let d = diffs_after(&page, version).await.remove(0);
+        version = d.to_version;
+        let typed = d.ops.iter().any(|o| {
+            matches!(o, TreeOp::Change { fields, .. } if fields.value.as_deref() == Some("Ada"))
+        });
+        if typed {
+            break;
+        }
+    }
     page.close().await;
 }
 
@@ -677,13 +680,15 @@ async fn late_content_arrives_as_a_diff() {
     let Some(page) = Page::launch().await else {
         return;
     };
-    page.load(
-        r#"<main></main><script>setTimeout(() => {
+    page.load("<main></main>").await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    // The page's own timer adds the content after the script returns.
+    page.eval(
+        r#"setTimeout(() => {
           document.querySelector("main").innerHTML = "<h1>Order confirmed</h1>";
-        }, 300)</script>"#,
+        }, 200)"#,
     )
     .await;
-    let (v, _) = within(page.tree.snapshot()).await.unwrap();
     let d = diffs_after(&page, v).await.remove(0);
     let added = d.ops.iter().find_map(|o| match o {
         TreeOp::Add { node, .. } => Some(node.name.clone()),
@@ -769,5 +774,23 @@ async fn diffs_applied_in_order_by_the_daemon_store_rebuild_the_latest_tree() {
         }
     }
     assert_eq!(store.root(), &last);
+    page.close().await;
+}
+
+#[tokio::test]
+async fn only_the_top_level_document_runs_the_tree_probe() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    // Frames share the probe channel; their diffs could not be told apart
+    // from the page's, so the probe stays out of them.
+    page.load(r#"<p>Top</p><iframe srcdoc="<button>In</button>"></iframe>"#)
+        .await;
+    page.eval(r#"await new Promise((r) => frames[0].document.readyState === "complete" ? r() : frames[0].addEventListener("load", r))"#)
+        .await;
+    assert_eq!(
+        page.eval_value("typeof frames[0].__plumbProbe").await,
+        "undefined"
+    );
     page.close().await;
 }
