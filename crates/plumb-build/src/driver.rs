@@ -906,6 +906,25 @@ mod tests {
     }
 
     #[test]
+    fn the_plumb_repo_declares_what_its_tests_read_beyond_their_package() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let d = Driver::new(root.canonicalize().unwrap())
+            .with_adapter(crate::cargo::Cargo::with_runner(
+                root.canonicalize().unwrap(),
+                crate::cargo::TestRunner::Libtest,
+            ))
+            .with_adapter(Npm::new(root.canonicalize().unwrap()));
+        let g = d.graph().unwrap();
+        let client = g.node("npm:@plumb/client").unwrap();
+        assert!(client.deps.contains(&"cargo:plumb".to_string()), "{client:?}");
+        let config = d.config().unwrap();
+        for id in ["cargo:plumb-protocol", "npm:@plumb/client"] {
+            let t = &config.build.targets[id];
+            assert!(t.inputs.contains(&PathBuf::from("spec")), "{id}");
+        }
+    }
+
+    #[test]
     fn watch_run_stops_when_told() {
         let repo = Repo::new();
         let d = repo.driver();
