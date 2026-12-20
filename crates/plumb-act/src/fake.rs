@@ -116,6 +116,10 @@ pub struct PageState {
     pub snapshots: usize,
     /// The page's virtual clock, when the clock probe is installed.
     pub clock: Option<FakeClock>,
+    /// The page's frames' clocks, in document order; `None` for a frame
+    /// with no probe. A frame's advance runs what fell due and sends
+    /// nothing: frames never mark.
+    pub frames: Vec<Option<FakeClock>>,
 }
 
 /// A clock probe, like probe/web's: timers wait for `clock.advance`, which
@@ -178,6 +182,7 @@ impl FakePage {
                 navigates: false,
                 snapshots: 0,
                 clock: None,
+                frames: Vec::new(),
             }),
         }
     }
@@ -217,6 +222,33 @@ impl FakePage {
             .filter_map(|a| a["type"].as_str().map(str::to_owned))
             .filter(|t| t != "pause")
             .collect()
+    }
+}
+
+/// Answers `clock.now` and `clock.advance` in a frame.
+fn frame_clock_call(frame: &mut Option<FakeClock>, command: &Value) -> ToolResult<Value> {
+    let Some(clock) = frame.as_mut() else {
+        return Err(ToolError::Internal(
+            "there is no probe in this document".into(),
+        ));
+    };
+    match command["type"].as_str() {
+        Some("clock.now") => Ok(clock.state(0)),
+        Some("clock.advance") => {
+            let to = command["to_ms"].as_f64().unwrap_or(f64::NAN);
+            if to.is_nan() || to < clock.now_ms {
+                return Err(ToolError::Internal(format!(
+                    "the probe threw: cannot move the clock to {to}"
+                )));
+            }
+            let before = clock.due.len();
+            clock.due.retain(|d| *d > to);
+            clock.now_ms = to;
+            Ok(clock.state((before - clock.due.len()) as u64))
+        }
+        _ => Err(ToolError::Internal(
+            "the probe threw: not a clock command".into(),
+        )),
     }
 }
 
@@ -294,6 +326,17 @@ impl BrowserSession for FakePage {
     }
     /// Like probe/web: `mark` reports busy ["input"] at once, then busy
     /// with any work the input started, then idle (or stays busy if stuck).
+    async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        let mut s = self.state.lock().unwrap();
+        let mut replies = Vec::new();
+        for i in 0..s.frames.len() {
+            let mut call = command.clone();
+            call["frame"] = serde_json::json!(i);
+            s.probe_calls.push(call);
+            replies.push(frame_clock_call(&mut s.frames[i], &command));
+        }
+        Ok(replies)
+    }
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
         let mut s = self.state.lock().unwrap();
         s.probe_calls.push(command.clone());

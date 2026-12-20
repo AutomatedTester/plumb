@@ -668,4 +668,77 @@ mod tests {
             assert_eq!(wall_ms(bad), None, "{bad}");
         }
     }
+
+    fn to_next() -> ClockAdvanceParams {
+        ClockAdvanceParams {
+            session: "s1".into(),
+            ms: None,
+            to: Some(ClockTarget::NextTimer),
+        }
+    }
+
+    /// A page whose top document has timers due at `top`, with one frame
+    /// per entry of `frames`: its timers, or `None` for a frame with no
+    /// probe.
+    fn page_with_frames(top: &[f64], frames: &[Option<&[f64]>]) -> FakePage {
+        let p = page_with_timers(top);
+        p.state.lock().unwrap().frames = frames
+            .iter()
+            .map(|f| {
+                f.map(|due| FakeClock {
+                    now_ms: START,
+                    due: due.iter().map(|d| START + d).collect(),
+                    ..FakeClock::default()
+                })
+            })
+            .collect();
+        p
+    }
+
+    #[tokio::test]
+    async fn an_advance_moves_every_frame_before_the_top_document() {
+        let p = page_with_frames(&[10.0], &[Some(&[5.0, 50.0]), Some(&[20.0])]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let moved = clock.advance(&p, &t, &by_ms(30.0), SHORT).await.unwrap();
+        // One timer at the top and two in frames fell due; one is left.
+        assert_eq!(moved.fired, 3);
+        assert_eq!(moved.pending, 1);
+        assert_eq!(moved.next_due, Some(50_000_000));
+        let order: Vec<String> = p
+            .state
+            .lock()
+            .unwrap()
+            .probe_calls
+            .iter()
+            .filter(|c| c["type"] == "clock.advance")
+            .map(|c| c["frame"].as_u64().map_or("top".into(), |f| f.to_string()))
+            .collect();
+        assert_eq!(order, ["0", "1", "top"]);
+        for frame in &p.state.lock().unwrap().frames {
+            assert_eq!(frame.as_ref().unwrap().now_ms, START + 30.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_timer_may_be_a_frames() {
+        let p = page_with_frames(&[], &[Some(&[500.0])]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let now = clock.now(&p).await.unwrap();
+        assert_eq!((now.pending, now.next_due), (1, Some(500_000_000)));
+        let moved = clock.advance(&p, &t, &to_next(), SHORT).await.unwrap();
+        assert_eq!(moved.to, 500_000_000);
+        assert_eq!(moved.fired, 1);
+    }
+
+    #[tokio::test]
+    async fn a_frame_with_no_probe_does_not_stop_the_clock() {
+        let p = page_with_frames(&[10.0], &[None]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let moved = clock.advance(&p, &t, &by_ms(10.0), SHORT).await.unwrap();
+        assert_eq!(moved.fired, 1);
+        assert_eq!(clock.now(&p).await.unwrap().pending, 0);
+    }
 }
