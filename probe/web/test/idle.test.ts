@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { IdleTracker, installIdle, registerIdleHandlers, type IdleMessage } from "../src/idle.ts";
+import {
+  IdleTracker,
+  frameSender,
+  installIdle,
+  registerIdleHandlers,
+  type IdleMessage,
+} from "../src/idle.ts";
 
 /** Lets queued microtasks (the tracker's re-check) run. */
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -239,18 +245,6 @@ test("only the input mark is exactly [input]; pending input has its own reason",
   assert.equal(marks.length, 1);
 });
 
-test("a frame inside a frame does not install a second tracker", async () => {
-  const w = fakeWindow();
-  w.win["top"] = {};
-  w.win["self"] = w.win;
-  const { t, sent } = tracker();
-  installIdle(w.win as never, t);
-  w.fire("pointerdown");
-  w.win.setTimeout(() => {}, 10);
-  await tick();
-  assert.deepEqual(sent, []);
-});
-
 test("a timer re-armed from its own callback is a poll, not pending work", async () => {
   const p = installed();
   let rearmed = 0;
@@ -365,29 +359,118 @@ test("a wheel that scrolls nothing is busy for two quiet frames at most", async 
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });
 
+/** A frame whose probe posts to a fake top window, and what it posted. */
+function installedFrame() {
+  const w = fakeWindow();
+  const posted: Array<[unknown, string]> = [];
+  w.win["top"] = { postMessage: (data: unknown, origin: string) => posted.push([data, origin]) };
+  const t = new IdleTracker(frameSender(w.win["top"] as never), () => 1, queueMicrotask);
+  installIdle(w.win as never, t);
+  return { ...w, t, posted, data: () => posted.map(([d]) => d) };
+}
+
 test("an input inside a frame is forwarded to the top-level probe as a mark", async () => {
   const top = installed();
-  const posted: unknown[] = [];
-  const frame = fakeWindow();
-  frame.win["top"] = { postMessage: (data: unknown, origin: string) => posted.push([data, origin]) };
-  const { t: frameTracker, sent: frameSent } = tracker();
-  installIdle(frame.win as never, frameTracker);
+  const frame = installedFrame();
 
   frame.fire("pointerdown");
   frame.fire("pointermove");
-  assert.deepEqual(posted, [[{ plumbInput: true }, "*"]]);
-  assert.deepEqual(frameSent, []);
+  assert.deepEqual(frame.posted, [[{ plumbInput: true }, "*"]]);
 
   let stopped = false;
   const before = top.sent.length;
-  top.fire("message", { data: { plumbInput: true }, stopImmediatePropagation: () => (stopped = true) });
+  top.fire("message", {
+    data: { plumbInput: true },
+    source: { closed: false },
+    stopImmediatePropagation: () => (stopped = true),
+  });
   assert.deepEqual(top.sent.slice(before), [{ type: "busy", reasons: ["input"] }]);
   assert.ok(stopped, "the page's own message listeners do not see the mark");
 
   // Other messages are the page's own.
   top.fire("message", { data: { plumbInput: "yes" }, stopImmediatePropagation: () => assert.fail() });
+  top.fire("message", { data: { plumbFrame: "busy" }, stopImmediatePropagation: () => assert.fail() });
   top.fire("message", { data: "hello", stopImmediatePropagation: () => assert.fail() });
   assert.equal(top.sent.length, before + 1);
+});
+
+test("a frame reports its pending work to the top-level probe, never on the channel", async () => {
+  const frame = installedFrame();
+  await tick();
+  frame.posted.length = 0;
+  const id = frame.win.setTimeout(() => {}, 10);
+  await tick();
+  assert.deepEqual(frame.data(), [{ plumbFrame: ["timer 10ms"] }]);
+  frame.runTimer(id);
+  await tick();
+  assert.deepEqual(frame.data(), [{ plumbFrame: ["timer 10ms"] }, { plumbFrame: [] }]);
+  assert.ok(frame.posted.every(([, origin]) => origin === "*"));
+});
+
+test("an input in a frame reports the frame's state after the mark, even when quiet", async () => {
+  const frame = installedFrame();
+  await tick();
+  frame.posted.length = 0;
+  frame.fire("keydown");
+  frame.fire("keyup");
+  await tick();
+  assert.deepEqual(frame.data(), [{ plumbInput: true }, { plumbFrame: [] }]);
+});
+
+test("the top-level page is busy while a frame has pending work", async () => {
+  const top = installed();
+  const source = { closed: false };
+  top.fire("message", { data: { plumbFrame: ["fetch GET /cart"] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame fetch GET /cart"] });
+  top.fire("message", { data: { plumbFrame: [] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("an input in a frame stays busy until that frame reports what it started", async () => {
+  const top = installed();
+  const source = { closed: false };
+  top.fire("message", { data: { plumbInput: true }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame input"] });
+  top.fire("message", { data: { plumbFrame: ["timer 0ms"] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame timer 0ms"] });
+  top.fire("message", { data: { plumbFrame: [] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("each frame's work is its own: one frame going quiet does not clear another", async () => {
+  const top = installed();
+  const a = { closed: false };
+  const b = { closed: false };
+  top.fire("message", { data: { plumbFrame: ["render"] }, source: a });
+  top.fire("message", { data: { plumbFrame: ["timer 5ms"] }, source: b });
+  top.fire("message", { data: { plumbFrame: [] }, source: a });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame timer 5ms"] });
+});
+
+test("a frame that is removed while busy no longer keeps the page busy", async () => {
+  const top = installed();
+  const source = { closed: false };
+  top.fire("message", { data: { plumbFrame: ["timer 100ms"] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame timer 100ms"] });
+  source.closed = true;
+  top.runFrames();
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a frame leaving its page reports navigation at once", async () => {
+  const frame = installedFrame();
+  await tick();
+  frame.posted.length = 0;
+  frame.fire("pagehide");
+  assert.deepEqual(frame.data(), [{ plumbFrame: ["navigation"] }]);
 });
 
 test("the mark command marks an input the page may not have seen, and replies null", async () => {

@@ -162,3 +162,63 @@ async fn the_mark_command_lets_a_hover_settle() {
         .unwrap();
     within(browser.close()).await.unwrap();
 }
+
+/// A frame whose button finishes its work 300ms after the click, then tells
+/// the page, which records it where the probe can read it back.
+const LATE_FRAME: &str = "<button style='width:200px;height:100px' \
+     onclick='setTimeout(() => parent.postMessage(\"done\", \"*\"), 300)'>Go</button>";
+
+/// The page around a frame: `done` replies whether the frame has finished.
+fn page_with_frame(frame_attr: &str) -> &'static str {
+    Box::leak(
+        format!(
+            "<script>\
+               __plumbProbe.handlers.done = () => document.body.dataset.done === 'yes';\
+               addEventListener('message', (e) => {{\
+                 if (e.data === 'done') document.body.dataset.done = 'yes';\
+               }});\
+             </script>\
+             <iframe style='position:fixed;left:0;top:0;width:400px;height:300px;border:0' \
+             {frame_attr}></iframe>"
+        )
+        .into_boxed_str(),
+    )
+}
+
+#[tokio::test]
+async fn work_a_click_starts_inside_a_frame_is_waited_for() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let srcdoc = LATE_FRAME.replace('"', "&quot;");
+    open(&browser, page_with_frame(&format!("srcdoc=\"{srcdoc}\""))).await;
+    within(browser.perform_input(click(50, 50))).await.unwrap();
+    within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
+        .await
+        .unwrap();
+    let done = within(browser.probe_call(json!({"type": "done"})))
+        .await
+        .unwrap();
+    assert_eq!(done, json!(true), "settled before the frame's timer ran");
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn work_a_click_starts_inside_a_cross_origin_frame_is_waited_for() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    // The page is on 127.0.0.1 and the frame on localhost: another origin,
+    // and in Chrome another process.
+    let frame = serve(LATE_FRAME).await.replace("127.0.0.1", "localhost");
+    open(&browser, page_with_frame(&format!("src='{frame}'"))).await;
+    within(browser.perform_input(click(50, 50))).await.unwrap();
+    within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
+        .await
+        .unwrap();
+    let done = within(browser.probe_call(json!({"type": "done"})))
+        .await
+        .unwrap();
+    assert_eq!(done, json!(true), "settled before the frame's timer ran");
+    within(browser.close()).await.unwrap();
+}
