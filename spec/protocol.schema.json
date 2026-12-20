@@ -371,7 +371,10 @@
     },
     "SessionNewParams": {
       "type": "object",
-      "properties": { "capabilities": { "type": "array", "items": { "type": "string" } } },
+      "properties": {
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" }
+      },
       "additionalProperties": false
     },
     "SessionNewResult": {
