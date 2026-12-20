@@ -1,0 +1,8 @@
+{
+  "id": "runs-gated",
+  "started_at": "2026-12-20T15:30:00Z",
+  "outcome": "fail",
+  "nondeterminism": [
+    "escaped: Worker setTimeout"
+  ]
+}

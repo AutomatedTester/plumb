@@ -14,7 +14,10 @@ use client::{Client, Failure};
 use plumb_daemon::Daemon;
 use plumb_engine::Wired;
 use plumb_protocol::{
-    protocol::{ItemOutcome, Method, Outcome, RunResult, TimelineQueryResult},
+    protocol::{
+        DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome, RunResult,
+        TimelineQueryResult,
+    },
     timeline::Stream,
 };
 use serde_json::{json, Value};
@@ -101,6 +104,21 @@ enum Command {
         #[arg(long)]
         to: Option<u64>,
         /// Byte budget for each page the daemon sends.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Compare a run with its baseline and print the first event that
+    /// differs, in one line. Exits 0 when they match, 1 when they diverge.
+    Diverge {
+        /// The run id, as build, test or session.new reported it.
+        run: String,
+        /// The run to compare with. Default: the accepted baseline, the last
+        /// passing run of the same test at the nearest ancestor commit.
+        #[arg(long)]
+        baseline: Option<String>,
+        /// Byte budget for the reply.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: Option<u64>,
         #[command(flatten)]
@@ -326,6 +344,19 @@ async fn main() -> ExitCode {
             )
             .await
         }
+        Command::Diverge {
+            run,
+            baseline,
+            max_bytes,
+            daemon,
+        } => {
+            let params = DivergeParams {
+                run,
+                baseline,
+                max_bytes,
+            };
+            client_run(daemon, |mut c| async move { diverge(&mut c, params).await }).await
+        }
     };
     ExitCode::from(code)
 }
@@ -434,6 +465,43 @@ async fn run(
     };
     println!("{label} {}: {word} ({detail})", result.run);
     Ok(code)
+}
+
+/// Prints the first divergence of a run from its baseline.
+async fn diverge(client: &mut Client, params: DivergeParams) -> Result<u8, Failure> {
+    let params = serde_json::to_value(&params).expect("params always serialize");
+    let value = client.call(Method::TimelineDiverge, params).await?;
+    let result: DivergeResult = serde_json::from_value(value)
+        .map_err(|e| Failure::Transport(format!("daemon sent an unreadable divergence: {e}")))?;
+    let first = match (result.outcome, result.first) {
+        (DivergeOutcome::Same, _) => {
+            println!(
+                "{} matches {}: {} events, no divergence",
+                result.run, result.baseline, result.aligned
+            );
+            return Ok(0);
+        }
+        (DivergeOutcome::Diverged, Some(first)) => first,
+        (DivergeOutcome::Diverged, None) => {
+            return Err(Failure::Transport(
+                "daemon said the run diverged but not where".into(),
+            ))
+        }
+    };
+    println!(
+        "{} diverged from {} after {} matching events",
+        result.run, result.baseline, result.aligned
+    );
+    println!("{}", first.line);
+    if let Some(n) = result.nondeterminism {
+        let escaped = n
+            .escaped
+            .map_or("Plumb cannot tell what escaped".to_string(), |e| {
+                format!("escaped: {e}")
+            });
+        println!("undeclared nondeterminism: same inputs, another outcome; {escaped}");
+    }
+    Ok(FAIL)
 }
 
 /// Prints every event of a query, following `next_seq` page by page.

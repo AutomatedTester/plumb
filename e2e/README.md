@@ -8,11 +8,13 @@ Plumb climbs its own adoption ladder on its live view:
 | 2: Probe | `suite/` | The same behaviour through `@plumb/client`, by role and name only, with no sleeps, waits, retries or polling. |
 | 5: Impact graph | W6 | Change-aware reruns of both. |
 
-Rungs 3 (network tapes) and 4 (clock and data) come in phase 2.
+Rungs 3 (network tapes) and 4 (clock and data) come in phase 2. The live
+view already shows a controlled world: `suite/world.e2e.ts` checks it on the
+`runs-gated` fixture run.
 
 ```
 rung1/*.rung1.ts   rung 1: a stock WebdriverIO BiDi suite of the live view
-suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log
+suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log, the world (what answered each request, the clock)
 src/liveview.ts    the live view described by meaning (roles and names)
 src/harness.ts     starts the daemon the suite talks to; one session per test
 src/sim.ts         a simulated daemon over testdata/timelines (until W8)
@@ -25,9 +27,11 @@ src/outcome.ts     tells tool errors apart from the app's failures
 ```sh
 npm test -w e2e                              # lint, unit tests, suite (simulated, mock and, with PLUMB_BIN, a real daemon)
 npm run e2e -w e2e                           # the suite only, simulated
-CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chromium (npm test needs Chrome too)
+CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chrome (npm test needs the browser PLUMB_BROWSER names, Chrome by default)
+PLUMB_BROWSER=firefox PLUMB_FIREFOX=/path/to/firefox PLUMB_GECKODRIVER=/path/to/geckodriver npm run rung1 -w e2e   # rung 1 on Firefox
 PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
-PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER);
+PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER),
+                                             # or Firefox with PLUMB_BROWSER=firefox (see CONTRIBUTING.md);
                                              # PLUMB_E2E_KEEP=DIR keeps each daemon's recorded runs
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own
