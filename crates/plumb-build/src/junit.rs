@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn a_panic_names_its_message_not_only_where_it_happened() {
         // nextest's message is only the panic's location; the panic's own
-        // first line follows it in the captured output.
+        // message follows it in the captured output, up to the note.
         let xml = r#"<testsuites><testsuite name="plumb-browser">
     <testcase name="browser::profile_goes" classname="plumb-browser">
       <failure message="thread 'profile_goes' (12) panicked at tests/browser.rs:394:5" type="test failure">
@@ -176,7 +176,7 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
                     ItemOutcome::Fail,
                     Some(
                         "thread 'profile_goes' (12) panicked at tests/browser.rs:394:5: \
-                         the profile is still there after 30s: /tmp/x"
+                         the profile is still there after 30s: /tmp/x left: []"
                     )
                 ),
                 item(
