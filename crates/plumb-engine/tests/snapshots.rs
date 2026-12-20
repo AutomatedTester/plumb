@@ -1,0 +1,298 @@
+//! Snapshots through the wired engine: `snapshot.save` keeps a session's
+//! browser state under its key's id, and `snapshot.restore` puts it into
+//! another session's user context before the app opens, recording that on
+//! the run. Real Chrome or Firefox, over WebDriver BiDi only, through
+//! Plumb's own driver.
+//!
+//! These need a browser (`PLUMB_BROWSER` and its variables). Without one a
+//! test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as in CI.
+
+use std::{path::Path, time::Duration};
+
+use plumb_browser::chromium::LaunchOptions;
+use plumb_build::driver::Driver;
+use plumb_daemon::{Daemon, Dispatch};
+use plumb_engine::Wired;
+use plumb_protocol::{
+    protocol::{ErrorKind, Method, SnapshotKey},
+    timeline::RunOutcome,
+};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+/// The app: `?setup` stores a theme and a cookie; every load says what is
+/// stored.
+const PAGE: &str = r#"<!doctype html><title>app</title><script>
+if (location.search === '?setup') {
+  localStorage.setItem('theme', 'dark');
+  document.cookie = 'sid=abc; max-age=3600; path=/';
+}
+addEventListener('DOMContentLoaded', () => {
+  for (const text of ['Theme ' + localStorage.getItem('theme'), 'Cookie ' + document.cookie]) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    document.body.append(p);
+  }
+});
+</script>"#;
+
+/// Serves [`PAGE`] at every path; returns the port.
+async fn serve() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf[read..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read += n,
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+fn browser() -> Option<LaunchOptions> {
+    let options = LaunchOptions::from_env();
+    if options.is_none() {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no browser was found"
+        );
+        eprintln!("skipped: no browser (set PLUMB_BROWSER and its variables)");
+    }
+    options
+}
+
+struct Client {
+    daemon: Daemon,
+}
+
+impl Client {
+    /// An engine over the repository at `dir`, keeping timelines there.
+    fn new(dir: &Path, options: LaunchOptions) -> Client {
+        let engine = Wired::new(Driver::new(dir), dir.join("timelines"))
+            .unwrap()
+            .with_browser(Some(options));
+        Client {
+            daemon: Daemon::new(engine),
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        params: Value,
+    ) -> Result<Value, plumb_protocol::protocol::Error> {
+        tokio::time::timeout(Duration::from_secs(60), self.daemon.call(method, params))
+            .await
+            .expect("timed out")
+    }
+
+    async fn ok(&self, method: Method, params: Value) -> Value {
+        self.call(method, params.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
+    }
+
+    /// A new session: its id and its run.
+    async fn session(&self) -> (String, String) {
+        let new = self.ok(Method::SessionNew, json!({})).await;
+        (
+            new["session"].as_str().unwrap().to_owned(),
+            new["run"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn open(&self, session: &str, url: &str) {
+        self.ok(Method::AppOpen, json!({"session": session, "url": url}))
+            .await;
+    }
+
+    /// What the page says is stored.
+    async fn stored(&self, session: &str) -> Vec<String> {
+        let tree = self.ok(Method::TreeGet, json!({"session": session})).await;
+        let mut out = Vec::new();
+        collect(&tree, &mut out);
+        out
+    }
+
+    async fn end(&self, session: &str) {
+        self.ok(Method::SessionEnd, json!({"session": session}))
+            .await;
+    }
+
+    async fn events(&self, run: &str) -> Vec<Value> {
+        let events = self.ok(Method::TimelineQuery, json!({"run": run})).await;
+        events["events"].as_array().unwrap().clone()
+    }
+}
+
+fn collect(node: &Value, out: &mut Vec<String>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(Value::String(name)) = map.get("name") {
+                let said = name.starts_with("Theme ") || name.starts_with("Cookie ");
+                if said && !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            map.values().for_each(|v| collect(v, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+        _ => {}
+    }
+}
+
+fn key() -> SnapshotKey {
+    SnapshotKey {
+        name: "dark-theme".into(),
+        setup: "e2e/snapshots/theme.ts#dark".into(),
+        inputs: format!("sha256:{}", "ab".repeat(32)),
+    }
+}
+
+/// Saves the state `?setup` leaves as [`key`]'s snapshot.
+async fn save(c: &Client, port: u16) -> Value {
+    let (s, _) = c.session().await;
+    c.open(&s, &format!("http://127.0.0.1:{port}/?setup")).await;
+    let k = key();
+    let info = c
+        .ok(
+            Method::SnapshotSave,
+            json!({"session": s, "name": k.name, "setup": k.setup, "inputs": k.inputs}),
+        )
+        .await;
+    c.end(&s).await;
+    info
+}
+
+#[tokio::test]
+async fn a_saved_snapshot_is_restored_before_the_app_opens_and_recorded() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::new(dir.path(), options);
+    let port = serve().await;
+
+    let saved = save(&c, port).await;
+    assert_eq!(saved["id"], key().id(), "{saved}");
+    assert_eq!(saved["name"], "dark-theme", "{saved}");
+    assert!(saved["bytes"].as_u64().unwrap() > 0, "{saved}");
+
+    let (s, run) = c.session().await;
+    let restored = c
+        .ok(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await;
+    assert_eq!(restored, saved);
+    c.open(&s, &format!("http://127.0.0.1:{port}/")).await;
+    assert_eq!(c.stored(&s).await, ["Theme dark", "Cookie sid=abc"]);
+    c.end(&s).await;
+
+    let events = c.events(&run).await;
+    let at = events
+        .iter()
+        .position(|e| e["body"]["event"] == "snapshot.restored")
+        .unwrap_or_else(|| panic!("no snapshot.restored in {events:#?}"));
+    assert_eq!(
+        events[at]["body"],
+        json!({
+            "source": "plumb", "event": "snapshot.restored", "name": "dark-theme",
+            "id": key().id(), "state": saved["blob"], "bytes": saved["bytes"],
+        })
+    );
+    assert_eq!(events[at]["stream"], "action");
+    // Before the app opened: the first tree comes after it.
+    let tree = events.iter().position(|e| e["stream"] == "tree").unwrap();
+    assert!(at < tree, "{events:#?}");
+    // The restore's own pages are not the app's.
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.to_string().contains("__plumb_restore__")),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_outlives_the_engine_that_saved_it() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve().await;
+    let saved = save(&Client::new(dir.path(), options.clone()), port).await;
+
+    let c = Client::new(dir.path(), options);
+    let (s, _) = c.session().await;
+    let restored = c
+        .ok(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await;
+    assert_eq!(restored, saved);
+    c.open(&s, &format!("http://127.0.0.1:{port}/")).await;
+    assert_eq!(c.stored(&s).await, ["Theme dark", "Cookie sid=abc"]);
+    c.end(&s).await;
+}
+
+#[tokio::test]
+async fn an_unsaved_snapshot_is_not_found_and_says_to_save_it() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::new(dir.path(), options);
+    let (s, run) = c.session().await;
+    let err = c
+        .call(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    assert_eq!(err.data.next[0].method, Method::SnapshotSave, "{err:?}");
+    c.end(&s).await;
+    // Nothing was wrong with the app.
+    let record = plumb_timeline::Store::open(dir.path().join("timelines"))
+        .unwrap()
+        .run_info(&run)
+        .unwrap();
+    assert_eq!(record.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_snapshot_cannot_be_restored_once_the_app_is_open() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::new(dir.path(), options);
+    let port = serve().await;
+    save(&c, port).await;
+    let (s, _) = c.session().await;
+    c.open(&s, &format!("http://127.0.0.1:{port}/")).await;
+    let err = c
+        .call(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{err:?}");
+    c.end(&s).await;
+}
