@@ -15,10 +15,12 @@ use plumb_protocol::{
         DivergeOutcome, DivergeResult, Divergence, DivergenceFrames, DivergenceKind, FrameRef,
         Nondeterminism,
     },
+    protocol::{Node, TreeDiff, TreeOp},
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 /// One side of a comparison: a run's record and its events in `seq` order.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +105,90 @@ fn app_origin(events: &[&Event]) -> Option<String> {
         .or_else(|| network().find_map(|e| origin(&e)))
 }
 
+/// How a run's tree events compare: by the tree each cause leaves behind,
+/// not by the probe's version counters or by how it split the changes into
+/// diffs, which follow real frame timing.
+#[derive(Default)]
+struct Trees {
+    /// Tree events whose cause goes on to change the tree again: only the
+    /// last tree event of a cause in a row is compared.
+    skip: HashSet<u64>,
+    /// The body each remaining tree event compares by.
+    bodies: HashMap<u64, Value>,
+}
+
+/// Follows a run's tree through its tree events, in `seq` order. Where the
+/// tree is known (after a full snapshot or a `root` op), an event compares
+/// as `{"tree": ...}`, the whole tree after it without node ids. Where it
+/// is not (no root yet, a body stored as a blob, an op that does not
+/// apply), a diff compares by its ops alone, and a blob by its hash.
+fn trees(events: &[&Event]) -> Trees {
+    let mut out = Trees::default();
+    let mut tree: Option<Node> = None;
+    // The last known-tree event, and its cause.
+    let mut last: Option<(u64, Option<&String>)> = None;
+    for e in events.iter().filter(|e| e.stream == Stream::Tree) {
+        let diff = e
+            .body
+            .get("diff")
+            .and_then(|d| serde_json::from_value::<TreeDiff>(d.clone()).ok());
+        let snapshot = e
+            .body
+            .get("root")
+            .and_then(|r| serde_json::from_value::<Node>(r.clone()).ok());
+        tree = match (snapshot, &diff) {
+            (Some(root), _) => Some(root),
+            (None, Some(d)) => match (tree.take(), d.ops.as_slice()) {
+                (_, [TreeOp::Root { node }]) => Some(node.clone()),
+                (Some(mut root), ops) => plumb_timeline::tree::apply(&mut root, ops)
+                    .ok()
+                    .map(|()| root),
+                (None, _) => None,
+            },
+            (None, None) => None,
+        };
+        match (&tree, &diff) {
+            (Some(root), _) => {
+                if let Some((seq, cause)) = last {
+                    if cause == e.cause.as_ref() {
+                        out.skip.insert(seq);
+                    }
+                }
+                let mut v = serde_json::to_value(root).unwrap_or(Value::Null);
+                without_ids(&mut v);
+                out.bodies.insert(e.seq, json!({ "tree": v }));
+                last = Some((e.seq, e.cause.as_ref()));
+                continue;
+            }
+            (None, Some(d)) => {
+                out.bodies.insert(e.seq, json!({"diff": {"ops": d.ops}}));
+            }
+            (None, None) => {}
+        }
+        last = None;
+    }
+    out
+}
+
+/// The events that take part in the comparison.
+fn kept<'a>(all: &[&'a Event], trees: &Trees) -> Vec<&'a Event> {
+    all.iter()
+        .copied()
+        .filter(|e| takes_part(e) && !trees.skip.contains(&e.seq))
+        .collect()
+}
+
+/// Removes every node's `id`: probes number nodes as they meet them, so the
+/// same tree can carry other ids in another run.
+fn without_ids(node: &mut Value) {
+    if let Some(obj) = node.as_object_mut() {
+        obj.remove("id");
+        if let Some(Value::Array(children)) = obj.get_mut("children") {
+            children.iter_mut().for_each(without_ids);
+        }
+    }
+}
+
 /// Whether a run's clock is virtual, by its first `clock` `start` event.
 fn on_virtual_clock(events: &[&Event]) -> bool {
     events
@@ -180,11 +266,18 @@ const LOOKAHEAD: usize = 8;
 /// `changed` otherwise. In a group, it is the first event left unmatched.
 pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     let (all_a, all_b) = (in_order(run.events), in_order(baseline.events));
-    let a: Vec<&Event> = all_a.iter().copied().filter(|e| takes_part(e)).collect();
-    let b: Vec<&Event> = all_b.iter().copied().filter(|e| takes_part(e)).collect();
+    let (tra, trb) = (trees(&all_a), trees(&all_b));
+    let (a, b) = (kept(&all_a, &tra), kept(&all_b, &trb));
     let (oa, ob) = (app_origin(&all_a), app_origin(&all_b));
-    let ka: Vec<_> = a.iter().map(|e| key(e, oa.as_deref())).collect();
-    let kb: Vec<_> = b.iter().map(|e| key(e, ob.as_deref())).collect();
+    let keys = |side: &[&Event], tr: &Trees, origin: Option<&str>| -> Vec<(Stream, Value)> {
+        side.iter()
+            .map(|e| match tr.bodies.get(&e.seq) {
+                Some(body) => (Stream::Tree, body.clone()),
+                None => key(e, origin),
+            })
+            .collect()
+    };
+    let (ka, kb) = (keys(&a, &tra, oa.as_deref()), keys(&b, &trb, ob.as_deref()));
     let group = on_virtual_clock(&all_a) && on_virtual_clock(&all_b);
     let (ua, ub) = (units(&a, group), units(&b, group));
     // Each event's key as text, and each unit's sorted, so two units match,

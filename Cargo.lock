@@ -851,6 +851,7 @@ name = "plumb-diverge"
 version = "0.1.0"
 dependencies = [
  "plumb-protocol",
+ "plumb-timeline",
  "serde_json",
  "tempfile",
 ]
