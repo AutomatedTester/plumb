@@ -303,10 +303,14 @@ pub async fn cross_check(
         starts: start_nodes(bidi, context, browser).await?,
     };
 
+    // Ask about every role at once: each question is a round trip to the
+    // browser, and they do not depend on each other.
+    let all_theirs =
+        futures_util::future::try_join_all(roles.iter().map(|role| probe.locate(role, None)))
+            .await?;
     let mut out = Vec::new();
-    for role in roles {
+    for (role, theirs) in roles.into_iter().zip(all_theirs) {
         let mine = ours.get(role).map(Vec::as_slice).unwrap_or_default();
-        let theirs = probe.locate(role, None).await?;
         let labels: BTreeMap<&str, &str> = theirs
             .iter()
             .filter_map(|t| Some((t.id.as_deref()?, t.label.as_str())))
