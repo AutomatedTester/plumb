@@ -788,6 +788,28 @@ mod tests {
     }
 
     #[test]
+    fn a_test_script_sees_its_node_dependency_hash() {
+        // A test script that starts a daemon hands the hash on, so the runs
+        // its tests record say which inputs they ran on.
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"test":"node -e \"require('fs').writeFileSync('hash.txt', process.env.PLUMB_DEP_HASH ?? 'none')\""}}"#,
+        );
+        let driver = crate::driver::Driver::new(t.path()).with_adapter(Npm::new(t.path()));
+        let params = plumb_protocol::protocol::TestRunParams {
+            selection: plumb_protocol::protocol::Selection::All,
+            filter: Some("npm:@x/a".into()),
+        };
+        driver.test(&params).unwrap();
+        let graph = driver.graph().unwrap();
+        let node = graph.node_of("npm:@x/a").unwrap();
+        let seen = fs::read_to_string(t.path().join("packages/a/hash.txt")).unwrap();
+        assert_eq!(seen, node.hash);
+    }
+
+    #[test]
     fn tests_run_against_a_fresh_build() {
         let t = workspace();
         write(
