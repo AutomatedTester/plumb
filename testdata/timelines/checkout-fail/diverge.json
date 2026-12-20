@@ -2,7 +2,7 @@
   "run": "checkout-fail",
   "baseline": "checkout-pass",
   "outcome": "diverged",
-  "aligned": 12,
+  "aligned": 10,
   "same_inputs": false,
   "first": {
     "kind": "changed",

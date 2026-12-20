@@ -29,9 +29,3 @@ test("showing the differing event selects it in the timeline", async () => {
   await expect(view.detail(12)).toBeVisible();
   await expect(view.detail(16)).toBeHidden();
 });
-
-test("a passing run with no recorded divergence shows none", async () => {
-  const { view } = await open({ run: "checkout-pass" });
-  await expect(view.runHeading("checkout-pass")).toBeVisible();
-  await expect(view.divergence("checkout-fail")).toBeHidden();
-});

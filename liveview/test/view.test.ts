@@ -172,7 +172,7 @@ test("a run that diverged from its baseline leads with the first difference", ()
   one(region, { role: "note", name: "event 12 (network): POST /api/pay answered 502; the baseline checkout-pass answered 200 at event 12" });
   one(region, { role: "note", name: "This run, event 12: POST /api/pay 502 (31 ms)" });
   one(region, { role: "note", name: "Baseline checkout-pass, event 12: POST /api/pay 200 (27 ms)" });
-  one(region, { role: "note", name: "12 events matched before it." });
+  one(region, { role: "note", name: "10 events matched before it." });
   for (const name of ["This run before, event 8", "This run after, event 15", "Baseline before, event 8", "Baseline after, event 15"]) {
     one(region, { role: "img", name });
   }
@@ -222,4 +222,12 @@ test("the same inputs with a different result is called undeclared nondeterminis
   const flaky: DivergeResult = { ...divergence!, same_inputs: true, nondeterminism: { escaped: "network POST /api/pay" } };
   const region = one(view(loaded(withRuns(), run, events, flaky)), { role: "region", name: "First divergence from checkout-pass" });
   one(region, { role: "alert", name: "Undeclared nondeterminism: the same inputs as checkout-pass gave a different result. Escaped: network POST /api/pay" });
+});
+
+test("a divergence that could not be read says so and still shows the run", () => {
+  const { run, events } = fixture("checkout-fail");
+  const ax = view(loaded(withRuns(), run, events, { error: "diverge.json: 500 Internal Server Error" }));
+  const region = one(ax, { role: "region", name: "First divergence" });
+  one(region, { role: "note", name: "The divergence could not be read: diverge.json: 500 Internal Server Error" });
+  one(ax, { role: "table", name: "Events" });
 });
