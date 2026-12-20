@@ -428,3 +428,23 @@ fn events_are_walked_in_seq_order_whatever_order_they_come_in() {
     assert_eq!(first.frames.before.map(|f| f.seq), Some(1));
     assert_eq!(first.frames.after.map(|f| f.seq), Some(3));
 }
+
+#[test]
+fn a_real_clock_start_matches_whatever_its_wall_time() {
+    let (r, b) = pair();
+    let start = |wall: &str, mode: &str| json!({"kind": "start", "mode": mode, "wall": wall});
+    let mut a = Log::new("r9", 0);
+    a.push(Stream::Clock, start("2026-12-20T10:00:00Z", "real"));
+    let mut z = Log::new("r7", 0);
+    z.push(Stream::Clock, start("2026-12-20T11:30:00Z", "real"));
+    let (x, y) = sides(&r, &a, &b, &z);
+    assert_eq!(compare(x, y).outcome, DivergeOutcome::Same);
+
+    // A virtual clock's start is pinned, so a different one is a change.
+    let mut a = Log::new("r9", 0);
+    a.push(Stream::Clock, start("2000-01-01T00:00:00Z", "virtual"));
+    let mut z = Log::new("r7", 0);
+    z.push(Stream::Clock, start("2000-01-02T00:00:00Z", "virtual"));
+    let (x, y) = sides(&r, &a, &b, &z);
+    assert_eq!(compare(x, y).outcome, DivergeOutcome::Diverged);
+}
