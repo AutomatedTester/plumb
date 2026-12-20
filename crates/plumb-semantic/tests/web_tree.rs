@@ -1109,6 +1109,17 @@ async fn known_departures_do_not_excuse_a_wrong_role() {
             "button",
         ),
         (r#"<iframe title="Ad" srcdoc="x"></iframe>"#, "button"),
+        // Cases that Firefox's own differences touch.
+        (r#"<input type="password" aria-label="Secret">"#, "button"),
+        (
+            r#"<img alt="Cat" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">"#,
+            "button",
+        ),
+        (
+            r#"<x-a></x-a><script>customElements.define("x-a", class extends HTMLElement {
+              constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<button>Buy</button>"; } });</script>"#,
+            "link",
+        ),
     ];
     let mut missed = Vec::new();
     for (html, role) in cases {
@@ -1123,6 +1134,44 @@ async fn known_departures_do_not_excuse_a_wrong_role() {
     }
     page.close().await;
     assert!(missed.is_empty(), "explained away:\n{}", missed.join("\n"));
+}
+
+#[tokio::test]
+async fn a_role_lost_to_generic_is_never_explained() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let found = unexplained_after(&page, "<button>Pay</button>", |root| {
+        root.children[0].role = "generic".into();
+    })
+    .await;
+    page.close().await;
+    assert!(
+        found
+            .iter()
+            .any(|d| d.difference == Difference::OnlyInBrowser && d.role == "button"),
+        "{found:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_list_items_marker_does_not_excuse_a_wrong_name() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let found = unexplained_after(
+        &page,
+        r#"<ul role="menu"><li role="menuitem">Open</li></ul>"#,
+        |root| root.children[0].children[0].name = "Close".into(),
+    )
+    .await;
+    page.close().await;
+    assert!(
+        found
+            .iter()
+            .any(|d| d.difference == Difference::Name && d.name == "Close"),
+        "{found:?}"
+    );
 }
 
 #[tokio::test]
