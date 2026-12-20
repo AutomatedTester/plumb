@@ -293,6 +293,17 @@ mod tests {
     use super::*;
     use crate::engine::Unwired;
 
+    #[test]
+    fn ids_name_the_daemon_process_so_daemons_started_together_differ() {
+        // Daemons sharing one timeline store can start in the same
+        // millisecond; their process ids still differ.
+        let daemon = Daemon::new(Unwired);
+        let id = daemon.next_id("r");
+        let pid = format!("{:x}", std::process::id());
+        let epoch = id.strip_prefix("r-").unwrap().rsplit_once('-').unwrap().0;
+        assert!(epoch.ends_with(&format!("p{pid}")), "{id}");
+    }
+
     #[tokio::test]
     async fn a_call_that_looked_up_its_session_before_it_ended_is_not_found() {
         let daemon = Daemon::new(Unwired);
