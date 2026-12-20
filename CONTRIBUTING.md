@@ -83,11 +83,21 @@ next edit. Stop watch with Ctrl-C.
 
 ### Browser tests
 
-The `plumb-browser` tests drive a real headless Chrome through chromedriver,
-whose major version must match Chrome's. They look for `chromedriver` on
-`PATH`, or take `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS`
-(for example `--no-sandbox` in a container). Without a chromedriver they
-skip, except in CI, where `PLUMB_REQUIRE_BROWSER=1` makes them fail instead.
+The browser tests drive a real headless browser over WebDriver BiDi:
+Chrome by default, or Firefox with `PLUMB_BROWSER=firefox`.
+
+- Chrome runs through chromedriver, whose major version must match
+  Chrome's. The tests look for `chromedriver` on `PATH`, or take
+  `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` (for example
+  `--no-sandbox` in a container).
+- Firefox speaks BiDi itself, so Plumb starts it directly with its BiDi
+  server on. The tests look for `firefox` on `PATH`, or take
+  `PLUMB_FIREFOX` and `PLUMB_FIREFOX_ARGS`. Clients that start their session
+  over classic WebDriver HTTP (WebdriverIO, say) also need geckodriver:
+  `geckodriver` on `PATH`, or `PLUMB_GECKODRIVER`.
+
+Without the browser they skip, except in CI, where `PLUMB_REQUIRE_BROWSER=1`
+makes them fail instead.
 The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdio`.
 
 ## Who owns what

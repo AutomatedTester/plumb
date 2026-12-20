@@ -1,10 +1,12 @@
 //! The browser the daemon owns, driven over WebDriver BiDi.
 //!
-//! Workstream W3 implements [`BrowserSession`] for headless Chromium and the
-//! BiDi endpoint that lets existing suites connect through Plumb. Until then
-//! [`Unimplemented`] answers every call with a tool error.
+//! Workstream W3 implements [`BrowserSession`] for headless Chrome and
+//! Firefox ([`browser::Browser`]) and the BiDi endpoint that lets existing
+//! suites connect through Plumb. [`Unimplemented`] answers every call with a
+//! tool error, for callers with no browser.
 
 pub mod bidi;
+pub mod browser;
 pub mod chromium;
 mod classic;
 pub mod endpoint;

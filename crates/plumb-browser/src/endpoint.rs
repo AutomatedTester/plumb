@@ -44,7 +44,6 @@ use plumb_timeline::TimelineWriter;
 use serde_json::{json, Value};
 use tokio::{
     net::TcpListener,
-    process::Child,
     sync::{broadcast, mpsc},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -53,7 +52,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     bidi::{BidiClient, BidiError, BidiEvent},
-    chromium::{internal, start_chromedriver, BrowserGuard, LaunchOptions},
+    browser::{internal, start_bidi_server, BidiServer, BrowserGuard, LaunchOptions},
     classic::{json_response, session_id, Body, Classic},
     record::{self, Recorder},
 };
@@ -510,9 +509,9 @@ struct Session {
     /// Replies to the client, sent in order with the events before them.
     replies: mpsc::UnboundedSender<Message>,
     forward: JoinHandle<()>,
-    // Field order matters: Chrome is stopped before chromedriver.
+    // Field order matters: the browser is stopped before its driver.
     browser: BrowserGuard,
-    driver: Child,
+    server: BidiServer,
 }
 
 impl Session {
@@ -525,8 +524,8 @@ impl Session {
         let writer = timelines()?;
         writer.declare_nondeterminism("wall-clock")?;
         writer.declare_nondeterminism("no-probe")?;
-        let (driver, port) = start_chromedriver(&options.chromedriver).await?;
-        let bidi = Arc::new(BidiClient::connect(&format!("ws://127.0.0.1:{port}/session")).await?);
+        let server = start_bidi_server(options).await?;
+        let bidi = Arc::new(BidiClient::connect(&server.url).await?);
         let events = bidi.events();
         let recorder = Arc::new(Recorder::start(bidi.events(), writer));
 
@@ -568,7 +567,7 @@ impl Session {
             replies,
             forward,
             browser,
-            driver,
+            server,
         })
     }
 
@@ -633,7 +632,7 @@ impl Session {
         if ended {
             self.browser.disarm();
         }
-        let _ = self.driver.kill().await;
+        self.server.stop().await;
         // Closing the reply channel lets the forwarder flush and close the
         // client's socket.
         drop(self.replies);

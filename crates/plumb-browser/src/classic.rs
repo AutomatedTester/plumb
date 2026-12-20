@@ -30,7 +30,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -51,7 +51,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     bidi::BidiClient,
-    chromium::{internal, start_chromedriver, BrowserGuard, LaunchOptions},
+    browser::{internal, start_driver, BrowserGuard, LaunchOptions},
     endpoint::{Socket, Timelines},
     record::{self, Recorder},
 };
@@ -106,6 +106,20 @@ impl Ends {
             return;
         };
         self.finish(&session, deleted).await;
+    }
+
+    /// Ends a session whose browser went away, unless its client is
+    /// deleting it: the DELETE then ends it once the driver answers.
+    async fn browser_gone(&self, id: &str) {
+        let deleting = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|session| session.deleting.load(Ordering::SeqCst));
+        if !deleting {
+            self.end(id, false).await;
+        }
     }
 
     /// Takes a session that has been idle for at least `timeout` out of
@@ -197,8 +211,15 @@ struct Session {
     unused: tokio::sync::Notify,
     recorder: Arc<Recorder>,
     next_id: AtomicU64,
+    /// Set while the client's DELETE is with the driver. Firefox closes
+    /// its BiDi socket before geckodriver answers the DELETE, and that
+    /// must not stop geckodriver mid-reply.
+    deleting: AtomicBool,
     /// Plumb's own BiDi connection, for recording.
     _bidi: Arc<BidiClient>,
+    /// The browser's BiDi socket for this session, as the driver gave it:
+    /// chromedriver serves it on its own port, Firefox on another.
+    upstream: String,
     // Field order matters: Chrome is stopped before chromedriver.
     browser: Mutex<BrowserGuard>,
     driver: tokio::sync::Mutex<Child>,
@@ -245,7 +266,11 @@ impl Classic {
                 sessions: Arc::new(Mutex::new(HashMap::new())),
                 finished,
             },
-            http: Client::builder(TokioExecutor::new()).build_http(),
+            // geckodriver closes each connection after its reply, so a
+            // pooled connection would fail the next request.
+            http: Client::builder(TokioExecutor::new())
+                .pool_max_idle_per_host(0)
+                .build_http(),
             idle_timeout,
         }
     }
@@ -345,7 +370,7 @@ impl Classic {
             || caps["firstMatch"]
                 .as_array()
                 .is_some_and(|all| all.iter().any(|c| c["webSocketUrl"] == true));
-        self.options.apply(caps);
+        self.options.apply_for_driver(caps);
         // Plumb records over BiDi whether or not the client asked for it.
         // A key may not be in both alwaysMatch and firstMatch.
         // `get_mut`, not indexing: indexing a missing key adds it as null,
@@ -363,7 +388,7 @@ impl Classic {
 
         // Until the session is stored, a failure kills chromedriver and
         // Chrome on drop, and no timeline has been started.
-        let (driver, port) = start_chromedriver(&self.options.chromedriver).await?;
+        let (driver, port) = start_driver(&self.options).await?;
         let (status, mut value) = self
             .forward(
                 port,
@@ -429,7 +454,9 @@ impl Classic {
                     unused: tokio::sync::Notify::new(),
                     recorder,
                     next_id: AtomicU64::new(1),
+                    deleting: AtomicBool::new(false),
                     _bidi: Arc::clone(&bidi),
+                    upstream,
                     browser: Mutex::new(browser),
                     driver: tokio::sync::Mutex::new(driver),
                 }),
@@ -440,7 +467,7 @@ impl Classic {
         let closed = id.clone();
         tokio::spawn(async move {
             bidi.closed().await;
-            ends.end(&closed, false).await;
+            ends.browser_gone(&closed).await;
         });
         // A client that just stops talking loses its session once it has
         // been idle for the timeout.
@@ -471,6 +498,9 @@ impl Classic {
             .await;
         let deleting =
             method == Method::DELETE && path.trim_end_matches('/') == format!("/session/{id}");
+        if deleting {
+            session.deleting.store(true, Ordering::SeqCst);
+        }
         let result = self
             .forward(session.port, method.clone(), target, body)
             .await;
@@ -525,13 +555,12 @@ impl Classic {
     }
 
     /// Passes a client's BiDi socket for a classic session through to
-    /// chromedriver, recording commands and replies.
+    /// the browser's, recording commands and replies.
     /// The socket was claimed before the upgrade, so the session cannot
     /// be reaped between the upgrade and this call.
     pub(crate) async fn bidi(&self, busy: Busy, id: &str, client: Socket) {
         let session = Arc::clone(&busy.0);
-        let url = format!("ws://127.0.0.1:{}/session/{id}", session.port);
-        let Ok((upstream, _)) = tokio_tungstenite::connect_async(&url).await else {
+        let Ok((upstream, _)) = tokio_tungstenite::connect_async(&session.upstream).await else {
             return;
         };
         let (mut up_sink, mut up_stream) = upstream.split();
