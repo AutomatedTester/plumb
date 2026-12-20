@@ -126,8 +126,12 @@ fn run(args: &[&str]) -> (i32, String, String) {
 
 #[tokio::test]
 async fn up_reports_its_address_and_answers_the_protocol() {
+    // In a repo of its own, so it records nothing in this one. A query
+    // answers without starting a browser.
+    let repo = tempfile::tempdir().unwrap();
     let mut child = KillOnDrop(
         plumb()
+            .current_dir(repo.path())
             .args(["up", "--listen", "127.0.0.1:0"])
             .stdout(Stdio::piped())
             .spawn()
@@ -144,7 +148,8 @@ async fn up_reports_its_address_and_answers_the_protocol() {
         .to_string();
 
     let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "session.new", "params": {}});
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "timeline.query", "params": {"run": "r-none"}});
     socket
         .send(Message::Text(request.to_string().into()))
         .await
@@ -155,7 +160,8 @@ async fn up_reports_its_address_and_answers_the_protocol() {
         }
     };
     drop(child);
-    assert!(reply["result"]["session"].is_string(), "{reply}");
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert_eq!(reply["error"]["data"]["kind"], "not_found", "{reply}");
 }
 
 /// Stops a child process even when the test fails first.
