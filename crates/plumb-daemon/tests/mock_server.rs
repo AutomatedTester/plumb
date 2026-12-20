@@ -60,6 +60,13 @@ fn valid_params(method: Method) -> Value {
         Method::TestRun => json!({"selection": "all"}),
         Method::ClockAdvance => json!({"session": "s1", "ms": 1000}),
         Method::ClockNow => json!({"session": "s1"}),
+        Method::SnapshotSave => json!({
+            "session": "s1", "name": "empty", "setup": "e2e/snapshots/empty.ts",
+            "inputs": format!("sha256:{}", "ab".repeat(32))
+        }),
+        Method::SnapshotRestore => {
+            json!({"session": "s1", "id": format!("sha256:{}", "cd".repeat(32))})
+        }
     }
 }
 

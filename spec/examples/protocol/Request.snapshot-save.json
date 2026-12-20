@@ -1,0 +1,2 @@
+{ "jsonrpc": "2.0", "id": 3, "method": "snapshot.save",
+  "params": { "session": "s1", "name": "two-runs-one-failed", "setup": "e2e/snapshots/runs.ts#twoRunsOneFailed", "inputs": "sha256:abababababababababababababababababababababababababababababababab" } }

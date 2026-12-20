@@ -8,7 +8,8 @@ use plumb_protocol::{
     protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
         Locator, Node, ProbeClockConfig, ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage,
-        ProbeSnapshot, Request, Response, RunResult, TreeDiff, TreeGetResult,
+        ProbeSnapshot, Request, Response, RunResult, SnapshotInfo, SnapshotKey,
+        SnapshotRestoreParams, SnapshotSaveParams, SnapshotState, TreeDiff, TreeGetResult,
     },
     timeline::{ClockBody, Event, NetworkBody, Run},
     world::{Tape, World},
@@ -76,6 +77,11 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ClockState" => roundtrip_as::<ClockState>(value),
         "ProbeClockConfig" => roundtrip_as::<ProbeClockConfig>(value),
         "ProbeClockState" => roundtrip_as::<ProbeClockState>(value),
+        "SnapshotKey" => roundtrip_as::<SnapshotKey>(value),
+        "SnapshotSaveParams" => roundtrip_as::<SnapshotSaveParams>(value),
+        "SnapshotRestoreParams" => roundtrip_as::<SnapshotRestoreParams>(value),
+        "SnapshotInfo" => roundtrip_as::<SnapshotInfo>(value),
+        "SnapshotState" => roundtrip_as::<SnapshotState>(value),
         "Event" => roundtrip_as::<Event>(value),
         "Run" => roundtrip_as::<Run>(value),
         "NetworkBody" => roundtrip_as::<NetworkBody>(value),
@@ -240,4 +246,23 @@ fn the_probe_channel_and_global_match_the_schema() {
             plumb_protocol::protocol::BUSY_TIMER
         ])
     );
+}
+
+/// The snapshot id is a hash of its key, the same in every language. The
+/// test vector is also in spec/world.md.
+#[test]
+fn a_snapshot_id_is_the_hash_of_its_key() {
+    let key: SnapshotKey = serde_json::from_value(read_json(
+        &spec_dir().join("examples/protocol/SnapshotKey.two-runs.json"),
+    ))
+    .unwrap();
+    assert_eq!(
+        key.id(),
+        "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa"
+    );
+    let other = SnapshotKey {
+        inputs: format!("sha256:{}", "cd".repeat(32)),
+        ..key.clone()
+    };
+    assert_ne!(other.id(), key.id(), "changed inputs give a new id");
 }

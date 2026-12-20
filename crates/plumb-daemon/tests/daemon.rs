@@ -323,6 +323,15 @@ async fn an_unwired_daemon_answers_every_method_with_not_implemented() {
         ("test.run", json!({"selection": "all"})),
         ("clock.advance", json!({"session": s, "ms": 1000})),
         ("clock.now", json!({"session": s})),
+        (
+            "snapshot.save",
+            json!({"session": s, "name": "empty", "setup": "e2e/snapshots/empty.ts",
+                   "inputs": format!("sha256:{}", "ab".repeat(32))}),
+        ),
+        (
+            "snapshot.restore",
+            json!({"session": s, "id": format!("sha256:{}", "cd".repeat(32))}),
+        ),
     ];
     for (method, params) in calls {
         let e = err(rpc(&daemon, method, params).await);

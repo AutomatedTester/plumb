@@ -38,6 +38,8 @@ const paramsDef: Record<Method, string> = {
   "test.run": "TestRunParams",
   "clock.advance": "ClockAdvanceParams",
   "clock.now": "SessionRef",
+  "snapshot.save": "SnapshotSaveParams",
+  "snapshot.restore": "SnapshotRestoreParams",
 };
 
 interface Call {

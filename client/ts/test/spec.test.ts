@@ -6,7 +6,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request } from "../src/index.ts";
+import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId } from "../src/index.ts";
+import type { SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
@@ -166,4 +167,23 @@ test("clock requests and probe clock hooks are schema-valid", () => {
   assert.ok(validate("protocol", "ProbeClockConfig", config));
   const escaped: ProbeMessage = { type: "clock.escaped", api: "Worker setTimeout" };
   assert.ok(validate("protocol", "ProbeMessage", escaped));
+});
+
+test("a snapshot id is the hash of its key, as in Rust", async () => {
+  const key = read(join(spec, "examples/protocol/SnapshotKey.two-runs.json")) as SnapshotKey;
+  assert.equal(await snapshotId(key), "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa");
+  assert.notEqual(await snapshotId({ ...key, name: "other" }), await snapshotId(key));
+});
+
+test("snapshot requests and state are schema-valid", () => {
+  const inputs = `sha256:${"ab".repeat(32)}`;
+  const save = request(1, "snapshot.save", { session: "s1", name: "empty", setup: "e2e/snapshots/empty.ts", inputs });
+  assert.ok(validate("protocol", "Request", save));
+  assert.ok(validate("protocol", "SnapshotSaveParams", save.params));
+  assert.ok(validate("protocol", "SnapshotRestoreParams", request(2, "snapshot.restore", { session: "s1", id: inputs }).params));
+  const state: SnapshotState = {
+    cookies: [{ name: "a", value: "b", domain: "x.test", path: "/", http_only: true, secure: true, same_site: "strict" }],
+    origins: [{ origin: "https://x.test", local_storage: { k: "v" }, session_storage: {}, indexed_db: [] }],
+  };
+  assert.ok(validate("protocol", "SnapshotState", state));
 });
