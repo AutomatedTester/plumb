@@ -60,6 +60,9 @@ __plumbIdle.startIdle(window, send, () => plumb.version ?? 1);
 /// How long a page may take to load and settle before `app.open` fails.
 const LOAD_CEILING: Duration = Duration::from_secs(30);
 
+/// How long a frame may take before the call goes on without it.
+const FRAME_CEILING: Duration = Duration::from_secs(5);
+
 /// Worst outcome so far, as a number so it can be raised without a lock.
 /// Ranked so the worst is the largest: a fail outranks a tool error.
 const PASS: u8 = 0;
@@ -110,17 +113,26 @@ impl Live {
     async fn evidence(&self, cause: Option<&str>) -> ToolResult<[u64; 2]> {
         let frame = self.frame(cause).await?;
         let (version, root) = self.tree.snapshot().await?;
+        // A blob, not an inline body: history matching reads inline bodies,
+        // and the page's nodes being on screen at a failure did not happen
+        // again. Tree replay reads the blob like any snapshot.
+        let snapshot = serde_json::to_vec(&json!({"root": root, "version": version}))
+            .map_err(|e| ToolError::Internal(format!("cannot store the tree: {e}")))?;
+        let blob = self.writer.put_blob(&snapshot)?;
         let tree = self.writer.append(
             Stream::Tree,
             cause,
-            json!({"root": root, "version": version}),
+            json!({"blob": blob.0, "media_type": "application/json"}),
         )?;
         Ok([frame, tree])
     }
 
     /// Records a PNG frame of the page.
     async fn frame(&self, cause: Option<&str>) -> ToolResult<u64> {
-        let png = self.browser.capture_frame().await?;
+        // A dialog can stall a screenshot; never let one hold up the call.
+        let png = tokio::time::timeout(FRAME_CEILING, self.browser.capture_frame())
+            .await
+            .map_err(|_| ToolError::Internal("the screenshot did not finish".into()))??;
         let blob = self.writer.put_blob(&png)?;
         self.writer.append(
             Stream::Frame,
