@@ -6,12 +6,14 @@
 //!
 //! The parts that need no browser: matching requests to the `[world]`
 //! table ([`gate`]), URL globs ([`glob`]), pass-through hosts ([`host`]),
-//! per-test overrides ([`overrides`]) and where tapes live ([`tape`]).
+//! per-test overrides ([`overrides`]), tape files ([`tape`]) and how a
+//! live response's shape drifted from its tape's ([`drift`]).
 //!
 //! The parts that drive a test's BiDi user context: its device
 //! ([`device`]) and the snapshots of its browser state ([`snapshot`]).
 
 pub mod device;
+pub mod drift;
 pub mod gate;
 pub mod glob;
 pub mod host;
@@ -40,6 +42,9 @@ pub enum WorldError {
     /// is absolute or has a `..` part.
     #[error("tape path {0:?} must stay inside its package: no absolute path and no ..")]
     BadTapePath(String),
+    /// A tape file that cannot be read or is not a version 1 tape.
+    #[error("tape {path}: {why}")]
+    BadTape { path: String, why: String },
     /// Two tests of one suite would record to the same tape.
     #[error("tests {first:?} and {second:?} would both record to {path}")]
     TapeClash {

@@ -775,10 +775,12 @@ dependencies = [
  "async-trait",
  "clap",
  "futures-util",
+ "plumb-browser",
  "plumb-build",
  "plumb-daemon",
  "plumb-engine",
  "plumb-protocol",
+ "plumb-world",
  "serde_json",
  "tempfile",
  "tokio",
@@ -866,9 +868,11 @@ dependencies = [
  "plumb-protocol",
  "plumb-semantic",
  "plumb-timeline",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -915,7 +919,9 @@ dependencies = [
  "futures-util",
  "plumb-browser",
  "plumb-protocol",
+ "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

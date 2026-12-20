@@ -5,6 +5,7 @@
 //! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
 
 mod client;
+mod tapes;
 mod watch;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
@@ -23,6 +24,7 @@ use plumb_protocol::{
 use serde_json::{json, Value};
 
 const FAIL: u8 = 1;
+const BAD_REQUEST: u8 = 2;
 const TOOL_ERROR: u8 = 3;
 
 #[derive(Parser)]
@@ -109,6 +111,11 @@ enum Command {
         #[command(flatten)]
         daemon: DaemonArg,
     },
+    /// Work with the tapes that answer tests' requests in a gated world.
+    Tapes {
+        #[command(subcommand)]
+        action: TapesCommand,
+    },
     /// Compare a run with its baseline and print the first event that
     /// differs, in one line. Exits 0 when they match, 1 when they diverge.
     Diverge {
@@ -129,6 +136,18 @@ enum Command {
         /// Address to listen on. Port 0 picks a free port.
         #[arg(long, default_value = "127.0.0.1:7777")]
         listen: SocketAddr,
+    },
+}
+
+#[derive(Subcommand)]
+enum TapesCommand {
+    /// Replay each tape's requests against the real source, in the browser
+    /// PLUMB_BROWSER names, and report responses whose shape drifted.
+    /// Exits 1 on drift.
+    Check {
+        /// Tape files, or directories to search for tapes/ directories.
+        /// Default: the whole repository.
+        paths: Vec<std::path::PathBuf>,
     },
 }
 
@@ -264,6 +283,9 @@ async fn main() -> ExitCode {
             },
             Err(code) => code,
         },
+        Command::Tapes {
+            action: TapesCommand::Check { paths },
+        } => tapes::check(&here_root(), paths).await,
         Command::MockServer { listen } => {
             serve(
                 listen,
