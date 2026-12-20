@@ -64,13 +64,15 @@ export PLUMB_BIN=$PWD/target/debug/plumb    # the client's tests drive it
 ./target/debug/plumb watch --daemon ws://127.0.0.1:7777
 ```
 
-The daemon keeps running the Plumb it started with. Restart it to pick up
-changes to the daemon itself; the tests always use the freshly built
-`target/debug/plumb`. Without `--daemon`, `plumb watch` runs its own daemon
+The daemon keeps running the Plumb it started with; the tests always use
+the freshly built `target/debug/plumb`. To pick up changes to the daemon
+itself, copy the binary again and restart the daemon, then watch: when its
+daemon goes away, watch stops with exit code 3. Without `--daemon`, `plumb watch` runs its own daemon
 for as long as it runs. Runs are kept under `target/plumb/timelines`.
 
 A test that failed reruns on every change until it passes. A build that
-fails skips the tests until the next edit. Stop watch with Ctrl-C.
+fails, or that Plumb could not run (a tool error), skips the tests until the
+next edit. Stop watch with Ctrl-C.
 
 ### Browser tests
 

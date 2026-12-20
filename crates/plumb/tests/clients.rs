@@ -473,6 +473,14 @@ struct Watch {
 
 impl Watch {
     fn start(dir: &std::path::Path, args: &[&str]) -> Watch {
+        // The first build would write the lock file, which feeds every
+        // crate's hash: write it now so that build is not seen as an edit.
+        let locked = Command::new(env!("CARGO"))
+            .arg("generate-lockfile")
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(locked.success());
         let mut child = plumb()
             .arg("watch")
             .args(["--interval", "20"])
@@ -532,11 +540,10 @@ fn watch_sends_each_change_to_the_daemon_as_a_build_then_its_affected_tests() {
         ]
     );
 
-    std::fs::write(
-        repo.path().join("src/lib.rs"),
-        "#[test]\nfn adds() { assert_eq!(2 + 2, 4); }\n",
-    )
-    .unwrap();
+    // Write then rename, so the watch never sees half a file.
+    let next = repo.path().join("lib.rs.next");
+    std::fs::write(&next, "#[test]\nfn adds() { assert_eq!(2 + 2, 4); }\n").unwrap();
+    std::fs::rename(&next, repo.path().join("src/lib.rs")).unwrap();
     let second = watch.step();
     assert!(second.contains("changed: cargo:tiny"), "{second}");
     assert_eq!(

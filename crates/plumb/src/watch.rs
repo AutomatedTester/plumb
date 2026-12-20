@@ -20,21 +20,25 @@ pub async fn watch(client: &mut Client, root: PathBuf, interval: Duration) -> Re
     let driver = Driver::for_repo(root.clone());
     let mut watcher = Watcher::new(&driver);
     let mut last_error: Option<String> = None;
+    let watching = || {
+        println!(
+            "watching {} for changes (every {} ms)",
+            root.display(),
+            interval.as_millis()
+        )
+    };
+    println!("plumb watch: building and testing {}", root.display());
     loop {
         // Hashing reads files and asks cargo and npm for their targets.
         match tokio::task::block_in_place(|| watcher.changes()) {
-            Ok(None) => {}
+            Ok(None) => last_error = None,
             Ok(Some(change)) => {
                 last_error = None;
                 step(client, &change).await?;
                 // Whatever the outcome, this content has had its run: wait
-                // for the next edit rather than repeat it.
+                // for the next edit rather than repeat it every interval.
                 watcher.accept(change);
-                println!(
-                    "watching {} for changes (every {} ms)",
-                    root.display(),
-                    interval.as_millis()
-                );
+                watching();
             }
             // Often a file caught half-saved: say so once, and look again.
             Err(e) => {
@@ -54,11 +58,13 @@ async fn step(client: &mut Client, change: &Change) -> Result<(), Failure> {
     println!("changed: {}", change.changed.join(", "));
     let params = json!({ "targets": change.targets });
     let built = reported(crate::run(client, "build", Method::BuildRun, params).await)?;
-    if built == 0 {
-        let params = json!({ "selection": "affected" });
-        reported(crate::run(client, "test", Method::TestRun, params).await)?;
-    } else {
-        println!("tests wait for a build that passes");
+    match built {
+        0 => {
+            let params = json!({ "selection": "affected" });
+            reported(crate::run(client, "test", Method::TestRun, params).await)?;
+        }
+        crate::FAIL => println!("tests wait for a build that passes"),
+        _ => println!("tests wait for the next change: the build could not tell"),
     }
     Ok(())
 }
