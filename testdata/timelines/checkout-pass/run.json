@@ -1,0 +1,9 @@
+{
+  "id": "checkout-pass",
+  "started_at": "2026-12-19T22:00:00Z",
+  "outcome": "pass",
+  "nondeterminism": [
+    "wall-clock",
+    "live:checkout-app"
+  ]
+}

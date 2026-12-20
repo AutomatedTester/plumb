@@ -2,7 +2,7 @@
   "name": "plumb-workspace",
   "private": true,
   "type": "module",
-  "workspaces": ["client/ts", "probe/web", "liveview"],
+  "workspaces": ["client/ts", "probe/web", "liveview", "e2e"],
   "scripts": {
     "build": "npm run build --workspaces",
     "typecheck": "npm run typecheck --workspaces",
