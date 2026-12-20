@@ -307,6 +307,53 @@ test("scrolling is busy until it ends", async () => {
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });
 
+/** Installs on a window that looks like Gecko's, as Firefox's does. */
+function installedInFirefox() {
+  const w = fakeWindow();
+  w.win["CSS"] = { supports: (property: string) => property === "-moz-appearance" };
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  return { ...w, t, sent };
+}
+
+test("in Firefox, a scroll that sends no scrollend settles once scrolling stops", async () => {
+  // Headless Firefox fires no scrollend after a wheel scroll.
+  const p = installedInFirefox();
+  p.fire("scroll");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+  p.runFrames();
+  p.fire("scroll"); // Still moving: the count starts again.
+  for (let i = 1; i < 5; i++) p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("elsewhere, a scroll waits for scrollend however long it takes", async () => {
+  // Chrome sends scrollend, and the app may act on it, or snap, after it.
+  const p = installed();
+  p.fire("scroll");
+  for (let i = 0; i < 20; i++) p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+  p.fire("scrollend");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a scroll that ends and starts again is counted once", async () => {
+  const p = installedInFirefox();
+  p.fire("scroll");
+  p.fire("scrollend");
+  p.fire("scroll"); // The first watcher's frame is still queued.
+  for (let i = 1; i < 5; i++) p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+});
+
 test("a fresh page reports busy with reason load at once, then idle after its load event", async () => {
   // The daemon tells a new page's signals from the last page's by this
   // mark, so it cannot wait for the first re-check: a quick page may have
