@@ -27,3 +27,9 @@ test("the bundle carries the Selenium atoms' accessibility snapshot", async () =
   assert.match(out, /accessibility/i);
   assert.match(readFileSync(new URL("../src/tree.ts", import.meta.url), "utf8"), /@selenium\/atoms/);
 });
+
+test("the bundle carries the atoms' licence notice", async () => {
+  const out = await bundle();
+  assert.match(out, /Software Freedom Conservancy/);
+  assert.match(out, /Apache License, Version 2\.0/);
+});

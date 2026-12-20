@@ -477,6 +477,35 @@ article ""
 "##,
     },
     Fixture {
+        name: "text that matches unrendered text is still visible",
+        html: r##"<title>Acme</title><div>Acme</div><p><span hidden>Save</span>Save</p>
+        <p><span style="visibility:hidden">Go</span>Go</p>"##,
+        tree: r##"
+text "Acme"
+paragraph ""
+  text "Save"
+paragraph ""
+  text "Go"
+"##,
+    },
+    Fixture {
+        name: "unnamed controls are still in the tree",
+        html: r##"<div contenteditable="true">Hi</div><input type="file">"##,
+        tree: r##"
+textbox "" = "Hi" [focusable] {type}
+button "" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "date and colour inputs are textboxes",
+        html: r##"<label>When <input type="date"></label><input type="color" aria-label="Tint">"##,
+        tree: r##"
+text "When"
+textbox "When" = "" [focusable] {type}
+textbox "Tint" = "#000000" [focusable] {type}
+"##,
+    },
+    Fixture {
         name: "a container whose centre is covered is not hidden",
         html: r##"<main style="height:400px"><h1>Top</h1></main>
        <div style="position:fixed;left:0;right:0;top:150px;height:100px;background:white"></div>"##,
@@ -811,6 +840,23 @@ async fn only_the_top_level_document_runs_the_tree_probe() {
     assert_eq!(
         page.eval_value("typeof frames[0].__plumbProbe").await,
         "undefined"
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn showing_an_element_does_not_churn_its_siblings() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(r#"<nav aria-owns="x"><button id="b" hidden>B</button></nav><span id="x">Owned</span><p>a <span hidden id="h">x</span> b</p>"#)
+        .await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.eval(r#"document.getElementById("b").hidden = false; document.getElementById("h").hidden = false"#).await;
+    let d = diffs_after(&page, v).await.remove(0);
+    assert!(
+        d.ops.iter().all(|o| !matches!(o, TreeOp::Remove { .. })),
+        "only additions expected: {d:?}"
     );
     page.close().await;
 }
