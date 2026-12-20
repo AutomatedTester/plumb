@@ -171,6 +171,32 @@ impl BuildAdapter for Npm {
         }
         Ok(items)
     }
+
+    /// Each package's `typecheck` script, where it has one.
+    fn check(&self) -> ToolResult<Vec<RunItem>> {
+        let mut items = Vec::new();
+        for p in self.packages()? {
+            if !p.manifest.scripts.contains_key("typecheck") {
+                continue;
+            }
+            let name = format!("check: npm typecheck {}", p.name);
+            let out = self.npm(&["run", "typecheck"], &p, None)?;
+            items.push(if out.status.success() {
+                item(&name, ItemOutcome::Pass, None)
+            } else {
+                // tsc writes its errors to stdout; npm echoes the script
+                // after `>`.
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let why = stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.starts_with('>') && l.contains("error"))
+                    .map_or_else(|| failure(&out), str::to_string);
+                item(&name, ItemOutcome::Fail, Some(why))
+            });
+        }
+        Ok(items)
+    }
 }
 
 const PREFIX: &str = "npm:";
@@ -696,5 +722,38 @@ mod tests {
         let t = workspace();
         assert!(Npm::new(t.path()).test(&["npm:ghost".into()]).is_err());
         assert!(Npm::new(t.path()).test(&["cargo:core".into()]).is_err());
+    }
+
+    #[test]
+    fn checks_run_each_package_typecheck_script() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        write(
+            r,
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write(
+            r,
+            "packages/a/package.json",
+            r#"{"name":"@x/a","scripts":{"typecheck":"node -e \"\""}}"#,
+        );
+        write(
+            r,
+            "packages/b/package.json",
+            r#"{"name":"@x/b","scripts":{"typecheck":"node -e \"console.log('src/b.ts(1,7): error TS2322: no'); process.exit(2)\""}}"#,
+        );
+        write(r, "packages/c/package.json", r#"{"name":"@x/c"}"#);
+        let items = Npm::new(r).check().unwrap();
+        let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("check: npm typecheck @x/a", ItemOutcome::Pass),
+                ("check: npm typecheck @x/b", ItemOutcome::Fail),
+            ]
+        );
+        let reason = items[1].reason.as_deref().unwrap();
+        assert!(reason.contains("error TS2322"), "{reason:?}");
     }
 }

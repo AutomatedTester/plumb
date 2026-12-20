@@ -28,8 +28,8 @@ use plumb_protocol::{
     tool::{ToolError, ToolResult},
 };
 use plumb_semantic::{web::WebTree, TreeSource};
-use plumb_timeline::{RunOptions, Store, TimelineWriter};
-use serde_json::json;
+use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
+use serde_json::{json, Value};
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
 pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
@@ -60,22 +60,99 @@ __plumbIdle.startIdle(window, send, () => plumb.version ?? 1);
 /// How long a page may take to load and settle before `app.open` fails.
 const LOAD_CEILING: Duration = Duration::from_secs(30);
 
+/// How long a frame may take before the call goes on without it.
+const FRAME_CEILING: Duration = Duration::from_secs(5);
+
 /// Worst outcome so far, as a number so it can be raised without a lock.
 /// Ranked so the worst is the largest: a fail outranks a tool error.
 const PASS: u8 = 0;
 const TOOL_ERROR: u8 = 1;
 const FAIL: u8 = 2;
 
+/// The session's run, remembering the last action appended to it so the
+/// frame taken once that action settles can name it as its cause.
+struct Tracked {
+    inner: Arc<dyn TimelineWriter>,
+    last_action: Mutex<Option<u64>>,
+}
+
+impl TimelineWriter for Tracked {
+    fn run(&self) -> &str {
+        self.inner.run()
+    }
+    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+        let seq = self.inner.append(stream, cause, body)?;
+        if stream == Stream::Action {
+            *self.last_action.lock().expect("last action lock") = Some(seq);
+        }
+        Ok(seq)
+    }
+    fn put_blob(&self, bytes: &[u8]) -> ToolResult<Hash> {
+        self.inner.put_blob(bytes)
+    }
+    fn declare_nondeterminism(&self, what: &str) -> ToolResult<()> {
+        self.inner.declare_nondeterminism(what)
+    }
+    fn finish(&self, outcome: RunOutcome) -> ToolResult<()> {
+        self.inner.finish(outcome)
+    }
+}
+
 /// One live session.
 struct Live {
     browser: Arc<Chromium>,
     tree: WebTree,
-    writer: Arc<dyn TimelineWriter>,
+    writer: Arc<Tracked>,
     recorder: Recorder,
     worst: AtomicU8,
 }
 
 impl Live {
+    /// Records the page as it is now: a PNG frame, then a tree snapshot.
+    /// Returns their sequence numbers.
+    async fn evidence(&self, cause: Option<&str>) -> ToolResult<[u64; 2]> {
+        let frame = self.frame(cause).await?;
+        let (version, root) = self.tree.snapshot().await?;
+        // A blob, not an inline body: history matching reads inline bodies,
+        // and the page's nodes being on screen at a failure did not happen
+        // again. Tree replay reads the blob like any snapshot.
+        let snapshot = serde_json::to_vec(&json!({"root": root, "version": version}))
+            .map_err(|e| ToolError::Internal(format!("cannot store the tree: {e}")))?;
+        let blob = self.writer.put_blob(&snapshot)?;
+        let tree = self.writer.append(
+            Stream::Tree,
+            cause,
+            json!({"blob": blob.0, "media_type": "application/json"}),
+        )?;
+        Ok([frame, tree])
+    }
+
+    /// Records a PNG frame of the page.
+    async fn frame(&self, cause: Option<&str>) -> ToolResult<u64> {
+        // A dialog can stall a screenshot; never let one hold up the call.
+        let png = tokio::time::timeout(FRAME_CEILING, self.browser.capture_frame())
+            .await
+            .map_err(|_| ToolError::Internal("the screenshot did not finish".into()))??;
+        let blob = self.writer.put_blob(&png)?;
+        self.writer.append(
+            Stream::Frame,
+            cause,
+            json!({"blob": blob.0, "media_type": "image/png"}),
+        )
+    }
+
+    /// Whether a call's result fails the app (rather than passing, or being
+    /// the tool's or the caller's problem).
+    fn fails<T>(result: &EngineResult<T>, outcome: impl Fn(&T) -> Outcome) -> bool {
+        match result {
+            Ok(value) => outcome(value) == Outcome::Fail,
+            Err(e) => matches!(
+                e.data.kind,
+                ErrorKind::NotFound | ErrorKind::Ambiguous | ErrorKind::NotActionable
+            ),
+        }
+    }
+
     /// Notes how a call went, so the run's outcome is the worst of them. A
     /// failed check fails the run; an error that is the tool's makes it a
     /// tool error, unless something already failed.
@@ -139,13 +216,16 @@ impl Browsers {
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Chromium::launch(options).await?);
-        let writer: Arc<dyn TimelineWriter> = Arc::new(store.create_run(
-            &session.run,
-            RunOptions {
-                started_at: crate::now_rfc3339(),
-                ..RunOptions::default()
-            },
-        )?);
+        let writer = Arc::new(Tracked {
+            inner: Arc::new(store.create_run(
+                &session.run,
+                RunOptions {
+                    started_at: crate::now_rfc3339(),
+                    ..RunOptions::default()
+                },
+            )?),
+            last_action: Mutex::new(None),
+        });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
             record::subscribe(browser.bidi(), browser.context()).await?;
@@ -236,6 +316,19 @@ impl Browsers {
         let live = self.get(session)?;
         let result = actor(&live).perform(&params).await;
         live.note(&result, |r| r.outcome);
+        let cause = live
+            .writer
+            .last_action
+            .lock()
+            .expect("last action lock")
+            .take()
+            .map(|seq| seq.to_string());
+        // Evidence is best effort: the action's own result stands either way.
+        if Live::fails(&result, |r| r.outcome) {
+            let _ = live.evidence(cause.as_deref()).await;
+        } else if result.is_ok() {
+            let _ = live.frame(cause.as_deref()).await;
+        }
         result
     }
 
@@ -254,7 +347,7 @@ impl Browsers {
         let live = self.get(session)?;
         let result = actor(&live).assert_state(&params).await;
         live.note(&result, |r| r.outcome);
-        result
+        with_evidence(&live, result).await
     }
 
     pub(crate) async fn assert_history(
@@ -266,8 +359,25 @@ impl Browsers {
         let live = self.get(session)?;
         let result = plumb_act::assert_history(store, &session.run, &params);
         live.note(&result, |r| r.outcome);
-        result
+        with_evidence(&live, result).await
     }
+}
+
+/// A failed check names the frame and tree it failed on, after any events
+/// it already named; a failed lookup leaves them as the run's last events.
+async fn with_evidence(
+    live: &Live,
+    result: EngineResult<AssertResult>,
+) -> EngineResult<AssertResult> {
+    if !Live::fails(&result, |r| r.outcome) {
+        return result;
+    }
+    let seen = live.evidence(None).await;
+    let mut result = result;
+    if let (Ok(assert), Ok(seqs)) = (&mut result, seen) {
+        assert.events.get_or_insert_with(Vec::new).extend(seqs);
+    }
+    result
 }
 
 fn actor(live: &Live) -> Actor<'_> {

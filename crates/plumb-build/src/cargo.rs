@@ -135,6 +135,51 @@ impl BuildAdapter for Cargo {
             }
         }
     }
+
+    /// `cargo fmt --check`, clippy with warnings denied, and doctests,
+    /// which nextest does not run, over the whole workspace.
+    fn check(&self) -> ToolResult<Vec<RunItem>> {
+        let checks: [(&str, &[&str]); 3] = [
+            ("check: cargo fmt", &["fmt", "--all", "--check"]),
+            (
+                "check: cargo clippy",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
+                "check: cargo doctest",
+                &["test", "--workspace", "--all-features", "--doc"],
+            ),
+        ];
+        checks
+            .into_iter()
+            .map(|(name, args)| {
+                let out = self.run(&args.iter().map(OsString::from).collect::<Vec<_>>())?;
+                if out.status.success() {
+                    return Ok(item(name, ItemOutcome::Pass, None));
+                }
+                let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+                Ok(if stderr.contains("no library targets found") {
+                    // A workspace of binaries has no doctests to run.
+                    item(name, ItemOutcome::Skipped, Some("no library".into()))
+                } else if stderr.contains("no such command")
+                    || stderr.contains("is not installed for the toolchain")
+                {
+                    // The tool is missing, not the code wrong.
+                    item(name, ItemOutcome::ToolError, Some(first_error(&out.stderr)))
+                } else {
+                    item(name, ItemOutcome::Fail, Some(check_failure(&out)))
+                })
+            })
+            .collect()
+    }
 }
 
 /// Targets from `cargo metadata --format-version 1 --no-deps` output. An
@@ -377,6 +422,30 @@ fn first_error(stderr: &[u8]) -> String {
         .unwrap_or("cargo failed")
         .trim()
         .to_string()
+}
+
+/// Why a check failed: the first line naming a file or an error in its
+/// output (rustfmt's `Diff in <file>`, a failed doctest's `<file> - <item>`),
+/// else the first error on stderr.
+fn check_failure(out: &Output) -> String {
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Diff in ") || l.starts_with("error") || l.ends_with("FAILED"));
+    if let Some(l) = line {
+        return l.to_string();
+    }
+    // A compiler or clippy error, with the `--> file:line` under it.
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let mut lines = stderr.lines().map(str::trim);
+    match lines.find(|l| l.starts_with("error")) {
+        Some(e) => match lines.next().and_then(|l| l.strip_prefix("--> ")) {
+            Some(at) => format!("{e} at {at}"),
+            None => e.to_string(),
+        },
+        None => first_error(&out.stderr),
+    }
 }
 
 /// Removes ANSI escape sequences (`ESC [ ... letter`).
@@ -776,5 +845,132 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let t = workspace("");
         let cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
         assert!(cargo.build(&["npm:x".into()]).is_err());
+    }
+
+    /// A one-crate workspace named `lint` whose library is `lib`.
+    fn lint_crate(lib: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("Cargo.toml"),
+            "[package]\nname = \"lint\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(t.path().join("src")).unwrap();
+        fs::write(t.path().join("src/lib.rs"), lib).unwrap();
+        t
+    }
+
+    fn names_and_outcomes(items: &[RunItem]) -> Vec<(&str, ItemOutcome)> {
+        items.iter().map(|i| (i.name.as_str(), i.outcome)).collect()
+    }
+
+    #[test]
+    fn checks_pass_on_a_clean_crate() {
+        let t = lint_crate(
+            "//! A crate for the checks.\n\n\
+             /// Two.\n///\n/// ```\n/// assert_eq!(lint::two(), 2);\n/// ```\n\
+             pub fn two() -> u32 {\n    2\n}\n",
+        );
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::Pass),
+                ("check: cargo clippy", ItemOutcome::Pass),
+                ("check: cargo doctest", ItemOutcome::Pass),
+            ]
+        );
+    }
+
+    #[test]
+    fn checks_fail_on_formatting_lints_and_doctests() {
+        let t = lint_crate(
+            "/// ```\n/// assert_eq!(lint::two(), 3);\n/// ```\n\
+             pub fn two() -> u32 { 2 }\n\n\
+             pub fn len(x: &Vec<u32>) -> usize {\n    x.len()\n}\n",
+        );
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::Fail),
+                ("check: cargo clippy", ItemOutcome::Fail),
+                ("check: cargo doctest", ItemOutcome::Fail),
+            ]
+        );
+        let reason = |i: usize| items[i].reason.clone().unwrap_or_default();
+        assert!(reason(0).contains("lib.rs"), "{:?}", reason(0));
+        assert!(reason(1).contains("error"), "{:?}", reason(1));
+        assert!(reason(2).contains("src/lib.rs"), "{:?}", reason(2));
+    }
+
+    #[test]
+    fn a_crate_without_a_library_skips_the_doctests() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("Cargo.toml"),
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(t.path().join("src")).unwrap();
+        fs::write(t.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::Pass),
+                ("check: cargo clippy", ItemOutcome::Pass),
+                ("check: cargo doctest", ItemOutcome::Skipped),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_cargo_tool_is_a_tool_error_not_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = lint_crate("pub fn two() -> u32 {\n    2\n}\n");
+        let fake = t.path().join("fake-cargo");
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             fmt) echo 'error: no such command: `fmt`' >&2; exit 101;;\n\
+             clippy) echo \"error: 'cargo-clippy' is not installed for the toolchain 'stable'\" >&2; exit 1;;\n\
+             *) exit 0;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        cargo.cargo = fake.into();
+        let items = cargo.check().unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::ToolError),
+                ("check: cargo clippy", ItemOutcome::ToolError),
+                ("check: cargo doctest", ItemOutcome::Pass),
+            ]
+        );
+        assert!(items[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("no such command"));
+    }
+
+    #[test]
+    fn a_clippy_failure_says_where() {
+        let t = lint_crate("pub fn len(x: &Vec<u32>) -> usize {\n    x.len()\n}\n");
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        let reason = items[1].reason.as_deref().unwrap();
+        assert!(reason.contains("src/lib.rs:1"), "{reason:?}");
     }
 }

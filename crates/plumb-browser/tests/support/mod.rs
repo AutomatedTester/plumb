@@ -6,7 +6,7 @@ use std::{future::Future, sync::Mutex, time::Duration};
 use std::sync::Arc;
 
 use plumb_browser::{
-    chromium::{Chromium, LaunchOptions},
+    browser::{Browser, LaunchOptions},
     endpoint::{Endpoint, EndpointConfig, Timelines},
 };
 use tokio::{
@@ -22,22 +22,31 @@ use plumb_protocol::{
 use plumb_timeline::{Hash, TimelineWriter};
 use serde_json::Value;
 
-/// Launches Chrome for a browser test.
+/// Launches the browser `PLUMB_BROWSER` names (Chrome by default) for a
+/// browser test.
 ///
-/// Browser tests need chromedriver and a Chrome of the same major version
-/// (see `LaunchOptions::from_env`). Without them a test says so and passes,
-/// unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI, where a missing
-/// browser fails the run.
-pub async fn launch() -> Option<Chromium> {
-    let Some(options) = LaunchOptions::from_env() else {
-        assert!(
-            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-        );
-        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
-    };
-    Some(within(Chromium::launch(&options)).await.unwrap())
+/// Browser tests need that browser (see `LaunchOptions::try_from_env`):
+/// chromedriver and a Chrome of the same major version, or Firefox. Without
+/// it a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as
+/// it is in CI, where a missing browser fails the run.
+pub async fn launch() -> Option<Browser> {
+    let options = options()?;
+    Some(within(Browser::launch(&options)).await.unwrap())
+}
+
+/// The browser the tests drive, or `None` when the test should skip.
+pub fn options() -> Option<LaunchOptions> {
+    match LaunchOptions::try_from_env() {
+        Ok(options) => Some(options),
+        Err(missing) => {
+            assert!(
+                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                "PLUMB_REQUIRE_BROWSER is set but {missing}"
+            );
+            eprintln!("skipped: {missing}");
+            None
+        }
+    }
 }
 
 pub async fn within<T>(f: impl Future<Output = T>) -> T {
@@ -73,14 +82,7 @@ pub async fn endpoint() -> Option<(Endpoint, Arc<FakeTimeline>)> {
 
 /// Like [`endpoint`], with its configuration.
 pub async fn endpoint_with(config: EndpointConfig) -> Option<(Endpoint, Arc<FakeTimeline>)> {
-    let Some(options) = LaunchOptions::from_env() else {
-        assert!(
-            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-        );
-        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
-    };
+    let options = options()?;
     let timeline = Arc::new(FakeTimeline::default());
     let shared = timeline.clone();
     let timelines: Timelines = Arc::new(move || Ok(shared.clone() as Arc<dyn TimelineWriter>));

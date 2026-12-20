@@ -1,7 +1,5 @@
-# Phase 1 CI. The `plumb` job is the self-hosting bootstrap: build plumb with
-# cargo, then let it build and test the whole repo with `./plumb ci`. Plumb
-# runs every build and test; the `lint` job keeps the static checks that
-# `plumb ci` does not run yet.
+# Phase 1 CI is the self-hosting bootstrap: build plumb with cargo, then let
+# it build, check and test the whole repo with `./plumb ci`.
 name: CI
 
 on:
@@ -21,32 +19,10 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  lint:
-    # Checks that `plumb ci` does not run yet: formatting, clippy, doctests
-    # and the TypeScript typecheck. Every build and test runs in the plumb job.
-    name: Lint (fmt, clippy, doctests, typecheck)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features
-      - name: Doctests (plumb ci runs tests with nextest, which skips them)
-        run: cargo test --workspace --all-features --doc
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-
   plumb:
     name: Plumb builds and tests Plumb (plumb ci)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
@@ -66,15 +42,15 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix crates/plumb-browser/tests/wdio
       - name: "Stage 0: build plumb with cargo"
-        run: cargo build -p plumb
+        run: cargo build --release -p plumb
       - name: "Stage 1: plumb builds and tests everything"
         # The cache restores target/, which holds Plumb's own state; start
         # clean so this run tests everything and records only itself.
         run: |
           rm -rf target/plumb
-          ./target/debug/plumb ci
+          ./target/release/plumb ci
         env:
-          PLUMB_BIN: ${{ github.workspace }}/target/debug/plumb
+          PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
           PLUMB_REQUIRE_BROWSER: "1"
           PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
           PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}

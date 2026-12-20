@@ -34,17 +34,20 @@ npm run build
 PLUMB_BIN=$PWD/target/debug/plumb npm test
 ```
 
-Or let Plumb do it, as CI does: build `plumb` with cargo, then
+Or let Plumb do it, as CI does: build `plumb` with cargo (CI builds it with
+`--release`), then
 
 ```sh
 PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
 ```
 
-`plumb ci` builds every Cargo and npm target, runs every test, and records
-the run as a timeline under `target/plumb/timelines`. `plumb test --affected`
-skips tests whose dependency hash has not changed since they last passed,
-and `plumb query <run>` prints a run's events. It does not run `cargo fmt`,
-clippy, doctests or `npm run typecheck` yet; CI runs those in its lint job.
+`plumb ci` builds every Cargo and npm target, runs every test, then runs the
+static checks: `cargo fmt --check`, clippy with warnings denied, doctests
+(nextest skips them) and each npm package's `typecheck` script. `plumb test`
+runs them too; `plumb test --affected` and `--filter` leave them out. It
+records the run as a timeline under `target/plumb/timelines`.
+`plumb test --affected` skips tests whose dependency hash has not changed
+since they last passed, and `plumb query <run>` prints a run's events.
 `plumb view` serves the live view of those runs (including runs still going)
 at http://127.0.0.1:7778/; build it first with `npm run build -w liveview`.
 
@@ -84,11 +87,21 @@ next edit. Stop watch with Ctrl-C.
 
 ### Browser tests
 
-The `plumb-browser` tests drive a real headless Chrome through chromedriver,
-whose major version must match Chrome's. They look for `chromedriver` on
-`PATH`, or take `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS`
-(for example `--no-sandbox` in a container). Without a chromedriver they
-skip, except in CI, where `PLUMB_REQUIRE_BROWSER=1` makes them fail instead.
+The browser tests drive a real headless browser over WebDriver BiDi:
+Chrome by default, or Firefox with `PLUMB_BROWSER=firefox`.
+
+- Chrome runs through chromedriver, whose major version must match
+  Chrome's. The tests look for `chromedriver` on `PATH`, or take
+  `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` (for example
+  `--no-sandbox` in a container).
+- Firefox speaks BiDi itself, so Plumb starts it directly with its BiDi
+  server on. The tests look for `firefox` on `PATH`, or take
+  `PLUMB_FIREFOX` and `PLUMB_FIREFOX_ARGS`. Clients that start their session
+  over classic WebDriver HTTP (WebdriverIO, say) also need geckodriver:
+  `geckodriver` on `PATH`, or `PLUMB_GECKODRIVER`.
+
+Without the browser they skip, except in CI, where `PLUMB_REQUIRE_BROWSER=1`
+makes them fail instead.
 The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdio`.
 
 ## Who owns what

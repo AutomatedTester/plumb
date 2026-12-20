@@ -1,0 +1,1095 @@
+//! A daemon-owned headless browser, driven over WebDriver BiDi.
+//!
+//! Plumb drives two browsers, chosen by [`BrowserKind`]:
+//!
+//! - **Chrome**: [`Browser::launch`] starts chromedriver and opens a
+//!   BiDi-only session on its `ws://…/session` endpoint (no WebDriver
+//!   classic HTTP).
+//! - **Firefox**: Firefox speaks BiDi itself, so [`Browser::launch`] starts
+//!   it with its own BiDi server (`--remote-debugging-port`) and opens a
+//!   BiDi-only session there. geckodriver offers no BiDi-only session, so
+//!   it is needed only for clients that start their session over classic
+//!   WebDriver HTTP (see `classic.rs`).
+//!
+//! Either way the session drives the first top-level browsing context.
+//!
+//! # The probe contract, as the browser side sees it
+//!
+//! - [`BrowserSession::add_preload_script`] takes a JavaScript function
+//!   declaration. It runs before any page script on every load and is
+//!   called with one argument: a function that sends a message to the
+//!   daemon on the `plumb.probe` BiDi channel ([`PROBE_CHANNEL`]). Each
+//!   message is a plain object matching `ProbeMessage` in the protocol
+//!   schema.
+//! - [`BrowserSession::probe_call`] calls
+//!   `globalThis.__plumbProbe.call(command)` in the page and returns what it
+//!   returns (or resolves to), which must be JSON-serialisable.
+
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use plumb_protocol::{
+    protocol::ProbeMessage,
+    tool::{ToolError, ToolResult},
+};
+use serde_json::{json, Map, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, Mutex},
+    time::timeout,
+};
+
+use crate::{
+    bidi::{BidiClient, BidiEvent},
+    BrowserSession,
+};
+
+/// The BiDi channel the in-page probe sends on. Matches `CHANNEL` in
+/// `probe/web`.
+pub const PROBE_CHANNEL: &str = "plumb.probe";
+
+/// Calls the probe's hook with a command passed as JSON text and returns
+/// its reply as JSON text, so no value is cut short by BiDi's
+/// serialisation depth.
+const PROBE_CALL: &str =
+    "(json) => Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
+    .then((reply) => JSON.stringify(reply === undefined ? null : reply))";
+
+/// Which browser Plumb drives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BrowserKind {
+    /// Chrome or Chromium, through chromedriver.
+    #[default]
+    Chrome,
+    /// Firefox, over its own BiDi server (geckodriver for classic clients).
+    Firefox,
+}
+
+impl BrowserKind {
+    /// Every browser Plumb can drive.
+    pub const ALL: [BrowserKind; 2] = [BrowserKind::Chrome, BrowserKind::Firefox];
+
+    /// Reads a browser's name as `PLUMB_BROWSER` spells it: `chrome` (or
+    /// `chromium`) or `firefox`, in any case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chromium" => Some(Self::Chrome),
+            "firefox" => Some(Self::Firefox),
+            _ => None,
+        }
+    }
+
+    /// The browser's name, as [`BrowserKind::from_name`] reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+        }
+    }
+
+    /// The capabilities key that holds this browser's own options.
+    fn options_key(self) -> &'static str {
+        match self {
+            Self::Chrome => "goog:chromeOptions",
+            Self::Firefox => "moz:firefoxOptions",
+        }
+    }
+
+    /// The argument that makes this browser headless.
+    fn headless_arg(self) -> &'static str {
+        match self {
+            Self::Chrome => "--headless=new",
+            Self::Firefox => "-headless",
+        }
+    }
+
+    /// The WebDriver server for classic clients.
+    pub(crate) fn driver_name(self) -> &'static str {
+        match self {
+            Self::Chrome => "chromedriver",
+            Self::Firefox => "geckodriver",
+        }
+    }
+}
+
+impl fmt::Display for BrowserKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Which browser to start, where to find it, and how to start it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchOptions {
+    /// Which browser.
+    pub browser: BrowserKind,
+    /// The WebDriver server: chromedriver, whose major version must match
+    /// Chrome's and which every Chrome session needs, or geckodriver, which
+    /// only classic WebDriver clients of Firefox need.
+    pub driver: Option<PathBuf>,
+    /// The browser binary. For Chrome, `None` lets chromedriver find it;
+    /// Firefox has to be named.
+    pub binary: Option<PathBuf>,
+    /// Extra browser arguments, after the one that makes it headless.
+    pub args: Vec<String>,
+}
+
+impl LaunchOptions {
+    /// Options for Chrome through `chromedriver`.
+    pub fn chrome(chromedriver: impl Into<PathBuf>) -> Self {
+        Self {
+            browser: BrowserKind::Chrome,
+            driver: Some(chromedriver.into()),
+            binary: None,
+            args: Vec::new(),
+        }
+    }
+
+    /// Options for the Firefox at `binary`.
+    pub fn firefox(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            browser: BrowserKind::Firefox,
+            driver: None,
+            binary: Some(binary.into()),
+            args: Vec::new(),
+        }
+    }
+
+    /// Reads the environment, as [`LaunchOptions::try_from_env`] does.
+    /// `None` when the browser it names cannot be found.
+    pub fn from_env() -> Option<Self> {
+        Self::try_from_env().ok()
+    }
+
+    /// Reads `PLUMB_BROWSER` (`chrome`, the default, or `firefox`), then
+    /// that browser's settings:
+    ///
+    /// - Chrome: `PLUMB_CHROMEDRIVER` (default: `chromedriver` on `PATH`,
+    ///   required), `PLUMB_CHROME` and `PLUMB_CHROME_ARGS`.
+    /// - Firefox: `PLUMB_FIREFOX` (default: `firefox` on `PATH`, required),
+    ///   `PLUMB_GECKODRIVER` (default: `geckodriver` on `PATH`, if there is
+    ///   one) and `PLUMB_FIREFOX_ARGS`.
+    ///
+    /// Arguments are space separated. The error says what is missing.
+    pub fn try_from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var_os(name), on_path)
+    }
+
+    fn from_vars(
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+        on_path: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let browser = match var("PLUMB_BROWSER") {
+            None => BrowserKind::Chrome,
+            Some(name) => {
+                let name = name.to_string_lossy();
+                BrowserKind::from_name(&name).ok_or_else(|| {
+                    format!("PLUMB_BROWSER is {name:?}; Plumb drives \"chrome\" or \"firefox\"")
+                })?
+            }
+        };
+        let path = |var_name: &str, program: &str| {
+            var(var_name)
+                .map(PathBuf::from)
+                .or_else(|| on_path(program))
+        };
+        let args = |var_name: &str| -> Vec<String> {
+            var(var_name)
+                .map(|args| {
+                    args.to_string_lossy()
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok(match browser {
+            BrowserKind::Chrome => Self {
+                browser,
+                driver: Some(path("PLUMB_CHROMEDRIVER", "chromedriver").ok_or(
+                    "no chromedriver: set PLUMB_CHROMEDRIVER to a chromedriver matching your \
+                     Chrome (and PLUMB_CHROME to that Chrome)",
+                )?),
+                binary: var("PLUMB_CHROME").map(PathBuf::from),
+                args: args("PLUMB_CHROME_ARGS"),
+            },
+            BrowserKind::Firefox => Self {
+                browser,
+                driver: path("PLUMB_GECKODRIVER", "geckodriver"),
+                binary: Some(
+                    path("PLUMB_FIREFOX", "firefox")
+                        .ok_or("no Firefox: set PLUMB_FIREFOX to a Firefox binary")?,
+                ),
+                args: args("PLUMB_FIREFOX_ARGS"),
+            },
+        })
+    }
+
+    /// The WebDriver server for classic clients, or why there is none.
+    pub(crate) fn driver(&self) -> ToolResult<&Path> {
+        self.driver.as_deref().ok_or_else(|| {
+            internal(match self.browser {
+                BrowserKind::Chrome => "no chromedriver: set PLUMB_CHROMEDRIVER",
+                BrowserKind::Firefox => {
+                    "classic WebDriver sessions of Firefox need geckodriver: set PLUMB_GECKODRIVER"
+                }
+            })
+        })
+    }
+
+    /// Adds Plumb's browser settings to the capabilities of a `session.new`
+    /// sent over BiDi to the browser [`start_bidi_server`] started.
+    ///
+    /// Chrome is started by chromedriver, so its settings go in the
+    /// capabilities. Firefox is already running with Plumb's settings, and
+    /// ignores `moz:firefoxOptions` here, so the capabilities pass as they
+    /// are.
+    pub(crate) fn apply(&self, capabilities: &mut Value) {
+        match self.browser {
+            BrowserKind::Chrome => self.apply_for_driver(capabilities),
+            BrowserKind::Firefox => {
+                if !capabilities.is_object() {
+                    *capabilities = json!({});
+                }
+            }
+        }
+    }
+
+    /// Adds Plumb's browser settings to the capabilities of a classic new
+    /// session sent to chromedriver or geckodriver: headless, the extra
+    /// arguments, and Plumb's binary.
+    pub(crate) fn apply_for_driver(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let key = self.browser.options_key();
+        let in_first_match = capabilities["firstMatch"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c.get(key).is_some()));
+        if in_first_match {
+            // A driver refuses a key in both alwaysMatch and firstMatch,
+            // so extend each firstMatch entry instead.
+            for entry in capabilities["firstMatch"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                self.extend(entry);
+            }
+        } else {
+            if !capabilities["alwaysMatch"].is_object() {
+                capabilities["alwaysMatch"] = json!({});
+            }
+            self.extend(&mut capabilities["alwaysMatch"]);
+        }
+    }
+
+    /// Adds Plumb's settings to one capabilities object's browser options.
+    /// The browser is always headless: it belongs to the daemon, not to a
+    /// desktop.
+    fn extend(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let options = &mut capabilities[self.browser.options_key()];
+        if !options.is_object() {
+            *options = json!({});
+        }
+        if !options["args"].is_array() {
+            options["args"] = json!([]);
+        }
+        if let Some(args) = options["args"].as_array_mut() {
+            args.push(json!(self.browser.headless_arg()));
+            args.extend(self.args.iter().map(|a| json!(a)));
+        }
+        // Plumb's configured browser wins: the browser belongs to the
+        // daemon, and a client should not choose what program it runs.
+        if let Some(binary) = &self.binary {
+            options["binary"] = json!(binary);
+        }
+    }
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// A daemon-owned headless browser with one top-level browsing context.
+/// Dropping it without [`Browser::close`] kills the browser and its driver.
+///
+/// Probe messages are buffered from launch, across navigations, until
+/// [`BrowserSession::next_probe_message`] reads them. They are sorted from
+/// the connection's other events as they arrive, so no amount of other
+/// traffic (network, console) crowds them out.
+#[derive(Debug)]
+pub struct Browser {
+    kind: BrowserKind,
+    pid: Option<u32>,
+    bidi: BidiClient,
+    context: String,
+    probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    // Field order matters: the browser is stopped before its driver.
+    browser: BrowserGuard,
+    server: BidiServer,
+}
+
+/// Stops the browser when dropped, unless the session ended cleanly. Chrome
+/// outlives a killed chromedriver, and Firefox a killed geckodriver, so it
+/// has to be stopped directly.
+#[derive(Debug)]
+pub(crate) struct BrowserGuard {
+    pid: Option<u32>,
+}
+
+impl BrowserGuard {
+    /// Guards the browser that a `session.new` result names.
+    pub(crate) fn from_session(session: &Value) -> Self {
+        Self {
+            pid: session_pid(session),
+        }
+    }
+
+    /// Guards the browser a `session.new` result names, unless `server`
+    /// is that browser: then the server owns its process, and a second
+    /// kill by pid could reach a process that reused it.
+    pub(crate) fn for_session_on(server: &BidiServer, session: &Value) -> Self {
+        let mut guard = Self::from_session(session);
+        if server.kind == BrowserKind::Firefox {
+            guard.disarm();
+        }
+        guard
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid else { return };
+        if !looks_like_a_driven_browser(pid) {
+            return;
+        }
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// The browser's process id, as a `session.new` result reports it.
+fn session_pid(session: &Value) -> Option<u32> {
+    let capabilities = &session["capabilities"];
+    capabilities["goog:processID"]
+        .as_u64()
+        .or_else(|| capabilities["moz:processID"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Guards against killing an unrelated process that reused the browser's
+/// pid after the browser died.
+#[cfg(target_os = "linux")]
+fn looks_like_a_driven_browser(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmdline| is_driven_browser(&String::from_utf8_lossy(&cmdline)))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn looks_like_a_driven_browser(_pid: u32) -> bool {
+    true
+}
+
+/// Whether a command line is a Chrome started by chromedriver or a Firefox
+/// started by geckodriver or by Plumb.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_driven_browser(cmdline: &str) -> bool {
+    (cmdline.contains("chrom") && cmdline.contains("--test-type=webdriver"))
+        || (cmdline.contains("firefox")
+            && (cmdline.contains("-marionette") || cmdline.contains("--remote-debugging-port")))
+}
+
+pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
+    ToolError::Internal(what.to_string())
+}
+
+impl Browser {
+    /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
+    /// session.
+    pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
+        let server = start_bidi_server(options).await?;
+        let bidi = BidiClient::connect(&server.url).await?;
+        let probe = Mutex::new(bidi.events_where(is_probe_message));
+
+        let mut capabilities = json!({});
+        options.apply(&mut capabilities);
+        let session = bidi
+            .command("session.new", json!({"capabilities": capabilities}))
+            .await?;
+        // From here on, a failure or a cancelled launch stops the browser.
+        let pid = session_pid(&session);
+        let browser = BrowserGuard::for_session_on(&server, &session);
+        let tree = bidi
+            .command("browsingContext.getTree", json!({"maxDepth": 0}))
+            .await?;
+        let context = tree["contexts"][0]["context"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "{} reported no browsing context: {tree}",
+                    options.browser
+                ))
+            })?
+            .to_owned();
+        bidi.command(
+            "session.subscribe",
+            json!({"events": ["script.message"], "contexts": [context]}),
+        )
+        .await?;
+        Ok(Self {
+            kind: options.browser,
+            pid,
+            bidi,
+            context,
+            probe,
+            browser,
+            server,
+        })
+    }
+
+    /// Which browser this is.
+    pub fn kind(&self) -> BrowserKind {
+        self.kind
+    }
+
+    /// The BiDi connection, for callers that need more than the trait.
+    pub fn bidi(&self) -> &BidiClient {
+        &self.bidi
+    }
+
+    /// The browser's process id, as the browser or its driver reported it.
+    pub fn browser_pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The top-level browsing context this session drives.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Ends the BiDi session and closes the browser, then stops its driver.
+    pub async fn close(mut self) -> ToolResult<()> {
+        let ended = match self.kind {
+            BrowserKind::Chrome => self.bidi.command("session.end", json!({})).await,
+            // Ending a BiDi-only session leaves Firefox running;
+            // `browser.close` ends the session and closes Firefox.
+            BrowserKind::Firefox => self.bidi.command("browser.close", json!({})).await,
+        };
+        if ended.is_ok() {
+            self.browser.disarm();
+            self.server.stop_after_close().await;
+        } else {
+            self.server.stop().await;
+        }
+        ended.map(drop).map_err(Into::into)
+    }
+}
+
+/// Whether an event is a message from the probe.
+fn is_probe_message(event: &BidiEvent) -> bool {
+    event.method == "script.message" && event.params["channel"] == PROBE_CHANNEL
+}
+
+/// How long a driver or browser may take to say it is listening.
+const SERVER_STARTUP: Duration = Duration::from_secs(30);
+
+/// How long Firefox may take to exit once closed, before it is killed.
+const FIREFOX_EXIT: Duration = Duration::from_secs(10);
+
+/// A process that serves BiDi-only sessions at [`BidiServer::url`]:
+/// chromedriver, or Firefox itself. Dropping it kills the process.
+#[derive(Debug)]
+pub(crate) struct BidiServer {
+    /// Where to open a BiDi-only session: `ws://…/session`.
+    pub(crate) url: String,
+    kind: BrowserKind,
+    process: Child,
+    /// Firefox's throwaway profile, removed once Firefox has stopped.
+    profile: Option<tempfile::TempDir>,
+}
+
+impl BidiServer {
+    /// Stops the process at once. An ended BiDi-only session leaves
+    /// Firefox running, so this is what closes it.
+    pub(crate) async fn stop(&mut self) {
+        let _ = self.process.kill().await;
+        drop(self.profile.take());
+    }
+
+    /// Like [`BidiServer::stop`], but first gives a Firefox that was told
+    /// to close (`browser.close`) a moment to exit by itself.
+    async fn stop_after_close(&mut self) {
+        if self.kind == BrowserKind::Firefox {
+            let _ = timeout(FIREFOX_EXIT, self.process.wait()).await;
+        }
+        self.stop().await;
+    }
+}
+
+/// Starts what serves BiDi-only sessions for `options.browser`:
+/// chromedriver for Chrome, Firefox itself for Firefox.
+pub(crate) async fn start_bidi_server(options: &LaunchOptions) -> ToolResult<BidiServer> {
+    match options.browser {
+        BrowserKind::Chrome => {
+            let (process, port) = start_driver(options).await?;
+            Ok(BidiServer {
+                url: format!("ws://127.0.0.1:{port}/session"),
+                kind: BrowserKind::Chrome,
+                process,
+                profile: None,
+            })
+        }
+        BrowserKind::Firefox => start_firefox(options).await,
+    }
+}
+
+/// Starts headless Firefox in a fresh profile with its BiDi server on a
+/// port it picks, and waits until it says where it is listening.
+async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
+    let binary = options
+        .binary
+        .as_deref()
+        .ok_or_else(|| internal("no Firefox: set PLUMB_FIREFOX to a Firefox binary"))?;
+    let profile = tempfile::Builder::new()
+        .prefix("plumb-firefox-")
+        .tempdir()
+        .map_err(|e| internal(format!("cannot make a Firefox profile: {e}")))?;
+    let mut process = Command::new(binary)
+        .arg("-headless")
+        .arg("--no-remote")
+        .arg("--profile")
+        .arg(profile.path())
+        // Port 0: Firefox picks a free port and says which.
+        .arg("--remote-debugging-port=0")
+        .args(&options.args)
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    let stderr = process.stderr.take().expect("stderr is piped");
+    let listening = timeout(
+        SERVER_STARTUP,
+        wait_for_line(stderr, |line| {
+            line.split_once("WebDriver BiDi listening on ")
+                .map(|(_, url)| url.trim().to_owned())
+        }),
+    )
+    .await
+    .map_err(|_| {
+        internal(format!(
+            "Firefox did not start its BiDi server within {SERVER_STARTUP:?}"
+        ))
+    })?
+    .map_err(|said| {
+        internal(format!(
+            "Firefox exited before starting its BiDi server:\n{said}"
+        ))
+    })?;
+    Ok(BidiServer {
+        url: format!("{}/session", listening.trim_end_matches('/')),
+        kind: BrowserKind::Firefox,
+        process,
+        profile: Some(profile),
+    })
+}
+
+/// Reads lines until `found` picks something out of one, then keeps
+/// draining the stream in the background so the process never blocks on a
+/// full pipe. Fails with everything read when the stream ends first.
+async fn wait_for_line<T>(
+    stream: impl AsyncRead + Unpin + Send + 'static,
+    found: impl Fn(&str) -> Option<T>,
+) -> Result<T, String> {
+    let mut lines = BufReader::new(stream).lines();
+    let mut said = String::new();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if let Some(value) = found(&line) {
+                    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+                    return Ok(value);
+                }
+                said.push_str(&line);
+                said.push('\n');
+            }
+            _ => return Err(said),
+        }
+    }
+}
+
+/// Starts the WebDriver server (chromedriver or geckodriver) on a free
+/// local port and waits until it says it is listening. The port is picked
+/// by binding and releasing it, so another process can take it first; the
+/// driver then exits and we try again.
+pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<(Child, u16)> {
+    let binary = options.driver()?;
+    let name = options.browser.driver_name();
+    let mut failures = Vec::new();
+    for _ in 0..3 {
+        match timeout(SERVER_STARTUP, try_start_driver(options.browser, binary)).await {
+            Ok(Ok(started)) => return Ok(started),
+            Ok(Err(e)) => failures.push(e.to_string()),
+            Err(_) => {
+                return Err(internal(format!(
+                    "{name} did not start listening within {SERVER_STARTUP:?}"
+                )))
+            }
+        }
+    }
+    Err(internal(failures.join("\n")))
+}
+
+async fn try_start_driver(browser: BrowserKind, binary: &Path) -> ToolResult<(Child, u16)> {
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
+        probe.local_addr().map_err(internal)?.port()
+    };
+    let mut command = Command::new(binary);
+    command.arg(format!("--port={port}"));
+    if browser == BrowserKind::Firefox {
+        // Firefox's BiDi server on a port it picks, so sessions can run
+        // side by side (geckodriver's default is always 9222).
+        command.arg("--websocket-port=0");
+    }
+    let mut driver = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    let stdout = driver.stdout.take().expect("stdout is piped");
+    // chromedriver: "... started successfully on port N"; geckodriver:
+    // "... Listening on 127.0.0.1:N".
+    wait_for_line(stdout, |line| {
+        (line.contains("started successfully") || line.contains("Listening on")).then_some(())
+    })
+    .await
+    .map_err(|said| {
+        internal(format!(
+            "{} exited before listening on port {port}:\n{said}",
+            browser.driver_name()
+        ))
+    })?;
+    Ok((driver, port))
+}
+
+#[async_trait]
+impl BrowserSession for Browser {
+    /// Waits until the new document is interactive (DOMContentLoaded).
+    /// Settling beyond that is the probe's job.
+    async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.bidi
+            .command(
+                "browsingContext.navigate",
+                json!({"context": self.context, "url": url, "wait": "interactive"}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+        let result = self
+            .bidi
+            .command(
+                "script.addPreloadScript",
+                json!({
+                    "functionDeclaration": source,
+                    "arguments": [{"type": "channel", "value": {
+                        "channel": PROBE_CHANNEL,
+                        "serializationOptions": {"maxObjectDepth": null},
+                    }}],
+                    "contexts": [self.context],
+                }),
+            )
+            .await?;
+        result["script"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| internal(format!("addPreloadScript returned no script id: {result}")))
+    }
+
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": PROBE_CALL,
+                    "arguments": [{"type": "string", "value": command.to_string()}],
+                    "target": {"context": self.context},
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if result["type"] == "exception" {
+            return Err(internal(format!(
+                "the probe threw: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            )));
+        }
+        let text = result["result"]["value"]
+            .as_str()
+            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
+        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+    }
+
+    /// Cancel-safe: an unread message stays queued if the caller gives up.
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        let Some(event) = self.probe.lock().await.recv().await else {
+            return Err(internal("the browser connection closed"));
+        };
+        let data = remote_value_to_json(&event.params["data"]);
+        serde_json::from_value(data.clone())
+            .map_err(|e| internal(format!("bad probe message {data}: {e}")))
+    }
+
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        self.bidi
+            .command(
+                "input.performActions",
+                json!({"context": self.context, "actions": actions}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        let result = self
+            .bidi
+            .command(
+                "browsingContext.captureScreenshot",
+                json!({"context": self.context}),
+            )
+            .await?;
+        let data = result["data"]
+            .as_str()
+            .ok_or_else(|| internal("captureScreenshot returned no data"))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| internal(format!("screenshot is not base64: {e}")))
+    }
+}
+
+/// Turns a BiDi `RemoteValue` back into plain JSON. Values JSON cannot hold
+/// (`undefined`, `NaN`, functions, nodes and so on) become `null`, except
+/// that an object field holding `undefined` is left out, as in
+/// `JSON.stringify`.
+pub fn remote_value_to_json(value: &Value) -> Value {
+    let inner = &value["value"];
+    match value["type"].as_str().unwrap_or_default() {
+        "string" | "boolean" | "date" => inner.clone(),
+        "number" => match inner {
+            Value::Number(_) => inner.clone(),
+            Value::String(s) if s == "-0" => json!(0),
+            _ => Value::Null,
+        },
+        "bigint" => inner
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .map_or_else(|| inner.clone(), Value::from),
+        "array" | "set" => Value::Array(
+            inner
+                .as_array()
+                .map(|items| items.iter().map(remote_value_to_json).collect())
+                .unwrap_or_default(),
+        ),
+        "object" | "map" => {
+            let mut object = Map::new();
+            for pair in inner.as_array().into_iter().flatten() {
+                let key = match &pair[0] {
+                    Value::String(key) => key.clone(),
+                    remote => match remote_value_to_json(remote) {
+                        Value::String(key) => key,
+                        other => other.to_string(),
+                    },
+                };
+                if pair[1]["type"] != "undefined" {
+                    object.insert(key, remote_value_to_json(&pair[1]));
+                }
+            }
+            Value::Object(object)
+        }
+        _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn options() -> LaunchOptions {
+        LaunchOptions {
+            binary: Some("/opt/chrome".into()),
+            args: vec!["--no-sandbox".into()],
+            ..LaunchOptions::chrome("chromedriver")
+        }
+    }
+
+    fn firefox() -> LaunchOptions {
+        LaunchOptions {
+            args: vec!["-safe-mode".into()],
+            ..LaunchOptions::firefox("/opt/firefox")
+        }
+    }
+
+    #[test]
+    fn plumb_settings_join_the_callers_firefox_options_for_geckodriver() {
+        let mut caps = json!({"alwaysMatch": {"moz:firefoxOptions": {"args": ["-private"], "binary": "/mine"}}});
+        firefox().apply_for_driver(&mut caps);
+        assert_eq!(
+            caps,
+            json!({"alwaysMatch": {"moz:firefoxOptions": {
+                "args": ["-private", "-headless", "-safe-mode"],
+                "binary": "/opt/firefox"
+            }}})
+        );
+    }
+
+    #[test]
+    fn firefox_bidi_capabilities_pass_as_they_are() {
+        // Plumb starts Firefox itself; it ignores moz:firefoxOptions here.
+        let mut caps = json!({"alwaysMatch": {"acceptInsecureCerts": true}});
+        firefox().apply(&mut caps);
+        assert_eq!(caps, json!({"alwaysMatch": {"acceptInsecureCerts": true}}));
+        let mut caps = json!(null);
+        firefox().apply(&mut caps);
+        assert_eq!(caps, json!({}));
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.into())
+    }
+
+    fn nothing_on_path(_: &str) -> Option<PathBuf> {
+        None
+    }
+
+    #[test]
+    fn the_environment_chooses_chrome_by_default() {
+        let options = LaunchOptions::from_vars(
+            vars(&[
+                ("PLUMB_CHROMEDRIVER", "/cd"),
+                ("PLUMB_CHROME_ARGS", "--a  --b"),
+            ]),
+            nothing_on_path,
+        )
+        .unwrap();
+        assert_eq!(
+            options,
+            LaunchOptions {
+                args: vec!["--a".into(), "--b".into()],
+                ..LaunchOptions::chrome("/cd")
+            }
+        );
+    }
+
+    #[test]
+    fn the_environment_can_choose_firefox() {
+        let options = LaunchOptions::from_vars(
+            vars(&[
+                ("PLUMB_BROWSER", "Firefox"),
+                ("PLUMB_FIREFOX_ARGS", "-safe-mode"),
+                ("PLUMB_CHROMEDRIVER", "/cd"),
+            ]),
+            |program| (program == "firefox").then(|| PathBuf::from("/usr/bin/firefox")),
+        )
+        .unwrap();
+        assert_eq!(
+            options,
+            LaunchOptions {
+                args: vec!["-safe-mode".into()],
+                ..LaunchOptions::firefox("/usr/bin/firefox")
+            }
+        );
+        let with_driver = LaunchOptions::from_vars(
+            vars(&[
+                ("PLUMB_BROWSER", "firefox"),
+                ("PLUMB_FIREFOX", "/ff"),
+                ("PLUMB_GECKODRIVER", "/gd"),
+            ]),
+            nothing_on_path,
+        )
+        .unwrap();
+        assert_eq!(with_driver.driver, Some("/gd".into()));
+    }
+
+    #[test]
+    fn the_environment_says_what_is_missing() {
+        let no_firefox =
+            LaunchOptions::from_vars(vars(&[("PLUMB_BROWSER", "firefox")]), nothing_on_path);
+        assert!(no_firefox.unwrap_err().contains("PLUMB_FIREFOX"));
+        let no_driver = LaunchOptions::from_vars(vars(&[]), nothing_on_path);
+        assert!(no_driver.unwrap_err().contains("PLUMB_CHROMEDRIVER"));
+        let unknown =
+            LaunchOptions::from_vars(vars(&[("PLUMB_BROWSER", "netscape")]), nothing_on_path);
+        assert!(unknown.unwrap_err().contains("netscape"));
+    }
+
+    #[test]
+    fn a_firefox_without_geckodriver_cannot_serve_classic_clients() {
+        let err = LaunchOptions::firefox("/ff").driver().unwrap_err();
+        assert!(err.to_string().contains("PLUMB_GECKODRIVER"), "{err}");
+    }
+
+    #[test]
+    fn browser_names_read_back() {
+        for kind in BrowserKind::ALL {
+            assert_eq!(BrowserKind::from_name(kind.name()), Some(kind));
+        }
+        assert_eq!(
+            BrowserKind::from_name("chromium"),
+            Some(BrowserKind::Chrome)
+        );
+        assert_eq!(BrowserKind::from_name("safari"), None);
+    }
+
+    #[test]
+    fn either_browsers_pid_is_guarded() {
+        let mut chrome =
+            BrowserGuard::from_session(&json!({"capabilities": {"goog:processID": 7}}));
+        let mut firefox =
+            BrowserGuard::from_session(&json!({"capabilities": {"moz:processID": 8}}));
+        assert_eq!((chrome.pid, firefox.pid), (Some(7), Some(8)));
+        chrome.disarm();
+        firefox.disarm();
+    }
+
+    #[test]
+    fn only_driven_browsers_are_killed() {
+        assert!(is_driven_browser("/opt/chrome\0--test-type=webdriver"));
+        assert!(is_driven_browser("/opt/firefox/firefox\0-marionette"));
+        assert!(is_driven_browser(
+            "/opt/firefox/firefox\0--remote-debugging-port=0"
+        ));
+        assert!(!is_driven_browser("/usr/bin/firefox\0https://example.com"));
+        assert!(!is_driven_browser("/bin/sleep\0forever"));
+    }
+
+    #[test]
+    fn plumb_settings_join_the_callers_chrome_options() {
+        let mut caps = json!({"alwaysMatch": {"goog:chromeOptions": {"args": ["--lang=fr"]}}});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps,
+            json!({"alwaysMatch": {"goog:chromeOptions": {
+                "args": ["--lang=fr", "--headless=new", "--no-sandbox"],
+                "binary": "/opt/chrome"
+            }}})
+        );
+    }
+
+    #[test]
+    fn chrome_options_in_first_match_are_extended_there_not_duplicated() {
+        let mut caps = json!({"firstMatch": [
+            {"goog:chromeOptions": {"binary": "/mine"}},
+            {"browserName": "chrome"}
+        ]});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps["alwaysMatch"].get("goog:chromeOptions"),
+            None,
+            "{caps}"
+        );
+        assert_eq!(
+            caps["firstMatch"][0]["goog:chromeOptions"],
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]}),
+            "Plumb's configured Chrome wins over a client's binary"
+        );
+        assert_eq!(
+            caps["firstMatch"][1]["goog:chromeOptions"],
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]})
+        );
+    }
+
+    #[test]
+    fn capabilities_that_are_not_an_object_are_replaced() {
+        let mut caps = json!("nonsense");
+        options().apply(&mut caps);
+        assert!(caps["alwaysMatch"]["goog:chromeOptions"]["args"].is_array());
+    }
+
+    #[test]
+    fn remote_values_become_plain_json() {
+        let remote = json!({
+            "type": "object",
+            "value": [
+                ["type", {"type": "string", "value": "busy"}],
+                ["reasons", {"type": "array", "value": [
+                    {"type": "string", "value": "fetch"},
+                    {"type": "number", "value": 2},
+                    {"type": "boolean", "value": true},
+                    {"type": "null"},
+                    {"type": "undefined"},
+                ]}],
+            ]
+        });
+        assert_eq!(
+            remote_value_to_json(&remote),
+            json!({"type": "busy", "reasons": ["fetch", 2, true, null, null]})
+        );
+    }
+
+    #[test]
+    fn special_numbers_and_unserialisable_values_become_null() {
+        for remote in [
+            json!({"type": "number", "value": "NaN"}),
+            json!({"type": "number", "value": "-0"}),
+            json!({"type": "function"}),
+            json!({"type": "node", "sharedId": "x"}),
+        ] {
+            let plain = remote_value_to_json(&remote);
+            assert!(
+                plain.is_null() || plain == json!(0),
+                "{remote} gave {plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn undefined_object_fields_are_left_out() {
+        let remote = json!({"type": "object", "value": [
+            ["kept", {"type": "number", "value": 1}],
+            ["gone", {"type": "undefined"}],
+        ]});
+        assert_eq!(remote_value_to_json(&remote), json!({"kept": 1}));
+    }
+
+    #[test]
+    fn a_map_with_string_keys_becomes_an_object() {
+        let remote = json!({"type": "map", "value": [["a", {"type": "number", "value": 1}]]});
+        assert_eq!(remote_value_to_json(&remote), json!({"a": 1}));
+    }
+}

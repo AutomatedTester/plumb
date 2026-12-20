@@ -1,4 +1,4 @@
-//! The Chromium session against a real headless Chrome.
+//! The browser session against a real headless browser (Chrome or Firefox).
 //!
 //! These need a browser; see `support::launch`.
 
@@ -159,15 +159,15 @@ async fn capture_frame_returns_a_png() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn dropping_the_session_without_closing_still_stops_chrome() {
+async fn dropping_the_session_without_closing_still_stops_the_browser() {
     let Some(browser) = launch().await else {
         return;
     };
     let pid = browser
         .browser_pid()
-        .expect("chromedriver reports Chrome's pid");
+        .expect("the session reports the browser's pid");
     drop(browser);
-    // Chrome exits asynchronously; bound the wait rather than sleep.
+    // The browser exits asynchronously; bound the wait rather than sleep.
     within(async {
         while is_running(pid) {
             tokio::task::yield_now().await;
