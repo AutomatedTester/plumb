@@ -107,12 +107,19 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      - name: Install Chrome and a matching chromedriver
+      # The runner's own Google Chrome and its matching chromedriver. The
+      # Chromium build setup-chrome installs on macOS cannot start its
+      # sandboxed helpers (their Mach port lookups are denied), so every
+      # page hangs.
+      - name: Use the runner's Google Chrome and chromedriver
         id: chrome
-        uses: browser-actions/setup-chrome@v1
-        with:
-          chrome-version: stable
-          install-chromedriver: true
+        run: |
+          chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          driver="$CHROMEWEBDRIVER/chromedriver"
+          "$chrome" --version
+          "$driver" --version
+          echo "chrome-path=$chrome" >> "$GITHUB_OUTPUT"
+          echo "chromedriver-path=$driver" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
