@@ -29,19 +29,22 @@ export interface Recorded {
 /** The last frame of the session's run, and the tree recorded after it. */
 export async function evidenceOf(session: Recorded): Promise<Evidence | undefined> {
   if (session.run === undefined) return undefined;
-  const evidence: Evidence = { run: session.run };
-  let from: number | undefined = 0;
-  for (; from !== undefined; ) {
-    const page = await session.timeline({ streams: ["frame", "tree"], from_seq: from });
-    for (const event of page.events) {
-      if (event.stream === "frame") {
-        evidence.frame = event.seq;
-        delete evidence.tree;
-      } else if (event.stream === "tree" && evidence.frame !== undefined) evidence.tree ??= event.seq;
-    }
-    from = page.next_seq;
+  return readFrom(session, { run: session.run }, 0);
+}
+
+/** Reads the run a page at a time from `from`, keeping the last frame and
+ * the first tree after it. A bounded read: it ends with the run's events,
+ * or if the daemon's next page would not move forward. */
+async function readFrom(session: Recorded, evidence: Evidence, from: number): Promise<Evidence> {
+  const page = await session.timeline({ streams: ["frame", "tree"], from_seq: from });
+  for (const event of page.events) {
+    if (event.stream === "frame") {
+      evidence.frame = event.seq;
+      delete evidence.tree;
+    } else if (event.stream === "tree" && evidence.frame !== undefined) evidence.tree ??= event.seq;
   }
-  return evidence;
+  const next = page.next_seq;
+  return next !== undefined && next > from ? readFrom(session, evidence, next) : evidence;
 }
 
 /** One line for the test report. `dir` is the kept daemon's directory. */
@@ -49,7 +52,9 @@ export function evidenceNote(evidence: Evidence, dir?: string): string {
   const { run, frame, tree } = evidence;
   if (frame === undefined) return `evidence: run ${run} (no frame recorded); set PLUMB_E2E_KEEP to keep its timeline`;
   const events = `frame event ${frame}${tree === undefined ? "" : `, tree event ${tree}`}`;
-  const link = `#run=${run}&event=${frame}`;
+  // The live view shows the latest frame at or before an event, so the
+  // tree's event shows both.
+  const link = `#run=${run}&event=${tree ?? frame}`;
   return dir === undefined
     ? `evidence: run ${run}, ${events}; set PLUMB_E2E_KEEP to keep its timeline, then open ${link}`
     : `evidence: run ${run}, ${events}; open it with \`plumb view\` in ${dir} at ${link}`;
