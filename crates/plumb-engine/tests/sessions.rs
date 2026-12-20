@@ -418,3 +418,40 @@ async fn a_session_records_the_test_it_checks_on_its_run() {
     );
     assert_eq!(c.run(unnamed["run"].as_str().unwrap()).test, None);
 }
+
+#[tokio::test]
+async fn a_session_records_the_inputs_its_test_ran_on() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let timelines = dir.path().join("timelines");
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let engine = Wired::new(Driver::new(dir.path()), &timelines)
+        .unwrap()
+        .with_browser(Some(options))
+        .with_dep_hash(Some(plumb_timeline::Hash(hash.clone())))
+        .unwrap();
+    let daemon = Daemon::new(engine);
+    let new = daemon
+        .call(Method::SessionNew, json!({"test": "@x/a::t"}))
+        .await
+        .unwrap();
+    daemon
+        .call(Method::SessionEnd, json!({"session": new["session"]}))
+        .await
+        .unwrap();
+    let run = plumb_timeline::Store::open(&timelines)
+        .unwrap()
+        .run_info(new["run"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(run.dep_hash, Some(hash));
+}
+
+#[test]
+fn a_dependency_hash_that_is_not_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")).unwrap();
+    let Err(e) = engine.with_dep_hash(Some(plumb_timeline::Hash("nope".into()))) else {
+        panic!("an engine took \"nope\" for a dependency hash");
+    };
+    assert!(e.to_string().contains("nope"), "{e}");
+}
