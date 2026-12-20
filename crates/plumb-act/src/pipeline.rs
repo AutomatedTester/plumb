@@ -4,7 +4,7 @@
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
-        NextCall, Node, Outcome, ProbeCommand,
+        NextCall, Node, Outcome, ProbeCommand, TreeDiff, TreeOp,
     },
     timeline::Stream,
 };
@@ -121,17 +121,17 @@ pub(crate) async fn perform(
     )?;
     let cause = action.to_string();
 
-    match params.intent {
+    let navigated = match params.intent {
         Intent::Tap | Intent::Choose => press(actor, &cause).await?,
         Intent::Type => {
-            press(actor, &cause).await?;
+            let pressed_to_new_page = press(actor, &cause).await?;
             let keys = replace_keys(params.text.as_deref().unwrap_or_default());
             let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
             actor
                 .browser
                 .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
                 .await?;
-            settle_and_log(actor, presses, &cause).await?;
+            settle_and_log(actor, presses, &cause).await? || pressed_to_new_page
         }
         Intent::Hover => {
             // The probe marks no pointer move, and the browser sends none
@@ -139,15 +139,25 @@ pub(crate) async fn perform(
             let mark =
                 serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
             actor.browser.probe_call(mark).await?;
-            settle_and_log(actor, 1, &cause).await?;
+            settle_and_log(actor, 1, &cause).await?
         }
         // Scroll already settled after each wheel turn.
-        Intent::Scroll => {}
-    }
+        Intent::Scroll => false,
+    };
 
     let (to_version, after) = actor.tree.snapshot().await?;
     let (from_version, before) = first.expect("the loop takes at least one snapshot");
-    let diff = diff(from_version, &before, to_version, &after);
+    let diff = if navigated {
+        // A new page: its probe numbered its nodes afresh, so ids shared
+        // with the last page mean nothing. The whole new tree, alone.
+        TreeDiff {
+            from_version,
+            to_version,
+            ops: vec![TreeOp::Root { node: after }],
+        }
+    } else {
+        diff(from_version, &before, to_version, &after)
+    };
     actor
         .timeline
         .append(Stream::Tree, Some(&cause), json!({ "diff": diff }))?;
@@ -159,7 +169,7 @@ pub(crate) async fn perform(
     })
 }
 
-async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
+async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<bool> {
     actor
         .browser
         .perform_input(pointer(vec![
@@ -212,7 +222,9 @@ fn webdriver_key(c: char) -> String {
     }
 }
 
-async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<()> {
+/// Settles after `inputs` marks and records the logs; says whether a new
+/// page loaded on the way.
+async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<bool> {
     let settled = settle(
         actor.browser,
         SettleFrom::Input { inputs },
@@ -226,7 +238,7 @@ async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActRes
             json!({"level": level, "text": text}),
         )?;
     }
-    Ok(())
+    Ok(settled.navigated)
 }
 
 /// One BiDi `input.performActions` payload for the mouse.
@@ -540,6 +552,40 @@ mod tests {
         assert_eq!(moves(&p), [(140.0, 115.0)]);
         assert_eq!((r.diff.from_version, r.diff.to_version), (1, 2));
         assert!(matches!(&r.diff.ops[..], [TreeOp::Change { id, .. }] if id == "b1"));
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_navigates_replies_with_the_new_root() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let mut receipt = node("p2", "document", "Receipt", (0.0, 0.0, 800.0, 600.0));
+        receipt.children = vec![node("h1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))];
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| s.rerender(next_page));
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_loads_a_page_with_the_same_root_id_replies_with_the_new_root() {
+        // The web probe names every page's root n0 and numbers nodes from
+        // scratch, so ids say nothing across a navigation: the load does.
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let receipt = page(vec![node("b1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))]);
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| {
+            s.rerender(next_page);
+            s.navigates = true;
+        });
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
     }
 
     #[tokio::test]

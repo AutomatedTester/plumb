@@ -110,6 +110,9 @@ pub struct PageState {
     pub after_mark: Option<Vec<String>>,
     /// Every probe call, in order.
     pub probe_calls: Vec<Value>,
+    /// Set by a reaction: the input loads a new page, so after its mark the
+    /// old probe reports leaving and the new one its load.
+    pub navigates: bool,
     pub snapshots: usize,
 }
 
@@ -141,6 +144,7 @@ impl FakePage {
                 stuck: None,
                 after_mark: None,
                 probe_calls: vec![],
+                navigates: false,
                 snapshots: 0,
             }),
         }
@@ -270,6 +274,16 @@ impl BrowserSession for FakePage {
             s.messages.push_back(ProbeMessage::Busy {
                 reasons: vec!["input".into()],
             });
+            if std::mem::take(&mut s.navigates) {
+                s.messages.extend([
+                    ProbeMessage::Busy {
+                        reasons: vec!["navigation".into()],
+                    },
+                    ProbeMessage::Busy {
+                        reasons: vec!["load".into()],
+                    },
+                ]);
+            }
             match s.stuck.clone() {
                 Some(reasons) if i + 1 == marks => {
                     s.messages.push_back(ProbeMessage::Busy { reasons })

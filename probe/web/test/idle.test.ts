@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { IdleTracker, installIdle, type IdleMessage } from "../src/idle.ts";
+import { IdleTracker, installIdle, registerIdleHandlers, type IdleMessage } from "../src/idle.ts";
 
 /** Lets queued microtasks (the tracker's re-check) run. */
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -78,7 +78,7 @@ test("declared periodic work is ignored, one-off registered work is not", async 
 
 /** Just enough of a window for the instrumentation. */
 function fakeWindow() {
-  const listeners = new Map<string, Array<() => void>>();
+  const listeners = new Map<string, Array<(e?: unknown) => void>>();
   const timers = new Map<number, () => void>();
   const frames = new Map<number, () => void>();
   let nextId = 1;
@@ -90,7 +90,7 @@ function fakeWindow() {
     clearTimeout: (id: number) => void;
     requestAnimationFrame: (cb: () => void) => number;
     cancelAnimationFrame: (id: number) => void;
-    addEventListener: (type: string, cb: () => void) => void;
+    addEventListener: (type: string, cb: (e?: unknown) => void) => void;
     document: { getAnimations: () => Array<{ playState: string; effect: unknown }> };
   } = {
     fetch: (_input: unknown, _init?: unknown) =>
@@ -113,14 +113,14 @@ function fakeWindow() {
     cancelAnimationFrame: (id: number) => {
       frames.delete(id);
     },
-    addEventListener: (type: string, cb: () => void) => {
+    addEventListener: (type: string, cb: (e?: unknown) => void) => {
       listeners.set(type, [...(listeners.get(type) ?? []), cb]);
     },
     document: { getAnimations: () => [] as Array<{ playState: string; effect: unknown }> },
   };
   return {
     win,
-    fire: (type: string) => (listeners.get(type) ?? []).forEach((cb) => cb()),
+    fire: (type: string, event?: unknown) => (listeners.get(type) ?? []).forEach((cb) => cb(event)),
     runTimer: (id: number) => {
       const cb = timers.get(id);
       timers.delete(id);
@@ -329,6 +329,41 @@ test("a page that has already loaded still sends its load mark, then idle", asyn
   const { t, sent } = tracker();
   installIdle(w.win as never, t);
   assert.deepEqual(sent, [{ type: "busy", reasons: ["load"] }]);
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("an input inside a frame is forwarded to the top-level probe as a mark", async () => {
+  const top = installed();
+  const posted: unknown[] = [];
+  const frame = fakeWindow();
+  frame.win["top"] = { postMessage: (data: unknown, origin: string) => posted.push([data, origin]) };
+  const { t: frameTracker, sent: frameSent } = tracker();
+  installIdle(frame.win as never, frameTracker);
+
+  frame.fire("pointerdown");
+  frame.fire("pointermove");
+  assert.deepEqual(posted, [[{ plumbInput: true }, "*"]]);
+  assert.deepEqual(frameSent, []);
+
+  let stopped = false;
+  const before = top.sent.length;
+  top.fire("message", { data: { plumbInput: true }, stopImmediatePropagation: () => (stopped = true) });
+  assert.deepEqual(top.sent.slice(before), [{ type: "busy", reasons: ["input"] }]);
+  assert.ok(stopped, "the page's own message listeners do not see the mark");
+
+  // Other messages are the page's own.
+  top.fire("message", { data: { plumbInput: "yes" }, stopImmediatePropagation: () => assert.fail() });
+  top.fire("message", { data: "hello", stopImmediatePropagation: () => assert.fail() });
+  assert.equal(top.sent.length, before + 1);
+});
+
+test("the mark command marks an input the page may not have seen, and replies null", async () => {
+  const { t, sent } = tracker();
+  const probe = { handlers: {} as Record<string, (c: unknown) => unknown> };
+  registerIdleHandlers(probe, t);
+  assert.equal(probe.handlers["mark"]!({ type: "mark" }), null);
+  assert.deepEqual(sent, [{ type: "busy", reasons: ["input"] }]);
   await tick();
   assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
 });
