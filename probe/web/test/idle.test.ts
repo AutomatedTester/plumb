@@ -482,6 +482,17 @@ test("a frame's load and navigation end when its iframe element has loaded", asy
   assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
 });
 
+test("a frame that left its page for one the probe never reaches holds nothing of the old page", async () => {
+  // Leaving the page reports what the old page still had pending; an error
+  // page or a PDF never reports again.
+  const top = installed();
+  const source = { closed: false };
+  top.fire("message", { data: { plumbFrame: ["timer 1000ms", "navigation"] }, source });
+  top.fire("load", { target: { contentWindow: source } });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
 test("a frame leaving its page reports navigation at once", async () => {
   const frame = installedFrame();
   await tick();
