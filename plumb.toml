@@ -13,8 +13,10 @@ env = ["PLUMB_BIN"]
 
 # The e2e suite drives the live view through the plumb binary: its mock
 # server, and a real daemon that opens Chrome or Firefox (PLUMB_BROWSER) over
-# BiDi.
+# BiDi. Its simulated daemon, and the live view server it records tapes
+# against, read testdata/timelines.
 [build.targets."npm:@plumb/e2e"]
+inputs = ["testdata"]
 deps = ["cargo:plumb", "npm:@plumb/liveview"]
 world = true
 env = [
