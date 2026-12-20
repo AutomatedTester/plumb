@@ -1,938 +1,2130 @@
 // Generated from probe/web/src/tree.ts by `npm run bundle -w probe/web`. Do not edit.
-// The semantic tree builder (workstream W4). Runs in the page; must stay a
-// single module with no imports so it can be injected as one script.
-//
-// The tree holds what a user can perceive and do: elements with a role
-// (explicit or implied by HTML), and text that no named element absorbs.
-// Generic containers are flattened away. Names follow the accessible name
-// computation (aria-labelledby, aria-label, native labels, content, title,
-// placeholder). States and actions use the vocabulary documented in
-// crates/plumb-semantic: a node that is rendered but cannot really be seen
-// (zero size, fully transparent, or covered at its centre) is "hidden";
-// what is not rendered at all, or is aria-hidden, is left out.
-
-                         
-            
-            
-                
-                 
- 
-
-/** One node of the semantic tree; mirrors Node in spec/protocol.schema.json. */
-                           
-             
-               
-               
-                 
-                   
-                    
-                 
-                 
-                       
- 
-
-                             
-                
-                
-                 
-                    
-                     
-                  
- 
-
-                    
-                                                                
-                                
-                                                     
-
-                           
-                       
-                     
-                
- 
-
-                                                                 
-
-                            
-                                                  
-                                               
-               
- 
-
-
-const STATE_ORDER = [
-  "hidden",
-  "disabled",
-  "focusable",
-  "focused",
-  "checked",
-  "selected",
-  "expanded",
-  "modal",
-  "readonly",
-  "required",
-  "invalid",
-];
-
-/** Roles named by their content; their text is absorbed into the name. */
-const NAME_FROM_CONTENT = new Set([
-  "button",
-  "cell",
-  "checkbox",
-  "columnheader",
-  "gridcell",
-  "heading",
-  "link",
-  "menuitem",
-  "menuitemcheckbox",
-  "menuitemradio",
-  "option",
-  "radio",
-  "row",
-  "rowheader",
-  "switch",
-  "tab",
-  "tooltip",
-  "treeitem",
-]);
-
-/** Roles whose children are not part of the tree. */
-const LEAF = new Set(["textbox", "searchbox", "spinbutton", "slider", "progressbar", "meter", "combobox", "img", "separator"]);
-
-const PRESS = new Set([
-  "button",
-  "link",
-  "checkbox",
-  "radio",
-  "switch",
-  "option",
-  "menuitem",
-  "menuitemcheckbox",
-  "menuitemradio",
-  "tab",
-  "treeitem",
-]);
-const TYPE = new Set(["textbox", "searchbox", "spinbutton"]);
-
-const GENERIC = "generic";
-
-function collapse(s        )         {
-  return s.replace(/\s+/g, " ").trim();
-}
-
-function isElement(n      )               {
-  return n.nodeType === 1;
-}
-
-function isText(n      )            {
-  return n.nodeType === 3;
-}
-
-function tag(el         )         {
-  return el.localName;
-}
-
-/**
- * Children in the flat tree: shadow roots replace light children, slots show
- * what is assigned, and a closed <details> shows only its summary.
- */
-function flatChildren(n      )         {
-  if (isElement(n) && n.shadowRoot) return [...n.shadowRoot.childNodes];
-  if (isElement(n) && tag(n) === "details" && !(n                      ).open) {
-    const summary = [...n.children].find((c) => tag(c) === "summary");
-    return summary ? [summary] : [];
-  }
-  if (isElement(n) && tag(n) === "slot") {
-    const assigned = (n                   ).assignedNodes();
-    return assigned.length ? assigned : [...n.childNodes];
-  }
-  return [...n.childNodes];
-}
-
-/** The parent in the flat tree. */
-function flatParent(n      )              {
-  const slot = (n                  ).assignedSlot;
-  if (slot) return slot;
-  const p = n.parentNode;
-  if (p && p.nodeType === 11) return (p              ).host;
-  return p;
-}
-
-function contains(outer      , inner             )          {
-  for (let n = inner; n; n = flatParent(n)) if (n === outer) return true;
-  return false;
-}
-
-function hasName(el         )          {
-  return !!(el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")?.trim());
-}
-
-function inputRole(el                  )         {
-  switch (el.type) {
-    case "button":
-    case "submit":
-    case "reset":
-    case "image":
-      return "button";
-    case "checkbox":
-      return "checkbox";
-    case "radio":
-      return "radio";
-    case "range":
-      return "slider";
-    case "number":
-      return "spinbutton";
-    case "search":
-      return "searchbox";
-    case "hidden":
-      return GENERIC;
-    case "file":
-      return "button";
-    default:
-      return el.hasAttribute("list") ? "combobox" : "textbox";
-  }
-}
-
-function implicitRole(el         )         {
-  switch (tag(el)) {
-    case "a":
-    case "area":
-      return el.hasAttribute("href") ? "link" : GENERIC;
-    case "button":
-      return "button";
-    case "input":
-      return inputRole(el                    );
-    case "select": {
-      const s = el                     ;
-      return s.multiple || s.size > 1 ? "listbox" : "combobox";
-    }
-    case "option":
-      return "option";
-    case "textarea":
-      return "textbox";
-    case "h1":
-    case "h2":
-    case "h3":
-    case "h4":
-    case "h5":
-    case "h6":
-      return "heading";
-    case "ul":
-    case "ol":
-    case "menu":
-      return "list";
-    case "li":
-      return "listitem";
-    case "nav":
-      return "navigation";
-    case "main":
-      return "main";
-    case "aside":
-      return "complementary";
-    case "header":
-      return el.parentElement?.closest("article, aside, main, nav, section") ? GENERIC : "banner";
-    case "footer":
-      return el.parentElement?.closest("article, aside, main, nav, section") ? GENERIC : "contentinfo";
-    case "section":
-      return hasName(el) ? "region" : GENERIC;
-    case "form":
-      return hasName(el) ? "form" : GENERIC;
-    case "article":
-      return "article";
-    case "dialog":
-      return "dialog";
-    case "img":
-      return el.getAttribute("alt") === "" ? GENERIC : "img";
-    case "table":
-      return "table";
-    case "tr":
-      return "row";
-    case "td":
-      return "cell";
-    case "th":
-      return el.getAttribute("scope") === "row" ? "rowheader" : "columnheader";
-    case "p":
-      return "paragraph";
-    case "fieldset":
-    case "details":
-      return "group";
-    case "summary":
-      return el.parentElement && tag(el.parentElement) === "details" ? "button" : GENERIC;
-    case "progress":
-      return "progressbar";
-    case "meter":
-      return "meter";
-    case "hr":
-      return "separator";
-    case "output":
-      return "status";
-    case "figure":
-      return "figure";
-  }
-  if (isEditableRoot(el)) return "textbox";
-  return GENERIC;
-}
-
-function isEditableRoot(el         )          {
-  const h = el               ;
-  return h.isContentEditable === true && !(h.parentElement?.isContentEditable ?? false);
-}
-
-function roleOf(el         )         {
-  const explicit = el.getAttribute("role")?.trim().split(/\s+/)[0];
-  if (explicit) return explicit === "none" || explicit === "presentation" ? GENERIC : explicit;
-  return implicitRole(el);
-}
-
-function rootOf(el      )                        {
-  return el.getRootNode()                         ;
-}
-
-/** Whether an element and its subtree are left out: not rendered, or aria-hidden. */
-function excluded(el         )          {
-  if (el.getAttribute("aria-hidden") === "true") return true;
-  const style = getComputedStyle(el);
-  return style.display === "none" || style.contentVisibility === "hidden";
-}
-
-/** What a control shows as its value; passwords are masked as browsers do. */
-function controlValue(el                                        )         {
-  return el.type === "password" ? "•".repeat(el.value.length) : el.value;
-}
-
-/** The text an element contributes to a name computed from content, leaving out `skip`. */
-function contentText(n      , top         , skip       )         {
-  if (n === skip) return "";
-  if (isText(n)) return n.data;
-  if (!isElement(n)) return "";
-  if (!top) {
-    if (excluded(n)) return "";
-    if (getComputedStyle(n).visibility !== "visible") return "";
-    const label = n.getAttribute("aria-label")?.trim();
-    if (label) return label;
-    const t = tag(n);
-    if (t === "img") return n.getAttribute("alt") ?? "";
-    if (t === "input" || t === "textarea") return controlValue(n                    );
-    if (t === "select") return (n                     ).selectedOptions[0]?.text ?? "";
-  }
-  const inner = flatChildren(n)
-    .map((c) => contentText(c, false, skip))
-    .join("");
-  const display = getComputedStyle(n).display;
-  return display.startsWith("inline") || top ? inner : ` ${inner} `;
-}
-
-function labelledBy(el         )                     {
-  const ids = el.getAttribute("aria-labelledby")?.trim();
-  if (!ids) return undefined;
-  const root = rootOf(el);
-  const parts = ids
-    .split(/\s+/)
-    .map((id) => root.getElementById(id))
-    .filter((e)                   => e !== null)
-    .map((e) => collapse(e.getAttribute("aria-label")?.trim() || contentText(e, true)));
-  const name = collapse(parts.join(" "));
-  return name || undefined;
-}
-
-function nativeName(el         )                     {
-  const t = tag(el);
-  if (t === "input") {
-    const i = el                    ;
-    if (i.type === "submit") return i.value || "Submit";
-    if (i.type === "reset") return i.value || "Reset";
-    if (i.type === "button") return i.value || undefined;
-    if (i.type === "image") return i.alt || undefined;
-  }
-  if (t === "input" || t === "select" || t === "textarea") {
-    const labels = [...((el                    ).labels ?? [])];
-    const name = collapse(labels.map((l) => contentText(l, true, el)).join(" "));
-    if (name) return name;
-  }
-  if (t === "img") return el.getAttribute("alt") || undefined;
-  const firstChild = (selector        ) =>
-    [...el.children].find((c) => c.matches(selector))                       ;
-  if (t === "fieldset") {
-    const legend = firstChild("legend");
-    return legend ? collapse(contentText(legend, true)) || undefined : undefined;
-  }
-  if (t === "table") {
-    const caption = firstChild("caption");
-    return caption ? collapse(contentText(caption, true)) || undefined : undefined;
-  }
-  if (t === "figure") {
-    const cap = firstChild("figcaption");
-    return cap ? collapse(contentText(cap, true)) || undefined : undefined;
-  }
-  return undefined;
-}
-
-function nameOf(el         , role        )         {
-  const byRef = labelledBy(el);
-  if (byRef) return byRef;
-  const label = el.getAttribute("aria-label")?.trim();
-  if (label) return collapse(label);
-  const native = nativeName(el);
-  if (native) return collapse(native);
-  if (NAME_FROM_CONTENT.has(role)) {
-    const fromContent = collapse(contentText(el, true));
-    if (fromContent) return fromContent;
-  }
-  const title = el.getAttribute("title")?.trim();
-  if (title) return collapse(title);
-  const placeholder = el.getAttribute("placeholder")?.trim();
-  if (placeholder) return collapse(placeholder);
-  return "";
-}
-
-function valueOf(el         , role        )                     {
-  const t = tag(el);
-  if (role === "combobox" && t === "select") {
-    return collapse((el                     ).selectedOptions[0]?.text ?? "");
-  }
-  if (t === "input" || t === "textarea") {
-    if (["textbox", "searchbox", "spinbutton", "slider", "combobox"].includes(role)) {
-      return controlValue(el                    );
-    }
-    return undefined;
-  }
-  if (t === "progress") return String((el                       ).value);
-  if (t === "meter") return String((el                    ).value);
-  if (role === "textbox" && isEditableRoot(el)) return collapse((el               ).innerText);
-  const text = el.getAttribute("aria-valuetext") ?? el.getAttribute("aria-valuenow");
-  return text ?? undefined;
-}
-
-function deepActive(doc          )                 {
-  let a = doc.activeElement;
-  while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
-  return a;
-}
-
-function aria(el         , attr        )          {
-  return el.getAttribute(attr) === "true";
-}
-
-function statesOf(el         , role        , hidden         , focused                )           {
-  const s = new Set        ();
-  if (hidden) s.add("hidden");
-  const disabled = el.matches(":disabled") || aria(el, "aria-disabled");
-  const inert = el.closest("[inert]") !== null;
-  if (disabled) s.add("disabled");
-  const h = el               ;
-  if (!disabled && !inert && (h.tabIndex >= 0 || el.hasAttribute("tabindex") || isEditableRoot(el))) {
-    s.add("focusable");
-  }
-  if (el === focused) s.add("focused");
-  const t = tag(el);
-  if (t === "input" && ["checkbox", "radio"].includes((el                    ).type)) {
-    if ((el                    ).checked) s.add("checked");
-  } else if (aria(el, "aria-checked")) s.add("checked");
-  if (t === "option" ? (el                     ).selected : aria(el, "aria-selected")) s.add("selected");
-  const details = el.parentElement;
-  if (
-    aria(el, "aria-expanded") ||
-    (t === "summary" && details && tag(details) === "details" && (details                      ).open)
-  ) {
-    s.add("expanded");
-  }
-  if ((role === "dialog" || role === "alertdialog") && (el.matches(":modal") || aria(el, "aria-modal"))) {
-    s.add("modal");
-  }
-  if (((t === "input" || t === "textarea") && (el                    ).readOnly) || aria(el, "aria-readonly")) {
-    s.add("readonly");
-  }
-  if ((el                    ).required === true || aria(el, "aria-required")) s.add("required");
-  if (aria(el, "aria-invalid") || matchesSafe(el, ":user-invalid")) s.add("invalid");
-  return STATE_ORDER.filter((x) => s.has(x));
-}
-
-function matchesSafe(el         , selector        )          {
-  try {
-    return el.matches(selector);
-  } catch {
-    return false;
-  }
-}
-
-function actionsOf(el         , role        )           {
-  if (role === "combobox") return tag(el) === "select" ? ["press"] : ["type"];
-  if (PRESS.has(role)) return ["press"];
-  if (TYPE.has(role)) return ["type"];
-  return [];
-}
-
-/** Where in a box the visibility check hit-tests: centre first, then inset corners. */
-const SAMPLES                     = [
-  [0.5, 0.5],
-  [0.25, 0.25],
-  [0.75, 0.25],
-  [0.25, 0.75],
-  [0.75, 0.75],
-];
-
-function union(boxes           )          {
-  const left = Math.min(...boxes.map((b) => b.left));
-  const top = Math.min(...boxes.map((b) => b.top));
-  const right = Math.max(...boxes.map((b) => b.right));
-  const bottom = Math.max(...boxes.map((b) => b.bottom));
-  return new DOMRect(left, top, right - left, bottom - top);
-}
-
-function boundsOf(r         )         {
-  return { x: r.x, y: r.y, width: r.width, height: r.height };
-}
-
-/** The deepest element at a point, looking into open shadow roots. */
-function deepElementFromPoint(doc          , x        , y        )                 {
-  let e = doc.elementFromPoint(x, y);
-  while (e?.shadowRoot) {
-    const inner = e.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === e) break;
-    e = inner;
-  }
-  return e;
-}
-
-class Builder {
-          ids                       ;
-          next               ;
-          doc          ;
-          focused                ;
-          opacity = new Map                  ();
-  emitted = new Map              ();
-  shadowRoots               = [];
-
-  constructor(doc          , ids                       , next               ) {
-    this.doc = doc;
-    this.ids = ids;
-    this.next = next;
-    this.focused = deepActive(doc);
-  }
-
-          id(n      )         {
-    let id = this.ids.get(n);
-    if (!id) {
-      id = `n${this.next.n++}`;
-      this.ids.set(n, id);
-    }
-    return id;
-  }
-
-  build()           {
-    const win = this.doc.defaultView ;
-    const root           = {
-      id: "n0",
-      role: "document",
-      name: collapse(this.doc.title),
-      states: [],
-      actions: [],
-      bounds: { x: 0, y: 0, width: win.innerWidth, height: win.innerHeight },
-      owner: "page",
-      children: [],
-    };
-    this.ids.set(this.doc, "n0");
-    this.emitted.set(this.doc, "n0");
-    if (this.doc.documentElement) this.visit(this.doc.documentElement, root.children, false);
-    return root;
-  }
-
-  /** Whether the element or a flat-tree ancestor is fully transparent. */
-          transparent(el                )          {
-    if (!el) return false;
-    const cached = this.opacity.get(el);
-    if (cached !== undefined) return cached;
-    const parent = flatParent(el);
-    const t =
-      parseFloat(getComputedStyle(el).opacity) === 0 || (parent !== null && isElement(parent) && this.transparent(parent));
-    this.opacity.set(el, t);
-    return t;
-  }
-
-  /**
-   * Rendered but not really visible: zero size, transparent, inert, placed
-   * off the page, clipped away by an overflow container, or covered at every
-   * sample point. `boxes` are the element's client rects (several when
-   * inline content wraps); `self` is what a hit-test must land in.
-   */
-          hiddenAt(el         , boxes           , self        )          {
-    const sized = boxes.filter((b) => b.width > 0 && b.height > 0);
-    if (sized.length === 0) return true;
-    if (this.transparent(el)) return true;
-    if (el.closest("[inert]")) return true;
-    const win = this.doc.defaultView ;
-    const r = union(sized);
-    if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
-    if (this.clipped(el, r)) return true;
-    if (getComputedStyle(el).pointerEvents === "none") return false;
-    let inView = false;
-    for (const b of sized) {
-      for (const [fx, fy] of SAMPLES) {
-        const x = b.x + b.width * fx;
-        const y = b.y + b.height * fy;
-        if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) continue;
-        inView = true;
-        const hit = deepElementFromPoint(this.doc, x, y);
-        if (self.some((s) => contains(s, hit))) return false;
-      }
-    }
-    // Out of the viewport entirely: scrolling can bring it into view.
-    return inView;
-  }
-
-  /** Whether an overflow-clipping ancestor cuts the box away entirely. */
-          clipped(el         , r         )          {
-    const scroller = this.doc.scrollingElement;
-    for (let p = flatParent(el); p && isElement(p); p = flatParent(p)) {
-      if (p === scroller || p === this.doc.body) continue;
-      const st = getComputedStyle(p);
-      if (st.overflowX === "visible" && st.overflowY === "visible") continue;
-      const c = p.getBoundingClientRect();
-      const outX = st.overflowX !== "visible" && (r.right <= c.left || r.left >= c.right);
-      const outY = st.overflowY !== "visible" && (r.bottom <= c.top || r.top >= c.bottom);
-      if (outX || outY) return true;
-    }
-    return false;
-  }
-
-          visit(n      , out            , absorbText         )       {
-    if (isText(n)) {
-      if (!absorbText) this.text(n, out);
-      return;
-    }
-    if (!isElement(n)) return;
-    if (excluded(n)) return;
-    const style = getComputedStyle(n);
-    if (n.shadowRoot) this.shadowRoots.push(n.shadowRoot);
-    const role = roleOf(n);
-    const contents = style.display === "contents";
-    const rendered = contents || n.checkVisibility({ visibilityProperty: true });
-    if (role === GENERIC || !rendered) {
-      for (const c of flatChildren(n)) this.visit(c, out, absorbText);
-      return;
-    }
-    // display: contents has no box of its own; use the box of what it holds.
-    let boxes           ;
-    if (contents) {
-      const range = this.doc.createRange();
-      range.selectNodeContents(n);
-      boxes = [...range.getClientRects()];
-    } else {
-      boxes = [...n.getClientRects()];
-    }
-    const r = boxes.length ? union(boxes) : n.getBoundingClientRect();
-    const node           = {
-      id: this.id(n),
-      role,
-      name: nameOf(n, role),
-      states: statesOf(n, role, this.hiddenAt(n, boxes, [n]), this.focused),
-      actions: actionsOf(n, role),
-      bounds: boundsOf(r),
-      children: [],
-    };
-    const value = valueOf(n, role);
-    if (value !== undefined) node.value = value;
-    this.emitted.set(n, node.id);
-    out.push(node);
-    if (LEAF.has(role)) return;
-    const absorb = NAME_FROM_CONTENT.has(role);
-    for (const c of flatChildren(n)) this.visit(c, node.children, absorb);
-  }
-
-          text(t      , out            )       {
-    const name = collapse(t.data);
-    if (!name) return;
-    const parent = flatParent(t);
-    if (!parent || !isElement(parent)) return;
-    if (getComputedStyle(parent).visibility !== "visible") return;
-    const range = this.doc.createRange();
-    range.selectNodeContents(t);
-    const boxes = [...range.getClientRects()];
-    if (boxes.length === 0) return;
-    const r = range.getBoundingClientRect();
-    // The hit-test lands on the light-DOM parent even when the text is slotted.
-    const self = t.parentElement && t.parentElement !== parent ? [parent, t.parentElement] : [parent];
-    const node           = {
-      id: this.id(t),
-      role: "text",
-      name,
-      states: this.hiddenAt(parent, boxes, self) ? ["hidden"] : [],
-      actions: [],
-      bounds: boundsOf(r),
-      children: [],
-    };
-    this.emitted.set(t, node.id);
-    out.push(node);
-  }
-}
-
-/**
- * Starts the tree probe on a document: builds the tree (version 1), watches
- * for changes, and sends a versioned diff whenever what a user can perceive
- * changes.
- */
-function createTreeProbe(doc          , send                           )            {
-  const win = doc.defaultView ;
-  const ids = new WeakMap              ();
-  const counter = { n: 1 };
-  const observed = new WeakSet      ();
-  const observer = new win.MutationObserver(schedule);
-  const options                       = { subtree: true, childList: true, attributes: true, characterData: true };
-
-  let emitted = new Map              ();
-  let version = 1;
-  let current = build();
-  let pending                    ;
-
-  function build()           {
-    const b = new Builder(doc, ids, counter);
-    const root = b.build();
-    emitted = b.emitted;
-    for (const sr of b.shadowRoots) {
-      if (!observed.has(sr)) {
-        observed.add(sr);
-        observer.observe(sr, options);
-        // Scroll does not cross shadow boundaries, so listen in each root.
-        sr.addEventListener("scroll", schedule, true);
-      }
-    }
-    return root;
-  }
-
-  function flush()       {
-    if (pending !== undefined) {
-      win.clearTimeout(pending);
-      pending = undefined;
-    }
-    const next = build();
-    const diff = diffTrees(version, version + 1, current, next);
-    current = next;
-    if (diff.ops.length) {
-      version += 1;
-      send({ type: "tree.diff", diff });
-    }
-  }
-
-  function schedule()       {
-    if (pending === undefined) pending = win.setTimeout(flush, 0);
-  }
-
-  observer.observe(doc, options);
-  // Changes that mutate nothing in the DOM. Property writes from script
-  // (input.value = ...) and late custom-element upgrades raise no event at
-  // all; snapshot() and hitTest() always rebuild, so they still see them.
-  const docEvents = [
-    "input",
-    "change",
-    "focusin",
-    "focusout",
-    "scroll",
-    "toggle",
-    "pointerover",
-    "pointerout",
-    "transitionstart",
-    "transitionend",
-    "animationstart",
-    "animationend",
-    "load",
-  ];
-  for (const e of docEvents) doc.addEventListener(e, schedule, true);
-  win.addEventListener("resize", schedule);
-  doc.fonts?.addEventListener("loadingdone", schedule);
-
-  return {
-    snapshot() {
-      flush();
-      return { version, root: structuredClone(current) };
-    },
-    hitTest(x, y) {
-      flush();
-      let n              = deepElementFromPoint(doc, x, y);
-      if (!n) return null;
-      for (; n; n = flatParent(n)) {
-        const id = emitted.get(n);
-        if (id) return id;
-      }
-      return current.id;
-    },
-    stop() {
-      observer.disconnect();
-      for (const e of docEvents) doc.removeEventListener(e, schedule, true);
-      win.removeEventListener("resize", schedule);
-      doc.fonts?.removeEventListener("loadingdone", schedule);
-      if (pending !== undefined) win.clearTimeout(pending);
-    },
+// Includes @selenium/atoms (Apache-2.0, https://github.com/SeleniumHQ/selenium).
+"use strict";
+var __plumbTree = (() => {
+  var __defProp = Object.defineProperty;
+  var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var __getOwnPropNames = Object.getOwnPropertyNames;
+  var __hasOwnProp = Object.prototype.hasOwnProperty;
+  var __export = (target, all) => {
+    for (var name in all)
+      __defProp(target, name, { get: all[name], enumerable: true });
   };
-}
-
-// ---------------------------------------------------------------------------
-// Diffing: the same rules as crates/plumb-semantic/src/diff.rs.
-
-function walk(n          , out             = [])             {
-  out.push(n);
-  for (const c of n.children) walk(c, out);
-  return out;
-}
-
-function uniqueIds(root          )              {
-  const ids = new Set        ();
-  for (const n of walk(root)) {
-    if (ids.has(n.id)) throw new Error(`node id ${n.id} appears more than once in the tree`);
-    ids.add(n.id);
-  }
-  return ids;
-}
-
-function parents(root          )                             {
-  const out = new Map                       ();
-  const go = (n          , p               ) => {
-    out.set(n.id, p);
-    for (const c of n.children) go(c, n.id);
-  };
-  go(root, null);
-  return out;
-}
-
-function sameBounds(a        , b        )          {
-  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
-}
-
-function sameList(a          , b          )          {
-  return a.length === b.length && a.every((x, i) => x === b[i]);
-}
-
-/** The indices of one longest strictly increasing subsequence of xs. */
-function longestIncreasing(xs          )              {
-  const tails           = [];
-  const prev                         = [];
-  xs.forEach((x, i) => {
-    let lo = 0;
-    let hi = tails.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (xs[tails[mid] ]  < x) lo = mid + 1;
-      else hi = mid;
+  var __copyProps = (to, from, except, desc) => {
+    if (from && typeof from === "object" || typeof from === "function") {
+      for (let key of __getOwnPropNames(from))
+        if (!__hasOwnProp.call(to, key) && key !== except)
+          __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
     }
-    prev[i] = lo > 0 ? tails[lo - 1] : undefined;
-    tails[lo] = i;
+    return to;
+  };
+  var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+  // src/tree.ts
+  var tree_exports = {};
+  __export(tree_exports, {
+    applyDiff: () => applyDiff,
+    createTreeProbe: () => createTreeProbe,
+    diffTrees: () => diffTrees
   });
-  const keep = new Set        ();
-  for (let at = tails.at(-1); at !== undefined; at = prev[at]) keep.add(at);
-  return keep;
-}
 
-function changed(o          , n          )                         {
-  const f             = {};
-  if (o.role !== n.role) f.role = n.role;
-  if (o.name !== n.name) f.name = n.name;
-  if (o.value !== n.value && n.value !== undefined) f.value = n.value;
-  if (!sameList(o.states, n.states)) f.states = [...n.states];
-  if (!sameList(o.actions, n.actions)) f.actions = [...n.actions];
-  if (!sameBounds(o.bounds, n.bounds)) f.bounds = { ...n.bounds };
-  return Object.keys(f).length ? f : undefined;
-}
-
-/**
- * The ops that turn `old` into `next`. Removes come first, then adds and
- * changes in document order of `next`, each add at its final index. Nodes
- * that changed parent, fell out of the longest run of siblings still in
- * order, lost their value or changed owner are removed and added again.
- */
-function diffTrees(from        , to        , old          , next          )           {
-  if (old.id !== next.id) throw new Error(`cannot diff trees with different roots (${old.id} and ${next.id})`);
-  uniqueIds(old);
-  uniqueIds(next);
-  const oldParents = parents(old);
-  const newParents = parents(next);
-  const oldNodes = new Map(walk(old).map((n) => [n.id, n]));
-
-  const replaced = new Set        ();
-  const mark = (n          ) => {
-    const o = oldNodes.get(n.id);
-    if (o) {
-      if (
-        (o.value !== undefined && n.value === undefined) ||
-        o.owner !== n.owner ||
-        oldParents.get(n.id) !== newParents.get(n.id)
-      ) {
-        replaced.add(n.id);
-      }
-      const kept = n.children.map((c) => c.id).filter((id) => oldParents.get(id) === n.id);
-      const oldPos = new Map(o.children.map((c, i) => [c.id, i]));
-      const stay = longestIncreasing(kept.map((id) => oldPos.get(id) ));
-      kept.forEach((id, i) => {
-        if (!stay.has(i)) replaced.add(id);
-      });
-    }
-    n.children.forEach(mark);
-  };
-  mark(next);
-  if (replaced.has(next.id)) throw new Error(`the root ${next.id} changed in a way a diff cannot say`);
-
-  const ops           = [];
-  const removes = (o          ) => {
-    for (const c of o.children) {
-      if (!newParents.has(c.id) || replaced.has(c.id)) ops.push({ op: "remove", id: c.id });
-      else removes(c);
-    }
-  };
-  const addsAndChanges = (n          ) => {
-    const o = oldNodes.get(n.id);
-    const fields = o && changed(o, n);
-    if (fields) ops.push({ op: "change", id: n.id, fields });
-    n.children.forEach((c, index) => {
-      if (!oldNodes.has(c.id) || replaced.has(c.id)) {
-        ops.push({ op: "add", parent: n.id, index, node: structuredClone(c) });
-      } else addsAndChanges(c);
-    });
-  };
-  removes(old);
-  addsAndChanges(next);
-  return { from_version: from, to_version: to, ops };
-}
-
-function findIn(n          , id        )                       {
-  if (n.id === id) return n;
-  for (const c of n.children) {
-    const f = findIn(c, id);
-    if (f) return f;
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/attribute.js
+  var SPLIT_STYLE_ATTRIBUTE_ON_SEMICOLONS = new RegExp(`[;]+(?=(?:(?:[^"]*"){2})*[^"]*$)(?=(?:(?:[^']*'){2})*[^']*$)(?=(?:[^()]*\\([^()]*\\))*[^()]*$)`);
+  function getProperty(element, propertyName) {
+    return element[propertyName];
   }
-  return undefined;
-}
 
-/** A copy of `root` with the diff's ops applied in order. Throws on a bad op. */
-function applyDiff(root          , diff          )           {
-  const r = structuredClone(root);
-  const ids = uniqueIds(r);
-  for (const op of diff.ops) {
-    if (op.op === "add") {
-      const p = findIn(r, op.parent);
-      if (!p) throw new Error(`add: no parent ${op.parent}`);
-      if (op.index > p.children.length) throw new Error(`add: index ${op.index} is past the end of ${op.parent}`);
-      for (const n of walk(op.node)) {
-        if (ids.has(n.id)) throw new Error(`add: node id ${n.id} is already in the tree`);
-        ids.add(n.id);
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/element.js
+  var tagNameDescriptor = null;
+  function getTagNameDescriptor() {
+    if (tagNameDescriptor === null) {
+      tagNameDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "tagName");
+    }
+    return tagNameDescriptor;
+  }
+  function toUpperCaseTag(tagName) {
+    return tagName ? tagName.toUpperCase() : void 0;
+  }
+  function isElement(node, tagName) {
+    if (!node || node.nodeType !== 1) {
+      return false;
+    }
+    var asElement = node;
+    var descriptor = getTagNameDescriptor();
+    var rawTagName = descriptor && typeof descriptor.get === "function" ? descriptor.get.call(asElement) : asElement.tagName;
+    var upperTagName = typeof rawTagName === "string" ? rawTagName.toUpperCase() : "";
+    var normalizedTagName = toUpperCaseTag(tagName);
+    if (upperTagName === "FORM") {
+      return !normalizedTagName || normalizedTagName === "FORM";
+    }
+    return !!upperTagName && (!normalizedTagName || upperTagName === normalizedTagName);
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/roles.js
+  var CONCRETE_ROLES = /* @__PURE__ */ new Set([
+    "alert",
+    "alertdialog",
+    "application",
+    "article",
+    "banner",
+    "blockquote",
+    "button",
+    "caption",
+    "cell",
+    "checkbox",
+    "code",
+    "columnheader",
+    "combobox",
+    "complementary",
+    "contentinfo",
+    "definition",
+    "deletion",
+    "dialog",
+    "directory",
+    "document",
+    "emphasis",
+    "feed",
+    "figure",
+    "form",
+    "generic",
+    "grid",
+    "gridcell",
+    "group",
+    "heading",
+    "img",
+    "insertion",
+    "link",
+    "list",
+    "listbox",
+    "listitem",
+    "log",
+    "main",
+    "marquee",
+    "math",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "meter",
+    "navigation",
+    "none",
+    "note",
+    "option",
+    "paragraph",
+    "presentation",
+    "progressbar",
+    "radio",
+    "radiogroup",
+    "region",
+    "row",
+    "rowgroup",
+    "rowheader",
+    "scrollbar",
+    "search",
+    "searchbox",
+    "separator",
+    "slider",
+    "spinbutton",
+    "status",
+    "strong",
+    "subscript",
+    "superscript",
+    "switch",
+    "tab",
+    "table",
+    "tablist",
+    "tabpanel",
+    "term",
+    "textbox",
+    "time",
+    "timer",
+    "toolbar",
+    "tooltip",
+    "tree",
+    "treegrid",
+    "treeitem",
+    "graphics-document",
+    "graphics-object",
+    "graphics-symbol"
+  ]);
+  var GLOBAL_ARIA_ATTRIBUTES = [
+    "aria-atomic",
+    "aria-busy",
+    "aria-controls",
+    "aria-current",
+    "aria-describedby",
+    "aria-description",
+    "aria-details",
+    "aria-disabled",
+    "aria-dropeffect",
+    "aria-errormessage",
+    "aria-flowto",
+    "aria-grabbed",
+    "aria-haspopup",
+    "aria-hidden",
+    "aria-invalid",
+    "aria-keyshortcuts",
+    "aria-label",
+    "aria-labelledby",
+    "aria-live",
+    "aria-owns",
+    "aria-relevant",
+    "aria-roledescription"
+  ];
+  var NATIVELY_FOCUSABLE = /* @__PURE__ */ new Set(["button", "iframe", "input", "select", "summary", "textarea"]);
+  var FRAME_ELEMENTS = /* @__PURE__ */ new Set(["frame", "iframe"]);
+  var SECTIONING_CONTENT = /* @__PURE__ */ new Set(["article", "aside", "nav", "section"]);
+  var HEADER_FOOTER_SCOPES = /* @__PURE__ */ new Set(["article", "aside", "main", "nav", "section"]);
+  var HEADER_FOOTER_SCOPE_ROLES = /* @__PURE__ */ new Set(["article", "complementary", "main", "navigation", "region"]);
+  var LIST_PARENTS = /* @__PURE__ */ new Set(["menu", "ol", "ul"]);
+  function isPresentational(role) {
+    return role === "none" || role === "presentation";
+  }
+  function explicitRole(element) {
+    const attribute2 = element.getAttribute("role");
+    if (!attribute2) {
+      return null;
+    }
+    for (const token2 of attribute2.trim().toLowerCase().split(/\s+/)) {
+      if (CONCRETE_ROLES.has(token2)) {
+        return token2;
       }
-      p.children.splice(op.index, 0, structuredClone(op.node));
-    } else if (op.op === "remove") {
-      if (op.id === r.id) throw new Error("remove: the root cannot be removed");
-      const take = (n          )                       => {
-        const i = n.children.findIndex((c) => c.id === op.id);
-        if (i >= 0) return n.children.splice(i, 1)[0];
-        for (const c of n.children) {
-          const t = take(c);
-          if (t) return t;
+    }
+    return null;
+  }
+  function hasGlobalAriaAttribute(element) {
+    return GLOBAL_ARIA_ATTRIBUTES.some((name) => element.hasAttribute(name));
+  }
+  function canTakeFocus(element) {
+    const name = element.localName;
+    if (NATIVELY_FOCUSABLE.has(name)) {
+      if (name === "input" && element.type === "hidden") {
+        return false;
+      }
+      return !("disabled" in element && element.disabled);
+    }
+    const tabindex = element.getAttribute("tabindex");
+    if (tabindex !== null && /^\s*[-+]?\d+\s*$/.test(tabindex)) {
+      return true;
+    }
+    if (name === "a" || name === "area") {
+      return element.hasAttribute("href");
+    }
+    return element.isContentEditable === true;
+  }
+  function hasAuthorName(element) {
+    const label = element.getAttribute("aria-label");
+    if (label !== null && label.trim() !== "") {
+      return true;
+    }
+    const labelledBy = element.getAttribute("aria-labelledby");
+    if (labelledBy !== null && labelledBy.trim() !== "") {
+      const root = element.getRootNode();
+      for (const id of labelledBy.trim().split(/\s+/)) {
+        const target = root.getElementById(id);
+        if (target && hasTextAlternative(target)) {
+          return true;
         }
-        return undefined;
-      };
-      const gone = take(r);
-      if (!gone) throw new Error(`remove: no node ${op.id}`);
-      for (const n of walk(gone)) ids.delete(n.id);
-    } else {
-      const n = findIn(r, op.id);
-      if (!n) throw new Error(`change: no node ${op.id}`);
-      Object.assign(n, structuredClone(op.fields));
+      }
+    }
+    const title = element.getAttribute("title");
+    return title !== null && title.trim() !== "";
+  }
+  var ALTERNATIVE_ATTRIBUTES = ["aria-label", "alt", "title", "value"];
+  function hasTextAlternative(target) {
+    if ((target.textContent || "").trim() !== "") {
+      return true;
+    }
+    const elements = [target, ...Array.from(target.querySelectorAll("*"))];
+    return elements.some((candidate) => ALTERNATIVE_ATTRIBUTES.some((attribute2) => (candidate.getAttribute(attribute2) || "").trim() !== ""));
+  }
+  function ownerIsPresentational(owner, lookup) {
+    return owner !== null && isPresentational(lookup(owner));
+  }
+  function hasAncestor(element, names, roles = null) {
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      if (names.has(parent.localName)) {
+        return true;
+      }
+      if (roles !== null) {
+        const role = explicitRole(parent);
+        if (role !== null && roles.has(role)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function inputRole(input) {
+    const type = input.type;
+    const hasList = input.hasAttribute("list");
+    switch (type) {
+      case "button":
+      case "image":
+      case "reset":
+      case "submit":
+        return "button";
+      case "checkbox":
+        return "checkbox";
+      case "radio":
+        return "radio";
+      case "range":
+        return "slider";
+      case "number":
+        return "spinbutton";
+      case "search":
+        return hasList ? "combobox" : "searchbox";
+      case "email":
+      case "tel":
+      case "text":
+      case "url":
+        return hasList ? "combobox" : "textbox";
+      case "password":
+        return "textbox";
+      default:
+        return "generic";
     }
   }
-  return r;
-}
+  function tableCellRole(cell, lookup) {
+    const table = cell.closest("table");
+    if (!table) {
+      return "cell";
+    }
+    const tableRole = lookup(table);
+    if (isPresentational(tableRole)) {
+      return "generic";
+    }
+    return tableRole === "grid" || tableRole === "treegrid" ? "gridcell" : "cell";
+  }
+  function tableHeaderRole(header, lookup) {
+    if (ownerIsPresentational(header.closest("table"), lookup)) {
+      return "generic";
+    }
+    const scope = (header.getAttribute("scope") || "").toLowerCase();
+    return scope === "row" || scope === "rowgroup" ? "rowheader" : "columnheader";
+  }
+  function tablePartRole(part, role, lookup) {
+    return ownerIsPresentational(part.closest("table"), lookup) ? "generic" : role;
+  }
+  function implicitRole(element, lookup = computeRole) {
+    switch (element.localName) {
+      case "a":
+      case "area":
+        return element.hasAttribute("href") ? "link" : "generic";
+      case "address":
+      case "details":
+      case "fieldset":
+      case "hgroup":
+      case "optgroup":
+        return "group";
+      case "article":
+        return "article";
+      case "aside":
+        if (!hasAncestor(element, SECTIONING_CONTENT)) {
+          return "complementary";
+        }
+        return hasAuthorName(element) ? "complementary" : "generic";
+      case "blockquote":
+        return "blockquote";
+      case "button":
+        return "button";
+      case "caption":
+        return "caption";
+      case "code":
+        return "code";
+      case "datalist":
+        return "listbox";
+      case "dd":
+        return "definition";
+      case "del":
+        return "deletion";
+      case "dfn":
+      case "dt":
+        return "term";
+      case "dialog":
+        return "dialog";
+      case "em":
+        return "emphasis";
+      case "figure":
+        return "figure";
+      case "footer":
+        return hasAncestor(element, HEADER_FOOTER_SCOPES, HEADER_FOOTER_SCOPE_ROLES) ? "generic" : "contentinfo";
+      case "form":
+        return hasAuthorName(element) ? "form" : "generic";
+      case "frame":
+      case "iframe":
+        return "iframe";
+      case "h1":
+      case "h2":
+      case "h3":
+      case "h4":
+      case "h5":
+      case "h6":
+        return "heading";
+      case "header":
+        return hasAncestor(element, HEADER_FOOTER_SCOPES, HEADER_FOOTER_SCOPE_ROLES) ? "generic" : "banner";
+      case "hr":
+        return "separator";
+      case "html":
+        return "document";
+      case "img":
+        if (element.getAttribute("alt") === "" && !hasGlobalAriaAttribute(element) && !canTakeFocus(element)) {
+          return "presentation";
+        }
+        return "img";
+      case "input":
+        return inputRole(element);
+      case "ins":
+        return "insertion";
+      case "li": {
+        const parent = element.parentElement;
+        if (!parent || !LIST_PARENTS.has(parent.localName) || ownerIsPresentational(parent, lookup)) {
+          return "generic";
+        }
+        return "listitem";
+      }
+      case "main":
+        return "main";
+      case "math":
+        return "math";
+      case "menu":
+      case "ol":
+      case "ul":
+        return "list";
+      case "meter":
+        return "meter";
+      case "nav":
+        return "navigation";
+      case "option":
+        return "option";
+      case "output":
+        return "status";
+      case "p":
+        return "paragraph";
+      case "progress":
+        return "progressbar";
+      case "search":
+        return "search";
+      case "section":
+        return hasAuthorName(element) ? "region" : "generic";
+      case "select": {
+        const select = element;
+        return select.multiple || select.size > 1 ? "listbox" : "combobox";
+      }
+      case "strong":
+        return "strong";
+      case "sub":
+        return "subscript";
+      case "summary":
+        return "button";
+      case "sup":
+        return "superscript";
+      case "svg":
+        return "graphics-document";
+      case "table":
+        return "table";
+      case "tbody":
+      case "tfoot":
+      case "thead":
+        return tablePartRole(element, "rowgroup", lookup);
+      case "td":
+        return tableCellRole(element, lookup);
+      case "textarea":
+        return "textbox";
+      case "th":
+        return tableHeaderRole(element, lookup);
+      case "time":
+        return "time";
+      case "tr":
+        return tablePartRole(element, "row", lookup);
+      default:
+        return "generic";
+    }
+  }
+  function computeRole(element, lookup = computeRole) {
+    if (FRAME_ELEMENTS.has(element.localName)) {
+      return "iframe";
+    }
+    const explicit = explicitRole(element);
+    if (explicit === null) {
+      return implicitRole(element, lookup);
+    }
+    if (isPresentational(explicit) && (canTakeFocus(element) || hasGlobalAriaAttribute(element))) {
+      return implicitRole(element, lookup);
+    }
+    return explicit;
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/context.js
+  function createContext(options) {
+    return {
+      interestingOnly: options === void 0 || options === null || options.interestingOnly !== false,
+      roles: /* @__PURE__ */ new Map(),
+      hidden: /* @__PURE__ */ new Map(),
+      imageMaps: /* @__PURE__ */ new Map(),
+      styles: /* @__PURE__ */ new Map(),
+      names: /* @__PURE__ */ new Map(),
+      descriptions: /* @__PURE__ */ new Map(),
+      descendantTexts: /* @__PURE__ */ new Map(),
+      contentTexts: /* @__PURE__ */ new Map(),
+      referenceTexts: /* @__PURE__ */ new Map(),
+      generated: /* @__PURE__ */ new Map(),
+      generatedScopes: /* @__PURE__ */ new Map(),
+      placed: /* @__PURE__ */ new Set(),
+      owned: /* @__PURE__ */ new Map(),
+      claimed: /* @__PURE__ */ new Set()
+    };
+  }
+  function roleOf(element, context) {
+    let role = context.roles.get(element);
+    if (role === void 0) {
+      role = computeRole(element, (owner) => roleOf(owner, context));
+      context.roles.set(element, role);
+    }
+    return role;
+  }
+  function styleOf(element, context, pseudo = "") {
+    let perPseudo = context.styles.get(element);
+    if (!perPseudo) {
+      perPseudo = /* @__PURE__ */ new Map();
+      context.styles.set(element, perPseudo);
+    }
+    let style = perPseudo.get(pseudo);
+    if (style === void 0) {
+      const view = element.ownerDocument.defaultView;
+      style = view ? view.getComputedStyle(element, pseudo || null) : null;
+      perPseudo.set(pseudo, style);
+    }
+    return style;
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/hidden.js
+  var DOCUMENT_NODE = 9;
+  var DOCUMENT_FRAGMENT_NODE = 11;
+  var NOT_RENDERED = /* @__PURE__ */ Symbol("not rendered");
+  function isAriaHidden(element) {
+    const value = element.getAttribute("aria-hidden");
+    return value !== null && value.trim().toLowerCase() === "true";
+  }
+  function areaState(area, context) {
+    const map = area.closest("map");
+    const name = map ? map.getAttribute("name") : null;
+    if (!name) {
+      return "subtree";
+    }
+    const known = context.imageMaps.get(name);
+    if (known !== void 0) {
+      return known;
+    }
+    let state = "subtree";
+    const images = area.ownerDocument.querySelectorAll("img[usemap]");
+    for (let i = 0; i < images.length; i++) {
+      const image = images[i];
+      const usemap = (image.getAttribute("usemap") || "").replace(/^#/, "");
+      if (usemap === name && hiddenState(image, context) === "rendered" && !isHiddenByAncestor(image, context)) {
+        state = "rendered";
+        break;
+      }
+    }
+    context.imageMaps.set(name, state);
+    return state;
+  }
+  function isClosedDetails(element) {
+    return element.localName === "details" && !element.hasAttribute("open");
+  }
+  function isSlot(element) {
+    return element.localName === "slot" && "assignedNodes" in element;
+  }
+  function flatTreeParent(node) {
+    const parent = node.parentNode;
+    if (!parent) {
+      return NOT_RENDERED;
+    }
+    if (node.assignedSlot) {
+      return node.assignedSlot;
+    }
+    if (parent.nodeType === DOCUMENT_FRAGMENT_NODE) {
+      const host = parent.host;
+      return host ? host : NOT_RENDERED;
+    }
+    if (parent.nodeType === DOCUMENT_NODE) {
+      return null;
+    }
+    const parentElement = parent;
+    if (parentElement.shadowRoot) {
+      return NOT_RENDERED;
+    }
+    if (isSlot(parentElement) && parentElement.assignedNodes().length > 0) {
+      return NOT_RENDERED;
+    }
+    return parentElement;
+  }
+  function flatTreeChildren(element) {
+    if (isSlot(element)) {
+      return element.assignedNodes({ flatten: true });
+    }
+    if (element.shadowRoot) {
+      return element.shadowRoot.childNodes;
+    }
+    return element.childNodes;
+  }
+  function isCollapsedDetailsContent(child, parent) {
+    if (!isClosedDetails(parent)) {
+      return false;
+    }
+    for (let sibling = parent.firstElementChild; sibling; sibling = sibling.nextElementSibling) {
+      if (sibling.localName === "summary") {
+        return sibling !== child;
+      }
+    }
+    return true;
+  }
+  function hiddenState(element, context) {
+    let state = context.hidden.get(element);
+    if (state === void 0) {
+      state = computeHiddenState(element, context);
+      context.hidden.set(element, state);
+    }
+    return state;
+  }
+  function computeHiddenState(element, context) {
+    if (isAriaHidden(element) || element.hasAttribute("inert")) {
+      return "subtree";
+    }
+    if (element.localName === "noscript") {
+      return "subtree";
+    }
+    if (element.localName === "area") {
+      return areaState(element, context);
+    }
+    const style = styleOf(element, context);
+    if (!style || style.display === "" || style.display === "none") {
+      return "subtree";
+    }
+    const visibility = style.visibility;
+    const invisible = visibility === "hidden" || visibility === "collapse";
+    const contentsSkipped = style.getPropertyValue("content-visibility") === "hidden";
+    if (invisible && contentsSkipped) {
+      return "subtree";
+    }
+    if (contentsSkipped) {
+      return "contents";
+    }
+    if (invisible) {
+      return "self";
+    }
+    return "rendered";
+  }
+  function isHiddenByAncestor(element, context) {
+    let child = element;
+    for (; ; ) {
+      const parent = flatTreeParent(child);
+      if (parent === NOT_RENDERED) {
+        return true;
+      }
+      if (parent === null) {
+        return false;
+      }
+      const state = hiddenState(parent, context);
+      if (isCollapsedDetailsContent(child, parent) || state === "subtree" || state === "contents") {
+        return true;
+      }
+      child = parent;
+    }
+  }
+  function isHidden(element, context) {
+    const own = hiddenState(element, context);
+    if (own === "self" || own === "subtree") {
+      return true;
+    }
+    return isHiddenByAncestor(element, context);
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/value.js
+  var TEXT_ROLES = /* @__PURE__ */ new Set(["textbox", "searchbox"]);
+  var SELECTION_ROLES = /* @__PURE__ */ new Set(["combobox", "listbox"]);
+  var RANGE_ROLES = /* @__PURE__ */ new Set(["meter", "progressbar", "scrollbar", "slider", "spinbutton"]);
+  function isEmbeddedControl(role) {
+    return TEXT_ROLES.has(role) || SELECTION_ROLES.has(role) || RANGE_ROLES.has(role);
+  }
+  function selectedOptionsText(select) {
+    const texts = [];
+    for (let i = 0; i < select.options.length; i++) {
+      const option = select.options[i];
+      if (option.selected) {
+        texts.push(option.label || option.text);
+      }
+    }
+    return texts.join(" ");
+  }
+  function renderedText(element) {
+    const text = element.innerText;
+    return typeof text === "string" ? text : element.textContent || "";
+  }
+  function selectedAriaOptions(listbox) {
+    const selected2 = listbox.querySelectorAll('[aria-selected="true"]');
+    const texts = [];
+    for (let i = 0; i < selected2.length; i++) {
+      texts.push(renderedText(selected2[i]));
+    }
+    return texts.join(" ");
+  }
+  function embeddedValue(element, role) {
+    if (RANGE_ROLES.has(role)) {
+      const text = element.getAttribute("aria-valuetext");
+      if (text !== null && text.trim() !== "") {
+        return text.trim();
+      }
+      const now = element.getAttribute("aria-valuenow");
+      if (now !== null) {
+        return now.trim();
+      }
+      return "value" in element ? String(element.value) : null;
+    }
+    if (TEXT_ROLES.has(role) || SELECTION_ROLES.has(role)) {
+      if (element.localName === "select") {
+        return selectedOptionsText(element);
+      }
+      if ("value" in element && typeof element.value === "string") {
+        const value = element.value;
+        return element.localName === "input" && element.type === "password" ? "•".repeat(value.length) : value;
+      }
+      if (role === "listbox") {
+        return selectedAriaOptions(element);
+      }
+      return renderedText(element);
+    }
+    return null;
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/accname.js
+  var TEXT_NODE = 3;
+  var ELEMENT_NODE = 1;
+  var NAME_FROM_CONTENT = /* @__PURE__ */ new Set([
+    "button",
+    "cell",
+    "checkbox",
+    "columnheader",
+    "gridcell",
+    "heading",
+    "link",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "row",
+    "rowheader",
+    "switch",
+    "tab",
+    "tooltip",
+    "treeitem"
+  ]);
+  var TEXT_INPUT_TYPES = /* @__PURE__ */ new Set(["email", "number", "password", "search", "tel", "text", "url"]);
+  var INLINE_DISPLAYS = /* @__PURE__ */ new Set([
+    "inline",
+    "inline-block",
+    "inline-flex",
+    "inline-grid",
+    "inline-table",
+    "contents",
+    "ruby",
+    "ruby-base",
+    "ruby-text",
+    ""
+  ]);
+  function normalize(text) {
+    return text.replace(/\s+/g, " ").trim();
+  }
+  function attribute(element, name) {
+    const value = element.getAttribute(name);
+    return value !== null && value.trim() !== "" ? value : null;
+  }
+  function rootNodeOf(element) {
+    return element.getRootNode();
+  }
+  function referencedElements(element, attributeName) {
+    const ids = element.getAttribute(attributeName);
+    if (!ids) {
+      return [];
+    }
+    const root = rootNodeOf(element);
+    const found = [];
+    for (const id of ids.trim().split(/\s+/)) {
+      const target = root.getElementById(id);
+      if (target) {
+        found.push(target);
+      }
+    }
+    return found;
+  }
+  function fromReferences(element, attributeName, t) {
+    const parts = [];
+    const listed = /* @__PURE__ */ new Set();
+    for (const target of referencedElements(element, attributeName)) {
+      if (listed.has(target)) {
+        continue;
+      }
+      listed.add(target);
+      let text = t.context.referenceTexts.get(target);
+      if (text === void 0) {
+        text = textAlternative(target, Object.assign(Object.assign({}, t), { inReference: true, recursive: false, includeHidden: isHidden(target, t.context), skip: null }));
+        t.context.referenceTexts.set(target, text);
+      }
+      parts.push(text);
+    }
+    return normalize(parts.join(" "));
+  }
+  var GENERATED_CONTENT_SELECTOR = /::?(before|after)\b/i;
+  function sheetDefinesGeneratedContent(sheet) {
+    let rules;
+    try {
+      rules = sheet.cssRules;
+    } catch (e) {
+      return true;
+    }
+    return rulesDefineGeneratedContent(rules);
+  }
+  function rulesDefineGeneratedContent(rules) {
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      if (typeof rule.selectorText === "string" && GENERATED_CONTENT_SELECTOR.test(rule.selectorText)) {
+        return true;
+      }
+      if (rule.styleSheet && sheetDefinesGeneratedContent(rule.styleSheet)) {
+        return true;
+      }
+      if (rule.cssRules && rulesDefineGeneratedContent(rule.cssRules)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function scopeDefinesGeneratedContent(scope, t) {
+    let defines = t.context.generatedScopes.get(scope);
+    if (defines === void 0) {
+      defines = false;
+      const sheets = scope.styleSheets;
+      for (let i = 0; i < sheets.length && !defines; i++) {
+        defines = sheetDefinesGeneratedContent(sheets[i]);
+      }
+      const adopted = scope.adoptedStyleSheets;
+      if (adopted) {
+        for (let i = 0; i < adopted.length && !defines; i++) {
+          defines = sheetDefinesGeneratedContent(adopted[i]);
+        }
+      }
+      t.context.generatedScopes.set(scope, defines);
+    }
+    return defines;
+  }
+  function mayHaveGeneratedContent(element, t) {
+    if (scopeDefinesGeneratedContent(rootNodeOf(element), t)) {
+      return true;
+    }
+    if (element.shadowRoot && scopeDefinesGeneratedContent(element.shadowRoot, t)) {
+      return true;
+    }
+    const slot = element.assignedSlot;
+    if (slot && scopeDefinesGeneratedContent(rootNodeOf(slot), t)) {
+      return true;
+    }
+    if (element.hasAttribute("part")) {
+      for (let host = rootNodeOf(element).host; host; host = rootNodeOf(host).host) {
+        if (scopeDefinesGeneratedContent(rootNodeOf(host), t)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function pseudoContent(element, pseudo, t) {
+    let texts = t.context.generated.get(element);
+    if (texts === void 0) {
+      texts = mayHaveGeneratedContent(element, t) ? [readPseudoContent(element, "::before", t), readPseudoContent(element, "::after", t)] : ["", ""];
+      t.context.generated.set(element, texts);
+    }
+    return pseudo === "::before" ? texts[0] : texts[1];
+  }
+  function endOfString(content, start) {
+    const quote = content[start];
+    let i = start + 1;
+    while (i < content.length && content[i] !== quote) {
+      if (content[i] === "\\" && i + 1 < content.length) {
+        i++;
+      }
+      i++;
+    }
+    return i + 1;
+  }
+  function endOfFunction(content, start) {
+    let depth = 0;
+    let i = start;
+    while (i < content.length) {
+      const char = content[i];
+      if (char === '"' || char === "'") {
+        i = endOfString(content, i);
+        continue;
+      }
+      if (char === "(") {
+        depth++;
+      } else if (char === ")" && --depth === 0) {
+        return i + 1;
+      }
+      i++;
+    }
+    return i;
+  }
+  function readAttrToken(element, token2) {
+    const match = /^attr\(\s*([^\s,)]+)/.exec(token2);
+    return match ? element.getAttribute(match[1]) || "" : "";
+  }
+  function readPseudoContent(element, pseudo, t) {
+    const style = styleOf(element, t.context, pseudo);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") {
+      return "";
+    }
+    const content = style.content;
+    if (!content || content === "none" || content === "normal") {
+      return "";
+    }
+    let text = "";
+    let i = 0;
+    while (i < content.length) {
+      const char = content[i];
+      if (char === '"' || char === "'") {
+        const end = endOfString(content, i);
+        text += content.slice(i + 1, end - 1).replace(/\\(.)/g, "$1");
+        i = end;
+      } else if (char === "(") {
+        const end = endOfFunction(content, i);
+        const start = content.lastIndexOf(" ", i) + 1;
+        text += readAttrToken(element, content.slice(start, end));
+        i = end;
+      } else if (char === "/") {
+        text = "";
+        i++;
+      } else {
+        i++;
+      }
+    }
+    return text;
+  }
+  function isInline(element, t) {
+    const style = styleOf(element, t.context);
+    return !style || INLINE_DISPLAYS.has(style.display);
+  }
+  function fromContent(element, t) {
+    const cacheable = !t.inReference && !t.includeHidden && t.skip === null && !t.describing;
+    if (!cacheable) {
+      return computeContentText(element, t);
+    }
+    let text = t.context.contentTexts.get(element);
+    if (text === void 0) {
+      text = computeContentText(element, t);
+      t.context.contentTexts.set(element, text);
+    }
+    return text;
+  }
+  function computeContentText(element, t) {
+    const ownTextHidden = !t.includeHidden && hiddenState(element, t.context) === "self";
+    let text = ownTextHidden ? "" : pseudoContent(element, "::before", t);
+    const textCollapsed = isClosedDetails(element);
+    const children = flatTreeChildren(element);
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child.nodeType === TEXT_NODE) {
+        if (!ownTextHidden && !textCollapsed) {
+          text += child.nodeValue || "";
+        }
+        continue;
+      }
+      if (child.nodeType !== ELEMENT_NODE) {
+        continue;
+      }
+      const childElement = child;
+      if (childElement === t.skip || isCollapsedDetailsContent(childElement, childElement.parentElement || element)) {
+        continue;
+      }
+      if (childElement.localName === "br") {
+        text += " ";
+        continue;
+      }
+      const childState = t.includeHidden ? "rendered" : hiddenState(childElement, t.context);
+      if (childState === "subtree" || childState === "contents") {
+        continue;
+      }
+      const childText = childState === "self" ? fromContent(childElement, Object.assign(Object.assign({}, t), { recursive: true })) : textAlternative(childElement, Object.assign(Object.assign({}, t), { recursive: true }));
+      text += isInline(childElement, t) ? childText : ` ${childText} `;
+    }
+    return text + (ownTextHidden ? "" : pseudoContent(element, "::after", t));
+  }
+  function firstChildNamed(element, localName) {
+    for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
+      if (child.localName === localName) {
+        return child;
+      }
+    }
+    return null;
+  }
+  function fromLabels(element, t) {
+    const labels = element.labels;
+    if (!labels || labels.length === 0) {
+      return null;
+    }
+    const parts = [];
+    for (let i = 0; i < labels.length; i++) {
+      const label = labels[i];
+      parts.push(fromContent(label, Object.assign(Object.assign({}, t), { recursive: true, includeHidden: isHidden(label, t.context), skip: element })));
+    }
+    const text = normalize(parts.join(" "));
+    return text !== "" ? text : null;
+  }
+  function inputNativeName(input, t) {
+    switch (input.type) {
+      case "button":
+      case "reset":
+      case "submit": {
+        const label = fromLabels(input, t);
+        if (label !== null) {
+          return label;
+        }
+        const value = attribute(input, "value");
+        if (value !== null) {
+          return value;
+        }
+        return input.type === "submit" ? "Submit" : input.type === "reset" ? "Reset" : null;
+      }
+      case "image":
+        return attribute(input, "alt") || fromLabels(input, t) || attribute(input, "value");
+      default:
+        return fromLabels(input, t);
+    }
+  }
+  function nativeName(element, t) {
+    switch (element.localName) {
+      case "html":
+        return (element.ownerDocument.title || "").trim() || null;
+      case "input":
+        return inputNativeName(element, t);
+      case "button":
+      case "meter":
+      case "output":
+      case "progress":
+      case "select":
+      case "textarea":
+        return fromLabels(element, t);
+      case "fieldset": {
+        const legend = firstChildNamed(element, "legend");
+        return legend ? normalize(fromContent(legend, Object.assign(Object.assign({}, t), { recursive: true }))) || null : null;
+      }
+      case "figure": {
+        const caption = firstChildNamed(element, "figcaption");
+        return caption ? normalize(fromContent(caption, Object.assign(Object.assign({}, t), { recursive: true }))) || null : null;
+      }
+      case "table": {
+        const caption = firstChildNamed(element, "caption");
+        return caption ? normalize(fromContent(caption, Object.assign(Object.assign({}, t), { recursive: true }))) || null : null;
+      }
+      case "img":
+      case "area":
+        return attribute(element, "alt");
+      case "optgroup":
+        return attribute(element, "label");
+      case "option":
+        return attribute(element, "label");
+      case "svg": {
+        const title = firstChildNamed(element, "title");
+        return title ? normalize(title.textContent || "") || null : null;
+      }
+      default:
+        return null;
+    }
+  }
+  function placeholder(element) {
+    if (element.localName === "textarea") {
+      return attribute(element, "placeholder");
+    }
+    if (element.localName === "input" && TEXT_INPUT_TYPES.has(element.type)) {
+      return attribute(element, "placeholder");
+    }
+    return null;
+  }
+  function isStandardDescendantTraversal(t) {
+    return t.recursive && !t.inReference && !t.includeHidden && t.skip === null && !t.describing;
+  }
+  function textAlternative(node, t) {
+    if (node.nodeType === TEXT_NODE) {
+      return node.nodeValue || "";
+    }
+    if (node.nodeType !== ELEMENT_NODE) {
+      return "";
+    }
+    const element = node;
+    if (!isStandardDescendantTraversal(t)) {
+      return computeTextAlternative(element, t).text;
+    }
+    let text = t.context.descendantTexts.get(element);
+    if (text === void 0) {
+      text = computeTextAlternative(element, t).text;
+      t.context.descendantTexts.set(element, text);
+    }
+    return text;
+  }
+  function computeTextAlternative(element, t) {
+    const role = roleOf(element, t.context);
+    const embedded = (t.recursive || t.inReference) && isEmbeddedControl(role);
+    if (!t.inReference) {
+      const referenced = fromReferences(element, t.describing ? "aria-describedby" : "aria-labelledby", t);
+      if (referenced !== "") {
+        return { text: referenced, source: "reference" };
+      }
+    }
+    if (!t.describing || t.inReference) {
+      const label = attribute(element, "aria-label");
+      if (label !== null && !embedded) {
+        return { text: normalize(label), source: "label" };
+      }
+    }
+    if (embedded) {
+      const value = embeddedValue(element, role);
+      if (value !== null) {
+        return { text: normalize(value), source: "native" };
+      }
+    }
+    if ((element.localName === "img" || element.localName === "area") && element.hasAttribute("alt")) {
+      return { text: normalize(element.getAttribute("alt") || ""), source: "native" };
+    }
+    const native = nativeName(element, t);
+    if (native !== null && normalize(native) !== "") {
+      return { text: normalize(native), source: "native" };
+    }
+    if (NAME_FROM_CONTENT.has(role) || t.recursive || t.inReference) {
+      const content = normalize(fromContent(element, t));
+      if (content !== "") {
+        return { text: content, source: "content" };
+      }
+    }
+    const title = attribute(element, "title");
+    if (title !== null) {
+      return { text: normalize(title), source: "title" };
+    }
+    const hint = placeholder(element);
+    if (hint !== null) {
+      return { text: normalize(hint), source: "placeholder" };
+    }
+    return { text: "", source: "none" };
+  }
+  function traversal(context, describing) {
+    return { context, describing, inReference: false, recursive: false, includeHidden: false, skip: null };
+  }
+  function computeName(element, context) {
+    let result = context.names.get(element);
+    if (result === void 0) {
+      result = computeTextAlternative(element, traversal(context, false));
+      context.names.set(element, result);
+    }
+    return result;
+  }
+  function computeDescription(element, context) {
+    let description = context.descriptions.get(element);
+    if (description === void 0) {
+      description = fromReferences(element, "aria-describedby", traversal(context, true));
+      if (description === "") {
+        const inline = attribute(element, "aria-description");
+        if (inline !== null) {
+          description = normalize(inline);
+        } else {
+          const title = attribute(element, "title");
+          description = title !== null && computeName(element, context).source !== "title" ? normalize(title) : "";
+        }
+      }
+      context.descriptions.set(element, description);
+    }
+    return description;
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/enabled.js
+  var DISABLED_ATTRIBUTE_SUPPORTED = ["BUTTON", "INPUT", "OPTGROUP", "OPTION", "SELECT", "TEXTAREA"];
+  function getPreviousElementSibling(node) {
+    let sibling = node.previousSibling;
+    while (sibling && sibling.nodeType !== 1) {
+      sibling = sibling.previousSibling;
+    }
+    return sibling;
+  }
+  function isInsideDisabledFieldset(element) {
+    let node = element;
+    while (node) {
+      const parent = node.parentNode;
+      if (parent && isElement(parent, "FIELDSET") && getProperty(parent, "disabled")) {
+        if (!isElement(node, "LEGEND")) {
+          return true;
+        }
+        let sibling = getPreviousElementSibling(node);
+        while (sibling) {
+          if (isElement(sibling, "LEGEND")) {
+            return true;
+          }
+          sibling = getPreviousElementSibling(sibling);
+        }
+      }
+      node = parent;
+    }
+    return false;
+  }
+  function isEnabled(element) {
+    const isSupported = DISABLED_ATTRIBUTE_SUPPORTED.some((tagName) => isElement(element, tagName));
+    if (!isSupported) {
+      return true;
+    }
+    if (getProperty(element, "disabled")) {
+      return false;
+    }
+    const parent = element.parentNode;
+    if (parent && parent.nodeType === 1 && isElement(element, "OPTGROUP") || isElement(element, "OPTION")) {
+      return isEnabled(parent);
+    }
+    return !isInsideDisabledFieldset(element);
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/states.js
+  var CHECKED_ROLES = /* @__PURE__ */ new Set(["checkbox", "menuitemcheckbox", "menuitemradio", "radio", "switch"]);
+  var MIXED_ALLOWED = /* @__PURE__ */ new Set(["checkbox", "menuitemcheckbox"]);
+  var ALWAYS_SELECTED_ROLES = /* @__PURE__ */ new Set(["option", "tab", "treeitem"]);
+  var SELECTABLE_ROLES = /* @__PURE__ */ new Set(["columnheader", "gridcell", "row", "rowheader"]);
+  var LEVEL_ROLES = /* @__PURE__ */ new Set(["comment", "listitem", "row", "tablist", "treeitem"]);
+  var VALUE_ROLES = /* @__PURE__ */ new Set([
+    "combobox",
+    "meter",
+    "progressbar",
+    "scrollbar",
+    "searchbox",
+    "slider",
+    "spinbutton",
+    "textbox"
+  ]);
+  var DISABLEABLE_ELEMENTS = /* @__PURE__ */ new Set(["button", "input", "optgroup", "option", "select", "textarea"]);
+  function token(element, name) {
+    const value = element.getAttribute(name);
+    return value === null ? null : value.trim().toLowerCase();
+  }
+  function optionalToken(element, name) {
+    const value = token(element, name);
+    return value === "" || value === "undefined" ? null : value;
+  }
+  function tristate(element, name, allowMixed) {
+    const value = token(element, name);
+    if (value === "true") {
+      return true;
+    }
+    if (value === "mixed" && allowMixed) {
+      return "mixed";
+    }
+    return false;
+  }
+  function checked(element, role) {
+    if (element.localName === "input") {
+      const input = element;
+      if (input.type === "checkbox" || input.type === "radio") {
+        return input.indeterminate && MIXED_ALLOWED.has(role) ? "mixed" : input.checked;
+      }
+    }
+    return tristate(element, "aria-checked", MIXED_ALLOWED.has(role));
+  }
+  function expanded(element) {
+    const value = optionalToken(element, "aria-expanded");
+    if (value !== null) {
+      return value === "true";
+    }
+    if (element.localName === "summary") {
+      const details = element.parentElement;
+      if (details && details.localName === "details") {
+        return details.hasAttribute("open");
+      }
+    }
+    return null;
+  }
+  function selected(element, role) {
+    if (element.localName === "option" && role === "option") {
+      return element.selected;
+    }
+    if (ALWAYS_SELECTED_ROLES.has(role)) {
+      return token(element, "aria-selected") === "true";
+    }
+    if (SELECTABLE_ROLES.has(role)) {
+      const value = optionalToken(element, "aria-selected");
+      return value === null ? null : value === "true";
+    }
+    return null;
+  }
+  function ariaLevel(element) {
+    const value = element.getAttribute("aria-level");
+    if (value === null || !/^\s*\d+\s*$/.test(value)) {
+      return null;
+    }
+    const level2 = parseInt(value, 10);
+    return level2 >= 1 ? level2 : null;
+  }
+  function level(element, role) {
+    if (role === "heading") {
+      const explicit = ariaLevel(element);
+      if (explicit !== null) {
+        return explicit;
+      }
+      const tag2 = /^h([1-6])$/.exec(element.localName);
+      return tag2 ? Number(tag2[1]) : 2;
+    }
+    return LEVEL_ROLES.has(role) ? ariaLevel(element) : null;
+  }
+  function setsAriaDisabled(element) {
+    return token(element, "aria-disabled") === "true";
+  }
+  function parentOrHost(element) {
+    if (element.parentElement) {
+      return element.parentElement;
+    }
+    return element.getRootNode().host || null;
+  }
+  function isDisabledByAncestor(element) {
+    for (let current = parentOrHost(element); current; current = parentOrHost(current)) {
+      if (setsAriaDisabled(current)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function disabled(element, disabledByAncestor) {
+    if (setsAriaDisabled(element) || disabledByAncestor && canTakeFocus(element)) {
+      return true;
+    }
+    return DISABLEABLE_ELEMENTS.has(element.localName) && !isEnabled(element);
+  }
+  function focused(element) {
+    const doc = element.ownerDocument;
+    if (element === doc.body || element === doc.documentElement) {
+      return false;
+    }
+    const root = element.getRootNode();
+    if (root.activeElement !== element) {
+      return false;
+    }
+    return !(element.shadowRoot && element.shadowRoot.activeElement);
+  }
+  function computeStates(element, role, disabledByAncestor) {
+    const states = {};
+    if (CHECKED_ROLES.has(role)) {
+      states.checked = checked(element, role);
+    }
+    if (role === "button") {
+      const pressed = optionalToken(element, "aria-pressed");
+      if (pressed !== null) {
+        states.pressed = tristate(element, "aria-pressed", true);
+      }
+    }
+    const isExpanded = expanded(element);
+    if (isExpanded !== null) {
+      states.expanded = isExpanded;
+    }
+    const isSelected = selected(element, role);
+    if (isSelected !== null) {
+      states.selected = isSelected;
+    }
+    const headingLevel = level(element, role);
+    if (headingLevel !== null) {
+      states.level = headingLevel;
+    }
+    if (disabled(element, disabledByAncestor)) {
+      states.disabled = true;
+    }
+    if (focused(element)) {
+      states.focused = true;
+    }
+    return states;
+  }
+  function computeValue(element, role) {
+    return VALUE_ROLES.has(role) ? embeddedValue(element, role) : null;
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/tree.js
+  var ELEMENT_NODE2 = 1;
+  var TEXT_NODE2 = 3;
+  var CHILDREN_PRESENTATIONAL = /* @__PURE__ */ new Set([
+    "button",
+    "checkbox",
+    "graphics-symbol",
+    "img",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "meter",
+    "option",
+    "progressbar",
+    "radio",
+    "scrollbar",
+    "separator",
+    "slider",
+    "switch",
+    "tab"
+  ]);
+  var LEAF_ELEMENTS = /* @__PURE__ */ new Set(["audio", "frame", "iframe", "textarea", "video"]);
+  function textLeaf(text) {
+    return { role: "text", name: text, description: "", states: {}, children: [] };
+  }
+  function elementNode(element, role, name, context, disabledByAncestor) {
+    const node = {
+      role,
+      name,
+      description: computeDescription(element, context),
+      states: computeStates(element, role, disabledByAncestor),
+      element,
+      children: []
+    };
+    const value = computeValue(element, role);
+    if (value !== null) {
+      node.value = value;
+    }
+    const url = linkUrl(element, role);
+    if (url !== null) {
+      node.url = url;
+    }
+    return node;
+  }
+  var HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+  function linkUrl(element, role) {
+    if (role !== "link" || element.namespaceURI !== HTML_NAMESPACE) {
+      return null;
+    }
+    const local = element.localName;
+    if (local !== "a" && local !== "area" || !element.hasAttribute("href")) {
+      return null;
+    }
+    return element.href;
+  }
+  function normalizeText(text) {
+    return text.replace(/\s+/g, " ").trim();
+  }
+  function producesNode(role, name, context) {
+    return !context.interestingOnly || !(role === "generic" || isPresentational(role)) || name !== "";
+  }
+  function isLeaf(element, role) {
+    return LEAF_ELEMENTS.has(element.localName) || CHILDREN_PRESENTATIONAL.has(role);
+  }
+  function visitElement(element, context, above, out) {
+    if (context.placed.has(element)) {
+      return;
+    }
+    context.placed.add(element);
+    const inherited = above.disabled || !setsAriaDisabled(element) ? above : Object.assign(Object.assign({}, above), { disabled: true });
+    const domParent = element.parentElement;
+    if (domParent && isCollapsedDetailsContent(element, domParent)) {
+      return;
+    }
+    const hidden = hiddenState(element, context);
+    if (hidden === "subtree") {
+      return;
+    }
+    if (hidden === "self") {
+      collectChildren(element, context, Object.assign(Object.assign({}, inherited), { textHidden: true }), out);
+      return;
+    }
+    const role = roleOf(element, context);
+    const name = computeName(element, context);
+    const descend = hidden !== "contents" && !isLeaf(element, role);
+    if (!producesNode(role, name.text, context)) {
+      if (descend) {
+        collectChildren(element, context, Object.assign(Object.assign({}, inherited), { textHidden: false }), out);
+      }
+      return;
+    }
+    const node = elementNode(element, role, name.text, context, above.disabled);
+    if (descend) {
+      collectChildren(element, context, Object.assign(Object.assign({}, inherited), { textHidden: false, textConsumed: inherited.textConsumed || name.source === "content" }), node.children);
+    }
+    out.push(node);
+  }
+  function collectChildren(parent, context, inherited, out) {
+    const textCollapsed = isClosedDetails(parent);
+    const children = flatTreeChildren(parent);
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child.nodeType === TEXT_NODE2) {
+        if (!inherited.textHidden && !inherited.textConsumed && !textCollapsed) {
+          const text = normalizeText(child.nodeValue || "");
+          if (text !== "") {
+            out.push(textLeaf(text));
+          }
+        }
+        continue;
+      }
+      if (child.nodeType === ELEMENT_NODE2 && !context.claimed.has(child)) {
+        visitElement(child, context, inherited, out);
+      }
+    }
+    const owned = context.owned.get(parent);
+    if (owned) {
+      for (const element of owned) {
+        if (isHiddenByAncestor(element, context)) {
+          continue;
+        }
+        visitElement(element, context, Object.assign(Object.assign({}, inherited), { disabled: isDisabledByAncestor(element) }), out);
+      }
+    }
+  }
+  function wouldCycle(target, owner, ownerOf) {
+    for (let current = owner; current; current = ownerOf.get(current) || current.parentElement) {
+      if (target.contains(current)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function collectOwners(element, out) {
+    if (element.hasAttribute("aria-owns")) {
+      out.push(element);
+    }
+    const children = flatTreeChildren(element);
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child.nodeType === ELEMENT_NODE2) {
+        collectOwners(child, out);
+      }
+    }
+  }
+  function recordOwnership(root, context) {
+    const owners = [];
+    collectOwners(root, owners);
+    const ownerOf = /* @__PURE__ */ new Map();
+    for (const owner of owners) {
+      if (isLeaf(owner, roleOf(owner, context))) {
+        continue;
+      }
+      const scope = owner.getRootNode();
+      const targets = [];
+      for (const id of (owner.getAttribute("aria-owns") || "").trim().split(/\s+/)) {
+        const target = id ? scope.getElementById(id) : null;
+        if (target && !context.claimed.has(target) && !wouldCycle(target, owner, ownerOf)) {
+          targets.push(target);
+          context.claimed.add(target);
+          ownerOf.set(target, owner);
+        }
+      }
+      if (targets.length) {
+        context.owned.set(owner, targets);
+      }
+    }
+  }
+  function buildTree(root, context) {
+    recordOwnership(root, context);
+    context.placed.add(root);
+    const role = roleOf(root, context);
+    const name = computeName(root, context);
+    const disabledByAncestor = isDisabledByAncestor(root);
+    const node = elementNode(root, role, name.text, context, disabledByAncestor);
+    const hidden = hiddenState(root, context);
+    const descend = hidden !== "subtree" && hidden !== "contents" && !isLeaf(root, role) && !isHiddenByAncestor(root, context);
+    if (descend) {
+      collectChildren(root, context, {
+        textHidden: hidden === "self",
+        textConsumed: name.source === "content",
+        disabled: disabledByAncestor || setsAriaDisabled(root)
+      }, node.children);
+    }
+    return node;
+  }
+
+  // ../../node_modules/@selenium/atoms/dist/typescript/core/accessibility/snapshot.js
+  var DOCUMENT_NODE2 = 9;
+  function isDocument(node) {
+    return !!node && typeof node === "object" && node.nodeType === DOCUMENT_NODE2;
+  }
+  function resolveRoot(root) {
+    if (root === void 0 || root === null) {
+      return document.documentElement;
+    }
+    if (isDocument(root)) {
+      return root.documentElement;
+    }
+    if (!isElement(root)) {
+      throw new Error("accessibilitySnapshot: root must be an Element or a Document");
+    }
+    if (!root.isConnected) {
+      throw new Error("accessibilitySnapshot: root is detached from its document");
+    }
+    return root;
+  }
+  function accessibilitySnapshot(root, options) {
+    return buildTree(resolveRoot(root), createContext(options));
+  }
+  var snapshot_default = accessibilitySnapshot;
+
+  // src/tree.ts
+  var STATE_ORDER = [
+    "hidden",
+    "disabled",
+    "focusable",
+    "focused",
+    "checked",
+    "selected",
+    "expanded",
+    "modal",
+    "readonly",
+    "required",
+    "invalid"
+  ];
+  var PRESS = /* @__PURE__ */ new Set([
+    "button",
+    "link",
+    "checkbox",
+    "radio",
+    "switch",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "treeitem"
+  ]);
+  var TYPE = /* @__PURE__ */ new Set(["textbox", "searchbox", "spinbutton"]);
+  function collapse(s) {
+    return s.replace(/\s+/g, " ").trim();
+  }
+  function isElement2(n) {
+    return n.nodeType === 1;
+  }
+  function isText(n) {
+    return n.nodeType === 3;
+  }
+  function tag(el) {
+    return el.localName;
+  }
+  function flatChildren(n) {
+    if (isElement2(n) && n.shadowRoot) return [...n.shadowRoot.childNodes];
+    if (isElement2(n) && tag(n) === "details" && !n.open) {
+      const summary = [...n.children].find((c) => tag(c) === "summary");
+      return summary ? [summary] : [];
+    }
+    if (isElement2(n) && tag(n) === "slot") {
+      const assigned = n.assignedNodes();
+      return assigned.length ? assigned : [...n.childNodes];
+    }
+    return [...n.childNodes];
+  }
+  function flatParent(n) {
+    const slot = n.assignedSlot;
+    if (slot) return slot;
+    const p = n.parentNode;
+    if (p && p.nodeType === 11) return p.host;
+    return p;
+  }
+  function contains(outer, inner) {
+    for (let n = inner; n; n = flatParent(n)) if (n === outer) return true;
+    return false;
+  }
+  function isEditableRoot(el) {
+    const h = el;
+    return h.isContentEditable === true && !(h.parentElement?.isContentEditable ?? false);
+  }
+  function isFileInput(el) {
+    return tag(el) === "input" && el.type === "file";
+  }
+  function deepActive(doc) {
+    let a = doc.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  }
+  function statesOf(el, role, aria, hidden, focused2) {
+    const s = /* @__PURE__ */ new Set();
+    if (hidden) s.add("hidden");
+    const disabled2 = aria["disabled"] === true || el.matches(":disabled");
+    if (disabled2) s.add("disabled");
+    const h = el;
+    if (!disabled2 && (h.tabIndex >= 0 || el.hasAttribute("tabindex") || isEditableRoot(el))) s.add("focusable");
+    if (el === focused2 || aria["focused"] === true) s.add("focused");
+    if (aria["checked"] === true) s.add("checked");
+    if (aria["selected"] === true) s.add("selected");
+    if (aria["expanded"] === true) s.add("expanded");
+    const ariaTrue = (attr) => el.getAttribute(attr) === "true";
+    if ((role === "dialog" || role === "alertdialog") && (el.matches(":modal") || ariaTrue("aria-modal"))) {
+      s.add("modal");
+    }
+    const t = tag(el);
+    if ((t === "input" || t === "textarea") && el.readOnly || ariaTrue("aria-readonly")) {
+      s.add("readonly");
+    }
+    if (el.required === true || ariaTrue("aria-required")) s.add("required");
+    if (ariaTrue("aria-invalid") || matchesSafe(el, ":user-invalid")) s.add("invalid");
+    return STATE_ORDER.filter((x) => s.has(x));
+  }
+  function matchesSafe(el, selector) {
+    try {
+      return el.matches(selector);
+    } catch {
+      return false;
+    }
+  }
+  function actionsOf(el, role) {
+    if (role === "combobox") return tag(el) === "select" ? ["press"] : ["type"];
+    if (PRESS.has(role)) return ["press"];
+    if (TYPE.has(role)) return ["type"];
+    return [];
+  }
+  var SAMPLES = [
+    [0.5, 0.5],
+    [0.25, 0.25],
+    [0.75, 0.25],
+    [0.25, 0.75],
+    [0.75, 0.75]
+  ];
+  function union(boxes) {
+    const left = Math.min(...boxes.map((b) => b.left));
+    const top = Math.min(...boxes.map((b) => b.top));
+    const right = Math.max(...boxes.map((b) => b.right));
+    const bottom = Math.max(...boxes.map((b) => b.bottom));
+    return new DOMRect(left, top, right - left, bottom - top);
+  }
+  function boundsOf(r) {
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  function deepElementFromPoint(doc, x, y) {
+    let e = doc.elementFromPoint(x, y);
+    while (e?.shadowRoot) {
+      const inner = e.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === e) break;
+      e = inner;
+    }
+    return e;
+  }
+  var Builder = class {
+    ids;
+    next;
+    doc;
+    focused;
+    opacity = /* @__PURE__ */ new Map();
+    /** Elements that are nodes of the snapshot; text under any other element belongs to its nearest one. */
+    nodes = /* @__PURE__ */ new Set();
+    emitted = /* @__PURE__ */ new Map();
+    shadowRoots = [];
+    constructor(doc, ids, next) {
+      this.doc = doc;
+      this.ids = ids;
+      this.next = next;
+      this.focused = deepActive(doc);
+    }
+    id(n) {
+      let id = this.ids.get(n);
+      if (!id) {
+        id = `n${this.next.n++}`;
+        this.ids.set(n, id);
+      }
+      return id;
+    }
+    build() {
+      const win = this.doc.defaultView;
+      const root = {
+        id: "n0",
+        role: "document",
+        name: collapse(this.doc.title),
+        states: [],
+        actions: [],
+        bounds: { x: 0, y: 0, width: win.innerWidth, height: win.innerHeight },
+        owner: "page",
+        children: []
+      };
+      this.ids.set(this.doc, "n0");
+      this.emitted.set(this.doc, "n0");
+      const html = this.doc.documentElement;
+      if (!html) return root;
+      this.findShadowRoots(html);
+      const snapshot = snapshot_default(this.doc);
+      this.collect(snapshot);
+      root.children = this.children(snapshot, html, "n0");
+      return root;
+    }
+    /** Every open shadow root, so the probe can watch them for changes. */
+    findShadowRoots(el) {
+      if (el.shadowRoot) {
+        this.shadowRoots.push(el.shadowRoot);
+        for (const c of el.shadowRoot.children) this.findShadowRoots(c);
+      }
+      for (const c of el.children) this.findShadowRoots(c);
+    }
+    collect(n) {
+      if (n.element) this.nodes.add(n.element);
+      n.children.forEach((c) => this.collect(c));
+    }
+    /**
+     * The rendered text nodes an element holds in the flat tree, stopping at
+     * elements that are nodes of their own. These are the candidates for the
+     * snapshot's text leaves under it.
+     */
+    texts(el, out = []) {
+      for (const c of flatChildren(el)) {
+        if (isText(c)) {
+          if (collapse(c.data)) out.push(c);
+        } else if (isElement2(c) && !this.nodes.has(c)) {
+          this.texts(c, out);
+        }
+      }
+      return out;
+    }
+    children(n, el, parentId) {
+      const candidates = this.texts(el);
+      const out = [];
+      n.children.forEach((c, i) => {
+        if (c.element) {
+          out.push(this.element(c, c.element));
+          return;
+        }
+        const at = candidates.findIndex((t) => collapse(t.data) === c.name);
+        const text = at >= 0 ? candidates.splice(0, at + 1)[at] : void 0;
+        out.push(this.text(c, text, el, `${parentId}.t${i}`));
+      });
+      return out;
+    }
+    element(n, el) {
+      let role = n.role;
+      let value = n.value;
+      let leaf = false;
+      if (role === "generic" && isEditableRoot(el)) {
+        role = "textbox";
+        value = collapse(el.innerText);
+        leaf = true;
+      } else if (isFileInput(el)) {
+        role = "button";
+      }
+      let boxes;
+      if (getComputedStyle(el).display === "contents") {
+        const range = this.doc.createRange();
+        range.selectNodeContents(el);
+        boxes = [...range.getClientRects()];
+      } else {
+        boxes = [...el.getClientRects()];
+      }
+      const r = boxes.length ? union(boxes) : el.getBoundingClientRect();
+      const node = {
+        id: this.id(el),
+        role,
+        name: n.name,
+        states: statesOf(el, role, n.states, this.hiddenAt(el, boxes, [el]), this.focused),
+        actions: actionsOf(el, role),
+        bounds: boundsOf(r),
+        children: []
+      };
+      if (value !== void 0) node.value = value;
+      this.emitted.set(el, node.id);
+      if (!leaf) node.children = this.children(n, el, node.id);
+      return node;
+    }
+    text(n, t, holder, fallbackId) {
+      let boxes = [];
+      let r;
+      let hidden = false;
+      if (t) {
+        const range = this.doc.createRange();
+        range.selectNodeContents(t);
+        boxes = [...range.getClientRects()];
+        r = range.getBoundingClientRect();
+        const parent = flatParent(t);
+        const owner = parent && isElement2(parent) ? parent : holder;
+        const self = t.parentElement && t.parentElement !== owner ? [owner, t.parentElement] : [owner];
+        hidden = this.hiddenAt(owner, boxes, self);
+      } else {
+        r = holder.getBoundingClientRect();
+      }
+      const node = {
+        id: t ? this.id(t) : fallbackId,
+        role: "text",
+        name: n.name,
+        states: hidden ? ["hidden"] : [],
+        actions: [],
+        bounds: boundsOf(r),
+        children: []
+      };
+      if (t) this.emitted.set(t, node.id);
+      return node;
+    }
+    /** Whether the element or a flat-tree ancestor is fully transparent. */
+    transparent(el) {
+      if (!el) return false;
+      const cached = this.opacity.get(el);
+      if (cached !== void 0) return cached;
+      const parent = flatParent(el);
+      const t = parseFloat(getComputedStyle(el).opacity) === 0 || parent !== null && isElement2(parent) && this.transparent(parent);
+      this.opacity.set(el, t);
+      return t;
+    }
+    /**
+     * Rendered but not really visible: zero size, transparent, inert, placed
+     * off the page, clipped away by an overflow container, or covered at every
+     * sample point. `boxes` are the element's client rects (several when
+     * inline content wraps); `self` is what a hit-test must land in.
+     */
+    hiddenAt(el, boxes, self) {
+      const sized = boxes.filter((b) => b.width > 0 && b.height > 0);
+      if (sized.length === 0) return true;
+      if (this.transparent(el)) return true;
+      if (el.closest("[inert]")) return true;
+      const win = this.doc.defaultView;
+      const r = union(sized);
+      if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
+      if (this.clipped(el, r)) return true;
+      if (getComputedStyle(el).pointerEvents === "none") return false;
+      let inView = false;
+      for (const b of sized) {
+        for (const [fx, fy] of SAMPLES) {
+          const x = b.x + b.width * fx;
+          const y = b.y + b.height * fy;
+          if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) continue;
+          inView = true;
+          const hit = deepElementFromPoint(this.doc, x, y);
+          if (self.some((s) => contains(s, hit))) return false;
+        }
+      }
+      return inView;
+    }
+    /** Whether an overflow-clipping ancestor cuts the box away entirely. */
+    clipped(el, r) {
+      const scroller = this.doc.scrollingElement;
+      for (let p = flatParent(el); p && isElement2(p); p = flatParent(p)) {
+        if (p === scroller || p === this.doc.body) continue;
+        const st = getComputedStyle(p);
+        if (st.overflowX === "visible" && st.overflowY === "visible") continue;
+        const c = p.getBoundingClientRect();
+        const outX = st.overflowX !== "visible" && (r.right <= c.left || r.left >= c.right);
+        const outY = st.overflowY !== "visible" && (r.bottom <= c.top || r.top >= c.bottom);
+        if (outX || outY) return true;
+      }
+      return false;
+    }
+  };
+  function createTreeProbe(doc, send) {
+    const win = doc.defaultView;
+    const ids = /* @__PURE__ */ new WeakMap();
+    const counter = { n: 1 };
+    const observed = /* @__PURE__ */ new WeakSet();
+    const observer = new win.MutationObserver(schedule);
+    const options = { subtree: true, childList: true, attributes: true, characterData: true };
+    let emitted = /* @__PURE__ */ new Map();
+    let version = 1;
+    let current = build();
+    let pending;
+    function build() {
+      const b = new Builder(doc, ids, counter);
+      const root = b.build();
+      emitted = b.emitted;
+      for (const sr of b.shadowRoots) {
+        if (!observed.has(sr)) {
+          observed.add(sr);
+          observer.observe(sr, options);
+          sr.addEventListener("scroll", schedule, true);
+        }
+      }
+      return root;
+    }
+    function flush() {
+      if (pending !== void 0) {
+        win.clearTimeout(pending);
+        pending = void 0;
+      }
+      const next = build();
+      const diff = diffTrees(version, version + 1, current, next);
+      current = next;
+      if (diff.ops.length) {
+        version += 1;
+        send({ type: "tree.diff", diff });
+      }
+    }
+    function schedule() {
+      if (pending === void 0) pending = win.setTimeout(flush, 0);
+    }
+    observer.observe(doc, options);
+    const docEvents = [
+      "input",
+      "change",
+      "focusin",
+      "focusout",
+      "scroll",
+      "toggle",
+      "pointerover",
+      "pointerout",
+      "transitionstart",
+      "transitionend",
+      "animationstart",
+      "animationend",
+      "load"
+    ];
+    for (const e of docEvents) doc.addEventListener(e, schedule, true);
+    win.addEventListener("resize", schedule);
+    doc.fonts?.addEventListener("loadingdone", schedule);
+    return {
+      snapshot() {
+        flush();
+        return { version, root: structuredClone(current) };
+      },
+      hitTest(x, y) {
+        flush();
+        let n = deepElementFromPoint(doc, x, y);
+        if (!n) return null;
+        for (; n; n = flatParent(n)) {
+          const id = emitted.get(n);
+          if (id) return id;
+        }
+        return current.id;
+      },
+      stop() {
+        observer.disconnect();
+        for (const e of docEvents) doc.removeEventListener(e, schedule, true);
+        win.removeEventListener("resize", schedule);
+        doc.fonts?.removeEventListener("loadingdone", schedule);
+        if (pending !== void 0) win.clearTimeout(pending);
+      }
+    };
+  }
+  function walk(n, out = []) {
+    out.push(n);
+    for (const c of n.children) walk(c, out);
+    return out;
+  }
+  function uniqueIds(root) {
+    const ids = /* @__PURE__ */ new Set();
+    for (const n of walk(root)) {
+      if (ids.has(n.id)) throw new Error(`node id ${n.id} appears more than once in the tree`);
+      ids.add(n.id);
+    }
+    return ids;
+  }
+  function parents(root) {
+    const out = /* @__PURE__ */ new Map();
+    const go = (n, p) => {
+      out.set(n.id, p);
+      for (const c of n.children) go(c, n.id);
+    };
+    go(root, null);
+    return out;
+  }
+  function sameBounds(a, b) {
+    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+  }
+  function sameList(a, b) {
+    return a.length === b.length && a.every((x, i) => x === b[i]);
+  }
+  function longestIncreasing(xs) {
+    const tails = [];
+    const prev = [];
+    xs.forEach((x, i) => {
+      let lo = 0;
+      let hi = tails.length;
+      while (lo < hi) {
+        const mid = lo + hi >> 1;
+        if (xs[tails[mid]] < x) lo = mid + 1;
+        else hi = mid;
+      }
+      prev[i] = lo > 0 ? tails[lo - 1] : void 0;
+      tails[lo] = i;
+    });
+    const keep = /* @__PURE__ */ new Set();
+    for (let at = tails.at(-1); at !== void 0; at = prev[at]) keep.add(at);
+    return keep;
+  }
+  function changed(o, n) {
+    const f = {};
+    if (o.role !== n.role) f.role = n.role;
+    if (o.name !== n.name) f.name = n.name;
+    if (o.value !== n.value && n.value !== void 0) f.value = n.value;
+    if (!sameList(o.states, n.states)) f.states = [...n.states];
+    if (!sameList(o.actions, n.actions)) f.actions = [...n.actions];
+    if (!sameBounds(o.bounds, n.bounds)) f.bounds = { ...n.bounds };
+    return Object.keys(f).length ? f : void 0;
+  }
+  function diffTrees(from, to, old, next) {
+    if (old.id !== next.id) throw new Error(`cannot diff trees with different roots (${old.id} and ${next.id})`);
+    uniqueIds(old);
+    uniqueIds(next);
+    const oldParents = parents(old);
+    const newParents = parents(next);
+    const oldNodes = new Map(walk(old).map((n) => [n.id, n]));
+    const replaced = /* @__PURE__ */ new Set();
+    const mark = (n) => {
+      const o = oldNodes.get(n.id);
+      if (o) {
+        if (o.value !== void 0 && n.value === void 0 || o.owner !== n.owner || oldParents.get(n.id) !== newParents.get(n.id)) {
+          replaced.add(n.id);
+        }
+        const kept = n.children.map((c) => c.id).filter((id) => oldParents.get(id) === n.id);
+        const oldPos = new Map(o.children.map((c, i) => [c.id, i]));
+        const stay = longestIncreasing(kept.map((id) => oldPos.get(id)));
+        kept.forEach((id, i) => {
+          if (!stay.has(i)) replaced.add(id);
+        });
+      }
+      n.children.forEach(mark);
+    };
+    mark(next);
+    if (replaced.has(next.id)) throw new Error(`the root ${next.id} changed in a way a diff cannot say`);
+    const ops = [];
+    const removes = (o) => {
+      for (const c of o.children) {
+        if (!newParents.has(c.id) || replaced.has(c.id)) ops.push({ op: "remove", id: c.id });
+        else removes(c);
+      }
+    };
+    const addsAndChanges = (n) => {
+      const o = oldNodes.get(n.id);
+      const fields = o && changed(o, n);
+      if (fields) ops.push({ op: "change", id: n.id, fields });
+      n.children.forEach((c, index) => {
+        if (!oldNodes.has(c.id) || replaced.has(c.id)) {
+          ops.push({ op: "add", parent: n.id, index, node: structuredClone(c) });
+        } else addsAndChanges(c);
+      });
+    };
+    removes(old);
+    addsAndChanges(next);
+    return { from_version: from, to_version: to, ops };
+  }
+  function findIn(n, id) {
+    if (n.id === id) return n;
+    for (const c of n.children) {
+      const f = findIn(c, id);
+      if (f) return f;
+    }
+    return void 0;
+  }
+  function applyDiff(root, diff) {
+    const r = structuredClone(root);
+    const ids = uniqueIds(r);
+    for (const op of diff.ops) {
+      if (op.op === "add") {
+        const p = findIn(r, op.parent);
+        if (!p) throw new Error(`add: no parent ${op.parent}`);
+        if (op.index > p.children.length) throw new Error(`add: index ${op.index} is past the end of ${op.parent}`);
+        for (const n of walk(op.node)) {
+          if (ids.has(n.id)) throw new Error(`add: node id ${n.id} is already in the tree`);
+          ids.add(n.id);
+        }
+        p.children.splice(op.index, 0, structuredClone(op.node));
+      } else if (op.op === "remove") {
+        if (op.id === r.id) throw new Error("remove: the root cannot be removed");
+        const take = (n) => {
+          const i = n.children.findIndex((c) => c.id === op.id);
+          if (i >= 0) return n.children.splice(i, 1)[0];
+          for (const c of n.children) {
+            const t = take(c);
+            if (t) return t;
+          }
+          return void 0;
+        };
+        const gone = take(r);
+        if (!gone) throw new Error(`remove: no node ${op.id}`);
+        for (const n of walk(gone)) ids.delete(n.id);
+      } else {
+        const n = findIn(r, op.id);
+        if (!n) throw new Error(`change: no node ${op.id}`);
+        Object.assign(n, structuredClone(op.fields));
+      }
+    }
+    return r;
+  }
+  return __toCommonJS(tree_exports);
+})();

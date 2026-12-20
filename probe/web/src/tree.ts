@@ -1,14 +1,25 @@
-// The semantic tree builder (workstream W4). Runs in the page; must stay a
-// single module with no imports so it can be injected as one script.
+// The semantic tree builder (workstream W4). Runs in the page.
 //
-// The tree holds what a user can perceive and do: elements with a role
-// (explicit or implied by HTML), and text that no named element absorbs.
-// Generic containers are flattened away. Names follow the accessible name
-// computation (aria-labelledby, aria-label, native labels, content, title,
-// placeholder). States and actions use the vocabulary documented in
-// crates/plumb-semantic: a node that is rendered but cannot really be seen
-// (zero size, fully transparent, or covered at its centre) is "hidden";
-// what is not rendered at all, or is aria-hidden, is left out.
+// Roles, names, values and the ARIA states come from the Selenium atoms'
+// accessibility snapshot, which follows WAI-ARIA 1.2, html-aam and accname
+// 1.2: what is hidden in the accname sense (not rendered, aria-hidden,
+// inert) is left out, generic wrappers are flattened away, and text that an
+// ancestor's name already holds is not repeated. On top of that this module
+// adds what the snapshot does not have: stable ids, bounds, real visibility
+// (a node that is rendered but cannot really be seen, being zero-size,
+// transparent, clipped, off the page or covered, is "hidden"), focusability
+// and the actions a user can take, in the vocabulary documented in
+// crates/plumb-semantic, plus change notifications as versioned diffs.
+//
+// Two deliberate departures from the snapshot, matching what Chromium's own
+// tree exposes: an editable root (contenteditable) is a textbox, and a file
+// input is a button.
+//
+// src/tree.ts and the atoms are bundled into generated/tree.js (npm run
+// bundle -w probe/web), which the daemon injects over WebDriver BiDi.
+
+import accessibilitySnapshot from "@selenium/atoms/accessibility-snapshot";
+import type { AccessibilityNode } from "@selenium/atoms/accessibility-snapshot";
 
 export interface Bounds {
   x: number;
@@ -58,7 +69,6 @@ export interface TreeProbe {
   stop(): void;
 }
 
-
 const STATE_ORDER = [
   "hidden",
   "disabled",
@@ -72,31 +82,6 @@ const STATE_ORDER = [
   "required",
   "invalid",
 ];
-
-/** Roles named by their content; their text is absorbed into the name. */
-const NAME_FROM_CONTENT = new Set([
-  "button",
-  "cell",
-  "checkbox",
-  "columnheader",
-  "gridcell",
-  "heading",
-  "link",
-  "menuitem",
-  "menuitemcheckbox",
-  "menuitemradio",
-  "option",
-  "radio",
-  "row",
-  "rowheader",
-  "switch",
-  "tab",
-  "tooltip",
-  "treeitem",
-]);
-
-/** Roles whose children are not part of the tree. */
-const LEAF = new Set(["textbox", "searchbox", "spinbutton", "slider", "progressbar", "meter", "combobox", "img", "separator"]);
 
 const PRESS = new Set([
   "button",
@@ -112,8 +97,6 @@ const PRESS = new Set([
   "treeitem",
 ]);
 const TYPE = new Set(["textbox", "searchbox", "spinbutton"]);
-
-const GENERIC = "generic";
 
 function collapse(s: string): string {
   return s.replace(/\s+/g, " ").trim();
@@ -162,244 +145,13 @@ function contains(outer: Node, inner: Node | null): boolean {
   return false;
 }
 
-function hasName(el: Element): boolean {
-  return !!(el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")?.trim());
-}
-
-function inputRole(el: HTMLInputElement): string {
-  switch (el.type) {
-    case "button":
-    case "submit":
-    case "reset":
-    case "image":
-      return "button";
-    case "checkbox":
-      return "checkbox";
-    case "radio":
-      return "radio";
-    case "range":
-      return "slider";
-    case "number":
-      return "spinbutton";
-    case "search":
-      return "searchbox";
-    case "hidden":
-      return GENERIC;
-    case "file":
-      return "button";
-    default:
-      return el.hasAttribute("list") ? "combobox" : "textbox";
-  }
-}
-
-function implicitRole(el: Element): string {
-  switch (tag(el)) {
-    case "a":
-    case "area":
-      return el.hasAttribute("href") ? "link" : GENERIC;
-    case "button":
-      return "button";
-    case "input":
-      return inputRole(el as HTMLInputElement);
-    case "select": {
-      const s = el as HTMLSelectElement;
-      return s.multiple || s.size > 1 ? "listbox" : "combobox";
-    }
-    case "option":
-      return "option";
-    case "textarea":
-      return "textbox";
-    case "h1":
-    case "h2":
-    case "h3":
-    case "h4":
-    case "h5":
-    case "h6":
-      return "heading";
-    case "ul":
-    case "ol":
-    case "menu":
-      return "list";
-    case "li":
-      return "listitem";
-    case "nav":
-      return "navigation";
-    case "main":
-      return "main";
-    case "aside":
-      return "complementary";
-    case "header":
-      return el.parentElement?.closest("article, aside, main, nav, section") ? GENERIC : "banner";
-    case "footer":
-      return el.parentElement?.closest("article, aside, main, nav, section") ? GENERIC : "contentinfo";
-    case "section":
-      return hasName(el) ? "region" : GENERIC;
-    case "form":
-      return hasName(el) ? "form" : GENERIC;
-    case "article":
-      return "article";
-    case "dialog":
-      return "dialog";
-    case "img":
-      return el.getAttribute("alt") === "" ? GENERIC : "img";
-    case "table":
-      return "table";
-    case "tr":
-      return "row";
-    case "td":
-      return "cell";
-    case "th":
-      return el.getAttribute("scope") === "row" ? "rowheader" : "columnheader";
-    case "p":
-      return "paragraph";
-    case "fieldset":
-    case "details":
-      return "group";
-    case "summary":
-      return el.parentElement && tag(el.parentElement) === "details" ? "button" : GENERIC;
-    case "progress":
-      return "progressbar";
-    case "meter":
-      return "meter";
-    case "hr":
-      return "separator";
-    case "output":
-      return "status";
-    case "figure":
-      return "figure";
-  }
-  if (isEditableRoot(el)) return "textbox";
-  return GENERIC;
-}
-
 function isEditableRoot(el: Element): boolean {
   const h = el as HTMLElement;
   return h.isContentEditable === true && !(h.parentElement?.isContentEditable ?? false);
 }
 
-function roleOf(el: Element): string {
-  const explicit = el.getAttribute("role")?.trim().split(/\s+/)[0];
-  if (explicit) return explicit === "none" || explicit === "presentation" ? GENERIC : explicit;
-  return implicitRole(el);
-}
-
-function rootOf(el: Node): Document | ShadowRoot {
-  return el.getRootNode() as Document | ShadowRoot;
-}
-
-/** Whether an element and its subtree are left out: not rendered, or aria-hidden. */
-function excluded(el: Element): boolean {
-  if (el.getAttribute("aria-hidden") === "true") return true;
-  const style = getComputedStyle(el);
-  return style.display === "none" || style.contentVisibility === "hidden";
-}
-
-/** What a control shows as its value; passwords are masked as browsers do. */
-function controlValue(el: HTMLInputElement | HTMLTextAreaElement): string {
-  return el.type === "password" ? "•".repeat(el.value.length) : el.value;
-}
-
-/** The text an element contributes to a name computed from content, leaving out `skip`. */
-function contentText(n: Node, top: boolean, skip?: Node): string {
-  if (n === skip) return "";
-  if (isText(n)) return n.data;
-  if (!isElement(n)) return "";
-  if (!top) {
-    if (excluded(n)) return "";
-    if (getComputedStyle(n).visibility !== "visible") return "";
-    const label = n.getAttribute("aria-label")?.trim();
-    if (label) return label;
-    const t = tag(n);
-    if (t === "img") return n.getAttribute("alt") ?? "";
-    if (t === "input" || t === "textarea") return controlValue(n as HTMLInputElement);
-    if (t === "select") return (n as HTMLSelectElement).selectedOptions[0]?.text ?? "";
-  }
-  const inner = flatChildren(n)
-    .map((c) => contentText(c, false, skip))
-    .join("");
-  const display = getComputedStyle(n).display;
-  return display.startsWith("inline") || top ? inner : ` ${inner} `;
-}
-
-function labelledBy(el: Element): string | undefined {
-  const ids = el.getAttribute("aria-labelledby")?.trim();
-  if (!ids) return undefined;
-  const root = rootOf(el);
-  const parts = ids
-    .split(/\s+/)
-    .map((id) => root.getElementById(id))
-    .filter((e): e is HTMLElement => e !== null)
-    .map((e) => collapse(e.getAttribute("aria-label")?.trim() || contentText(e, true)));
-  const name = collapse(parts.join(" "));
-  return name || undefined;
-}
-
-function nativeName(el: Element): string | undefined {
-  const t = tag(el);
-  if (t === "input") {
-    const i = el as HTMLInputElement;
-    if (i.type === "submit") return i.value || "Submit";
-    if (i.type === "reset") return i.value || "Reset";
-    if (i.type === "button") return i.value || undefined;
-    if (i.type === "image") return i.alt || undefined;
-  }
-  if (t === "input" || t === "select" || t === "textarea") {
-    const labels = [...((el as HTMLInputElement).labels ?? [])];
-    const name = collapse(labels.map((l) => contentText(l, true, el)).join(" "));
-    if (name) return name;
-  }
-  if (t === "img") return el.getAttribute("alt") || undefined;
-  const firstChild = (selector: string) =>
-    [...el.children].find((c) => c.matches(selector)) as Element | undefined;
-  if (t === "fieldset") {
-    const legend = firstChild("legend");
-    return legend ? collapse(contentText(legend, true)) || undefined : undefined;
-  }
-  if (t === "table") {
-    const caption = firstChild("caption");
-    return caption ? collapse(contentText(caption, true)) || undefined : undefined;
-  }
-  if (t === "figure") {
-    const cap = firstChild("figcaption");
-    return cap ? collapse(contentText(cap, true)) || undefined : undefined;
-  }
-  return undefined;
-}
-
-function nameOf(el: Element, role: string): string {
-  const byRef = labelledBy(el);
-  if (byRef) return byRef;
-  const label = el.getAttribute("aria-label")?.trim();
-  if (label) return collapse(label);
-  const native = nativeName(el);
-  if (native) return collapse(native);
-  if (NAME_FROM_CONTENT.has(role)) {
-    const fromContent = collapse(contentText(el, true));
-    if (fromContent) return fromContent;
-  }
-  const title = el.getAttribute("title")?.trim();
-  if (title) return collapse(title);
-  const placeholder = el.getAttribute("placeholder")?.trim();
-  if (placeholder) return collapse(placeholder);
-  return "";
-}
-
-function valueOf(el: Element, role: string): string | undefined {
-  const t = tag(el);
-  if (role === "combobox" && t === "select") {
-    return collapse((el as HTMLSelectElement).selectedOptions[0]?.text ?? "");
-  }
-  if (t === "input" || t === "textarea") {
-    if (["textbox", "searchbox", "spinbutton", "slider", "combobox"].includes(role)) {
-      return controlValue(el as HTMLInputElement);
-    }
-    return undefined;
-  }
-  if (t === "progress") return String((el as HTMLProgressElement).value);
-  if (t === "meter") return String((el as HTMLMeterElement).value);
-  if (role === "textbox" && isEditableRoot(el)) return collapse((el as HTMLElement).innerText);
-  const text = el.getAttribute("aria-valuetext") ?? el.getAttribute("aria-valuenow");
-  return text ?? undefined;
+function isFileInput(el: Element): boolean {
+  return tag(el) === "input" && (el as HTMLInputElement).type === "file";
 }
 
 function deepActive(doc: Document): Element | null {
@@ -408,41 +160,34 @@ function deepActive(doc: Document): Element | null {
   return a;
 }
 
-function aria(el: Element, attr: string): boolean {
-  return el.getAttribute(attr) === "true";
-}
-
-function statesOf(el: Element, role: string, hidden: boolean, focused: Element | null): string[] {
+/** The states Plumb reports: the snapshot's ARIA states plus its own. */
+function statesOf(
+  el: Element,
+  role: string,
+  aria: AccessibilityNode["states"],
+  hidden: boolean,
+  focused: Element | null,
+): string[] {
   const s = new Set<string>();
   if (hidden) s.add("hidden");
-  const disabled = el.matches(":disabled") || aria(el, "aria-disabled");
-  const inert = el.closest("[inert]") !== null;
+  const disabled = aria["disabled"] === true || el.matches(":disabled");
   if (disabled) s.add("disabled");
   const h = el as HTMLElement;
-  if (!disabled && !inert && (h.tabIndex >= 0 || el.hasAttribute("tabindex") || isEditableRoot(el))) {
-    s.add("focusable");
-  }
-  if (el === focused) s.add("focused");
-  const t = tag(el);
-  if (t === "input" && ["checkbox", "radio"].includes((el as HTMLInputElement).type)) {
-    if ((el as HTMLInputElement).checked) s.add("checked");
-  } else if (aria(el, "aria-checked")) s.add("checked");
-  if (t === "option" ? (el as HTMLOptionElement).selected : aria(el, "aria-selected")) s.add("selected");
-  const details = el.parentElement;
-  if (
-    aria(el, "aria-expanded") ||
-    (t === "summary" && details && tag(details) === "details" && (details as HTMLDetailsElement).open)
-  ) {
-    s.add("expanded");
-  }
-  if ((role === "dialog" || role === "alertdialog") && (el.matches(":modal") || aria(el, "aria-modal"))) {
+  if (!disabled && (h.tabIndex >= 0 || el.hasAttribute("tabindex") || isEditableRoot(el))) s.add("focusable");
+  if (el === focused || aria["focused"] === true) s.add("focused");
+  if (aria["checked"] === true) s.add("checked");
+  if (aria["selected"] === true) s.add("selected");
+  if (aria["expanded"] === true) s.add("expanded");
+  const ariaTrue = (attr: string) => el.getAttribute(attr) === "true";
+  if ((role === "dialog" || role === "alertdialog") && (el.matches(":modal") || ariaTrue("aria-modal"))) {
     s.add("modal");
   }
-  if (((t === "input" || t === "textarea") && (el as HTMLInputElement).readOnly) || aria(el, "aria-readonly")) {
+  const t = tag(el);
+  if (((t === "input" || t === "textarea") && (el as HTMLInputElement).readOnly) || ariaTrue("aria-readonly")) {
     s.add("readonly");
   }
-  if ((el as HTMLInputElement).required === true || aria(el, "aria-required")) s.add("required");
-  if (aria(el, "aria-invalid") || matchesSafe(el, ":user-invalid")) s.add("invalid");
+  if ((el as HTMLInputElement).required === true || ariaTrue("aria-required")) s.add("required");
+  if (ariaTrue("aria-invalid") || matchesSafe(el, ":user-invalid")) s.add("invalid");
   return STATE_ORDER.filter((x) => s.has(x));
 }
 
@@ -499,6 +244,8 @@ class Builder {
   private doc: Document;
   private focused: Element | null;
   private opacity = new Map<Element, boolean>();
+  /** Elements that are nodes of the snapshot; text under any other element belongs to its nearest one. */
+  private nodes = new Set<Element>();
   emitted = new Map<Node, string>();
   shadowRoots: ShadowRoot[] = [];
 
@@ -532,8 +279,126 @@ class Builder {
     };
     this.ids.set(this.doc, "n0");
     this.emitted.set(this.doc, "n0");
-    if (this.doc.documentElement) this.visit(this.doc.documentElement, root.children, false);
+    const html = this.doc.documentElement;
+    if (!html) return root;
+    this.findShadowRoots(html);
+    const snapshot = accessibilitySnapshot(this.doc);
+    this.collect(snapshot);
+    root.children = this.children(snapshot, html, "n0");
     return root;
+  }
+
+  /** Every open shadow root, so the probe can watch them for changes. */
+  private findShadowRoots(el: Element): void {
+    if (el.shadowRoot) {
+      this.shadowRoots.push(el.shadowRoot);
+      for (const c of el.shadowRoot.children) this.findShadowRoots(c);
+    }
+    for (const c of el.children) this.findShadowRoots(c);
+  }
+
+  private collect(n: AccessibilityNode): void {
+    if (n.element) this.nodes.add(n.element);
+    n.children.forEach((c) => this.collect(c));
+  }
+
+  /**
+   * The rendered text nodes an element holds in the flat tree, stopping at
+   * elements that are nodes of their own. These are the candidates for the
+   * snapshot's text leaves under it.
+   */
+  private texts(el: Element, out: Text[] = []): Text[] {
+    for (const c of flatChildren(el)) {
+      if (isText(c)) {
+        if (collapse(c.data)) out.push(c);
+      } else if (isElement(c) && !this.nodes.has(c)) {
+        this.texts(c, out);
+      }
+    }
+    return out;
+  }
+
+  private children(n: AccessibilityNode, el: Element, parentId: string): TreeNode[] {
+    const candidates = this.texts(el);
+    const out: TreeNode[] = [];
+    n.children.forEach((c, i) => {
+      if (c.element) {
+        out.push(this.element(c, c.element));
+        return;
+      }
+      // A text leaf: pair it with the next text node that says the same.
+      const at = candidates.findIndex((t) => collapse(t.data) === c.name);
+      const text = at >= 0 ? candidates.splice(0, at + 1)[at] : undefined;
+      out.push(this.text(c, text, el, `${parentId}.t${i}`));
+    });
+    return out;
+  }
+
+  private element(n: AccessibilityNode, el: Element): TreeNode {
+    let role = n.role;
+    let value = n.value;
+    let leaf = false;
+    if (role === "generic" && isEditableRoot(el)) {
+      role = "textbox";
+      value = collapse((el as HTMLElement).innerText);
+      leaf = true;
+    } else if (isFileInput(el)) {
+      role = "button";
+    }
+    // display: contents has no box of its own; use the box of what it holds.
+    let boxes: DOMRect[];
+    if (getComputedStyle(el).display === "contents") {
+      const range = this.doc.createRange();
+      range.selectNodeContents(el);
+      boxes = [...range.getClientRects()];
+    } else {
+      boxes = [...el.getClientRects()];
+    }
+    const r = boxes.length ? union(boxes) : el.getBoundingClientRect();
+    const node: TreeNode = {
+      id: this.id(el),
+      role,
+      name: n.name,
+      states: statesOf(el, role, n.states, this.hiddenAt(el, boxes, [el]), this.focused),
+      actions: actionsOf(el, role),
+      bounds: boundsOf(r),
+      children: [],
+    };
+    if (value !== undefined) node.value = value;
+    this.emitted.set(el, node.id);
+    if (!leaf) node.children = this.children(n, el, node.id);
+    return node;
+  }
+
+  private text(n: AccessibilityNode, t: Text | undefined, holder: Element, fallbackId: string): TreeNode {
+    let boxes: DOMRect[] = [];
+    let r: DOMRect;
+    let hidden = false;
+    if (t) {
+      const range = this.doc.createRange();
+      range.selectNodeContents(t);
+      boxes = [...range.getClientRects()];
+      r = range.getBoundingClientRect();
+      const parent = flatParent(t);
+      const owner = parent && isElement(parent) ? parent : holder;
+      // The hit-test lands on the light-DOM parent even when the text is slotted.
+      const self = t.parentElement && t.parentElement !== owner ? [owner, t.parentElement] : [owner];
+      hidden = this.hiddenAt(owner, boxes, self);
+    } else {
+      // Generated text with no node of its own: report it where its holder is.
+      r = holder.getBoundingClientRect();
+    }
+    const node: TreeNode = {
+      id: t ? this.id(t) : fallbackId,
+      role: "text",
+      name: n.name,
+      states: hidden ? ["hidden"] : [],
+      actions: [],
+      bounds: boundsOf(r),
+      children: [],
+    };
+    if (t) this.emitted.set(t, node.id);
+    return node;
   }
 
   /** Whether the element or a flat-tree ancestor is fully transparent. */
@@ -594,75 +459,6 @@ class Builder {
     return false;
   }
 
-  private visit(n: Node, out: TreeNode[], absorbText: boolean): void {
-    if (isText(n)) {
-      if (!absorbText) this.text(n, out);
-      return;
-    }
-    if (!isElement(n)) return;
-    if (excluded(n)) return;
-    const style = getComputedStyle(n);
-    if (n.shadowRoot) this.shadowRoots.push(n.shadowRoot);
-    const role = roleOf(n);
-    const contents = style.display === "contents";
-    const rendered = contents || n.checkVisibility({ visibilityProperty: true });
-    if (role === GENERIC || !rendered) {
-      for (const c of flatChildren(n)) this.visit(c, out, absorbText);
-      return;
-    }
-    // display: contents has no box of its own; use the box of what it holds.
-    let boxes: DOMRect[];
-    if (contents) {
-      const range = this.doc.createRange();
-      range.selectNodeContents(n);
-      boxes = [...range.getClientRects()];
-    } else {
-      boxes = [...n.getClientRects()];
-    }
-    const r = boxes.length ? union(boxes) : n.getBoundingClientRect();
-    const node: TreeNode = {
-      id: this.id(n),
-      role,
-      name: nameOf(n, role),
-      states: statesOf(n, role, this.hiddenAt(n, boxes, [n]), this.focused),
-      actions: actionsOf(n, role),
-      bounds: boundsOf(r),
-      children: [],
-    };
-    const value = valueOf(n, role);
-    if (value !== undefined) node.value = value;
-    this.emitted.set(n, node.id);
-    out.push(node);
-    if (LEAF.has(role)) return;
-    const absorb = NAME_FROM_CONTENT.has(role);
-    for (const c of flatChildren(n)) this.visit(c, node.children, absorb);
-  }
-
-  private text(t: Text, out: TreeNode[]): void {
-    const name = collapse(t.data);
-    if (!name) return;
-    const parent = flatParent(t);
-    if (!parent || !isElement(parent)) return;
-    if (getComputedStyle(parent).visibility !== "visible") return;
-    const range = this.doc.createRange();
-    range.selectNodeContents(t);
-    const boxes = [...range.getClientRects()];
-    if (boxes.length === 0) return;
-    const r = range.getBoundingClientRect();
-    // The hit-test lands on the light-DOM parent even when the text is slotted.
-    const self = t.parentElement && t.parentElement !== parent ? [parent, t.parentElement] : [parent];
-    const node: TreeNode = {
-      id: this.id(t),
-      role: "text",
-      name,
-      states: this.hiddenAt(parent, boxes, self) ? ["hidden"] : [],
-      actions: [],
-      bounds: boundsOf(r),
-      children: [],
-    };
-    this.emitted.set(t, node.id);
-    out.push(node);
-  }
 }
 
 /**
