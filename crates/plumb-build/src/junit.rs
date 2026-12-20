@@ -69,8 +69,9 @@ pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<
 
 /// The failure's message, or the first non-blank line of its text. A
 /// message that only says where a test panicked (nextest's) gets the
-/// panic's first line from `output`, the failure's text and the test's
-/// captured output, so a reason says why as well as where.
+/// panic's message from `output`, the failure's text and the test's
+/// captured output (up to the backtrace note, on one line), so a reason
+/// says why as well as where.
 fn reason<'a, 'i: 'a>(
     n: roxmltree::Node<'a, 'i>,
     output: impl Iterator<Item = roxmltree::Node<'a, 'i>>,
@@ -97,12 +98,31 @@ fn reason<'a, 'i: 'a>(
         let text = node.text().unwrap_or_default();
         let mut lines = text.lines().map(str::trim);
         if lines.any(|l| l == header) {
-            if let Some(why) = lines.find(|l| !l.is_empty()) {
-                return format!("{m}: {why}");
+            let why: Vec<&str> = lines
+                .take_while(|l| !l.starts_with("note: run with `RUST_BACKTRACE"))
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !why.is_empty() {
+                return clip(&format!("{m}: {}", why.join(" ")));
             }
         }
     }
     m.to_string()
+}
+
+/// The most of a panic message a reason keeps.
+const MAX_REASON: usize = 2000;
+
+/// `reason`, cut at [`MAX_REASON`] bytes on a character boundary.
+fn clip(reason: &str) -> String {
+    if reason.len() <= MAX_REASON {
+        return reason.to_string();
+    }
+    let mut end = MAX_REASON;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &reason[..end])
 }
 
 #[cfg(test)]
