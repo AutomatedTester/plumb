@@ -180,16 +180,46 @@ impl Driver {
             slots.push(None);
         }
         // Each adapter gets all its nodes at once, so a tool that can
-        // share one build and one pool of workers across them does.
+        // share one build and one pool of workers across them does, and
+        // the adapters run side by side: Rust tests and npm tests do not
+        // wait on each other.
+        let ran: Vec<_> = std::thread::scope(|scope| {
+            let running: Vec<_> = runs
+                .into_iter()
+                .map(|(adapter, nodes)| {
+                    let adapter = &*self.adapters[adapter];
+                    let members: Vec<&[String]> =
+                        nodes.iter().map(|(_, n)| n.members.as_slice()).collect();
+                    let handle = scope.spawn(move || adapter.test_nodes(&members));
+                    (adapter, nodes, handle)
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|(adapter, nodes, handle)| {
+                    let found = handle.join().unwrap_or_else(|_| {
+                        nodes
+                            .iter()
+                            .map(|_| {
+                                Err(ToolError::Internal(format!(
+                                    "the {} adapter panicked",
+                                    adapter.name()
+                                )))
+                            })
+                            .collect()
+                    });
+                    (adapter, nodes, found)
+                })
+                .collect()
+        });
         let mut tested = Vec::new();
-        for (adapter, nodes) in runs {
-            let members: Vec<&[String]> = nodes.iter().map(|(_, n)| n.members.as_slice()).collect();
-            let mut found = self.adapters[adapter].test_nodes(&members).into_iter();
+        for (adapter, nodes, found) in ran {
+            let mut found = found.into_iter();
             for (slot, node) in nodes {
                 let found = found.next().unwrap_or_else(|| {
                     Err(ToolError::Internal(format!(
                         "{} gave no result for {}",
-                        self.adapters[adapter].name(),
+                        adapter.name(),
                         node.id
                     )))
                 });
