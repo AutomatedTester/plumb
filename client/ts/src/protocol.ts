@@ -369,7 +369,7 @@ export interface AssertResult {
 
 /** Params and result for each method. */
 export interface Methods {
-  "session.new": { params: { capabilities?: string[] }; result: { session: string; run?: string } };
+  "session.new": { params: { capabilities?: string[]; test?: string }; result: { session: string; run?: string } };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };
   "act.perform": {

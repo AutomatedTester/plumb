@@ -495,6 +495,10 @@ pub struct ProbeClockConfig {
 pub struct SessionNewParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// The test this session checks, as `RunItem::name` gives it; the
+    /// daemon records it as the session's run's test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
