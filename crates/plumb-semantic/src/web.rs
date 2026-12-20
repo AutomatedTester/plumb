@@ -21,7 +21,8 @@ use serde_json::Value;
 
 use crate::TreeSource;
 
-/// The tree probe as a plain script that defines `createTreeProbe`.
+/// The tree probe as a plain script that defines `var __plumbTree`, whose
+/// `createTreeProbe` starts it.
 pub const TREE_PROBE: &str = include_str!("../../../probe/web/generated/tree.js");
 
 /// The preload function that installs the tree probe in every top-level
@@ -48,7 +49,7 @@ const plumb = (globalThis.__plumbProbe ??= {{
 }});
 // The idle probe reports the tree version with each idle; keep the latest.
 plumb.version = 1;
-const tree = createTreeProbe(document, (message) => {{
+const tree = __plumbTree.createTreeProbe(document, (message) => {{
   if (message.type === "tree.diff") plumb.version = message.diff.to_version;
   send(message);
 }});
@@ -116,7 +117,7 @@ mod tests {
     fn the_preload_script_carries_the_generated_probe() {
         let script = preload_script();
         assert!(script.starts_with("(send) => {"));
-        assert!(script.contains("function createTreeProbe("));
+        assert!(script.contains("var __plumbTree"));
         assert!(script.trim_end().ends_with('}'));
     }
 }

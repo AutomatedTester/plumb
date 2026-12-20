@@ -1,5 +1,7 @@
-# Temporary CI for phase 1. Integration (W8) replaces the test steps with the
-# self-hosting bootstrap: build plumb, then run `./plumb ci`.
+# Phase 1 CI. The `plumb` job is the self-hosting bootstrap: build plumb with
+# cargo, then let it build and test the whole repo with `./plumb ci`. The
+# `rust` and `typescript` jobs run the same checks without Plumb, as a
+# safety net, until phase 1 exits.
 name: CI
 
 on:
@@ -80,3 +82,49 @@ jobs:
         run: CHROMEDRIVER_PATH="$CHROMEWEBDRIVER/chromedriver" npm test
         env:
           PLUMB_BIN: ${{ github.workspace }}/bin/plumb
+
+  plumb:
+    name: Plumb builds and tests Plumb (plumb ci)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Install Chrome and a matching chromedriver
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+          install-chromedriver: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm ci --prefix crates/plumb-browser/tests/wdio
+      - name: "Stage 0: build plumb with cargo"
+        run: cargo build -p plumb
+      - name: "Stage 1: plumb builds and tests everything"
+        # The cache restores target/, which holds Plumb's own state; start
+        # clean so this run tests everything and records only itself.
+        run: |
+          rm -rf target/plumb
+          ./target/debug/plumb ci
+        env:
+          PLUMB_BIN: ${{ github.workspace }}/target/debug/plumb
+          PLUMB_REQUIRE_BROWSER: "1"
+          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          PLUMB_CHROME_ARGS: --no-sandbox
+          CHROMEDRIVER_PATH: ${{ steps.chrome.outputs.chromedriver-path }}
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+      - name: Keep the run's timelines
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plumb-timelines
+          path: target/plumb/timelines
+          retention-days: 7

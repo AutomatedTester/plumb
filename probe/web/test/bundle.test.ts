@@ -1,52 +1,47 @@
-// The probes ship to the daemon as generated/<name>.js, plain scripts the
-// daemon embeds and injects over WebDriver BiDi. Each must match its source.
+// The probes ship to the daemon as generated/<name>.js: src/<name>.ts and
+// what it imports (the tree probe uses the Selenium atoms) bundled into one
+// plain script that the daemon embeds and injects over WebDriver BiDi.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { bundle, PROBES } from "../scripts/bundle.ts";
+import { bundle } from "../scripts/bundle.ts";
 
-const src = readFileSync(new URL("../src/tree.ts", import.meta.url), "utf8");
-
-test("the tree probe imports nothing, so it can be injected as one script", () => {
-  assert.doesNotMatch(src, /^\s*import\s/m);
+test("generated/tree.js is up to date (npm run bundle -w probe/web)", async () => {
+  const committed = readFileSync(new URL("../generated/tree.js", import.meta.url), "utf8");
+  assert.equal(committed, await bundle());
 });
 
-for (const name of PROBES) {
-  const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
-
-  test(`the ${name} probe imports nothing, so it can be injected as one script`, () => {
-    assert.doesNotMatch(source, /^\s*import\s/m);
-  });
-
-  test(`generated/${name}.js is up to date (npm run bundle -w probe/web)`, () => {
-    const committed = readFileSync(new URL(`../generated/${name}.js`, import.meta.url), "utf8");
-    assert.equal(committed, bundle(source, name));
-  });
-
-  test(`generated/${name}.js is a plain script: no exports and no types`, () => {
-    const out = bundle(source, name);
-    assert.doesNotMatch(out, /^\s*export\s/m);
-    assert.doesNotMatch(out, /^\s*(interface|type)\s/m);
-    assert.ok(out.startsWith(`// Generated from probe/web/src/${name}.ts`), out.slice(0, 80));
-  });
-}
-
-test("the idle probe's entry point is in its bundle", () => {
-  const idle = readFileSync(new URL("../src/idle.ts", import.meta.url), "utf8");
-  assert.match(bundle(idle, "idle"), /function startIdle\(/);
+test("the bundle is one plain script that defines __plumbTree", async () => {
+  const out = await bundle();
+  assert.doesNotMatch(out, /^\s*(import|export)\s/m);
+  assert.match(out, /var __plumbTree\b/);
+  // It evaluates as a function body without a DOM, and only touches the DOM
+  // when the probe starts.
+  const probe = new Function(`${out}\nreturn __plumbTree;`)() as Record<string, unknown>;
+  assert.equal(typeof probe["createTreeProbe"], "function");
 });
 
-test("the bundle is a plain script: no exports and no types", () => {
-  const out = bundle(src);
-  assert.doesNotMatch(out, /^\s*export\s/m);
-  assert.doesNotMatch(out, /^\s*(interface|type)\s/m);
-  assert.match(out, /function createTreeProbe\(/);
+test("the bundle carries the Selenium atoms' accessibility snapshot", async () => {
+  const out = await bundle();
+  assert.match(out, /accessibility/i);
+  assert.match(readFileSync(new URL("../src/tree.ts", import.meta.url), "utf8"), /@selenium\/atoms/);
 });
 
-test("the bundle keeps the source's text as it is, apart from types and exports", () => {
-  const sample = "export function f() {\n  return `a  \n\n\n\nb`;\n}\nconst s = 'x';   \n";
-  const out = bundle(sample);
-  assert.ok(out.includes("function f() {\n  return `a  \n\n\n\nb`;\n}"), out);
-  assert.ok(out.includes("const s = 'x';   "), out);
+test("the bundle carries the atoms' licence notice", async () => {
+  const out = await bundle();
+  assert.match(out, /Software Freedom Conservancy/);
+  assert.match(out, /Apache License, Version 2\.0/);
+});
+
+test("generated/idle.js is up to date (npm run bundle -w probe/web)", async () => {
+  const committed = readFileSync(new URL("../generated/idle.js", import.meta.url), "utf8");
+  assert.equal(committed, await bundle("idle"));
+});
+
+test("the idle probe's bundle is one plain script that defines __plumbIdle", async () => {
+  const out = await bundle("idle");
+  assert.doesNotMatch(out, /^\s*(import|export)\s/m);
+  const probe = new Function(`${out}\nreturn __plumbIdle;`)() as Record<string, unknown>;
+  assert.equal(typeof probe["startIdle"], "function");
 });
