@@ -1,6 +1,6 @@
 [package]
 name = "plumb-world"
-description = "Plumb's world controller: the gated network, fixtures and tapes (phase 2)"
+description = "Plumb's world controller: the gated network, fixtures and tapes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
