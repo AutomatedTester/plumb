@@ -44,15 +44,24 @@ fn takes_part(e: &Event) -> bool {
 }
 
 /// What two events must share to match: their stream and their body without
-/// the fields that differ between any two runs. `seq`, `t`, `run` and
+/// the fields that differ between any two runs, including a real clock's
+/// start time. `seq`, `t`, `run` and
 /// `cause` are never part of it.
 pub(crate) fn key(e: &Event) -> (Stream, Value) {
     let mut body = e.body.clone();
-    if e.stream == Stream::Network {
-        if let Some(obj) = body.as_object_mut() {
-            for field in NETWORK_NOISE {
-                obj.remove(field);
+    if let Some(obj) = body.as_object_mut() {
+        match e.stream {
+            Stream::Network => {
+                for field in NETWORK_NOISE {
+                    obj.remove(field);
+                }
             }
+            // A real clock starts at whatever the wall time was; a virtual
+            // one is pinned, so its start still counts.
+            Stream::Clock if obj.get("mode") == Some(&json!("real")) => {
+                obj.remove("wall");
+            }
+            _ => {}
         }
     }
     (e.stream, body)
