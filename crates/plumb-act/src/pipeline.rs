@@ -202,7 +202,7 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<bool> {
 
 /// The modifier that selects all with A: Command on a Mac, else Control.
 /// The daemon launches Chrome on its own machine, so its OS is the
-/// browser's. The Mac path has not been run against a real browser yet.
+/// browser's. CI runs tests/type_text.rs on macOS too.
 const SELECT_ALL_MODIFIER: &str = if cfg!(target_os = "macos") {
     "\u{E03D}"
 } else {

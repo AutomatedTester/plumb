@@ -703,6 +703,33 @@ async fn the_root_is_the_document_covering_the_viewport() {
 }
 
 #[tokio::test]
+async fn the_root_covers_the_viewport_without_its_scrollbars() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    // Wider and taller than the window, so classic scrollbars take room.
+    // Overlay scrollbars (Firefox here) take none, and there the two sizes
+    // agree either way: this catches Chrome, whose scrollbars are classic.
+    page.load(r#"<!doctype html><div style="width:300vw;height:300vh"></div>"#)
+        .await;
+    let (_, root) = within(page.tree.snapshot()).await.unwrap();
+    let width: f64 = page
+        .eval_value("document.documentElement.clientWidth")
+        .await
+        .parse()
+        .unwrap();
+    let height: f64 = page
+        .eval_value("document.documentElement.clientHeight")
+        .await
+        .parse()
+        .unwrap();
+    // A point on a scrollbar is not in view: the root's box is where the
+    // page can be seen, so actions scroll a target out from under them.
+    assert_eq!((root.bounds.width, root.bounds.height), (width, height));
+    page.close().await;
+}
+
+#[tokio::test]
 async fn ids_are_stable_while_the_element_lives() {
     let Some(page) = Page::launch().await else {
         return;
