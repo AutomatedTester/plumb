@@ -98,9 +98,10 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
         let mut deps = Vec::new();
         for file in files {
             let path = root.join(&file);
-            // A file inside a package's directory that the package does not
-            // keep in its sources (such as its built dist/) is that
-            // package's output: hashed through it, and built before use.
+            // A file in a package's built dist/ is that package's output:
+            // gitignored, so it may not exist yet, and hashed through the
+            // package's sources. (`plumb ci` and `plumb build` build the
+            // package before the tests that use the fixture run.)
             if let Some(package) = building_package(root, &path, known) {
                 if !deps.contains(&package) {
                     deps.push(package);
@@ -166,11 +167,9 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Each fixture answered from a file, by name, with every file the table
-/// and its overrides give it.
 /// The known npm target (`npm:<name>`) whose package builds `path`: the
 /// nearest package directory above it, below the repository root, when
-/// `path` sits in its `dist/` or `build/` output, or does not exist yet.
+/// `path` sits in its `dist/` output.
 fn building_package(root: &Path, path: &Path, known: &BTreeSet<String>) -> Option<String> {
     let root = normalize(root);
     let path = normalize(path);
@@ -187,16 +186,16 @@ fn building_package(root: &Path, path: &Path, known: &BTreeSet<String>) -> Optio
                 .strip_prefix(dir)
                 .ok()
                 .and_then(|rest| rest.components().next())
-                .is_some_and(
-                    |first| matches!(first, Component::Normal(n) if n == "dist" || n == "build"),
-                );
-            return (known.contains(&id) && (output || !path.exists())).then_some(id);
+                .is_some_and(|first| matches!(first, Component::Normal(n) if n == "dist"));
+            return (known.contains(&id) && output).then_some(id);
         }
         dir = dir.parent()?;
     }
     None
 }
 
+/// Each fixture answered from a file, by name, with every file the table
+/// and its overrides give it.
 fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let all = world.fixtures.iter().chain(
@@ -521,6 +520,23 @@ mod tests {
         let page = found.iter().find(|n| n.id == "world:fixture:page").unwrap();
         assert_eq!(page.deps, vec!["npm:@x/view".to_owned()]);
         assert!(page.inputs.is_empty(), "{:?}", page.inputs);
+    }
+
+    #[test]
+    fn a_missing_source_file_in_a_package_is_still_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("view/src")).unwrap();
+        fs::write(t.path().join("view/package.json"), r#"{"name":"@x/view"}"#).unwrap();
+        let w = world(
+            r#"[world.fixtures.typo]
+               match = { url = "http://x/" }
+               response = { file = "view/src/indx.json" }"#,
+        );
+        let err = targets(t.path(), &w, &known(&["npm:@x/view"])).unwrap_err();
+        assert!(
+            matches!(&err, ToolError::Internal(m) if m.contains("indx.json")),
+            "{err:?}"
+        );
     }
 
     #[test]
