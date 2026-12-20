@@ -251,6 +251,7 @@ async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActRes
         actor.config.idle_ceiling,
     )
     .await?;
+    crate::record_escapes(actor.timeline, &settled.escaped)?;
     for (level, text) in settled.logs {
         actor.timeline.append(
             Stream::Log,
@@ -379,12 +380,13 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, at: (f64, f64)) -> ActRes
             }],
         }]))
         .await?;
-    settle(
+    let settled = settle(
         actor.browser,
         SettleFrom::Input { inputs: 1 },
         actor.config.idle_ceiling,
     )
     .await?;
+    crate::record_escapes(actor.timeline, &settled.escaped)?;
     Ok(())
 }
 
@@ -624,6 +626,22 @@ mod tests {
         assert_eq!(moves(&p), [(140.0, 115.0)]);
         assert_eq!((r.diff.from_version, r.diff.to_version), (1, 2));
         assert!(matches!(&r.diff.ops[..], [TreeOp::Change { id, .. }] if id == "b1"));
+    }
+
+    #[tokio::test]
+    async fn a_time_source_a_tap_lets_escape_is_recorded_and_declared() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.skip_input(); // the move
+        p.on_input(|s| {
+            s.messages.push_back(ProbeMessage::ClockEscaped {
+                api: "Worker".into(),
+                detail: Some("/w.js".into()),
+            })
+        });
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert!(t.streams().contains(&Stream::Clock));
+        assert_eq!(t.declared(), vec!["clock: Worker".to_string()]);
     }
 
     #[tokio::test]

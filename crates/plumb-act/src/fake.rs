@@ -133,9 +133,11 @@ pub struct FakeClock {
 
 impl FakeClock {
     fn state(&self, fired: u64) -> Value {
-        let next = self.due.iter().copied().fold(None, |m: Option<f64>, d| {
-            Some(m.map_or(d, |m| m.min(d)))
-        });
+        let next = self
+            .due
+            .iter()
+            .copied()
+            .fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.min(d))));
         serde_json::json!({
             "now_ms": self.now_ms,
             "fired": fired,
@@ -235,7 +237,7 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
         return Some(Ok(clock.state(0)));
     }
     let to = command["to_ms"].as_f64().unwrap_or(f64::NAN);
-    if !(to >= clock.now_ms) {
+    if to.is_nan() || to < clock.now_ms {
         return Some(Err(ToolError::Internal(format!(
             "the probe threw: cannot move the clock to {to}"
         ))));
@@ -248,7 +250,8 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
     let escaped = std::mem::take(&mut clock.escaped);
     let after = clock.after_advance.take();
     for (api, detail) in escaped {
-        s.messages.push_back(ProbeMessage::ClockEscaped { api, detail });
+        s.messages
+            .push_back(ProbeMessage::ClockEscaped { api, detail });
     }
     s.messages.push_back(ProbeMessage::Busy {
         reasons: vec!["timer".into()],

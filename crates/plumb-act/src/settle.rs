@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use plumb_browser::BrowserSession;
-use plumb_protocol::protocol::{Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage};
+use plumb_protocol::protocol::{
+    Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage, BUSY_TIMER,
+};
 
 use crate::ActResult;
 
@@ -19,6 +21,10 @@ pub enum SettleFrom {
     /// `idle` after that ends the wait, and signals from before it (the
     /// last page's) are ignored.
     Load,
+    /// After `clock.advance`. The clock probe marks every advance with a
+    /// `busy` whose only reason is `timer` before it runs anything, so the
+    /// first `idle` after that mark ends the wait.
+    Clock,
 }
 
 /// What the app reported while it settled.
@@ -31,6 +37,10 @@ pub struct Settled {
     /// Whether a new page loaded after the last mark: its probe started
     /// afresh, so its tree has nothing to do with the last one's ids.
     pub navigated: bool,
+    /// Time sources the clock probe reported it could not take over, as
+    /// `(api, detail)`, for the caller to record (see
+    /// [`record_escapes`](crate::record_escapes)).
+    pub escaped: Vec<(String, Option<String>)>,
 }
 
 /// Reads probe messages until the app is idle. If it is still busy at the
@@ -49,11 +59,12 @@ pub async fn settle(
     // new page's load.
     let mut marks_left = match from {
         SettleFrom::Input { inputs } => inputs,
-        SettleFrom::Load => 1,
+        SettleFrom::Load | SettleFrom::Clock => 1,
     };
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
     let mut navigated = false;
+    let mut escaped = Vec::new();
     loop {
         let message = match tokio::time::timeout_at(deadline, browser.next_probe_message()).await {
             Ok(message) => message?,
@@ -64,6 +75,7 @@ pub async fn settle(
                 let marks = match from {
                     SettleFrom::Input { .. } => reasons.len() == 1 && reasons[0] == INPUT,
                     SettleFrom::Load => reasons.iter().any(|r| r == LOAD),
+                    SettleFrom::Clock => reasons.len() == 1 && reasons[0] == BUSY_TIMER,
                 };
                 if marks {
                     marks_left = marks_left.saturating_sub(1);
@@ -78,15 +90,13 @@ pub async fn settle(
                     version,
                     logs,
                     navigated,
+                    escaped,
                 });
             }
             ProbeMessage::Idle { .. } => pending.clear(),
             ProbeMessage::Log { level, text } => logs.push((level, text)),
-            // Escaped clock sources are recorded by the clock work (phase 2,
-            // P2); they say nothing about settling.
-            ProbeMessage::TreeDiff { .. }
-            | ProbeMessage::Version { .. }
-            | ProbeMessage::ClockEscaped { .. } => {}
+            ProbeMessage::ClockEscaped { api, detail } => escaped.push((api, detail)),
+            ProbeMessage::TreeDiff { .. } | ProbeMessage::Version { .. } => {}
         }
     }
 }
