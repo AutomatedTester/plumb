@@ -232,3 +232,33 @@ fn a_tree_with_repeated_ids_is_rejected() {
     assert_eq!(store.version(), 1, "a rejected snapshot changes nothing");
     assert_eq!(store.root(), &page());
 }
+
+#[test]
+fn a_navigation_root_diff_restarts_the_version() {
+    // A new page's probe numbers its versions from 1 again, so the diff
+    // that carries its root can go backwards; the store follows it.
+    let mut store = store_of(7, page());
+    let next = node("n0", "document", "Home", vec![leaf("n1", "link", "Shop")]);
+    store
+        .apply(&diff(7, 1, vec![TreeOp::Root { node: next.clone() }]))
+        .unwrap();
+    assert_eq!(store.version(), 1);
+    assert_eq!(store.root(), &next);
+    // Diffs from the new page's versions then apply as usual.
+    store
+        .apply(&diff(1, 2, vec![TreeOp::Remove { id: "n1".into() }]))
+        .unwrap();
+    assert_eq!(store.version(), 2);
+}
+
+#[test]
+fn only_a_lone_root_op_may_restart_the_version() {
+    let mut store = store_of(7, page());
+    let backwards = diff(7, 1, vec![TreeOp::Remove { id: "n2".into() }]);
+    assert!(store.apply(&backwards).is_err());
+    let stale = diff(6, 1, vec![TreeOp::Root { node: page() }]);
+    assert!(store.apply(&stale).is_err());
+    let zero = diff(7, 0, vec![TreeOp::Root { node: page() }]);
+    assert!(store.apply(&zero).is_err());
+    assert_eq!(store.version(), 7);
+}
