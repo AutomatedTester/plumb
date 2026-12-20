@@ -136,7 +136,12 @@ pub enum Difference {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Disagreement {
     pub difference: Difference,
+    /// The probe's role for the node, or the browser's when only the
+    /// browser has it.
     pub role: String,
+    /// The probe's name for the node. When only the browser has it, a short
+    /// label from the page instead (its aria-label or text), since the
+    /// browser's accessibility locator does not say what name it computed.
     pub name: String,
     /// The probe's node id, when the probe has the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,60 +155,96 @@ pub struct Disagreement {
 /// probe misses or mis-roles shows up even when the probe has no node of
 /// that role at all.
 const CHECKED_ROLES: &[&str] = &[
+    "alert",
     "alertdialog",
     "article",
     "banner",
-    "button",
+    "blockquote",
     "caption",
     "cell",
     "checkbox",
+    "code",
     "columnheader",
     "combobox",
     "complementary",
     "contentinfo",
+    "definition",
+    "deletion",
     "dialog",
+    "emphasis",
+    "feed",
     "figure",
     "form",
+    "grid",
+    "gridcell",
     "group",
     "heading",
     "img",
+    "insertion",
     "link",
     "list",
     "listbox",
     "listitem",
+    "log",
     "main",
+    "mark",
+    "marquee",
+    "math",
     "menu",
     "menubar",
     "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "meter",
     "navigation",
+    "note",
     "option",
     "paragraph",
     "progressbar",
     "radio",
+    "radiogroup",
     "region",
     "row",
     "rowgroup",
     "rowheader",
+    "scrollbar",
+    "search",
     "searchbox",
     "separator",
     "slider",
     "spinbutton",
     "status",
+    "strong",
+    "subscript",
+    "superscript",
     "switch",
     "tab",
     "table",
     "tablist",
     "tabpanel",
+    "term",
     "textbox",
+    "time",
+    "timer",
+    "toolbar",
+    "tooltip",
+    "tree",
+    "treegrid",
+    "treeitem",
+    "button",
 ];
 
 /// The role name Chromium's accessibility locator uses for a WAI-ARIA role.
 fn browser_role(role: &str) -> &str {
     match role {
-        "img" => "image",
+        "img" | "image" | "graphics-document" => "image",
         other => other,
     }
 }
+
+/// Roles with no meaning of their own, which the browser gives to nearly
+/// every element: asking for them would list the whole page.
+const PLAIN: &[&str] = &["generic", "none", "presentation"];
 
 #[derive(serde::Deserialize)]
 struct Identified {
@@ -230,21 +271,27 @@ pub async fn cross_check(
 
     let mut all = Vec::new();
     crate::walk(root, &mut all);
+    // The probe's nodes, keyed by the role the browser's locator knows them by.
     let mut ours: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
-    for n in all.into_iter().skip(1).filter(|n| n.role != "text") {
-        ours.entry(n.role.as_str()).or_default().push(n);
+    for n in all.into_iter().skip(1) {
+        if n.role != "text" && !PLAIN.contains(&n.role.as_str()) {
+            ours.entry(browser_role(&n.role)).or_default().push(n);
+        }
     }
     let roles: BTreeSet<&str> = ours
         .keys()
         .copied()
-        .chain(CHECKED_ROLES.iter().copied())
+        .chain(CHECKED_ROLES.iter().map(|r| browser_role(r)))
         .collect();
 
     let mut out = Vec::new();
     for role in roles {
         let mine = ours.get(role).map(Vec::as_slice).unwrap_or_default();
         let theirs = locate(bidi, context, role, None).await?;
-        let found: BTreeSet<&str> = theirs.iter().filter_map(|t| t.id.as_deref()).collect();
+        let labels: BTreeMap<&str, &str> = theirs
+            .iter()
+            .filter_map(|t| Some((t.id.as_deref()?, t.label.as_str())))
+            .collect();
         for t in theirs.iter().filter(|t| {
             t.id.as_ref()
                 .map_or(true, |id| !mine.iter().any(|n| n.id == *id))
@@ -257,35 +304,61 @@ pub async fn cross_check(
                 explained: t.explained.clone(),
             });
         }
+        // Each name to ask the browser about, with the nodes that should
+        // answer to it. A node the probe left unnamed is asked about by its
+        // label: if the browser finds it by that, the probe lost its name.
         let mut by_name: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
+        let mut unnamed: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
         for n in mine {
-            if !found.contains(n.id.as_str()) {
-                out.push(Disagreement {
+            let hidden = n.states.iter().any(|s| s == "hidden");
+            match labels.get(n.id.as_str()) {
+                None => out.push(Disagreement {
                     difference: Difference::OnlyInProbe,
-                    role: role.to_owned(),
+                    role: n.role.clone(),
                     name: n.name.clone(),
                     node: Some(n.id.clone()),
-                    explained: explain(bidi, context, &n.id, role, "role").await?,
-                });
-            } else if !n.name.is_empty() {
-                by_name.entry(n.name.as_str()).or_default().push(n);
+                    explained: explain(bidi, context, &n.id, &n.role, "role", hidden).await?,
+                }),
+                Some(_) if !n.name.is_empty() => {
+                    by_name.entry(n.name.as_str()).or_default().push(n)
+                }
+                Some(label) if !label.is_empty() => unnamed.entry(label).or_default().push(n),
+                Some(_) => {}
             }
         }
         for (name, nodes) in by_name {
-            let named = locate(bidi, context, role, Some(name)).await?;
-            let named: BTreeSet<&str> = named.iter().filter_map(|t| t.id.as_deref()).collect();
+            let named = ids(&locate(bidi, context, role, Some(name)).await?);
             for n in nodes.into_iter().filter(|n| !named.contains(n.id.as_str())) {
-                out.push(Disagreement {
-                    difference: Difference::Name,
-                    role: role.to_owned(),
-                    name: n.name.clone(),
-                    node: Some(n.id.clone()),
-                    explained: explain(bidi, context, &n.id, role, "name").await?,
-                });
+                out.push(name_difference(bidi, context, n).await?);
+            }
+        }
+        for (label, nodes) in unnamed {
+            let named = ids(&locate(bidi, context, role, Some(label)).await?);
+            for n in nodes.into_iter().filter(|n| named.contains(n.id.as_str())) {
+                out.push(name_difference(bidi, context, n).await?);
             }
         }
     }
     Ok(out)
+}
+
+fn ids(found: &[Identified]) -> std::collections::BTreeSet<String> {
+    found.iter().filter_map(|t| t.id.clone()).collect()
+}
+
+async fn name_difference(
+    bidi: &plumb_browser::bidi::BidiClient,
+    context: &str,
+    n: &Node,
+) -> ToolResult<Disagreement> {
+    let hidden = n.states.iter().any(|s| s == "hidden");
+    Ok(Disagreement {
+        difference: Difference::Name,
+        role: n.role.clone(),
+        name: n.name.clone(),
+        node: Some(n.id.clone()),
+        explained: explain(bidi, context, &n.id, &n.role, "name", hidden).await?,
+    })
 }
 
 /// The browser's nodes with this role (and name), identified by the probe.
@@ -334,15 +407,17 @@ async fn explain(
     id: &str,
     role: &str,
     kind: &str,
+    hidden: bool,
 ) -> ToolResult<Option<String>> {
-    let args = [id, role, kind]
+    let mut args: Vec<Value> = [id, role, kind]
         .iter()
         .map(|v| serde_json::json!({"type": "string", "value": v}))
         .collect();
+    args.push(serde_json::json!({"type": "boolean", "value": hidden}));
     let reply = call(
         bidi,
         context,
-        "(id, role, kind) => JSON.stringify(globalThis.__plumbProbe.tree.explain(id, role, kind))",
+        "(id, role, kind, hidden) => JSON.stringify(globalThis.__plumbProbe.tree.explain(id, role, kind, hidden))",
         args,
     )
     .await?;

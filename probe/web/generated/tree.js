@@ -1565,38 +1565,68 @@ var __plumbTree = (() => {
 
   // src/tree.ts
   var TEXTLIKE_INPUTS = /* @__PURE__ */ new Set(["date", "datetime-local", "month", "week", "time", "color"]);
-  function departure(el, role, kind) {
+  function departure(el, role, kind, hidden) {
     const t = tag(el);
-    if (isEditableRoot(el) && role === "textbox") {
-      return "Plumb reports an editable region as a textbox; the browser calls it generic";
+    if (kind === "role") {
+      if (role === "textbox" && isEditableRoot(el)) {
+        return "Plumb reports an editable region as a textbox; the browser calls it generic";
+      }
+      if (role === "textbox" && t === "input" && TEXTLIKE_INPUTS.has(el.type)) {
+        return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+      }
+      if (role === "button" && t === "summary") {
+        return "the browser gives a summary its own disclosure role";
+      }
+      if (role === "iframe" && t === "iframe") {
+        return "the browser's accessibility locator does not match iframes";
+      }
+      if (TABLE_ROLES.has(role) && isLayoutTable(el.closest("table"))) {
+        return "the browser treats a table without headers or a caption as a layout table";
+      }
+      const modal = el.ownerDocument.querySelector(":modal");
+      if (hidden && modal && !contains(modal, el)) {
+        return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+      }
+      return null;
     }
-    if (t === "input" && TEXTLIKE_INPUTS.has(el.type)) {
-      return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+    if (role === "button" && isFileInput(el)) return "the browser names a file input itself";
+    if (role === "row") return "the browser does not name rows from their content";
+    if (role === "figure" && el.querySelector(":scope > figcaption")) {
+      return "the browser does not find a figure by its figcaption";
     }
-    if (isFileInput(el)) return "the browser names a file input itself";
-    if (t === "summary") return "the browser gives a summary its own disclosure role";
-    if (kind === "name" && role === "row") return "the browser does not name rows from their content";
-    const modal = el.ownerDocument.querySelector(":modal");
-    if (modal && !contains(modal, el)) {
-      return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+    if ((el.getAttribute("aria-label") ?? el.textContent ?? "").includes(" ")) {
+      return "the atoms turn a non-breaking space into a space; the browser keeps it";
     }
-    const select = el.closest("select");
-    if (t === "option" && select && !select.multiple && select.size <= 1) {
-      return "the browser keeps a closed select's options out of its tree";
+    const label = el.getAttribute("aria-label");
+    if (label !== null && label !== label.trim()) {
+      return "the browser's locator does not match an aria-label with leading or trailing spaces";
     }
     return null;
   }
+  var TABLE_ROLES = /* @__PURE__ */ new Set(["table", "rowgroup", "row", "cell", "columnheader", "rowheader"]);
+  function isLayoutTable(table) {
+    if (!table || table.hasAttribute("role")) return false;
+    return !table.querySelector("th, caption, thead, [role], [aria-label]") && !table.hasAttribute("aria-label") && !table.hasAttribute("summary");
+  }
   function browserOnly(el) {
+    const root = el.getRootNode();
+    if (root instanceof ShadowRoot && root.host.shadowRoot !== root) {
+      const host = root.host;
+      if (tag(host) === "input" && TEXTLIKE_INPUTS.has(host.type)) {
+        return "the browser lists the parts of a date, time or colour input's own controls";
+      }
+      return "Plumb cannot see into closed shadow roots";
+    }
+    if (tag(el) === "form" && !["aria-label", "aria-labelledby", "title"].some((a) => el.hasAttribute(a))) {
+      return "ARIA gives a form without a name no role; the browser still calls it form";
+    }
     for (let n = el; n; n = flatParent(n)) {
       if (!isElement2(n)) continue;
       if (n.getAttribute("aria-hidden") === "true") {
         return "the browser's accessibility locator still matches aria-hidden content";
       }
       if (n === el) continue;
-      if (tag(n) === "input" && TEXTLIKE_INPUTS.has(n.type)) {
-        return "the browser lists the parts of a date, time or colour input's own controls";
-      }
-      const role = n.getAttribute("role");
+      const role = n.getAttribute("role")?.trim().split(/\s+/)[0];
       if (role ? PRESENTATIONAL_CHILDREN.has(role) : tag(n) === "button") {
         return "ARIA makes a button's or image's children presentational; the browser still lists them";
       }
@@ -2064,9 +2094,9 @@ var __plumbTree = (() => {
           explained: emitted.has(el) ? null : browserOnly(el)
         }));
       },
-      explain(id, role, kind) {
+      explain(id, role, kind, hidden) {
         const n = byId.get(id);
-        return n && isElement2(n) ? departure(n, role, kind) : null;
+        return n && isElement2(n) ? departure(n, role, kind, hidden) : null;
       },
       snapshot() {
         flush();

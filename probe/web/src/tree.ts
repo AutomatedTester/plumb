@@ -84,9 +84,10 @@ export interface TreeProbe {
   /**
    * Why the probe's node is known to differ from the browser's tree:
    * `kind` "role" when the browser lacks it under its role, "name" when the
-   * browser names it differently. Null when there is no known reason.
+   * browser names it differently. `hidden` says whether the probe's node has
+   * the hidden state. Null when there is no known reason.
    */
-  explain(id: string, role: string, kind: "role" | "name"): string | null;
+  explain(id: string, role: string, kind: "role" | "name", hidden: boolean): string | null;
   stop(): void;
 }
 
@@ -94,40 +95,78 @@ export interface TreeProbe {
 const TEXTLIKE_INPUTS = new Set(["date", "datetime-local", "month", "week", "time", "color"]);
 
 /** Known reasons the probe's node differs from the browser's own tree. */
-function departure(el: Element, role: string, kind: "role" | "name"): string | null {
+function departure(el: Element, role: string, kind: "role" | "name", hidden: boolean): string | null {
   const t = tag(el);
-  if (isEditableRoot(el) && role === "textbox") {
-    return "Plumb reports an editable region as a textbox; the browser calls it generic";
+  if (kind === "role") {
+    if (role === "textbox" && isEditableRoot(el)) {
+      return "Plumb reports an editable region as a textbox; the browser calls it generic";
+    }
+    if (role === "textbox" && t === "input" && TEXTLIKE_INPUTS.has((el as HTMLInputElement).type)) {
+      return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+    }
+    if (role === "button" && t === "summary") {
+      return "the browser gives a summary its own disclosure role";
+    }
+    if (role === "iframe" && t === "iframe") {
+      return "the browser's accessibility locator does not match iframes";
+    }
+    if (TABLE_ROLES.has(role) && isLayoutTable(el.closest("table"))) {
+      return "the browser treats a table without headers or a caption as a layout table";
+    }
+    const modal = el.ownerDocument.querySelector(":modal");
+    if (hidden && modal && !contains(modal, el)) {
+      return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+    }
+    return null;
   }
-  if (t === "input" && TEXTLIKE_INPUTS.has((el as HTMLInputElement).type)) {
-    return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+  if (role === "button" && isFileInput(el)) return "the browser names a file input itself";
+  // Chromium's locator never finds a row by name, so row names go unchecked.
+  if (role === "row") return "the browser does not name rows from their content";
+  if (role === "figure" && el.querySelector(":scope > figcaption")) {
+    return "the browser does not find a figure by its figcaption";
   }
-  if (isFileInput(el)) return "the browser names a file input itself";
-  if (t === "summary") return "the browser gives a summary its own disclosure role";
-  if (kind === "name" && role === "row") return "the browser does not name rows from their content";
-  const modal = el.ownerDocument.querySelector(":modal");
-  if (modal && !contains(modal, el)) {
-    return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+  if ((el.getAttribute("aria-label") ?? el.textContent ?? "").includes("\u00a0")) {
+    return "the atoms turn a non-breaking space into a space; the browser keeps it";
   }
-  const select = el.closest("select");
-  if (t === "option" && select && !(select as HTMLSelectElement).multiple && (select as HTMLSelectElement).size <= 1) {
-    return "the browser keeps a closed select's options out of its tree";
+  const label = el.getAttribute("aria-label");
+  if (label !== null && label !== label.trim()) {
+    return "the browser's locator does not match an aria-label with leading or trailing spaces";
   }
   return null;
 }
 
+const TABLE_ROLES = new Set(["table", "rowgroup", "row", "cell", "columnheader", "rowheader"]);
+
+/** Chromium's layout-table heuristic, for the simplest case: no headers, caption or ARIA. */
+function isLayoutTable(table: Element | null): boolean {
+  if (!table || table.hasAttribute("role")) return false;
+  return !table.querySelector("th, caption, thead, [role], [aria-label]") &&
+    !table.hasAttribute("aria-label") && !table.hasAttribute("summary");
+}
+
 /** Known reasons the browser has a node the probe leaves out. */
 function browserOnly(el: Element): string | null {
+  // A closed root's host does not hand it out. (Never read `mode` here: on
+  // the browser's own shadow roots, such as a date input's, that hangs
+  // Chromium's renderer.)
+  const root = el.getRootNode();
+  if (root instanceof ShadowRoot && root.host.shadowRoot !== root) {
+    const host = root.host;
+    if (tag(host) === "input" && TEXTLIKE_INPUTS.has((host as HTMLInputElement).type)) {
+      return "the browser lists the parts of a date, time or colour input's own controls";
+    }
+    return "Plumb cannot see into closed shadow roots";
+  }
+  if (tag(el) === "form" && !["aria-label", "aria-labelledby", "title"].some((a) => el.hasAttribute(a))) {
+    return "ARIA gives a form without a name no role; the browser still calls it form";
+  }
   for (let n: Node | null = el; n; n = flatParent(n)) {
     if (!isElement(n)) continue;
     if (n.getAttribute("aria-hidden") === "true") {
       return "the browser's accessibility locator still matches aria-hidden content";
     }
     if (n === el) continue;
-    if (tag(n) === "input" && TEXTLIKE_INPUTS.has((n as HTMLInputElement).type)) {
-      return "the browser lists the parts of a date, time or colour input's own controls";
-    }
-    const role = n.getAttribute("role");
+    const role = n.getAttribute("role")?.trim().split(/\s+/)[0];
     if (role ? PRESENTATIONAL_CHILDREN.has(role) : tag(n) === "button") {
       return "ARIA makes a button's or image's children presentational; the browser still lists them";
     }
@@ -171,6 +210,8 @@ const PRESS = new Set([
 const TYPE = new Set(["textbox", "searchbox", "spinbutton"]);
 
 function collapse(s: string): string {
+  // As the atoms do, so that text pairs with their names (a non-breaking
+  // space becomes a space too).
   return s.replace(/\s+/g, " ").trim();
 }
 
@@ -668,9 +709,9 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
         explained: emitted.has(el) ? null : browserOnly(el),
       }));
     },
-    explain(id, role, kind) {
+    explain(id, role, kind, hidden) {
       const n = byId.get(id);
-      return n && isElement(n) ? departure(n, role, kind) : null;
+      return n && isElement(n) ? departure(n, role, kind, hidden) : null;
     },
     snapshot() {
       flush();

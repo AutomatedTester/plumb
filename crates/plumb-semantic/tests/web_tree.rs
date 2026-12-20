@@ -562,9 +562,12 @@ table ""
 "##,
     },
     Fixture {
-        name: "a non-breaking space stays in a name",
+        name: "names fold non-breaking spaces and trim aria-labels",
         html: "<button>Pay\u{a0}now</button><button aria-label=\"  x  y \">Z</button>",
-        tree: "button \"Pay\u{a0}now\" [focusable] {press}\nbutton \"x y\" [focusable] {press}",
+        tree: r##"
+button "Pay now" [focusable] {press}
+button "x y" [focusable] {press}
+"##,
     },
     Fixture {
         name: "a container whose centre is covered is not hidden",
