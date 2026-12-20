@@ -44,6 +44,13 @@ pub trait BrowserSession: Send + Sync {
     async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
         Ok(vec![self.probe_call(command).await])
     }
+    /// Like [`probe_call_documents`](Self::probe_call_documents) without
+    /// the top-level document: every frame, in document order, depth
+    /// first. One reply per frame, an error for a frame whose probe did
+    /// not answer. By default, none.
+    async fn probe_call_frames(&self, _command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        Ok(Vec::new())
+    }
     /// The next message the probe sent on its channel.
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage>;
     /// Dispatches primitive input as BiDi `input.performActions` sources.

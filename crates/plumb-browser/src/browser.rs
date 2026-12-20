@@ -1251,6 +1251,20 @@ impl Driving<'_> {
     }
 
     async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.probe_call_some(command, 0).await
+    }
+
+    async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.probe_call_some(command, 1).await
+    }
+
+    /// Calls the probe in every document but the first `skip` (the
+    /// top-level document is first).
+    async fn probe_call_some(
+        &self,
+        command: Value,
+        skip: usize,
+    ) -> ToolResult<Vec<ToolResult<Value>>> {
         let tree = self
             .bidi
             .command("browsingContext.getTree", json!({"root": self.context}))
@@ -1260,7 +1274,7 @@ impl Driving<'_> {
             self.documents(root, &mut contexts).await;
         }
         let mut replies = Vec::with_capacity(contexts.len());
-        for context in contexts {
+        for context in contexts.into_iter().skip(skip) {
             replies.push(self.probe_call_in(&context, &command).await);
         }
         Ok(replies)
@@ -1330,6 +1344,12 @@ macro_rules! drive_session {
                 command: Value,
             ) -> ToolResult<Vec<ToolResult<Value>>> {
                 self.driving().probe_call_documents(command).await
+            }
+            async fn probe_call_frames(
+                &self,
+                command: Value,
+            ) -> ToolResult<Vec<ToolResult<Value>>> {
+                self.driving().probe_call_frames(command).await
             }
             /// Cancel-safe: an unread message stays queued if the caller
             /// gives up.
