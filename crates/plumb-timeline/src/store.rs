@@ -73,7 +73,7 @@ pub(crate) fn internal<E: std::fmt::Display>(doing: &'static str) -> impl Fn(E) 
     move |e| ToolError::Internal(format!("{doing}: {e}"))
 }
 
-fn check_run_id(id: &str) -> ToolResult<()> {
+pub(crate) fn check_run_id(id: &str) -> ToolResult<()> {
     let ok = !id.is_empty()
         && !id.starts_with('.')
         && id
