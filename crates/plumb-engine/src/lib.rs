@@ -83,7 +83,22 @@ impl Wired {
     pub fn for_repo(root: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = root.into();
         let timelines = root.join("target").join("plumb").join("timelines");
-        let dep_hash = std::env::var("PLUMB_DEP_HASH").ok().map(Hash);
+        // Only session runs use it, so a bad one is said and set aside
+        // rather than stopping every command.
+        let dep_hash = std::env::var("PLUMB_DEP_HASH")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(Hash)
+            .filter(|h| match h.hex() {
+                Ok(_) => true,
+                Err(_) => {
+                    eprintln!(
+                        "plumb: ignoring PLUMB_DEP_HASH {:?}: not sha256: and 64 hex digits",
+                        h.0
+                    );
+                    false
+                }
+            });
         let wired = Wired::new(Driver::for_repo(root), timelines)?
             .with_browser(plumb_browser::chromium::LaunchOptions::from_env())
             .with_dep_hash(dep_hash)?;
