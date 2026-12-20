@@ -109,6 +109,7 @@ impl Reference {
                 node,
             } => self.insert_subtree(node, Some(parent), *index as usize),
             TreeOp::Remove { id } => self.remove(id),
+            TreeOp::Root { node } => *self = Reference::from_root(node),
             TreeOp::Change { id, fields } => {
                 let n = self.get(id);
                 let f = fields.clone();

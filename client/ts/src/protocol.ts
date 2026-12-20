@@ -57,6 +57,8 @@ export interface Node {
 export type TreeOp =
   | { op: "add"; parent: string; index: number; node: Node }
   | { op: "remove"; id: string }
+  /** The root itself was replaced, as by a navigation; the only op in its diff. */
+  | { op: "root"; node: Node }
   | { op: "change"; id: string; fields: Partial<Omit<Node, "id" | "children" | "owner">> };
 
 export interface TreeDiff {

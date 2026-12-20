@@ -306,6 +306,11 @@ pub enum TreeOp {
     Remove {
         id: String,
     },
+    /// The root itself was replaced, as by a navigation: `node` is the
+    /// whole new tree. It is the only op in its diff.
+    Root {
+        node: Node,
+    },
     Change {
         id: String,
         fields: NodeFields,
@@ -365,6 +370,11 @@ pub enum ProbeCommand {
     HitTest { x: f64, y: f64 },
     #[serde(rename = "register")]
     Register { work: String, periodic: bool },
+    /// Marks an input the page may not have seen as one (a hover): the
+    /// probe reports busy with the single reason "input", then idle or
+    /// busy as usual. Replies null.
+    #[serde(rename = "mark")]
+    Mark,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

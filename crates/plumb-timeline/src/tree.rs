@@ -86,6 +86,7 @@ fn apply_one(root: &mut Node, op: &TreeOp) -> ToolResult<()> {
             }
             remove(root, id).ok_or_else(|| bad(format!("remove of missing {id}")))?;
         }
+        TreeOp::Root { node } => *root = node.clone(),
         TreeOp::Change { id, fields } => {
             let n = find_mut(root, id).ok_or_else(|| bad(format!("change of missing {id}")))?;
             let f = fields.clone();
