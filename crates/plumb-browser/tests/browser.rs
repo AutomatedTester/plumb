@@ -418,6 +418,21 @@ async fn a_removed_preload_script_no_longer_runs_on_new_pages() {
 }
 
 #[tokio::test]
+async fn a_document_without_a_probe_says_so() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    within(browser.navigate(&serve("<p>x</p>").await))
+        .await
+        .unwrap();
+    let err = within(browser.probe_call(json!({"type": "clock.now"})))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no probe"), "{err}");
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
 async fn probe_call_in_every_document_goes_top_first_then_frames_in_document_order() {
     let Some(browser) = launch().await else {
         return;
@@ -431,14 +446,21 @@ async fn probe_call_in_every_document_goes_top_first_then_frames_in_document_ord
     let cross = serve("<title>cross</title>")
         .await
         .replace("127.0.0.1", "localhost");
+    // The cross-origin frame comes first in the page; the script adds a
+    // frame before both, created last but first in document order.
     let page = format!(
         "<title>top</title>\
+         <iframe src='{cross}'></iframe>\
          <iframe srcdoc=\"<title>a</title><iframe srcdoc='<title>a1</title>'></iframe>\"></iframe>\
-         <iframe src='{cross}'></iframe>"
+         <script>addEventListener('load', () => {{\
+           const f = document.createElement('iframe');\
+           f.srcdoc = '<title>dyn</title>';\
+           document.body.insertBefore(f, document.body.firstChild);\
+         }});</script>"
     );
     let url = serve(Box::leak(page.into_boxed_str())).await;
     within(browser.navigate(&url)).await.unwrap();
-    // The frames load after DOMContentLoaded: wait until all four answer.
+    // The frames load after DOMContentLoaded: wait until all five answer.
     let command = json!({"type": "clock.now"});
     let mut docs = Vec::new();
     for _ in 0..100 {
@@ -449,14 +471,20 @@ async fn probe_call_in_every_document_goes_top_first_then_frames_in_document_ord
             .iter()
             .map(|r| r.as_ref().map_or(json!(null), |v| v["doc"].clone()))
             .collect();
-        if docs == [json!("top"), json!("a"), json!("a1"), json!("cross")] {
+        if docs.len() == 5 && docs.iter().all(|d| !d.is_null() && d != "") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(
         docs,
-        [json!("top"), json!("a"), json!("a1"), json!("cross")]
+        [
+            json!("top"),
+            json!("dyn"),
+            json!("cross"),
+            json!("a"),
+            json!("a1")
+        ]
     );
     within(browser.close()).await.unwrap();
 }
