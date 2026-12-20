@@ -40,6 +40,8 @@ export interface SemanticNode {
 export type TreeOp =
   | { op: "add"; parent: string; index: number; node: SemanticNode }
   | { op: "remove"; id: string }
+  /** The root itself was replaced, as by a navigation; the only op in its diff. */
+  | { op: "root"; node: SemanticNode }
   | { op: "change"; id: string; fields: Partial<Omit<SemanticNode, "id" | "children" | "owner">> };
 
 export interface TreeDiff {
@@ -83,9 +85,13 @@ export function applyDiff(tree: Tree, diff: TreeDiff): Tree {
   if (diff.from_version !== tree.version) {
     throw new Error(`tree is at version ${tree.version}, diff is from version ${diff.from_version}`);
   }
-  const root = structuredClone(tree.root);
+  let root = structuredClone(tree.root);
   for (const op of diff.ops) {
-    if (op.op === "add") {
+    if (op.op === "root") {
+      // A new page: its probe numbers versions afresh, so to_version may be
+      // lower than from_version.
+      root = structuredClone(op.node);
+    } else if (op.op === "add") {
       const parent = findNode(root, op.parent);
       if (!parent) throw new Error(`add: no parent node ${op.parent}`);
       parent.children.splice(op.index, 0, structuredClone(op.node));
