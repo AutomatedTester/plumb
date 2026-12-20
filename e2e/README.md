@@ -25,7 +25,7 @@ src/outcome.ts     tells tool errors apart from the app's failures
 ```sh
 npm test -w e2e                              # lint, unit tests, suite (simulated, mock and, with PLUMB_BIN, a real daemon)
 npm run e2e -w e2e                           # the suite only, simulated
-CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chrome (npm test needs Chrome too)
+CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chrome (npm test needs the browser PLUMB_BROWSER names, Chrome by default)
 PLUMB_BROWSER=firefox PLUMB_FIREFOX=/path/to/firefox PLUMB_GECKODRIVER=/path/to/geckodriver npm run rung1 -w e2e   # rung 1 on Firefox
 PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER),

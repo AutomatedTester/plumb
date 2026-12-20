@@ -33,7 +33,7 @@ test("without paths, WebdriverIO finds the browser and its driver", () => {
 
 test("a remote endpoint starts its own driver, so none is named", () => {
   const caps = capabilities({ PLUMB_BROWSER: "firefox", PLUMB_GECKODRIVER: "/f/geckodriver" }, true);
-  assert.equal(caps["wdio:geckodriverOptions"], undefined);
+  assert.equal("wdio:geckodriverOptions" in caps, false);
 });
 
 test("an unknown browser fails loudly", () => {

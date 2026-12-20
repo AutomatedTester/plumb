@@ -27,7 +27,7 @@ export type Browser = Awaited<ReturnType<typeof remote>>;
 function options(target: WebDriverTarget | undefined): Parameters<typeof remote>[0] {
   const base = {
     logLevel: "warn" as const,
-    capabilities: capabilities(process.env, target !== undefined) as WebdriverIO.Capabilities,
+    capabilities: capabilities(process.env, target !== undefined),
   };
   return target ? { ...base, ...target } : base;
 }

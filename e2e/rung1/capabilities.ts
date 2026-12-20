@@ -12,21 +12,32 @@
 
 type Env = Record<string, string | undefined>;
 
-export type Capabilities = Record<string, unknown>;
-
-export function capabilities(env: Env, remote: boolean): Capabilities {
+export function capabilities(env: Env, remote: boolean): WebdriverIO.Capabilities {
   const browser = env["PLUMB_BROWSER"] ?? "chrome";
   if (browser === "chrome") {
-    const options: Record<string, unknown> = { args: ["--headless=new", "--no-sandbox", "--window-size=1200,900"] };
-    if (env["CHROME_BIN"]) options["binary"] = env["CHROME_BIN"];
-    return { browserName: "chrome", webSocketUrl: true, "goog:chromeOptions": options };
+    const chrome = env["CHROME_BIN"];
+    return {
+      browserName: "chrome",
+      webSocketUrl: true,
+      "goog:chromeOptions": {
+        args: ["--headless=new", "--no-sandbox", "--window-size=1200,900"],
+        ...(chrome ? { binary: chrome } : {}),
+      },
+    };
   }
   if (browser === "firefox") {
-    const options: Record<string, unknown> = { args: ["-headless", "--width=1200", "--height=900"] };
-    if (env["PLUMB_FIREFOX"]) options["binary"] = env["PLUMB_FIREFOX"];
-    const caps: Capabilities = { browserName: "firefox", webSocketUrl: true, "moz:firefoxOptions": options };
-    if (!remote && env["PLUMB_GECKODRIVER"]) caps["wdio:geckodriverOptions"] = { binary: env["PLUMB_GECKODRIVER"] };
-    return caps;
+    const firefox = env["PLUMB_FIREFOX"];
+    const geckodriver = env["PLUMB_GECKODRIVER"];
+    return {
+      browserName: "firefox",
+      webSocketUrl: true,
+      "moz:firefoxOptions": {
+        // Firefox ignores --window-size; these give the same 1200x900 window.
+        args: ["-headless", "--width=1200", "--height=900"],
+        ...(firefox ? { binary: firefox } : {}),
+      },
+      ...(!remote && geckodriver ? { "wdio:geckodriverOptions": { binary: geckodriver } } : {}),
+    };
   }
   throw new Error(`PLUMB_BROWSER=${browser}: rung 1 drives chrome or firefox`);
 }
