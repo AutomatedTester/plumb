@@ -187,7 +187,7 @@ var __plumbIdle = (() => {
         const frame = e?.target?.contentWindow;
         const pending = frame ? frames.get(frame) : void 0;
         if (!frame || !pending) return;
-        const left = pending.filter((r) => r !== LOAD && r !== "navigation");
+        const left = pending.includes("navigation") ? [] : pending.filter((r) => r !== LOAD);
         if (left.length > 0) frames.set(frame, left);
         else frames.delete(frame);
         tracker.recheck();
@@ -421,7 +421,19 @@ var __plumbIdle = (() => {
     };
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
-    const afterFrame = (cb) => inFrame || target.document.hidden ? task(cb) : void raf(() => task(cb));
+    const setTimer = target.setTimeout.bind(target);
+    const afterFrame = (cb) => {
+      if (target.document.hidden) return task(cb);
+      if (!inFrame) return void raf(() => task(cb));
+      let done = false;
+      const go = () => {
+        if (done) return;
+        done = true;
+        task(cb);
+      };
+      raf(go);
+      setTimer(go, 50);
+    };
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
     installIdle(target, tracker);
     if (!inFrame) {

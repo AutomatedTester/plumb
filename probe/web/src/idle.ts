@@ -21,7 +21,11 @@
 // top starts in a frame by posting to it is not waited for (the top can go
 // idle before the frame's report arrives), and any frame can post an input
 // mark it never follows with a report, which holds the page busy until the
-// daemon's ceiling. Leaving the page is
+// daemon's ceiling. Frames are matched to their iframe elements only in the
+// top document: a frame inside a frame, or inside a shadow root, that shows
+// a page the probe never reaches stays pending until the ceiling. While a
+// frame is pending, a hidden page looks again on a timer Chrome may
+// throttle to a second or more. Leaving the page is
 // busy until the next page's probe takes over. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
@@ -283,7 +287,8 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
         ?.contentWindow as IdleWindow | null | undefined;
       const pending = frame ? frames.get(frame) : undefined;
       if (!frame || !pending) return;
-      const left = pending.filter((r) => r !== LOAD && r !== "navigation");
+      // After "navigation", everything pending was the old page's.
+      const left = pending.includes("navigation") ? [] : pending.filter((r) => r !== LOAD);
       if (left.length > 0) frames.set(frame, left);
       else frames.delete(frame);
       tracker.recheck();
@@ -567,11 +572,24 @@ export function startIdle(
   };
   const top = target.top;
   const inFrame = top !== null && top !== undefined && top !== target;
-  // A hidden page gets no frames, and neither does a hidden cross-origin
-  // frame, which cannot tell it is hidden: fall back to a task. A frame
-  // always does, since what it reports is waited on by the top.
-  const afterFrame = (cb: () => void) =>
-    inFrame || target.document.hidden ? task(cb) : void raf(() => task(cb));
+  // A hidden page gets no frames: fall back to a task. Neither does a
+  // hidden cross-origin frame, which cannot tell it is hidden, so a frame
+  // looks after the next frame or a short timer, whichever comes first
+  // (work started while rendering, such as an observer's, is seen when
+  // the frame renders). The timer is the page's own, not a tracked one.
+  const setTimer = target.setTimeout.bind(target);
+  const afterFrame = (cb: () => void) => {
+    if (target.document.hidden) return task(cb);
+    if (!inFrame) return void raf(() => task(cb));
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      task(cb);
+    };
+    raf(go);
+    setTimer(go, 50);
+  };
   const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
   installIdle(target, tracker);
   if (!inFrame) {
