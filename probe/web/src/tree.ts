@@ -404,6 +404,19 @@ function actionsOf(el: Element, role: string): string[] {
   return [];
 }
 
+/**
+ * The viewport without its scrollbars, where the page can be seen and hit.
+ * The scrolling element's client size is that viewport in quirks mode too,
+ * where the root element's is the whole document. With no scrolling element
+ * (quirks mode, html and body both scroll) the root element's box is not the
+ * viewport either, so the window's size stands in.
+ */
+function viewportSize(doc: Document): { width: number; height: number } {
+  const win = doc.defaultView!;
+  const root = doc.scrollingElement ?? (doc.compatMode === "CSS1Compat" ? doc.documentElement : null);
+  return { width: root?.clientWidth || win.innerWidth, height: root?.clientHeight || win.innerHeight };
+}
+
 /** Where in a box the visibility check hit-tests: centre first, then inset corners. */
 const SAMPLES: [number, number][] = [
   [0.5, 0.5],
@@ -471,7 +484,7 @@ class Builder {
       name: collapse(this.doc.title),
       states: [],
       actions: [],
-      bounds: { x: 0, y: 0, width: win.innerWidth, height: win.innerHeight },
+      bounds: { x: 0, y: 0, ...viewportSize(this.doc) },
       owner: "page",
       children: [],
     };
@@ -667,15 +680,9 @@ class Builder {
     if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
     if (this.clipped(el, r)) return true;
     if (getComputedStyle(el).pointerEvents === "none") return false;
-    // The viewport without its scrollbars: a point on a scrollbar hits no
-    // element, so it says nothing about what covers the box. The scrolling
-    // element's client size is that viewport in quirks mode too, where the
-    // root element's is the whole document.
-    // With no scrolling element (quirks mode, html and body both scroll),
-    // the root element's box is not the viewport either: use the window's.
-    const root = this.doc.scrollingElement ?? (this.doc.compatMode === "CSS1Compat" ? this.doc.documentElement : null);
-    const width = root?.clientWidth || win.innerWidth;
-    const height = root?.clientHeight || win.innerHeight;
+    // A point on a scrollbar hits no element, so it says nothing about
+    // what covers the box: sample only inside the viewport proper.
+    const { width, height } = viewportSize(this.doc);
     let inView = false;
     for (const b of sized) {
       for (const [fx, fy] of SAMPLES) {

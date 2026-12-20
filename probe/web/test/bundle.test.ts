@@ -45,3 +45,15 @@ test("the idle probe's bundle is one plain script that defines __plumbIdle", asy
   const probe = new Function(`${out}\nreturn __plumbIdle;`)() as Record<string, unknown>;
   assert.equal(typeof probe["startIdle"], "function");
 });
+
+test("generated/clock.js is up to date (npm run bundle -w probe/web)", async () => {
+  const committed = readFileSync(new URL("../generated/clock.js", import.meta.url), "utf8");
+  assert.equal(committed, await bundle("clock"));
+});
+
+test("the clock probe's bundle is one plain script that defines __plumbClock", async () => {
+  const out = await bundle("clock");
+  assert.doesNotMatch(out, /^\s*(import|export)\s/m);
+  const probe = new Function(`${out}\nreturn __plumbClock;`)() as Record<string, unknown>;
+  assert.equal(typeof probe["installClock"], "function");
+});
