@@ -16,6 +16,8 @@ use crate::{diff::diff, settle, ActResult, Actor, SettleFrom};
 /// Where the pipeline will press, once it has aimed on a still tree.
 struct Aim {
     target: String,
+    /// The nodes around the target, nearest first, as `{node, role, name}`.
+    ancestors: Vec<Value>,
     role: String,
     name: String,
     point: Option<(f64, f64)>,
@@ -67,6 +69,7 @@ pub(crate) async fn perform(
         if params.intent == Intent::Scroll {
             break Aim {
                 target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: None,
@@ -83,6 +86,7 @@ pub(crate) async fn perform(
         if params.intent == Intent::Hover {
             break Aim {
                 target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: Some(point),
@@ -94,6 +98,7 @@ pub(crate) async fn perform(
         if now == version {
             break Aim {
                 target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: Some(point),
@@ -111,6 +116,7 @@ pub(crate) async fn perform(
             "role": aim.role,
             "name": aim.name,
             "point": aim.point.map(|(x, y)| json!({"x": x, "y": y})),
+            "ancestors": aim.ancestors,
         }),
     )?;
     let cause = action.to_string();
@@ -378,6 +384,28 @@ fn clip(b: &Bounds, viewport: &Bounds) -> Bounds {
         width: (b.x + b.width).min(viewport.x + viewport.width) - x,
         height: (b.y + b.height).min(viewport.y + viewport.height) - y,
     }
+}
+
+/// The nodes around the one with this id, nearest first, as action records
+/// name them.
+fn ancestors(root: &Node, id: &str) -> Vec<Value> {
+    fn path<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+        if n.id == id {
+            return true;
+        }
+        out.push(n);
+        if n.children.iter().any(|c| path(c, id, out)) {
+            return true;
+        }
+        out.pop();
+        false
+    }
+    let mut out = vec![];
+    path(root, id, &mut out);
+    out.iter()
+        .rev()
+        .map(|n| json!({"node": n.id, "role": n.role, "name": n.name}))
+        .collect()
 }
 
 /// The node with this id in the subtree, if any.

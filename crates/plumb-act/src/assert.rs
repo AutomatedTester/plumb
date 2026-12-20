@@ -112,14 +112,6 @@ pub fn assert_history(
     run: &str,
     params: &AssertHistoryParams,
 ) -> ActResult<AssertResult> {
-    for m in std::iter::once(&params.subject).chain(&params.other) {
-        if m.locator.as_ref().is_some_and(|l| l.within.is_some()) {
-            return Err(Error::new(
-                ErrorKind::InvalidParams,
-                "history matchers do not support within",
-            ));
-        }
-    }
     let other = match (params.predicate, &params.other) {
         (HistoryPredicate::Before, None) => {
             return Err(Error::new(
@@ -177,24 +169,61 @@ fn agrees(want: &Option<String>, found: Option<&Value>) -> bool {
 
 /// Whether a body mentions a node the locator describes: any object with a
 /// `role`, anywhere in it, whose role, name and id (`id`, or `node` in an
-/// action record) agree. An action's own `locator` says how a test found
-/// the node, not what it reached, so it is never searched.
+/// action record) agree. A `within` must agree with a node around it: one
+/// whose `children` hold it, or one in its `ancestors` (an action record
+/// lists its target's, nearest first). An action's own `locator` says how a
+/// test found the node, not what it reached, and its `ancestors` are not
+/// what it reached either, so neither is searched.
 fn mentions(body: &Value, l: &Locator) -> bool {
-    match body {
+    search(body, l, &[])
+}
+
+type Obj = serde_json::Map<String, Value>;
+
+/// `around` holds the nodes enclosing `v` in the body, nearest first.
+fn search(v: &Value, l: &Locator, around: &[&Obj]) -> bool {
+    match v {
         Value::Object(obj) => {
-            let id = obj.get("id").or_else(|| obj.get("node"));
-            let is_node = obj.get("role").is_some_and(Value::is_string)
-                && agrees(&l.role, obj.get("role"))
-                && agrees(&l.name, obj.get("name"))
-                && agrees(&l.handle, id);
-            is_node
-                || obj
+            let is_node = obj.get("role").is_some_and(Value::is_string);
+            if is_node && describes(obj, l) {
+                let listed = obj.get("ancestors").and_then(Value::as_array);
+                let chain: Vec<&Obj> = around
                     .iter()
-                    .any(|(key, v)| key != "locator" && mentions(v, l))
+                    .copied()
+                    .chain(listed.into_iter().flatten().filter_map(Value::as_object))
+                    .collect();
+                if inside(l.within.as_deref(), &chain) {
+                    return true;
+                }
+            }
+            let mut inner = Vec::with_capacity(around.len() + 1);
+            inner.push(obj);
+            inner.extend_from_slice(around);
+            obj.iter().any(|(key, v)| match key.as_str() {
+                "locator" | "ancestors" => false,
+                "children" if is_node => search(v, l, &inner),
+                _ => search(v, l, around),
+            })
         }
-        Value::Array(items) => items.iter().any(|v| mentions(v, l)),
+        Value::Array(items) => items.iter().any(|v| search(v, l, around)),
         _ => false,
     }
+}
+
+/// Whether a node object's role, name and id agree with the locator's.
+fn describes(obj: &Obj, l: &Locator) -> bool {
+    let id = obj.get("id").or_else(|| obj.get("node"));
+    obj.get("role").is_some_and(Value::is_string)
+        && agrees(&l.role, obj.get("role"))
+        && agrees(&l.name, obj.get("name"))
+        && agrees(&l.handle, id)
+}
+
+/// Whether some node in `chain` (nearest first) agrees with `within`, with
+/// its own `within` agreeing further out.
+fn inside(within: Option<&Locator>, chain: &[&Obj]) -> bool {
+    let Some(w) = within else { return true };
+    (0..chain.len()).any(|i| describes(chain[i], w) && inside(w.within.as_deref(), &chain[i + 1..]))
 }
 
 #[cfg(test)]
