@@ -316,3 +316,72 @@ fn a_world_clock_that_does_not_parse_stops_the_engine() {
     };
     assert!(err.to_string().contains("next Tuesday"), "{err}");
 }
+
+#[tokio::test]
+async fn a_test_runs_on_the_clock_its_overrides_declare() {
+    let Some(options) = browser() else { return };
+    let world = format!(
+        "{WORLD}\n[[world.overrides]]\ntests = \"@x/a::slow *\"\nclock = {{ start = \"2026-06-01T00:00:00Z\" }}\n\
+         \n[[world.overrides]]\ntests = \"@x/a::real *\"\nclock = {{ mode = \"real\" }}\n"
+    );
+    let c = Client::new(Some(&world), Some(options));
+    let start = |test: &str| {
+        let test = test.to_string();
+        let c = &c;
+        async move {
+            let new = c.ok(Method::SessionNew, json!({"test": test})).await;
+            let s = new["session"].as_str().unwrap().to_string();
+            c.ok(
+                Method::AppOpen,
+                json!({"session": s, "url": url("<p>Hi</p>")}),
+            )
+            .await;
+            let now = c.ok(Method::ClockNow, json!({"session": s})).await;
+            c.ok(Method::SessionEnd, json!({"session": s})).await;
+            now
+        }
+    };
+    // Its override moves the start; the rest of [world] still holds.
+    let slow = start("@x/a::slow sync").await;
+    assert_eq!(slow["mode"], "virtual", "{slow}");
+    assert_eq!(
+        slow["wall_ms"].as_f64(),
+        Some(1_780_272_000_000.0),
+        "{slow}"
+    );
+    // An override can turn the virtual clock off for its tests.
+    let real = start("@x/a::real time").await;
+    assert_eq!(real["mode"], "real", "{real}");
+    // A test no override names runs on [world]'s own clock.
+    let other = start("@x/a::other").await;
+    assert_eq!(other["wall_ms"].as_f64(), Some(START_MS as f64), "{other}");
+}
+
+#[test]
+fn an_override_clock_that_does_not_parse_stops_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        "[world]\n[[world.overrides]]\ntests = \"*\"\nclock = { start = \"next Tuesday\" }\n",
+    )
+    .unwrap();
+    let Err(err) = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")) else {
+        panic!("an engine started with an override clock that starts next Tuesday");
+    };
+    assert!(err.to_string().contains("next Tuesday"), "{err}");
+}
+
+#[test]
+fn a_real_clock_start_that_does_not_parse_stops_the_engine_when_an_override_could_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        "[world]\nclock = { mode = \"real\", start = \"next Tuesday\" }\n\
+         [[world.overrides]]\ntests = \"*\"\nclock = { mode = \"virtual\" }\n",
+    )
+    .unwrap();
+    let Err(err) = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")) else {
+        panic!("an engine started with a clock an override starts next Tuesday");
+    };
+    assert!(err.to_string().contains("next Tuesday"), "{err}");
+}

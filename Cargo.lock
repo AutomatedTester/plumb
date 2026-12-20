@@ -870,6 +870,7 @@ dependencies = [
  "plumb-protocol",
  "plumb-semantic",
  "plumb-timeline",
+ "plumb-world",
  "serde",
  "serde_json",
  "tempfile",
