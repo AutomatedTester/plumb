@@ -231,7 +231,7 @@ fn a_tool_error_is_neither_pass_nor_fail() {
 
 #[test]
 fn test_passes_selection_and_filter_through() {
-    let fake = Arc::new(Fake::default());
+    let fake = passing();
     let url = daemon(fake.clone());
     let (code, _, err) = run(&["test", "--affected", "--filter", "e2e::", "--daemon", &url]);
     assert_eq!(code, 0, "{err}");
@@ -245,7 +245,7 @@ fn test_passes_selection_and_filter_through() {
 
 #[test]
 fn build_passes_targets_through() {
-    let fake = Arc::new(Fake::default());
+    let fake = passing();
     let url = daemon(fake.clone());
     let (code, _, err) = run(&[
         "build",
@@ -382,4 +382,13 @@ fn an_unreachable_daemon_is_a_tool_error() {
     let (code, _, err) = run(&["test", "--daemon", &format!("ws://{addr}")]);
     assert_eq!(code, 3, "{err}");
     assert!(err.contains("cannot reach"), "{err}");
+}
+
+/// A fake whose build and test each report one passing item.
+fn passing() -> Arc<Fake> {
+    Arc::new(Fake {
+        build_items: vec![item("cargo:plumb", ItemOutcome::Pass, None)],
+        test_items: vec![item("unit::adds", ItemOutcome::Pass, None)],
+        ..Fake::default()
+    })
 }

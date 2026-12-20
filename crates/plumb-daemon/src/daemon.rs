@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use plumb_protocol::protocol::{
     Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult, SessionNewResult,
-    SessionRef, TimelineQueryParams, TimelineQueryResult, TreeGetParams, TreeGetResult,
+    SessionRef, TimelineQueryParams, TreeGetParams,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -29,12 +29,18 @@ struct Entry {
     /// Held for the length of each call on this session, so calls on one
     /// session never interleave. Calls on different sessions run side by side.
     turn: tokio::sync::Mutex<()>,
+    /// Set, while holding `turn`, once the session has ended. A call that
+    /// found this entry before `session.end` removed it sees this after
+    /// taking its turn, and stops.
+    ended: AtomicBool,
 }
+
+type Sessions = Arc<Mutex<HashMap<String, Arc<Entry>>>>;
 
 /// Owns sessions and run ids, and hands the work to an [`Engine`].
 pub struct Daemon {
-    engine: Box<dyn Engine>,
-    sessions: Mutex<HashMap<String, Arc<Entry>>>,
+    engine: Arc<dyn Engine>,
+    sessions: Sessions,
     /// Distinguishes this daemon's ids from an earlier daemon's.
     epoch: String,
     counter: AtomicU64,
@@ -46,8 +52,8 @@ impl Daemon {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
         Daemon {
-            engine: Box::new(engine),
-            sessions: Mutex::new(HashMap::new()),
+            engine: Arc::new(engine),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             epoch: format!("{millis:x}"),
             counter: AtomicU64::new(0),
         }
@@ -67,24 +73,34 @@ impl Daemon {
             .ok_or_else(|| unknown_session(id))
     }
 
+    /// Session set-up and tear-down run on their own task, so a caller that
+    /// disconnects halfway cannot leave the engine holding a session the
+    /// daemon has forgotten.
     async fn session_new(&self) -> EngineResult<Value> {
         let session = Session {
             id: self.next_id("s"),
             run: self.next_id("r"),
         };
-        self.engine.session_started(&session).await?;
         let result = SessionNewResult {
             session: session.id.clone(),
             run: Some(session.run.clone()),
         };
-        let entry = Arc::new(Entry {
-            session,
-            turn: tokio::sync::Mutex::new(()),
-        });
-        self.sessions
-            .lock()
-            .expect("session map lock")
-            .insert(entry.session.id.clone(), entry);
+        let engine = self.engine.clone();
+        let sessions = self.sessions.clone();
+        detached(async move {
+            engine.session_started(&session).await?;
+            let entry = Arc::new(Entry {
+                session,
+                turn: tokio::sync::Mutex::new(()),
+                ended: AtomicBool::new(false),
+            });
+            sessions
+                .lock()
+                .expect("session map lock")
+                .insert(entry.session.id.clone(), entry);
+            Ok(())
+        })
+        .await?;
         to_value(result)
     }
 
@@ -95,17 +111,25 @@ impl Daemon {
             .expect("session map lock")
             .remove(&params.session)
             .ok_or_else(|| unknown_session(&params.session))?;
-        let _turn = entry.turn.lock().await;
-        self.engine.session_ended(&entry.session).await?;
+        let engine = self.engine.clone();
+        detached(async move {
+            let _turn = entry.turn.lock().await;
+            entry.ended.store(true, Ordering::SeqCst);
+            engine.session_ended(&entry.session).await
+        })
+        .await?;
         Ok(json!({}))
     }
 
     async fn tree_get(&self, session: &Session, params: TreeGetParams) -> EngineResult<Value> {
         let (version, whole) = self.engine.tree(session).await?;
-        let start = match &params.handle {
-            None => &whole,
-            Some(handle) => bound::node_for_handle(handle)
-                .and_then(|id| bound::find(&whole, &id))
+        let (start, offset) = match &params.handle {
+            None => (&whole, 0),
+            Some(handle) => bound::parse_handle(handle)
+                .and_then(|(id, offset)| {
+                    let node = bound::find(&whole, &id)?;
+                    (offset < node.children.len().max(1)).then_some((node, offset))
+                })
                 .ok_or_else(|| {
                     Error::new(
                         ErrorKind::NotFound,
@@ -117,23 +141,18 @@ impl Daemon {
                     }])
                 })?,
         };
-        let (root, bytes, handles) = bound::tree(start, params.depth, params.max_bytes);
-        to_value(TreeGetResult {
+        to_value(bound::tree(
             version,
-            root,
-            bytes,
-            handles,
-        })
+            start,
+            offset,
+            params.depth,
+            params.max_bytes,
+        ))
     }
 
     async fn timeline_query(&self, params: TimelineQueryParams) -> EngineResult<Value> {
         let all = self.engine.events(&params).await?;
-        let (events, bytes, next_seq) = bound::events(all, params.max_bytes);
-        to_value(TimelineQueryResult {
-            events,
-            bytes,
-            next_seq,
-        })
+        to_value(bound::events(all, params.max_bytes))
     }
 
     /// Calls that name a session wait their turn on it.
@@ -143,7 +162,19 @@ impl Daemon {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let entry = self.entry(id)?;
+        self.call_on(entry, method, params).await
+    }
+
+    async fn call_on(
+        &self,
+        entry: Arc<Entry>,
+        method: Method,
+        params: Value,
+    ) -> EngineResult<Value> {
         let _turn = entry.turn.lock().await;
+        if entry.ended.load(Ordering::SeqCst) {
+            return Err(unknown_session(&entry.session.id));
+        }
         let session = &entry.session;
         let engine = &self.engine;
         match method {
@@ -186,12 +217,14 @@ impl Dispatch for Daemon {
 }
 
 /// A run fails if any item failed. Otherwise a tool error in any item makes
-/// the run a tool error: Plumb could not tell. Otherwise it passes.
+/// the run a tool error: Plumb could not tell. A run with no items at all is
+/// a tool error too, because nothing was checked. Otherwise it passes, even
+/// if every item was skipped: each skip says why it was safe.
 fn run_result(run: String, items: Vec<RunItem>) -> RunResult {
     let any = |o: ItemOutcome| items.iter().any(|i| i.outcome == o);
     let outcome = if any(ItemOutcome::Fail) {
         Outcome::Fail
-    } else if any(ItemOutcome::ToolError) {
+    } else if items.is_empty() || any(ItemOutcome::ToolError) {
         Outcome::ToolError
     } else {
         Outcome::Pass
@@ -211,10 +244,28 @@ fn unknown_session(id: &str) -> Error {
 }
 
 /// Params were already checked against the schema, so a decode failure
-/// means the Rust types and the schema disagree.
+/// means the Rust types and the schema disagree: a fault in Plumb.
 fn decode<T: DeserializeOwned>(params: Value) -> EngineResult<T> {
-    serde_json::from_value(params)
-        .map_err(|e| Error::new(ErrorKind::InvalidParams, format!("invalid params: {e}")))
+    serde_json::from_value(params).map_err(|e| {
+        Error::new(
+            ErrorKind::ToolError,
+            format!("params passed the schema but not the types: {e}"),
+        )
+    })
+}
+
+/// Runs `work` on its own task, so it finishes even if the caller is
+/// cancelled. A panic in it is a tool error.
+async fn detached<F>(work: F) -> EngineResult<()>
+where
+    F: std::future::Future<Output = EngineResult<()>> + Send + 'static,
+{
+    tokio::spawn(work).await.unwrap_or_else(|e| {
+        Err(Error::new(
+            ErrorKind::ToolError,
+            format!("session set-up or tear-down failed: {e}"),
+        ))
+    })
 }
 
 fn to_value<T: Serialize>(result: T) -> EngineResult<Value> {

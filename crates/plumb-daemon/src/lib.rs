@@ -21,7 +21,9 @@ pub use daemon::Daemon;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use std::panic::AssertUnwindSafe;
+
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use plumb_protocol::{
     protocol::{Error, ErrorKind, Method, NextCall, Request, Response},
     validate::{errors, Schema},
@@ -29,7 +31,7 @@ use plumb_protocol::{
 use serde_json::Value;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, Semaphore},
     task::JoinSet,
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -41,12 +43,26 @@ pub trait Dispatch: Send + Sync + 'static {
     async fn call(&self, method: Method, params: Value) -> Result<Value, Error>;
 }
 
-/// Accepts WebSocket connections until the listener fails. Each connection
-/// is served on its own task.
+/// Calls one connection may have in flight. Past this, the daemon stops
+/// reading from the connection until a call finishes, and a client that
+/// stops reading replies stops the daemon reading its requests.
+pub const MAX_CALLS_PER_CONNECTION: usize = 64;
+
+/// Accepts WebSocket connections for as long as the process runs. Each
+/// connection is served on its own task. A failed accept, such as running
+/// out of file descriptors, is reported and retried rather than ending
+/// every session.
 pub async fn serve(listener: TcpListener, dispatch: Arc<dyn Dispatch>) -> std::io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(connection(stream, dispatch.clone()));
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(connection(stream, dispatch.clone()));
+            }
+            Err(e) => {
+                eprintln!("plumb: cannot accept a connection: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -55,7 +71,7 @@ async fn connection(stream: TcpStream, dispatch: Arc<dyn Dispatch>) {
         return;
     };
     let (mut sink, mut source) = socket.split();
-    let (replies, mut outbox) = mpsc::unbounded_channel::<String>();
+    let (replies, mut outbox) = mpsc::channel::<String>(MAX_CALLS_PER_CONNECTION);
     let writer = tokio::spawn(async move {
         while let Some(json) = outbox.recv().await {
             if sink.send(Message::Text(json.into())).await.is_err() {
@@ -64,21 +80,52 @@ async fn connection(stream: TcpStream, dispatch: Arc<dyn Dispatch>) {
         }
     });
 
+    let slots = Arc::new(Semaphore::new(MAX_CALLS_PER_CONNECTION));
     let mut calls = JoinSet::new();
     loop {
         tokio::select! {
             message = source.next() => {
+                let reply_to = |response: Response| {
+                    serde_json::to_string(&response).expect("responses always serialize")
+                };
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Binary(_))) => {
+                        let error = Error::new(
+                            ErrorKind::InvalidRequest,
+                            "requests are JSON text frames, not binary",
+                        );
+                        if replies.send(reply_to(Response::err(None, error))).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(_)) => continue,
+                };
+                let Ok(slot) = slots.clone().acquire_owned().await else {
+                    break;
                 };
                 let dispatch = dispatch.clone();
                 let replies = replies.clone();
                 calls.spawn(async move {
-                    let reply = handle(&text, dispatch.as_ref()).await;
-                    let json = serde_json::to_string(&reply).expect("responses always serialize");
-                    let _ = replies.send(json);
+                    let reply = AssertUnwindSafe(handle(&text, dispatch.as_ref()))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| {
+                            let id = serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .and_then(|v| v.get("id").and_then(Value::as_u64));
+                            Response::err(
+                                id,
+                                Error::new(
+                                    ErrorKind::ToolError,
+                                    "the daemon failed while answering this call",
+                                ),
+                            )
+                        });
+                    let _ = replies.send(reply_to(reply)).await;
+                    drop(slot);
                 });
             }
             Some(_) = calls.join_next(), if !calls.is_empty() => {}

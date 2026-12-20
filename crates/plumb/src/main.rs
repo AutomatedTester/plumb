@@ -94,8 +94,18 @@ enum Command {
 struct DaemonArg {
     /// The daemon to talk to, such as ws://127.0.0.1:7777. Without it, the
     /// command runs its own daemon for as long as it runs.
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", value_parser = parse_daemon_url)]
     daemon: Option<String>,
+}
+
+fn parse_daemon_url(s: &str) -> Result<String, String> {
+    if s.starts_with("ws://") || s.starts_with("wss://") {
+        Ok(s.to_string())
+    } else {
+        Err(format!(
+            "expected a ws:// or wss:// URL, such as ws://127.0.0.1:7777, not {s:?}"
+        ))
+    }
 }
 
 fn parse_stream(s: &str) -> Result<Stream, String> {
