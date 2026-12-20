@@ -279,8 +279,24 @@ pub struct WatchReport {
     pub test: Report,
 }
 
+/// What changed since the last accepted step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// Nodes whose hash changed, in dependency order.
+    pub changed: Vec<String>,
+    /// Every target of those nodes: what to rebuild. A node's hash covers
+    /// its dependencies', so every dependent of a change is here too.
+    pub targets: Vec<String>,
+    /// Every node's hash when the change was seen.
+    hashes: BTreeMap<String, String>,
+}
+
 /// `plumb watch`: polls the graph, and when a hash moves, rebuilds the
 /// changed targets and their dependents and reruns the affected tests.
+///
+/// [`Watcher::poll`] does the work with the driver. A caller that does it
+/// elsewhere, such as through a daemon, asks [`Watcher::changes`] and calls
+/// [`Watcher::accept`] once it has acted.
 pub struct Watcher<'a> {
     driver: &'a Driver,
     seen: Option<BTreeMap<String, String>>,
@@ -291,14 +307,11 @@ impl<'a> Watcher<'a> {
         Watcher { driver, seen: None }
     }
 
-    /// One step. The first step treats every node as changed. Returns
-    /// `None` when nothing changed.
-    pub fn poll(&mut self) -> ToolResult<Option<WatchReport>> {
+    /// What changed since the last accepted change, without acting on it.
+    /// Before the first accept every node counts as changed. `None` when
+    /// nothing changed.
+    pub fn changes(&self) -> ToolResult<Option<Change>> {
         let graph = self.driver.graph()?;
-        let now: BTreeMap<String, String> = graph
-            .nodes()
-            .map(|n| (n.id.clone(), n.hash.clone()))
-            .collect();
         let changed: Vec<&crate::graph::Node> = graph
             .nodes()
             .filter(|n| self.seen.as_ref().and_then(|s| s.get(&n.id)) != Some(&n.hash))
@@ -306,20 +319,39 @@ impl<'a> Watcher<'a> {
         if changed.is_empty() && self.seen.is_some() {
             return Ok(None);
         }
-        // A node's hash covers its dependencies', so every dependent of a
-        // change has changed too.
-        let targets = changed.iter().flat_map(|n| n.members.clone()).collect();
+        Ok(Some(Change {
+            changed: changed.iter().map(|n| n.id.clone()).collect(),
+            targets: changed.iter().flat_map(|n| n.members.clone()).collect(),
+            hashes: graph
+                .nodes()
+                .map(|n| (n.id.clone(), n.hash.clone()))
+                .collect(),
+        }))
+    }
+
+    /// Marks `change` as handled: later steps compare against its hashes.
+    pub fn accept(&mut self, change: Change) {
+        self.seen = Some(change.hashes);
+    }
+
+    /// One step. The first step treats every node as changed. Returns
+    /// `None` when nothing changed.
+    pub fn poll(&mut self) -> ToolResult<Option<WatchReport>> {
+        let Some(change) = self.changes()? else {
+            return Ok(None);
+        };
         let build = self.driver.build(&BuildRunParams {
-            targets: Some(targets),
+            targets: Some(change.targets.clone()),
         })?;
         let test = self.driver.test(&TestRunParams {
             selection: Selection::Affected,
             filter: None,
         })?;
         // Only now, so a step that fails is retried on the next poll.
-        self.seen = Some(now);
+        let changed = change.changed.clone();
+        self.accept(change);
         Ok(Some(WatchReport {
-            changed: changed.iter().map(|n| n.id.clone()).collect(),
+            changed,
             build,
             test,
         }))
