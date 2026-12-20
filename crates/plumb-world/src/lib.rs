@@ -4,16 +4,20 @@
 //! browser state and device. `spec/world.md` is the contract; the shapes
 //! are in `plumb_protocol::world`.
 //!
-//! This crate holds the parts that need no browser: matching requests to
-//! the `[world]` table ([`gate`]), URL globs ([`glob`]), pass-through hosts
-//! ([`host`]), per-test overrides ([`overrides`]) and where tapes live
-//! ([`tape`]).
+//! The parts that need no browser: matching requests to the `[world]`
+//! table ([`gate`]), URL globs ([`glob`]), pass-through hosts ([`host`]),
+//! per-test overrides ([`overrides`]) and where tapes live ([`tape`]).
+//!
+//! The parts that drive a test's BiDi user context: its device
+//! ([`device`]) and the snapshots of its browser state ([`snapshot`]).
 
+pub mod device;
 pub mod gate;
 pub mod glob;
 pub mod host;
 pub mod network;
 pub mod overrides;
+pub mod snapshot;
 pub mod tape;
 
 use plumb_protocol::tool::ToolError;
