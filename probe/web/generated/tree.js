@@ -1804,6 +1804,11 @@ var __plumbTree = (() => {
     if (TYPE.has(role)) return ["type"];
     return [];
   }
+  function viewportSize(doc) {
+    const win = doc.defaultView;
+    const root = doc.scrollingElement ?? (doc.compatMode === "CSS1Compat" ? doc.documentElement : null);
+    return { width: root?.clientWidth || win.innerWidth, height: root?.clientHeight || win.innerHeight };
+  }
   var SAMPLES = [
     [0.5, 0.5],
     [0.25, 0.25],
@@ -1862,7 +1867,7 @@ var __plumbTree = (() => {
         name: collapse(this.doc.title),
         states: [],
         actions: [],
-        bounds: { x: 0, y: 0, width: win.innerWidth, height: win.innerHeight },
+        bounds: { x: 0, y: 0, ...viewportSize(this.doc) },
         owner: "page",
         children: []
       };
@@ -2034,9 +2039,7 @@ var __plumbTree = (() => {
       if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
       if (this.clipped(el, r)) return true;
       if (getComputedStyle(el).pointerEvents === "none") return false;
-      const root = this.doc.scrollingElement ?? (this.doc.compatMode === "CSS1Compat" ? this.doc.documentElement : null);
-      const width = root?.clientWidth || win.innerWidth;
-      const height = root?.clientHeight || win.innerHeight;
+      const { width, height } = viewportSize(this.doc);
       let inView = false;
       for (const b of sized) {
         for (const [fx, fy] of SAMPLES) {
