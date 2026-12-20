@@ -86,6 +86,16 @@ impl Client {
             .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
     }
 
+    /// A tree event's body as text: evidence snapshots are stored as JSON
+    /// blobs, so that history matching never reads them.
+    fn tree_body(&self, event: &Value) -> String {
+        let body = &event["body"];
+        assert_eq!(body["media_type"], "application/json", "{event}");
+        let hash = plumb_timeline::Hash(body["blob"].as_str().unwrap().to_string());
+        let store = plumb_timeline::Store::open(self.engine_timelines.clone()).unwrap();
+        String::from_utf8(store.blobs().get(&hash).unwrap()).unwrap()
+    }
+
     fn run(&self, run: &str) -> plumb_protocol::timeline::Run {
         plumb_timeline::Store::open(self.engine_timelines.clone())
             .unwrap()
@@ -241,15 +251,21 @@ async fn a_failed_check_names_the_frame_and_tree_it_failed_on() {
     assert_eq!(streams, ["frame", "tree"], "{seen}");
     png_frame(&all, named[0]);
     let tree = all.iter().find(|e| e["seq"] == named[1]).unwrap();
-    assert!(
-        tree["body"].to_string().contains(r#""name":"Add""#),
-        "{tree}"
-    );
+    assert!(c.tree_body(tree).contains(r#""name":"Add""#), "{tree}");
+
+    // The evidence is not history: the page's nodes did not happen again.
+    let once = c
+        .ok(
+            Method::AssertHistory,
+            json!({"session": s, "predicate": "once", "subject": {"stream": "tree", "locator": {"role": "button", "name": "Add"}}}),
+        )
+        .await;
+    assert_eq!(once["outcome"], "pass", "{once}");
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
 #[tokio::test]
-async fn a_failed_action_leaves_its_frame_and_tree_as_the_runs_last_events() {
+async fn a_failed_action_leaves_its_frame_and_the_tree_after_it() {
     let Some(options) = browser() else { return };
     let c = Client::new(Some(options));
     let new = c.ok(Method::SessionNew, json!({})).await;
@@ -267,13 +283,14 @@ async fn a_failed_action_leaves_its_frame_and_tree_as_the_runs_last_events() {
         .await
         .unwrap_err();
     assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    // The recorder may append network or log events alongside, so look
+    // for the frame and the tree after it rather than at fixed places.
     let all = events(&c, run).await;
-    let last: Vec<&str> = all[all.len() - 2..]
-        .iter()
-        .map(|e| e["stream"].as_str().unwrap())
-        .collect();
-    assert_eq!(last, ["frame", "tree"], "{all:?}");
-    png_frame(&all, all[all.len() - 2]["seq"].as_u64().unwrap());
+    let frame = all.iter().rposition(|e| e["stream"] == "frame").unwrap();
+    png_frame(&all, all[frame]["seq"].as_u64().unwrap());
+    let tree = all[frame..].iter().find(|e| e["stream"] == "tree");
+    let tree = tree.unwrap_or_else(|| panic!("no tree after the frame: {all:?}"));
+    assert!(c.tree_body(tree).contains(r#""name":"Add""#), "{tree}");
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
@@ -295,9 +312,12 @@ async fn every_settled_action_leaves_a_frame_caused_by_it() {
     .await;
     let all = events(&c, run).await;
     let action = all.iter().rfind(|e| e["stream"] == "action").unwrap();
-    let frame = all.last().unwrap();
+    let cause = action["seq"].to_string();
+    let frame = all
+        .iter()
+        .find(|e| e["stream"] == "frame" && e["cause"] == cause.as_str())
+        .unwrap_or_else(|| panic!("no frame caused by action {cause}: {all:?}"));
     png_frame(&all, frame["seq"].as_u64().unwrap());
-    assert_eq!(frame["cause"], action["seq"].to_string(), "{frame}");
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
