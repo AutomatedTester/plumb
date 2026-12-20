@@ -144,6 +144,95 @@ async fn perform_input_dispatches_pointer_actions_to_the_page() {
     within(browser.close()).await.unwrap();
 }
 
+/// The probe message a log line sends, the way the test frames report.
+fn log(text: &str) -> ProbeMessage {
+    ProbeMessage::Log {
+        level: LogLevel::Info,
+        text: text.into(),
+    }
+}
+
+/// A page on 127.0.0.1 holding a frame on localhost (another origin, and
+/// in Firefox another process) whose content box starts at (42, 52). Waits
+/// for the frame to say it is ready.
+async fn open_cross_origin_frame(browser: &impl BrowserSession, frame: &'static str) {
+    within(browser.add_preload_script("(send) => { globalThis.__send = send }"))
+        .await
+        .unwrap();
+    let frame = serve(frame).await.replace("127.0.0.1", "localhost");
+    let page = format!(
+        "<body style='margin:0'><iframe style='position:absolute;left:30px;top:40px;\
+         border:5px solid;padding:7px;width:300px;height:200px' src='{frame}'></iframe></body>"
+    );
+    let url = serve(Box::leak(page.into_boxed_str())).await;
+    within(browser.navigate(&url)).await.unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("ready")
+    );
+}
+
+fn click_at(x: f64, y: f64) -> serde_json::Value {
+    json!([{
+        "type": "pointer", "id": "mouse",
+        "actions": [
+            {"type": "pointerMove", "x": x, "y": y},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0}
+        ]
+    }])
+}
+
+#[tokio::test]
+async fn a_click_reaches_a_button_inside_a_cross_origin_frame() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open_cross_origin_frame(
+        &browser,
+        "<body style='margin:0'><button style='width:200px;height:100px' \
+         onclick=\"__send({type:'log',level:'info',text:`clicked ${event.clientX},${event.clientY}`})\">\
+         Go</button><script>__send({type:'log',level:'info',text:'ready'})</script></body>",
+    )
+    .await;
+    within(browser.perform_input(click_at(92.0, 102.0)))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("clicked 50,50")
+    );
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn keys_reach_a_field_focused_inside_a_cross_origin_frame() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open_cross_origin_frame(
+        &browser,
+        "<body style='margin:0'><input style='width:200px;height:40px' \
+         oninput=\"__send({type:'log',level:'info',text:'typed '+this.value})\">\
+         <script>__send({type:'log',level:'info',text:'ready'})</script></body>",
+    )
+    .await;
+    within(browser.perform_input(click_at(92.0, 72.0)))
+        .await
+        .unwrap();
+    within(browser.perform_input(json!([{
+        "type": "key", "id": "keyboard",
+        "actions": [{"type": "keyDown", "value": "x"}, {"type": "keyUp", "value": "x"}]
+    }])))
+    .await
+    .unwrap();
+    assert_eq!(
+        within(browser.next_probe_message()).await.unwrap(),
+        log("typed x")
+    );
+    within(browser.close()).await.unwrap();
+}
+
 #[tokio::test]
 async fn capture_frame_returns_a_png() {
     let Some(browser) = launch().await else {
