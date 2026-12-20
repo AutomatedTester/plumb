@@ -487,13 +487,24 @@ mod tests {
             "name": "n", "value": {"type": "base64", "value": "AA=="}, "domain": "x.test",
             "path": "/", "httpOnly": true, "secure": true, "sameSite": "lax", "expiry": 99, "size": 3,
         });
-        let c = cookie_from_bidi(&bidi).unwrap();
+        let c = cookie_from_bidi(&bidi, 40).unwrap();
         assert_eq!(c.encoding, Some(BodyEncoding::Base64));
         assert_eq!(c.same_site, SameSite::Lax);
-        assert_eq!(c.expiry, Some(99));
-        let back = cookie_to_bidi(&c);
+        assert_eq!(c.expires_in, Some(59));
+        let back = cookie_to_bidi(&c, 1000);
         assert_eq!(back["value"], bidi["value"]);
         assert_eq!(back["sameSite"], "lax");
-        assert_eq!(back["expiry"], 99);
+        assert_eq!(back["expiry"], 1059);
+    }
+
+    #[test]
+    fn a_session_cookie_stays_one() {
+        let bidi = json!({
+            "name": "n", "value": {"type": "string", "value": "v"}, "domain": "x.test",
+            "path": "/", "httpOnly": false, "secure": false, "sameSite": "none",
+        });
+        let c = cookie_from_bidi(&bidi, 40).unwrap();
+        assert_eq!(c.expires_in, None);
+        assert!(cookie_to_bidi(&c, 1000).get("expiry").is_none());
     }
 }
