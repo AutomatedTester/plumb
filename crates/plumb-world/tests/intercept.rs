@@ -171,6 +171,22 @@ async fn serve() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
                     let _ = socket.shutdown().await;
                     return;
                 }
+                if path == "/slow" {
+                    // The headers now, the body a moment later.
+                    let body = "late";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
+                         access-control-allow-origin: *\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
                 if path == "/gzip" {
                     // "zipped text", gzipped.
                     let gz: &[u8] = &[
@@ -575,6 +591,48 @@ async fn record_mode_tapes_request_bodies() {
             ("POST".to_owned(), Some("again".to_owned()), None),
         ]
     );
+}
+
+/// The browser can tell the page a response is done before it reports the
+/// response completed; a response still arriving when the gate stops is
+/// taped, not lost.
+#[tokio::test]
+async fn record_mode_tapes_a_response_that_completes_while_stopping() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    // Resolves on the response's headers; its body is still on the way.
+    let started = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": format!("fetch({:?}).then(r => r.status)", format!("{origin}/slow")),
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(started["result"]["value"], 200, "{started}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
+    let slow: Vec<_> = report
+        .recorded
+        .iter()
+        .filter(|e| e.request.url.ends_with("/slow"))
+        .map(|e| e.response.body.clone())
+        .collect();
+    assert_eq!(slow, vec![Some("late".to_owned())]);
 }
 
 #[tokio::test]
