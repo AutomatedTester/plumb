@@ -262,14 +262,26 @@ test("the probe answers clock.advance and clock.now on __plumbProbe", async () =
   });
 });
 
-test("every advance marks the page busy with timer first, so the daemon can settle after it", async () => {
+test("every advance marks the page busy with clock first, so the daemon can settle after it", async () => {
   const p = installed();
   const marks: string[] = [];
   clockLink(p.win).mark = (r) => marks.push(r);
   await p.clock.advance(START + 10);
   p.win.setTimeout(() => {}, 10);
   await p.clock.advance(START + 100);
-  assert.deepEqual(marks, ["timer", "timer"]);
+  assert.deepEqual(marks, ["clock", "clock"]);
+});
+
+test("an advance that fails marks nothing", async () => {
+  const p = installed();
+  const marks: string[] = [];
+  clockLink(p.win).mark = (r) => marks.push(r);
+  await assert.rejects(p.clock.advance(START - 1), /before its position/);
+  p.win.setTimeout(() => {}, 10);
+  const first = p.clock.advance(START + 10);
+  await assert.rejects(p.clock.advance(START + 20), /already moving/);
+  await first;
+  assert.deepEqual(marks, ["clock"]);
 });
 
 test("a zero-delay timer awaited in a loop is clamped after five levels too", async () => {
@@ -439,10 +451,15 @@ test("a worker's timers escape the clock and are reported once", () => {
 });
 
 /** The idle probe and the clock probe in one fake page, in either order. */
-function page(clockFirst: boolean) {
+function page(clockFirst: boolean, frame = false) {
   const w = fakeWindow();
+  // A frame's window is not its top's.
+  if (frame) (w.win as unknown as { top: object }).top = {};
   const sent: IdleMessage[] = [];
-  const tracker = new IdleTracker((m) => sent.push(m), () => 1, queueMicrotask);
+  // A frame's tracker looks again only on a real frame or after 50 ms:
+  // here, never, so only what it reports at once is seen.
+  const defer = frame ? () => {} : queueMicrotask;
+  const tracker = new IdleTracker((m) => sent.push(m), () => 1, defer);
   const clock = () =>
     installClockOn(w.win, () => {}, { now_ms: START, seed: 0 }, (cb) => void setImmediate(cb));
   let c;
@@ -481,17 +498,50 @@ for (const clockFirst of [true, false]) {
     assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
   });
 
-  test(`an advance marks busy with timer, then the page goes idle (${order})`, async () => {
+  test(`an advance marks busy with clock, then the page goes idle (${order})`, async () => {
     const p = page(clockFirst);
     await ticks();
     p.sent.length = 0;
     p.win.setTimeout(() => {}, 1000);
     await p.clock.advance(START + 1000);
     await ticks();
-    assert.deepEqual(p.sent, [
-      { type: "busy", reasons: ["timer"] },
-      { type: "idle", version: 1 },
-    ]);
+    assert.deepEqual(p.sent[0], { type: "busy", reasons: ["clock"] });
+    assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+    // The mark is the advance's alone: what it runs is busy with timer.
+    const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
+    assert.equal(clockMarks.length, 1, JSON.stringify(p.sent));
+  });
+
+  test(`a frame's advance sends no clock mark, only what it has pending (${order})`, async () => {
+    const p = page(clockFirst, true);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 1000);
+    await p.clock.advance(START + 1000);
+    await ticks();
+    const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
+    assert.deepEqual(clockMarks, [], JSON.stringify(p.sent));
+  });
+
+  test(`a frame reports what its advance left pending before the advance replies (${order})`, async () => {
+    const p = page(clockFirst, true);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => void p.tracker.begin("fetch GET /slow"), 1000);
+    await p.clock.advance(START + 1000);
+    // No ticks: the report must already be out when the daemon moves on
+    // to the top document's advance.
+    assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["fetch GET /slow"] });
+  });
+
+  test(`a due-now timer never sends the clock mark (${order})`, async () => {
+    const p = page(clockFirst);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 0);
+    await ticks();
+    const clockMarks = p.sent.filter((m) => m.type === "busy" && m.reasons.includes("clock"));
+    assert.deepEqual(clockMarks, []);
   });
 }
 

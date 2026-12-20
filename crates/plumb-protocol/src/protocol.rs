@@ -840,7 +840,7 @@ pub enum SameSite {
     Default,
 }
 
-/// A cookie, as BiDi's `network.Cookie` gives it.
+/// A cookie, as BiDi's `network.Cookie` gives it, except for its expiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotCookie {
@@ -854,9 +854,11 @@ pub struct SnapshotCookie {
     /// How `value` is written: UTF-8 text when absent, or base64 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<crate::world::BodyEncoding>,
-    /// Seconds since the epoch; `None` for a session cookie.
+    /// Seconds from when the snapshot was saved until the cookie expires,
+    /// so a snapshot restored later still has the cookie for that long;
+    /// `None` for a session cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expiry: Option<u64>,
+    pub expires_in: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

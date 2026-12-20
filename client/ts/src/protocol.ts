@@ -341,8 +341,12 @@ export interface SnapshotState {
     same_site: "strict" | "lax" | "none" | "default";
     /** How value is written: UTF-8 text when absent, or base64 bytes. */
     encoding?: "utf8" | "base64";
-    /** Seconds since the epoch; absent for a session cookie. */
-    expiry?: number;
+    /**
+     * Seconds from when the snapshot was saved until the cookie expires, so
+     * a snapshot restored later still has the cookie for that long; absent
+     * for a session cookie.
+     */
+    expires_in?: number;
   }[];
   origins: {
     origin: string;
