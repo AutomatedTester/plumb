@@ -1151,3 +1151,21 @@ async fn the_cross_check_asks_about_roles_the_probe_never_reported() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_probe_hook_keeps_the_latest_tree_version_for_other_probes() {
+    // The idle probe reports the tree version with each idle signal; it
+    // reads it from the shared hook, which follows the diffs sent.
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<ul><li>Socks</li></ul>").await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.eval(r#"const li = document.createElement("li"); li.textContent = "Shoes"; document.querySelector("ul").append(li)"#).await;
+    let d = diffs_after(&page, v).await.remove(0);
+    assert_eq!(
+        page.eval_value("globalThis.__plumbProbe.version").await,
+        d.to_version.to_string()
+    );
+    page.close().await;
+}

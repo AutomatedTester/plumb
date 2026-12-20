@@ -243,6 +243,7 @@ mod tests {
         for op in &d.ops {
             match op {
                 TreeOp::Remove { id } => remove(&mut t, id),
+                TreeOp::Root { node } => t = node.clone(),
                 TreeOp::Add {
                     parent,
                     index,

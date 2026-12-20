@@ -775,6 +775,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures-util",
+ "plumb-build",
  "plumb-daemon",
  "plumb-engine",
  "plumb-protocol",

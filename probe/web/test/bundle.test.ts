@@ -1,6 +1,6 @@
-// The tree probe ships to the daemon as generated/tree.js: src/tree.ts and
-// what it imports (the Selenium atoms) bundled into one plain script that
-// the daemon embeds and injects over WebDriver BiDi.
+// The probes ship to the daemon as generated/<name>.js: src/<name>.ts and
+// what it imports (the tree probe uses the Selenium atoms) bundled into one
+// plain script that the daemon embeds and injects over WebDriver BiDi.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -32,4 +32,16 @@ test("the bundle carries the atoms' licence notice", async () => {
   const out = await bundle();
   assert.match(out, /Software Freedom Conservancy/);
   assert.match(out, /Apache License, Version 2\.0/);
+});
+
+test("generated/idle.js is up to date (npm run bundle -w probe/web)", async () => {
+  const committed = readFileSync(new URL("../generated/idle.js", import.meta.url), "utf8");
+  assert.equal(committed, await bundle("idle"));
+});
+
+test("the idle probe's bundle is one plain script that defines __plumbIdle", async () => {
+  const out = await bundle("idle");
+  assert.doesNotMatch(out, /^\s*(import|export)\s/m);
+  const probe = new Function(`${out}\nreturn __plumbIdle;`)() as Record<string, unknown>;
+  assert.equal(typeof probe["startIdle"], "function");
 });

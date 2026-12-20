@@ -306,6 +306,11 @@ pub enum TreeOp {
     Remove {
         id: String,
     },
+    /// The root itself was replaced, as by a navigation: `node` is the
+    /// whole new tree. It is the only op in its diff.
+    Root {
+        node: Node,
+    },
     Change {
         id: String,
         fields: NodeFields,
@@ -355,7 +360,24 @@ pub enum ProbeMessage {
     Log { level: LogLevel, text: String },
 }
 
-/// From the daemon to the in-page probe.
+/// The BiDi channel the in-page probe sends [`ProbeMessage`]s on: the
+/// preload function's one argument posts on it. See `spec/probe.md`.
+pub const PROBE_CHANNEL: &str = "plumb.probe";
+
+/// The property of `globalThis` that holds the probe hook,
+/// `{ handlers, call, version }`. The daemon calls
+/// `globalThis.__plumbProbe.call(command)` with a [`ProbeCommand`].
+pub const PROBE_GLOBAL: &str = "__plumbProbe";
+
+/// The busy reason a fresh probe reports until its page's load event.
+pub const BUSY_LOAD: &str = "load";
+
+/// The busy reason for an input the page has not finished handling.
+pub const BUSY_INPUT: &str = "input";
+
+/// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
+/// for `snapshot`, a [`ProbeHitTest`] for `hitTest` and `null` for
+/// `register`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeCommand {
@@ -365,7 +387,24 @@ pub enum ProbeCommand {
     HitTest { x: f64, y: f64 },
     #[serde(rename = "register")]
     Register { work: String, periodic: bool },
+    /// Marks an input the page may not have seen as one (a hover): the
+    /// probe reports busy with the single reason "input", then idle or
+    /// busy as usual. Replies null.
+    #[serde(rename = "mark")]
+    Mark,
 }
+
+/// The probe's reply to [`ProbeCommand::Snapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeSnapshot {
+    pub version: u64,
+    pub root: Node,
+}
+
+/// The probe's reply to [`ProbeCommand::HitTest`]: the id of the node at
+/// the point, or `None` when no node is there.
+pub type ProbeHitTest = Option<String>;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

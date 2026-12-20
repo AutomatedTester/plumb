@@ -15,7 +15,9 @@ pub enum SettleFrom {
     /// `input`, so an `idle` before the last mark was sent before the last
     /// input landed and is ignored.
     Input { inputs: usize },
-    /// After a page load. The fresh probe's first `idle` ends the wait.
+    /// After a page load. A fresh probe starts busy with `load`; the first
+    /// `idle` after that ends the wait, and signals from before it (the
+    /// last page's) are ignored.
     Load,
 }
 
@@ -40,10 +42,11 @@ pub async fn settle(
     ceiling: Duration,
 ) -> ActResult<Settled> {
     let deadline = tokio::time::Instant::now() + ceiling;
-    // Input marks still to see before an idle counts.
+    // Marks still to see before an idle counts: the inputs sent, or the
+    // new page's load.
     let mut marks_left = match from {
         SettleFrom::Input { inputs } => inputs,
-        SettleFrom::Load => 0,
+        SettleFrom::Load => 1,
     };
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
@@ -54,7 +57,11 @@ pub async fn settle(
         };
         match message {
             ProbeMessage::Busy { reasons } => {
-                if reasons.len() == 1 && reasons[0] == INPUT {
+                let marks = match from {
+                    SettleFrom::Input { .. } => reasons.len() == 1 && reasons[0] == INPUT,
+                    SettleFrom::Load => reasons.iter().any(|r| r == LOAD),
+                };
+                if marks {
                     marks_left = marks_left.saturating_sub(1);
                 }
                 pending = reasons;
@@ -72,6 +79,9 @@ pub async fn settle(
 /// The probe's mark for an input it saw: a busy with this as its only
 /// reason.
 const INPUT: &str = "input";
+
+/// The busy reason a fresh probe starts with, until the page's load event.
+const LOAD: &str = "load";
 
 /// The error for an app that never went idle.
 fn not_idle(ceiling: Duration, pending: &[String]) -> Error {
@@ -167,9 +177,30 @@ mod tests {
 
     #[tokio::test]
     async fn after_a_load_the_first_idle_ends_the_wait() {
-        let p = page_saying(vec![ProbeMessage::Idle { version: 1 }]);
+        let p = page_saying(vec![busy(&["load"]), ProbeMessage::Idle { version: 1 }]);
         let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
         assert_eq!(s.version, 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_load_signals_left_over_from_the_last_page_are_ignored() {
+        // The old page went busy and idle again after the last settle; the
+        // new page's probe starts busy with "load".
+        let p = page_saying(vec![
+            busy(&["timer"]),
+            ProbeMessage::Idle { version: 9 },
+            busy(&["load", "fetch GET /app.js"]),
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
+        assert_eq!(s.version, 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_load_an_idle_without_the_new_page_is_not_idle() {
+        let p = page_saying(vec![ProbeMessage::Idle { version: 9 }]);
+        let err = settle(&p, SettleFrom::Load, SHORT).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
     }
 
     #[tokio::test]

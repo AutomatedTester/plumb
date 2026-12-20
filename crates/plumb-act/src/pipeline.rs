@@ -16,6 +16,8 @@ use crate::{diff::diff, settle, ActResult, Actor, SettleFrom};
 /// Where the pipeline will press, once it has aimed on a still tree.
 struct Aim {
     target: String,
+    /// The nodes around the target, nearest first, as `{node, role, name}`.
+    ancestors: Vec<Value>,
     role: String,
     name: String,
     point: Option<(f64, f64)>,
@@ -67,6 +69,7 @@ pub(crate) async fn perform(
         if params.intent == Intent::Scroll {
             break Aim {
                 target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: None,
@@ -83,6 +86,7 @@ pub(crate) async fn perform(
         if params.intent == Intent::Hover {
             break Aim {
                 target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: Some(point),
@@ -94,6 +98,7 @@ pub(crate) async fn perform(
         if now == version {
             break Aim {
                 target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: Some(point),
@@ -111,6 +116,7 @@ pub(crate) async fn perform(
             "role": aim.role,
             "name": aim.name,
             "point": aim.point.map(|(x, y)| json!({"x": x, "y": y})),
+            "ancestors": aim.ancestors,
         }),
     )?;
     let cause = action.to_string();
@@ -119,29 +125,13 @@ pub(crate) async fn perform(
         Intent::Tap | Intent::Choose => press(actor, &cause).await?,
         Intent::Type => {
             press(actor, &cause).await?;
-            let keys: Vec<Value> = params
-                .text
-                .as_deref()
-                .unwrap_or_default()
-                .chars()
-                .flat_map(|c| {
-                    let key = webdriver_key(c);
-                    [
-                        json!({"type": "keyDown", "value": key}),
-                        json!({"type": "keyUp", "value": key}),
-                    ]
-                })
-                .collect();
-            if !keys.is_empty() {
-                let presses = keys.len() / 2;
-                actor
-                    .browser
-                    .perform_input(
-                        json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]),
-                    )
-                    .await?;
-                settle_and_log(actor, presses, &cause).await?;
-            }
+            let keys = replace_keys(params.text.as_deref().unwrap_or_default());
+            let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
+            actor
+                .browser
+                .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
+                .await?;
+            settle_and_log(actor, presses, &cause).await?;
         }
         // Hover only moves; scroll already settled after each wheel turn.
         Intent::Hover | Intent::Scroll => {}
@@ -170,6 +160,39 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
         ]))
         .await?;
     settle_and_log(actor, 1, cause).await
+}
+
+/// The modifier that selects all with A: Command on a Mac, else Control.
+/// The daemon launches Chrome on its own machine, so its OS is the
+/// browser's. The Mac path has not been run against a real browser yet.
+const SELECT_ALL_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "\u{E03D}"
+} else {
+    "\u{E009}"
+};
+
+/// The WebDriver Backspace key.
+const BACKSPACE: &str = "\u{E003}";
+
+/// The key actions that replace a focused field's text with `text`: select
+/// all, then type over the selection, or delete it when `text` is empty.
+fn replace_keys(text: &str) -> Vec<Value> {
+    let down = |key: &str| json!({"type": "keyDown", "value": key});
+    let up = |key: &str| json!({"type": "keyUp", "value": key});
+    let mut keys = vec![
+        down(SELECT_ALL_MODIFIER),
+        down("a"),
+        up("a"),
+        up(SELECT_ALL_MODIFIER),
+    ];
+    if text.is_empty() {
+        keys.extend([down(BACKSPACE), up(BACKSPACE)]);
+    }
+    for c in text.chars() {
+        let key = webdriver_key(c);
+        keys.extend([down(&key), up(&key)]);
+    }
+    keys
 }
 
 /// The WebDriver key for a character: Enter and Tab have their own codes.
@@ -380,6 +403,28 @@ fn clip(b: &Bounds, viewport: &Bounds) -> Bounds {
     }
 }
 
+/// The nodes around the one with this id, nearest first, as action records
+/// name them.
+fn ancestors(root: &Node, id: &str) -> Vec<Value> {
+    fn path<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+        if n.id == id {
+            return true;
+        }
+        out.push(n);
+        if n.children.iter().any(|c| path(c, id, out)) {
+            return true;
+        }
+        out.pop();
+        false
+    }
+    let mut out = vec![];
+    path(root, id, &mut out);
+    out.iter()
+        .rev()
+        .map(|n| json!({"node": n.id, "role": n.role, "name": n.name}))
+        .collect()
+}
+
 /// The node with this id in the subtree, if any.
 pub(crate) fn find<'t>(n: &'t Node, id: &str) -> Option<&'t Node> {
     if n.id == id {
@@ -487,6 +532,23 @@ mod tests {
         assert_eq!(moves(&p), [(140.0, 115.0)]);
         assert_eq!((r.diff.from_version, r.diff.to_version), (1, 2));
         assert!(matches!(&r.diff.ops[..], [TreeOp::Change { id, .. }] if id == "b1"));
+    }
+
+    #[tokio::test]
+    async fn the_action_record_names_the_nodes_around_the_one_it_reached() {
+        let mut dialog = node("d1", "dialog", "Payment", (50.0, 50.0, 400.0, 300.0));
+        dialog.children = vec![pay()];
+        let p = FakePage::new(page(vec![dialog]));
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        let body = t.events.lock().unwrap()[0].body.clone();
+        assert_eq!(
+            body["ancestors"],
+            json!([
+                {"node": "d1", "role": "dialog", "name": "Payment"},
+                {"node": "root", "role": "document", "name": ""}
+            ])
+        );
     }
 
     #[tokio::test]
@@ -702,8 +764,24 @@ mod tests {
         assert!(!kinds(&p).contains(&"pointerDown".to_string()));
     }
 
+    /// The value of every key pressed, in order.
+    fn key_downs(p: &FakePage) -> Vec<Value> {
+        p.inputs()
+            .iter()
+            .flat_map(|payload| payload.as_array().cloned().unwrap_or_default())
+            .flat_map(|s| s["actions"].as_array().cloned().unwrap_or_default())
+            .filter(|a| a["type"] == "keyDown")
+            .map(|a| a["value"].clone())
+            .collect()
+    }
+
+    /// Select all: Control+A, or Command+A on a Mac.
+    fn select_all() -> [Value; 2] {
+        [json!(SELECT_ALL_MODIFIER), json!("a")]
+    }
+
     #[tokio::test]
-    async fn type_focuses_the_field_then_types_each_character() {
+    async fn type_focuses_the_field_selects_what_is_there_then_types_each_character() {
         let field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
         let p = FakePage::new(page(vec![field]));
         let t = FakeTimeline::default();
@@ -713,26 +791,46 @@ mod tests {
         let r = actor(&p, &t).perform(&params).await.unwrap();
 
         assert_eq!(r.received_by, "t1");
-        assert_eq!(
-            kinds(&p),
-            [
-                "pointerMove",
-                "pointerDown",
-                "pointerUp",
-                "keyDown",
-                "keyUp",
-                "keyDown",
-                "keyUp"
-            ]
-        );
-        let keys: Vec<Value> = p.inputs()[2][0]["actions"]
+        assert_eq!(&kinds(&p)[..3], ["pointerMove", "pointerDown", "pointerUp"]);
+        let [modifier, a] = select_all();
+        assert_eq!(key_downs(&p), [modifier, a, json!("4"), json!("2")]);
+    }
+
+    #[tokio::test]
+    async fn type_replaces_the_text_already_in_the_field() {
+        let mut field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        field.value = Some("1111".into());
+        let p = FakePage::new(page(vec![field]));
+        let t = FakeTimeline::default();
+        let mut params = act(Intent::Type, by_role_name("textbox", "Card number"));
+        params.text = Some("42".into());
+
+        actor(&p, &t).perform(&params).await.unwrap();
+
+        // The modifier is held while A is pressed, and released before the
+        // text is typed, so the text replaces the selection.
+        let keys: Vec<(String, Value)> = p.inputs()[2][0]["actions"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|a| a["type"] == "keyDown")
-            .map(|a| a["value"].clone())
+            .map(|a| (a["type"].as_str().unwrap().to_owned(), a["value"].clone()))
             .collect();
-        assert_eq!(keys, [json!("4"), json!("2")]);
+        let [modifier, a] = select_all();
+        let down = |v: &Value| ("keyDown".to_owned(), v.clone());
+        let up = |v: &Value| ("keyUp".to_owned(), v.clone());
+        assert_eq!(
+            keys,
+            [
+                down(&modifier),
+                down(&a),
+                up(&a),
+                up(&modifier),
+                down(&json!("4")),
+                up(&json!("4")),
+                down(&json!("2")),
+                up(&json!("2")),
+            ]
+        );
     }
 
     fn typing(text: &str) -> ActPerformParams {
@@ -775,12 +873,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_empty_text_focuses_and_sends_no_keys() {
+    async fn typing_empty_text_clears_the_field() {
         let p = card_field();
         let t = FakeTimeline::default();
         let r = actor(&p, &t).perform(&typing("")).await.unwrap();
         assert_eq!(r.outcome, Outcome::Pass);
-        assert_eq!(kinds(&p), ["pointerMove", "pointerDown", "pointerUp"]);
+        let [modifier, a] = select_all();
+        assert_eq!(key_downs(&p), [modifier, a, json!("\u{E003}")]);
     }
 
     #[tokio::test]
@@ -788,14 +887,10 @@ mod tests {
         let p = card_field();
         let t = FakeTimeline::default();
         actor(&p, &t).perform(&typing("a\n\t")).await.unwrap();
-        let keys: Vec<Value> = p.inputs()[2][0]["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|a| a["type"] == "keyDown")
-            .map(|a| a["value"].clone())
-            .collect();
-        assert_eq!(keys, [json!("a"), json!("\u{E007}"), json!("\u{E004}")]);
+        assert_eq!(
+            key_downs(&p)[2..],
+            [json!("a"), json!("\u{E007}"), json!("\u{E004}")]
+        );
     }
 
     #[tokio::test]
