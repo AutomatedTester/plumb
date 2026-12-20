@@ -10,8 +10,10 @@ license.workspace = true
 [dependencies]
 plumb-browser.workspace = true
 plumb-protocol.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 base64 = "0.22"
 futures-util.workspace = true

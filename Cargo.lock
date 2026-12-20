@@ -915,7 +915,9 @@ dependencies = [
  "futures-util",
  "plumb-browser",
  "plumb-protocol",
+ "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

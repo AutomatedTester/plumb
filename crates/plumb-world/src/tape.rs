@@ -3,6 +3,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use plumb_protocol::world::Tape;
+
 use crate::WorldError;
 
 /// The tapes directory when `[world]` names none.
@@ -67,9 +69,128 @@ pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), 
     Ok(())
 }
 
+/// Reads a tape. `Ok(None)` when there is no file: the test has no tape.
+/// A file that is not a tape is a tool error naming it.
+pub fn read(path: &Path) -> Result<Option<Tape>, WorldError> {
+    let bad = |why: String| WorldError::BadTape {
+        path: path.display().to_string(),
+        why,
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    // The version first: a later version may have fields this one lacks.
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(1) => {}
+        Some(v) => return Err(bad(format!("version {v}, and Plumb reads version 1"))),
+        None => return Err(bad("no version".into())),
+    }
+    serde_json::from_value::<Tape>(value)
+        .map(Some)
+        .map_err(|e| bad(e.to_string()))
+}
+
+/// Writes a tape, creating its directories. The JSON is pretty-printed
+/// with a final newline, so a re-recorded tape diffs line by line.
+pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
+    let bad = |why: String| WorldError::BadTape {
+        path: path.display().to_string(),
+        why,
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| bad(e.to_string()))?;
+    }
+    let mut text = serde_json::to_string_pretty(tape).map_err(|e| bad(e.to_string()))?;
+    text.push('\n');
+    // Written beside it, then renamed over it: a run stopped half way never
+    // leaves half a tape.
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| bad(e.to_string()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| bad(e.to_string()))?;
+    file.persist(path).map_err(|e| bad(e.to_string()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use plumb_protocol::world::{TapeEntry, TapeRequest, TapeResponse};
+
+    fn tape() -> Tape {
+        Tape {
+            version: 1,
+            test: "npm:@plumb/e2e::lists runs".into(),
+            recorded_at: "2026-12-20T15:00:00Z".into(),
+            entries: vec![TapeEntry {
+                request: TapeRequest {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:7778/timelines/index.json".into(),
+                    headers: None,
+                    body: None,
+                    encoding: None,
+                },
+                response: TapeResponse {
+                    status: 200,
+                    headers: None,
+                    body: Some("{\"runs\":[]}".into()),
+                    encoding: None,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tape_round_trips_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tapes/suite/runs.test/lists-runs.json");
+        assert_eq!(read(&path), Ok(None));
+        write(&path, &tape()).unwrap();
+        assert_eq!(read(&path), Ok(Some(tape())));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("}\n"), "{text}");
+        // Written whole or not at all: no temporary file is left beside it.
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("lists-runs.json")]);
+        assert!(text.lines().count() > 5, "pretty-printed: {text}");
+    }
+
+    #[test]
+    fn the_spec_examples_read_as_tapes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/examples/world");
+        for name in ["Tape.one-exchange.json", "Tape.set-cookies.json"] {
+            assert!(read(&root.join(name)).unwrap().is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_tape_is_a_tool_error_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        std::fs::write(&path, "{\"version\": 1}").unwrap();
+        match read(&path) {
+            Err(WorldError::BadTape { path: p, .. }) => assert_eq!(p, path.display().to_string()),
+            other => panic!("expected BadTape, got {other:?}"),
+        }
+        // A later version may add fields: the version is what to report.
+        std::fs::write(
+            &path,
+            r#"{"version": 2, "test": "t", "recorded_at": "x", "entries": [], "more": 1}"#,
+        )
+        .unwrap();
+        match read(&path) {
+            Err(WorldError::BadTape { why, .. }) => {
+                assert_eq!(why, "version 2, and Plumb reads version 1")
+            }
+            other => panic!("expected BadTape, got {other:?}"),
+        }
+    }
 
     #[test]
     fn a_tape_sits_beside_its_suite() {
