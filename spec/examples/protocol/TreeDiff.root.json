@@ -1,0 +1,1 @@
+{"from_version":5,"to_version":6,"ops":[{"op":"root","node":{"id":"p2","role":"document","name":"Receipt","states":[],"actions":[],"bounds":{"x":0,"y":0,"width":800,"height":600},"children":[{"id":"p2.1","role":"heading","name":"Thank you","states":[],"actions":[],"bounds":{"x":0,"y":0,"width":200,"height":24},"children":[]}]}}]}

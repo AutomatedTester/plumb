@@ -183,6 +183,13 @@
           "additionalProperties": false
         },
         {
+          "description": "The root itself was replaced, as by a navigation: node is the whole new tree. It is the only op in its diff.",
+          "type": "object",
+          "required": ["op", "node"],
+          "properties": { "op": { "const": "root" }, "node": { "$ref": "#/$defs/Node" } },
+          "additionalProperties": false
+        },
+        {
           "type": "object",
           "required": ["op", "id", "fields"],
           "properties": {
@@ -260,6 +267,13 @@
           "type": "object",
           "required": ["type", "x", "y"],
           "properties": { "type": { "const": "hitTest" }, "x": { "type": "number" }, "y": { "type": "number" } },
+          "additionalProperties": false
+        },
+        {
+          "description": "Marks an input the page may not have seen as one, such as a hover: the probe reports busy with the single reason \"input\" at once, then idle or busy as usual. Replies null.",
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "mark" } },
           "additionalProperties": false
         },
         {
