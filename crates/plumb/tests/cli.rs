@@ -44,7 +44,10 @@ fn tapes_check_with_no_tapes_says_so_and_passes() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "no tapes to check\n");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "no tapes to check\n"
+    );
 }
 
 #[test]
