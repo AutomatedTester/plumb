@@ -95,8 +95,18 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
 
     for (name, files) in fixture_files(world) {
         let mut inputs = Vec::new();
+        let mut deps = Vec::new();
         for file in files {
             let path = root.join(&file);
+            // A file inside a package's directory that the package does not
+            // keep in its sources (such as its built dist/) is that
+            // package's output: hashed through it, and built before use.
+            if let Some(package) = building_package(root, &path, known) {
+                if !deps.contains(&package) {
+                    deps.push(package);
+                }
+                continue;
+            }
             if !path.is_file() {
                 return Err(internal(format!(
                     "plumb.toml: the response file of fixture {name}, {file}, does not exist"
@@ -108,7 +118,7 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
             id: format!("{FIXTURE}{name}"),
             kind: TargetKind::Library,
             inputs,
-            deps: Vec::new(),
+            deps,
             stamps: Vec::new(),
         });
     }
@@ -158,6 +168,35 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
 
 /// Each fixture answered from a file, by name, with every file the table
 /// and its overrides give it.
+/// The known npm target (`npm:<name>`) whose package builds `path`: the
+/// nearest package directory above it, below the repository root, when
+/// `path` sits in its `dist/` or `build/` output, or does not exist yet.
+fn building_package(root: &Path, path: &Path, known: &BTreeSet<String>) -> Option<String> {
+    let root = normalize(root);
+    let path = normalize(path);
+    let mut dir = path.parent()?;
+    while dir.starts_with(&root) && dir != root {
+        let manifest = dir.join("package.json");
+        if manifest.is_file() {
+            let text = std::fs::read_to_string(&manifest).ok()?;
+            let name = serde_json::from_str::<serde_json::Value>(&text).ok()?["name"]
+                .as_str()?
+                .to_owned();
+            let id = format!("npm:{name}");
+            let output = path
+                .strip_prefix(dir)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(
+                    |first| matches!(first, Component::Normal(n) if n == "dist" || n == "build"),
+                );
+            return (known.contains(&id) && (output || !path.exists())).then_some(id);
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
 fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let all = world.fixtures.iter().chain(
