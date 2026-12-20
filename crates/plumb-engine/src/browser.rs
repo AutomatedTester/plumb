@@ -35,8 +35,9 @@ use serde_json::json;
 pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
 
 /// The preload function that starts the idle probe in every top-level page.
-/// It reports the tree version the tree probe last sent, which the tree
-/// probe's preload (installed first) keeps in `__plumbProbe.version`.
+/// It reports the tree version the tree probe's preload keeps in
+/// `__plumbProbe.version` (the last diff sent; a diff still being batched
+/// is not counted), or 1 before the tree probe has run.
 pub fn idle_preload_script() -> String {
     format!(
         r#"(send) => {{
@@ -79,33 +80,26 @@ impl Live {
     fn note<T>(&self, result: &EngineResult<T>, outcome: impl Fn(&T) -> Outcome) {
         let seen = match result {
             Ok(value) => match outcome(value) {
-                Outcome::Pass => PASS,
+                Outcome::Pass => return,
                 Outcome::Fail => FAIL,
                 Outcome::ToolError => TOOL_ERROR,
             },
-            Err(e) if is_tools(e.data.kind) => TOOL_ERROR,
-            Err(_) => FAIL,
+            Err(e) => match e.data.kind {
+                // The app's: the element is not there, or not usable.
+                ErrorKind::NotFound | ErrorKind::Ambiguous | ErrorKind::NotActionable => FAIL,
+                // Plumb's: it could not tell.
+                ErrorKind::ToolError | ErrorKind::NotImplemented | ErrorKind::NotIdle => TOOL_ERROR,
+                // The caller's mistake says nothing about the app.
+                _ => return,
+            },
         };
         // Fail outranks a tool error: the app was shown to be wrong.
-        let rank = |o: u8| match o {
-            FAIL => 2,
-            TOOL_ERROR => 1,
-            _ => 0,
-        };
         let _ = self
             .worst
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |was| {
-                (rank(seen) > rank(was)).then_some(seen)
+                (was != FAIL && seen != was).then_some(seen)
             });
     }
-}
-
-/// Errors that say Plumb could not tell, rather than that the app is wrong.
-fn is_tools(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::ToolError | ErrorKind::NotImplemented | ErrorKind::NotIdle
-    )
 }
 
 /// The sessions an engine has open.
@@ -144,6 +138,9 @@ impl Browsers {
                     .into(),
             )
         })?;
+        // Chrome first: a session that cannot start leaves no run behind,
+        // since its caller never learns the run's id.
+        let browser = Arc::new(Chromium::launch(options).await?);
         let writer: Arc<dyn TimelineWriter> = Arc::new(store.create_run(
             &session.run,
             RunOptions {
@@ -151,18 +148,17 @@ impl Browsers {
                 ..RunOptions::default()
             },
         )?);
-        let started = async {
-            let browser = Arc::new(Chromium::launch(options).await?);
-            let recorder = Recorder::start(browser.bidi().events(), writer.clone());
+        let recorder = Recorder::start(browser.bidi().events(), writer.clone());
+        let probes = async {
             record::subscribe(browser.bidi(), browser.context()).await?;
             let tree = WebTree::install(browser.clone()).await?;
             browser.add_preload_script(&idle_preload_script()).await?;
-            ToolResult::Ok((browser, tree, recorder))
-        }
-        .await;
-        let (browser, tree, recorder) = match started {
-            Ok(parts) => parts,
+            ToolResult::Ok(tree)
+        };
+        let tree = match probes.await {
+            Ok(tree) => tree,
             Err(e) => {
+                let _ = recorder.stop().await;
                 let _ = writer.append(Stream::Log, None, json!({"tool_error": e.to_string()}));
                 let _ = writer.finish(RunOutcome::ToolError);
                 return Err(e.into());
@@ -198,7 +194,7 @@ impl Browsers {
             _ if stopped.is_err() => RunOutcome::ToolError,
             _ => RunOutcome::Pass,
         };
-        live.writer.finish(outcome)?;
+        let finished = live.writer.finish(outcome);
         // The tree source holds the browser too; once it is gone this is
         // the last handle, and Chrome can be closed cleanly. Otherwise it is
         // killed when the last handle drops.
@@ -208,6 +204,7 @@ impl Browsers {
                 let _ = chromium.close().await;
             }
         }
+        finished?;
         stopped.map_err(Into::into)
     }
 
