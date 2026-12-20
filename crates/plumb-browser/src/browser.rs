@@ -369,9 +369,48 @@ impl BrowserGuard {
         guard
     }
 
+    /// A guard that stops nothing.
+    pub(crate) fn none() -> Self {
+        Self { pid: None }
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.pid = None;
     }
+
+    /// Stops the browser now, if this guard would, and waits a while for
+    /// it to exit, so that its profile can be removed.
+    pub(crate) async fn stop(self) {
+        let pid = self.pid;
+        drop(self);
+        let Some(pid) = pid else { return };
+        let _ = timeout(BROWSER_EXIT, async {
+            while is_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+}
+
+/// How long a stopped browser may take to exit before its profile is
+/// removed anyway.
+const BROWSER_EXIT: Duration = Duration::from_secs(10);
+
+/// Whether a process is still running (a zombie has exited).
+#[cfg(target_os = "linux")]
+fn is_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            !state.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_alive(_pid: u32) -> bool {
+    false
 }
 
 impl Drop for BrowserGuard {
@@ -507,6 +546,27 @@ impl Browser {
     }
 }
 
+impl Drop for Browser {
+    /// A browser dropped without [`Browser::close`] is stopped by its guard
+    /// and server as they drop, but it exits a moment later, and its
+    /// profile can only be removed once it has. A thread waits for that.
+    fn drop(&mut self) {
+        let Some(profile) = self.server.profile.take() else {
+            return;
+        };
+        let Some(pid) = self.browser.pid.or_else(|| self.server.process.id()) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + BROWSER_EXIT;
+            while is_alive(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(profile);
+        });
+    }
+}
+
 /// Whether an event is a message from the probe.
 fn is_probe_message(event: &BidiEvent) -> bool {
     event.method == "script.message" && event.params["channel"] == PROBE_CHANNEL
@@ -526,7 +586,8 @@ pub(crate) struct BidiServer {
     pub(crate) url: String,
     kind: BrowserKind,
     process: Child,
-    /// Firefox's throwaway profile, removed once Firefox has stopped.
+    /// Firefox's throwaway profile, or the temp directory chromedriver
+    /// makes Chrome's in, removed once the browser has stopped.
     profile: Option<tempfile::TempDir>,
 }
 
@@ -553,12 +614,12 @@ impl BidiServer {
 pub(crate) async fn start_bidi_server(options: &LaunchOptions) -> ToolResult<BidiServer> {
     match options.browser {
         BrowserKind::Chrome => {
-            let (process, port) = start_driver(options).await?;
+            let driver = start_driver(options).await?;
             Ok(BidiServer {
-                url: format!("ws://127.0.0.1:{port}/session"),
+                url: format!("ws://127.0.0.1:{}/session", driver.port),
                 kind: BrowserKind::Chrome,
-                process,
-                profile: None,
+                process: driver.process,
+                profile: Some(driver.scratch),
             })
         }
         BrowserKind::Firefox => start_firefox(options).await,
@@ -642,17 +703,38 @@ async fn wait_for_line<T>(
     }
 }
 
+/// A running WebDriver server.
+pub(crate) struct Driver {
+    pub(crate) process: Child,
+    pub(crate) port: u16,
+    /// The driver's temp directory, where it makes the browser's profile.
+    /// A driver that is killed cannot remove the profile, so whoever stops
+    /// the driver removes this, once the browser has stopped too.
+    pub(crate) scratch: tempfile::TempDir,
+}
+
 /// Starts the WebDriver server (chromedriver or geckodriver) on a free
 /// local port and waits until it says it is listening. The port is picked
 /// by binding and releasing it, so another process can take it first; the
 /// driver then exits and we try again.
-pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<(Child, u16)> {
+pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<Driver> {
     let binary = options.driver()?;
     let name = options.browser.driver_name();
+    let scratch = tempfile::Builder::new()
+        .prefix("plumb-driver-")
+        .tempdir()
+        .map_err(|e| internal(format!("cannot make a temp directory for {name}: {e}")))?;
     let mut failures = Vec::new();
     for _ in 0..3 {
-        match timeout(SERVER_STARTUP, try_start_driver(options.browser, binary)).await {
-            Ok(Ok(started)) => return Ok(started),
+        let started = try_start_driver(options.browser, binary, scratch.path());
+        match timeout(SERVER_STARTUP, started).await {
+            Ok(Ok((process, port))) => {
+                return Ok(Driver {
+                    process,
+                    port,
+                    scratch,
+                })
+            }
             Ok(Err(e)) => failures.push(e.to_string()),
             Err(_) => {
                 return Err(internal(format!(
@@ -664,13 +746,19 @@ pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<(Child, 
     Err(internal(failures.join("\n")))
 }
 
-async fn try_start_driver(browser: BrowserKind, binary: &Path) -> ToolResult<(Child, u16)> {
+async fn try_start_driver(
+    browser: BrowserKind,
+    binary: &Path,
+    scratch: &Path,
+) -> ToolResult<(Child, u16)> {
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
         probe.local_addr().map_err(internal)?.port()
     };
     let mut command = Command::new(binary);
     command.arg(format!("--port={port}"));
+    // Both drivers make the browser's profile in the temp directory.
+    command.env("TMPDIR", scratch);
     if browser == BrowserKind::Firefox {
         // Firefox's BiDi server on a port it picks, so sessions can run
         // side by side (geckodriver's default is always 9222).

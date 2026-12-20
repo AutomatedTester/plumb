@@ -153,6 +153,19 @@ impl Ends {
                 .disarm();
         }
         let _ = session.driver.lock().await.kill().await;
+        // A killed driver leaves the browser's profile behind: stop the
+        // browser, if the client did not, then remove it.
+        let browser = std::mem::replace(
+            &mut *session.browser.lock().unwrap_or_else(|e| e.into_inner()),
+            BrowserGuard::none(),
+        );
+        browser.stop().await;
+        let scratch = session
+            .scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(scratch);
         let _ = self.finished.send(session.recorder.stop().await);
     }
 }
@@ -239,6 +252,9 @@ struct Session {
     // Field order matters: the browser is stopped before its driver.
     browser: Mutex<BrowserGuard>,
     driver: tokio::sync::Mutex<Child>,
+    /// The driver's temp directory, holding the browser's profile, removed
+    /// once both have stopped.
+    scratch: Mutex<Option<tempfile::TempDir>>,
 }
 
 pub(crate) fn json_response(status: StatusCode, value: Value) -> Response<Body> {
@@ -408,7 +424,8 @@ impl Classic {
 
         // Until the session is stored, a failure kills the driver and the
         // browser on drop, and no timeline has been started.
-        let (driver, port) = start_driver(&self.options).await?;
+        let driver = start_driver(&self.options).await?;
+        let port = driver.port;
         let (status, mut value) = self
             .forward(
                 port,
@@ -488,7 +505,8 @@ impl Classic {
                     _bidi: Arc::clone(&bidi),
                     upstream,
                     browser: Mutex::new(browser),
-                    driver: tokio::sync::Mutex::new(driver),
+                    driver: tokio::sync::Mutex::new(driver.process),
+                    scratch: Mutex::new(Some(driver.scratch)),
                 }),
             );
         // If the browser or its driver goes away without a DELETE, end the
