@@ -387,6 +387,22 @@ button "Far" [focusable] {press}
 "##,
     },
     Fixture {
+        name: "an element that peeks out only beside the scrollbar is not hidden",
+        html: r##"<div style="width:300vw;height:1px"></div>
+       <button style="position:absolute;left:10px;top:calc(100vh - 25px);height:40px">Low</button>"##,
+        tree: r##"
+button "Low" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "in standards mode too, an element beside the scrollbar is not hidden",
+        html: r##"<!doctype html><div style="width:300vw;height:1px"></div>
+       <button style="position:absolute;left:10px;top:calc(100vh - 25px);height:40px">Low</button>"##,
+        tree: r##"
+button "Low" [focusable] {press}
+"##,
+    },
+    Fixture {
         name: "open shadow roots and slotted content are in the tree",
         html: r##"<script>customElements.define("x-card", class extends HTMLElement {
     constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML =
@@ -969,13 +985,16 @@ async fn showing_an_element_does_not_churn_its_siblings() {
     page.close().await;
 }
 
-#[tokio::test]
-async fn every_fixture_agrees_with_the_browsers_own_tree_or_says_why_not() {
-    let Some(page) = Page::launch().await else {
-        return;
-    };
+/// Browsers the cross-check spreads the fixtures over. Each question is
+/// a round trip to a browser, so several browsers finish sooner.
+const CROSS_CHECK_PAGES: usize = 4;
+
+/// The unexplained disagreements in every `CROSS_CHECK_PAGES`th fixture,
+/// starting at `first`, or `None` without a browser.
+async fn unexplained_from(first: usize) -> Option<Vec<String>> {
+    let page = Page::launch().await?;
     let mut unexplained = Vec::new();
-    for f in FIXTURES {
+    for f in FIXTURES.iter().skip(first).step_by(CROSS_CHECK_PAGES) {
         page.load(f.html).await;
         let (_, root) = within(page.tree.snapshot()).await.unwrap();
         let found = within(cross_check(
@@ -991,6 +1010,16 @@ async fn every_fixture_agrees_with_the_browsers_own_tree_or_says_why_not() {
         }
     }
     page.close().await;
+    Some(unexplained)
+}
+
+#[tokio::test]
+async fn every_fixture_agrees_with_the_browsers_own_tree_or_says_why_not() {
+    let found = futures_util::future::join_all((0..CROSS_CHECK_PAGES).map(unexplained_from)).await;
+    let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    let unexplained: Vec<String> = found.into_iter().flatten().collect();
     assert!(
         unexplained.is_empty(),
         "unexplained disagreements:\n{}",

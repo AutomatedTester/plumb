@@ -186,7 +186,7 @@ export function summary(event: TimelineEvent): string {
     case "action":
       return summarizeAction(b);
     case "network":
-      return `${String(b["method"])} ${String(b["url"])} ${String(b["status"])} (${String(b["duration_ms"])} ms)`;
+      return summarizeNetwork(b);
     case "log":
       return `${String(b["level"])} from ${String(b["source"])}: ${String(b["text"])}`;
     case "tree":
@@ -197,6 +197,128 @@ export function summary(event: TimelineEvent): string {
     case "clock":
       return summarizeClock(b);
   }
+}
+
+function summarizeNetwork(b: Record<string, unknown>): string {
+  const what = `${String(b["method"])} ${String(b["url"])}`;
+  switch (b["phase"]) {
+    case "request":
+      return `${what} sent`;
+    case "error":
+      return `${what} failed: ${String(b["error"])}`;
+    case "refused":
+      return `${what} refused: no fixture, tape or pass-through answers it`;
+    default: {
+      const by = b["answered_by"] as AnsweredBy | undefined;
+      return `${what} ${String(b["status"])} (${String(b["duration_ms"])} ms)${by ? ` from ${describeAnswer(by)}` : ""}`;
+    }
+  }
+}
+
+/** What answered a request in a gated world (timeline AnsweredBy). */
+export type AnsweredBy =
+  | { kind: "fixture"; name: string }
+  | { kind: "tape"; tape: string; entry: number }
+  | { kind: "pass_through"; host: string };
+
+export function describeAnswer(by: AnsweredBy): string {
+  switch (by.kind) {
+    case "fixture":
+      return `fixture ${by.name}`;
+    case "tape":
+      return `tape ${by.tape}, entry ${by.entry}`;
+    case "pass_through":
+      return `pass-through ${by.host}`;
+  }
+}
+
+/** One request as it stood at an event: its latest step at or before it. */
+export interface Exchange {
+  /** The request's id on the network stream. */
+  request: string;
+  /** The seq of the request's first step, which names it in the log. */
+  seq: number;
+  method: string;
+  url: string;
+  phase: "request" | "response" | "error" | "refused";
+  status?: number;
+  duration_ms?: number;
+  error?: string;
+  answeredBy?: AnsweredBy;
+  periodic: boolean;
+}
+
+/** The requests seen up to and including the given event, in the order they
+ * were first seen, each at its latest step by then. */
+export function exchangesAt(events: readonly TimelineEvent[], seq: number): Exchange[] {
+  const byId = new Map<string, Exchange>();
+  for (const event of events) {
+    if (event.seq > seq) break;
+    if (event.stream !== "network") continue;
+    const b = event.body;
+    const id = String(b["request"]);
+    const step: Exchange = {
+      request: id,
+      seq: byId.get(id)?.seq ?? event.seq,
+      method: String(b["method"]),
+      url: String(b["url"]),
+      phase: (b["phase"] as Exchange["phase"] | undefined) ?? "response",
+      periodic: b["periodic"] === true || byId.get(id)?.periodic === true,
+    };
+    if (typeof b["status"] === "number") step.status = b["status"];
+    if (typeof b["duration_ms"] === "number") step.duration_ms = b["duration_ms"];
+    if (typeof b["error"] === "string") step.error = b["error"];
+    if (b["answered_by"] !== undefined) step.answeredBy = b["answered_by"] as AnsweredBy;
+    // Map.set on an existing key keeps its first-seen position.
+    byId.set(id, step);
+  }
+  return [...byId.values()];
+}
+
+export interface Escape {
+  seq: number;
+  api: string;
+  detail?: string;
+}
+
+/** The run clock as it stood at an event. */
+export interface ClockAt {
+  mode: "virtual" | "real";
+  /** The wall time the clock started at. */
+  start: string;
+  seed?: number;
+  /** Virtual runs: nanoseconds on the run clock, as of the last advance. */
+  position?: number;
+  /** Virtual runs: the wall time the app saw at that position. */
+  wall?: string;
+  /** Timers and time sources that escaped the clock by then. */
+  escaped: Escape[];
+}
+
+/** The clock at the given event, or undefined before the run's clock starts. */
+export function clockAt(events: readonly TimelineEvent[], seq: number): ClockAt | undefined {
+  let clock: ClockAt | undefined;
+  for (const event of events) {
+    if (event.seq > seq) break;
+    if (event.stream !== "clock") continue;
+    const b = event.body;
+    if (b["kind"] === "start") {
+      clock = { mode: b["mode"] === "virtual" ? "virtual" : "real", start: String(b["wall"]), escaped: [] };
+      if (typeof b["seed"] === "number") clock.seed = b["seed"];
+    } else if (clock && b["kind"] === "advance") {
+      clock.position = Number(b["to"]);
+    } else if (clock && b["kind"] === "escaped") {
+      const escape: Escape = { seq: event.seq, api: String(b["api"]) };
+      if (typeof b["detail"] === "string") escape.detail = b["detail"];
+      clock.escaped.push(escape);
+    }
+  }
+  if (clock?.mode === "virtual") {
+    // The virtual clock moves only on advance, so it starts at 0.
+    clock.position ??= 0;
+    clock.wall = new Date(Date.parse(clock.start) + clock.position / 1_000_000).toISOString();
+  }
+  return clock;
 }
 
 function summarizeClock(b: Record<string, unknown>): string {
