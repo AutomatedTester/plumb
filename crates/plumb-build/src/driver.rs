@@ -330,6 +330,8 @@ impl<'a> Watcher<'a> {
     }
 
     /// Marks `change` as handled: later steps compare against its hashes.
+    /// An edit made after [`Watcher::changes`] saw `change` is not lost: the
+    /// next call reports it.
     pub fn accept(&mut self, change: Change) {
         self.seen = Some(change.hashes);
     }
@@ -869,6 +871,22 @@ mod tests {
         w.accept(step);
         assert_eq!(w.changes().unwrap(), None);
         assert!(repo.fake.calls().is_empty());
+    }
+
+    #[test]
+    fn an_edit_made_while_acting_on_a_change_is_reported_next() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut w = Watcher::new(&d);
+        w.accept(w.changes().unwrap().unwrap());
+
+        repo.edit("lib", "lib v2");
+        let step = w.changes().unwrap().unwrap();
+        repo.edit("tool", "tool v2");
+        w.accept(step);
+
+        let next = w.changes().unwrap().expect("the later edit");
+        assert_eq!(next.changed, ["fake:tool"]);
     }
 
     #[test]
