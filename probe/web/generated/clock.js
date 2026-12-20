@@ -50,6 +50,8 @@ var __plumbClock = (() => {
       changed: () => {
       },
       mark: () => {
+      },
+      settled: () => {
       }
     };
   }
@@ -180,6 +182,7 @@ var __plumbClock = (() => {
       } finally {
         this.#advancing = false;
         this.#hooks.changed();
+        this.#hooks.settled();
       }
       return this.state(fired);
     }
@@ -336,6 +339,7 @@ var __plumbClock = (() => {
       report,
       changed: () => link.changed(),
       mark: (reason) => link.mark(reason),
+      settled: () => link.settled(),
       moved: animations
     });
     link.virtual = true;

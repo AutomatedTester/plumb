@@ -324,8 +324,6 @@ impl BrowserSession for FakePage {
     async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
         Ok("preload-1".into())
     }
-    /// Like probe/web: `mark` reports busy ["input"] at once, then busy
-    /// with any work the input started, then idle (or stays busy if stuck).
     async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
         let mut s = self.state.lock().unwrap();
         let mut replies = Vec::new();
@@ -337,6 +335,8 @@ impl BrowserSession for FakePage {
         }
         Ok(replies)
     }
+    /// Like probe/web: `mark` reports busy ["input"] at once, then busy
+    /// with any work the input started, then idle (or stays busy if stuck).
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
         let mut s = self.state.lock().unwrap();
         s.probe_calls.push(command.clone());

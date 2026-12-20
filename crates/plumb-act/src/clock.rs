@@ -104,6 +104,10 @@ impl VirtualClock {
     /// `clock`, which nothing else sends, so a due-now timer's signals
     /// cannot end the settle early. Signals already queued are read and
     /// set aside first, recording any escaped time sources among them.
+    ///
+    /// Known gap: a document that loads during the advance starts from
+    /// the preload registered before it, at the old position, and its
+    /// timers due on the way stay pending.
     pub async fn advance(
         &self,
         browser: &dyn BrowserSession,

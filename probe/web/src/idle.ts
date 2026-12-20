@@ -346,6 +346,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   // Only the top document marks an advance (spec/probe.md, "clock"): a
   // frame reports only what the advance left pending.
   clock.mark = isChild ? () => tracker.recheck() : (reason) => tracker.mark(reason);
+  clock.settled = isChild ? () => tracker.flush() : () => {};
   tracker.addCheck(() => clock.reasons());
   const virtual = clock.virtual;
   const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);

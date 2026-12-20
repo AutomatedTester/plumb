@@ -141,6 +141,11 @@ export interface ClockHooks {
   mark(reason: string): void;
   /** The clock moved (animations follow it). */
   moved(): void;
+  /**
+   * An advance has run what fell due: report what it left pending now,
+   * before the advance replies.
+   */
+  settled(): void;
 }
 
 /**
@@ -275,6 +280,7 @@ export class VirtualClock {
     } finally {
       this.#advancing = false;
       this.#hooks.changed();
+      this.#hooks.settled();
     }
     return this.state(fired);
   }
@@ -458,6 +464,7 @@ export function installClockOn(
     report,
     changed: () => link.changed(),
     mark: (reason) => link.mark(reason),
+    settled: () => link.settled(),
     moved: animations,
   });
   link.virtual = true;
