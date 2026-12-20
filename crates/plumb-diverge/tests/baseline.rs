@@ -200,3 +200,74 @@ fn git_names_no_commit_when_tracked_files_changed() {
     std::fs::write(d.join("a.txt"), "changed").unwrap();
     assert_eq!(Git::new(d).clean_head(), None);
 }
+
+// ---------------------------------------------------------------- pruning
+
+use plumb_diverge::baseline::superseded;
+
+fn ids<'a>(runs: impl IntoIterator<Item = &'a Run>) -> Vec<&'a str> {
+    runs.into_iter().map(|r| r.id.as_str()).collect()
+}
+
+#[test]
+fn only_passes_behind_the_last_two_of_a_test_at_a_commit_are_superseded() {
+    let runs = vec![
+        at("r1", "t", "c2", RunOutcome::Pass, "09:00:00"),
+        at("r2", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        at("r3", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r4", "t", "c2", RunOutcome::Pass, "12:00:00"),
+        at("r5", "t", "c2", RunOutcome::Fail, "08:00:00"),
+        at("r6", "u", "c2", RunOutcome::Pass, "08:00:00"),
+        at("r7", "t", "c1", RunOutcome::Pass, "08:00:00"),
+        at("r8", "t", "c2", RunOutcome::ToolError, "07:00:00"),
+    ];
+    assert_eq!(ids(superseded(&runs)), ["r1", "r2"]);
+}
+
+#[test]
+fn superseded_orders_runs_as_the_baseline_does() {
+    // Same second: the later run in the store is the later run. Fractions
+    // and offsets compare as instants.
+    let runs = vec![
+        at("x", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        at("y", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        at("z", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        Run {
+            started_at: "2026-12-20T11:00:00+02:00".into(),
+            ..at("w", "t", "c2", RunOutcome::Pass, "00:00:00")
+        },
+        at("v", "t", "c2", RunOutcome::Pass, "10:00:00.5"),
+    ];
+    // By instant: w (09:00Z) < x = y = z (10:00Z) < v (10:00:00.5Z).
+    assert_eq!(ids(superseded(&runs)), ["x", "y", "w"]);
+}
+
+#[test]
+fn removing_superseded_runs_never_changes_an_accepted_baseline() {
+    let commits = ["c0", "c1", "c2", "c3", "s1"];
+    let outcomes = [RunOutcome::Pass, RunOutcome::Fail, RunOutcome::Pass];
+    let times = ["09:00:00", "09:00:00", "10:00:00", "08:30:00"];
+    let mut runs = vec![];
+    for i in 0..60 {
+        runs.push(at(
+            &format!("r{i:02}"),
+            ["t", "u"][i % 2],
+            commits[i % 5],
+            outcomes[i % 3],
+            times[i % 4],
+        ));
+    }
+    let gone: Vec<String> = superseded(&runs).iter().map(|r| r.id.clone()).collect();
+    assert!(!gone.is_empty());
+    let kept: Vec<Run> = runs
+        .iter()
+        .filter(|r| !gone.contains(&r.id))
+        .cloned()
+        .collect();
+    let h = History::new();
+    for run in &kept {
+        let before = accepted(run, &runs, &h).unwrap().map(|r| r.id.clone());
+        let after = accepted(run, &kept, &h).unwrap().map(|r| r.id.clone());
+        assert_eq!(before, after, "{}", run.id);
+    }
+}
