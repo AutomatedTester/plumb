@@ -116,3 +116,41 @@ mod tests {
         assert!(script.trim_end().ends_with('}'));
     }
 }
+
+/// How the probe's tree and the browser's own accessibility tree differ on
+/// one node.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Difference {
+    /// The probe has the node with this role; the browser does not.
+    OnlyInProbe,
+    /// The browser has a node with this role that the probe does not.
+    OnlyInBrowser,
+    /// Both have the node, but the browser does not find it by this name.
+    Name,
+}
+
+/// One place where the probe's tree and the browser's disagree, as recorded
+/// on the timeline.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Disagreement {
+    pub difference: Difference,
+    pub role: String,
+    pub name: String,
+    /// The probe's node id, when the probe has the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Why the two trees are known to differ here; `None` is unexplained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explained: Option<String>,
+}
+
+/// Compares the probe's tree with the browser's own accessibility tree
+/// through WebDriver BiDi's accessibility locator alone.
+pub async fn cross_check(
+    _bidi: &plumb_browser::bidi::BidiClient,
+    _context: &str,
+    _root: &Node,
+) -> ToolResult<Vec<Disagreement>> {
+    Err(ToolError::NotImplemented("cross-check"))
+}

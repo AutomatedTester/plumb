@@ -8,7 +8,10 @@
 mod web;
 
 use plumb_protocol::protocol::{ProbeMessage, TreeDiff, TreeOp};
-use plumb_semantic::{TreeSource, TreeStore};
+use plumb_semantic::{
+    web::{cross_check, Difference},
+    TreeSource, TreeStore,
+};
 use web::*;
 
 struct Fixture {
@@ -857,6 +860,101 @@ async fn showing_an_element_does_not_churn_its_siblings() {
     assert!(
         d.ops.iter().all(|o| !matches!(o, TreeOp::Remove { .. })),
         "only additions expected: {d:?}"
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn every_fixture_agrees_with_the_browsers_own_tree_or_says_why_not() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let mut unexplained = Vec::new();
+    for f in FIXTURES {
+        page.load(f.html).await;
+        let (_, root) = within(page.tree.snapshot()).await.unwrap();
+        let found = within(cross_check(
+            page.browser.bidi(),
+            page.browser.context(),
+            &root,
+        ))
+        .await
+        .unwrap();
+        for d in found.into_iter().filter(|d| d.explained.is_none()) {
+            unexplained.push(format!("{}: {d:?}", f.name));
+        }
+    }
+    page.close().await;
+    assert!(
+        unexplained.is_empty(),
+        "unexplained disagreements:\n{}",
+        unexplained.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn the_cross_check_reports_known_differences_with_their_reason() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(r#"<div contenteditable="true" aria-label="Editor">Hi</div><div aria-hidden="true"><button>Gone</button></div>"#)
+        .await;
+    let (_, root) = within(page.tree.snapshot()).await.unwrap();
+    let found = within(cross_check(
+        page.browser.bidi(),
+        page.browser.context(),
+        &root,
+    ))
+    .await
+    .unwrap();
+    let editor = find(&root, "textbox", "Editor").unwrap();
+    assert!(
+        found.iter().any(|d| d.difference == Difference::OnlyInProbe
+            && d.node.as_ref() == Some(&editor.id)
+            && d.explained.is_some()),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|d| d.difference == Difference::OnlyInBrowser
+                && d.name == "Gone"
+                && d.explained.is_some()),
+        "{found:?}"
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn the_cross_check_catches_a_tree_that_is_wrong() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<button>Pay</button><a href=\"#\">Home</a>")
+        .await;
+    let (_, mut root) = within(page.tree.snapshot()).await.unwrap();
+    // Corrupt the tree as a buggy probe might: a wrong role and a wrong name.
+    root.children[0].role = "link".into();
+    root.children[1].name = "Away".into();
+    let found = within(cross_check(
+        page.browser.bidi(),
+        page.browser.context(),
+        &root,
+    ))
+    .await
+    .unwrap();
+    let unexplained: Vec<_> = found.iter().filter(|d| d.explained.is_none()).collect();
+    assert!(
+        unexplained
+            .iter()
+            .any(|d| d.difference == Difference::OnlyInBrowser && d.role == "button"),
+        "{found:?}"
+    );
+    assert!(
+        unexplained
+            .iter()
+            .any(|d| d.difference == Difference::Name && d.name == "Away"),
+        "{found:?}"
     );
     page.close().await;
 }
