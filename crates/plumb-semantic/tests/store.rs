@@ -261,4 +261,30 @@ fn only_a_lone_root_op_may_restart_the_version() {
     let zero = diff(7, 0, vec![TreeOp::Root { node: page() }]);
     assert!(store.apply(&zero).is_err());
     assert_eq!(store.version(), 7);
+    assert_eq!(store.root(), &page());
+}
+
+#[test]
+fn navigating_from_an_unchanged_page_keeps_version_one() {
+    let mut store = store_of(1, page());
+    let next = node("n0", "document", "Home", vec![]);
+    store
+        .apply(&diff(1, 1, vec![TreeOp::Root { node: next.clone() }]))
+        .unwrap();
+    assert_eq!((store.version(), store.root()), (1, &next));
+}
+
+#[test]
+fn a_root_op_must_be_alone_in_its_diff() {
+    let mut store = store_of(1, page());
+    let mixed = diff(
+        1,
+        2,
+        vec![
+            TreeOp::Root { node: page() },
+            TreeOp::Remove { id: "n2".into() },
+        ],
+    );
+    assert!(store.apply(&mixed).is_err());
+    assert_eq!((store.version(), store.root()), (1, &page()));
 }
