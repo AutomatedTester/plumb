@@ -387,6 +387,14 @@ button "Far" [focusable] {press}
 "##,
     },
     Fixture {
+        name: "an element whose visible strip is under the scrollbar is not hidden",
+        html: r##"<div style="width:300vw;height:1px"></div>
+       <button style="position:absolute;left:10px;top:calc(100vh - 25px);height:40px">Low</button>"##,
+        tree: r##"
+button "Low" [focusable] {press}
+"##,
+    },
+    Fixture {
         name: "open shadow roots and slotted content are in the tree",
         html: r##"<script>customElements.define("x-card", class extends HTMLElement {
     constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML =
