@@ -162,6 +162,21 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_root_is_one_root_op_carrying_the_new_tree() {
+        let before = page(vec![button("b1", "Pay")]);
+        let mut after = node("p2", "document", "Receipt", (0.0, 0.0, 800.0, 600.0));
+        after.children = vec![node("h1", "heading", "Thank you", (0.0, 0.0, 200.0, 24.0))];
+        let d = diff(1, &before, 2, &after);
+        assert_eq!(
+            d.ops,
+            vec![TreeOp::Root {
+                node: after.clone()
+            }]
+        );
+        assert_eq!(apply(&before, &d), after);
+    }
+
+    #[test]
     fn a_removed_subtree_is_one_remove_at_its_root() {
         let mut dialog = node("d1", "dialog", "Payment", (0.0, 0.0, 400.0, 300.0));
         dialog.children = vec![button("b1", "Pay")];

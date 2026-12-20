@@ -490,6 +490,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tap_that_navigates_replies_with_the_new_root() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let mut receipt = node("p2", "document", "Receipt", (0.0, 0.0, 800.0, 600.0));
+        receipt.children = vec![node("h1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))];
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| s.rerender(next_page));
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+    }
+
+    #[tokio::test]
     async fn every_action_is_recorded_with_its_tree_diff() {
         let p = FakePage::new(page(vec![pay()]));
         let t = FakeTimeline::default();
