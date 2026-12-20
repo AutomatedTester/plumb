@@ -624,9 +624,16 @@ impl Drop for Browser {
 /// [`BROWSER_EXIT`].
 pub(crate) fn remove_profile(profile: tempfile::TempDir) {
     let path = profile.keep();
+    end_processes_naming(&path);
     let deadline = std::time::Instant::now() + BROWSER_EXIT;
     loop {
         match std::fs::remove_dir_all(&path) {
+            // A process caught mid-exec (its command line briefly empty)
+            // can be missed by the scan and write the profile back; look
+            // again, and remove again if anything still names it.
+            Ok(()) if still_named(&path) && std::time::Instant::now() < deadline => {
+                end_processes_naming(&path);
+            }
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) if std::time::Instant::now() >= deadline => {
@@ -636,6 +643,98 @@ pub(crate) fn remove_profile(profile: tempfile::TempDir) {
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Stops every process whose command line names `path`, waiting for them
+/// to exit and killing any still running after [`BROWSER_EXIT`]. Chrome's
+/// helpers (zygotes, renderers, the GPU, network and storage services) all
+/// name the profile, and they can outlive the browser process for a while
+/// on a busy machine, writing the profile back after it is removed. The
+/// path is a fresh temp directory, so nothing else names it. Blocking.
+#[cfg(target_os = "linux")]
+fn end_processes_naming(path: &Path) {
+    let users = processes_naming(path);
+    if users.is_empty() {
+        return;
+    }
+    signal_all(path, &users, "TERM");
+    if wait_for(|| processes_naming(path).is_empty(), BROWSER_EXIT) {
+        return;
+    }
+    signal_all(path, &processes_naming(path), "KILL");
+    // A killed process is gone in moments.
+    wait_for(|| processes_naming(path).is_empty(), Duration::from_secs(1));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_processes_naming(_path: &Path) {}
+
+/// Whether a running process still names `path`, or `path` is back.
+#[cfg(target_os = "linux")]
+fn still_named(path: &Path) -> bool {
+    path.exists() || !processes_naming(path).is_empty()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn still_named(_path: &Path) -> bool {
+    false
+}
+
+/// The running processes, other than this one, whose command line names
+/// `path`.
+#[cfg(target_os = "linux")]
+fn processes_naming(path: &Path) -> Vec<u32> {
+    let wanted = path.as_os_str().as_encoded_bytes();
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me && names(pid, wanted) && is_alive(pid))
+        .collect()
+}
+
+/// Whether a process's command line holds `wanted`.
+#[cfg(target_os = "linux")]
+fn names(pid: u32, wanted: &[u8]) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmdline| cmdline.windows(wanted.len()).any(|w| w == wanted))
+}
+
+/// Signals the processes in `pids` that still name `path`, checked just
+/// before, so a pid that exited and was reused is left alone.
+#[cfg(target_os = "linux")]
+fn signal_all(path: &Path, pids: &[u32], name: &str) {
+    let wanted = path.as_os_str().as_encoded_bytes();
+    let pids: Vec<String> = pids
+        .iter()
+        .filter(|&&pid| names(pid, wanted))
+        .map(u32::to_string)
+        .collect();
+    if pids.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .arg(format!("-{name}"))
+        .args(pids)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether `done` held within `limit`. Blocking.
+#[cfg(target_os = "linux")]
+fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// Whether an event is a message from the probe.
@@ -1013,6 +1112,45 @@ pub fn remote_value_to_json(value: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A browser's helper processes can outlive it and keep writing into
+    /// its profile, putting back what a removal took away. Removing the
+    /// profile must stop every process that still names it first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_a_profile_stops_the_processes_still_writing_to_it() {
+        let profile = tempfile::Builder::new()
+            .prefix("plumb-test-profile-")
+            .tempdir()
+            .unwrap();
+        let path = profile.path().to_owned();
+        // Like Chrome's helpers, it names the profile on its command line.
+        let mut writer = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "while :; do mkdir -p \"$0/Default\"; touch \"$0/Default/x\"; done",
+            ])
+            .arg(&path)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !path.join("Default/x").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the writer never wrote"
+            );
+            std::thread::yield_now();
+        }
+        remove_profile(profile);
+        let stopped = writer.try_wait().unwrap();
+        if stopped.is_none() {
+            let _ = writer.kill();
+            let _ = writer.wait();
+            let _ = std::fs::remove_dir_all(&path);
+            panic!("the process writing to the profile still runs");
+        }
+        assert!(!path.exists(), "{}", path.display());
+    }
 
     fn options() -> LaunchOptions {
         LaunchOptions {
