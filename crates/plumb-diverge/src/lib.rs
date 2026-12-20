@@ -1,4 +1,4 @@
-//! First divergence (workstream P4): align a run's timeline with a
+//! First divergence: align a run's timeline with a
 //! baseline's, event by event, and name the first event that differs in one
 //! line. `spec/diverge.md` is the contract.
 //!

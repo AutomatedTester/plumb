@@ -1,6 +1,6 @@
 [package]
 name = "plumb-diverge"
-description = "Plumb's first divergence: where a run's timeline first differs from its baseline's (workstream P4)"
+description = "Plumb's first divergence: where a run's timeline first differs from its baseline's"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
