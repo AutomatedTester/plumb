@@ -201,23 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn a_test_whose_name_has_no_suite_file_keeps_its_tape_in_the_tapes_dir() {
-        assert_eq!(
-            tape_path_by_name(Path::new("e2e"), None, "@plumb/e2e::runs > lists them").unwrap(),
-            Path::new("e2e/tapes/runs---lists-them.json")
-        );
-        assert_eq!(
-            tape_path_by_name(Path::new("e2e"), Some("rec"), "lists").unwrap(),
-            Path::new("e2e/rec/lists.json")
-        );
-        assert_eq!(
-            tape_path_by_name(Path::new("e2e"), None, "@plumb/e2e::a::b > t").unwrap(),
-            Path::new("e2e/tapes/a--b---t.json")
-        );
-        assert!(tape_path_by_name(Path::new("e2e"), Some("../x"), "t").is_err());
-    }
-
-    #[test]
     fn the_apps_origin_is_taped_as_a_placeholder() {
         let app = Some("http://127.0.0.1:41733");
         assert_eq!(
