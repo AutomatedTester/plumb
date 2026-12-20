@@ -14,7 +14,7 @@
 //! Read-only, `GET` and `HEAD` only, and only for local host names, so a web
 //! page cannot read recorded timelines through DNS rebinding.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use plumb_timeline::Store;
 use serde_json::json;
@@ -33,18 +33,11 @@ struct View {
     timelines: PathBuf,
     assets: PathBuf,
     port: u16,
+    patience: Duration,
 }
 
-/// Like [`serve`], but drops a client that has not sent its whole request
-/// within `patience`. Exists for tests.
-pub async fn serve_with_patience(
-    _listener: TcpListener,
-    _timelines: PathBuf,
-    _assets: PathBuf,
-    _patience: std::time::Duration,
-) -> std::io::Result<()> {
-    std::future::pending().await
-}
+/// How long a client may take to send its request.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Serves the live view on `listener` until accepting fails.
 pub async fn serve(
@@ -52,11 +45,23 @@ pub async fn serve(
     timelines: PathBuf,
     assets: PathBuf,
 ) -> std::io::Result<()> {
+    serve_with_patience(listener, timelines, assets, PATIENCE).await
+}
+
+/// Like [`serve`], but drops a client that has not sent its whole request
+/// within `patience`.
+pub async fn serve_with_patience(
+    listener: TcpListener,
+    timelines: PathBuf,
+    assets: PathBuf,
+    patience: Duration,
+) -> std::io::Result<()> {
     let port = listener.local_addr()?.port();
     let view = Arc::new(View {
         timelines,
         assets,
         port,
+        patience,
     });
     loop {
         let (tcp, _) = listener.accept().await?;
@@ -120,15 +125,27 @@ fn reason(status: u16) -> &'static str {
 impl View {
     async fn answer(&self, mut tcp: TcpStream) -> std::io::Result<()> {
         let mut head = Vec::new();
-        let mut buf = [0u8; 4096];
-        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = tcp.read(&mut buf).await?;
-            if n == 0 || head.len() + n > MAX_HEAD {
-                return Ok(());
+        let read = async {
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tcp.read(&mut buf).await?;
+                if n == 0 || head.len() + n > MAX_HEAD {
+                    return Ok(false);
+                }
+                head.extend_from_slice(&buf[..n]);
             }
-            head.extend_from_slice(&buf[..n]);
+            std::io::Result::Ok(true)
+        };
+        match tokio::time::timeout(self.patience, read).await {
+            Ok(Ok(true)) => {}
+            // Too slow, too big, or gone: let it go.
+            _ => return Ok(()),
         }
-        let head = String::from_utf8_lossy(&head);
+        let end = head
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(head.len());
+        let head = String::from_utf8_lossy(&head[..end]);
         let (method, reply) = self.reply(&head).await;
         let mut out = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
         out.push_str("x-content-type-options: nosniff\r\nconnection: close\r\n");
@@ -153,11 +170,15 @@ impl View {
             request.next().unwrap_or_default().to_owned(),
             request.next().unwrap_or_default(),
         );
-        let host = lines
+        let hosts: Vec<String> = lines
             .filter_map(|l| l.split_once(':'))
-            .find(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
             .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .unwrap_or_default();
+            .collect();
+        let host = match &hosts[..] {
+            [one] => one.clone(),
+            _ => String::new(),
+        };
         let allowed = ["127.0.0.1", "localhost", "[::1]"]
             .iter()
             .any(|name| host == format!("{name}:{}", self.port));
@@ -188,7 +209,12 @@ impl View {
                     Ok(bytes) if file == "run.json" => {
                         Reply::ok("application/json; charset=utf-8", bytes)
                     }
-                    Ok(bytes) => Reply::ok("application/jsonl; charset=utf-8", bytes),
+                    Ok(mut bytes) => {
+                        // A line still being written is left for the next read.
+                        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                        bytes.truncate(whole);
+                        Reply::ok("application/jsonl; charset=utf-8", bytes)
+                    }
                     Err(_) => Reply::not_found(),
                 }
             }
@@ -214,6 +240,10 @@ impl View {
     async fn index(&self) -> Reply {
         let timelines = self.timelines.clone();
         let runs = tokio::task::spawn_blocking(move || {
+            // Opening a store creates it; a read-only view must not.
+            if !timelines.join("runs").is_dir() {
+                return Ok(Vec::new());
+            }
             let mut runs = Store::open(timelines)?.runs()?;
             // RFC 3339 UTC times sort as text; ids break ties the same way.
             runs.sort_by(|a, b| (&b.started_at, &b.id).cmp(&(&a.started_at, &a.id)));
@@ -259,8 +289,11 @@ fn percent_decode(segment: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
             i += 3;
         } else {
             out.push(bytes[i]);
