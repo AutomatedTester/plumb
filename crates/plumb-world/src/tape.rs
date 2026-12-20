@@ -72,15 +72,38 @@ pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), 
 /// Reads a tape. `Ok(None)` when there is no file: the test has no tape.
 /// A file that is not a tape is a tool error naming it.
 pub fn read(path: &Path) -> Result<Option<Tape>, WorldError> {
-    let _ = path;
-    Ok(None)
+    let bad = |why: String| WorldError::BadTape {
+        path: path.display().to_string(),
+        why,
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    let tape: Tape = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if tape.version != 1 {
+        return Err(bad(format!(
+            "version {}, and Plumb reads version 1",
+            tape.version
+        )));
+    }
+    Ok(Some(tape))
 }
 
 /// Writes a tape, creating its directories. The JSON is pretty-printed
 /// with a final newline, so a re-recorded tape diffs line by line.
 pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
-    let _ = (path, tape);
-    Ok(())
+    let bad = |why: String| WorldError::BadTape {
+        path: path.display().to_string(),
+        why,
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| bad(e.to_string()))?;
+    }
+    let mut text = serde_json::to_string_pretty(tape).map_err(|e| bad(e.to_string()))?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|e| bad(e.to_string()))
 }
 
 #[cfg(test)]
