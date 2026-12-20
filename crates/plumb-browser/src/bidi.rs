@@ -102,7 +102,16 @@ impl Drop for BidiClient {
 
 /// A filtered, unbounded copy of the event stream: see
 /// [`BidiClient::events_where`].
-type Tap = (fn(&BidiEvent) -> bool, mpsc::UnboundedSender<BidiEvent>);
+type Tap = (Keep, mpsc::UnboundedSender<BidiEvent>);
+
+/// Which events a tap keeps.
+struct Keep(Box<dyn Fn(&BidiEvent) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Keep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keep(..)")
+    }
+}
 
 /// Forgets a command's entry if its caller stops waiting for the reply.
 struct Forget<'a> {
@@ -207,6 +216,14 @@ impl BidiClient {
         rx.await.unwrap_or(Err(BidiError::Closed))
     }
 
+    /// Sends a command without waiting for, or keeping, its reply: for
+    /// clean-up where nobody is left to wait, such as in `Drop`.
+    pub fn send_and_forget(&self, method: &str, params: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let text = json!({"id": id, "method": method, "params": params}).to_string();
+        let _ = self.outgoing.send(Message::Text(text.into()));
+    }
+
     /// Resolves once the connection has closed, for whatever reason.
     pub async fn closed(&self) {
         let mut closed = self.closed.clone();
@@ -224,12 +241,16 @@ impl BidiClient {
     /// after sending it, so a command's reply is a barrier: everything sent
     /// before it is already in the queue. The queue ends when the
     /// connection closes.
-    pub fn events_where(&self, keep: fn(&BidiEvent) -> bool) -> mpsc::UnboundedReceiver<BidiEvent> {
+    /// Dropping the receiver removes the queue.
+    pub fn events_where(
+        &self,
+        keep: impl Fn(&BidiEvent) -> bool + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<BidiEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.taps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((keep, tx));
+            .push((Keep(Box::new(keep)), tx));
         rx
     }
 }
@@ -258,7 +279,9 @@ fn dispatch(
         };
         taps.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(keep, tx)| !keep(&event) || tx.send(event.clone()).is_ok());
+            .retain(|(keep, tx)| {
+                !tx.is_closed() && (!(keep.0)(&event) || tx.send(event.clone()).is_ok())
+            });
         let _ = events.send(event);
         return;
     }
@@ -295,4 +318,31 @@ fn dispatch(
         ))),
     };
     let _ = tx.send(reply);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tap_whose_queue_is_gone_is_dropped_even_if_nothing_matches_it() {
+        let pending = Mutex::new(Pending {
+            open: true,
+            waiting: HashMap::new(),
+        });
+        let (events, _) = broadcast::channel(4);
+        let taps: Mutex<Vec<Tap>> = Mutex::new(Vec::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        taps.lock()
+            .unwrap()
+            .push((Keep(Box::new(|e| e.method == "never.sent")), tx));
+        drop(rx);
+        dispatch(
+            json!({"type": "event", "method": "log.entryAdded", "params": {}}),
+            &pending,
+            &events,
+            &taps,
+        );
+        assert!(taps.lock().unwrap().is_empty());
+    }
 }

@@ -1,0 +1,524 @@
+// The virtual clock: under `clock.mode = "virtual"` the
+// clock probe takes over Date, performance.now, timers, animation frames
+// and random numbers, so time moves only when the daemon moves it. See
+// spec/probe.md, "The clock probe".
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  FRAME_MS,
+  installClockOn,
+  seededRandom,
+  type ClockMessage,
+  type ClockWindow,
+} from "../src/clock.ts";
+import { IdleTracker, installIdle, startIdle, type IdleMessage } from "../src/idle.ts";
+import { clockLink, probeGlobal } from "../src/probe.ts";
+
+/** Lets queued tasks and microtasks run. */
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const ticks = async (n = 20) => {
+  for (let i = 0; i < n; i++) await tick();
+};
+
+const START = Date.UTC(2000, 0, 1);
+
+/** Just enough of a window for the clock and the idle probe. */
+function fakeWindow() {
+  const errors: unknown[] = [];
+  const escaped: string[] = [];
+  const realFrames: Array<() => void> = [];
+  const win = {
+    Date: class extends Date {} as DateConstructor,
+    performance: { now: () => performance.now() } as { now(): number },
+    Math: Object.create(Math) as Math,
+    crypto: {
+      getRandomValues<T extends ArrayBufferView | null>(array: T): T {
+        if (array && array.byteLength > 65536) throw new Error("QuotaExceededError");
+        return array;
+      },
+      randomUUID: () => "real-uuid",
+    } as { getRandomValues<T extends ArrayBufferView | null>(a: T): T; randomUUID(): string },
+    setTimeout: ((cb: () => void) => {
+      realFrames.push(cb);
+      return 0;
+    }) as unknown as ClockWindow["setTimeout"],
+    clearTimeout: (() => {}) as ClockWindow["clearTimeout"],
+    setInterval: (() => 0) as unknown as ClockWindow["setInterval"],
+    clearInterval: (() => {}) as ClockWindow["clearInterval"],
+    requestAnimationFrame: ((cb: () => void) => {
+      realFrames.push(cb);
+      return 0;
+    }) as ClockWindow["requestAnimationFrame"],
+    cancelAnimationFrame: (() => {}) as ClockWindow["cancelAnimationFrame"],
+    reportError: (e: unknown) => errors.push(e),
+    addEventListener: () => {},
+    Worker: class {
+      constructor(url: string) {
+        escaped.push(url);
+      }
+    },
+  } as unknown as ClockWindow & Record<string, unknown>;
+  return { win, errors, escaped, realFrames };
+}
+
+function installed(config = { now_ms: START, seed: 0 }) {
+  const w = fakeWindow();
+  const sent: ClockMessage[] = [];
+  const clock = installClockOn(w.win, (m) => sent.push(m), config, (cb) => void setImmediate(cb));
+  return { ...w, sent, clock };
+}
+
+test("Date reads the virtual clock and still builds the dates it is given", async () => {
+  const p = installed();
+  const D = p.win.Date;
+  assert.equal(D.now(), START);
+  assert.equal(new D().getTime(), START);
+  assert.equal(new D(5).getTime(), 5);
+  assert.equal(new D(2026, 0, 2).getFullYear(), 2026);
+  assert.equal(D.UTC(2000, 0, 1), START);
+  assert.equal(D.parse("2000-01-01T00:00:00Z"), START);
+  assert.ok(new D() instanceof Date);
+  assert.equal(typeof D(), "string");
+  assert.equal(D(), new Date(START).toString());
+  await p.clock.advance(START + 1500);
+  assert.equal(D.now(), START + 1500);
+  assert.equal(new D().getTime(), START + 1500);
+});
+
+test("performance.now is 0 at the document's start and moves with the clock", async () => {
+  const p = installed();
+  assert.equal(p.win.performance!.now(), 0);
+  await p.clock.advance(START + 250);
+  assert.equal(p.win.performance!.now(), 250);
+});
+
+test("a timer due later waits for clock.advance, which runs timers in due order", async () => {
+  const p = installed();
+  const seen: Array<[string, number]> = [];
+  p.win.setTimeout(() => seen.push(["b", p.win.Date.now()]), 200);
+  p.win.setTimeout(() => seen.push(["a", p.win.Date.now()]), 100);
+  p.win.setTimeout(() => seen.push(["c", p.win.Date.now()]), 200);
+  p.win.setTimeout(() => seen.push(["late", p.win.Date.now()]), 5000);
+  await ticks();
+  assert.deepEqual(seen, []);
+  assert.deepEqual(p.clock.state(), { now_ms: START, fired: 0, pending: 4, next_due_ms: START + 100 });
+
+  const state = await p.clock.advance(START + 1000);
+  assert.deepEqual(seen, [
+    ["a", START + 100],
+    ["b", START + 200],
+    ["c", START + 200],
+  ]);
+  assert.deepEqual(state, { now_ms: START + 1000, fired: 3, pending: 1, next_due_ms: START + 5000 });
+});
+
+test("a timer set from a timer during an advance runs in the same advance when it falls due", async () => {
+  const p = installed();
+  const seen: number[] = [];
+  p.win.setTimeout(() => {
+    seen.push(p.win.Date.now());
+    p.win.setTimeout(() => seen.push(p.win.Date.now()), 300);
+  }, 100);
+  const state = await p.clock.advance(START + 500);
+  assert.deepEqual(seen, [START + 100, START + 400]);
+  assert.equal(state.fired, 2);
+});
+
+test("microtasks a timer queues run before the next timer", async () => {
+  const p = installed();
+  const seen: string[] = [];
+  p.win.setTimeout(() => {
+    seen.push("a");
+    void Promise.resolve().then(() => seen.push("a then"));
+  }, 10);
+  p.win.setTimeout(() => seen.push("b"), 10);
+  await p.clock.advance(START + 10);
+  assert.deepEqual(seen, ["a", "a then", "b"]);
+});
+
+test("a timer due now runs as a task without the clock moving, busy with timer until it has run", async () => {
+  const p = installed();
+  const link = clockLink(p.win);
+  let changed = 0;
+  link.changed = () => changed++;
+  let ran = false;
+  p.win.setTimeout(() => (ran = true), 0);
+  assert.deepEqual(link.reasons(), ["timer"]);
+  await ticks();
+  assert.equal(ran, true);
+  assert.equal(p.win.Date.now(), START);
+  assert.deepEqual(link.reasons(), []);
+  assert.ok(changed > 0, "the idle probe hears that the timer ended");
+});
+
+test("a zero-delay timer loop is clamped to 4ms after five levels, as in a browser", async () => {
+  const p = installed();
+  let runs = 0;
+  const again = () => {
+    runs++;
+    p.win.setTimeout(again, 0);
+  };
+  p.win.setTimeout(again, 0);
+  await ticks(50);
+  assert.equal(runs, 5);
+  assert.deepEqual(p.clock.state(), { now_ms: START, fired: 0, pending: 1, next_due_ms: START + 4 });
+  assert.deepEqual(clockLink(p.win).reasons(), []);
+});
+
+test("an interval repeats on each advance until it is cleared", async () => {
+  const p = installed();
+  const seen: number[] = [];
+  const id = p.win.setInterval(() => seen.push(p.win.Date.now() - START), 1000);
+  await p.clock.advance(START + 3500);
+  assert.deepEqual(seen, [1000, 2000, 3000]);
+  p.win.clearInterval(id);
+  const state = await p.clock.advance(START + 10_000);
+  assert.deepEqual(seen, [1000, 2000, 3000]);
+  assert.deepEqual(state, { now_ms: START + 10_000, fired: 0, pending: 0, next_due_ms: null });
+});
+
+test("a cleared timer never runs, and arguments reach the callback", async () => {
+  const p = installed();
+  const seen: unknown[] = [];
+  const id = p.win.setTimeout(() => seen.push("cleared"), 10);
+  p.win.clearTimeout(id);
+  p.win.setTimeout((a: unknown, b: unknown) => seen.push([a, b]), 20, 1, "two");
+  await p.clock.advance(START + 100);
+  assert.deepEqual(seen, [[1, "two"]]);
+});
+
+test("animation frames fall due every 1000/60 ms and only on clock.advance", async () => {
+  const p = installed();
+  const seen: number[] = [];
+  p.win.requestAnimationFrame((t) => seen.push(t));
+  p.win.requestAnimationFrame((t) => seen.push(t));
+  const cancelled = p.win.requestAnimationFrame(() => seen.push(-1));
+  p.win.cancelAnimationFrame(cancelled);
+  await ticks();
+  assert.deepEqual(seen, []);
+  assert.deepEqual(p.clock.state(), { now_ms: START, fired: 0, pending: 1, next_due_ms: START + FRAME_MS });
+
+  // A loop: each frame asks for the next.
+  let frames = 0;
+  const loop = () => {
+    if (++frames < 3) p.win.requestAnimationFrame(loop);
+  };
+  p.win.requestAnimationFrame(loop);
+  const state = await p.clock.advance(START + 100);
+  assert.deepEqual(seen, [FRAME_MS, FRAME_MS]);
+  assert.equal(frames, 3);
+  assert.equal(state.fired, 3, "each frame counts once");
+  assert.equal(state.pending, 0);
+});
+
+test("requestIdleCallback runs now, with a deadline", async () => {
+  const p = installed();
+  let deadline: { didTimeout: boolean; timeRemaining(): number } | undefined;
+  p.win.requestIdleCallback!((d) => (deadline = d));
+  const cancelled = p.win.requestIdleCallback!(() => assert.fail("cancelled"));
+  p.win.cancelIdleCallback!(cancelled);
+  await ticks();
+  assert.equal(deadline?.didTimeout, false);
+  assert.ok((deadline?.timeRemaining() ?? 0) > 0);
+});
+
+test("moving the clock backwards is a tool error", async () => {
+  const p = installed();
+  await p.clock.advance(START + 100);
+  await assert.rejects(p.clock.advance(START + 50), /before/);
+  await assert.rejects(p.clock.advance(Number.NaN), /before/);
+  assert.equal(p.win.Date.now(), START + 100);
+});
+
+test("a timer that throws is reported and the advance goes on", async () => {
+  const p = installed();
+  let after = false;
+  p.win.setTimeout(() => {
+    throw new Error("boom");
+  }, 10);
+  p.win.setTimeout(() => (after = true), 20);
+  const state = await p.clock.advance(START + 30);
+  assert.equal(after, true);
+  assert.equal(state.fired, 2);
+  assert.equal((p.errors[0] as Error).message, "boom");
+});
+
+test("the probe answers clock.advance and clock.now on __plumbProbe", async () => {
+  const p = installed();
+  p.win.setTimeout(() => {}, 100);
+  const probe = probeGlobal(p.win);
+  assert.deepEqual(await probe.call!({ type: "clock.now" }), {
+    now_ms: START,
+    fired: 0,
+    pending: 1,
+    next_due_ms: START + 100,
+  });
+  assert.deepEqual(await probe.call!({ type: "clock.advance", to_ms: START + 100 } as never), {
+    now_ms: START + 100,
+    fired: 1,
+    pending: 0,
+    next_due_ms: null,
+  });
+});
+
+test("every advance marks the page busy with timer first, so the daemon can settle after it", async () => {
+  const p = installed();
+  const marks: string[] = [];
+  clockLink(p.win).mark = (r) => marks.push(r);
+  await p.clock.advance(START + 10);
+  p.win.setTimeout(() => {}, 10);
+  await p.clock.advance(START + 100);
+  assert.deepEqual(marks, ["timer", "timer"]);
+});
+
+test("a zero-delay timer awaited in a loop is clamped after five levels too", async () => {
+  const p = installed();
+  let runs = 0;
+  void (async () => {
+    for (;;) {
+      await new Promise((r) => p.win.setTimeout(r, 0));
+      runs++;
+    }
+  })();
+  await ticks(50);
+  assert.equal(runs, 5);
+  assert.deepEqual(clockLink(p.win).reasons(), []);
+  assert.equal(p.clock.state().next_due_ms, START + 4);
+});
+
+test("fractional delays are truncated, as WebIDL does", async () => {
+  const p = installed();
+  let ran = false;
+  p.win.setTimeout(() => (ran = true), 1.9);
+  await p.clock.advance(START + 1);
+  assert.equal(ran, true);
+});
+
+test("a frame callback can cancel a later one in the same frame, and microtasks run between them", async () => {
+  const p = installed();
+  const seen: string[] = [];
+  let b = 0;
+  p.win.requestAnimationFrame(() => {
+    seen.push("a");
+    void Promise.resolve().then(() => seen.push("a micro"));
+    p.win.cancelAnimationFrame(b);
+  });
+  b = p.win.requestAnimationFrame(() => seen.push("b"));
+  p.win.requestAnimationFrame(() => seen.push("c"));
+  await p.clock.advance(START + 20);
+  assert.deepEqual(seen, ["a", "a micro", "c"]);
+});
+
+test("an idle callback's time runs out", async () => {
+  const p = installed();
+  let steps = 0;
+  p.win.requestIdleCallback!((d) => {
+    while (d.timeRemaining() > 0 && steps < 1e9) steps++;
+  });
+  await ticks();
+  assert.ok(steps < 1e9, "timeRemaining never reached 0");
+});
+
+test("Date's prototype points back at the virtual Date", () => {
+  const p = installed();
+  const d = new p.win.Date();
+  assert.equal(d.constructor, p.win.Date);
+});
+
+/** A fake animation, enough for the clock to drive it. */
+function animation(opts: { currentTime: number; startTime: number; end: number; scroll?: boolean }) {
+  const a = {
+    playState: "running",
+    startTime: opts.startTime,
+    playbackRate: 1,
+    timeline: opts.scroll ? {} : undefined,
+    effect: { getComputedTiming: () => ({ endTime: opts.end }) },
+    finished: false,
+    _currentTime: opts.currentTime,
+    get currentTime(): number {
+      return a._currentTime;
+    },
+    set currentTime(t: number) {
+      if (opts.scroll) throw new TypeError("progress based animations");
+      a._currentTime = t;
+    },
+    pause() {
+      a.playState = "paused";
+    },
+    finish() {
+      a.playState = "finished";
+      a.finished = true;
+    },
+  };
+  return a;
+}
+
+function withAnimations(list: Array<ReturnType<typeof animation>>, timelineNow: () => number) {
+  const p = installed();
+  const timeline = { get currentTime() { return timelineNow(); } };
+  for (const a of list) if (a.timeline === undefined) a.timeline = timeline as never;
+  (p.win as Record<string, unknown>)["document"] = { timeline, getAnimations: () => list };
+  // The idle probe looks on every check; the clock adopts animations then.
+  return p;
+}
+
+test("an animation that started since the last look starts from 0, however late the probe sees it", () => {
+  let real = 1000;
+  // The page seeked this one, so it looks older than the document.
+  const old = animation({ currentTime: 400, startTime: -400, end: 10_000 });
+  const p = withAnimations([old], () => real);
+  clockLink(p.win).reasons(); // a seeked animation keeps its time
+  assert.equal(old.currentTime, 400);
+  real = 1017;
+  const fresh = animation({ currentTime: 12, startTime: 1005, end: 10_000 });
+  fresh.timeline = old.timeline;
+  // The same page: look again with the new animation in it.
+  (p.win as unknown as { document: { getAnimations: () => unknown[] } }).document.getAnimations = () => [old, fresh];
+  clockLink(p.win).reasons();
+  assert.equal(fresh.playState, "paused");
+  assert.equal(fresh.currentTime, 0);
+});
+
+test("a scroll-driven animation is left alone and cannot break settling", async () => {
+  const scroll = animation({ currentTime: 50, startTime: 0, end: 100, scroll: true });
+  const p = withAnimations([scroll], () => 0);
+  assert.deepEqual(clockLink(p.win).reasons(), []);
+  assert.equal(scroll.playState, "running");
+  p.win.setTimeout(() => {}, 10);
+  const state = await p.clock.advance(START + 10);
+  assert.equal(state.fired, 1);
+  assert.deepEqual(clockLink(p.win).reasons(), []);
+});
+
+test("random numbers come from a generator seeded per document", () => {
+  const values = (seed: number) => {
+    const p = installed({ now_ms: START, seed });
+    return [p.win.Math.random(), p.win.Math.random(), p.win.Math.random()];
+  };
+  assert.deepEqual(values(0), values(0));
+  assert.notDeepEqual(values(0), values(1));
+  for (const v of values(1234)) assert.ok(v >= 0 && v < 1, `${v}`);
+  // The real Math is untouched.
+  assert.notEqual(Math.random, installed().win.Math.random);
+});
+
+test("seededRandom is a fixed generator", () => {
+  const a = seededRandom(42);
+  const b = seededRandom(42);
+  const xs = [a(), a(), a()];
+  assert.deepEqual(xs, [b(), b(), b()]);
+  for (const x of xs) assert.ok(Number.isInteger(x) && x >= 0 && x < 2 ** 32);
+});
+
+test("crypto.getRandomValues and randomUUID are seeded too", () => {
+  const draw = () => {
+    const p = installed({ now_ms: START, seed: 7 });
+    const bytes = new Uint8Array(8);
+    const same = p.win.crypto!.getRandomValues(bytes);
+    assert.equal(same, bytes);
+    const words = p.win.crypto!.getRandomValues(new Uint32Array(2));
+    return [Array.from(bytes), Array.from(words), p.win.crypto!.randomUUID!()];
+  };
+  const [bytes, words, uuid] = draw();
+  assert.deepEqual(draw(), [bytes, words, uuid]);
+  assert.notDeepEqual(bytes, [0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.match(uuid as string, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  // The browser's own checks still apply.
+  const p = installed();
+  assert.throws(() => p.win.crypto!.getRandomValues(new Uint8Array(65537)), /Quota/);
+});
+
+test("a worker's timers escape the clock and are reported once", () => {
+  const p = installed();
+  const W = p.win.Worker as unknown as new (url: string) => unknown;
+  new W("a.js");
+  new W("b.js");
+  assert.deepEqual(p.escaped, ["a.js", "b.js"], "workers still start");
+  assert.deepEqual(p.sent, [{ type: "clock.escaped", api: "Worker", detail: "a.js" }]);
+});
+
+/** The idle probe and the clock probe in one fake page, in either order. */
+function page(clockFirst: boolean) {
+  const w = fakeWindow();
+  const sent: IdleMessage[] = [];
+  const tracker = new IdleTracker((m) => sent.push(m), () => 1, queueMicrotask);
+  const clock = () =>
+    installClockOn(w.win, () => {}, { now_ms: START, seed: 0 }, (cb) => void setImmediate(cb));
+  let c;
+  if (clockFirst) {
+    c = clock();
+    installIdle(w.win as never, tracker);
+  } else {
+    installIdle(w.win as never, tracker);
+    c = clock();
+  }
+  return { ...w, sent, tracker, clock: c };
+}
+
+for (const clockFirst of [true, false]) {
+  const order = clockFirst ? "clock first" : "idle first";
+
+  test(`under a virtual clock a timer due later does not keep the page busy (${order})`, async () => {
+    const p = page(clockFirst);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 300);
+    p.win.requestAnimationFrame(() => {});
+    await ticks();
+    assert.deepEqual(p.sent, []);
+    assert.equal(p.tracker.idle, true);
+  });
+
+  test(`under a virtual clock a timer due now is busy with timer until it runs (${order})`, async () => {
+    const p = page(clockFirst);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 0);
+    await tick();
+    assert.deepEqual(p.sent[0], { type: "busy", reasons: ["timer"] });
+    await ticks();
+    assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  });
+
+  test(`an advance marks busy with timer, then the page goes idle (${order})`, async () => {
+    const p = page(clockFirst);
+    await ticks();
+    p.sent.length = 0;
+    p.win.setTimeout(() => {}, 1000);
+    await p.clock.advance(START + 1000);
+    await ticks();
+    assert.deepEqual(p.sent, [
+      { type: "busy", reasons: ["timer"] },
+      { type: "idle", version: 1 },
+    ]);
+  });
+}
+
+test("with the clock first, the idle probe still looks again on real frames", async (t) => {
+  const w = fakeWindow();
+  installClockOn(w.win, () => {}, { now_ms: START, seed: 0 }, (cb) => void setImmediate(cb));
+  const sent: IdleMessage[] = [];
+  (w.win as Record<string, unknown>)["document"] = { hidden: false, readyState: "complete" };
+  // startIdle's task queue is a MessageChannel: close it afterwards, or
+  // its open port keeps the test running.
+  const channels: MessageChannel[] = [];
+  const Native = globalThis.MessageChannel;
+  globalThis.MessageChannel = class extends Native {
+    constructor() {
+      super();
+      channels.push(this);
+    }
+  };
+  t.after(() => {
+    globalThis.MessageChannel = Native;
+    channels.forEach((c) => c.port1.close());
+  });
+  startIdle(w.win as never, (m) => sent.push(m), () => 1);
+  // The idle probe's own "look again" goes to the browser's real frames,
+  // not to the virtual clock, which would never run it.
+  assert.ok(w.realFrames.length > 0);
+  w.realFrames.splice(0).forEach((cb) => cb());
+  await ticks();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});

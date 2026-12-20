@@ -10,8 +10,12 @@ deterministic before the world controller exists.
 index.json              {"runs": [...]}: run ids, in display order
 <run>/run.json          a timeline Run
 <run>/events.jsonl      one timeline Event per line, seq 0, 1, 2, ... with no gaps
+<run>/diverge.json      optional: the run's first divergence from its baseline (protocol DivergeResult)
 blobs/<sha256 hex>      large bodies (frames), stored once under their own hash
 ```
+
+The live view shows `diverge.json` when it is there; a run without one
+(404) shows no divergence.
 
 `liveview/test/fixtures.test.ts` checks all of this against the schemas.
 
@@ -26,6 +30,8 @@ blobs/<sha256 hex>      large bodies (frames), stored once under their own hash
 | `runs-gated` | fail | The live view in a gated world on a virtual clock. Requests answered by a tape and a fixture, one refused, a poll answered after the clock advances 30 s, a worker timer that escaped the clock |
 
 `checkout-pass` and `checkout-fail` share frames, so their blobs are stored once.
+`checkout-fail/diverge.json` records its first divergence from `checkout-pass`:
+the payment answered 502 where the baseline's answered 200.
 
 ## Event bodies
 

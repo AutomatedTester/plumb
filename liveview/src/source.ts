@@ -1,10 +1,12 @@
 // Where the live view reads timelines from. It reads the read-only
 // timeline layout of testdata/timelines over HTTP; see that directory's README.
-import { parseEvents, type Run, type TimelineEvent } from "./model.ts";
+import { parseEvents, type DivergeResult, type Run, type TimelineEvent } from "./model.ts";
 
 export interface TimelineSource {
   runs(): Promise<Run[]>;
   events(run: string): Promise<TimelineEvent[]>;
+  /** The run's first divergence from its baseline, or undefined when none is recorded. */
+  divergence(run: string): Promise<DivergeResult | undefined>;
   blobUrl(hash: string): string;
 }
 
@@ -20,9 +22,13 @@ export class HttpSource implements TimelineSource {
     this.#fetch = fetchFn;
   }
 
-  async #get(path: string): Promise<string> {
+  /** The file's text; with `optional`, undefined when it does not exist (404). */
+  async #get(path: string): Promise<string>;
+  async #get(path: string, optional: true): Promise<string | undefined>;
+  async #get(path: string, optional = false): Promise<string | undefined> {
     const url = this.#base + path;
     const res = await this.#fetch(url);
+    if (optional && res.status === 404) return undefined;
     if (!res.ok) throw new Error(`${url}: ${res.status} ${res.statusText}`.trim());
     return res.text();
   }
@@ -34,6 +40,11 @@ export class HttpSource implements TimelineSource {
 
   async events(run: string): Promise<TimelineEvent[]> {
     return parseEvents(await this.#get(`${encodeURIComponent(run)}/events.jsonl`));
+  }
+
+  async divergence(run: string): Promise<DivergeResult | undefined> {
+    const text = await this.#get(`${encodeURIComponent(run)}/diverge.json`, true);
+    return text === undefined ? undefined : (JSON.parse(text) as DivergeResult);
   }
 
   blobUrl(hash: string): string {

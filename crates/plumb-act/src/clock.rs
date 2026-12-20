@@ -1,0 +1,671 @@
+//! The virtual clock: the daemon's side of the clock probe
+//! (`probe/web/src/clock.ts`, contract in `spec/probe.md`).
+//!
+//! Under `clock.mode = "virtual"` time in the page moves only when
+//! [`VirtualClock::advance`] moves it. The probe runs what fell due and
+//! marks the page busy with `timer` first; the advance then settles on the
+//! idle after that mark, as an action does after its input, and records a
+//! `clock` event. Positions are `Date.now` values (`wall_ms`) in the probe,
+//! and nanoseconds since the clock's start on the run clock (`t`, the space
+//! of `Event::t`).
+//!
+//! Only the top-level document's clock moves here. Frames have clock
+//! probes of their own, which the daemon should advance to the same
+//! position (top first, then frames in document order); the browser
+//! session cannot call a frame's probe yet.
+
+use std::{sync::Mutex, time::Duration};
+
+use plumb_browser::BrowserSession;
+use plumb_protocol::{
+    protocol::{
+        ClockAdvanceParams, ClockAdvanceResult, ClockState, ClockTarget, Error, ErrorKind,
+        ProbeClockConfig, ProbeClockState, ProbeMessage,
+    },
+    timeline::{AdvanceReason, ClockBody, ClockMode, Stream},
+    tool::ToolError,
+};
+use plumb_timeline::TimelineWriter;
+use serde_json::{json, Value};
+
+use crate::{settle_recording, ActResult, SettleFrom};
+
+/// One session's virtual clock: where it started, where it is, and the
+/// seed for random numbers.
+#[derive(Debug)]
+pub struct VirtualClock {
+    start_ms: f64,
+    seed: u32,
+    now_ms: Mutex<f64>,
+    /// Held for a whole advance, so two never overlap.
+    moving: tokio::sync::Mutex<()>,
+}
+
+/// The latest time `Date` can hold, in ms.
+const MAX_WALL_MS: f64 = 8.64e15;
+
+impl VirtualClock {
+    /// A clock at `start_ms` (a `Date.now` value; see [`wall_ms`]).
+    pub fn new(start_ms: f64, seed: u32) -> Self {
+        VirtualClock {
+            start_ms,
+            seed,
+            now_ms: Mutex::new(start_ms),
+            moving: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The clock's position, a `Date.now` value.
+    pub fn now_ms(&self) -> f64 {
+        *self.now_ms.lock().expect("clock lock")
+    }
+
+    /// What the clock probe's preload starts each new document from. The
+    /// daemon writes it into the preload function and replaces that
+    /// script whenever the clock moves.
+    pub fn probe_config(&self) -> ProbeClockConfig {
+        ProbeClockConfig {
+            now_ms: self.now_ms(),
+            seed: self.seed,
+        }
+    }
+
+    /// The run's first clock event, for a clock that starts at `wall`.
+    pub fn start_body(&self, wall: &str) -> ClockBody {
+        ClockBody::Start {
+            mode: ClockMode::Virtual,
+            wall: wall.to_owned(),
+            seed: Some(self.seed),
+        }
+    }
+
+    /// Reads the page's clock: `clock.now`.
+    pub async fn now(&self, browser: &dyn BrowserSession) -> ActResult<ClockState> {
+        let state = probe_clock(browser, json!({"type": "clock.now"})).await?;
+        Ok(ClockState {
+            mode: ClockMode::Virtual,
+            t: self.run_ns(state.now_ms)?,
+            wall_ms: state.now_ms,
+            pending: state.pending,
+            next_due: state.next_due_ms.map(|d| self.run_ns(d)).transpose()?,
+        })
+    }
+
+    /// Moves the clock by `ms`, or to the next due timer (staying put when
+    /// none is pending): the probe runs everything due on the way, then
+    /// this settles on the idle after the probe's mark and records the
+    /// move. An app still busy at `ceiling` fails with `not_idle`, but the
+    /// clock has moved all the same: callers replace the clock probe's
+    /// preload from [`probe_config`](Self::probe_config) after every
+    /// advance, whatever it returned.
+    ///
+    /// The probe marks an advance with a busy whose only reason is
+    /// `timer`, which a timer due now can also send. Signals already
+    /// queued are read and set aside first, so the settle starts from the
+    /// advance; one still in flight from the page can end it early.
+    pub async fn advance(
+        &self,
+        browser: &dyn BrowserSession,
+        timeline: &dyn TimelineWriter,
+        params: &ClockAdvanceParams,
+        ceiling: Duration,
+    ) -> ActResult<ClockAdvanceResult> {
+        let _moving = self.moving.lock().await;
+        let from_ms = self.now_ms();
+        let (to_ms, reason) = match (params.ms, params.to) {
+            (Some(ms), None) if ms.is_finite() && ms >= 0.0 => {
+                (from_ms + ms, AdvanceReason::Duration)
+            }
+            (None, Some(ClockTarget::NextTimer)) => {
+                let state = probe_clock(browser, json!({"type": "clock.now"})).await?;
+                let to = state.next_due_ms.map_or(from_ms, |d| d.max(from_ms));
+                (to, AdvanceReason::NextTimer)
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidParams,
+                    "clock.advance takes exactly one of ms (a duration of 0 or more) and to",
+                ))
+            }
+        };
+        if to_ms > MAX_WALL_MS {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!("cannot move the clock to {to_ms}: past the latest time Date can hold"),
+            ));
+        }
+        let (from, to) = (self.run_ns(from_ms)?, self.run_ns(to_ms)?);
+        drain(browser, timeline).await?;
+        let state = probe_clock(browser, json!({"type": "clock.advance", "to_ms": to_ms})).await?;
+        *self.now_ms.lock().expect("clock lock") = to_ms;
+        let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await;
+        // The clock moved whether or not the app then settled.
+        let seq = timeline.append(
+            Stream::Clock,
+            None,
+            body(&ClockBody::Advance {
+                from,
+                to,
+                reason,
+                fired: state.fired,
+            })?,
+        )?;
+        let settled = settled?;
+        let cause = seq.to_string();
+        for (level, text) in settled.logs {
+            timeline.append(
+                Stream::Log,
+                Some(&cause),
+                json!({"level": level, "text": text}),
+            )?;
+        }
+        Ok(ClockAdvanceResult {
+            from,
+            to,
+            fired: state.fired,
+            wall_ms: state.now_ms,
+            pending: state.pending,
+            next_due: state.next_due_ms.map(|d| self.run_ns(d)).transpose()?,
+        })
+    }
+
+    /// A `Date.now` value as nanoseconds since the clock's start. A time
+    /// before the start means the probe is out of step with the daemon.
+    fn run_ns(&self, ms: f64) -> ActResult<u64> {
+        if !(ms >= self.start_ms && ms <= MAX_WALL_MS) {
+            return Err(ToolError::Internal(format!(
+                "the page's clock reads {ms}, outside the clock's range from {}",
+                self.start_ms
+            ))
+            .into());
+        }
+        Ok(((ms - self.start_ms) * 1e6).round() as u64)
+    }
+}
+
+/// Reads and sets aside the probe messages already queued, recording any
+/// escaped time sources among them.
+async fn drain(browser: &dyn BrowserSession, timeline: &dyn TimelineWriter) -> ActResult<()> {
+    // next_probe_message is cancel-safe: one not ready now stays queued.
+    while let Ok(message) = tokio::time::timeout(Duration::ZERO, browser.next_probe_message()).await
+    {
+        if let ProbeMessage::ClockEscaped { api, detail } = message? {
+            record_escapes(timeline, &[(api, detail)])?;
+        }
+    }
+    Ok(())
+}
+
+/// Records each time source the probe could not take over as a `clock`
+/// escaped event, and declares it as nondeterminism (`clock: <api>`).
+pub fn record_escapes(
+    timeline: &dyn TimelineWriter,
+    escaped: &[(String, Option<String>)],
+) -> ActResult<()> {
+    for (api, detail) in escaped {
+        timeline.append(
+            Stream::Clock,
+            None,
+            body(&ClockBody::Escaped {
+                api: api.clone(),
+                detail: detail.clone(),
+            })?,
+        )?;
+        timeline.declare_nondeterminism(&format!("clock: {api}"))?;
+    }
+    Ok(())
+}
+
+fn body(clock: &ClockBody) -> ActResult<Value> {
+    serde_json::to_value(clock)
+        .map_err(|e| ToolError::Internal(format!("cannot write a clock event: {e}")).into())
+}
+
+/// Sends a clock command to the page's probe and reads its reply. A probe
+/// with no clock, or one that throws, is a tool error.
+async fn probe_clock(browser: &dyn BrowserSession, command: Value) -> ActResult<ProbeClockState> {
+    let reply = browser.probe_call(command).await?;
+    serde_json::from_value(reply.clone()).map_err(|e| {
+        ToolError::Internal(format!(
+            "the clock probe's reply {reply} is not a clock state: {e}"
+        ))
+        .into()
+    })
+}
+
+/// An RFC 3339 time (`2000-01-01T00:00:00Z`, with optional fraction and
+/// offset) as a `Date.now` value, or `None` if it is not one.
+pub fn wall_ms(text: &str) -> Option<f64> {
+    let b = text.as_bytes();
+    let digits = |from: usize, len: usize| -> Option<i64> {
+        let s = text.get(from..from + len)?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (y, mo, d) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
+    let (h, mi, s) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
+    if !(1..=12).contains(&mo) || !(1..=days_in_month(y, mo)).contains(&d) {
+        return None;
+    }
+    // No leap seconds: Date cannot hold them.
+    if h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let mut i = 19;
+    let mut fraction = 0.0;
+    if b.get(i) == Some(&b'.') {
+        let start = i + 1;
+        i = start;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        fraction = text[start - 1..i].parse::<f64>().ok()?;
+    }
+    let offset_min = match b.get(i)? {
+        b'Z' | b'z' if i + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if i + 6 == b.len() && b[i + 3] == b':' => {
+            let (oh, om) = (digits(i + 1, 2)?, digits(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let m = oh * 60 + om;
+            if *sign == b'+' {
+                m
+            } else {
+                -m
+            }
+        }
+        _ => return None,
+    };
+    let days = days_from_civil(y, mo, d);
+    let secs = days * 86_400 + h * 3600 + mi * 60 + s - offset_min * 60;
+    // Truncated to the millisecond, as Date.parse does.
+    Some(secs as f64 * 1000.0 + (fraction * 1000.0).floor())
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{page, FakeClock, FakePage, FakeTimeline};
+    use plumb_protocol::protocol::ProbeMessage;
+    use plumb_protocol::{
+        protocol::{ClockTarget, ErrorKind},
+        timeline::{AdvanceReason, ClockBody, ClockMode, Stream},
+    };
+    use serde_json::json;
+
+    const START: f64 = 946_684_800_000.0;
+    const SHORT: Duration = Duration::from_millis(50);
+
+    fn page_with_timers(due: &[f64]) -> FakePage {
+        let p = FakePage::new(page(vec![]));
+        p.state.lock().unwrap().clock = Some(FakeClock {
+            now_ms: START,
+            due: due.iter().map(|d| START + d).collect(),
+            ..FakeClock::default()
+        });
+        p
+    }
+
+    fn by_ms(ms: f64) -> ClockAdvanceParams {
+        ClockAdvanceParams {
+            session: "s1".into(),
+            ms: Some(ms),
+            to: None,
+        }
+    }
+
+    fn clock_events(t: &FakeTimeline) -> Vec<ClockBody> {
+        t.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.stream == Stream::Clock)
+            .map(|e| serde_json::from_value(e.body.clone()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn advancing_by_a_duration_runs_what_fell_due_settles_and_records_it() {
+        let p = page_with_timers(&[100.0, 30_000.0, 60_000.0]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let r = clock
+            .advance(&p, &t, &by_ms(30_000.0), SHORT)
+            .await
+            .unwrap();
+        assert_eq!(
+            p.probe_calls(),
+            vec![json!({"type": "clock.advance", "to_ms": START + 30_000.0})]
+        );
+        assert_eq!(
+            r,
+            ClockAdvanceResult {
+                from: 0,
+                to: 30_000_000_000,
+                fired: 2,
+                wall_ms: START + 30_000.0,
+                pending: 1,
+                next_due: Some(60_000_000_000),
+            }
+        );
+        assert_eq!(clock.now_ms(), START + 30_000.0);
+        assert_eq!(
+            clock_events(&t),
+            vec![ClockBody::Advance {
+                from: 0,
+                to: 30_000_000_000,
+                reason: AdvanceReason::Duration,
+                fired: 2,
+            }]
+        );
+        // The probe's messages were all read: the advance settled.
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn advancing_to_the_next_timer_reads_when_it_is_due() {
+        let p = page_with_timers(&[250.0, 900.0]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let params = ClockAdvanceParams {
+            session: "s1".into(),
+            ms: None,
+            to: Some(ClockTarget::NextTimer),
+        };
+        let r = clock.advance(&p, &t, &params, SHORT).await.unwrap();
+        assert_eq!(p.probe_calls()[0], json!({"type": "clock.now"}));
+        assert_eq!(
+            p.probe_calls()[1],
+            json!({"type": "clock.advance", "to_ms": START + 250.0})
+        );
+        assert_eq!((r.to, r.fired), (250_000_000, 1));
+        assert!(matches!(
+            clock_events(&t)[0],
+            ClockBody::Advance {
+                reason: AdvanceReason::NextTimer,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn advancing_to_the_next_timer_with_none_pending_leaves_the_clock_where_it_is() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let params = ClockAdvanceParams {
+            session: "s1".into(),
+            ms: None,
+            to: Some(ClockTarget::NextTimer),
+        };
+        let r = clock.advance(&p, &t, &params, SHORT).await.unwrap();
+        assert_eq!((r.from, r.to, r.fired, r.next_due), (0, 0, 0, None));
+    }
+
+    #[tokio::test]
+    async fn exactly_one_non_negative_target_is_accepted() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        for params in [
+            ClockAdvanceParams {
+                session: "s1".into(),
+                ms: Some(1.0),
+                to: Some(ClockTarget::NextTimer),
+            },
+            ClockAdvanceParams {
+                session: "s1".into(),
+                ms: None,
+                to: None,
+            },
+            by_ms(-1.0),
+            by_ms(f64::INFINITY),
+        ] {
+            let err = clock.advance(&p, &t, &params, SHORT).await.unwrap_err();
+            assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{params:?}");
+        }
+        assert!(p.probe_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_the_timers_start_is_waited_for() {
+        let p = page_with_timers(&[10.0]);
+        p.state
+            .lock()
+            .unwrap()
+            .clock
+            .as_mut()
+            .unwrap()
+            .after_advance = Some(vec!["fetch GET /api/runs".into()]);
+        p.state.lock().unwrap().stuck = Some(vec!["fetch GET /api/runs".into()]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let err = clock
+            .advance(&p, &t, &by_ms(10.0), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert!(
+            err.message.contains("fetch GET /api/runs"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_without_a_clock_is_a_tool_error() {
+        let p = FakePage::new(page(vec![]));
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let err = clock
+            .advance(&p, &t, &by_ms(10.0), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError);
+        let err = clock.now(&p).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError);
+    }
+
+    #[tokio::test]
+    async fn escaped_time_sources_are_recorded_and_declared() {
+        let p = page_with_timers(&[10.0]);
+        p.state.lock().unwrap().clock.as_mut().unwrap().escaped =
+            vec![("Worker".into(), Some("/worker.js".into()))];
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        clock.advance(&p, &t, &by_ms(10.0), SHORT).await.unwrap();
+        assert!(clock_events(&t).contains(&ClockBody::Escaped {
+            api: "Worker".into(),
+            detail: Some("/worker.js".into()),
+        }));
+        assert_eq!(t.declared(), vec!["clock: Worker".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn now_reads_the_page_clock_on_the_run_clock() {
+        let p = page_with_timers(&[1500.0]);
+        let clock = VirtualClock::new(START, 0);
+        assert_eq!(
+            clock.now(&p).await.unwrap(),
+            ClockState {
+                mode: ClockMode::Virtual,
+                t: 0,
+                wall_ms: START,
+                pending: 1,
+                next_due: Some(1_500_000_000),
+            }
+        );
+    }
+
+    #[test]
+    fn the_probe_starts_where_the_clock_is_with_the_seed() {
+        let clock = VirtualClock::new(START, 1234);
+        assert_eq!(
+            clock.probe_config(),
+            ProbeClockConfig {
+                now_ms: START,
+                seed: 1234
+            }
+        );
+        assert_eq!(
+            clock.start_body("2000-01-01T00:00:00Z"),
+            ClockBody::Start {
+                mode: ClockMode::Virtual,
+                wall: "2000-01-01T00:00:00Z".into(),
+                seed: Some(1234),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_advance_settles_on_its_own_mark_not_on_signals_left_from_before() {
+        // A due-now timer ran after the last settle: its busy ["timer"]
+        // and idle are still queued when the advance starts.
+        let p = page_with_timers(&[10.0]);
+        p.state.lock().unwrap().messages.extend([
+            ProbeMessage::Busy {
+                reasons: vec!["timer".into()],
+            },
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        clock.advance(&p, &t, &by_ms(10.0), SHORT).await.unwrap();
+        assert!(
+            p.state.lock().unwrap().messages.is_empty(),
+            "the advance's own busy and idle were left for the next call"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_advance_that_does_not_settle_still_moves_the_clock_and_records_escapes() {
+        let p = page_with_timers(&[10.0]);
+        {
+            let mut s = p.state.lock().unwrap();
+            s.stuck = Some(vec!["fetch GET /api/runs".into()]);
+            s.clock.as_mut().unwrap().escaped = vec![("Worker".into(), None)];
+        }
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let err = clock
+            .advance(&p, &t, &by_ms(10.0), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert_eq!(clock.now_ms(), START + 10.0);
+        assert!(clock_events(&t)
+            .iter()
+            .any(|e| matches!(e, ClockBody::Advance { fired: 1, .. })));
+        assert_eq!(t.declared(), vec!["clock: Worker".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_probe_error_leaves_the_clock_where_it_was() {
+        let p = page_with_timers(&[]);
+        p.state.lock().unwrap().clock.as_mut().unwrap().now_ms = START + 50.0;
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        // The probe is ahead of the daemon: moving it to START + 10 throws.
+        let err = clock
+            .advance(&p, &t, &by_ms(10.0), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError);
+        assert_eq!(clock.now_ms(), START);
+        assert!(clock_events(&t).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_target_past_what_date_can_hold_is_invalid() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let err = clock
+            .advance(&p, &t, &by_ms(1e300), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::InvalidParams);
+    }
+
+    #[tokio::test]
+    async fn a_probe_behind_the_clock_start_is_a_tool_error() {
+        let p = page_with_timers(&[]);
+        p.state.lock().unwrap().clock.as_mut().unwrap().now_ms = START - 1000.0;
+        let clock = VirtualClock::new(START, 0);
+        let err = clock.now(&p).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError);
+    }
+
+    #[test]
+    fn rfc3339_calendar_edge_cases() {
+        assert_eq!(wall_ms("2024-02-29T00:00:00Z"), Some(1_709_164_800_000.0));
+        assert_eq!(wall_ms("2023-02-29T00:00:00Z"), None);
+        assert_eq!(wall_ms("1900-02-29T00:00:00Z"), None);
+        assert_eq!(wall_ms("2000-02-29T00:00:00Z"), Some(951_782_400_000.0));
+        assert_eq!(
+            wall_ms("2000-01-01T00:00:00-05:30"),
+            Some(START + 19_800_000.0)
+        );
+        assert_eq!(wall_ms("2000-01-01T00:00:00.5Z"), Some(START + 500.0));
+        // Fractions are truncated to the millisecond, as Date.parse does.
+        assert_eq!(wall_ms("2000-01-01T00:00:00.9999Z"), Some(START + 999.0));
+        // Leap seconds: Date cannot hold them.
+        assert_eq!(wall_ms("2016-12-31T23:59:60Z"), None);
+    }
+
+    #[test]
+    fn rfc3339_wall_times_are_read_as_date_now_values() {
+        assert_eq!(wall_ms("2000-01-01T00:00:00Z"), Some(START));
+        assert_eq!(wall_ms("2026-01-01T09:00:00Z"), Some(1_767_258_000_000.0));
+        assert_eq!(
+            wall_ms("2026-01-01T10:00:00+01:00"),
+            Some(1_767_258_000_000.0)
+        );
+        assert_eq!(
+            wall_ms("2026-01-01t09:00:00.250z"),
+            Some(1_767_258_000_250.0)
+        );
+        assert_eq!(wall_ms("1969-12-31T23:59:59Z"), Some(-1000.0));
+        for bad in [
+            "2026-01-01",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T09:00:00",
+            "x",
+        ] {
+            assert_eq!(wall_ms(bad), None, "{bad}");
+        }
+    }
+}
