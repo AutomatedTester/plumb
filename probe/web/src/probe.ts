@@ -1,0 +1,65 @@
+// What the probes share inside a page: the hook object the daemon calls
+// (`globalThis.__plumbProbe`, see spec/probe.md) and the link between the
+// clock probe and the idle probe. Each probe is bundled on its own, so
+// they meet only through globals.
+
+/** `globalThis.__plumbProbe`, as spec/probe.md fixes it. */
+export interface ProbeGlobal {
+  handlers: Record<string, (command: unknown) => unknown>;
+  call?(command: { type: string }): unknown;
+  version?: number;
+  /** Not part of the contract: how the clock and idle probes meet. */
+  clock?: ClockLink;
+}
+
+/** The window's own timers, before the clock probe replaced them. */
+export interface NativeTimers {
+  setTimeout: (cb: () => void, ms?: number) => number;
+  requestAnimationFrame: (cb: (t: number) => void) => number;
+}
+
+/**
+ * How the clock probe and the idle probe reach each other, whichever is
+ * installed first: the daemon replaces the clock's preload script each
+ * time the clock moves, so on a later page it runs after the idle probe's.
+ * The clock fills in `virtual`, `reasons` and `native`; the idle probe
+ * fills in `changed` and `mark`.
+ */
+export interface ClockLink {
+  /** Whether a virtual clock runs in this document. */
+  virtual: boolean;
+  /** The clock's busy reasons: `timer` while a timer due now waits or runs. */
+  reasons(): string[];
+  /** Tells the idle probe the clock's reasons may have changed. */
+  changed(): void;
+  /** Reports a busy with this single reason at once. */
+  mark(reason: string): void;
+  /** The window's own timers, when the clock was installed first. */
+  native?: NativeTimers;
+}
+
+/**
+ * The page's `__plumbProbe`, created if missing. It is never replaced, and
+ * nothing here replaces another probe's handlers.
+ */
+export function probeGlobal(win: object): ProbeGlobal {
+  const g = win as { __plumbProbe?: ProbeGlobal };
+  return (g.__plumbProbe ??= {
+    handlers: {},
+    call(command: { type: string }) {
+      const handle = this.handlers[command.type];
+      if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
+      return handle(command);
+    },
+  });
+}
+
+/** The page's clock link, created (as a real clock's) if missing. */
+export function clockLink(win: object): ClockLink {
+  return (probeGlobal(win).clock ??= {
+    virtual: false,
+    reasons: () => [],
+    changed: () => {},
+    mark: () => {},
+  });
+}

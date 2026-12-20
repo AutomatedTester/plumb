@@ -32,6 +32,12 @@
 // Work re-armed from its own callback (a polling setTimeout, an animation
 // loop) counts as periodic, so it cannot keep the page busy forever. Timers
 // further out than TIMER_HORIZON_MS are background work too.
+//
+// Under a virtual clock (src/clock.ts) the clock probe owns timers,
+// animation frames and animations: the page is busy with "timer" only while
+// a timer due now waits or runs, or clock.advance runs what fell due.
+
+import { clockLink, probeGlobal, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[] }
@@ -94,8 +100,16 @@ export class IdleTracker {
 
   /** Reports an input at once, then re-checks. */
   input(): void {
-    this.#send({ type: "busy", reasons: [INPUT] });
-    this.#last = JSON.stringify([INPUT]);
+    this.mark(INPUT);
+  }
+
+  /**
+   * Reports a busy with this single reason at once, then re-checks: an
+   * input, or the virtual clock starting to run what fell due.
+   */
+  mark(reason: string): void {
+    this.#send({ type: "busy", reasons: [reason] });
+    this.#last = JSON.stringify([reason]);
     this.#schedule();
   }
 
@@ -174,7 +188,11 @@ interface IdleWindow {
   top?: unknown;
   closed?: boolean;
   CSS?: { supports?: (property: string, value: string) => boolean };
+  getComputedStyle?: (el: never) => { overflowX: string; overflowY: string };
   document?: {
+    scrollingElement?: unknown;
+    documentElement?: unknown;
+    body?: unknown;
     hidden?: boolean;
     readyState?: string;
     getAnimations?: () => Array<{
@@ -189,6 +207,13 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
 /** How many quiet frames a wheel that has scrolled nothing stays pending. */
 export const WHEEL_FRAMES = 2;
+
+/**
+ * How many frames a wheel that should scroll something stays pending
+ * before its scroll starts. Under load Firefox can start the scroll
+ * several frames after the wheel event.
+ */
+export const WHEEL_SCROLL_FRAMES = 60;
 
 /** In Gecko, how many frames without a scroll event end a scroll. */
 export const SCROLL_QUIET_FRAMES = 5;
@@ -313,7 +338,15 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
 export function installIdle(target: Window, tracker: IdleTracker): void {
   const win = target as unknown as IdleWindow;
   const isChild = win.top !== undefined && win.top !== target;
-  const raf = win.requestAnimationFrame.bind(win);
+  // Under a virtual clock the clock probe owns timers and frames: it
+  // reports "timer" while one is due now, and the rest wait for the clock.
+  // Its preload may run before or after this one (see ClockLink).
+  const clock = clockLink(target);
+  clock.changed = () => tracker.recheck();
+  clock.mark = (reason) => tracker.mark(reason);
+  tracker.addCheck(() => clock.reasons());
+  const virtual = clock.virtual;
+  const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
 
   // Every fresh probe marks its page, even one that has already loaded:
   // the daemon waits for the mark after each navigation. A frame's load is
@@ -370,22 +403,54 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     };
   }
 
-  const setTimeout = win.setTimeout.bind(win);
+  const setTimeout = clock.native?.setTimeout ?? win.setTimeout.bind(win);
   const clearTimeout = win.clearTimeout.bind(win);
   // Looks again after the next frame, untracked. Chrome runs no animation
   // frames in a hidden page, nor in a hidden cross-origin frame, so a frame
   // and a hidden page use a short timer instead.
   const later = (cb: () => void) =>
     isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
+  if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+
+  const getAnimations = win.document?.getAnimations;
+  if (getAnimations) {
+    tracker.addCheck(() => {
+      // The virtual clock pauses animations and moves them itself.
+      if (clock.virtual) return [];
+      const running = (win.document?.getAnimations?.() ?? []).some(
+        (a) =>
+          a.playState === "running" &&
+          Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1),
+      );
+      // Animations say nothing when they end: look again next frame.
+      if (running) later(() => tracker.recheck());
+      return running ? ["animation"] : [];
+    });
+  }
+  installInputs(win, tracker, isChild, later);
+}
+
+/**
+ * Real-clock timers and animation frames: one due within TIMER_HORIZON_MS,
+ * or a frame requested outside a frame, is pending until it runs.
+ */
+function trackTimers(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  setTimeout: (cb: () => void, ms?: number) => number,
+  clearTimeout: (id: number | undefined) => void,
+  raf: (cb: (t: number) => void) => number,
+): void {
   const timers = new Map<number, () => void>();
   let inTimer = false;
+  const nativeSetTimeout = setTimeout as (cb: unknown, ms?: number, ...args: unknown[]) => number;
   win.setTimeout = (cb: unknown, ms?: number, ...args: unknown[]) => {
     const delay = Number(ms ?? 0) || 0;
     if (typeof cb !== "function" || delay > TIMER_HORIZON_MS || inTimer) {
-      return setTimeout(cb, ms, ...args);
+      return nativeSetTimeout(cb, ms, ...args);
     }
     const end = tracker.begin(`timer ${delay}ms`);
-    const id = setTimeout(
+    const id = nativeSetTimeout(
       (...a: unknown[]) => {
         timers.delete(id);
         inTimer = true;
@@ -434,21 +499,18 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     frames.delete(id);
     cancelAnimationFrame(id);
   };
+}
 
-  const getAnimations = win.document?.getAnimations;
-  if (getAnimations) {
-    tracker.addCheck(() => {
-      const running = (win.document?.getAnimations?.() ?? []).some(
-        (a) =>
-          a.playState === "running" &&
-          Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1),
-      );
-      // Animations say nothing when they end: look again next frame.
-      if (running) later(() => tracker.recheck());
-      return running ? ["animation"] : [];
-    });
-  }
-
+/**
+ * Inputs, scrolling, frames and navigation: everything the idle probe
+ * watches that is not a timer.
+ */
+function installInputs(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  isChild: boolean,
+  later: (cb: () => void) => void,
+): void {
   const capture = { capture: true, passive: true };
   for (const type of COMMITTING_INPUTS) {
     win.addEventListener(type, () => tracker.input(), capture);
@@ -513,12 +575,21 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   win.addEventListener("scrollend", endScroll, capture);
 
   // A wheel is pending until the scroll it starts takes over: under load
-  // the first scroll event can come frames after the wheel. A wheel that
-  // scrolls nothing is let go after WHEEL_FRAMES quiet frames.
-  let wheel: { end: () => void; frames: number } | undefined;
+  // the first scroll event can come frames after the wheel. Which boxes
+  // the wheel can move is read while the wheel is dispatched, as its path
+  // is gone afterwards. If any can move and the page has not cancelled
+  // the wheel, it waits up to WHEEL_SCROLL_FRAMES frames for a scroll
+  // event or for one of those boxes to move (a scroll inside a shadow
+  // root sends no event out here); any other wheel is let go after
+  // WHEEL_FRAMES quiet frames.
+  let wheel:
+    | { end: () => void; frames: number; event: unknown; boxes: Array<[ScrollBox, number, number]> }
+    | undefined;
   const watchWheel = () => {
     if (!wheel) return;
-    if (++wheel.frames >= WHEEL_FRAMES) {
+    const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
+    const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+    if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
       wheel.end();
       wheel = undefined;
     } else {
@@ -527,12 +598,13 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   };
   win.addEventListener(
     "wheel",
-    () => {
+    (event) => {
+      const boxes = scrollableBy(win, event).map((b): [ScrollBox, number, number] => [b, b.scrollTop, b.scrollLeft]);
       if (wheel) {
-        wheel.frames = 0;
+        Object.assign(wheel, { frames: 0, event, boxes });
         return;
       }
-      wheel = { end: tracker.begin("wheel"), frames: 0 };
+      wheel = { end: tracker.begin("wheel"), frames: 0, event, boxes };
       later(watchWheel);
     },
     capture,
@@ -578,6 +650,102 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   tracker.announce();
 }
 
+/** A box that can scroll, as a wheel event's path holds it. */
+interface ScrollBox {
+  scrollTop: number;
+  scrollLeft: number;
+  scrollHeight: number;
+  scrollWidth: number;
+  clientHeight: number;
+  clientWidth: number;
+}
+
+/** The computed style a wheel's boxes are judged by. */
+interface BoxStyle {
+  overflowX: string;
+  overflowY: string;
+  overscrollBehaviorX?: string;
+  overscrollBehaviorY?: string;
+  direction?: string;
+}
+
+interface WheelLike {
+  deltaX?: number;
+  deltaY?: number;
+  composedPath?: () => unknown[];
+}
+
+function isScrollBox(n: unknown): n is ScrollBox {
+  return typeof n === "object" && n !== null && typeof (n as ScrollBox).scrollHeight === "number";
+}
+
+function cancelled(event: unknown): boolean {
+  return (event as { defaultPrevented?: boolean } | undefined)?.defaultPrevented === true;
+}
+
+/**
+ * Whether a box has room to move by this much on one axis. Positions can
+ * be fractional, so within a pixel of either end is the end.
+ */
+function room(position: number, shown: number, content: number, delta: number): boolean {
+  if (delta > 0) return position + shown < content - 1;
+  if (delta < 0) return position >= 1;
+  return false;
+}
+
+/** Whether a box can move on either axis by the wheel's deltas. */
+function hasRoom(box: ScrollBox, s: BoxStyle, dx: number, dy: number, scrolls: (o: string) => boolean): boolean {
+  // Right to left, scrollLeft runs from 0 at the start down to negative.
+  const left = s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
+  return (
+    (scrolls(s.overflowX) && room(left, box.clientWidth, box.scrollWidth, dx)) ||
+    (scrolls(s.overflowY) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy))
+  );
+}
+
+/** Whether a box at its end keeps the wheel from reaching the boxes outside it. */
+function stopsChaining(s: BoxStyle, dx: number, dy: number): boolean {
+  const stops = (o?: string) => o === "contain" || o === "none";
+  return (dy !== 0 && stops(s.overscrollBehaviorY)) || (dx !== 0 && stops(s.overscrollBehaviorX));
+}
+
+const boxScrolls = (o: string) => o === "auto" || o === "scroll" || o === "overlay";
+const pageScrolls = (o: string) => o !== "hidden" && o !== "clip";
+
+/**
+ * The boxes a wheel event can move, read while it is dispatched: the
+ * nearest box on its path whose overflow is auto, scroll or overlay and
+ * that has room to move the wheel's way, else the page's own scroller if
+ * the wheel reaches it and it has room. The page scrolls unless its
+ * viewport hides its overflow, which is the root's overflow, or the
+ * body's when the root's is visible.
+ */
+function scrollableBy(win: IdleWindow, event: unknown): ScrollBox[] {
+  const e = event as WheelLike | undefined;
+  const style = win.getComputedStyle;
+  if (!e || typeof e.composedPath !== "function" || !style) return [];
+  const read = (n: unknown) => style.call(win, n as never) as BoxStyle;
+  const dx = e.deltaX ?? 0;
+  const dy = e.deltaY ?? 0;
+  const doc = win.document;
+  const page = doc?.scrollingElement;
+  for (const n of e.composedPath()) {
+    if (!isScrollBox(n) || n === page || n === doc?.documentElement) continue;
+    const s = read(n);
+    if (!boxScrolls(s.overflowX) && !boxScrolls(s.overflowY)) continue;
+    if (hasRoom(n, s, dx, dy, boxScrolls)) return [n];
+    if (stopsChaining(s, dx, dy)) return [];
+  }
+  if (!isScrollBox(page)) return [];
+  const root = doc?.documentElement;
+  let s = read(isScrollBox(root) ? root : page);
+  if (s.overflowX === "visible" && s.overflowY === "visible" && isScrollBox(doc?.body)) {
+    const body = read(doc.body);
+    s = { ...s, overflowX: body.overflowX, overflowY: body.overflowY };
+  }
+  return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
+}
+
 const BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
 
 /** Keeps a response pending while the app reads its body. */
@@ -618,7 +786,9 @@ export function startIdle(
   send: (m: IdleMessage) => void,
   version: () => number,
 ): IdleTracker {
-  const raf = target.requestAnimationFrame.bind(target);
+  // The window's own frames and timers, even under a virtual clock.
+  const native = clockLink(target).native;
+  const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
   const channel = new MessageChannel();
   const queue: Array<() => void> = [];
   channel.port1.onmessage = () => queue.shift()?.();
@@ -633,7 +803,7 @@ export function startIdle(
   // looks after the next frame or a short timer, whichever comes first
   // (work started while rendering, such as an observer's, is seen when
   // the frame renders). The timer is the page's own, not a tracked one.
-  const setTimer = target.setTimeout.bind(target);
+  const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
   const afterFrame = (cb: () => void) => {
     if (target.document.hidden) return task(cb);
     if (!inFrame) return void raf(() => task(cb));
@@ -649,25 +819,13 @@ export function startIdle(
   const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
   installIdle(target, tracker);
   if (!inFrame) {
-    const g = globalThis as { __plumbProbe?: ProbeHandlers };
-    const probe = (g.__plumbProbe ??= {
-      handlers: {},
-      call(command: { type: string }) {
-        const handle = this.handlers[command.type];
-        if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
-        return handle(command);
-      },
-    } as ProbeHandlers);
-    registerIdleHandlers(probe, tracker);
+    registerIdleHandlers(probeGlobal(target), tracker);
   }
   return tracker;
 }
 
 /** The part of `globalThis.__plumbProbe` the idle probe adds to. */
-export interface ProbeHandlers {
-  handlers: Record<string, (command: unknown) => unknown>;
-  call?(command: { type: string }): unknown;
-}
+export type ProbeHandlers = ProbeGlobal;
 
 /**
  * Adds the idle probe's commands to the shared probe object: `mark` marks

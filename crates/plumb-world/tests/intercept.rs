@@ -1,0 +1,694 @@
+//! The gated network on a real browser, over BiDi `network.addIntercept`.
+//!
+//! These tests drive the browser `PLUMB_BROWSER` names (Chrome by default:
+//! chromedriver and a Chrome of the same major version, or Firefox; see
+//! `LaunchOptions::try_from_env`). Without it a test says so and passes,
+//! unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
+
+use plumb_browser::{
+    browser::{Browser, BrowserKind, LaunchOptions},
+    BrowserSession,
+};
+use plumb_protocol::{
+    timeline::AnsweredBy,
+    world::{
+        Fixture, FixtureResponse, HeaderValue, NetworkMode, RequestMatch, Tape, TapeEntry,
+        TapeRequest, TapeResponse, World,
+    },
+};
+use plumb_world::{
+    gate::Mode,
+    network::{Handled, Interceptor, Options, Verdict},
+};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
+
+async fn launch() -> Option<Arc<Browser>> {
+    match LaunchOptions::try_from_env() {
+        Ok(options) => Some(Arc::new(within(Browser::launch(&options)).await.unwrap())),
+        Err(missing) => {
+            assert!(
+                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                "PLUMB_REQUIRE_BROWSER is set but {missing}"
+            );
+            eprintln!("skipped: {missing}");
+            None
+        }
+    }
+}
+
+async fn within<T>(f: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(60), f)
+        .await
+        .expect("timed out")
+}
+
+/// Runs `fetch(url)` in the page and gives `{status, body}`, or
+/// `{error}` when the fetch rejects.
+async fn fetch(browser: &Browser, url: &str) -> Value {
+    let expression = format!(
+        "fetch({url:?}).then(async r => JSON.stringify({{status: r.status, body: await r.text()}}), \
+         e => JSON.stringify({{error: String(e)}}))"
+    );
+    let result = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": expression,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    let text = result["result"]["value"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
+/// The page's body text.
+async fn page_text(browser: &Browser) -> String {
+    let result = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": "document.body.textContent",
+            "target": {"context": browser.context()},
+            "awaitPromise": false,
+        }),
+    ))
+    .await
+    .unwrap();
+    result["result"]["value"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// What the app asked for: everything but the browser's own favicon
+/// request, which Firefox makes and Chrome headless does not.
+fn app(handled: &[Handled]) -> Vec<&Handled> {
+    handled
+        .iter()
+        .filter(|h| h.verdict != Verdict::BrowserFavicon)
+        .collect()
+}
+
+fn fixture(url: &str, response: FixtureResponse) -> Fixture {
+    Fixture {
+        matches: RequestMatch {
+            method: None,
+            url: url.into(),
+        },
+        response,
+    }
+}
+
+fn html(body: &str) -> FixtureResponse {
+    FixtureResponse {
+        headers: Some(BTreeMap::from([(
+            "content-type".into(),
+            "text/html".into(),
+        )])),
+        body: Some(body.into()),
+        ..Default::default()
+    }
+}
+
+fn options(world: World, mode: Mode, tape: Option<Tape>) -> Options {
+    Options {
+        world,
+        mode,
+        tape,
+        tape_path: Some("e2e/tapes/suite/a/t.json".into()),
+        root: std::env::temp_dir(),
+        contexts: None,
+    }
+}
+
+/// Serves `/` as a page and `/api` as `{"from":"server"}` (with CORS open),
+/// counting requests; gives the origin and the count.
+async fn serve() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf[read..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read += n,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..read]);
+                let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+                // Counted once a request arrives: browsers open spare connections.
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if path == "/redirect" {
+                    let reply = "HTTP/1.1 302 Found\r\nlocation: /api\r\n\
+                                 access-control-allow-origin: *\r\ncontent-length: 0\r\n\
+                                 connection: close\r\n\r\n";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                if path == "/gzip" {
+                    // "zipped text", gzipped.
+                    let gz: &[u8] = &[
+                        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0xca,
+                        0x2c, 0x28, 0x48, 0x4d, 0x51, 0x28, 0x49, 0xad, 0x28, 0x01, 0x00, 0xb5,
+                        0xbf, 0xee, 0x97, 0x0b, 0x00, 0x00, 0x00,
+                    ];
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-encoding: gzip\r\n\
+                         access-control-allow-origin: *\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n",
+                        gz.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(gz).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                let (kind, body) = if path == "/api" {
+                    ("application/json", r#"{"from":"server"}"#.to_owned())
+                } else {
+                    ("text/html", "<p>served</p>".to_owned())
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\naccess-control-allow-origin: *\r\n\
+                     set-cookie: a=1\r\nset-cookie: b=2\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (origin, hits)
+}
+
+#[tokio::test]
+async fn fixtures_answer_pages_and_fetches() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let world = World {
+        fixtures: Some(BTreeMap::from([
+            (
+                "page".into(),
+                fixture("http://app.test/", html("<p>fixture page</p>")),
+            ),
+            (
+                "runs".into(),
+                fixture(
+                    "http://app.test/api/*",
+                    FixtureResponse {
+                        status: Some(201),
+                        json: Some(json!({"runs": []})),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ])),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    assert_eq!(page_text(&browser).await, "fixture page");
+    let got = fetch(&browser, "http://app.test/api/runs").await;
+    assert_eq!(got, json!({"status": 201, "body": "{\"runs\":[]}"}));
+
+    let report = within(gate.stop()).await;
+    let answers: Vec<_> = app(&report.handled)
+        .into_iter()
+        .map(|h| (h.url.as_str(), h.verdict.clone()))
+        .collect();
+    assert_eq!(
+        answers,
+        vec![
+            (
+                "http://app.test/",
+                Verdict::Answered(Some(AnsweredBy::Fixture {
+                    name: "page".into()
+                }))
+            ),
+            (
+                "http://app.test/api/runs",
+                Verdict::Answered(Some(AnsweredBy::Fixture {
+                    name: "runs".into()
+                }))
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_undeclared_request_is_refused_by_name() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let world = World {
+        fixtures: Some(BTreeMap::from([(
+            "page".into(),
+            fixture("http://app.test/", html("<p>page</p>")),
+        )])),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    let got = fetch(&browser, "http://app.test/undeclared?x=1").await;
+    assert!(got.get("error").is_some(), "{got}");
+    assert_eq!(
+        gate.refused(),
+        vec![(
+            "GET".to_owned(),
+            "http://app.test/undeclared?x=1".to_owned()
+        )]
+    );
+    let report = within(gate.stop()).await;
+    assert_eq!(report.handled.last().unwrap().verdict, Verdict::Refused);
+    assert!(report
+        .handled
+        .iter()
+        .all(|h| h.verdict != Verdict::Refused || h.url.ends_with("x=1")));
+}
+
+#[tokio::test]
+async fn pass_through_hosts_reach_the_real_network() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, hits) = serve().await;
+    let world = World {
+        pass_through: Some(vec!["127.0.0.1:*".into()]),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+    let got = fetch(&browser, &format!("{origin}/api")).await;
+    assert_eq!(got, json!({"status": 200, "body": "{\"from\":\"server\"}"}));
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    let report = within(gate.stop()).await;
+    assert!(app(&report.handled).iter().all(|h| h.verdict
+        == Verdict::Answered(Some(AnsweredBy::PassThrough {
+            host: "127.0.0.1:*".into()
+        }))));
+    assert!(report.recorded.is_empty());
+}
+
+fn entry(url: &str, kind: &str, body: &str) -> TapeEntry {
+    TapeEntry {
+        request: TapeRequest {
+            method: "GET".into(),
+            url: url.into(),
+            headers: None,
+            body: None,
+            encoding: None,
+        },
+        response: TapeResponse {
+            status: 200,
+            headers: Some(BTreeMap::from([(
+                "content-type".into(),
+                HeaderValue::One(kind.into()),
+            )])),
+            body: Some(body.into()),
+            encoding: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_tape_answers_in_replay() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: vec![
+            entry("http://app.test/", "text/html", "<p>taped</p>"),
+            entry("http://app.test/api", "application/json", "[1]"),
+        ],
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, Some(tape)),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    assert_eq!(page_text(&browser).await, "taped");
+    assert_eq!(
+        fetch(&browser, "http://app.test/api").await,
+        json!({"status": 200, "body": "[1]"})
+    );
+    // Each entry answers once.
+    assert!(fetch(&browser, "http://app.test/api")
+        .await
+        .get("error")
+        .is_some());
+    let report = within(gate.stop()).await;
+    let verdicts: Vec<_> = app(&report.handled)
+        .into_iter()
+        .map(|h| h.verdict.clone())
+        .collect();
+    let tape_entry = |entry| {
+        Verdict::Answered(Some(AnsweredBy::Tape {
+            tape: "e2e/tapes/suite/a/t.json".into(),
+            entry,
+        }))
+    };
+    assert_eq!(
+        verdicts,
+        vec![tape_entry(0), tape_entry(1), Verdict::Refused]
+    );
+}
+
+#[tokio::test]
+async fn record_mode_writes_a_tape_that_replays_without_the_server() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, hits) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
+    let urls: Vec<_> = report
+        .recorded
+        .iter()
+        .map(|e| e.request.url.clone())
+        .collect();
+    assert_eq!(urls, vec![format!("{origin}/"), format!("{origin}/api")]);
+    let api = &report.recorded[1].response;
+    assert_eq!(api.status, 200);
+    assert_eq!(api.body.as_deref(), Some("{\"from\":\"server\"}"));
+    let headers = api.headers.as_ref().unwrap();
+    assert_eq!(
+        headers["content-type"],
+        HeaderValue::One("application/json".into())
+    );
+    assert_eq!(
+        headers["set-cookie"],
+        HeaderValue::Many(vec!["a=1".into(), "b=2".into()])
+    );
+
+    // The tape answers on its own: the server sees no more requests.
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: report.recorded,
+    };
+    let served = hits.load(std::sync::atomic::Ordering::SeqCst);
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, Some(tape)),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), served);
+    assert!(app(&report.handled)
+        .iter()
+        .all(|h| matches!(h.verdict, Verdict::Answered(Some(AnsweredBy::Tape { .. })))));
+}
+
+#[tokio::test]
+async fn an_open_world_intercepts_nothing() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let world = World {
+        network: Some(NetworkMode::Open),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+    let report = within(gate.stop()).await;
+    assert!(report.handled.is_empty());
+}
+
+#[tokio::test]
+async fn record_mode_tapes_redirects_and_compressed_bodies() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, hits) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/redirect")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/gzip")).await,
+        json!({"status": 200, "body": "zipped text"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
+    let statuses: Vec<_> = report
+        .recorded
+        .iter()
+        .map(|e| (e.request.url.clone(), e.response.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            (format!("{origin}/"), 200),
+            (format!("{origin}/redirect"), 302),
+            (format!("{origin}/api"), 200),
+            (format!("{origin}/gzip"), 200),
+        ]
+    );
+
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: report.recorded,
+    };
+    let served = hits.load(std::sync::atomic::Ordering::SeqCst);
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, Some(tape)),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/redirect")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/gzip")).await,
+        json!({"status": 200, "body": "zipped text"})
+    );
+    let report = within(gate.stop()).await;
+    let hit = hits.load(std::sync::atomic::Ordering::SeqCst);
+    let gap =
+        format!("GET {origin}/api reached the network without passing the gate (a browser gap)");
+    if browser.kind() == BrowserKind::Chrome && report.tool_errors == [gap] {
+        // Known difference: now and then Chrome follows a redirect without
+        // announcing or blocking the next hop, so it reaches the server.
+        // Plumb can't stop it, but reports it as a tool error.
+        eprintln!("known difference: Chrome let a redirect hop past the intercept");
+        assert_eq!(hit, served + 1);
+        return;
+    }
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert_eq!(hit, served);
+}
+
+#[tokio::test]
+async fn a_response_the_browser_rejects_fails_the_request_as_a_tool_error() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let world = World {
+        fixtures: Some(BTreeMap::from([
+            (
+                "page".into(),
+                fixture("http://app.test/", html("<p>page</p>")),
+            ),
+            (
+                "bad".into(),
+                fixture(
+                    "http://app.test/bad",
+                    FixtureResponse {
+                        headers: Some(BTreeMap::from([("bad header".into(), "x\ny".into())])),
+                        body: Some("x".into()),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ])),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    // The request fails rather than hangs, and it is Plumb's failure.
+    assert!(fetch(&browser, "http://app.test/bad")
+        .await
+        .get("error")
+        .is_some());
+    let report = within(gate.stop()).await;
+    assert_eq!(report.tool_errors.len(), 1, "{:?}", report.tool_errors);
+    assert!(report.tool_errors[0].contains("http://app.test/bad"));
+    assert!(gate_refused(&report).is_empty());
+}
+
+fn gate_refused(report: &plumb_world::network::Report) -> Vec<&Handled> {
+    report
+        .handled
+        .iter()
+        .filter(|h| h.verdict == Verdict::Refused)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dropped_interceptor_stops_gating() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    drop(gate);
+    // With nothing gating, the real server answers.
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+}
+
+#[tokio::test]
+async fn a_favicon_the_page_asks_for_is_the_apps() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    if browser.kind() == BrowserKind::Chrome {
+        // Known difference: Chrome's BiDi sends no network.beforeRequestSent
+        // for a request to /favicon.ico, yet holds it at the intercept, so
+        // the page's own favicon request never completes while gated.
+        eprintln!("known difference: Chrome hides /favicon.ico requests from BiDi");
+        return;
+    }
+    let world = World {
+        fixtures: Some(BTreeMap::from([(
+            "page".into(),
+            fixture(
+                "http://app.test/",
+                html("<link rel=icon href=/favicon.ico><img src=/favicon.ico alt=icon><p>page</p>"),
+            ),
+        )])),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    // Wait for the <img> to be answered (refused, so it errors).
+    within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": "new Promise(r => { const i = document.images[0]; \
+                           if (i.complete) r(); else i.onload = i.onerror = r; })",
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    let report = within(gate.stop()).await;
+    let refused: Vec<_> = gate_refused(&report)
+        .iter()
+        .map(|h| h.url.clone())
+        .collect();
+    assert!(
+        refused.contains(&"http://app.test/favicon.ico".to_owned()),
+        "{:?}",
+        report.handled
+    );
+}

@@ -2,7 +2,7 @@
 
 A test's world is everything outside the app's code that can change what
 it does: the network, the clock, randomness, the device and the browser's
-stored state. Phase 2 controls it. The shapes are in
+stored state. The `[world]` table controls it. The shapes are in
 [`world.schema.json`](world.schema.json) (the `[world]` table and tapes),
 [`timeline.schema.json`](timeline.schema.json) (network and clock events)
 and [`protocol.schema.json`](protocol.schema.json) (clock and snapshot
@@ -12,8 +12,8 @@ methods); the names below are their `$defs`. The clock probe is in
 ## The `[world]` table
 
 `plumb.toml`'s `[world]` table (`World`) declares the world. Zero config
-is still the default: with no `[world]` table nothing is controlled, as in
-phase 1, and every run declares its nondeterminism. With the table, every
+is still the default: with no `[world]` table nothing is controlled
+and every run declares its nondeterminism. With the table, every
 field has a default that controls its part of the world:
 
 | Field | Default | Means |
@@ -54,6 +54,17 @@ order:
    for it is not recorded as a second, `error`, step), and the test fails
    with that name. A refused request is the app's failure, never a hang and
    never a tool error.
+
+One request is the browser's, not the app's: a browser's own request for
+`/favicon.ico`, which no element, script or navigation asked for (Firefox
+makes one for each page; Chrome headless does not). When nothing above
+answers it, it gets an empty `404`, is never refused and is never written
+to a tape, so a tape recorded in one browser replays in the other. A
+favicon the page itself asks for, through `<link rel="icon">` or `<img>`,
+is the app's and follows the order above.
+
+A request that reaches the network without passing the gate (a gap in the
+browser's interception) is a tool error naming it, never a pass.
 
 In record mode, fixtures and pass-through hosts answer as above, and every
 other request goes to the real network and is written to the test's tape.
@@ -136,10 +147,12 @@ with no newline at the end. For example, the key
 `sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa`.
 `snapshot.save` stores the session's browser state under that id;
 `snapshot.restore` puts it back into a fresh user context before the app
-opens (cookies through BiDi storage, local storage and IndexedDB through a
-script run on each origin, and session storage, which belongs to a tab, by
-a preload script in the test's first browsing context), and answers `not_found` (next: `snapshot.save`) for an id nothing
-has saved. Phase 2 snapshots browser state only; server state comes from
+opens: cookies through BiDi storage, then each origin's local storage,
+session storage and IndexedDB through a script run in the test's own tab
+at that origin, on a page Plumb answers itself so no app code runs.
+Session storage belongs to a tab, so writing it in the test's tab makes it
+the app's. `snapshot.restore` answers `not_found` (next: `snapshot.save`)
+for an id nothing has saved. Snapshots hold browser state only; server state comes from
 tapes.
 
 A run that starts from a snapshot records it on the action stream when the

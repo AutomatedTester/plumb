@@ -61,6 +61,39 @@ pub fn accepted<'a>(
     Ok(best.map(|(_, r)| r))
 }
 
+/// How many passes of a test at a commit are kept: the last is the accepted
+/// baseline there, and the one before it is the last pass's own baseline.
+const KEPT_PASSES: usize = 2;
+
+/// The passing runs that can never be an accepted baseline again, in the
+/// order of `runs`: every pass of a test at a commit behind the last
+/// [`KEPT_PASSES`], ordered as [`accepted`] orders them (by start time as an
+/// instant, then by position in `runs`). Runs without a test or a commit,
+/// and runs that did not pass, are never superseded.
+pub fn superseded(runs: &[Run]) -> Vec<&Run> {
+    // Each pass of a test at a commit, by (start instant, position).
+    type Ranked = Vec<(Option<i128>, usize)>;
+    let mut passes: HashMap<(&str, &str), Ranked> = HashMap::new();
+    for (i, run) in runs.iter().enumerate() {
+        if let (RunOutcome::Pass, Some(test), Some(commit)) = (run.outcome, &run.test, &run.commit)
+        {
+            passes
+                .entry((test, commit))
+                .or_default()
+                .push((instant(&run.started_at), i));
+        }
+    }
+    let mut gone: Vec<usize> = passes
+        .into_values()
+        .flat_map(|mut ranked| {
+            ranked.sort_by(|a, b| b.cmp(a));
+            ranked.into_iter().skip(KEPT_PASSES).map(|(_, i)| i)
+        })
+        .collect();
+    gone.sort_unstable();
+    gone.into_iter().map(|i| &runs[i]).collect()
+}
+
 /// An RFC 3339 time as nanoseconds since 1970 in UTC, so times with
 /// fractions or offsets order correctly. `None`, for a time that does not
 /// parse, orders before every time.
