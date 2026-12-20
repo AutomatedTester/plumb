@@ -397,6 +397,13 @@ fn is_browser_favicon(params: &Value) -> bool {
         && params["navigation"].is_null()
 }
 
+/// Whether a `network.beforeRequestSent` is a network request that no
+/// intercept held: it reached the real network ungated.
+fn escaped(params: &Value) -> bool {
+    let _ = params;
+    false
+}
+
 /// `network.provideResponse` params.
 fn provide(
     request: &str,
@@ -817,6 +824,16 @@ mod tests {
             "http://app.test/favicon.ico?v=2",
             Value::Null
         )));
+    }
+
+    #[test]
+    fn a_network_request_the_intercept_did_not_hold_escaped_the_gate() {
+        let event = |url: &str, blocked: bool| json!({"isBlocked": blocked, "intercepts": [], "request": {"url": url}});
+        assert!(escaped(&event("http://app.test/api", false)));
+        assert!(escaped(&event("wss://app.test/live", false)));
+        assert!(!escaped(&event("http://app.test/api", true)));
+        assert!(!escaped(&event("data:text/plain,hi", false)));
+        assert!(!escaped(&event("blob:http://app.test/1", false)));
     }
 
     #[test]
