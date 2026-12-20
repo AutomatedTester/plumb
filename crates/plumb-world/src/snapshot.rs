@@ -15,10 +15,19 @@
 //!   when it is captured. A frame from another site has storage
 //!   partitioned under the page's site, which `SnapshotOrigin` cannot name,
 //!   so it is not kept.
-//! - IndexedDB keys and values go through JSON: numbers, strings, booleans,
-//!   null, arrays and plain objects survive; a `Date`, `Blob` or `Map` does
-//!   not.
-//! - Every tab's session storage comes back in the one tab restored into.
+//! - IndexedDB keys and values must be what JSON holds exactly: null,
+//!   booleans, finite numbers, strings, arrays and plain objects. A
+//!   `Date`, `Blob` or `Map` is refused rather than changed.
+//! - Session storage is read from the first top-level tab at each origin,
+//!   and comes back in the one tab restored into.
+//! - Cookie expiry times are wall-clock times, so a cookie that has
+//!   expired by the time its snapshot is restored is gone.
+//! - Each restore page stays in the tab's session history.
+//!
+//! Capture and restore run in a script sandbox, so an app that replaces
+//! built-ins (`JSON`, `Storage.prototype`) cannot change them. A key or
+//! value that JSON cannot hold exactly is a tool error naming where it is,
+//! and so is a record the browser refuses on restore.
 
 use std::collections::BTreeMap;
 
@@ -131,62 +140,21 @@ pub async fn restore(
             "network.addIntercept",
             json!({"phases": ["beforeRequestSent"], "urlPatterns": patterns, "contexts": [context]}),
         )
-        .await?;
-
-    let mut result = Ok(());
-    for o in &state.origins {
-        let url = format!("{}{RESTORE_PATH}", o.origin);
-        let navigate = bidi.command(
-            "browsingContext.navigate",
-            json!({"context": context, "url": url, "wait": "complete"}),
-        );
-        let answer = async {
-            while let Some(event) = blocked.recv().await {
-                let request = &event.params["request"];
-                if event.params["context"] != context || request["url"] != url.as_str() {
-                    continue;
-                }
-                return bidi
-                    .command(
-                        "network.provideResponse",
-                        json!({
-                            "request": request["request"],
-                            "statusCode": 200,
-                            "reasonPhrase": "OK",
-                            "headers": [{"name": "content-type", "value": {"type": "string", "value": "text/html"}}],
-                            "body": {"type": "string", "value": RESTORE_PAGE},
-                        }),
-                    )
-                    .await
-                    .map(drop)
-                    .map_err(ToolError::from);
-            }
-            Err(internal("the browser connection closed"))
-        };
-        let (loaded, answered) = tokio::join!(navigate, answer);
-        result = answered
-            .and(loaded.map(drop).map_err(ToolError::from))
-            .map_err(|e| internal(format!("cannot open the restore page at {}: {e}", o.origin)));
-        if result.is_err() {
-            break;
-        }
-        let storage = serde_json::to_value(o).map_err(|e| internal(e.to_string()))?;
-        if let Err(e) = call(bidi, context, WRITE_STORAGE, storage).await {
-            result = Err(internal(format!(
-                "cannot restore storage at {}: {e}",
-                o.origin
-            )));
-            break;
-        }
-    }
+        .await;
+    let result = match &intercept {
+        Ok(_) => write_origins(bidi, context, state, &mut blocked).await,
+        Err(e) => Err(internal(format!("cannot intercept the restore pages: {e}"))),
+    };
 
     // Leave nothing of the restore behind, even after a failure.
-    let _ = bidi
-        .command(
-            "network.removeIntercept",
-            json!({"intercept": intercept["intercept"]}),
-        )
-        .await;
+    if let Ok(intercept) = &intercept {
+        let _ = bidi
+            .command(
+                "network.removeIntercept",
+                json!({"intercept": intercept["intercept"]}),
+            )
+            .await;
+    }
     if let Some(id) = subscribed["subscription"].as_str() {
         let _ = bidi
             .command("session.unsubscribe", json!({"subscriptions": [id]}))
@@ -200,6 +168,75 @@ pub async fn restore(
     .await?;
     Ok(())
 }
+
+/// Loads each origin's restore page in `context`, answers it, and writes
+/// the origin's storage there.
+async fn write_origins(
+    bidi: &BidiClient,
+    context: &str,
+    state: &SnapshotState,
+    blocked: &mut tokio::sync::mpsc::UnboundedReceiver<BidiEvent>,
+) -> ToolResult<()> {
+    for o in &state.origins {
+        let url = format!("{}{RESTORE_PATH}", o.origin);
+        let failed = |e: &dyn std::fmt::Display| {
+            internal(format!("cannot open the restore page at {}: {e}", o.origin))
+        };
+        let navigate = bidi.command(
+            "browsingContext.navigate",
+            json!({"context": context, "url": url, "wait": "complete"}),
+        );
+        tokio::pin!(navigate);
+        // Answer the restore page, unless the navigation ends first (it
+        // failed before the request was sent).
+        let answered = tokio::select! {
+            loaded = &mut navigate => {
+                let e = loaded.err().map_or("it loaded without Plumb".to_string(), |e| e.to_string());
+                return Err(failed(&e));
+            }
+            request = restore_request(blocked, context) => request,
+        };
+        let request = answered.map_err(|e| failed(&e))?;
+        bidi.command(
+            "network.provideResponse",
+            json!({
+                "request": request,
+                "statusCode": 200,
+                "reasonPhrase": "OK",
+                "headers": [{"name": "content-type", "value": {"type": "string", "value": "text/html"}}],
+                "body": {"type": "string", "value": RESTORE_PAGE},
+            }),
+        )
+        .await
+        .map_err(|e| failed(&e))?;
+        navigate.await.map_err(|e| failed(&e))?;
+        let storage = serde_json::to_value(o).map_err(|e| internal(e.to_string()))?;
+        call(bidi, context, WRITE_STORAGE, storage)
+            .await
+            .map_err(|e| internal(format!("cannot restore storage at {}: {e}", o.origin)))?;
+    }
+    Ok(())
+}
+
+/// The id of the next blocked request for a restore page in `context`.
+/// The browser may write the URL differently from the snapshot (a default
+/// port, say), so it is matched by its path.
+async fn restore_request(
+    blocked: &mut tokio::sync::mpsc::UnboundedReceiver<BidiEvent>,
+    context: &str,
+) -> ToolResult<Value> {
+    while let Some(event) = blocked.recv().await {
+        let request = &event.params["request"];
+        let url = request["url"].as_str().unwrap_or_default();
+        if event.params["context"] == context && url.ends_with(RESTORE_PATH) {
+            return Ok(request["request"].clone());
+        }
+    }
+    Err(internal("the browser connection closed"))
+}
+
+/// The script sandbox snapshots run in.
+const SANDBOX: &str = "plumb-snapshot";
 
 const RESTORE_PAGE: &str = "<!doctype html><title>Plumb restores a snapshot</title>";
 
@@ -216,7 +253,9 @@ async fn call(bidi: &BidiClient, context: &str, function: &str, arg: Value) -> T
             json!({
                 "functionDeclaration": function,
                 "arguments": [{"type": "string", "value": arg.to_string()}],
-                "target": {"context": context},
+                // Plumb's own globals, not ones the app may have replaced;
+                // storage and IndexedDB are the page's own.
+                "target": {"context": context, "sandbox": SANDBOX},
                 "awaitPromise": true,
             }),
         )
@@ -322,6 +361,23 @@ const READ_STORAGE: &str = r#"async () => {
     req.onsuccess = () => ok(req.result);
     req.onerror = () => fail(req.error);
   });
+  // Only what JSON keeps exactly: anything else would come back changed.
+  const plain = (x, what) => {
+    if (x === null || typeof x === "string" || typeof x === "boolean") return;
+    if (typeof x === "number" && Number.isFinite(x)) return;
+    if (Array.isArray(x)) { x.forEach((y) => plain(y, what)); return; }
+    // A plain object from any realm: the sandbox's Object.prototype is
+    // not the page's.
+    const proto = typeof x === "object" ? Object.getPrototypeOf(x) : undefined;
+    if (proto === null || (proto && Object.getPrototypeOf(proto) === null)) {
+      for (const y of Object.values(x)) {
+        if (y !== undefined) plain(y, what);
+      }
+      return;
+    }
+    const kind = x === undefined ? "undefined" : (x?.constructor?.name ?? typeof x);
+    throw new Error(`${what} is a ${kind}, which a snapshot cannot keep`);
+  };
   const names = (await indexedDB.databases()).map((d) => d.name).sort();
   const indexed_db = [];
   for (const name of names) {
@@ -344,7 +400,12 @@ const READ_STORAGE: &str = r#"async () => {
             const ix = s.index(n);
             return { name: n, key_path: ix.keyPath ?? null, unique: ix.unique, multi_entry: ix.multiEntry };
           }),
-          records: k.map((key, i) => ({ key, value: v[i] })),
+          records: k.map((key, i) => {
+            const where = `IndexedDB database ${name}, store ${s.name}, key ${String(key)}`;
+            plain(key, `the key in ${where}`);
+            plain(v[i], `the value in ${where}`);
+            return { key, value: v[i] };
+          }),
         });
       }
     }
@@ -368,7 +429,7 @@ const WRITE_STORAGE: &str = r#"async (text) => {
   for (const d of o.indexed_db) {
     await new Promise((ok, fail) => {
       const open = indexedDB.open(d.name, d.version);
-      open.onupgradeneeded = () => {
+      open.onupgradeneeded = () => { try {
         const db = open.result;
         for (const s of d.stores) {
           const options = { autoIncrement: s.auto_increment };
@@ -378,10 +439,10 @@ const WRITE_STORAGE: &str = r#"async (text) => {
             store.createIndex(ix.name, ix.key_path, { unique: ix.unique, multiEntry: ix.multi_entry });
           }
         }
-      };
+      } catch (e) { open.transaction.abort(); fail(e); } };
       open.onerror = () => fail(open.error);
-      open.onsuccess = () => {
-        const db = open.result;
+      open.onblocked = () => fail(new Error(`database ${d.name} is open elsewhere`));
+      open.onsuccess = () => { const db = open.result; try {
         if (!d.stores.length) { db.close(); ok(); return; }
         const tx = db.transaction(d.stores.map((s) => s.name), "readwrite");
         for (const s of d.stores) {
@@ -391,8 +452,8 @@ const WRITE_STORAGE: &str = r#"async (text) => {
           }
         }
         tx.oncomplete = () => { db.close(); ok(); };
-        tx.onerror = () => fail(tx.error);
-      };
+        tx.onabort = () => { db.close(); fail(tx.error ?? new Error(`writing ${d.name} was aborted`)); };
+      } catch (e) { db.close(); fail(e); } };
     });
   }
   return "null";
