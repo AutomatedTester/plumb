@@ -28,6 +28,9 @@ export type IdleMessage =
 /** The busy reason the daemon waits on after an input. */
 export const INPUT = "input";
 
+/** The busy reason a fresh page starts with, until its load event. */
+export const LOAD = "load";
+
 /**
  * Timers further out than this are background work (a session timeout, a
  * poll), not something a user waits for, and do not keep the page busy.
@@ -82,6 +85,17 @@ export class IdleTracker {
     this.#send({ type: "busy", reasons: [INPUT] });
     this.#last = JSON.stringify([INPUT]);
     this.#schedule();
+  }
+
+  /**
+   * Marks the page as loading, reported at once: the daemon tells a new
+   * page's signals from the last page's by this mark. Call the returned
+   * function on the load event.
+   */
+  loading(): () => void {
+    this.#send({ type: "busy", reasons: [LOAD] });
+    this.#last = JSON.stringify([LOAD]);
+    return this.begin(LOAD);
   }
 
   /** App-declared work. Periodic work is ignored. */
@@ -163,7 +177,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   const raf = win.requestAnimationFrame.bind(win);
 
   if (win.document?.readyState !== undefined && win.document.readyState !== "complete") {
-    const end = tracker.begin("load");
+    const end = tracker.loading();
     win.addEventListener("load", end, { once: true });
   }
 
