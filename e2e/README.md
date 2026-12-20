@@ -4,7 +4,7 @@ Plumb climbs its own adoption ladder on its live view:
 
 | Rung | Here | What it is |
 | --- | --- | --- |
-| 1: Record | `rung1/` | A stock WebdriverIO suite in BiDi mode: CSS selectors and WebdriverIO's own waits, no Plumb code. W8 points it at Plumb's BiDi endpoint (`PLUMB_BIDI_ENDPOINT`) so Plumb records it. No probe, so its runs are declared nondeterministic, and the no-sleep lint does not apply. |
+| 1: Record | `rung1/` | A stock WebdriverIO suite in BiDi mode: CSS selectors and WebdriverIO's own waits, no Plumb code. W8 points it at Plumb's WebDriver endpoint (`PLUMB_WEBDRIVER_URL=http://host:port`; the BiDi WebSocket comes from the session) so Plumb records it. No probe, so its runs are declared nondeterministic, and the no-sleep lint does not apply. |
 | 2: Probe | `suite/` | The same behaviour through `@plumb/client`, by role and name only, with no sleeps, waits, retries or polling. |
 | 5: Impact graph | W6 | Change-aware reruns of both. |
 
@@ -25,7 +25,7 @@ src/outcome.ts     tells tool errors apart from the app's failures
 ```sh
 npm test -w e2e                              # lint, unit tests, suite (simulated and mock)
 npm run e2e -w e2e                           # the suite only, simulated
-CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chromium
+CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chromium (npm test needs Chrome too)
 PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own

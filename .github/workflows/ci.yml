@@ -53,6 +53,8 @@ jobs:
     name: TypeScript (typecheck, build, test)
     needs: rust
     runs-on: ubuntu-latest
+    # The rung 1 suite drives a real browser; never let a stuck one hang CI.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -68,6 +70,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - name: Test (including the TS client against the Rust mock server)
-        run: npm test
+        # The runner's own chromedriver matches its Chrome, so rung 1 needs no
+        # download.
+        run: CHROMEDRIVER_PATH="$CHROMEWEBDRIVER/chromedriver" npm test
         env:
           PLUMB_BIN: ${{ github.workspace }}/bin/plumb

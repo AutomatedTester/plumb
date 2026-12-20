@@ -22,8 +22,8 @@ async function textOf(selector: string, expected: string): Promise<void> {
 test("the live view lists every recorded run", async () => {
   const b = browser();
   await b.url(url());
-  await textOf("h1", "Plumb live view");
   await b.$(runButton("search-running")).waitForExist();
+  assert.equal(await b.$("h1").getText(), "Plumb live view");
   const runs = await b.$$('nav[aria-label="Runs"] button').map((el) => el.getText());
   assert.deepEqual(runs, ["checkout-pass", "checkout-fail", "login-tool-error", "search-running"]);
 });
@@ -51,15 +51,23 @@ test("the tree at an event shows the dialog that event opened", async () => {
   const nodes = await b.$$('ul[aria-label="Semantic tree"] .node').map((el) => el.getText());
   assert.ok(nodes.includes('dialog "Payment"'), nodes.join(", "));
   assert.ok(nodes.includes('button "Pay"'), nodes.join(", "));
+
+  // One event earlier, before the tree diff that added it, there is no dialog.
+  await b.$(eventButton(6)).click();
+  await textOf("#event-heading", "Event 6");
+  const before = await b.$$('ul[aria-label="Semantic tree"] .node').map((el) => el.getText());
+  assert.ok(!before.includes('dialog "Payment"'), before.join(", "));
 });
 
 test("an event shows the frame recorded at or before it", async () => {
   const b = browser();
   await b.url(url("#run=checkout-pass&event=7"));
   await textOf("#event-heading", "Event 7");
-  const frame = b.$("img.frame");
+  const frame = await b.$("img.frame");
   assert.equal(await frame.getAttribute("alt"), "Frame from event 4");
-  assert.ok(await frame.isDisplayed());
+  // The image actually loaded from the blob store, not a broken-image box.
+  await b.waitUntil(() => b.execute((img) => (img as HTMLImageElement).complete, frame), { timeoutMsg: "frame never finished loading" });
+  assert.ok(await b.execute((img) => (img as HTMLImageElement).naturalWidth > 0, frame), "frame image failed to load");
 });
 
 test("hiding a stream removes its events from the list", async () => {
