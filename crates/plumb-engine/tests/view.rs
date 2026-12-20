@@ -206,3 +206,120 @@ async fn without_a_built_live_view_the_page_says_how_to_build_it() {
     assert_eq!(status, 503);
     assert!(String::from_utf8_lossy(&body).contains("npm run build -w liveview"));
 }
+
+#[tokio::test]
+async fn a_line_still_being_written_is_left_out_until_it_is_whole() {
+    // The live view parses every line it is given.
+    let s = served().await;
+    record(&s.store, "r-torn", "2026-12-20T10:00:00Z", RunOutcome::Pass);
+    let log = s.store.root().join("runs/r-torn/events.jsonl");
+    let mut text = std::fs::read_to_string(&log).unwrap();
+    text.push_str(r#"{"seq":1,"t":5,"str"#);
+    std::fs::write(&log, text).unwrap();
+    let (_, _, body) = get(&s, "/timelines/r-torn/events.jsonl").await;
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.ends_with('\n'), "{body:?}");
+    for line in body.lines() {
+        serde_json::from_str::<Value>(line).unwrap();
+    }
+}
+
+async fn send(addr: std::net::SocketAddr, request: String) -> String {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tcp.read_to_end(&mut reply).await.unwrap();
+    String::from_utf8(reply).unwrap()
+}
+
+#[tokio::test]
+async fn head_answers_with_headers_only_and_writes_are_refused() {
+    let s = served().await;
+    let head = send(
+        s.addr,
+        format!("HEAD /app.js HTTP/1.1\r\nHost: {}\r\n\r\n", s.addr),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.to_lowercase().contains("content-length: 18"), "{head}");
+    assert!(head.ends_with("\r\n\r\n"), "a body was sent: {head:?}");
+    let post = send(
+        s.addr,
+        format!(
+            "POST / HTTP/1.1\r\nHost: {}\r\ncontent-length: 0\r\n\r\n",
+            s.addr
+        ),
+    )
+    .await;
+    assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+    assert!(post.to_lowercase().contains("allow: get, head"), "{post}");
+}
+
+#[tokio::test]
+async fn the_host_must_be_a_header_not_something_in_the_body() {
+    let s = served().await;
+    let mut tcp = TcpStream::connect(s.addr).await.unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\nX-Other: 1\r\n\r\nHost: localhost:{}\r\n\r\n",
+        s.addr.port()
+    );
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tcp.read_to_end(&mut reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 421"));
+}
+
+#[tokio::test]
+async fn an_encoded_slash_does_not_reach_another_directory() {
+    let s = served().await;
+    record(&s.store, "r-a", "2026-12-20T10:00:00Z", RunOutcome::Pass);
+    let (status, _, _) = get(&s, "/timelines/r-a%2F..%2Fr-a/run.json").await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn listing_runs_writes_nothing() {
+    // A read-only view of a repo that has never run Plumb creates nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let timelines = dir.path().join("none");
+    tokio::spawn(view::serve(
+        listener,
+        timelines.clone(),
+        dir.path().join("a"),
+    ));
+    let s = Served {
+        addr,
+        store: Store::open(dir.path().join("other")).unwrap(),
+        _dir: dir,
+    };
+    let (status, _, body) = get(&s, "/timelines/index.json").await;
+    assert_eq!(status, 200);
+    assert_eq!(json_of(&body), json!({"runs": []}));
+    assert!(!timelines.exists());
+}
+
+#[tokio::test]
+async fn a_client_that_never_finishes_its_request_is_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let patience = std::time::Duration::from_millis(200);
+    tokio::spawn(view::serve_with_patience(
+        listener,
+        dir.path().join("t"),
+        dir.path().join("a"),
+        patience,
+    ));
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"GET / HTTP/1.1\r\nHost: ").await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tcp.read_to_end(&mut reply),
+    )
+    .await
+    .expect("the server still holds the connection")
+    .ok();
+}

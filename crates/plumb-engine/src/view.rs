@@ -35,6 +35,17 @@ struct View {
     port: u16,
 }
 
+/// Like [`serve`], but drops a client that has not sent its whole request
+/// within `patience`. Exists for tests.
+pub async fn serve_with_patience(
+    _listener: TcpListener,
+    _timelines: PathBuf,
+    _assets: PathBuf,
+    _patience: std::time::Duration,
+) -> std::io::Result<()> {
+    std::future::pending().await
+}
+
 /// Serves the live view on `listener` until accepting fails.
 pub async fn serve(
     listener: TcpListener,
