@@ -40,10 +40,30 @@ async fn http(
     path: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
+    http_with(addr, method, path, body, &[]).await
+}
+
+/// Like [`http`], with extra headers; a `host` header replaces the default.
+async fn http_with(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (u16, Value) {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
     let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let host = headers
+        .iter()
+        .find(|(name, _)| *name == "host")
+        .map_or_else(|| addr.to_string(), |(_, value)| (*value).to_owned());
+    let extra: String = headers
+        .iter()
+        .filter(|(name, _)| *name != "host")
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nhost: {host}\r\n{extra}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     tcp.write_all(request.as_bytes()).await.unwrap();
@@ -172,4 +192,83 @@ async fn an_unknown_session_is_an_invalid_session_id_error() {
     .await;
     assert_eq!(status, 404);
     assert_eq!(body["value"]["error"], "invalid session id", "{body}");
+}
+
+#[tokio::test]
+async fn a_web_page_cannot_start_a_session() {
+    let Some((endpoint, timeline)) = endpoint().await else {
+        return;
+    };
+    let new = json!({"capabilities": {"alwaysMatch": {"browserName": "chrome"}}});
+    let (status, body) = within(http_with(
+        endpoint.local_addr(),
+        "POST",
+        "/session",
+        Some(new.clone()),
+        &[("origin", "http://evil.example")],
+    ))
+    .await;
+    assert_eq!(status, 403, "{body}");
+    // A DNS rebinding page reaches Plumb under its own host name.
+    let (status, body) = within(http_with(
+        endpoint.local_addr(),
+        "POST",
+        "/session",
+        Some(new),
+        &[("host", "evil.example:4444")],
+    ))
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(timeline.events().is_empty());
+}
+
+#[tokio::test]
+async fn a_path_that_is_not_webdriver_is_an_unknown_command() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let (status, body) = within(http(endpoint.local_addr(), "GET", "/nothing/here", None)).await;
+    assert_eq!(status, 404);
+    assert_eq!(body["value"]["error"], "unknown command", "{body}");
+}
+
+#[tokio::test]
+async fn a_bidi_socket_for_an_unknown_session_is_refused_before_upgrading() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let url = format!("ws://{}/session/nope", endpoint.local_addr());
+    let err = within(tokio_tungstenite::connect_async(url))
+        .await
+        .unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), 404)
+        }
+        other => panic!("expected an HTTP 404, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn web_socket_url_in_first_match_still_makes_a_session() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let addr = endpoint.local_addr();
+    let (status, body) = within(http(
+        addr,
+        "POST",
+        "/session",
+        Some(json!({"capabilities": {"firstMatch": [{"webSocketUrl": true}]}})),
+    ))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ws = body["value"]["capabilities"]["webSocketUrl"]
+        .as_str()
+        .unwrap();
+    assert!(ws.starts_with(&format!("ws://{addr}/session/")), "{ws}");
+    let id = body["value"]["sessionId"].as_str().unwrap();
+    let (status, _) = within(http(addr, "DELETE", &format!("/session/{id}"), None)).await;
+    assert_eq!(status, 200);
+    within(endpoint.next_finished()).await.unwrap();
 }

@@ -527,7 +527,8 @@ mod tests {
         );
         assert_eq!(
             caps["firstMatch"][0]["goog:chromeOptions"],
-            json!({"binary": "/mine", "args": ["--headless=new", "--no-sandbox"]})
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]}),
+            "Plumb's configured Chrome wins over a client's binary"
         );
         assert_eq!(
             caps["firstMatch"][1]["goog:chromeOptions"],
