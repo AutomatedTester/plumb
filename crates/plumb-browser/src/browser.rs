@@ -372,23 +372,101 @@ impl BrowserGuard {
         guard
     }
 
+    /// A guard that stops nothing.
+    pub(crate) fn none() -> Self {
+        Self { pid: None }
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.pid = None;
     }
+
+    /// Stops the browser now, if this guard would, and waits a while for
+    /// it to exit, so that its profile can be removed.
+    pub(crate) async fn stop(self) {
+        let pid = self.pid;
+        drop(self);
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || wait_until_gone(pid)).await;
+        }
+    }
+}
+
+/// How long a browser asked to stop may take to exit before it is killed,
+/// and then how long it may take to die.
+const BROWSER_EXIT: Duration = Duration::from_secs(5);
+
+/// Waits for a browser that was asked to stop to exit. One that is still
+/// running after [`BROWSER_EXIT`] (Chrome can take its time over a
+/// graceful exit on a busy machine) is killed outright, and waited for as
+/// long again. Blocking.
+fn wait_until_gone(pid: u32) {
+    if wait_for_exit(pid, BROWSER_EXIT) {
+        return;
+    }
+    signal(pid, "KILL");
+    wait_for_exit(pid, BROWSER_EXIT);
+}
+
+/// Whether the process exited within `limit`. Blocking.
+fn wait_for_exit(pid: u32, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while is_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Sends a signal to a browser Plumb drove, and to nothing else: a pid
+/// that no longer names one (it exited and was reused) is left alone.
+fn signal(pid: u32, name: &str) {
+    if !looks_like_a_driven_browser(pid) {
+        return;
+    }
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether a process is still running (a zombie has exited).
+#[cfg(target_os = "linux")]
+fn is_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            !state.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a process is still running: `kill -0` succeeds. Orphans are
+/// reaped by launchd, so a zombie does not linger.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn is_alive(_pid: u32) -> bool {
+    false
 }
 
 impl Drop for BrowserGuard {
     fn drop(&mut self) {
-        let Some(pid) = self.pid else { return };
-        if !looks_like_a_driven_browser(pid) {
-            return;
+        if let Some(pid) = self.pid {
+            signal(pid, "TERM");
         }
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -494,6 +572,12 @@ impl Browser {
         &self.context
     }
 
+    /// The directory holding the browser's profile, removed once the
+    /// browser has stopped.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.server.profile.as_ref().map(tempfile::TempDir::path)
+    }
+
     /// Ends the BiDi session and closes the browser, then stops its driver.
     pub async fn close(mut self) -> ToolResult<()> {
         let ended = match self.kind {
@@ -506,6 +590,10 @@ impl Browser {
             self.browser.disarm();
             self.server.stop_after_close().await;
         } else {
+            // Stop the browser and let it exit before its profile goes.
+            std::mem::replace(&mut self.browser, BrowserGuard::none())
+                .stop()
+                .await;
             self.server.stop().await;
         }
         ended.map(drop).map_err(Into::into)
@@ -632,6 +720,46 @@ impl Drop for Tab {
     }
 }
 
+impl Drop for Browser {
+    /// A browser dropped without [`Browser::close`] is stopped by its guard
+    /// and server as they drop, but it exits a moment later, and its
+    /// profile can only be removed once it has. A thread waits for that
+    /// (killing a browser that is slow to go, see [`wait_until_gone`]);
+    /// if this process exits first, the profile stays behind.
+    fn drop(&mut self) {
+        let Some(profile) = self.server.profile.take() else {
+            return;
+        };
+        let Some(pid) = self.browser.pid.or_else(|| self.server.process.id()) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            wait_until_gone(pid);
+            remove_profile(profile);
+        });
+    }
+}
+
+/// Removes a browser's profile directory. Blocking. The browser's helper
+/// processes (renderers, the GPU process) can outlive it for a moment and
+/// still write there, so a removal that fails is tried again, for at most
+/// [`BROWSER_EXIT`].
+pub(crate) fn remove_profile(profile: tempfile::TempDir) {
+    let path = profile.keep();
+    let deadline = std::time::Instant::now() + BROWSER_EXIT;
+    loop {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if std::time::Instant::now() >= deadline => {
+                eprintln!("plumb: could not remove {}: {e}", path.display());
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 /// The user context every browser starts with, which the browser's own
 /// session drives.
 const DEFAULT_USER_CONTEXT: &str = "default";
@@ -662,7 +790,8 @@ pub(crate) struct BidiServer {
     pub(crate) url: String,
     kind: BrowserKind,
     process: Child,
-    /// Firefox's throwaway profile, removed once Firefox has stopped.
+    /// Firefox's throwaway profile, or the temp directory chromedriver
+    /// makes Chrome's in, removed once the browser has stopped.
     profile: Option<tempfile::TempDir>,
 }
 
@@ -671,7 +800,9 @@ impl BidiServer {
     /// Firefox running, so this is what closes it.
     pub(crate) async fn stop(&mut self) {
         let _ = self.process.kill().await;
-        drop(self.profile.take());
+        if let Some(profile) = self.profile.take() {
+            let _ = tokio::task::spawn_blocking(move || remove_profile(profile)).await;
+        }
     }
 
     /// Like [`BidiServer::stop`], but first gives a Firefox that was told
@@ -689,12 +820,12 @@ impl BidiServer {
 pub(crate) async fn start_bidi_server(options: &LaunchOptions) -> ToolResult<BidiServer> {
     match options.browser {
         BrowserKind::Chrome => {
-            let (process, port) = start_driver(options).await?;
+            let driver = start_driver(options).await?;
             Ok(BidiServer {
-                url: format!("ws://127.0.0.1:{port}/session"),
+                url: format!("ws://127.0.0.1:{}/session", driver.port),
                 kind: BrowserKind::Chrome,
-                process,
-                profile: None,
+                process: driver.process,
+                profile: Some(driver.scratch),
             })
         }
         BrowserKind::Firefox => start_firefox(options).await,
@@ -778,17 +909,38 @@ async fn wait_for_line<T>(
     }
 }
 
+/// A running WebDriver server.
+pub(crate) struct Driver {
+    pub(crate) process: Child,
+    pub(crate) port: u16,
+    /// The driver's temp directory, where it makes the browser's profile.
+    /// A driver that is killed cannot remove the profile, so whoever stops
+    /// the driver removes this, once the browser has stopped too.
+    pub(crate) scratch: tempfile::TempDir,
+}
+
 /// Starts the WebDriver server (chromedriver or geckodriver) on a free
 /// local port and waits until it says it is listening. The port is picked
 /// by binding and releasing it, so another process can take it first; the
 /// driver then exits and we try again.
-pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<(Child, u16)> {
+pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<Driver> {
     let binary = options.driver()?;
     let name = options.browser.driver_name();
+    let scratch = tempfile::Builder::new()
+        .prefix("plumb-driver-")
+        .tempdir()
+        .map_err(|e| internal(format!("cannot make a temp directory for {name}: {e}")))?;
     let mut failures = Vec::new();
     for _ in 0..3 {
-        match timeout(SERVER_STARTUP, try_start_driver(options.browser, binary)).await {
-            Ok(Ok(started)) => return Ok(started),
+        let started = try_start_driver(options.browser, binary, scratch.path());
+        match timeout(SERVER_STARTUP, started).await {
+            Ok(Ok((process, port))) => {
+                return Ok(Driver {
+                    process,
+                    port,
+                    scratch,
+                })
+            }
             Ok(Err(e)) => failures.push(e.to_string()),
             Err(_) => {
                 return Err(internal(format!(
@@ -800,13 +952,22 @@ pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<(Child, 
     Err(internal(failures.join("\n")))
 }
 
-async fn try_start_driver(browser: BrowserKind, binary: &Path) -> ToolResult<(Child, u16)> {
+async fn try_start_driver(
+    browser: BrowserKind,
+    binary: &Path,
+    scratch: &Path,
+) -> ToolResult<(Child, u16)> {
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
         probe.local_addr().map_err(internal)?.port()
     };
     let mut command = Command::new(binary);
     command.arg(format!("--port={port}"));
+    // Both drivers make the browser's profile in the temp directory. On
+    // Linux, TMPDIR is where that is. Windows uses TMP and TEMP, and
+    // Chrome on macOS may not read TMPDIR, so there a killed driver can
+    // still leave a profile behind.
+    command.env("TMPDIR", scratch);
     if browser == BrowserKind::Firefox {
         // Firefox's BiDi server on a port it picks, so sessions can run
         // side by side (geckodriver's default is always 9222).

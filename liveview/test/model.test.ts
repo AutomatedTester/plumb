@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyDiff, frameAt, formatTime, parseEvents, summary, treeAt, type SemanticNode } from "../src/model.ts";
+import { applyDiff, clockAt, exchangesAt, frameAt, formatTime, parseEvents, summary, treeAt, type SemanticNode } from "../src/model.ts";
 import { fixture } from "./helpers.ts";
 
 const names = (node: SemanticNode): string[] => [`${node.role} ${node.name}`, ...node.children.flatMap(names)];
@@ -107,4 +107,59 @@ test("summary describes the phase 2 clock events", () => {
   );
   assert.equal(clock({ kind: "advance", from: 0, to: 30_000_000_000, reason: "duration", fired: 2 }), "advance 30000 ms, 2 timers fired");
   assert.equal(clock({ kind: "escaped", api: "Worker setTimeout" }), "escaped the clock: Worker setTimeout");
+});
+
+test("exchangesAt pairs each request's steps and says what answered it", () => {
+  const { events } = fixture("runs-gated");
+  const [index, run, refused, poll] = exchangesAt(events, events.length - 1);
+  assert.deepEqual(
+    { seq: index?.seq, status: index?.status, answeredBy: index?.answeredBy },
+    { seq: 2, status: 200, answeredBy: { kind: "tape", tape: "e2e/tapes/suite/runs.e2e/the-live-view-lists-every-recorded-run.json", entry: 0 } },
+  );
+  assert.deepEqual(run?.answeredBy, { kind: "fixture", name: "checkout-pass-run" });
+  assert.equal(refused?.phase, "refused");
+  assert.equal(refused?.seq, 6);
+  assert.equal(poll?.periodic, true);
+  assert.equal(poll?.phase, "response");
+});
+
+test("exchangesAt scrubs: a request answered later is pending, one not yet sent is absent", () => {
+  const { events } = fixture("runs-gated");
+  const at11 = exchangesAt(events, 11);
+  assert.equal(at11.length, 4);
+  assert.equal(at11[3]?.phase, "request");
+  assert.equal(exchangesAt(events, 9).length, 3);
+  assert.equal(exchangesAt(events, 1).length, 0);
+});
+
+test("exchangesAt reads phase 1 bodies, which have only a response step", () => {
+  const { events } = fixture("checkout-fail");
+  const pay = exchangesAt(events, 16).find((x) => x.url === "/api/pay");
+  assert.deepEqual({ seq: pay?.seq, status: pay?.status, duration: pay?.duration_ms, answeredBy: pay?.answeredBy }, { seq: 12, status: 502, duration: 31, answeredBy: undefined });
+});
+
+test("clockAt gives the virtual clock's wall time at an event", () => {
+  const { events } = fixture("runs-gated");
+  assert.deepEqual(clockAt(events, 8), { mode: "virtual", start: "2026-01-01T09:00:00Z", seed: 42, position: 0, wall: "2026-01-01T09:00:00.000Z", escaped: [] });
+  const later = clockAt(events, 13);
+  assert.equal(later?.wall, "2026-01-01T09:00:30.000Z");
+  assert.equal(later?.position, 30_000_000_000);
+  assert.deepEqual(later?.escaped, [{ seq: 11, api: "Worker setTimeout", detail: "a timer in a dedicated worker runs on real time" }]);
+});
+
+test("clockAt reports a wall-clock run, and nothing before a clock is recorded", () => {
+  const { events } = fixture("checkout-pass");
+  assert.deepEqual(clockAt(events, 3), { mode: "real", start: "2026-12-19T22:00:00Z", escaped: [] });
+  assert.equal(clockAt(events.slice(1).map((e, seq) => ({ ...e, seq })), 3), undefined);
+});
+
+test("summary describes each step of a request", () => {
+  const net = (body: Record<string, unknown>) => summary({ seq: 0, t: 0, stream: "network", run: "r", body: { request: "1", method: "GET", url: "/a", ...body } });
+  assert.equal(net({ phase: "request" }), "GET /a sent");
+  assert.equal(net({ phase: "response", status: 200, duration_ms: 4 }), "GET /a 200 (4 ms)");
+  assert.equal(net({ phase: "response", status: 200, duration_ms: 0, answered_by: { kind: "tape", tape: "e2e/tapes/t.json", entry: 3 } }), "GET /a 200 (0 ms) from tape e2e/tapes/t.json, entry 3");
+  assert.equal(net({ phase: "response", status: 204, duration_ms: 0, answered_by: { kind: "fixture", name: "empty" } }), "GET /a 204 (0 ms) from fixture empty");
+  assert.equal(net({ phase: "response", status: 200, duration_ms: 9, answered_by: { kind: "pass_through", host: "fonts.example" } }), "GET /a 200 (9 ms) from pass-through fonts.example");
+  assert.equal(net({ phase: "error", error: "net::ERR_ABORTED", duration_ms: 2 }), "GET /a failed: net::ERR_ABORTED");
+  assert.equal(net({ phase: "refused" }), "GET /a refused: no fixture, tape or pass-through answers it");
 });

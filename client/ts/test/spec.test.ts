@@ -9,7 +9,7 @@ import addFormatsModule from "ajv-formats";
 import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId, snapshotInputs } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
-import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
+import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
 
 const spec = join(import.meta.dirname, "../../../spec");
@@ -151,6 +151,16 @@ test("the network and clock body types describe schema-valid bodies", () => {
     { kind: "escaped", api: "Worker setTimeout" },
   ];
   for (const b of clock) assert.ok(validate("timeline", "ClockBody", b), JSON.stringify(b));
+  const restored: SnapshotRestoredBody = {
+    source: "plumb",
+    event: "snapshot.restored",
+    name: "two-runs-one-failed",
+    id: `sha256:${"ab".repeat(32)}`,
+    state: `sha256:${"cd".repeat(32)}`,
+    bytes: 1234,
+  };
+  assert.ok(validate("timeline", "SnapshotRestoredBody", restored));
+  assert.ok(validate("timeline", "Event", { seq: 1, t: 0, stream: "action", run: "r1", body: restored }));
 });
 
 test("clock requests and probe clock hooks are schema-valid", () => {

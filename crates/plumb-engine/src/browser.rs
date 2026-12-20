@@ -205,7 +205,12 @@ impl Browsers {
             })
     }
 
-    pub(crate) async fn start(&self, store: &Store, session: &Session) -> EngineResult<()> {
+    pub(crate) async fn start(
+        &self,
+        store: &Store,
+        session: &Session,
+        run: RunOptions,
+    ) -> EngineResult<()> {
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
                 "no browser: set PLUMB_CHROMEDRIVER to a chromedriver matching your Chrome \
@@ -217,13 +222,7 @@ impl Browsers {
         // since its caller never learns the run's id.
         let browser = Arc::new(Chromium::launch(options).await?);
         let writer = Arc::new(Tracked {
-            inner: Arc::new(store.create_run(
-                &session.run,
-                RunOptions {
-                    started_at: crate::now_rfc3339(),
-                    ..RunOptions::default()
-                },
-            )?),
+            inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
