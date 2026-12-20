@@ -44,6 +44,13 @@ test("the index lists at least three runs, each with a directory", () => {
   assert.deepEqual([...index.runs].sort(), dirs);
 });
 
+test("the fixtures include a run in a gated world on a virtual clock", () => {
+  const events = readFileSync(join(timelines, "runs-gated", "events.jsonl"), "utf8");
+  assert.match(events, /"kind":"start","mode":"virtual"/);
+  assert.match(events, /"answered_by":\{"kind":"tape"/);
+  assert.match(events, /"phase":"refused"/);
+});
+
 test("the fixtures cover every outcome a run can have", () => {
   const index = read(join(timelines, "index.json")) as Index;
   const outcomes = new Set(index.runs.map((id) => (read(join(timelines, id, "run.json")) as { outcome: string }).outcome));
@@ -56,9 +63,10 @@ for (const id of index.runs) {
     const run = read(join(timelines, id, "run.json")) as { id: string; nondeterminism: string[] };
     assert.ok(validRun(run), JSON.stringify(validRun.errors));
     assert.equal(run.id, id);
-    assert.ok(run.nondeterminism.includes("wall-clock"), "phase 1 runs declare the wall clock");
-
     const lines = readFileSync(join(timelines, id, "events.jsonl"), "utf8").split("\n").filter(Boolean);
+    if (lines.some((line) => line.includes('"kind":"start","mode":"real"'))) {
+      assert.ok(run.nondeterminism.includes("wall-clock"), "a run on the wall clock declares it");
+    }
     let lastT = 0;
     lines.forEach((line, seq) => {
       const event = JSON.parse(line) as { seq: number; t: number; run: string; stream: string; body: Record<string, unknown> };

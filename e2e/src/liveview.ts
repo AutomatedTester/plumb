@@ -39,7 +39,24 @@ export class LiveView {
   divergenceFrame(baseline: string, name: string): Element { return this.divergence(baseline).img(name); }
 
   network(): Element { return this.session.app.table("Network log"); }
-  exchange(seq: number, method: string, url: string, status: number, ms: number): Element {
-    return this.network().row(`Event ${seq} ${method} ${url} ${status} ${ms} ms`);
+  networkHeading(seq: number): Element { return this.session.app.heading(`Network at event ${seq}`); }
+  /** One request in the network log; `answeredBy` is "the network" outside a gated world. */
+  exchange(seq: number, method: string, url: string, status: number, ms: number, answeredBy = "the network"): Element {
+    return this.network().row(`Event ${seq} ${method} ${url} ${status} ${ms} ms, answered by ${answeredBy}`);
+  }
+  /** A request still waiting for its answer at the chosen event. */
+  pending(seq: number, method: string, url: string, poll = false): Element {
+    return this.network().row(`Event ${seq} ${method} ${url} pending${poll ? ", a poll" : ""}`);
+  }
+  refusedRow(seq: number, method: string, url: string): Element { return this.network().row(`Event ${seq} ${method} ${url} refused`); }
+  refused(seq: number, method: string, url: string): Element {
+    return this.session.app.alert(`Refused at event ${seq}: ${method} ${url}: no fixture, tape or pass-through answers it`);
+  }
+
+  clock(): Element { return this.session.app.region("Clock"); }
+  /** A line of the clock panel, such as "Virtual clock from ..., seed 42". */
+  clockNote(text: string): Element { return this.clock().role("note", text); }
+  escaped(seq: number, api: string, detail?: string): Element {
+    return this.clock().list("Escaped the clock").role("listitem", `Event ${seq}: ${api}${detail === undefined ? "" : `, ${detail}`}`);
   }
 }

@@ -27,6 +27,7 @@ The live view shows `diverge.json` when it is there; a run without one
 | `checkout-fail` | fail | The same steps; the payment API answers 502 and the confirmation assertion fails |
 | `login-tool-error` | tool_error | The browser disconnects during a tap: neither a pass nor a fail |
 | `search-running` | running | A run still in progress |
+| `runs-gated` | fail | Phase 2: the live view in a gated world on a virtual clock. Requests answered by a tape and a fixture, one refused, a poll answered after the clock advances 30 s, a worker timer that escaped the clock |
 
 `checkout-pass` and `checkout-fail` share frames, so their blobs are stored once.
 `checkout-fail/diverge.json` records its first divergence from `checkout-pass`:
@@ -34,14 +35,15 @@ the payment answered 502 where the baseline's answered 200.
 
 ## Event bodies
 
-The timeline schema leaves `body` open. These fixtures use the shapes below,
-which the live view understands:
+The timeline schema defines the network and clock bodies and leaves the
+others open. These fixtures use the shapes below, which the live view
+understands:
 
 | Stream | Body |
 | --- | --- |
 | `action` | `{intent, locator?, url?, text?, expect?, node?, outcome, detail?}`; `intent` is a protocol intent, `open` or `assert` |
 | `tree` | `{version, root}` for a full snapshot (protocol `Node`), or `{diff}` (protocol `TreeDiff`) |
-| `network` | `{method, url, status, duration_ms}` |
+| `network` | `NetworkBody`: one step of one request (`phase` request, response, error or refused), paired by `request`, with `answered_by` in a gated world |
 | `log` | `{level, source, text}` |
-| `clock` | `{source}` |
+| `clock` | `ClockBody`: `start`, `advance` or `escaped` |
 | `frame` | `{blob, media_type}` |

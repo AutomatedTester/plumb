@@ -1,6 +1,21 @@
 // The live view as a pure function of its state. Every control has a role
 // and an accessible name, because Plumb tests this view by meaning.
-import { STREAMS, formatTime, frameAt, summary, treeAt, type DivergeResult, type FrameRef, type Run, type SemanticNode, type TimelineEvent } from "./model.ts";
+import {
+  STREAMS,
+  clockAt,
+  describeAnswer,
+  exchangesAt,
+  formatTime,
+  frameAt,
+  summary,
+  treeAt,
+  type DivergeResult,
+  type Exchange,
+  type FrameRef,
+  type Run,
+  type SemanticNode,
+  type TimelineEvent,
+} from "./model.ts";
 import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
 
 export const TITLE = "Plumb live view";
@@ -224,35 +239,78 @@ function eventDetail(events: TimelineEvent[], seq: number, blobUrl: (hash: strin
   );
 }
 
-function networkLog(events: TimelineEvent[]): VNode {
-  const exchanges = events.filter((e) => e.stream === "network");
+/** An exchange's cells: event, method, URL, status, duration, answered by. */
+function exchangeCells(x: Exchange): string[] {
+  const head = [`Event ${x.seq}`, x.method, x.url];
+  const poll = x.periodic ? " (poll)" : "";
+  switch (x.phase) {
+    case "request":
+      return [...head, "pending", "", poll.trim()];
+    case "refused":
+      return [...head, "refused", "", "nothing declared"];
+    case "error":
+      return [...head, "failed", x.duration_ms === undefined ? "" : `${x.duration_ms} ms`, `${x.error ?? "error"}${poll}`];
+    case "response":
+      return [...head, String(x.status), `${x.duration_ms ?? 0} ms`, `${x.answeredBy ? describeAnswer(x.answeredBy) : "the network"}${poll}`];
+  }
+}
+
+/** A row's accessible name. Chromium does not name rows from their cells,
+ * so each row says what it is in a sentence. */
+function exchangeLabel(x: Exchange): string {
+  const head = `Event ${x.seq} ${x.method} ${x.url}`;
+  const poll = x.periodic ? ", a poll" : "";
+  switch (x.phase) {
+    case "request":
+      return `${head} pending${poll}`;
+    case "refused":
+      return `${head} refused`;
+    case "error":
+      return `${head} failed: ${x.error ?? "error"}${poll}`;
+    case "response":
+      return `${head} ${x.status} ${x.duration_ms ?? 0} ms, answered by ${x.answeredBy ? describeAnswer(x.answeredBy) : "the network"}${poll}`;
+  }
+}
+
+const failed = (x: Exchange): boolean => x.phase === "refused" || x.phase === "error" || (x.status ?? 0) >= 400;
+
+/** The network as it stood at the selected event: one row per request. */
+function networkLog(events: TimelineEvent[], seq: number): VNode {
+  const exchanges = exchangesAt(events, seq);
   return h(
     "section",
     { "aria-labelledby": "network-heading", class: "network" },
-    h("h3", { id: "network-heading" }, "Network"),
+    h("h3", { id: "network-heading" }, `Network at event ${seq}`),
+    exchanges
+      .filter((x) => x.phase === "refused")
+      .map((x) => {
+        const text = `Refused at event ${x.seq}: ${x.method} ${x.url}: no fixture, tape or pass-through answers it`;
+        return h("p", { role: "alert", "aria-label": text, class: "refused" }, text);
+      }),
     exchanges.length === 0
-      ? note("No network exchanges recorded.")
+      ? note(`No network exchanges by event ${seq}.`)
       : h(
           "table",
           { "aria-label": "Network log" },
           h(
             "thead",
             {},
-            h("tr", {}, h("th", {}, "Event"), h("th", {}, "Method"), h("th", {}, "URL"), h("th", {}, "Status"), h("th", {}, "Duration")),
+            h(
+              "tr",
+              {},
+              ["Event", "Method", "URL", "Status", "Duration", "Answered by"].map((th) => h("th", {}, th)),
+            ),
           ),
           h(
             "tbody",
             {},
-            exchanges.map((e) => {
-              const status = Number(e.body["status"]);
-              const cells = [`Event ${e.seq}`, String(e.body["method"]), String(e.body["url"]), String(status), `${String(e.body["duration_ms"])} ms`];
-              // Chromium does not name rows from their cells, so each row is labelled.
-              return h(
+            exchanges.map((x) =>
+              h(
                 "tr",
-                { class: status >= 400 ? "failed" : undefined, "aria-label": cells.join(" ") },
-                cells.map((cell) => h("td", {}, cell)),
-              );
-            }),
+                { "data-key": `request:${x.request}`, class: failed(x) ? "failed" : undefined, "aria-label": exchangeLabel(x) },
+                exchangeCells(x).map((cell) => h("td", {}, cell)),
+              ),
+            ),
           ),
         ),
   );
@@ -312,6 +370,37 @@ function divergenceView(divergence: Divergence, blobUrl: (hash: string) => strin
   return h("section", { "aria-labelledby": "divergence-heading", class: "divergence" }, h("h3", { id: "divergence-heading" }, heading), body);
 }
 
+/** The run clock at the selected event. */
+function clockPanel(events: TimelineEvent[], seq: number): VNode {
+  const clock = clockAt(events, seq);
+  let body: ChildArg[];
+  if (!clock) {
+    body = [note(`No clock recorded by event ${seq}.`)];
+  } else if (clock.mode === "real") {
+    body = [note(`Wall clock from ${clock.start}: this run's time was not controlled.`)];
+  } else {
+    body = [
+      note(`Virtual clock from ${clock.start}${clock.seed === undefined ? "" : `, seed ${clock.seed}`}`),
+      note(`At event ${seq}: ${clock.wall}, ${(clock.position ?? 0) / 1_000_000} ms after the start`),
+    ];
+  }
+  if (clock) {
+    body.push(
+      clock.escaped.length === 0
+        ? note(`Nothing has escaped the clock by event ${seq}.`)
+        : h(
+            "ul",
+            { "aria-label": "Escaped the clock", class: "escaped" },
+            clock.escaped.map((e) => {
+              const text = `Event ${e.seq}: ${e.api}${e.detail === undefined ? "" : `, ${e.detail}`}`;
+              return h("li", { "aria-label": text }, text);
+            }),
+          ),
+    );
+  }
+  return h("section", { "aria-labelledby": "clock-heading", class: "clock" }, h("h3", { id: "clock-heading" }, "Clock"), body);
+}
+
 export function render(state: State, blobUrl: (hash: string) => string): VNode {
   const current = state.current;
   return h(
@@ -332,8 +421,9 @@ export function render(state: State, blobUrl: (hash: string) => string): VNode {
               current.divergence ? divergenceView(current.divergence, blobUrl) : null,
               streamFilter(state),
               eventTable(state, current.events),
-              state.seq === undefined ? note("This run has no events yet.") : eventDetail(current.events, state.seq, blobUrl),
-              networkLog(current.events),
+              ...(state.seq === undefined
+                ? [note("This run has no events yet.")]
+                : [eventDetail(current.events, state.seq, blobUrl), clockPanel(current.events, state.seq), networkLog(current.events, state.seq)]),
             ]
           : note("Choose a run to see its timeline."),
       ),
