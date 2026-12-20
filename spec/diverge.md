@@ -27,20 +27,23 @@ after leaving out the fields that differ between any two runs:
 - on the network stream: `request` (the browser's id), `duration_ms` and
   `from_cache`.
 - on the network stream, each run's own app origin in `url`: the origin
-  of the run's first request (the page its first `app.open` loaded) reads
-  as `{app}`, as tapes store it, so runs that serve the app on different
-  ports compare. Only a whole origin is replaced.
+  of the run's first `http` or `https` request (the page its first
+  `app.open` loaded), without userinfo and in lowercase, reads as `{app}`,
+  as tapes store it, so runs that serve the app on different ports
+  compare. Only a whole origin is replaced.
 - on the clock stream, a `start` event's `wall` when its `mode` is `real`:
   a real clock starts at whatever the time was. A virtual clock's start is
   pinned, so it is compared in full.
 
 When both runs are on a virtual clock (their `clock` `start` event has
-`mode` `virtual`), network events that follow one another with the same `t`
-and the same `cause` are concurrent: their order is the browser's, not the
-app's. Each such run of events is one group, compared as a whole without
-regard to order, so two groups match when every event in one matches its
-own event in the other. A real clock gives no two events the same `t` on
-purpose, so there every event stands alone.
+`mode` `virtual`), events that follow one another with the same `t` and
+the same `cause` (no `cause` counts as the same) form a block. The block's
+network events are concurrent: their order is the browser's, not the
+app's. They are one group, even with other events between them, compared
+as a whole without regard to order, so two groups match when every event
+in one matches its own event in the other. The group comes first, then the
+block's other events in `seq` order. A real clock gives no two events the
+same `t` on purpose, so there every event stands alone.
 
 Blob hashes (`response_body`, `request_body`, a `BlobRef`) compare as
 values, so a changed body is a changed event. The first event that does not
@@ -49,7 +52,8 @@ baseline does, and `extra` when only the run does. In a group that does not
 match, it is the first event in `seq` order left without a match in its
 own run, paired with the baseline's first unmatched event when both runs
 have one. `aligned` counts the events matched before it, including those
-matched in its group.
+matched in its group. When the run without an event is inside a group,
+its frames are those around the end of its group.
 
 ## The reply
 
