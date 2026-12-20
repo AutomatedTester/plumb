@@ -247,7 +247,8 @@ fn the_probe_channel_and_global_match_the_schema() {
         serde_json::json!([
             plumb_protocol::protocol::BUSY_LOAD,
             plumb_protocol::protocol::BUSY_INPUT,
-            plumb_protocol::protocol::BUSY_TIMER
+            plumb_protocol::protocol::BUSY_TIMER,
+            plumb_protocol::protocol::BUSY_CLOCK
         ])
     );
 }

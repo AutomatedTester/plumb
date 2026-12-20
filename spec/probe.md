@@ -74,7 +74,7 @@ globalThis.__plumbProbe = {
 ## Busy reasons
 
 A `busy` message lists why the page is not settled. Most reasons are free
-text for people to read, such as `fetch GET /api/cart`. Two have a fixed
+text for people to read, such as `fetch GET /api/cart`. Four have a fixed
 meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
 - `load`: the probe is fresh and its page has not fired `load`. The first
@@ -92,6 +92,12 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   `clock.advance` runs what fell due; under a real clock it covers a timer
   the event loop has not reached yet. Idle's last condition is that no
   timer is due.
+- `clock`: the virtual clock has just moved. Each `clock.advance` produces
+  exactly one `busy` whose only reason is `clock`, sent at once, before
+  anything that fell due runs, and whether or not anything did. The
+  daemon settles on the idle after it, as it does after an input's mark.
+  No other signal uses this reason, so a timer that falls due on its own
+  (`timer`) cannot be taken for the clock's move.
 
 ## The clock probe
 
