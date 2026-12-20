@@ -8,7 +8,11 @@
     "build": "true",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "node src/lint.ts suite src/liveview.ts src/harness.ts",
-    "test": "node src/lint.ts suite src/liveview.ts src/harness.ts && node --test \"test/**/*.test.ts\" \"suite/**/*.e2e.ts\" && PLUMB_E2E_DAEMON=mock node --test \"suite/**/*.e2e.ts\"",
-    "e2e": "node --test \"suite/**/*.e2e.ts\""
+    "test": "node src/lint.ts suite src/liveview.ts src/harness.ts && node --test \"test/**/*.test.ts\" \"suite/**/*.e2e.ts\" && PLUMB_E2E_DAEMON=mock node --test \"suite/**/*.e2e.ts\" && npm run rung1",
+    "e2e": "node --test \"suite/**/*.e2e.ts\"",
+    "rung1": "node --test --test-timeout=120000 --test-force-exit \"rung1/**/*.rung1.ts\""
+  },
+  "devDependencies": {
+    "webdriverio": "^10.2.0"
   }
 }
