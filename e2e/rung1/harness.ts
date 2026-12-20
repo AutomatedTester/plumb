@@ -1,14 +1,14 @@
 // Rung 1 of Plumb's adoption ladder, applied to Plumb itself: a stock
 // WebdriverIO suite in BiDi mode, written the way an existing suite would be,
-// with no Plumb code in it. Today it drives Chromium through chromedriver.
+// with no Plumb code in it. Today it drives Chrome through chromedriver, or
+// Firefox through geckodriver (see capabilities.ts for the browser it picks).
 // Integration (W8) points it at Plumb by setting PLUMB_WEBDRIVER_URL, the
 // only change rung 1 asks of a suite, and Plumb records each session as a
 // timeline.
 //
 //   PLUMB_WEBDRIVER_URL   http(s)://host:port of a WebDriver endpoint (Plumb's in
 //                         W8); the BiDi WebSocket URL comes from its session reply
-//   CHROME_BIN            the Chrome to drive locally (else WebdriverIO finds one)
-//   CHROMEDRIVER_PATH     the chromedriver to use locally (else one is downloaded)
+//   PLUMB_BROWSER         chrome (the default) or firefox; see capabilities.ts
 //
 // Without a probe there is no idle signal, so these runs rely on WebdriverIO's
 // own waiting and are declared nondeterministic, as the architecture requires.
@@ -16,6 +16,7 @@ import { after, before } from "node:test";
 import { join } from "node:path";
 import { remote } from "webdriverio";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
+import { capabilities } from "./capabilities.ts";
 import { webdriverTarget, type WebDriverTarget } from "./endpoint.ts";
 
 const timelines = join(import.meta.dirname, "../../testdata/timelines");
@@ -24,11 +25,9 @@ const assets = join(import.meta.dirname, "../../liveview/dist");
 export type Browser = Awaited<ReturnType<typeof remote>>;
 
 function options(target: WebDriverTarget | undefined): Parameters<typeof remote>[0] {
-  const chromeOptions: Record<string, unknown> = { args: ["--headless=new", "--no-sandbox", "--window-size=1200,900"] };
-  if (process.env["CHROME_BIN"]) chromeOptions["binary"] = process.env["CHROME_BIN"];
   const base = {
     logLevel: "warn" as const,
-    capabilities: { browserName: "chrome", webSocketUrl: true, "goog:chromeOptions": chromeOptions },
+    capabilities: capabilities(process.env, target !== undefined) as WebdriverIO.Capabilities,
   };
   return target ? { ...base, ...target } : base;
 }
