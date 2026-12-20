@@ -15,7 +15,7 @@ env = ["PLUMB_BIN"]
 # server, and a real daemon that opens Chrome or Firefox (PLUMB_BROWSER) over
 # BiDi.
 [build.targets."npm:@plumb/e2e"]
-deps = ["cargo:plumb"]
+deps = ["cargo:plumb", "npm:@plumb/liveview"]
 world = true
 env = [
   "PLUMB_BIN", "PLUMB_BROWSER",
@@ -56,44 +56,41 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 seed = 0
 clock = { mode = "virtual", start = "2026-01-01T09:00:00Z" }
 
-[world.fixtures.liveview-page]
+# The live view's fixtures apply to the e2e suite's tests only. The page
+# loads these modules; a new module needs a fixture here too.
+[[world.overrides]]
+tests = "@plumb/e2e::*"
+
+[world.overrides.fixtures.liveview-page]
 match = { method = "GET", url = "http://*/" }
 response = { file = "liveview/dist/index.html", headers = { content-type = "text/html; charset=utf-8" } }
 
 # A deep link: the browser names the fragment in the request's URL.
-[world.fixtures.liveview-page-link]
+[world.overrides.fixtures.liveview-page-link]
 match = { method = "GET", url = "http://*/#*" }
 response = { file = "liveview/dist/index.html", headers = { content-type = "text/html; charset=utf-8" } }
 
-[world.fixtures.liveview-app]
+[world.overrides.fixtures.liveview-app]
 match = { method = "GET", url = "http://*/app.js" }
 response = { file = "liveview/dist/app.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
-[world.fixtures.liveview-dom]
+[world.overrides.fixtures.liveview-dom]
 match = { method = "GET", url = "http://*/dom.js" }
 response = { file = "liveview/dist/dom.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
-[world.fixtures.liveview-index]
-match = { method = "GET", url = "http://*/index.js" }
-response = { file = "liveview/dist/index.js", headers = { content-type = "text/javascript; charset=utf-8" } }
-
-[world.fixtures.liveview-model]
+[world.overrides.fixtures.liveview-model]
 match = { method = "GET", url = "http://*/model.js" }
 response = { file = "liveview/dist/model.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
-[world.fixtures.liveview-outline]
-match = { method = "GET", url = "http://*/outline.js" }
-response = { file = "liveview/dist/outline.js", headers = { content-type = "text/javascript; charset=utf-8" } }
-
-[world.fixtures.liveview-source]
+[world.overrides.fixtures.liveview-source]
 match = { method = "GET", url = "http://*/source.js" }
 response = { file = "liveview/dist/source.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
-[world.fixtures.liveview-view]
+[world.overrides.fixtures.liveview-view]
 match = { method = "GET", url = "http://*/view.js" }
 response = { file = "liveview/dist/view.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
-[world.fixtures.liveview-vnode]
+[world.overrides.fixtures.liveview-vnode]
 match = { method = "GET", url = "http://*/vnode.js" }
 response = { file = "liveview/dist/vnode.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
@@ -121,6 +118,6 @@ response = { file = "liveview/dist/vnode.js", headers = { content-type = "text/j
 # (such as npm:@plumb/e2e's), and then reruns when any of those it can use
 # changes.
 #
-# [[world.overrides]]
+# [[world.overrides]]                  # later overrides win field by field
 # tests = "@plumb/e2e::network log*"
 # device = { viewport = { width = 390, height = 844 } }
