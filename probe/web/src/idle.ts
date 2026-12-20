@@ -1,4 +1,4 @@
-// The idle signal (workstream W5).
+// The idle signal.
 //
 // The probe tells the daemon when the page is busy and when it is idle, so
 // the daemon settles on a signal instead of a sleep. The page is idle when

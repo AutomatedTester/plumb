@@ -284,8 +284,8 @@
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
-      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. See spec/probe.md.",
-      "enum": ["load", "input", "timer"]
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. See spec/probe.md.",
+      "enum": ["load", "input", "timer", "clock"]
     },
     "ProbeCommand": {
       "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register and mark.",
@@ -371,7 +371,10 @@
     },
     "SessionNewParams": {
       "type": "object",
-      "properties": { "capabilities": { "type": "array", "items": { "type": "string" } } },
+      "properties": {
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" }
+      },
       "additionalProperties": false
     },
     "SessionNewResult": {

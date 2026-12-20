@@ -1,6 +1,6 @@
 //! The browser the daemon owns, driven over WebDriver BiDi.
 //!
-//! Workstream W3 implements [`BrowserSession`] for headless Chrome and
+//! This crate implements [`BrowserSession`] for headless Chrome and
 //! Firefox ([`browser::Browser`]) and the BiDi endpoint that lets existing
 //! suites connect through Plumb. [`Unimplemented`] answers every call with a
 //! tool error, for callers with no browser.
@@ -44,6 +44,13 @@ pub trait BrowserSession: Send + Sync {
     async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
         Ok(vec![self.probe_call(command).await])
     }
+    /// Like [`probe_call_documents`](Self::probe_call_documents) without
+    /// the top-level document: every frame, in document order, depth
+    /// first. One reply per frame, an error for a frame whose probe did
+    /// not answer. By default, none.
+    async fn probe_call_frames(&self, _command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        Ok(Vec::new())
+    }
     /// The next message the probe sent on its channel.
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage>;
     /// Dispatches primitive input as BiDi `input.performActions` sources.
@@ -52,7 +59,7 @@ pub trait BrowserSession: Send + Sync {
     async fn capture_frame(&self) -> ToolResult<Vec<u8>>;
 }
 
-/// The stub every caller uses until W3 lands.
+/// The stub for callers with no browser.
 #[derive(Debug, Default)]
 pub struct Unimplemented;
 

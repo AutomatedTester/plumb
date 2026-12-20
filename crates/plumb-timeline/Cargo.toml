@@ -1,6 +1,6 @@
 [package]
 name = "plumb-timeline"
-description = "Plumb's append-only, content-addressed run timeline (workstream W2)"
+description = "Plumb's append-only, content-addressed run timeline"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

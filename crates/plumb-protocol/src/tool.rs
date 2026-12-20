@@ -4,7 +4,7 @@ use crate::protocol::{Error, ErrorKind};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ToolError {
-    /// A stub that a workstream has not filled in yet.
+    /// A stub that is not filled in yet.
     #[error("{0} is not implemented yet")]
     NotImplemented(&'static str),
     #[error("{0}")]

@@ -1,4 +1,4 @@
-// @live browser: Chrome or Firefox driven over WebDriver BiDi, directly or through Plumb's endpoint (W8); no probe, so declared nondeterministic.
+// @live browser: Chrome or Firefox driven over WebDriver BiDi, directly or through Plumb's endpoint; no probe, so declared nondeterministic.
 // The live view, tested the way an existing suite would test it: CSS
 // selectors and WebdriverIO's own waiting. Rung 2 (../suite) tests the same
 // behaviour by role and name through Plumb.
