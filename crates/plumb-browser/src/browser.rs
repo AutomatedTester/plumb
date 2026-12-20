@@ -513,7 +513,7 @@ pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
     ToolError::Internal(what.to_string())
 }
 
-impl Browser {
+impl Driving<'_> {
     /// A browsing context's id, then its frames', depth first. getTree
     /// lists frames in the order they were created; they are put in
     /// document order by their frame elements in the parent. Frames the
@@ -598,7 +598,9 @@ impl Browser {
             .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
         serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
     }
+}
 
+impl Browser {
     /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
     /// session.
     pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
@@ -1238,7 +1240,7 @@ impl Driving<'_> {
     }
 
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
-        self.probe_call_in(&self.context, &command).await
+        self.probe_call_in(self.context, &command).await
     }
 
     async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
@@ -1319,6 +1321,15 @@ macro_rules! drive_session {
             }
             async fn probe_call(&self, command: Value) -> ToolResult<Value> {
                 self.driving().probe_call(command).await
+            }
+            async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+                self.driving().remove_preload_script(id).await
+            }
+            async fn probe_call_documents(
+                &self,
+                command: Value,
+            ) -> ToolResult<Vec<ToolResult<Value>>> {
+                self.driving().probe_call_documents(command).await
             }
             /// Cancel-safe: an unread message stays queued if the caller
             /// gives up.
