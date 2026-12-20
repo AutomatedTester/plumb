@@ -73,8 +73,24 @@ async fn serve() -> String {
                 }
                 let body_in = String::from_utf8_lossy(&buf[head_end..read]).to_string();
                 let path = head.split(' ').nth(1).unwrap_or("/");
+                let content_type = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-type")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
                 let body = match path {
                     "/runs" => r#"{"runs":[{"id":"r7","n":3}]}"#.to_owned(),
+                    // Like a real API: JSON in, or 415.
+                    "/json" if content_type != "application/json" => {
+                        let reply = "HTTP/1.1 415 Unsupported Media Type\r\n\
+                                     content-length: 0\r\nconnection: close\r\n\r\n";
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    "/json" => format!(r#"{{"got":{body_in}}}"#),
                     "/echo" => format!(r#"{{"got":{body_in:?}}}"#),
                     _ => r#"{"error":"nope"}"#.to_owned(),
                 };
@@ -216,4 +232,41 @@ async fn a_changed_shape_or_a_dead_source_is_drift() {
         "{:?}",
         changes[2]
     );
+}
+
+#[tokio::test]
+async fn taped_request_headers_and_url_forms_are_replayed() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let origin = serve().await;
+    let mut json_post = entry(
+        "POST",
+        format!("{origin}/json"),
+        Some(r#"{"a":1}"#),
+        r#"{"got":{"a":0}}"#,
+    );
+    json_post.request.headers = Some(BTreeMap::from([(
+        "content-type".into(),
+        HeaderValue::One("application/json".into()),
+    )]));
+    // As a person might write it: the browser's form has no explicit
+    // default port and a lower-case host.
+    let port = origin.rsplit(':').next().unwrap().to_owned();
+    let odd = entry(
+        "GET",
+        format!("HTTP://LOCALHOST:{port}/runs#top"),
+        None,
+        r#"{"runs":[]}"#,
+    );
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: vec![json_post, odd],
+    };
+    let drifted = within(replay(browser.clone(), browser.context(), &tape))
+        .await
+        .unwrap();
+    assert_eq!(drifted, vec![]);
 }
