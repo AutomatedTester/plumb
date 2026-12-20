@@ -59,8 +59,7 @@ mod tests {
             "tests/it.rs",
             "target/debug/junk",
             "node_modules/x/index.js",
-            ".hidden/file",
-            ".env",
+            ".git/config",
             "nested/Cargo.toml",
             "nested/src/lib.rs",
         ] {
@@ -82,6 +81,54 @@ mod tests {
             got,
             ["Cargo.toml", "src/deep/mod.rs", "src/lib.rs", "tests/it.rs"]
         );
+    }
+
+    #[test]
+    fn build_output_is_skipped_only_at_the_package_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        for f in [
+            "src/target/mod.rs",
+            "tests/fixtures/dist/x.json",
+            "dist/out.js",
+            ".cargo/config.toml",
+            ".git/HEAD",
+        ] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let got: Vec<_> = walk(root, "Cargo.toml")
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ".cargo/config.toml",
+                "src/target/mod.rs",
+                "tests/fixtures/dist/x.json"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_symlinked_files() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("real.rs"), "x").unwrap();
+        fs::create_dir(t.path().join("src")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("real.rs"), t.path().join("src/link.rs"))
+            .unwrap();
+        let got = walk(t.path(), "Cargo.toml").unwrap();
+        assert_eq!(got, [t.path().join("src/link.rs")]);
     }
 
     #[test]

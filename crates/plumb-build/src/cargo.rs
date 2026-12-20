@@ -156,6 +156,7 @@ pub fn targets_from_metadata(json: &str) -> ToolResult<Vec<Target>> {
                 },
                 inputs,
                 deps: deps.into_iter().collect(),
+                stamps: Vec::new(),
             })
         })
         .collect()
@@ -556,8 +557,9 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "run",
                 "--no-fail-fast",
                 "--no-tests=pass",
-                "--config-file",
-                "/t/nextest.toml",
+                "--all-features",
+                "--tool-config-file",
+                "plumb:/t/nextest.toml",
                 "--profile",
                 "plumb",
                 "-p",
@@ -600,6 +602,60 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ]
         );
         assert!(items[1].reason.is_some());
+    }
+
+    #[test]
+    fn a_crashed_test_binary_fails_the_crate() {
+        let t = workspace("");
+        fs::create_dir_all(t.path().join("core/tests")).unwrap();
+        fs::write(
+            t.path().join("core/tests/crash.rs"),
+            "#[test]\nfn aborts() { std::process::abort(); }\n",
+        )
+        .unwrap();
+        let cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        let items = cargo.test(&["cargo:core".into()]).unwrap();
+        let failed: Vec<_> = items
+            .iter()
+            .filter(|i| i.outcome == ItemOutcome::Fail)
+            .collect();
+        assert_eq!(failed.len(), 1, "{items:?}");
+        assert_eq!(failed[0].name, "cargo:core");
+    }
+
+    #[test]
+    fn tests_run_with_every_feature() {
+        let t = workspace("");
+        let manifest = t.path().join("core/Cargo.toml");
+        let mut m = fs::read_to_string(&manifest).unwrap();
+        m.push_str("\n[features]\nextra = []\n");
+        fs::write(&manifest, m).unwrap();
+        let lib = t.path().join("core/src/lib.rs");
+        let mut src = fs::read_to_string(&lib).unwrap();
+        src.push_str("#[cfg(all(test, feature = \"extra\"))]\n#[test]\nfn featured() {}\n");
+        fs::write(&lib, src).unwrap();
+        let cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        let items = cargo.test(&["cargo:core".into()]).unwrap();
+        assert!(
+            items.iter().any(|i| i.name == "core::featured"),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn every_crate_is_stamped_with_the_compiler_and_its_flags() {
+        let t = workspace("");
+        let targets = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .targets()
+            .unwrap();
+        for target in targets {
+            assert!(
+                target.stamps.iter().any(|s| s.starts_with("rustc ")),
+                "{:?}",
+                target.stamps
+            );
+            assert!(target.stamps.iter().any(|s| s.starts_with("RUSTFLAGS")));
+        }
     }
 
     #[test]

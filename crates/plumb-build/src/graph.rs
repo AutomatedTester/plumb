@@ -274,6 +274,7 @@ mod tests {
                 kind: TargetKind::Library,
                 inputs: inputs.iter().map(|p| self.path(p)).collect(),
                 deps: deps.iter().map(|d| d.to_string()).collect(),
+                stamps: Vec::new(),
             }
         }
     }
@@ -371,6 +372,18 @@ mod tests {
         )
         .unwrap();
         assert_ne!(hash(&g, "a"), hash(&g, "b"));
+    }
+
+    #[test]
+    fn a_stamp_changes_the_hash_of_the_node_and_its_dependents() {
+        let t = Tree::new(&files());
+        let before = Graph::new(t.root(), &chain(&t)).unwrap();
+        let mut targets = chain(&t);
+        targets[3].stamps = vec!["rustc 1.99.0".into()];
+        let after = Graph::new(t.root(), &targets).unwrap();
+        assert_eq!(hash(&before, "a"), hash(&after, "a"));
+        assert_ne!(hash(&before, "b"), hash(&after, "b"));
+        assert_ne!(hash(&before, "c"), hash(&after, "c"));
     }
 
     #[test]

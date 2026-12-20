@@ -360,6 +360,11 @@ mod tests {
         targets: Vec<Target>,
         calls: Arc<Mutex<Vec<String>>>,
         broken: Option<&'static str>,
+        /// A file to write while tests run, as an editor saving mid-run.
+        edit_during_test: Option<(PathBuf, &'static str)>,
+        /// Counts down on each `targets` call; the call that reaches zero
+        /// fails.
+        fail_targets_in: Arc<Mutex<Option<usize>>>,
     }
 
     impl Fake {
@@ -381,6 +386,14 @@ mod tests {
             self.name
         }
         fn targets(&self) -> ToolResult<Vec<Target>> {
+            let mut left = self.fail_targets_in.lock().unwrap();
+            if let Some(n) = left.as_mut() {
+                *n -= 1;
+                if *n == 0 {
+                    *left = None;
+                    return Err(ToolError::Internal("half-saved manifest".into()));
+                }
+            }
             Ok(self.targets.clone())
         }
         fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
@@ -402,6 +415,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("test {}", targets.join(",")));
+            if let Some((path, content)) = &self.edit_during_test {
+                fs::write(path, content).unwrap();
+            }
             if self.broken.is_some_and(|b| targets.iter().any(|t| t == b)) {
                 return Err(ToolError::Internal("runner crashed".into()));
             }
@@ -435,6 +451,7 @@ mod tests {
                     kind: TargetKind::Library,
                     inputs: vec![file],
                     deps: deps.iter().map(|d| format!("fake:{d}")).collect(),
+                    stamps: Vec::new(),
                 }
             };
             let targets = vec![mk("lib", &[]), mk("app", &["lib"]), mk("tool", &[])];
@@ -443,6 +460,8 @@ mod tests {
                 targets,
                 calls: Arc::default(),
                 broken: None,
+                edit_during_test: None,
+                fail_targets_in: Arc::default(),
             };
             Repo { dir, fake }
         }
@@ -655,9 +674,12 @@ mod tests {
                 kind: TargetKind::Library,
                 inputs: vec![other_file],
                 deps: vec!["fake:lib".into()],
+                stamps: Vec::new(),
             }],
             calls: Arc::default(),
             broken: None,
+            edit_during_test: None,
+            fail_targets_in: Arc::default(),
         };
         let d = repo.driver().with_adapter(other.clone());
         assert_eq!(d.adapters(), ["fake", "other"]);
@@ -697,6 +719,97 @@ mod tests {
         assert_eq!(skipped.count(), 2, "tool is unchanged");
 
         assert_eq!(w.poll().unwrap(), None);
+    }
+
+    #[test]
+    fn a_watch_step_that_fails_keeps_its_changes_for_the_next_step() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let mut w = Watcher::new(&d);
+        w.poll().unwrap();
+        repo.fake.calls();
+
+        repo.edit("lib", "lib v2");
+        // The step's own graph() succeeds; the build's fails.
+        *repo.fake.fail_targets_in.lock().unwrap() = Some(2);
+        assert!(w.poll().is_err());
+        repo.fake.calls();
+
+        let step = w.poll().unwrap().expect("the change is still pending");
+        assert_eq!(step.changed, ["fake:lib", "fake:app"]);
+    }
+
+    #[test]
+    fn a_result_is_not_remembered_if_the_inputs_moved_during_the_run() {
+        let mut repo = Repo::new();
+        let lib = repo.dir.path().join("lib.src");
+        repo.fake.edit_during_test = Some((lib, "lib v2"));
+        repo.driver().test(&affected()).unwrap();
+        repo.fake.edit_during_test = None;
+        // Back to the content that was hashed, which the tests never saw.
+        repo.edit("lib", "lib");
+        let d = repo.driver();
+        repo.fake.calls();
+
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:lib", "test fake:app"]);
+        d.test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+    }
+
+    #[test]
+    fn plumb_toml_adds_inputs_edges_and_env_to_targets() {
+        let repo = Repo::new();
+        let root = repo.dir.path();
+        fs::create_dir_all(root.join("spec/examples")).unwrap();
+        fs::write(root.join("spec/schema.json"), "{}").unwrap();
+        fs::write(root.join("spec/examples/one.json"), "{}").unwrap();
+        fs::write(
+            root.join("plumb.toml"),
+            r#"
+            [daemon]
+            port = 1
+
+            [build.targets."fake:tool"]
+            inputs = ["spec", "spec/schema.json"]
+            deps = ["fake:lib"]
+            env = ["PLUMB_BUILD_TEST_STAMP"]
+            "#,
+        )
+        .unwrap();
+        let d = repo.driver();
+        let g = d.graph().unwrap();
+        assert_eq!(g.node("fake:tool").unwrap().deps, ["fake:lib"]);
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        fs::write(root.join("spec/examples/one.json"), "{\"changed\":1}").unwrap();
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+
+        std::env::set_var("PLUMB_BUILD_TEST_STAMP", "on");
+        d.test(&affected()).unwrap();
+        std::env::remove_var("PLUMB_BUILD_TEST_STAMP");
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+
+        repo.edit("lib", "lib v2");
+        d.test(&affected()).unwrap();
+        assert_eq!(
+            repo.fake.calls(),
+            ["test fake:lib", "test fake:app", "test fake:tool"]
+        );
+    }
+
+    #[test]
+    fn plumb_toml_naming_an_unknown_target_is_a_tool_error() {
+        let repo = Repo::new();
+        fs::write(
+            repo.dir.path().join("plumb.toml"),
+            "[build.targets.\"fake:ghost\"]\ninputs = [\"x\"]\n",
+        )
+        .unwrap();
+        let err = repo.driver().graph().unwrap_err();
+        assert!(matches!(err, ToolError::Internal(m) if m.contains("fake:ghost")));
     }
 
     #[test]

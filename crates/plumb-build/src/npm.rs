@@ -89,6 +89,7 @@ impl BuildAdapter for Npm {
                     },
                     inputs,
                     deps: deps.into_iter().collect(),
+                    stamps: Vec::new(),
                 })
             })
             .collect()
@@ -132,7 +133,7 @@ impl BuildAdapter for Npm {
             let mut found = if xml.trim().is_empty() {
                 Vec::new()
             } else {
-                junit::parse_named(&xml, |_, case| format!("{}::{case}", p.name))?
+                junit::parse_named(&xml, |case| format!("{}::{}", p.name, case.name))?
             };
             if found.is_empty() {
                 // No node:test report: the script's exit status is the result.
@@ -578,6 +579,70 @@ mod tests {
             ]
         );
         assert!(items[1].reason.is_some());
+    }
+
+    #[test]
+    fn test_names_include_their_describe_blocks() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/test/a.test.mjs",
+            "import { describe, it } from 'node:test';\n\
+             describe('X', () => it('same', () => {}));\n\
+             describe('Y', () => it('same', () => {}));\n",
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["@x/a::X > same", "@x/a::Y > same"]);
+    }
+
+    #[test]
+    fn tests_run_against_a_fresh_build() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"build":"node -e \"require('fs').writeFileSync('built.txt','v2')\"","test":"node --test"}}"#,
+        );
+        write(
+            t.path(),
+            "packages/a/test/a.test.mjs",
+            "import test from 'node:test';\nimport assert from 'node:assert';\nimport fs from 'node:fs';\n\
+             test('sees the build', () => assert.equal(fs.readFileSync('built.txt', 'utf8'), 'v2'));\n",
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].outcome, ItemOutcome::Pass, "{items:?}");
+    }
+
+    #[test]
+    fn a_failed_build_fails_the_tests_without_running_them() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/b/package.json",
+            r#"{"name":"@x/b","scripts":{"build":"node -e \"process.exit(3)\"","test":"node -e \"process.exit(0)\""}}"#,
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/b".into()]).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "npm:@x/b");
+        assert_eq!(items[0].outcome, ItemOutcome::Fail);
+        assert!(
+            items[0].reason.as_deref().unwrap().contains("build"),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn every_package_is_stamped_with_the_node_version() {
+        let t = workspace();
+        for target in sorted_targets(t.path()) {
+            assert!(
+                target.stamps.iter().any(|s| s.starts_with("node v")),
+                "{:?}",
+                target.stamps
+            );
+        }
     }
 
     #[test]

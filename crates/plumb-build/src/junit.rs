@@ -10,27 +10,36 @@ use plumb_protocol::{
 /// nest. Items are named `classname::name`, or just `name` when the case
 /// has no class name.
 pub fn parse(xml: &str) -> ToolResult<Vec<RunItem>> {
-    parse_named(xml, |class, name| match class {
-        Some(class) if !class.is_empty() => format!("{class}::{name}"),
-        _ => name.to_string(),
+    parse_named(xml, |case| match case.class {
+        Some(class) if !class.is_empty() => format!("{class}::{}", case.name),
+        _ => case.name.to_string(),
     })
 }
 
-/// Like [`parse`], naming each item from its class name and name.
-pub fn parse_named(
-    xml: &str,
-    item_name: impl Fn(Option<&str>, &str) -> String,
-) -> ToolResult<Vec<RunItem>> {
+/// What a test case is called in the report.
+#[derive(Debug, Clone, Copy)]
+pub struct Case<'a> {
+    pub class: Option<&'a str>,
+    /// Names of the `<testsuite>`s nested below the root `<testsuites>`,
+    /// outermost first.
+    pub suites: &'a [&'a str],
+    pub name: &'a str,
+}
+
+/// Like [`parse`], naming each item with `item_name`.
+pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<Vec<RunItem>> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| ToolError::Internal(format!("unreadable JUnit report: {e}")))?;
     let items = doc
         .descendants()
         .filter(|n| n.has_tag_name("testcase"))
         .map(|case| {
-            let name = item_name(
-                case.attribute("classname"),
-                case.attribute("name").unwrap_or_default(),
-            );
+            let suites: Vec<&str> = Vec::new();
+            let name = item_name(Case {
+                class: case.attribute("classname"),
+                suites: &suites,
+                name: case.attribute("name").unwrap_or_default(),
+            });
             let child = |tag: &str| case.children().find(|c| c.has_tag_name(tag));
             let (outcome, reason) = if let Some(f) = child("failure").or_else(|| child("error")) {
                 (ItemOutcome::Fail, Some(reason(f)))
@@ -137,6 +146,23 @@ mod tests {
                 item("test::top level", ItemOutcome::Pass, None),
             ]
         );
+    }
+
+    #[test]
+    fn names_can_include_the_enclosing_suites() {
+        let xml = r#"<testsuites>
+          <testsuite name="X"><testcase name="same" classname="test"/></testsuite>
+          <testsuite name="Y"><testsuite name="inner"><testcase name="same" classname="test"/></testsuite></testsuite>
+          <testcase name="top" classname="test"/>
+        </testsuites>"#;
+        let items = parse_named(xml, |case| {
+            let mut parts: Vec<&str> = case.suites.to_vec();
+            parts.push(case.name);
+            parts.join(" > ")
+        })
+        .unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["X > same", "Y > inner > same", "top"]);
     }
 
     #[test]

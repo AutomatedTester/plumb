@@ -42,6 +42,9 @@ pub struct Target {
     pub inputs: Vec<PathBuf>,
     /// Ids of targets this one depends on.
     pub deps: Vec<String>,
+    /// Facts outside the files that change what the target does, such as a
+    /// compiler version or an environment variable, also fed to its hash.
+    pub stamps: Vec<String>,
 }
 
 /// Wraps one ecosystem's existing build and test tools.
