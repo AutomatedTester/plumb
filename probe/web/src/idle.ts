@@ -512,7 +512,9 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   // once: a page being hidden may run no more tasks. If this window shows
   // a page again (Firefox keeps a frame's window when its initial
   // about:blank gives way to its first page, and the back-forward cache
-  // restores pages), the navigation is over here.
+  // restores pages), the navigation is over here. pageshow comes after the
+  // new page's load event, so the hold covers that load. A restored page
+  // reports its state again, since nothing else will.
   let navigating: (() => void) | undefined;
   win.addEventListener(
     "pagehide",
@@ -525,8 +527,10 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   win.addEventListener(
     "pageshow",
     () => {
-      navigating?.();
+      if (!navigating) return;
+      navigating();
       navigating = undefined;
+      tracker.announce();
     },
     capture,
   );

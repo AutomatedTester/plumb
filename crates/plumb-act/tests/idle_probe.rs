@@ -166,19 +166,24 @@ async fn the_mark_command_lets_a_hover_settle() {
     within(browser.close()).await.unwrap();
 }
 
-/// A frame whose button finishes its work 300ms after the click, then tells
-/// the page, which records it where the probe can read it back.
+/// A frame whose button tells the page when it is pressed, and finishes its
+/// work 300ms after the click, then tells the page, which records both
+/// where the probe can read them back.
 const LATE_FRAME: &str = "<button style='width:200px;height:100px' \
+     onpointerdown='parent.postMessage(\"clicked\", \"*\")' \
      onclick='setTimeout(() => parent.postMessage(\"done\", \"*\"), 300)'>Go</button>";
 
-/// The page around a frame: `done` replies whether the frame has finished.
+/// The page around a frame: `done` replies whether the frame has finished,
+/// `clicked` whether its button was pressed at all.
 fn page_with_frame(frame_attr: &str) -> &'static str {
     Box::leak(
         format!(
             "<script>\
                __plumbProbe.handlers.done = () => document.body.dataset.done === 'yes';\
+               __plumbProbe.handlers.clicked = () => document.body.dataset.clicked === 'yes';\
                addEventListener('message', (e) => {{\
                  if (e.data === 'done') document.body.dataset.done = 'yes';\
+                 if (e.data === 'clicked') document.body.dataset.clicked = 'yes';\
                }});\
              </script>\
              <iframe style='position:fixed;left:0;top:0;width:400px;height:300px;border:0' \
@@ -219,22 +224,28 @@ async fn work_a_click_starts_inside_a_cross_origin_frame_is_waited_for() {
     within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
         .await
         .unwrap();
-    let done = within(browser.probe_call(json!({"type": "done"})))
-        .await
-        .unwrap();
     match browser.kind() {
         BrowserKind::Chrome => {
-            assert_eq!(done, json!(true), "settled before the frame's timer ran")
+            let done = within(browser.probe_call(json!({"type": "done"})))
+                .await
+                .unwrap();
+            assert_eq!(done, json!(true), "settled before the frame's timer ran");
         }
-        // A known Firefox difference: input.performActions on the top
-        // context does not reach a cross-origin (out-of-process) frame, so
-        // the click lands on the top document and the frame starts nothing.
-        BrowserKind::Firefox => assert_eq!(
-            done,
-            json!(false),
-            "Firefox now delivers top-level input into cross-origin frames: \
-             expect the frame's work to be waited for, as in Chrome"
-        ),
+        // Firefox: input.performActions on the top context does not reach
+        // a cross-origin (out-of-process) frame, so the frame never sees
+        // the click and starts nothing to wait for. Plumb should route the
+        // input to the frame's own context: issue #46.
+        BrowserKind::Firefox => {
+            let clicked = within(browser.probe_call(json!({"type": "clicked"})))
+                .await
+                .unwrap();
+            assert_eq!(
+                clicked,
+                json!(false),
+                "the click now reaches a cross-origin frame in Firefox (issue #46): \
+                 expect the frame's work to be waited for, as in Chrome"
+            );
+        }
     }
     within(browser.close()).await.unwrap();
 }

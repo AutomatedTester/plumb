@@ -386,8 +386,10 @@ var __plumbIdle = (() => {
     win.addEventListener(
       "pageshow",
       () => {
-        navigating?.();
+        if (!navigating) return;
+        navigating();
         navigating = void 0;
+        tracker.announce();
       },
       capture
     );
