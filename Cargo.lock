@@ -862,6 +862,7 @@ dependencies = [
  "plumb-browser",
  "plumb-build",
  "plumb-daemon",
+ "plumb-diverge",
  "plumb-protocol",
  "plumb-semantic",
  "plumb-timeline",
