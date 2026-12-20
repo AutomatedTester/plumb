@@ -715,6 +715,67 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     }
 
     #[test]
+    fn items_from_one_run_go_back_to_the_node_of_their_crate() {
+        let run = |name: &str| item(name, ItemOutcome::Pass, None);
+        let items = vec![
+            run("plumb-build::cargo::tests::a"),
+            run("plumb::clients b"),
+            run("plumb-build c"),
+            run("plumb"),
+            run("elsewhere::d"),
+        ];
+        let nodes: [&[String]; 2] = [
+            &["cargo:plumb".into()],
+            &["cargo:plumb-build".into(), "cargo:other".into()],
+        ];
+        let names =
+            |items: &[RunItem]| -> Vec<String> { items.iter().map(|i| i.name.clone()).collect() };
+        let split = split_by_node(items, &nodes);
+        assert_eq!(
+            names(&split[0]),
+            ["plumb::clients b", "plumb", "elsewhere::d"],
+            "an item no crate claims stays with the first node"
+        );
+        assert_eq!(
+            names(&split[1]),
+            ["plumb-build::cargo::tests::a", "plumb-build c"]
+        );
+    }
+
+    #[test]
+    #[ignore = "needs cargo-nextest; run with --ignored where it is installed"]
+    fn nextest_runs_every_node_in_one_go_and_splits_the_items() {
+        let t = workspace("assert_eq!(1, 2);");
+        let cargo = Cargo::new(t.path());
+        let core = ["cargo:core".to_string()];
+        let app = ["cargo:app".to_string()];
+        let split = cargo.test_nodes(&[&core, &app]);
+        let core_items = split[0].as_ref().unwrap();
+        assert!(
+            core_items.iter().all(|i| i.name.starts_with("core::")),
+            "{core_items:?}"
+        );
+        assert_eq!(core_items.len(), 2);
+        assert!(split[1]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|i| !i.name.starts_with("core::")));
+
+        // A crate that does not build fails only its own node.
+        fs::write(t.path().join("app/src/main.rs"), "fn main() { nope }").unwrap();
+        let split = cargo.test_nodes(&[&core, &app]);
+        assert!(split[0]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|i| i.outcome == ItemOutcome::Pass));
+        let app_items = split[1].as_ref().unwrap();
+        assert_eq!(app_items[0].name, "cargo:app");
+        assert_eq!(app_items[0].outcome, ItemOutcome::Fail);
+    }
+
+    #[test]
     #[ignore = "needs cargo-nextest; run with --ignored where it is installed"]
     fn nextest_runs_report_each_test() {
         let t = workspace("assert_eq!(1, 2);");
