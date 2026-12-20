@@ -31,6 +31,10 @@ pub enum WorldError {
     /// A `pass_through` entry is not a host pattern.
     #[error("pass_through entry {0:?} is not a host pattern (spec/world.md)")]
     BadHost(String),
+    /// A tape path would leave its package: `tapes.dir` or the suite path
+    /// is absolute or has a `..` part.
+    #[error("tape path {0:?} must stay inside its package: no absolute path and no ..")]
+    BadTapePath(String),
     /// Two tests of one suite would record to the same tape.
     #[error("tests {first:?} and {second:?} would both record to {path}")]
     TapeClash {

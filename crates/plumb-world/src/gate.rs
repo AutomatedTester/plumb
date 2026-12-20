@@ -30,6 +30,9 @@ pub enum Decision {
     Record,
     /// Nothing declared answers it: the test fails with its name.
     Refused,
+    /// The world is open (`network = "open"`): the real network answers,
+    /// as in phase 1, and nothing is taped.
+    Open,
 }
 
 /// One test's gate: its world's fixtures, pass-through hosts and polls,
@@ -339,6 +342,21 @@ mod tests {
         assert_eq!(
             Gate::new(&w, Mode::Replay, None).err(),
             Some(WorldError::BadHost("https://x.test/".into()))
+        );
+    }
+
+    #[test]
+    fn an_open_world_sends_everything_to_the_network() {
+        let mut w = world();
+        w.network = Some(plumb_protocol::world::NetworkMode::Open);
+        let mut gate = Gate::new(&w, Mode::Replay, None).unwrap();
+        assert_eq!(
+            gate.decide("GET", "https://api.test/runs"),
+            Ok(Decision::Open)
+        );
+        assert_eq!(
+            gate.decide("GET", "http://127.0.0.1:1/timelines/index.json"),
+            Ok(Decision::Open)
         );
     }
 

@@ -12,12 +12,17 @@ pub const DEFAULT_TAPES_DIR: &str = "tapes";
 /// that owns the test (such as `e2e`), `tapes_dir` is `tapes.dir` (`tapes`
 /// when `None`), `suite` the suite file's path within the package (such as
 /// `suite/runs.test.ts`) and `test` the test's name.
-pub fn tape_path(package: &Path, tapes_dir: Option<&str>, suite: &str, test: &str) -> PathBuf {
+pub fn tape_path(
+    package: &Path,
+    tapes_dir: Option<&str>,
+    suite: &str,
+    test: &str,
+) -> Result<PathBuf, WorldError> {
     let suite = Path::new(suite).with_extension("");
-    package
+    Ok(package
         .join(tapes_dir.unwrap_or(DEFAULT_TAPES_DIR))
         .join(suite)
-        .join(format!("{}.json", file_name(test)))
+        .join(format!("{}.json", file_name(test))))
 }
 
 /// A test name as a file name: each character outside `A-Za-z0-9._-`
@@ -65,11 +70,13 @@ mod tests {
                 "suite/runs.test.ts",
                 "shows two runs"
             ),
-            PathBuf::from("e2e/tapes/suite/runs.test/shows-two-runs.json")
+            Ok(PathBuf::from(
+                "e2e/tapes/suite/runs.test/shows-two-runs.json"
+            ))
         );
         assert_eq!(
             tape_path(Path::new("/r/e2e"), Some("recorded"), "net.ts", "a"),
-            PathBuf::from("/r/e2e/recorded/net/a.json")
+            Ok(PathBuf::from("/r/e2e/recorded/net/a.json"))
         );
     }
 
@@ -77,8 +84,26 @@ mod tests {
     fn only_the_last_extension_of_the_suite_goes() {
         assert_eq!(
             tape_path(Path::new("p"), None, "a.b/c", "t"),
-            PathBuf::from("p/tapes/a.b/c/t.json")
+            Ok(PathBuf::from("p/tapes/a.b/c/t.json"))
         );
+    }
+
+    #[test]
+    fn a_tape_never_leaves_its_package() {
+        let bad = |dir: Option<&str>, suite: &str| {
+            assert_eq!(
+                tape_path(Path::new("e2e"), dir, suite, "t"),
+                Err(WorldError::BadTapePath(format!(
+                    "{}/{suite}",
+                    dir.unwrap_or("tapes")
+                ))),
+                "{dir:?} {suite}"
+            );
+        };
+        bad(None, "/abs/a.ts");
+        bad(None, "../a.ts");
+        bad(Some("../../etc"), "a.ts");
+        bad(Some("/tmp"), "a.ts");
     }
 
     #[test]
@@ -89,6 +114,18 @@ mod tests {
         );
         assert_eq!(file_name("v1.2_ok-yes"), "v1.2_ok-yes");
         assert_eq!(file_name("café/../x"), "caf--..-x");
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_clash() {
+        assert_eq!(
+            check_unique(["Sign in", "sign in"]),
+            Err(WorldError::TapeClash {
+                first: "Sign in".into(),
+                second: "sign in".into(),
+                path: "sign-in.json".into(),
+            })
+        );
     }
 
     #[test]

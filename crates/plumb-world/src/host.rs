@@ -203,6 +203,21 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_hosts_compare_as_addresses() {
+        assert!(p("[0:0:0:0:0:0:0:1]:8080").matches("http://[::1]:8080/"));
+        assert!(p("[::1]").matches("http://[::1]/"));
+        assert!(p("[::1]:*").matches("http://[0::1]:9/"));
+        assert_eq!(host_and_port("http://[::1]junk/"), None);
+        for bad in ["[:::]", "[1.2.3.4]", "[::1]x"] {
+            assert_eq!(
+                HostPattern::parse(bad),
+                Err(WorldError::BadHost(bad.into())),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn urls_without_a_host_never_pass_through() {
         assert!(!p("localhost:*").matches("data:text/plain,hi"));
         assert!(!p("localhost:*").matches("blob:http://localhost/1"));
