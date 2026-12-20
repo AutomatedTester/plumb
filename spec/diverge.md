@@ -30,11 +30,22 @@ after leaving out the fields that differ between any two runs:
   a real clock starts at whatever the time was. A virtual clock's start is
   pinned, so it is compared in full.
 
+When both runs are on a virtual clock (their `clock` `start` event has
+`mode` `virtual`), network events that follow one another with the same `t`
+and the same `cause` are concurrent: their order is the browser's, not the
+app's. Each such run of events is one group, compared as a whole without
+regard to order, so two groups match when every event in one matches its
+own event in the other. A real clock gives no two events the same `t` on
+purpose, so there every event stands alone.
+
 Blob hashes (`response_body`, `request_body`, a `BlobRef`) compare as
 values, so a changed body is a changed event. The first event that does not
 match is `changed` when both runs have one there, `missing` when only the
-baseline does, and `extra` when only the run does. `aligned` counts the
-events matched before it.
+baseline does, and `extra` when only the run does. In a group that does not
+match, it is the first event in `seq` order left without a match in its
+own run, paired with the baseline's first unmatched event when both runs
+have one. `aligned` counts the events matched before it, including those
+matched in its group.
 
 ## The reply
 
