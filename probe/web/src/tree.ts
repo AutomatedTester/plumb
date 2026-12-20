@@ -667,12 +667,19 @@ class Builder {
     if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
     if (this.clipped(el, r)) return true;
     if (getComputedStyle(el).pointerEvents === "none") return false;
+    // The viewport without its scrollbars: a point on a scrollbar hits no
+    // element, so it says nothing about what covers the box. The scrolling
+    // element's client size is that viewport in quirks mode too, where the
+    // root element's is the whole document.
+    const root = this.doc.scrollingElement ?? this.doc.documentElement;
+    const width = root?.clientWidth || win.innerWidth;
+    const height = root?.clientHeight || win.innerHeight;
     let inView = false;
     for (const b of sized) {
       for (const [fx, fy] of SAMPLES) {
         const x = b.x + b.width * fx;
         const y = b.y + b.height * fy;
-        if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) continue;
+        if (x < 0 || y < 0 || x >= width || y >= height) continue;
         inView = true;
         const hit = deepElementFromPoint(this.doc, x, y);
         if (self.some((s) => contains(s, hit))) return false;
