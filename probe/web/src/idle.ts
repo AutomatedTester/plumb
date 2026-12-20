@@ -190,6 +190,13 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 /** How many quiet frames a wheel that has scrolled nothing stays pending. */
 export const WHEEL_FRAMES = 2;
 
+/**
+ * How many frames a wheel that should scroll something stays pending
+ * before its scroll starts. Under load Firefox can start the scroll
+ * several frames after the wheel event.
+ */
+export const WHEEL_SCROLL_FRAMES = 60;
+
 /** In Gecko, how many frames without a scroll event end a scroll. */
 export const SCROLL_QUIET_FRAMES = 5;
 

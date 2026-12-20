@@ -28,6 +28,7 @@ var __plumbIdle = (() => {
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
+    WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
     frameSender: () => frameSender,
     installIdle: () => installIdle,
     registerIdleHandlers: () => registerIdleHandlers,
@@ -131,6 +132,7 @@ var __plumbIdle = (() => {
   };
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var WHEEL_FRAMES = 2;
+  var WHEEL_SCROLL_FRAMES = 60;
   var SCROLL_QUIET_FRAMES = 5;
   function isGecko(win) {
     return win.CSS?.supports?.("-moz-appearance", "none") === true;

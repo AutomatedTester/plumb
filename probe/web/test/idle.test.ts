@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   IdleTracker,
   frameSender,
+  WHEEL_SCROLL_FRAMES,
   installIdle,
   registerIdleHandlers,
   type IdleMessage,
@@ -421,6 +422,107 @@ test("a wheel that scrolls nothing is busy for two quiet frames at most", async 
   p.runFrames();
   await tick();
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+/** A box that scrolls: `top` of `height` shown out of `content`. */
+function scroller(top: number, height = 600, content = 2000, overflow = "auto") {
+  return {
+    scrollTop: top,
+    scrollLeft: 0,
+    clientHeight: height,
+    clientWidth: 800,
+    scrollHeight: content,
+    scrollWidth: 800,
+    overflow,
+  };
+}
+
+/** A window whose page is the given root scroller, with an element inside. */
+function installedPage(root: ReturnType<typeof scroller>) {
+  const p = installed();
+  const doc = p.win.document as Record<string, unknown>;
+  doc["scrollingElement"] = root;
+  doc["documentElement"] = root;
+  p.win["getComputedStyle"] = (el: { overflow: string }) => ({
+    overflowX: el.overflow,
+    overflowY: el.overflow,
+  });
+  return p;
+}
+
+/** A wheel turned over `path` (innermost first), as the browser sends it. */
+function wheelOver(path: unknown[], deltaY: number) {
+  return { deltaX: 0, deltaY, defaultPrevented: false, composedPath: () => path };
+}
+
+test("a wheel over a page that can scroll its way waits for the scroll to start", async () => {
+  // Under load, Firefox can start the scroll more than two frames after
+  // the wheel event. Reporting idle before it starts lets the next tree
+  // show the page where it was, and a second wheel overshoots.
+  const root = scroller(0, 600, 2000, "visible");
+  const p = installedPage(root);
+  const button = { overflow: "visible" };
+  p.fire("wheel", wheelOver([button, root], 400));
+  for (let i = 0; i < 5; i++) {
+    p.runFrames();
+    await tick();
+  }
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
+  p.fire("scroll");
+  p.fire("scrollend");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a wheel that should scroll but never does is let go after a while", async () => {
+  const root = scroller(0, 600, 2000, "visible");
+  const p = installedPage(root);
+  p.fire("wheel", wheelOver([root], 400));
+  for (let i = 0; i < WHEEL_SCROLL_FRAMES - 1; i++) p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a wheel with nothing left to scroll its way is let go after two frames", async () => {
+  for (const [root, inner, deltaY] of [
+    // The page is at its bottom and the wheel turns down.
+    [scroller(1400, 600, 2000, "visible"), { overflow: "visible" }, 400],
+    // The page is at its top and the wheel turns up.
+    [scroller(0, 600, 2000, "visible"), { overflow: "visible" }, -400],
+    // The page hides its overflow; the inner box fits its content.
+    [scroller(0, 600, 2000, "hidden"), scroller(0, 300, 300), 400],
+  ] as const) {
+    const p = installedPage(root);
+    p.fire("wheel", wheelOver([inner, root], deltaY));
+    p.runFrames();
+    p.runFrames();
+    await tick();
+    assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  }
+});
+
+test("a wheel over an inner box that can scroll waits, even when the page cannot", async () => {
+  const p = installedPage(scroller(0, 600, 600, "visible"));
+  const list = scroller(0, 300, 900);
+  p.fire("wheel", wheelOver([{ overflow: "visible" }, list], 100));
+  for (let i = 0; i < 5; i++) p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
+});
+
+test("a wheel the page cancels is let go after two frames", async () => {
+  const root = scroller(0, 600, 2000, "visible");
+  const p = installedPage(root);
+  const wheel = wheelOver([root], 400);
+  p.fire("wheel", wheel);
+  wheel.defaultPrevented = true; // the app's own handler, after the probe's
+  p.runFrames();
   p.runFrames();
   await tick();
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
