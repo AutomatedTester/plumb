@@ -1565,8 +1565,12 @@ var __plumbTree = (() => {
 
   // src/tree.ts
   var TEXTLIKE_INPUTS = /* @__PURE__ */ new Set(["date", "datetime-local", "month", "week", "time", "color"]);
-  function departure(el, role, kind, hidden) {
+  function departure(el, role, kind, hidden, browser) {
     const t = tag(el);
+    if (browser === "firefox") {
+      const why = firefoxDeparture(el, role, kind);
+      if (why) return why;
+    }
     if (kind === "role") {
       if (role === "textbox" && isEditableRoot(el)) {
         return "Plumb reports an editable region as a textbox; the browser calls it generic";
@@ -1600,6 +1604,44 @@ var __plumbTree = (() => {
     const label = el.getAttribute("aria-label");
     if (label !== null && label !== label.trim()) {
       return "the browser's locator does not match an aria-label with leading or trailing spaces";
+    }
+    return null;
+  }
+  function firefoxDeparture(el, role, kind) {
+    const t = tag(el);
+    if (kind === "role") {
+      if (el.getRootNode() instanceof ShadowRoot) {
+        return "Firefox's accessibility locator does not search inside shadow roots";
+      }
+      if (role === "rowgroup" && ["tbody", "thead", "tfoot"].includes(t) && !el.hasAttribute("role")) {
+        return "Firefox does not expose a table's row groups";
+      }
+      const select = el.closest("select");
+      if (role === "option" && select && !select.multiple && select.size <= 1) {
+        return "Firefox's locator does not reach the options of a closed select";
+      }
+      if (role === "textbox" && t === "input" && el.type === "password") {
+        return "Firefox's locator does not report a password input as a textbox";
+      }
+      if (role === "img" && t === "img" && el.naturalWidth === 0) {
+        return "Firefox does not expose an image that has not loaded as an image";
+      }
+      if (role === "textbox" && t === "input" && el.type === "color") {
+        return "Plumb reports a colour input as a textbox; Firefox calls it a button";
+      }
+      return null;
+    }
+    if (role === "button" && t === "input" && el.type === "submit" && !el.hasAttribute("value")) {
+      return 'Firefox names a submit input without a value "Submit Query"';
+    }
+    if (t === "li" && getComputedStyle(el).display === "list-item" && getComputedStyle(el).listStyleType !== "none") {
+      return "Firefox puts a list item's marker in its name when the item has another role";
+    }
+    return null;
+  }
+  function firefoxOnly(el) {
+    if (tag(el) === "figcaption") {
+      return "Firefox gives a figcaption the caption role; ARIA gives it none";
     }
     return null;
   }
@@ -2087,16 +2129,16 @@ var __plumbTree = (() => {
     win.addEventListener("resize", schedule);
     doc.fonts?.addEventListener("loadingdone", schedule);
     return {
-      identify(elements) {
+      identify(elements, browser = "chrome") {
         return elements.map((el) => ({
           id: emitted.get(el) ?? null,
           label: collapse(el.getAttribute("aria-label") ?? el.textContent ?? "").slice(0, 80),
-          explained: emitted.has(el) ? null : browserOnly(el)
+          explained: emitted.has(el) ? null : (browser === "firefox" ? firefoxOnly(el) : null) ?? browserOnly(el)
         }));
       },
-      explain(id, role, kind, hidden) {
+      explain(id, role, kind, hidden, browser = "chrome") {
         const n = byId.get(id);
-        return n && isElement2(n) ? departure(n, role, kind, hidden) : null;
+        return n && isElement2(n) ? departure(n, role, kind, hidden, browser) : null;
       },
       snapshot() {
         flush();

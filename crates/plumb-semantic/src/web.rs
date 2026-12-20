@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use plumb_browser::BrowserSession;
+use plumb_browser::{browser::BrowserKind, BrowserSession};
 use plumb_protocol::{
     protocol::{Node, ProbeCommand},
     tool::{ToolError, ToolResult},
@@ -239,11 +239,14 @@ const CHECKED_ROLES: &[&str] = &[
     "button",
 ];
 
-/// The role name Chromium's accessibility locator uses for a WAI-ARIA role.
-fn browser_role(role: &str) -> &str {
-    match role {
-        "img" | "image" | "graphics-document" => "image",
-        other => other,
+/// The role name a browser's accessibility locator uses for a WAI-ARIA
+/// role. Both call `img` "image"; Chrome also calls an unroled inline svg
+/// "image", where Firefox keeps "graphics-document".
+fn browser_role(browser: BrowserKind, role: &str) -> &str {
+    match (browser, role) {
+        (_, "img" | "image") => "image",
+        (BrowserKind::Chrome, "graphics-document") => "image",
+        (_, other) => other,
     }
 }
 
@@ -265,34 +268,44 @@ struct Identified {
 /// browser for its nodes of that role and maps them to the probe's ids in
 /// the page. A node only one side has under that role is a disagreement,
 /// and so is a named node the browser does not find by that name. The probe
-/// explains each disagreement it knows the reason for. `root` must be the
-/// tree the probe holds now (its latest snapshot).
+/// explains each disagreement it knows the reason for, for `browser`: the
+/// browser `bidi` drives, whose tree differs from the probe's in its own
+/// ways. `root` must be the tree the probe holds now (its latest snapshot).
 pub async fn cross_check(
     bidi: &plumb_browser::bidi::BidiClient,
     context: &str,
+    browser: BrowserKind,
     root: &Node,
 ) -> ToolResult<Vec<Disagreement>> {
     use std::collections::{BTreeMap, BTreeSet};
 
     let mut all = Vec::new();
     crate::walk(root, &mut all);
+    let by_id: BTreeMap<&str, &Node> = all.iter().map(|n| (n.id.as_str(), *n)).collect();
     // The probe's nodes, keyed by the role the browser's locator knows them by.
     let mut ours: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
     for n in all.into_iter().skip(1) {
         if n.role != "text" && !PLAIN.contains(&n.role.as_str()) {
-            ours.entry(browser_role(&n.role)).or_default().push(n);
+            ours.entry(browser_role(browser, &n.role))
+                .or_default()
+                .push(n);
         }
     }
     let roles: BTreeSet<&str> = ours
         .keys()
         .copied()
-        .chain(CHECKED_ROLES.iter().map(|r| browser_role(r)))
+        .chain(CHECKED_ROLES.iter().map(|r| browser_role(browser, r)))
         .collect();
+    let probe = Probe {
+        bidi,
+        context,
+        browser,
+    };
 
     let mut out = Vec::new();
     for role in roles {
         let mine = ours.get(role).map(Vec::as_slice).unwrap_or_default();
-        let theirs = locate(bidi, context, role, None).await?;
+        let theirs = probe.locate(role, None).await?;
         let labels: BTreeMap<&str, &str> = theirs
             .iter()
             .filter_map(|t| Some((t.id.as_deref()?, t.label.as_str())))
@@ -301,12 +314,18 @@ pub async fn cross_check(
             t.id.as_ref()
                 .map_or(true, |id| !mine.iter().any(|n| n.id == *id))
         }) {
+            // A node the probe has under another role is explained, if at
+            // all, by why the probe gives it that role.
+            let explained = match t.id.as_deref().and_then(|id| by_id.get(id)) {
+                Some(n) => probe.explain(n, "role").await?,
+                None => t.explained.clone(),
+            };
             out.push(Disagreement {
                 difference: Difference::OnlyInBrowser,
                 role: role.to_owned(),
                 name: t.label.clone(),
                 node: t.id.clone(),
-                explained: t.explained.clone(),
+                explained,
             });
         }
         // Each name to ask the browser about, with the nodes that should
@@ -315,14 +334,13 @@ pub async fn cross_check(
         let mut by_name: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
         let mut unnamed: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
         for n in mine {
-            let hidden = n.states.iter().any(|s| s == "hidden");
             match labels.get(n.id.as_str()) {
                 None => out.push(Disagreement {
                     difference: Difference::OnlyInProbe,
                     role: n.role.clone(),
                     name: n.name.clone(),
                     node: Some(n.id.clone()),
-                    explained: explain(bidi, context, &n.id, &n.role, "role", hidden).await?,
+                    explained: probe.explain(n, "role").await?,
                 }),
                 Some(_) if !n.name.is_empty() => {
                     by_name.entry(n.name.as_str()).or_default().push(n)
@@ -332,15 +350,15 @@ pub async fn cross_check(
             }
         }
         for (name, nodes) in by_name {
-            let named = ids(&locate(bidi, context, role, Some(name)).await?);
+            let named = ids(&probe.locate(role, Some(name)).await?);
             for n in nodes.into_iter().filter(|n| !named.contains(n.id.as_str())) {
-                out.push(name_difference(bidi, context, n).await?);
+                out.push(probe.name_difference(n).await?);
             }
         }
         for (label, nodes) in unnamed {
-            let named = ids(&locate(bidi, context, role, Some(label)).await?);
+            let named = ids(&probe.locate(role, Some(label)).await?);
             for n in nodes.into_iter().filter(|n| named.contains(n.id.as_str())) {
-                out.push(name_difference(bidi, context, n).await?);
+                out.push(probe.name_difference(n).await?);
             }
         }
     }
@@ -351,82 +369,86 @@ fn ids(found: &[Identified]) -> std::collections::BTreeSet<String> {
     found.iter().filter_map(|t| t.id.clone()).collect()
 }
 
-async fn name_difference(
-    bidi: &plumb_browser::bidi::BidiClient,
-    context: &str,
-    n: &Node,
-) -> ToolResult<Disagreement> {
-    let hidden = n.states.iter().any(|s| s == "hidden");
-    Ok(Disagreement {
-        difference: Difference::Name,
-        role: n.role.clone(),
-        name: n.name.clone(),
-        node: Some(n.id.clone()),
-        explained: explain(bidi, context, &n.id, &n.role, "name", hidden).await?,
-    })
+/// The probe in the page the cross-check is comparing, for one browser.
+struct Probe<'a> {
+    bidi: &'a plumb_browser::bidi::BidiClient,
+    context: &'a str,
+    browser: BrowserKind,
 }
 
-/// The browser's nodes with this role (and name), identified by the probe.
-async fn locate(
-    bidi: &plumb_browser::bidi::BidiClient,
-    context: &str,
-    role: &str,
-    name: Option<&str>,
-) -> ToolResult<Vec<Identified>> {
-    let mut value = serde_json::json!({ "role": browser_role(role) });
-    if let Some(name) = name {
-        value["name"] = serde_json::json!(name);
+impl Probe<'_> {
+    async fn name_difference(&self, n: &Node) -> ToolResult<Disagreement> {
+        Ok(Disagreement {
+            difference: Difference::Name,
+            role: n.role.clone(),
+            name: n.name.clone(),
+            node: Some(n.id.clone()),
+            explained: self.explain(n, "name").await?,
+        })
     }
-    let found = bidi
-        .command(
-            "browsingContext.locateNodes",
-            serde_json::json!({
-                "context": context,
-                "locator": {"type": "accessibility", "value": value},
-            }),
+
+    /// The browser's nodes with this role (and name), identified by the
+    /// probe.
+    async fn locate(&self, role: &str, name: Option<&str>) -> ToolResult<Vec<Identified>> {
+        let mut value = serde_json::json!({ "role": browser_role(self.browser, role) });
+        if let Some(name) = name {
+            value["name"] = serde_json::json!(name);
+        }
+        let found = self
+            .bidi
+            .command(
+                "browsingContext.locateNodes",
+                serde_json::json!({
+                    "context": self.context,
+                    "locator": {"type": "accessibility", "value": value},
+                }),
+            )
+            .await?;
+        let mut arguments: Vec<Value> = vec![serde_json::json!({
+            "type": "string", "value": self.browser.name(),
+        })];
+        arguments.extend(
+            found["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n["sharedId"].as_str())
+                .map(|id| serde_json::json!({"sharedId": id})),
+        );
+        if arguments.len() == 1 {
+            return Ok(Vec::new());
+        }
+        let reply = call(
+            self.bidi,
+            self.context,
+            "(browser, ...elements) => JSON.stringify(globalThis.__plumbProbe.tree.identify(elements, browser))",
+            arguments,
         )
         .await?;
-    let nodes: Vec<Value> = found["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n["sharedId"].as_str())
-        .map(|id| serde_json::json!({"sharedId": id}))
-        .collect();
-    if nodes.is_empty() {
-        return Ok(Vec::new());
+        serde_json::from_value(reply)
+            .map_err(|e| internal(format!("the probe's identify answer: {e}")))
     }
-    let reply = call(
-        bidi,
-        context,
-        "(...elements) => JSON.stringify(globalThis.__plumbProbe.tree.identify(elements))",
-        nodes,
-    )
-    .await?;
-    serde_json::from_value(reply).map_err(|e| internal(format!("the probe's identify answer: {e}")))
-}
 
-async fn explain(
-    bidi: &plumb_browser::bidi::BidiClient,
-    context: &str,
-    id: &str,
-    role: &str,
-    kind: &str,
-    hidden: bool,
-) -> ToolResult<Option<String>> {
-    let mut args: Vec<Value> = [id, role, kind]
-        .iter()
-        .map(|v| serde_json::json!({"type": "string", "value": v}))
-        .collect();
-    args.push(serde_json::json!({"type": "boolean", "value": hidden}));
-    let reply = call(
-        bidi,
-        context,
-        "(id, role, kind, hidden) => JSON.stringify(globalThis.__plumbProbe.tree.explain(id, role, kind, hidden))",
-        args,
-    )
-    .await?;
-    Ok(reply.as_str().map(str::to_owned))
+    /// Why the probe's node `n` is known to differ from the browser's by
+    /// `kind` ("role" or "name"), if it knows.
+    async fn explain(&self, n: &Node, kind: &str) -> ToolResult<Option<String>> {
+        let hidden = n.states.iter().any(|s| s == "hidden");
+        let mut args: Vec<Value> = [n.id.as_str(), n.role.as_str(), kind]
+            .iter()
+            .map(|v| serde_json::json!({"type": "string", "value": v}))
+            .collect();
+        args.push(serde_json::json!({"type": "boolean", "value": hidden}));
+        args.push(serde_json::json!({"type": "string", "value": self.browser.name()}));
+        let reply = call(
+            self.bidi,
+            self.context,
+            "(id, role, kind, hidden, browser) => \
+             JSON.stringify(globalThis.__plumbProbe.tree.explain(id, role, kind, hidden, browser))",
+            args,
+        )
+        .await?;
+        Ok(reply.as_str().map(str::to_owned))
+    }
 }
 
 /// Calls a function in the page whose answer is JSON text, and parses it.

@@ -16,7 +16,9 @@
 // are textboxes. Chromium's own tree differs on the first and last (it calls
 // an editable root generic and gives date inputs their own roles); the
 // cross-check (crates/plumb-semantic, web::cross_check) explains each
-// difference through `explain` and `identify` below.
+// difference through `explain` and `identify` below. Firefox's tree differs
+// in other places, each explained for Firefox alone, so that no Firefox
+// quirk excuses a wrong tree in Chrome.
 //
 // src/tree.ts and the atoms are bundled into generated/tree.js (npm run
 // bundle -w probe/web), which the daemon injects over WebDriver BiDi.
@@ -76,18 +78,28 @@ export interface Identified {
   explained: string | null;
 }
 
+/** The browser whose accessibility tree the probe is compared with. */
+export type Browser = "chrome" | "firefox";
+
 export interface TreeProbe {
   snapshot(): { version: number; root: TreeNode };
   hitTest(x: number, y: number): string | null;
   /** The probe's ids for elements the browser's accessibility locator found. */
-  identify(elements: Element[]): Identified[];
+  identify(elements: Element[], browser?: Browser): Identified[];
   /**
    * Why the probe's node is known to differ from the browser's tree:
    * `kind` "role" when the browser lacks it under its role, "name" when the
    * browser names it differently. `hidden` says whether the probe's node has
-   * the hidden state. Null when there is no known reason.
+   * the hidden state. Null when there is no known reason. `browser`
+   * defaults to Chrome.
    */
-  explain(id: string, role: string, kind: "role" | "name", hidden: boolean): string | null;
+  explain(
+    id: string,
+    role: string,
+    kind: "role" | "name",
+    hidden: boolean,
+    browser?: Browser,
+  ): string | null;
   stop(): void;
 }
 
@@ -95,8 +107,18 @@ export interface TreeProbe {
 const TEXTLIKE_INPUTS = new Set(["date", "datetime-local", "month", "week", "time", "color"]);
 
 /** Known reasons the probe's node differs from the browser's own tree. */
-function departure(el: Element, role: string, kind: "role" | "name", hidden: boolean): string | null {
+function departure(
+  el: Element,
+  role: string,
+  kind: "role" | "name",
+  hidden: boolean,
+  browser: Browser,
+): string | null {
   const t = tag(el);
+  if (browser === "firefox") {
+    const why = firefoxDeparture(el, role, kind);
+    if (why) return why;
+  }
   if (kind === "role") {
     if (role === "textbox" && isEditableRoot(el)) {
       return "Plumb reports an editable region as a textbox; the browser calls it generic";
@@ -131,6 +153,51 @@ function departure(el: Element, role: string, kind: "role" | "name", hidden: boo
   const label = el.getAttribute("aria-label");
   if (label !== null && label !== label.trim()) {
     return "the browser's locator does not match an aria-label with leading or trailing spaces";
+  }
+  return null;
+}
+
+/**
+ * Where Firefox's own tree differs from the probe's, found by running the
+ * fixtures in crates/plumb-semantic against Firefox 162.
+ */
+function firefoxDeparture(el: Element, role: string, kind: "role" | "name"): string | null {
+  const t = tag(el);
+  if (kind === "role") {
+    if (el.getRootNode() instanceof ShadowRoot) {
+      return "Firefox's accessibility locator does not search inside shadow roots";
+    }
+    if (role === "rowgroup" && ["tbody", "thead", "tfoot"].includes(t) && !el.hasAttribute("role")) {
+      return "Firefox does not expose a table's row groups";
+    }
+    const select = el.closest("select");
+    if (role === "option" && select && !select.multiple && select.size <= 1) {
+      return "Firefox's locator does not reach the options of a closed select";
+    }
+    if (role === "textbox" && t === "input" && (el as HTMLInputElement).type === "password") {
+      return "Firefox's locator does not report a password input as a textbox";
+    }
+    if (role === "img" && t === "img" && (el as HTMLImageElement).naturalWidth === 0) {
+      return "Firefox does not expose an image that has not loaded as an image";
+    }
+    if (role === "textbox" && t === "input" && (el as HTMLInputElement).type === "color") {
+      return "Plumb reports a colour input as a textbox; Firefox calls it a button";
+    }
+    return null;
+  }
+  if (role === "button" && t === "input" && (el as HTMLInputElement).type === "submit" && !el.hasAttribute("value")) {
+    return 'Firefox names a submit input without a value "Submit Query"';
+  }
+  if (t === "li" && getComputedStyle(el).display === "list-item" && getComputedStyle(el).listStyleType !== "none") {
+    return "Firefox puts a list item's marker in its name when the item has another role";
+  }
+  return null;
+}
+
+/** Known reasons Firefox has a node the probe leaves out. */
+function firefoxOnly(el: Element): string | null {
+  if (tag(el) === "figcaption") {
+    return "Firefox gives a figcaption the caption role; ARIA gives it none";
   }
   return null;
 }
@@ -702,16 +769,18 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
   doc.fonts?.addEventListener("loadingdone", schedule);
 
   return {
-    identify(elements) {
+    identify(elements, browser = "chrome") {
       return elements.map((el) => ({
         id: emitted.get(el) ?? null,
         label: collapse(el.getAttribute("aria-label") ?? el.textContent ?? "").slice(0, 80),
-        explained: emitted.has(el) ? null : browserOnly(el),
+        explained: emitted.has(el)
+          ? null
+          : (browser === "firefox" ? firefoxOnly(el) : null) ?? browserOnly(el),
       }));
     },
-    explain(id, role, kind, hidden) {
+    explain(id, role, kind, hidden, browser = "chrome") {
       const n = byId.get(id);
-      return n && isElement(n) ? departure(n, role, kind, hidden) : null;
+      return n && isElement(n) ? departure(n, role, kind, hidden, browser) : null;
     },
     snapshot() {
       flush();
