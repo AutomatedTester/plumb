@@ -636,6 +636,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_wheel_turns_over_the_container_that_holds_the_target() {
+        // A table on the left scrolls on its own; the viewport's centre is
+        // over the detail pane on the right, which would take the wheel.
+        let mut row = pay();
+        row.id = "e5".into();
+        row.name = "Event 5".into();
+        row.bounds = Bounds {
+            x: 20.0,
+            y: 900.0,
+            width: 200.0,
+            height: 20.0,
+        };
+        let mut table = node("t1", "table", "Events", (0.0, 50.0, 300.0, 550.0));
+        table.children = vec![row];
+        let detail = node("d1", "region", "Detail", (300.0, 0.0, 500.0, 600.0));
+        let p = FakePage::new(page(vec![table, detail]));
+        let t = FakeTimeline::default();
+        p.on_input(|s| {
+            let mut row = pay();
+            row.id = "e5".into();
+            row.name = "Event 5".into();
+            row.bounds = Bounds {
+                x: 20.0,
+                y: 300.0,
+                width: 200.0,
+                height: 20.0,
+            };
+            let mut table = node("t1", "table", "Events", (0.0, 50.0, 300.0, 550.0));
+            table.children = vec![row];
+            let detail = node("d1", "region", "Detail", (300.0, 0.0, 500.0, 600.0));
+            s.rerender(page(vec![table, detail]));
+        });
+
+        actor(&p, &t)
+            .perform(&tap("button", "Event 5"))
+            .await
+            .unwrap();
+
+        let scroll = p.inputs()[0][0]["actions"][0].clone();
+        let (x, y) = (scroll["x"].as_f64().unwrap(), scroll["y"].as_f64().unwrap());
+        assert!(
+            (0.0..300.0).contains(&x) && (50.0..600.0).contains(&y),
+            "the wheel turned at {x},{y}, outside the table"
+        );
+        assert!(scroll["deltaY"].as_f64().unwrap() > 0.0, "{scroll}");
+    }
+
+    #[tokio::test]
     async fn an_offscreen_node_is_scrolled_into_view_and_resolved_again() {
         let mut low = pay();
         low.bounds.y = 900.0;
