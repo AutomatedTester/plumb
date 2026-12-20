@@ -201,6 +201,18 @@ export type ClockBody =
   | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
   | { kind: "escaped"; api: string; detail?: string };
 
+/** Plumb's record, on the action stream, that a run's browser state was
+ * restored from a snapshot before the app opened. state is the blob holding
+ * the SnapshotState (not blob: a body with a blob field is a BlobRef). */
+export interface SnapshotRestoredBody {
+  source: "plumb";
+  event: "snapshot.restored";
+  name: string;
+  id: string;
+  state: string;
+  bytes: number;
+}
+
 /** A run's record. test and commit let divergence find the accepted baseline. */
 export interface Run {
   id: string;

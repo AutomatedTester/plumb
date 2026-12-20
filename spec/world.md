@@ -142,6 +142,12 @@ a preload script in the test's first browsing context), and answers `not_found` 
 has saved. Phase 2 snapshots browser state only; server state comes from
 tapes.
 
+A run that starts from a snapshot records it on the action stream when the
+restore finishes, before the app opens: `SnapshotRestoredBody` in
+[`timeline.schema.json`](timeline.schema.json), `{"source": "plumb",
+"event": "snapshot.restored"}` with the snapshot's name and id, `state`
+(the blob holding its `SnapshotState`) and that blob's size in `bytes`.
+
 ## Changing it
 
 The `[world]` table, the tape format and the event bodies change only in a
