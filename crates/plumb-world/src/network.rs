@@ -40,7 +40,7 @@ use plumb_protocol::{
 };
 use serde_json::{json, Value};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
     task::{JoinHandle, JoinSet},
 };
 
@@ -60,6 +60,14 @@ const UNTAPED_HEADERS: [&str; 6] = [
 
 /// The largest response body record mode keeps, in bytes.
 pub const MAX_RECORDED_BODY: u64 = 16 * 1024 * 1024;
+
+/// How long [`Interceptor::stop`] waits for redirect hops still due.
+/// Chrome can follow a redirect without announcing the next hop, and the
+/// page can read that hop's response before the browser sends
+/// `network.responseCompleted` for it, so a test that stops right after a
+/// fetch would otherwise lose the hop from its tape. A redirect the page
+/// asked not to follow (`redirect: "manual"`) costs this wait once.
+const STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Anything that owns a BiDi connection the interceptor can use.
 pub trait HasBidi: Send + Sync + 'static {
@@ -146,6 +154,10 @@ struct State {
     /// Record mode: one slot per request sent, filled when it completes.
     slots: Vec<Option<TapeEntry>>,
     waiting: HashMap<(String, u64), (usize, TapeRequest)>,
+    /// Redirect hops due next, by request and redirect count: each is
+    /// settled once the browser announces the hop, sends its response, or
+    /// the request fails.
+    next_hops: HashSet<(String, u64)>,
     tool_errors: Vec<String>,
 }
 
@@ -153,6 +165,8 @@ struct State {
 pub struct Interceptor {
     owner: Arc<dyn HasBidi>,
     state: Arc<Mutex<State>>,
+    /// Signalled each time the task has handled an event.
+    progress: Arc<Notify>,
     intercept: Option<String>,
     collector: Option<String>,
     subscription: Option<String>,
@@ -180,6 +194,7 @@ impl Interceptor {
         let mut me = Self {
             owner: owner.clone(),
             state: state.clone(),
+            progress: Arc::new(Notify::new()),
             intercept: None,
             collector: None,
             subscription: None,
@@ -236,6 +251,7 @@ impl Interceptor {
         let task = Task {
             owner,
             state,
+            progress: me.progress.clone(),
             gate,
             intercept: me.intercept.clone(),
             collector: me.collector.clone(),
@@ -272,6 +288,9 @@ impl Interceptor {
         let mut tool_errors = Vec::new();
         let owner = self.owner.clone();
         let bidi = owner.bidi();
+        if self.task.as_ref().is_some_and(|t| !t.is_finished()) {
+            self.wait_for_next_hops().await;
+        }
         // Barrier: every event sent before this reply is already queued,
         // and the task handles queued events before it ends.
         if let Some(intercept) = self.intercept.take() {
@@ -305,6 +324,27 @@ impl Interceptor {
             recorded: state.slots.drain(..).flatten().collect(),
             incomplete,
             tool_errors,
+        }
+    }
+
+    /// Waits, up to [`STRAGGLER_GRACE`], until no redirect is waiting
+    /// for its next hop. A request still waiting for its response is not
+    /// waited for: it may never end (a stream, a long poll), and is
+    /// reported incomplete.
+    async fn wait_for_next_hops(&self) {
+        let deadline = tokio::time::Instant::now() + STRAGGLER_GRACE;
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                if lock(&self.state).next_hops.is_empty() {
+                    return;
+                }
+            }
+            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+                return;
+            }
         }
     }
 
@@ -558,6 +598,7 @@ fn tape_body(v: &Value) -> (Option<String>, Option<BodyEncoding>) {
 struct Task {
     owner: Arc<dyn HasBidi>,
     state: Arc<Mutex<State>>,
+    progress: Arc<Notify>,
     gate: Gate,
     intercept: Option<String>,
     collector: Option<String>,
@@ -615,6 +656,7 @@ impl Task {
                 lock(&self.state).tool_errors.push(e.to_string());
             }
         }
+        self.progress.notify_waiters();
     }
 
     fn ours(&self, params: &Value) -> bool {
@@ -628,13 +670,15 @@ impl Task {
     }
 
     async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
-        self.seen.insert((
+        let hop = (
             params["request"]["request"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
             params["redirectCount"].as_u64().unwrap_or(0),
-        ));
+        );
+        lock(&self.state).next_hops.remove(&hop);
+        self.seen.insert(hop);
         if escaped(params) {
             let request = &params["request"];
             lock(&self.state).tool_errors.push(format!(
@@ -771,9 +815,27 @@ impl Task {
     async fn completed(&mut self, params: &Value) -> ToolResult<()> {
         let id = params["request"]["request"].as_str().unwrap_or_default();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
-        let waiting = lock(&self.state)
-            .waiting
-            .remove(&(id.to_owned(), redirect_count));
+        let waiting = {
+            let mut state = lock(&self.state);
+            state.next_hops.remove(&(id.to_owned(), redirect_count));
+            let response = &params["response"];
+            // Only the statuses a browser follows.
+            let redirects = matches!(
+                response["status"].as_u64(),
+                Some(301 | 302 | 303 | 307 | 308)
+            ) && !self.seen.contains(&(id.to_owned(), redirect_count + 1))
+                && response["headers"].as_array().is_some_and(|headers| {
+                    headers.iter().any(|h| {
+                        h["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("location"))
+                    })
+                });
+            if redirects {
+                state.next_hops.insert((id.to_owned(), redirect_count + 1));
+            }
+            state.waiting.remove(&(id.to_owned(), redirect_count))
+        };
         let Some((slot, request)) = waiting.or_else(|| self.unseen(params)) else {
             return Ok(());
         };
@@ -879,10 +941,11 @@ impl Task {
     fn failed(&mut self, params: &Value) {
         let id = params["request"]["request"].as_str().unwrap_or_default();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
-        // A request that failed on the real network has nothing to tape.
-        lock(&self.state)
-            .waiting
-            .remove(&(id.to_owned(), redirect_count));
+        // A request that failed on the real network has nothing to tape,
+        // and no next hop.
+        let mut state = lock(&self.state);
+        state.waiting.remove(&(id.to_owned(), redirect_count));
+        state.next_hops.retain(|(request, _)| request != id);
     }
 }
 
