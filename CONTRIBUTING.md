@@ -43,7 +43,14 @@ PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
 `plumb ci` builds every Cargo and npm target, runs every test, and records
 the run as a timeline under `target/plumb/timelines`. `plumb test --affected`
 skips tests whose dependency hash has not changed since they last passed,
-and `plumb query <run>` prints a run's events.
+and `plumb query <run>` prints a run's events. `plumb view` serves the live
+view of those runs (including runs still going) at http://127.0.0.1:7778/;
+build it first with `npm run build -w liveview`.
+
+With `PLUMB_CHROMEDRIVER` set (see the browser tests), the daemon also runs
+browser sessions in real Chrome over WebDriver BiDi, and
+`PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e` runs the e2e
+suite through it.
 
 ### Browser tests
 
