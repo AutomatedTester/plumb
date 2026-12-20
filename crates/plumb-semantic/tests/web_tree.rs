@@ -1,0 +1,773 @@
+//! The web tree probe in real Chrome, driven only through Plumb's own
+//! WebDriver BiDi driver (`plumb-browser`). One fixture per common pattern.
+//!
+//! These need chromedriver and a Chrome of the same major version; see
+//! `support::launch`. Without them a test says so and passes, unless
+//! `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+
+mod web;
+
+use plumb_protocol::protocol::{ProbeMessage, TreeDiff, TreeOp};
+use plumb_semantic::{TreeSource, TreeStore};
+use web::*;
+
+struct Fixture {
+    name: &'static str,
+    html: &'static str,
+    tree: &'static str,
+}
+
+const FIXTURES: &[Fixture] = &[
+    Fixture {
+        name: "headings, paragraphs and links",
+        html: r##"<h1>Shop</h1><p>Hello <a href="#x">world</a></p>"##,
+        tree: r##"
+heading "Shop"
+paragraph ""
+  text "Hello"
+  link "world" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "generic containers are flattened away",
+        html: r##"<div><div><span>Hi</span></div><div><button>Go</button></div></div>"##,
+        tree: r##"
+text "Hi"
+button "Go" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "whitespace in text collapses",
+        html: r##"<p>  Lots   of
+  space </p>"##,
+        tree: r##"
+paragraph ""
+  text "Lots of space"
+"##,
+    },
+    Fixture {
+        name: "an anchor without href is just text",
+        html: r##"<a href="/a">Home</a><a>Not a link</a>"##,
+        tree: r##"
+link "Home" [focusable] {press}
+text "Not a link"
+"##,
+    },
+    Fixture {
+        name: "images are named by alt; empty alt is decoration",
+        html: r##"<img alt="Logo" width="10" height="10"><img alt="" width="10" height="10">"##,
+        tree: r##"
+img "Logo"
+"##,
+    },
+    Fixture {
+        name: "lists",
+        html: r##"<ul><li>Socks</li><li>Shoes <button>Delete</button></li></ul>"##,
+        tree: r##"
+list ""
+  listitem ""
+    text "Socks"
+  listitem ""
+    text "Shoes"
+    button "Delete" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "landmarks",
+        html: r##"<header>Top</header><nav aria-label="Main"><a href="#">Home</a></nav>
+       <main><h1>Hi</h1><section>Plain</section><section aria-label="Deals">Cheap</section></main>
+       <aside>Side</aside><footer>Bottom</footer>"##,
+        tree: r##"
+banner ""
+  text "Top"
+navigation "Main"
+  link "Home" [focusable] {press}
+main ""
+  heading "Hi"
+  text "Plain"
+  region "Deals"
+    text "Cheap"
+complementary ""
+  text "Side"
+contentinfo ""
+  text "Bottom"
+"##,
+    },
+    Fixture {
+        name: "tables",
+        html: r##"<table><caption>Prices</caption>
+        <tr><th>Item</th><th>Cost</th></tr>
+        <tr><td>Socks</td><td>£3</td></tr></table>"##,
+        tree: r##"
+table "Prices"
+  text "Prices"
+  row "Item Cost"
+    columnheader "Item"
+    columnheader "Cost"
+  row "Socks £3"
+    cell "Socks"
+    cell "£3"
+"##,
+    },
+    Fixture {
+        name: "label for",
+        html: r##"<label for="e">Email</label><input id="e" type="email">"##,
+        tree: r##"
+text "Email"
+textbox "Email" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "a wrapping label",
+        html: r##"<label>Name <input></label>"##,
+        tree: r##"
+text "Name"
+textbox "Name" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "aria-labelledby",
+        html: r##"<span id="l">Search the shop</span><input type="search" aria-labelledby="l">"##,
+        tree: r##"
+text "Search the shop"
+searchbox "Search the shop" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "aria-label wins over content",
+        html: r##"<button aria-label="Close">×</button>"##,
+        tree: r##"
+button "Close" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "placeholder and title are last resorts",
+        html: r##"<input placeholder="Postcode"><button title="Help"></button>"##,
+        tree: r##"
+textbox "Postcode" = "" [focusable] {type}
+button "Help" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "names from content include nested elements' names",
+        html: r##"<button><img alt="Cart" width="8" height="8"> (3)</button>"##,
+        tree: r##"
+button "Cart (3)" [focusable] {press}
+  img "Cart"
+"##,
+    },
+    Fixture {
+        name: "checkboxes and radios",
+        html: r##"<label><input type="checkbox" checked> Gift wrap</label>
+       <label><input type="radio" name="s"> Fast</label>
+       <label><input type="radio" name="s" checked> Free</label>"##,
+        tree: r##"
+checkbox "Gift wrap" [focusable checked] {press}
+text "Gift wrap"
+radio "Fast" [focusable] {press}
+text "Fast"
+radio "Free" [focusable checked] {press}
+text "Free"
+"##,
+    },
+    Fixture {
+        name: "a select is a combobox whose value is the chosen option",
+        html: r##"<label for="c">Country</label>
+       <select id="c"><option>France</option><option selected>Spain</option></select>"##,
+        tree: r##"
+text "Country"
+combobox "Country" = "Spain" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "a multi-select is a listbox of options",
+        html: r##"<select multiple aria-label="Sizes"><option selected>S</option><option>M</option></select>"##,
+        tree: r##"
+listbox "Sizes" [focusable]
+  option "S" [selected] {press}
+  option "M" {press}
+"##,
+    },
+    Fixture {
+        name: "textarea, readonly and required",
+        html: r##"<label>Notes <textarea required readonly>hi</textarea></label>"##,
+        tree: r##"
+text "Notes"
+textbox "Notes" = "hi" [focusable readonly required] {type}
+"##,
+    },
+    Fixture {
+        name: "a disabled fieldset disables what it holds",
+        html: r##"<fieldset disabled><legend>Card</legend><input aria-label="Number"><button>Pay</button></fieldset>"##,
+        tree: r##"
+group "Card" [disabled]
+  text "Card"
+  textbox "Number" = "" [disabled] {type}
+  button "Pay" [disabled] {press}
+"##,
+    },
+    Fixture {
+        name: "aria-invalid",
+        html: r##"<input aria-label="Email" aria-invalid="true">"##,
+        tree: r##"
+textbox "Email" = "" [focusable invalid] {type}
+"##,
+    },
+    Fixture {
+        name: "input buttons",
+        html: r##"<form aria-label="Login"><input type="submit"><input type="reset"><input type="button" value="Help"></form>"##,
+        tree: r##"
+form "Login"
+  button "Submit" [focusable] {press}
+  button "Reset" [focusable] {press}
+  button "Help" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "number inputs, sliders and progress",
+        html: r##"<input type="number" aria-label="Qty" value="2">
+       <input type="range" aria-label="Volume" min="0" max="10" value="7">
+       <progress aria-label="Upload" value="30" max="100"></progress>"##,
+        tree: r##"
+spinbutton "Qty" = "2" [focusable] {type}
+slider "Volume" = "7" [focusable]
+progressbar "Upload" = "30"
+"##,
+    },
+    Fixture {
+        name: "contenteditable is a textbox",
+        html: r##"<div contenteditable="true" aria-label="Editor">Hi</div>"##,
+        tree: r##"
+textbox "Editor" = "Hi" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "the focused element",
+        html: r##"<input aria-label="A"><script>document.querySelector("input").focus()</script>"##,
+        tree: r##"
+textbox "A" = "" [focusable focused] {type}
+"##,
+    },
+    Fixture {
+        name: "a modal dialog hides what is behind it",
+        html: r##"<button>Behind</button><dialog><button>Pay</button></dialog>
+       <script>document.querySelector("dialog").showModal()</script>"##,
+        tree: r##"
+button "Behind" [hidden focusable] {press}
+dialog "" [modal]
+  button "Pay" [focusable focused] {press}
+"##,
+    },
+    Fixture {
+        name: "an ARIA dialog named by its heading",
+        html: r##"<div role="dialog" aria-modal="true" aria-labelledby="t"><h2 id="t">Payment</h2><button>Pay</button></div>"##,
+        tree: r##"
+dialog "Payment" [modal]
+  heading "Payment"
+  button "Pay" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "menus",
+        html: r##"<button aria-haspopup="menu" aria-expanded="true">File</button>
+       <ul role="menu"><li role="menuitem">Open</li><li role="menuitem" aria-disabled="true">Save</li></ul>"##,
+        tree: r##"
+button "File" [focusable expanded] {press}
+menu ""
+  menuitem "Open" {press}
+  menuitem "Save" [disabled] {press}
+"##,
+    },
+    Fixture {
+        name: "tabs",
+        html: r##"<div role="tablist"><button role="tab" aria-selected="true">One</button>
+       <button role="tab" aria-selected="false">Two</button></div>
+       <div role="tabpanel" aria-label="One">Body</div>"##,
+        tree: r##"
+tablist ""
+  tab "One" [focusable selected] {press}
+  tab "Two" [focusable] {press}
+tabpanel "One"
+  text "Body"
+"##,
+    },
+    Fixture {
+        name: "details and summary",
+        html: r##"<details open><summary>More</summary>Shown</details><details><summary>Less</summary>Folded</details>"##,
+        tree: r##"
+group ""
+  button "More" [focusable expanded] {press}
+  text "Shown"
+group ""
+  button "Less" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "what is not rendered or is aria-hidden is left out",
+        html: r##"<button style="display:none">A</button><button style="visibility:hidden">B</button>
+       <div aria-hidden="true"><button>C</button></div><button hidden>D</button>
+       <div style="visibility:hidden"><button style="visibility:visible">E</button></div>"##,
+        tree: r##"
+button "E" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "transparent and zero-size elements are hidden",
+        html: r##"<button style="opacity:0">Ghost</button>
+       <div style="opacity:0"><button>Deep ghost</button></div>
+       <button style="width:0;height:0;padding:0;border:0;overflow:hidden">Tiny</button>"##,
+        tree: r##"
+button "Ghost" [hidden focusable] {press}
+button "Deep ghost" [hidden focusable] {press}
+button "Tiny" [hidden focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "an element covered by another is hidden",
+        html: r##"<button>Under</button><div style="position:fixed;inset:0;background:white"></div>"##,
+        tree: r##"
+button "Under" [hidden focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "an element scrolled out of view is not hidden",
+        html: r##"<div style="height:2000px"></div><button>Far</button>"##,
+        tree: r##"
+button "Far" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "open shadow roots and slotted content are in the tree",
+        html: r##"<script>customElements.define("x-card", class extends HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML =
+      '<h2>Card</h2><slot></slot><label for="q">Qty</label><input id="q" type="number"><button>Buy</button>'; }
+  });</script><x-card><span>Slotted</span></x-card>"##,
+        tree: r##"
+heading "Card"
+text "Slotted"
+text "Qty"
+spinbutton "Qty" = "" [focusable] {type}
+button "Buy" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "a link that wraps across lines is not hidden",
+        html: r##"<p style="width:200px;font:20px/30px monospace;margin:0">aaaaaaaaaaaaa <a href="#">go home</a> bbbbbbbbbbbbbbbbbbbbbbbbbbbb</p>"##,
+        tree: r##"
+paragraph ""
+  text "aaaaaaaaaaaaa"
+  link "go home" [focusable] {press}
+  text "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"##,
+    },
+    Fixture {
+        name: "pointer-events: none does not hide",
+        html: r##"<button style="pointer-events:none">Save</button><p><span style="pointer-events:none">Label text</span></p>"##,
+        tree: r##"
+button "Save" [focusable] {press}
+paragraph ""
+  text "Label text"
+"##,
+    },
+    Fixture {
+        name: "text slotted into a shadow root is not hidden",
+        html: r##"<my-el>Slotted text</my-el><script>customElements.define("my-el", class extends HTMLElement {
+        constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>"; } });</script>"##,
+        tree: r##"
+text "Slotted text"
+"##,
+    },
+    Fixture {
+        name: "password values are masked",
+        html: r##"<input type="password" aria-label="Password" value="s3cret">"##,
+        tree: r##"
+textbox "Password" = "••••••" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "labels name controls from images, aria-label and blocks",
+        html: r##"<label><img alt="Search" width="8" height="8"> <input></label>
+       <label><div>First</div><div>Name</div><input></label>"##,
+        tree: r##"
+img "Search"
+textbox "Search" = "" [focusable] {type}
+text "First"
+text "Name"
+textbox "First Name" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "aria-labelledby skips an empty aria-label on the referenced element",
+        html: r##"<span id="l" aria-label="">Quantity</span><input aria-labelledby="l">"##,
+        tree: r##"
+text "Quantity"
+textbox "Quantity" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "display: contents keeps an element's role",
+        html: r##"<ul style="display:contents"><li>One</li></ul><button style="display:contents">Go</button>"##,
+        tree: r##"
+list ""
+  listitem ""
+    text "One"
+button "Go" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "content clipped by an overflow container is hidden",
+        html: r##"<div style="width:400px;overflow:hidden"><div style="display:flex;width:1200px">
+        <button style="width:400px;flex:none">Slide1</button>
+        <button style="width:400px;flex:none">Slide2</button>
+        <button style="width:400px;flex:none">Slide3</button></div></div>"##,
+        tree: r##"
+button "Slide1" [focusable] {press}
+button "Slide2" [hidden focusable] {press}
+button "Slide3" [hidden focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "content placed off the page is hidden",
+        html: r##"<a href="#main" style="position:absolute;left:-10000px">Skip</a>"##,
+        tree: r##"
+link "Skip" [hidden focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "hidden=until-found content is left out",
+        html: r##"<div hidden="until-found"><button>Btn</button></div><p>Seen</p>"##,
+        tree: r##"
+paragraph ""
+  text "Seen"
+"##,
+    },
+    Fixture {
+        name: "inert content is hidden and cannot take focus",
+        html: r##"<div inert><button>Off</button></div>"##,
+        tree: r##"
+button "Off" [hidden] {press}
+"##,
+    },
+    Fixture {
+        name: "file and list inputs",
+        html: r##"<input type="file" aria-label="Upload"><input list="d" aria-label="City"><datalist id="d"><option>Paris</option></datalist>"##,
+        tree: r##"
+button "Upload" [focusable] {press}
+combobox "City" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "a container whose centre is covered is not hidden",
+        html: r##"<main style="height:400px"><h1>Top</h1></main>
+       <div style="position:fixed;left:0;right:0;top:150px;height:100px;background:white"></div>"##,
+        tree: r##"
+main ""
+  heading "Top"
+"##,
+    },
+];
+
+#[tokio::test]
+async fn every_fixture_produces_its_expected_tree() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    assert!(
+        FIXTURES.len() >= 30,
+        "the plan asks for at least 30 patterns"
+    );
+    let mut failures = Vec::new();
+    for f in FIXTURES {
+        page.load(f.html).await;
+        let (_, root) = within(page.tree.snapshot()).await.unwrap();
+        let got = outline_children(&root);
+        let want = f.tree.trim_matches('\n');
+        if got != want {
+            failures.push(format!("{}\n--- want\n{want}\n--- got\n{got}\n", f.name));
+        }
+    }
+    page.close().await;
+    assert!(
+        failures.is_empty(),
+        "{} of {} fixtures differ:\n\n{}",
+        failures.len(),
+        FIXTURES.len(),
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn the_root_is_the_document_covering_the_viewport() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(
+        r#"<title>Checkout</title>
+        <button style="position:absolute;left:10px;top:20px;width:100px;height:30px">B</button>"#,
+    )
+    .await;
+    let (version, root) = within(page.tree.snapshot()).await.unwrap();
+    assert!(version >= 1);
+    assert_eq!(root.id, "n0");
+    assert_eq!(root.role, "document");
+    assert_eq!(root.name, "Checkout");
+    assert_eq!(root.owner.as_deref(), Some("page"));
+    assert_eq!(
+        (
+            root.bounds.x,
+            root.bounds.y,
+            root.bounds.width,
+            root.bounds.height
+        ),
+        (0.0, 0.0, 800.0, 600.0)
+    );
+    let b = find(&root, "button", "B").unwrap();
+    assert_eq!(
+        (b.bounds.x, b.bounds.y, b.bounds.width, b.bounds.height),
+        (10.0, 20.0, 100.0, 30.0)
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn ids_are_stable_while_the_element_lives() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<button>A</button><button>B</button>").await;
+    let (_, first) = within(page.tree.snapshot()).await.unwrap();
+    let (_, again) = within(page.tree.snapshot()).await.unwrap();
+    assert_eq!(first, again);
+    page.close().await;
+}
+
+#[tokio::test]
+async fn hit_testing_returns_the_deepest_node() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(
+        r#"<button style="position:absolute;left:0;top:0;width:100px;height:40px"><span>Pay</span></button>
+        <x-card style="position:absolute;left:0;top:100px"></x-card>
+        <script>customElements.define("x-card", class extends HTMLElement {
+          constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<button>Buy</button>"; } });</script>"#,
+    )
+    .await;
+    let (_, root) = within(page.tree.snapshot()).await.unwrap();
+    let pay = find(&root, "button", "Pay").unwrap();
+    assert_eq!(
+        within(page.tree.hit_test(50.0, 20.0)).await.unwrap(),
+        Some(pay.id.clone())
+    );
+    let buy = find(&root, "button", "Buy").unwrap();
+    let (x, y) = centre(buy);
+    assert_eq!(
+        within(page.tree.hit_test(x, y)).await.unwrap(),
+        Some(buy.id.clone()),
+        "into shadow roots"
+    );
+    assert_eq!(
+        within(page.tree.hit_test(700.0, 500.0)).await.unwrap(),
+        Some(root.id.clone())
+    );
+    assert_eq!(
+        within(page.tree.hit_test(-5.0, 9000.0)).await.unwrap(),
+        None
+    );
+    page.close().await;
+}
+
+/// The diffs the probe sent after `version`, until one reaches a version at
+/// least `until`.
+async fn diffs_after(page: &Page, version: u64) -> Vec<TreeDiff> {
+    let mut out = Vec::new();
+    loop {
+        match within(page.next_message()).await.unwrap() {
+            ProbeMessage::TreeDiff { diff } if diff.from_version >= version => {
+                out.push(diff);
+                return out;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_added_element_sends_an_add_op_with_the_next_version() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<ul><li>Socks</li></ul>").await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.eval(r#"const li = document.createElement("li"); li.textContent = "Shoes"; document.querySelector("ul").append(li)"#).await;
+    let d = diffs_after(&page, v).await.remove(0);
+    assert_eq!((d.from_version, d.to_version), (v, v + 1));
+    let adds = d
+        .ops
+        .iter()
+        .filter(|o| matches!(o, TreeOp::Add { .. }))
+        .count();
+    assert_eq!(adds, 1, "{d:?}");
+    assert!(
+        d.ops.iter().all(|o| !matches!(o, TreeOp::Remove { .. })),
+        "{d:?}"
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn a_changed_attribute_sends_a_change_op() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<button>Pay</button>").await;
+    let (v, root) = within(page.tree.snapshot()).await.unwrap();
+    let pay = find(&root, "button", "Pay").unwrap().id.clone();
+    page.eval(r#"document.querySelector("button").setAttribute("disabled", "")"#)
+        .await;
+    let d = diffs_after(&page, v).await.remove(0);
+    let TreeOp::Change { id, fields } = &d.ops[0] else {
+        panic!("{d:?}");
+    };
+    assert_eq!(id, &pay);
+    assert_eq!(
+        fields.states.as_deref(),
+        Some(&["disabled".to_string()][..])
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn typing_sends_the_new_value() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(r#"<input aria-label="Name" autofocus>"#).await;
+    page.eval(r#"document.querySelector("input").focus()"#)
+        .await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.type_text("Ada").await;
+    let (_, root) = within(page.tree.snapshot()).await.unwrap();
+    assert_eq!(
+        find(&root, "textbox", "Name").unwrap().value.as_deref(),
+        Some("Ada")
+    );
+    let sent = diffs_after(&page, v).await;
+    assert!(!sent.is_empty());
+    page.close().await;
+}
+
+#[tokio::test]
+async fn a_removed_element_sends_a_remove_op() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<p>Keep</p><button>Gone</button>").await;
+    let (v, root) = within(page.tree.snapshot()).await.unwrap();
+    let gone = find(&root, "button", "Gone").unwrap().id.clone();
+    page.eval(r#"document.querySelector("button").remove()"#)
+        .await;
+    let d = diffs_after(&page, v).await.remove(0);
+    assert_eq!(d.ops, vec![TreeOp::Remove { id: gone }]);
+    page.close().await;
+}
+
+#[tokio::test]
+async fn late_content_arrives_as_a_diff() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(
+        r#"<main></main><script>setTimeout(() => {
+          document.querySelector("main").innerHTML = "<h1>Order confirmed</h1>";
+        }, 300)</script>"#,
+    )
+    .await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    let d = diffs_after(&page, v).await.remove(0);
+    let added = d.ops.iter().find_map(|o| match o {
+        TreeOp::Add { node, .. } => Some(node.name.clone()),
+        _ => None,
+    });
+    assert_eq!(added.as_deref(), Some("Order confirmed"), "{d:?}");
+    page.close().await;
+}
+
+#[tokio::test]
+async fn a_change_nobody_can_perceive_moves_no_version() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<button>Pay</button>").await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.eval(r#"document.querySelector("button").setAttribute("data-x", "1"); await new Promise((r) => setTimeout(r, 200))"#).await;
+    let (after, _) = within(page.tree.snapshot()).await.unwrap();
+    assert_eq!(after, v);
+    page.close().await;
+}
+
+#[tokio::test]
+async fn hovering_that_reveals_content_sends_a_diff() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(
+        r##"<style>#m{display:none} #h:hover #m{display:block}</style>
+        <div id="h" style="width:200px;height:50px"><button>Menu</button><a id="m" href="#">Open</a></div>"##,
+    )
+    .await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.move_pointer(20, 20).await;
+    let d = diffs_after(&page, v).await.remove(0);
+    assert!(format!("{d:?}").contains("\"Open\""), "{d:?}");
+    page.close().await;
+}
+
+#[tokio::test]
+async fn scrolling_inside_a_shadow_root_sends_a_diff() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(
+        r#"<x-s></x-s><script>customElements.define("x-s", class extends HTMLElement {
+          constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML =
+            '<div id="s" style="height:50px;overflow:auto"><button style="display:block;height:50px">A</button><button style="display:block;height:50px">B</button></div>'; } });</script>"#,
+    )
+    .await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.eval(r#"document.querySelector("x-s").shadowRoot.getElementById("s").scrollTop = 50"#)
+        .await;
+    let d = diffs_after(&page, v).await;
+    assert!(!d.is_empty());
+    page.close().await;
+}
+
+#[tokio::test]
+async fn diffs_applied_in_order_by_the_daemon_store_rebuild_the_latest_tree() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<ul><li>A</li><li>B</li><li>C</li></ul><button>Go</button>")
+        .await;
+    let (v, root) = within(page.tree.snapshot()).await.unwrap();
+    let mut store = TreeStore::new(v, root).unwrap();
+    page.eval(
+        r#"const tick = () => new Promise((r) => setTimeout(r, 30));
+        const ul = document.querySelector("ul");
+        ul.append(ul.firstElementChild); await tick();
+        document.querySelector("button").textContent = "Stop"; await tick();
+        ul.insertAdjacentHTML("afterbegin", "<li>Z <button>x</button></li>"); await tick();
+        ul.children[2].remove(); await tick();"#,
+    )
+    .await;
+    let (last_version, last) = within(page.tree.snapshot()).await.unwrap();
+    while store.version() < last_version {
+        if let ProbeMessage::TreeDiff { diff } = within(page.next_message()).await.unwrap() {
+            if diff.from_version >= store.version() {
+                store.apply(&diff).unwrap();
+            }
+        }
+    }
+    assert_eq!(store.root(), &last);
+    page.close().await;
+}

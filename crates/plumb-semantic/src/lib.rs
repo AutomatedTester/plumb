@@ -15,6 +15,7 @@
 mod diff;
 mod resolve;
 mod store;
+pub mod web;
 
 pub use diff::diff_trees;
 pub use resolve::{resolve, Resolution};

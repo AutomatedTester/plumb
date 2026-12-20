@@ -13,9 +13,7 @@
   "scripts": {
     "build": "tsc -p .",
     "typecheck": "tsc -p tsconfig.check.json",
-    "test": "node --test \"test/**/*.test.ts\""
-  },
-  "devDependencies": {
-    "playwright-core": "^1.63.0"
+    "test": "node --test \"test/**/*.test.ts\"",
+    "bundle": "node scripts/bundle.ts"
   }
 }
