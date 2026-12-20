@@ -38,6 +38,8 @@ pub struct Cargo {
     root: PathBuf,
     cargo: OsString,
     runner: TestRunner,
+    #[cfg(test)]
+    env_for_test: Option<(&'static str, &'static str)>,
 }
 
 impl Cargo {
@@ -62,6 +64,8 @@ impl Cargo {
             root: root.into(),
             cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
             runner,
+            #[cfg(test)]
+            env_for_test: None,
         }
     }
 
@@ -255,8 +259,12 @@ const NEXTEST_CONFIG: &str =
 
 impl Cargo {
     fn run(&self, args: &[OsString]) -> ToolResult<Output> {
-        Command::new(&self.cargo)
-            .args(args)
+        let mut cmd = Command::new(&self.cargo);
+        #[cfg(test)]
+        if let Some((k, v)) = self.env_for_test {
+            cmd.env(k, v);
+        }
+        cmd.args(args)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()
@@ -716,6 +724,29 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let items = cargo.build(&["cargo:app".into()]).unwrap();
         assert_eq!(items[0].outcome, ItemOutcome::Fail);
         assert!(items[0].reason.as_deref().unwrap().contains("error"));
+    }
+
+    #[test]
+    fn the_first_error_ignores_terminal_colours() {
+        let stderr = "\x1b[1m\x1b[92m   Compiling\x1b[0m ct v0.1.0\n\
+            \x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: cannot find value `nope`\x1b[0m\n\
+            \x1b[1m\x1b[91merror\x1b[0m: could not compile `ct`\n\
+            \x1b[1m\x1b[33mwarning\x1b[0m: build failed, waiting for other jobs\n";
+        assert_eq!(
+            first_error(stderr.as_bytes()),
+            "error[E0425]: cannot find value `nope`"
+        );
+    }
+
+    #[test]
+    fn nested_cargo_runs_without_colour() {
+        let t = workspace("");
+        fs::write(t.path().join("app/src/main.rs"), "fn main() { nope }").unwrap();
+        let mut cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        cargo.env_for_test = Some(("CARGO_TERM_COLOR", "always"));
+        let items = cargo.build(&["cargo:app".into()]).unwrap();
+        let reason = items[0].reason.as_deref().unwrap();
+        assert!(reason.starts_with("error"), "{reason:?}");
     }
 
     #[test]
