@@ -1,16 +1,16 @@
-//! The idle probe (`probe/web/generated/idle.js`) in real Chrome, driven
-//! only through Plumb's own WebDriver BiDi driver, settling the way the
-//! action pipeline does.
+//! The idle probe (`probe/web/generated/idle.js`) in a real browser (Chrome,
+//! or Firefox with `PLUMB_BROWSER=firefox`), driven only through Plumb's own
+//! WebDriver BiDi driver, settling the way the action pipeline does.
 //!
-//! These need chromedriver and a Chrome of the same major version (see
-//! `LaunchOptions::from_env`). Without them a test says so and passes,
-//! unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+//! These need that browser (see `LaunchOptions::try_from_env`). Without it
+//! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as it
+//! is in CI.
 
 use std::time::Duration;
 
 use plumb_act::{settle, SettleFrom};
 use plumb_browser::{
-    chromium::{Chromium, LaunchOptions},
+    browser::{Browser, BrowserKind, LaunchOptions},
     BrowserSession,
 };
 use serde_json::{json, Value};
@@ -25,16 +25,19 @@ const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
 /// The ceiling an action settles within.
 const CEILING: Duration = Duration::from_secs(10);
 
-async fn launch() -> Option<Chromium> {
-    let Some(options) = LaunchOptions::from_env() else {
-        assert!(
-            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-        );
-        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
+async fn launch() -> Option<Browser> {
+    let options = match LaunchOptions::try_from_env() {
+        Ok(options) => options,
+        Err(missing) => {
+            assert!(
+                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                "PLUMB_REQUIRE_BROWSER is set but {missing}"
+            );
+            eprintln!("skipped: {missing}");
+            return None;
+        }
     };
-    let browser = within(Chromium::launch(&options)).await.unwrap();
+    let browser = within(Browser::launch(&options)).await.unwrap();
     // The idle probe in every document, frames included, the way the
     // daemon's preload installs it.
     within(browser.add_preload_script(&format!(
@@ -77,7 +80,7 @@ async fn serve(html: &'static str) -> String {
 }
 
 /// Opens the page and waits for its probe's first idle.
-async fn open(browser: &Chromium, html: &'static str) {
+async fn open(browser: &Browser, html: &'static str) {
     let url = serve(html).await;
     within(browser.navigate(&url)).await.unwrap();
     within(settle(browser, SettleFrom::Load, CEILING))
@@ -163,19 +166,24 @@ async fn the_mark_command_lets_a_hover_settle() {
     within(browser.close()).await.unwrap();
 }
 
-/// A frame whose button finishes its work 300ms after the click, then tells
-/// the page, which records it where the probe can read it back.
+/// A frame whose button tells the page when it is pressed, and finishes its
+/// work 300ms after the click, then tells the page, which records both
+/// where the probe can read them back.
 const LATE_FRAME: &str = "<button style='width:200px;height:100px' \
+     onpointerdown='parent.postMessage(\"clicked\", \"*\")' \
      onclick='setTimeout(() => parent.postMessage(\"done\", \"*\"), 300)'>Go</button>";
 
-/// The page around a frame: `done` replies whether the frame has finished.
+/// The page around a frame: `done` replies whether the frame has finished,
+/// `clicked` whether its button was pressed at all.
 fn page_with_frame(frame_attr: &str) -> &'static str {
     Box::leak(
         format!(
             "<script>\
                __plumbProbe.handlers.done = () => document.body.dataset.done === 'yes';\
+               __plumbProbe.handlers.clicked = () => document.body.dataset.clicked === 'yes';\
                addEventListener('message', (e) => {{\
                  if (e.data === 'done') document.body.dataset.done = 'yes';\
+                 if (e.data === 'clicked') document.body.dataset.clicked = 'yes';\
                }});\
              </script>\
              <iframe style='position:fixed;left:0;top:0;width:400px;height:300px;border:0' \
@@ -216,10 +224,29 @@ async fn work_a_click_starts_inside_a_cross_origin_frame_is_waited_for() {
     within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
         .await
         .unwrap();
-    let done = within(browser.probe_call(json!({"type": "done"})))
-        .await
-        .unwrap();
-    assert_eq!(done, json!(true), "settled before the frame's timer ran");
+    match browser.kind() {
+        BrowserKind::Chrome => {
+            let done = within(browser.probe_call(json!({"type": "done"})))
+                .await
+                .unwrap();
+            assert_eq!(done, json!(true), "settled before the frame's timer ran");
+        }
+        // Firefox: input.performActions on the top context does not reach
+        // a cross-origin (out-of-process) frame, so the frame never sees
+        // the click and starts nothing to wait for. Plumb should route the
+        // input to the frame's own context: issue #46.
+        BrowserKind::Firefox => {
+            let clicked = within(browser.probe_call(json!({"type": "clicked"})))
+                .await
+                .unwrap();
+            assert_eq!(
+                clicked,
+                json!(false),
+                "the click now reaches a cross-origin frame in Firefox (issue #46): \
+                 expect the frame's work to be waited for, as in Chrome"
+            );
+        }
+    }
     within(browser.close()).await.unwrap();
 }
 

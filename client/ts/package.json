@@ -1,5 +1,6 @@
 {
   "name": "@plumb/client",
+  "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
   "description": "Thin TypeScript client for the Plumb protocol (workstream W7)",
