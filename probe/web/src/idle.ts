@@ -176,9 +176,12 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   if (win.top !== undefined && win.top !== target) return;
   const raf = win.requestAnimationFrame.bind(win);
 
-  if (win.document?.readyState !== undefined && win.document.readyState !== "complete") {
+  // Every fresh probe marks its page, even one that has already loaded:
+  // the daemon waits for the mark after each navigation.
+  if (win.document?.readyState !== undefined) {
     const end = tracker.loading();
-    win.addEventListener("load", end, { once: true });
+    if (win.document.readyState === "complete") end();
+    else win.addEventListener("load", end, { once: true });
   }
 
   const fetch = win.fetch;
