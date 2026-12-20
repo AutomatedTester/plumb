@@ -38,6 +38,8 @@ fn repo() -> Repo {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     git(d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    git(d, &["add", "a.txt"]);
     let mut commits = vec![];
     for i in 0..2 {
         git(
@@ -210,17 +212,59 @@ async fn bodies_over_the_budget_are_stored_as_blobs() {
     assert_eq!(stored["text"].as_str().map(str::len), Some(20_000));
 }
 
-#[tokio::test]
-async fn a_recorded_run_keeps_the_commit_it_ran_at() {
-    let r = repo();
-    r.engine
+/// Builds under `run`. The repository has nothing to build, so the run
+/// checks nothing and closes as a tool error, but it is recorded.
+async fn build(engine: &Wired, run: &str) {
+    let items = engine
         .build(
-            "b1",
+            run,
             plumb_protocol::protocol::BuildRunParams { targets: None },
         )
         .await
-        .ok();
+        .unwrap();
+    assert!(items.is_empty(), "{items:?}");
+    assert_eq!(engine.run_info(run).unwrap().outcome, RunOutcome::ToolError);
+}
+
+#[tokio::test]
+async fn a_recorded_run_keeps_the_commit_it_ran_at() {
+    let r = repo();
+    build(&r.engine, "b1").await;
     let run = r.engine.run_info("b1").unwrap();
     assert_eq!(run.commit.as_deref(), Some(r.commits[1].as_str()));
-    let _ = &r.dir;
+}
+
+#[tokio::test]
+async fn a_run_on_changed_files_records_no_commit() {
+    let r = repo();
+    std::fs::write(r.dir.path().join("a.txt"), "changed").unwrap();
+    build(&r.engine, "b1").await;
+    assert_eq!(r.engine.run_info("b1").unwrap().commit, None);
+}
+
+#[tokio::test]
+async fn a_run_outside_git_records_no_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Wired::new(
+        plumb_build::driver::Driver::new(dir.path()),
+        dir.path().join("timelines"),
+    )
+    .unwrap();
+    build(&engine, "b1").await;
+    assert_eq!(engine.run_info("b1").unwrap().commit, None);
+}
+
+#[tokio::test]
+async fn an_unreadable_run_record_is_the_tools_fault_not_the_callers() {
+    let r = repo();
+    record(&r.store, "r7", None, None, "x", RunOutcome::Pass);
+    record(&r.store, "r9", None, None, "x", RunOutcome::Pass);
+    let path = r.store.root().join("runs").join("r9").join("run.json");
+    std::fs::write(path, "not json").unwrap();
+    let e = r
+        .engine
+        .diverge(&params("r9", Some("r7")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }

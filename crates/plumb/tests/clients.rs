@@ -112,6 +112,11 @@ impl Engine for Shared {
                 "run": "r10", "baseline": "r7", "outcome": "same", "aligned": 52,
                 "same_inputs": false, "bytes": 96
             }),
+            "r11" => json!({
+                "run": "r11", "baseline": "r7", "outcome": "diverged", "aligned": 3,
+                "same_inputs": false, "bytes": 96
+            }),
+            "boom" => return Err(Error::new(ErrorKind::ToolError, "the store is unreadable")),
             other => {
                 return Err(Error::new(
                     ErrorKind::NotFound,
@@ -119,7 +124,17 @@ impl Engine for Shared {
                 ))
             }
         };
-        Ok(serde_json::from_value(reply).unwrap())
+        // Built by hand, so a malformed reply can reach the CLI.
+        Ok(DivergeResult {
+            first: serde_json::from_value(reply["first"].clone()).ok(),
+            ..serde_json::from_value(json!({
+                "run": reply["run"], "baseline": reply["baseline"],
+                "outcome": reply["outcome"], "aligned": reply["aligned"],
+                "same_inputs": reply["same_inputs"], "bytes": reply["bytes"],
+                "nondeterminism": reply.get("nondeterminism"),
+            }))
+            .unwrap()
+        })
     }
 }
 
@@ -440,6 +455,22 @@ fn diverge_says_when_a_run_matches_its_baseline() {
     let (code, out, err) = run(&["diverge", "r10", "--daemon", &url]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "r10 matches r7: 52 events, no divergence\n");
+}
+
+#[test]
+fn diverge_never_reads_a_divergence_without_a_first_event_as_a_match() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, out, err) = run(&["diverge", "r11", "--daemon", &url]);
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(!out.contains("matches"), "{out}");
+}
+
+#[test]
+fn diverge_reports_a_tool_error_as_one() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, _, err) = run(&["diverge", "boom", "--daemon", &url]);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("the store is unreadable"), "{err}");
 }
 
 #[test]

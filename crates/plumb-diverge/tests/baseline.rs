@@ -184,3 +184,19 @@ fn git_names_the_commit_checked_out() {
     let c0 = git(d, &["rev-parse", "HEAD"]);
     assert_eq!(Git::new(d).head(), Some(c0));
 }
+
+#[test]
+fn git_names_no_commit_when_tracked_files_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    git(d, &["add", "a.txt"]);
+    git(d, &["commit", "-q", "-m", "c0"]);
+    let c0 = git(d, &["rev-parse", "HEAD"]);
+    // An untracked file is not part of what was built from the commit.
+    std::fs::write(d.join("scratch.txt"), "s").unwrap();
+    assert_eq!(Git::new(d).clean_head(), Some(c0));
+    std::fs::write(d.join("a.txt"), "changed").unwrap();
+    assert_eq!(Git::new(d).clean_head(), None);
+}
