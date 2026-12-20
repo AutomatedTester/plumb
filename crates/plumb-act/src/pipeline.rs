@@ -36,7 +36,11 @@ pub(crate) async fn perform(
     let session = params.session.as_str();
     let mut first: Option<(u64, Node)> = None;
     let mut attempts = 0;
+    // Where the target was when the wheel last turned, and the points
+    // already tried from there.
     let mut scrolled_from: Option<Bounds> = None;
+    let mut tried: Vec<(f64, f64)> = Vec::new();
+    let mut wheels = 0;
     let aim = loop {
         if attempts == actor.config.max_attempts {
             return Err(not_actionable(
@@ -47,7 +51,6 @@ pub(crate) async fn perform(
                 session,
             ));
         }
-        attempts += 1;
 
         let (version, root) = actor.tree.snapshot().await?;
         first.get_or_insert_with(|| (version, root.clone()));
@@ -56,16 +59,33 @@ pub(crate) async fn perform(
 
         let viewport = root.bounds;
         if !in_view(&target.bounds, &viewport) {
-            if scrolled_from == Some(target.bounds) {
+            // A turn that moved the target starts afresh; one that did not
+            // is tried again from another point, until none is left.
+            if scrolled_from != Some(target.bounds) {
+                tried.clear();
+            }
+            // The viewport's centre first; other points only once a turn
+            // there has moved nothing, as finding them costs hit-tests.
+            let points = if tried.is_empty() {
+                vec![viewport_centre(&root)]
+            } else {
+                wheel_points(actor, &root, target).await?
+            };
+            let next = points.into_iter().find(|p| !tried.contains(p));
+            let Some(point) = next.filter(|_| wheels < MAX_WHEELS) else {
                 return Err(not_actionable(
                     format!("could not scroll {} into view", describe(target)),
                     session,
                 ));
-            }
+            };
+            wheels += 1;
+            tried.push(point);
             scrolled_from = Some(target.bounds);
-            scroll_towards(actor, &target.bounds, &viewport).await?;
+            scroll_towards(actor, &target.bounds, point).await?;
             continue; // Scrolling can re-render: resolve again.
         }
+        // Only aiming counts against a tree that will not hold still.
+        attempts += 1;
         if params.intent == Intent::Scroll {
             break Aim {
                 target: target.id.clone(),
@@ -329,11 +349,14 @@ fn in_view(b: &Bounds, viewport: &Bounds) -> bool {
     inside(viewport, centre(b))
 }
 
-/// Turns the wheel at the viewport's centre to bring the node's centre
-/// there, then settles.
-async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> ActResult<()> {
+/// The most wheel turns one action makes to bring its target into view.
+const MAX_WHEELS: u32 = 20;
+
+/// Turns the wheel at `at`, by enough to bring the target's centre there,
+/// then settles.
+async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, at: (f64, f64)) -> ActResult<()> {
     let (tx, ty) = centre(b);
-    let (vx, vy) = centre(viewport);
+    let (vx, vy) = at;
     actor
         .browser
         .perform_input(json!([{
@@ -355,6 +378,55 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, viewport: &Bounds) -> Act
     )
     .await?;
     Ok(())
+}
+
+/// The viewport's centre, rounded: the wheel takes whole pixels.
+fn viewport_centre(root: &Node) -> (f64, f64) {
+    let (x, y) = centre(&root.bounds);
+    (x.round(), y.round())
+}
+
+/// Where to turn the wheel to scroll the target into view: the viewport's
+/// centre, then the visible centre of each node around the target, nearest
+/// first, where a hit-test lands inside that node. The tree leaves out
+/// plain wrappers, so a node here is not always the element that scrolls,
+/// but a turn over the target's own table or list reaches the scroller
+/// holding it whenever something else sits under the viewport's centre.
+async fn wheel_points(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResult<Vec<(f64, f64)>> {
+    let mut around = vec![];
+    path_to(root, &target.id, &mut around);
+    let mut points = vec![viewport_centre(root)];
+    // around[0] is the root, whose box is the viewport.
+    for container in around.iter().skip(1).rev() {
+        let b = clip(&container.bounds, &root.bounds);
+        if b.width < 1.0 || b.height < 1.0 {
+            continue;
+        }
+        let (x, y) = centre(&b);
+        let point = (x.round(), y.round());
+        if points.contains(&point) {
+            continue;
+        }
+        if let Some(id) = actor.tree.hit_test(point.0, point.1).await? {
+            if find(container, &id).is_some() {
+                points.push(point);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// Pushes the nodes from `n` down to, not including, the one with this id.
+fn path_to<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+    if n.id == id {
+        return true;
+    }
+    out.push(n);
+    if n.children.iter().any(|c| path_to(c, id, out)) {
+        return true;
+    }
+    out.pop();
+    false
 }
 
 /// Where to try, as fractions of the node's visible box: the centre first,
@@ -955,6 +1027,116 @@ mod tests {
         assert_eq!(body["node"], "b1");
         assert_eq!(body["role"], "button");
         assert_eq!(body["name"], "Pay");
+    }
+
+    /// A row in an Events table on the left, and a detail pane on the
+    /// right under the viewport's centre that takes any wheel turned over
+    /// it (a nested scroller), as in the Live view.
+    fn events_page(row_y: f64) -> Node {
+        let row = node("e12", "button", "Event 12", (20.0, row_y, 200.0, 20.0));
+        let mut table = node("t1", "table", "Events", (0.0, 50.0, 300.0, 550.0));
+        table.children = vec![row];
+        let detail = node("d1", "region", "Detail", (300.0, 0.0, 500.0, 600.0));
+        page(vec![table, detail])
+    }
+
+    /// Where the last wheel turned.
+    fn wheel_at(s: &crate::fake::PageState) -> (f64, f64) {
+        let a = &s.inputs.last().unwrap()[0]["actions"][0];
+        (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap())
+    }
+
+    /// The page scrolls only when the wheel turns outside the detail pane.
+    fn scrolls_unless_over_detail(s: &mut crate::fake::PageState) {
+        let (x, _) = wheel_at(s);
+        if x < 300.0 {
+            s.rerender(events_page(300.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wheel_that_moves_nothing_is_turned_again_over_the_targets_container() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        p.on_input(scrolls_unless_over_detail); // at the centre: nothing
+        p.on_input(scrolls_unless_over_detail); // over the table
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
+        assert_eq!(
+            kinds(&p),
+            [
+                "scroll",
+                "scroll",
+                "pointerMove",
+                "pointerDown",
+                "pointerUp"
+            ]
+        );
+        let at = |i: usize| {
+            let a = &p.inputs()[i][0]["actions"][0];
+            (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap())
+        };
+        assert_eq!(at(0), (400.0, 300.0));
+        let (x, y) = at(1);
+        assert!(
+            (0.0..300.0).contains(&x) && (50.0..600.0).contains(&y),
+            "the second turn was at {x},{y}, outside the table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_target_no_turn_will_move_fails_once_every_point_is_tried() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        // The centre, then the table: the detail pane is not around it.
+        assert_eq!(kinds(&p), ["scroll", "scroll"]);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_moves_but_never_arrives_stops_at_the_wheel_limit() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        for i in 0..30 {
+            // Each turn moves it, back and forth, never into view.
+            let y = if i % 2 == 0 { 1300.0 } else { 1200.0 };
+            p.on_input(move |s| s.rerender(events_page(y)));
+        }
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        assert_eq!(kinds(&p).len(), MAX_WHEELS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_long_scroll_takes_as_many_wheel_turns_as_it_needs() {
+        // Each turn moves the page 200px, and the row starts 1400px down:
+        // more turns than the attempts allowed for a tree that will not
+        // hold still.
+        let p = FakePage::new(events_page(1700.0));
+        let t = FakeTimeline::default();
+        for y in [1500.0, 1300.0, 1100.0, 900.0, 700.0, 500.0, 300.0] {
+            p.on_input(move |s| s.rerender(events_page(y)));
+        }
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
     }
 
     #[tokio::test]

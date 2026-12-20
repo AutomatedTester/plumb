@@ -333,6 +333,38 @@ test("a page that has already loaded still sends its load mark, then idle", asyn
   assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
 });
 
+test("a wheel is busy until the scroll it starts has ended", async () => {
+  // Under load, the first scroll event can come frames after the wheel,
+  // after the re-check that would otherwise report idle.
+  const p = installed();
+  p.fire("wheel");
+  await tick();
+  p.runFrames();
+  await tick();
+  assert.notDeepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.fire("scroll");
+  p.runFrames();
+  p.runFrames();
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+  p.fire("scrollend");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a wheel that scrolls nothing is busy for two quiet frames at most", async () => {
+  const p = installed();
+  p.fire("wheel");
+  await tick();
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
 test("an input inside a frame is forwarded to the top-level probe as a mark", async () => {
   const top = installed();
   const posted: unknown[] = [];
