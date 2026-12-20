@@ -9,8 +9,8 @@ use plumb_protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
         DivergeParams, DivergeResult, Locator, Node, ProbeClockConfig, ProbeClockState,
         ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request, Response, RunResult,
-        SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
-        TreeDiff, TreeGetResult,
+        SessionNewParams, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
+        SnapshotState, TreeDiff, TreeGetResult,
     },
     timeline::{ClockBody, Event, NetworkBody, Run, SnapshotRestoredBody},
     world::{Tape, World},
@@ -80,6 +80,7 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ProbeClockState" => roundtrip_as::<ProbeClockState>(value),
         "SnapshotKey" => roundtrip_as::<SnapshotKey>(value),
         "DivergeParams" => roundtrip_as::<DivergeParams>(value),
+        "SessionNewParams" => roundtrip_as::<SessionNewParams>(value),
         "DivergeResult" => roundtrip_as::<DivergeResult>(value),
         "SnapshotSaveParams" => roundtrip_as::<SnapshotSaveParams>(value),
         "SnapshotRestoreParams" => roundtrip_as::<SnapshotRestoreParams>(value),
@@ -247,7 +248,8 @@ fn the_probe_channel_and_global_match_the_schema() {
         serde_json::json!([
             plumb_protocol::protocol::BUSY_LOAD,
             plumb_protocol::protocol::BUSY_INPUT,
-            plumb_protocol::protocol::BUSY_TIMER
+            plumb_protocol::protocol::BUSY_TIMER,
+            plumb_protocol::protocol::BUSY_CLOCK
         ])
     );
 }

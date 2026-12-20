@@ -4,11 +4,11 @@ Plumb climbs its own adoption ladder on its live view:
 
 | Rung | Here | What it is |
 | --- | --- | --- |
-| 1: Record | `rung1/` | A stock WebdriverIO suite in BiDi mode: CSS selectors and WebdriverIO's own waits, no Plumb code. W8 points it at Plumb's WebDriver endpoint (`PLUMB_WEBDRIVER_URL=http://host:port`; the BiDi WebSocket comes from the session) so Plumb records it. No probe, so its runs are declared nondeterministic, and the no-sleep lint does not apply. |
+| 1: Record | `rung1/` | A stock WebdriverIO suite in BiDi mode: CSS selectors and WebdriverIO's own waits, no Plumb code. Setting `PLUMB_WEBDRIVER_URL=http://host:port` to Plumb's WebDriver endpoint points it at Plumb (the BiDi WebSocket comes from the session), so Plumb records it. No probe, so its runs are declared nondeterministic, and the no-sleep lint does not apply. |
 | 2: Probe | `suite/` | The same behaviour through `@plumb/client`, by role and name only, with no sleeps, waits, retries or polling. |
-| 5: Impact graph | W6 | Change-aware reruns of both. |
+| 5: Impact graph | `crates/plumb-build` | Change-aware reruns of both. |
 
-Rungs 3 (network tapes) and 4 (clock and data) come in phase 2. The live
+Rungs 3 (network tapes) and 4 (clock and data) are still to come. The live
 view already shows a controlled world: `suite/world.e2e.ts` checks it on the
 `runs-gated` fixture run.
 
@@ -17,7 +17,7 @@ rung1/*.rung1.ts   rung 1: a stock WebdriverIO BiDi suite of the live view
 suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log, the world (what answered each request, the clock)
 src/liveview.ts    the live view described by meaning (roles and names)
 src/harness.ts     starts the daemon the suite talks to; one session per test
-src/sim.ts         a simulated daemon over testdata/timelines (until W8)
+src/sim.ts         a simulated daemon over testdata/timelines, the suite's default target
 src/lint.ts        the no-sleep lint; also requires each suite file's `// @live` header
 src/outcome.ts     tells tool errors apart from the app's failures
 ```
@@ -44,7 +44,7 @@ node e2e/src/lint.ts e2e/suite               # the lint on its own
 | `sim` (default) | `src/sim.ts`: renders the live view over `testdata/timelines` and resolves locators against its semantic outline | The live view behaves as the tests say |
 | `mock` | The Rust mock protocol server (needs `PLUMB_BIN`) | Every call the suite makes is well formed; the mock's answers are canned |
 | `plumb` | `$PLUMB_BIN up`, started in a scratch directory (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes. The page still comes from the Node server over `testdata/timelines`, not `plumb view`, so the fixtures are fixed |
-| `ws://...` | A running daemon (integration, W8) | The real thing, in Chromium |
+| `ws://...` | A running daemon | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.
 

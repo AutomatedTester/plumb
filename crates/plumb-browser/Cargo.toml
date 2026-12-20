@@ -1,6 +1,6 @@
 [package]
 name = "plumb-browser"
-description = "Plumb's WebDriver BiDi browser driver and endpoint (workstream W3)"
+description = "Plumb's WebDriver BiDi browser driver and endpoint"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

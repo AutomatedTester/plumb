@@ -1,4 +1,4 @@
-// @live plumb-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a read-only daemon serving testdata/timelines from W8).
+// @live plumb-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a read-only daemon serving testdata/timelines).
 // Events: choosing an event, filtering by stream and deep links.
 import { expect } from "../../client/ts/src/index.ts";
 import { liveViewSuite, test } from "../src/harness.ts";

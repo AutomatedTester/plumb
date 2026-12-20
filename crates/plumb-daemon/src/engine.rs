@@ -4,7 +4,7 @@
 //! The daemon itself owns sessions, run ids, params decoding, byte budgets
 //! and error shaping. An [`Engine`] only does the work. Every method has a
 //! default that answers `not_implemented`, so an engine can be wired up one
-//! workstream at a time and [`Unwired`] is a valid engine on its own.
+//! method at a time and [`Unwired`] is a valid engine on its own.
 
 use async_trait::async_trait;
 use plumb_protocol::{

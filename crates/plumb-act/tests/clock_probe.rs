@@ -8,12 +8,17 @@
 
 use std::time::{Duration, Instant};
 
-use plumb_act::{settle, SettleFrom};
+use plumb_act::{settle, SettleFrom, VirtualClock};
 use plumb_browser::{
     browser::{Browser, LaunchOptions},
     BrowserSession,
 };
-use plumb_protocol::protocol::ProbeMessage;
+use plumb_protocol::{
+    protocol::{ClockAdvanceParams, ProbeMessage},
+    timeline::{RunOutcome, Stream},
+    tool::ToolResult,
+};
+use plumb_timeline::{Hash, TimelineWriter};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -95,6 +100,32 @@ async fn serve(html: &'static str) -> String {
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
                     html.len()
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// Serves `html` for every request, but answers `/slow` half a second
+/// late, and returns the server's URL.
+async fn serve_slow(html: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let slow = buf[..n].starts_with(b"GET /slow ");
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let body = if slow { "slow" } else { html };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = tcp.write_all(reply.as_bytes()).await;
             });
@@ -275,4 +306,97 @@ async fn a_worker_is_reported_as_escaping_the_clock() {
     }
     assert_eq!(escaped.as_deref(), Some("Worker"));
     within(browser.close()).await.unwrap();
+}
+
+/// A timeline that keeps nothing: these tests read the page, not the run.
+struct Discard;
+
+impl TimelineWriter for Discard {
+    fn run(&self) -> &str {
+        "clock-probe"
+    }
+    fn append(&self, _: Stream, _: Option<&str>, _: Value) -> ToolResult<u64> {
+        Ok(0)
+    }
+    fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
+        Ok(Hash(format!("sha256:{:064x}", 0)))
+    }
+    fn declare_nondeterminism(&self, _: &str) -> ToolResult<()> {
+        Ok(())
+    }
+    fn finish(&self, _: RunOutcome) -> ToolResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_frames_timer_fires_when_the_page_is_advanced() {
+    for order in [Order::ClockFirst, Order::IdleFirst] {
+        let Some(browser) = launch(order, 0).await else {
+            return;
+        };
+        open(
+            &browser,
+            page(
+                "<iframe srcdoc=\"<script>\
+                 setTimeout(() => parent.log.push(['frame', Date.now()]), 30000);\
+                 </script>\"></iframe>",
+            ),
+        )
+        .await;
+        let clock = VirtualClock::new(START_MS as f64, 0);
+        let now = within(clock.now(&browser)).await.unwrap();
+        assert_eq!(now.pending, 1, "{order:?}: {now:?}");
+        let params = ClockAdvanceParams {
+            session: "s1".into(),
+            ms: Some(30_000.0),
+            to: None,
+        };
+        let moved = within(clock.advance(&browser, &Discard, &params, CEILING))
+            .await
+            .unwrap();
+        assert_eq!((moved.fired, moved.pending), (1, 0), "{order:?}: {moved:?}");
+        assert_eq!(
+            call(&browser, json!({"type": "log"})).await,
+            json!([["frame", START_MS + 30_000]]),
+            "{order:?}"
+        );
+        within(browser.close()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_advance_settles_after_the_work_a_frames_timer_started() {
+    for order in [Order::ClockFirst, Order::IdleFirst] {
+        for _ in 0..5 {
+            let Some(browser) = launch(order, 0).await else {
+                return;
+            };
+            let url = serve_slow(page(
+                "<iframe srcdoc=\"<script>\
+                 setTimeout(() => fetch('/slow').then(() => parent.log.push('fetched')), 30000);\
+                 </script>\"></iframe>",
+            ))
+            .await;
+            within(browser.navigate(&url)).await.unwrap();
+            within(settle(&browser, SettleFrom::Load, CEILING))
+                .await
+                .unwrap();
+            let clock = VirtualClock::new(START_MS as f64, 0);
+            let params = ClockAdvanceParams {
+                session: "s1".into(),
+                ms: Some(30_000.0),
+                to: None,
+            };
+            within(clock.advance(&browser, &Discard, &params, CEILING))
+                .await
+                .unwrap();
+            assert_eq!(
+                call(&browser, json!({"type": "log"})).await,
+                json!(["fetched"]),
+                "{order:?}"
+            );
+            within(browser.close()).await.unwrap();
+        }
+    }
 }

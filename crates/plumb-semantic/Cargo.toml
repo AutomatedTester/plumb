@@ -1,6 +1,6 @@
 [package]
 name = "plumb-semantic"
-description = "Plumb's semantic tree store and locator resolution (workstream W4)"
+description = "Plumb's semantic tree store and locator resolution"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
