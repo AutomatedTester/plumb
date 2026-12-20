@@ -8,14 +8,20 @@ use std::sync::Arc;
 
 use plumb_protocol::{
     tool::{ToolError, ToolResult},
-    world::{BodyEncoding, HeaderValue, Tape, TapeResponse},
+    world::{
+        BodyEncoding, Fixture, FixtureResponse, HeaderValue, RequestMatch, Tape, TapeRequest,
+        TapeResponse, World,
+    },
 };
 
-use crate::network::HasBidi;
+use crate::{
+    gate::Mode,
+    network::{HasBidi, Interceptor, Options},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// One way a live response's shape differs from its tape's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,8 +344,125 @@ pub async fn replay<B: HasBidi>(
     context: &str,
     tape: &Tape,
 ) -> ToolResult<Vec<Drifted>> {
-    let _ = (owner, context, tape);
-    Err(ToolError::NotImplemented("tape replay"))
+    let mut live = Vec::with_capacity(tape.entries.len());
+    for entry in &tape.entries {
+        live.push(replay_one(owner.clone(), context, &entry.request).await?);
+    }
+    let mut live = live.into_iter();
+    Ok(check(tape, |_| live.next().expect("one answer per entry")))
+}
+
+/// The path of the empty page replay opens on each source's origin, so
+/// its requests are same-origin. A fixture answers it: the source never
+/// sees it.
+const REPLAY_PAGE: &str = "/__plumb_replay__";
+
+/// `scheme://host[:port]` of an absolute URL.
+fn origin(url: &str) -> Option<&str> {
+    let start = url.find("://")? + 3;
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| start + i);
+    (end > start).then(|| &url[..end])
+}
+
+/// Sends one taped request from a page on its own origin, with the gate
+/// in record mode to read the response.
+async fn replay_one<B: HasBidi>(
+    owner: Arc<B>,
+    context: &str,
+    request: &TapeRequest,
+) -> ToolResult<Result<TapeResponse, String>> {
+    let method = request.method.to_ascii_uppercase();
+    let Some(origin) = origin(&request.url) else {
+        return Ok(Err(format!(
+            "{} has no origin to replay it from",
+            request.url
+        )));
+    };
+    let page = format!("{origin}{REPLAY_PAGE}");
+    let world = World {
+        fixtures: Some(std::collections::BTreeMap::from([(
+            "replay-page".to_owned(),
+            Fixture {
+                matches: RequestMatch {
+                    method: Some("GET".into()),
+                    url: page.clone(),
+                },
+                response: FixtureResponse {
+                    headers: Some(std::collections::BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "text/html".to_owned(),
+                    )])),
+                    body: Some("<!doctype html><title>replay</title>".into()),
+                    ..Default::default()
+                },
+            },
+        )])),
+        ..Default::default()
+    };
+    let options = Options {
+        world,
+        mode: Mode::Record,
+        tape: None,
+        tape_path: None,
+        root: std::path::PathBuf::from("."),
+        contexts: Some(vec![context.to_owned()]),
+    };
+    let gate = Interceptor::start(owner.clone(), options).await?;
+    let opened = owner
+        .bidi()
+        .command(
+            "browsingContext.navigate",
+            json!({"context": context, "url": page, "wait": "interactive"}),
+        )
+        .await;
+    if let Err(e) = opened {
+        gate.stop().await;
+        return Err(e.into());
+    }
+    let base64 = request.encoding == Some(BodyEncoding::Base64);
+    let expression = format!(
+        "(async () => {{ \
+           const init = {{method: {method}, credentials: 'omit', \
+                          cache: 'no-store', redirect: 'follow'}}; \
+           const body = {body}; \
+           if (body !== null) init.body = {base64} \
+             ? Uint8Array.from(atob(body), c => c.charCodeAt(0)) : body; \
+           try {{ const r = await fetch({url}, init); await r.arrayBuffer(); return ''; }} catch (e) {{ return String(e); }} \
+         }})()",
+        method = Value::from(method.as_str()),
+        body = request.body.as_deref().map_or(Value::Null, Value::from),
+        url = Value::from(request.url.as_str()),
+    );
+    let fetched = owner
+        .bidi()
+        .command(
+            "script.evaluate",
+            json!({
+                "expression": expression,
+                "target": {"context": context},
+                "awaitPromise": true,
+            }),
+        )
+        .await;
+    let report = gate.stop().await;
+    let fetched = fetched?;
+    if let Some(e) = report.tool_errors.first() {
+        return Err(ToolError::Internal(e.clone()));
+    }
+    let found = report
+        .recorded
+        .into_iter()
+        .find(|e| e.request.method.eq_ignore_ascii_case(&method) && e.request.url == request.url);
+    Ok(match found {
+        Some(entry) => Ok(entry.response),
+        None => Err(fetched["result"]["value"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .unwrap_or("no response")
+            .to_owned()),
+    })
 }
 
 #[cfg(test)]
