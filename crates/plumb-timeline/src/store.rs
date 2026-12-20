@@ -50,6 +50,11 @@ pub struct RunOptions {
     /// The run clock. `None` means [`WallClock`], which declares
     /// `wall-clock` nondeterminism.
     pub clock: Option<Box<dyn Clock>>,
+    /// The test the run checks, as `RunItem::name` gives it.
+    pub test: Option<String>,
+    /// The git commit the run was built from: a full 40 or 64 digit
+    /// lowercase id.
+    pub commit: Option<String>,
 }
 
 /// A directory of runs plus the blob store they share:
@@ -83,6 +88,20 @@ fn check_run_id(id: &str) -> ToolResult<()> {
     }
 }
 
+fn check_commit(commit: &str) -> ToolResult<()> {
+    let ok = matches!(commit.len(), 40 | 64)
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if ok {
+        Ok(())
+    } else {
+        Err(ToolError::Internal(format!(
+            "commit {commit:?} must be a full 40 or 64 digit lowercase id"
+        )))
+    }
+}
+
 impl Store {
     /// Opens a store, creating the directory if it is missing.
     pub fn open(root: impl Into<PathBuf>) -> ToolResult<Self> {
@@ -112,6 +131,9 @@ impl Store {
         if let Some(dep) = &options.dep_hash {
             dep.hex()?;
         }
+        if let Some(commit) = &options.commit {
+            check_commit(commit)?;
+        }
         fs::create_dir(&dir).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => ToolError::Internal(format!("run {id} already exists")),
             _ => ToolError::Internal(format!("create run {id}: {e}")),
@@ -126,8 +148,8 @@ impl Store {
             outcome: RunOutcome::Running,
             nondeterminism,
             dep_hash: options.dep_hash.map(|h| h.0),
-            test: None,
-            commit: None,
+            test: options.test,
+            commit: options.commit,
         };
         // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()
