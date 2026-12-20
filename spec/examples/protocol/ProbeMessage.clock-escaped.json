@@ -1,0 +1,1 @@
+{ "type": "clock.escaped", "api": "Worker setTimeout", "detail": "a dedicated worker's timers run on real time" }

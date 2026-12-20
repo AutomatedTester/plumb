@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
 import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request } from "../src/index.ts";
+import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
 
@@ -149,4 +150,20 @@ test("the network and clock body types describe schema-valid bodies", () => {
     { kind: "escaped", api: "Worker setTimeout" },
   ];
   for (const b of clock) assert.ok(validate("timeline", "ClockBody", b), JSON.stringify(b));
+});
+
+test("clock requests and probe clock hooks are schema-valid", () => {
+  const advance = request(4, "clock.advance", { session: "s1", to: "next_timer" });
+  assert.ok(validate("protocol", "Request", advance));
+  assert.ok(validate("protocol", "ClockAdvanceParams", advance.params));
+  assert.ok(validate("protocol", "ClockAdvanceParams", request(5, "clock.advance", { session: "s1", ms: 250 }).params));
+  assert.ok(validate("protocol", "SessionRef", request(6, "clock.now", { session: "s1" }).params));
+  const commands: ProbeCommand[] = [{ type: "clock.advance", to_ms: 1000 }, { type: "clock.now" }];
+  for (const c of commands) assert.ok(validate("protocol", "ProbeCommand", c), JSON.stringify(c));
+  const state: ProbeClockState = { now_ms: 1000, fired: 1, pending: 0, next_due_ms: null };
+  assert.ok(validate("protocol", "ProbeClockState", state));
+  const config: ProbeClockConfig = { now_ms: 0, seed: 9 };
+  assert.ok(validate("protocol", "ProbeClockConfig", config));
+  const escaped: ProbeMessage = { type: "clock.escaped", api: "Worker setTimeout" };
+  assert.ok(validate("protocol", "ProbeMessage", escaped));
 });

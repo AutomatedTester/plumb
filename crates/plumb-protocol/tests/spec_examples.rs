@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
     protocol::{
-        ActPerformResult, AssertHistoryParams, Locator, Node, ProbeCommand, ProbeHitTest,
+        ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        Locator, Node, ProbeClockConfig, ProbeClockState, ProbeCommand, ProbeHitTest,
         ProbeMessage, ProbeSnapshot, Request, Response, RunResult, TreeDiff, TreeGetResult,
     },
     timeline::{ClockBody, Event, NetworkBody, Run},
@@ -70,6 +71,11 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "TreeGetResult" => roundtrip_as::<TreeGetResult>(value),
         "AssertHistoryParams" => roundtrip_as::<AssertHistoryParams>(value),
         "RunResult" => roundtrip_as::<RunResult>(value),
+        "ClockAdvanceParams" => roundtrip_as::<ClockAdvanceParams>(value),
+        "ClockAdvanceResult" => roundtrip_as::<ClockAdvanceResult>(value),
+        "ClockState" => roundtrip_as::<ClockState>(value),
+        "ProbeClockConfig" => roundtrip_as::<ProbeClockConfig>(value),
+        "ProbeClockState" => roundtrip_as::<ProbeClockState>(value),
         "Event" => roundtrip_as::<Event>(value),
         "Run" => roundtrip_as::<Run>(value),
         "NetworkBody" => roundtrip_as::<NetworkBody>(value),
@@ -230,7 +236,8 @@ fn the_probe_channel_and_global_match_the_schema() {
         schema["$defs"]["ProbeBusyReason"]["enum"],
         serde_json::json!([
             plumb_protocol::protocol::BUSY_LOAD,
-            plumb_protocol::protocol::BUSY_INPUT
+            plumb_protocol::protocol::BUSY_INPUT,
+            plumb_protocol::protocol::BUSY_TIMER
         ])
     );
 }

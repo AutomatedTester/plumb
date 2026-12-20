@@ -321,6 +321,8 @@ async fn an_unwired_daemon_answers_every_method_with_not_implemented() {
         ("timeline.query", json!({"run": run})),
         ("build.run", json!({})),
         ("test.run", json!({"selection": "all"})),
+        ("clock.advance", json!({"session": s, "ms": 1000})),
+        ("clock.now", json!({"session": s})),
     ];
     for (method, params) in calls {
         let e = err(rpc(&daemon, method, params).await);

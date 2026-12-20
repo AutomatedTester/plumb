@@ -58,6 +58,8 @@ fn valid_params(method: Method) -> Value {
         Method::TimelineQuery => json!({"run": "r1"}),
         Method::BuildRun => json!({}),
         Method::TestRun => json!({"selection": "all"}),
+        Method::ClockAdvance => json!({"session": "s1", "ms": 1000}),
+        Method::ClockNow => json!({"session": "s1"}),
     }
 }
 
