@@ -127,7 +127,7 @@ impl Wired {
             root,
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, clock),
+            browsers: browser::Browsers::new(None, clock, world.clone()),
             world,
         })
     }

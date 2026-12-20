@@ -1,6 +1,7 @@
-//! Browser sessions: one Chrome per session, driven over WebDriver BiDi by
-//! `plumb-browser`, with the tree probe and the idle probe in every
-//! page, actions through `plumb-act`, and everything recorded in the
+//! Browser sessions: one browser per session, driven over WebDriver BiDi
+//! by `plumb-browser` in a tab of its own user context, on the device the
+//! session's test's world declares, with the tree probe and the idle probe
+//! in every page, actions through `plumb-act`, and everything recorded in the
 //! session's run. Under a virtual clock (`[world]` in `plumb.toml`) the
 //! clock probe is in every page too, and time there moves only on
 //! `clock.advance`.
@@ -16,6 +17,7 @@ use std::{
 
 use plumb_act::{settle_recording, Actor, SettleFrom, VirtualClock};
 use plumb_browser::{
+    browser::Tab,
     chromium::{Chromium, LaunchOptions},
     record::{self, Recorder},
     BrowserSession,
@@ -29,6 +31,7 @@ use plumb_protocol::{
     },
     timeline::{ClockBody, ClockMode, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
+    world::World,
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
@@ -122,7 +125,9 @@ impl TimelineWriter for Tracked {
 
 /// One live session.
 struct Live {
-    browser: Arc<Chromium>,
+    /// The session's tab, in a user context of its own: cookies, storage
+    /// and device settings no other session shares.
+    tab: Arc<Tab>,
     tree: WebTree,
     writer: Arc<Tracked>,
     recorder: Recorder,
@@ -165,7 +170,7 @@ impl Live {
     /// Records a PNG frame of the page.
     async fn frame(&self, cause: Option<&str>) -> ToolResult<u64> {
         // A dialog can stall a screenshot; never let one hold up the call.
-        let png = tokio::time::timeout(FRAME_CEILING, self.browser.capture_frame())
+        let png = tokio::time::timeout(FRAME_CEILING, self.tab.capture_frame())
             .await
             .map_err(|_| ToolError::Internal("the screenshot did not finish".into()))??;
         let blob = self.writer.put_blob(&png)?;
@@ -217,14 +222,22 @@ pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
     /// The clock each session runs on.
     clock: SessionClock,
+    /// `plumb.toml`'s `[world]`, which each session's test's overrides
+    /// are applied to.
+    world: Option<World>,
     live: Mutex<HashMap<String, Arc<Live>>>,
 }
 
 impl Browsers {
-    pub(crate) fn new(options: Option<LaunchOptions>, clock: SessionClock) -> Self {
+    pub(crate) fn new(
+        options: Option<LaunchOptions>,
+        clock: SessionClock,
+        world: Option<World>,
+    ) -> Self {
         Browsers {
             options,
             clock,
+            world,
             live: Mutex::new(HashMap::new()),
         }
     }
@@ -263,6 +276,10 @@ impl Browsers {
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Chromium::launch(options).await?);
+        let tab = Arc::new(browser.isolated().await?);
+        if let Some(device) = self.world_for(session).and_then(|w| w.device) {
+            plumb_world::device::emulate(tab.bidi(), tab.user_context(), &device).await?;
+        }
         // Under a virtual clock the run clock is virtual time too (an
         // event's t is where the clock stood), so the run is not
         // nondeterministic for its wall clock.
@@ -286,12 +303,12 @@ impl Browsers {
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
-            record::subscribe(browser.bidi(), browser.context()).await?;
-            let tree = WebTree::install(browser.clone()).await?;
-            browser.add_preload_script(&idle_preload_script()).await?;
+            record::subscribe(tab.bidi(), tab.context()).await?;
+            let tree = WebTree::install(tab.clone()).await?;
+            tab.add_preload_script(&idle_preload_script()).await?;
             let clock = match (clock, &self.clock) {
                 (Some(clock), SessionClock::Virtual(config)) => {
-                    let id = browser
+                    let id = tab
                         .add_preload_script(&clock_preload_script(&clock.probe_config()))
                         .await?;
                     writer.append(
@@ -326,8 +343,9 @@ impl Browsers {
                 return Err(e.into());
             }
         };
+        drop(browser);
         let live = Arc::new(Live {
-            browser,
+            tab,
             tree,
             writer,
             recorder,
@@ -340,6 +358,20 @@ impl Browsers {
             .expect("session map lock")
             .insert(session.id.clone(), live);
         Ok(())
+    }
+
+    /// The world `session`'s test runs in: `[world]` with the overrides
+    /// matching the test applied, or none of them for a session that named
+    /// no test.
+    fn world_for(&self, session: &Session) -> Option<World> {
+        let world = self.world.as_ref()?;
+        Some(match &session.test {
+            Some(test) => plumb_world::overrides::for_test(world, test),
+            None => World {
+                overrides: None,
+                ..world.clone()
+            },
+        })
     }
 
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
@@ -359,13 +391,18 @@ impl Browsers {
             _ => RunOutcome::Pass,
         };
         let finished = live.writer.finish(outcome);
-        // The tree source holds the browser too; once it is gone this is
-        // the last handle, and Chrome can be closed cleanly. Otherwise it is
-        // killed when the last handle drops.
-        if let Ok(Live { browser, tree, .. }) = Arc::try_unwrap(live) {
+        // The tree source holds the tab too; once it is gone this is the
+        // last handle, so the tab's user context can be removed and the
+        // browser closed cleanly. Otherwise it is killed when the last
+        // handle drops.
+        if let Ok(Live { tab, tree, .. }) = Arc::try_unwrap(live) {
             drop(tree);
-            if let Ok(chromium) = Arc::try_unwrap(browser) {
-                let _ = chromium.close().await;
+            if let Ok(tab) = Arc::try_unwrap(tab) {
+                let browser = tab.browser().clone();
+                let _ = tab.close().await;
+                if let Ok(browser) = Arc::try_unwrap(browser) {
+                    let _ = browser.close().await;
+                }
             }
         }
         finished?;
@@ -379,9 +416,9 @@ impl Browsers {
     ) -> EngineResult<AppOpenResult> {
         let live = self.get(session)?;
         let result = async {
-            live.browser.navigate(&params.url).await?;
+            live.tab.navigate(&params.url).await?;
             settle_recording(
-                live.browser.as_ref(),
+                live.tab.as_ref(),
                 SettleFrom::Load,
                 LOAD_CEILING,
                 live.writer.as_ref(),
@@ -478,14 +515,14 @@ impl Browsers {
         let result = clock
             .clock
             .advance(
-                live.browser.as_ref(),
+                live.tab.as_ref(),
                 live.writer.as_ref(),
                 &params,
                 LOAD_CEILING,
             )
             .await;
         let replaced = replace_preload(
-            live.browser.as_ref(),
+            live.tab.as_ref(),
             &mut preload,
             &clock_preload_script(&clock.clock.probe_config()),
         )
@@ -512,7 +549,7 @@ impl Browsers {
     pub(crate) async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
         let live = self.get(session)?;
         let result = match &live.clock {
-            Some(clock) => clock.clock.now(live.browser.as_ref()).await,
+            Some(clock) => clock.clock.now(live.tab.as_ref()).await,
             None => Ok(ClockState {
                 mode: ClockMode::Real,
                 t: u64::try_from(live.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -532,7 +569,11 @@ impl Browsers {
 /// updates `id`. Exactly one of the two stays registered: the new one, or,
 /// if the old one cannot be removed, the old one, so no document ever
 /// installs the clock probe twice.
-async fn replace_preload(browser: &Chromium, id: &mut String, source: &str) -> ToolResult<()> {
+async fn replace_preload(
+    browser: &dyn BrowserSession,
+    id: &mut String,
+    source: &str,
+) -> ToolResult<()> {
     let new = browser.add_preload_script(source).await?;
     match browser.remove_preload_script(id).await {
         Ok(()) => {
@@ -591,5 +632,5 @@ async fn with_evidence(
 }
 
 fn actor(live: &Live) -> Actor<'_> {
-    Actor::new(live.browser.as_ref(), &live.tree, live.writer.as_ref())
+    Actor::new(live.tab.as_ref(), &live.tree, live.writer.as_ref())
 }
