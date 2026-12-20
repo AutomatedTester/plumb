@@ -180,16 +180,46 @@ impl Driver {
             slots.push(None);
         }
         // Each adapter gets all its nodes at once, so a tool that can
-        // share one build and one pool of workers across them does.
+        // share one build and one pool of workers across them does, and
+        // the adapters run side by side: Rust tests and npm tests do not
+        // wait on each other.
+        let ran: Vec<_> = std::thread::scope(|scope| {
+            let running: Vec<_> = runs
+                .into_iter()
+                .map(|(adapter, nodes)| {
+                    let adapter = &*self.adapters[adapter];
+                    let members: Vec<&[String]> =
+                        nodes.iter().map(|(_, n)| n.members.as_slice()).collect();
+                    let handle = scope.spawn(move || adapter.test_nodes(&members));
+                    (adapter, nodes, handle)
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|(adapter, nodes, handle)| {
+                    let found = handle.join().unwrap_or_else(|_| {
+                        nodes
+                            .iter()
+                            .map(|_| {
+                                Err(ToolError::Internal(format!(
+                                    "the {} adapter panicked",
+                                    adapter.name()
+                                )))
+                            })
+                            .collect()
+                    });
+                    (adapter, nodes, found)
+                })
+                .collect()
+        });
         let mut tested = Vec::new();
-        for (adapter, nodes) in runs {
-            let members: Vec<&[String]> = nodes.iter().map(|(_, n)| n.members.as_slice()).collect();
-            let mut found = self.adapters[adapter].test_nodes(&members).into_iter();
+        for (adapter, nodes, found) in ran {
+            let mut found = found.into_iter();
             for (slot, node) in nodes {
                 let found = found.next().unwrap_or_else(|| {
                     Err(ToolError::Internal(format!(
                         "{} gave no result for {}",
-                        self.adapters[adapter].name(),
+                        adapter.name(),
                         node.id
                     )))
                 });
@@ -532,6 +562,30 @@ mod tests {
         broken_check: bool,
         /// Whether `test_nodes` runs every node in one recorded call.
         together: bool,
+        /// Where `test_nodes` waits to meet another adapter's tests.
+        meet: Option<Arc<Meet>>,
+    }
+
+    /// Two adapters' tests meeting: each arrives and waits, up to a few
+    /// seconds, for the other. They meet only if they run at once.
+    #[derive(Default)]
+    struct Meet {
+        arrived: Mutex<usize>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Meet {
+        /// Whether the other side arrived while this one waited.
+        fn arrive(&self) -> bool {
+            let mut n = self.arrived.lock().unwrap();
+            *n += 1;
+            self.cv.notify_all();
+            let (n, _) = self
+                .cv
+                .wait_timeout_while(n, std::time::Duration::from_secs(5), |n| *n < 2)
+                .unwrap();
+            *n >= 2
+        }
     }
 
     impl Fake {
@@ -585,6 +639,10 @@ mod tests {
             self.run_tests(targets)
         }
         fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
+            if let Some(meet) = &self.meet {
+                let met = meet.arrive();
+                self.calls.lock().unwrap().push(format!("met {met}"));
+            }
             if !self.together {
                 return nodes.iter().map(|targets| self.test(targets)).collect();
             }
@@ -662,6 +720,7 @@ mod tests {
                 fail_targets_in: Arc::default(),
                 broken_check: false,
                 together: false,
+                meet: None,
             };
             Repo { dir, fake }
         }
@@ -960,6 +1019,7 @@ mod tests {
             fail_targets_in: Arc::default(),
             broken_check: false,
             together: false,
+            meet: None,
         };
         let d = repo.driver().with_adapter(other.clone());
         assert_eq!(d.adapters(), ["fake", "other"]);
@@ -967,6 +1027,39 @@ mod tests {
         assert_eq!(g.node("other:web").unwrap().deps, ["fake:lib"]);
         d.test(&affected()).unwrap();
         assert_eq!(other.calls(), ["test other:web"]);
+    }
+
+    #[test]
+    fn each_adapter_tests_alongside_the_others() {
+        let mut repo = Repo::new();
+        let meet = Arc::new(Meet::default());
+        repo.fake.meet = Some(meet.clone());
+        let other_file = repo.dir.path().join("web.src");
+        fs::write(&other_file, "web").unwrap();
+        let other = Fake {
+            name: "other",
+            targets: vec![Target {
+                id: "other:web".into(),
+                kind: TargetKind::Library,
+                inputs: vec![other_file],
+                deps: vec!["fake:lib".into()],
+                stamps: Vec::new(),
+            }],
+            meet: Some(meet),
+            ..repo.fake.clone()
+        };
+        let other = Fake {
+            calls: Arc::default(),
+            ..other
+        };
+        let d = repo.driver().with_adapter(other.clone());
+        let r = d.test(&all()).unwrap();
+        assert!(repo.fake.calls().contains(&"met true".to_string()));
+        assert!(other.calls().contains(&"met true".to_string()));
+        // Still reported in dependency order: lib before web.
+        let names: Vec<_> = r.items.iter().map(|i| i.name.as_str()).collect();
+        let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(pos("fake:lib::one") < pos("other:web::one"), "{names:?}");
     }
 
     #[test]
