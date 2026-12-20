@@ -2034,12 +2034,15 @@ var __plumbTree = (() => {
       if (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0) return true;
       if (this.clipped(el, r)) return true;
       if (getComputedStyle(el).pointerEvents === "none") return false;
+      const root = this.doc.scrollingElement ?? (this.doc.compatMode === "CSS1Compat" ? this.doc.documentElement : null);
+      const width = root?.clientWidth || win.innerWidth;
+      const height = root?.clientHeight || win.innerHeight;
       let inView = false;
       for (const b of sized) {
         for (const [fx, fy] of SAMPLES) {
           const x = b.x + b.width * fx;
           const y = b.y + b.height * fy;
-          if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) continue;
+          if (x < 0 || y < 0 || x >= width || y >= height) continue;
           inView = true;
           const hit = deepElementFromPoint(this.doc, x, y);
           if (self.some((s) => contains(s, hit))) return false;
