@@ -190,3 +190,67 @@ async fn without_a_browser_a_session_is_a_tool_error_that_says_what_is_missing()
         err.message
     );
 }
+
+#[tokio::test]
+async fn opening_a_second_page_waits_for_that_page_not_the_last_one() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let s = new["session"].as_str().unwrap();
+    // The first page keeps doing small bits of work after it settles, so
+    // its busy and idle signals are still arriving when the second opens.
+    let restless = r#"<p>First</p><script>
+      let n = 0;
+      const tick = () => { if (++n < 20) setTimeout(tick, 10); };
+      addEventListener("load", () => setTimeout(tick, 10));
+    </script>"#;
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(restless)}))
+        .await;
+    let late = r#"<p>Second</p><script>
+      setTimeout(() => document.body.append(Object.assign(document.createElement("p"), {textContent: "Ready"})), 300);
+    </script>"#;
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(late)}))
+        .await;
+    let ready = c
+        .ok(
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "text", "name": "Ready"}, "expect": {"visible": true}}),
+        )
+        .await;
+    assert_eq!(ready["outcome"], "pass", "{ready}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn a_bad_request_is_the_callers_mistake_and_does_not_fail_the_run() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let err = c
+        .call(
+            Method::ActPerform,
+            json!({"session": s, "intent": "type", "locator": {"role": "button", "name": "Add"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{err:?}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.run(run).outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_session_that_could_not_start_leaves_no_run_behind() {
+    let c = Client::new(None);
+    c.call(Method::SessionNew, json!({})).await.unwrap_err();
+    let runs = plumb_timeline::Store::open(c.engine_timelines.clone())
+        .unwrap()
+        .runs()
+        .unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
+}
