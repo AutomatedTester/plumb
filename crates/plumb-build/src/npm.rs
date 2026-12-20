@@ -141,20 +141,16 @@ impl BuildAdapter for Npm {
                     continue;
                 }
             }
-            let report = report_path();
-            let _ = std::fs::remove_file(&report);
-            let out = self.npm(&["test"], p, Some(&report))?;
-            let xml = std::fs::read_to_string(&report).unwrap_or_default();
-            let _ = std::fs::remove_file(&report);
-            let mut found = if xml.trim().is_empty() {
-                Vec::new()
-            } else {
-                junit::parse_named(&xml, |case| {
+            let reports = Reports::new()?;
+            let out = self.npm(&["test"], p, Some(&reports))?;
+            let mut found = Vec::new();
+            for xml in reports.read() {
+                found.extend(junit::parse_named(&xml, |case| {
                     let mut parts = case.suites.to_vec();
                     parts.push(case.name);
                     format!("{}::{}", p.name, parts.join(" > "))
-                })?
-            };
+                })?);
+            }
             if found.is_empty() {
                 // No node:test report: the script's exit status is the result.
                 found.push(if out.status.success() {
@@ -305,20 +301,20 @@ impl Npm {
             .collect()
     }
 
-    fn npm(&self, args: &[&str], p: &Package, report: Option<&Path>) -> ToolResult<Output> {
+    fn npm(&self, args: &[&str], p: &Package, reports: Option<&Reports>) -> ToolResult<Output> {
         let mut cmd = Command::new(&self.npm);
         cmd.args(args)
             .arg(format!("--workspace={}", p.name))
             .current_dir(&self.root)
             .stdin(Stdio::null());
-        if let Some(report) = report {
+        if let Some(reports) = reports {
             let mut options = std::env::var_os("NODE_OPTIONS").unwrap_or_default();
             if !options.is_empty() {
                 options.push(" ");
             }
-            options.push("--test-reporter=junit \"--test-reporter-destination=");
-            options.push(report);
-            options.push("\"");
+            options.push("\"--test-reporter=");
+            options.push(reports.reporter_url());
+            options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
         }
         crate::timing::output("npm", &mut cmd).map_err(|e| internal(format!("cannot run npm: {e}")))
@@ -335,10 +331,99 @@ fn find<'a>(packages: &'a [Package], target: &str) -> ToolResult<&'a Package> {
         .ok_or_else(|| internal(format!("no workspace package named {name}")))
 }
 
-fn report_path() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("plumb-junit-{}-{n}.xml", std::process::id()))
+/// Where a test script's JUnit reports go. A script can start node's test
+/// runner more than once (`node --test a && node --test b`), and every run
+/// sees the same NODE_OPTIONS, so a shared destination file would keep only
+/// the last run. Instead each run's reporter writes its own file into this
+/// directory, and all of them are read.
+struct Reports {
+    dir: PathBuf,
+}
+
+/// A node:test reporter that writes the JUnit report of its run to a file of
+/// its own in `DIR`, and nothing to its destination.
+const REPORTER: &str = r#"import { junit } from "node:test/reporters";
+import { randomUUID } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import { join } from "node:path";
+const DIR = __DIR__;
+export default async function* plumbJunit(source) {
+  const out = createWriteStream(join(DIR, `${process.pid}-${randomUUID()}.xml`));
+  for await (const chunk of junit(source)) out.write(chunk);
+  await new Promise((done, fail) => out.end((e) => (e ? fail(e) : done())));
+}
+"#;
+
+impl Reports {
+    fn new() -> ToolResult<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("plumb-junit-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            let quoted =
+                serde_json::to_string(&dir.to_string_lossy()).map_err(std::io::Error::other)?;
+            std::fs::write(
+                dir.join("reporter.mjs"),
+                REPORTER.replace("__DIR__", &quoted),
+            )
+        };
+        write().map_err(|e| {
+            internal(format!(
+                "cannot set up JUnit reports in {}: {e}",
+                dir.display()
+            ))
+        })?;
+        Ok(Reports { dir })
+    }
+
+    /// The reporter module, as a percent-encoded file URL node accepts on
+    /// any platform.
+    fn reporter_url(&self) -> String {
+        let path = self.dir.join("reporter.mjs");
+        let path = path.to_string_lossy().replace('\\', "/");
+        let mut url = String::from(if path.starts_with('/') {
+            "file://"
+        } else {
+            "file:///"
+        });
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
+                url.push(char::from(b));
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
+        }
+        url
+    }
+
+    /// Every non-empty report the script's runs wrote, oldest first.
+    fn read(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "xml"))
+            .map(|e| {
+                let modified = e.metadata().and_then(|m| m.modified()).ok();
+                (modified, e.path())
+            })
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+            .filter(|xml| !xml.trim().is_empty())
+            .collect()
+    }
+}
+
+impl Drop for Reports {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn is_source(path: &Path) -> bool {
@@ -665,6 +750,41 @@ mod tests {
         let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
         let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["@x/a::X > same", "@x/a::Y > same"]);
+    }
+
+    #[test]
+    fn a_test_script_that_runs_node_test_twice_reports_both_runs() {
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"test":"node --test test/a.test.mjs && node --test test/b.test.mjs"}}"#,
+        );
+        write(
+            t.path(),
+            "packages/a/test/a.test.mjs",
+            "import test from 'node:test';\ntest('first run', () => {});\n",
+        );
+        write(
+            t.path(),
+            "packages/a/test/b.test.mjs",
+            "import test from 'node:test';\ntest('second run', () => {});\n",
+        );
+        let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["@x/a::first run", "@x/a::second run"]);
+    }
+
+    #[test]
+    fn the_reporter_url_escapes_what_a_url_would_misread() {
+        let reports = Reports {
+            dir: PathBuf::from("/tmp/p q%r#s"),
+        };
+        assert_eq!(
+            reports.reporter_url(),
+            "file:///tmp/p%20q%25r%23s/reporter.mjs"
+        );
+        std::mem::forget(reports);
     }
 
     #[test]
