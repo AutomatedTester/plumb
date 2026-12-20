@@ -4,7 +4,7 @@
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
-        NextCall, Node, Outcome,
+        NextCall, Node, Outcome, TreeDiff, TreeOp,
     },
     timeline::Stream,
 };
@@ -115,25 +115,35 @@ pub(crate) async fn perform(
     )?;
     let cause = action.to_string();
 
-    match params.intent {
+    let navigated = match params.intent {
         Intent::Tap | Intent::Choose => press(actor, &cause).await?,
         Intent::Type => {
-            press(actor, &cause).await?;
+            let pressed_to_new_page = press(actor, &cause).await?;
             let keys = replace_keys(params.text.as_deref().unwrap_or_default());
             let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
             actor
                 .browser
                 .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
                 .await?;
-            settle_and_log(actor, presses, &cause).await?;
+            settle_and_log(actor, presses, &cause).await? || pressed_to_new_page
         }
         // Hover only moves; scroll already settled after each wheel turn.
-        Intent::Hover | Intent::Scroll => {}
-    }
+        Intent::Hover | Intent::Scroll => false,
+    };
 
     let (to_version, after) = actor.tree.snapshot().await?;
     let (from_version, before) = first.expect("the loop takes at least one snapshot");
-    let diff = diff(from_version, &before, to_version, &after);
+    let diff = if navigated {
+        // A new page: its probe numbered its nodes afresh, so ids shared
+        // with the last page mean nothing. The whole new tree, alone.
+        TreeDiff {
+            from_version,
+            to_version,
+            ops: vec![TreeOp::Root { node: after }],
+        }
+    } else {
+        diff(from_version, &before, to_version, &after)
+    };
     actor
         .timeline
         .append(Stream::Tree, Some(&cause), json!({ "diff": diff }))?;
@@ -145,7 +155,7 @@ pub(crate) async fn perform(
     })
 }
 
-async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
+async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<bool> {
     actor
         .browser
         .perform_input(pointer(vec![
@@ -198,7 +208,9 @@ fn webdriver_key(c: char) -> String {
     }
 }
 
-async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<()> {
+/// Settles after `inputs` marks and records the logs; says whether a new
+/// page loaded on the way.
+async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<bool> {
     let settled = settle(
         actor.browser,
         SettleFrom::Input { inputs },
@@ -212,7 +224,7 @@ async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActRes
             json!({"level": level, "text": text}),
         )?;
     }
-    Ok(())
+    Ok(settled.navigated)
 }
 
 /// One BiDi `input.performActions` payload for the mouse.
