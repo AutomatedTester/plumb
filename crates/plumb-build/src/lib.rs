@@ -57,6 +57,13 @@ pub trait BuildAdapter: Send + Sync {
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
     /// Runs the named test targets.
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+    /// Runs the tests of several graph nodes, each given as its targets,
+    /// and answers with each node's result in the same order. An adapter
+    /// whose tool can run them all in one go, sharing its build and its
+    /// parallelism, overrides this; by default each node runs on its own.
+    fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
+        nodes.iter().map(|targets| self.test(targets)).collect()
+    }
     /// Runs the project's static checks (formatting, lints, type checks)
     /// over the whole project, one item per check. None by default.
     fn check(&self) -> ToolResult<Vec<RunItem>> {
