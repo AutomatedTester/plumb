@@ -86,6 +86,16 @@ impl Client {
             .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
     }
 
+    /// A tree event's body as text: evidence snapshots are stored as JSON
+    /// blobs, so that history matching never reads them.
+    fn tree_body(&self, event: &Value) -> String {
+        let body = &event["body"];
+        assert_eq!(body["media_type"], "application/json", "{event}");
+        let hash = plumb_timeline::Hash(body["blob"].as_str().unwrap().to_string());
+        let store = plumb_timeline::Store::open(self.engine_timelines.clone()).unwrap();
+        String::from_utf8(store.blobs().get(&hash).unwrap()).unwrap()
+    }
+
     fn run(&self, run: &str) -> plumb_protocol::timeline::Run {
         plumb_timeline::Store::open(self.engine_timelines.clone())
             .unwrap()
@@ -177,6 +187,138 @@ async fn a_failed_check_makes_the_session_run_fail() {
     assert_eq!(seen["outcome"], "fail", "{seen}");
     c.ok(Method::SessionEnd, json!({"session": s})).await;
     assert_eq!(c.run(run).outcome, RunOutcome::Fail);
+}
+
+/// The run's events, as JSON.
+async fn events(c: &Client, run: &str) -> Vec<Value> {
+    c.ok(Method::TimelineQuery, json!({"run": run})).await["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Checks `seq` is a frame event holding a PNG, and returns it.
+fn png_frame(events: &[Value], seq: u64) -> &Value {
+    let frame = events
+        .iter()
+        .find(|e| e["seq"] == seq)
+        .unwrap_or_else(|| panic!("no event {seq}"));
+    assert_eq!(frame["stream"], "frame", "{frame}");
+    assert_eq!(frame["body"]["media_type"], "image/png", "{frame}");
+    assert!(
+        frame["body"]["blob"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"),
+        "{frame}"
+    );
+    frame
+}
+
+#[tokio::test]
+async fn a_failed_check_names_the_frame_and_tree_it_failed_on() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let seen = c
+        .ok(
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "button", "name": "Add"}, "expect": {"enabled": false}}),
+        )
+        .await;
+    assert_eq!(seen["outcome"], "fail", "{seen}");
+    let named: Vec<u64> = seen["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events in {seen}"))
+        .iter()
+        .map(|e| e.as_u64().unwrap())
+        .collect();
+    let all = events(&c, run).await;
+    let streams: Vec<&str> = named
+        .iter()
+        .map(|seq| {
+            all.iter().find(|e| e["seq"] == *seq).unwrap()["stream"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(streams, ["frame", "tree"], "{seen}");
+    png_frame(&all, named[0]);
+    let tree = all.iter().find(|e| e["seq"] == named[1]).unwrap();
+    assert!(c.tree_body(tree).contains(r#""name":"Add""#), "{tree}");
+
+    // The evidence is not history: the page's nodes did not happen again.
+    let once = c
+        .ok(
+            Method::AssertHistory,
+            json!({"session": s, "predicate": "once", "subject": {"stream": "tree", "locator": {"role": "button", "name": "Add"}}}),
+        )
+        .await;
+    assert_eq!(once["outcome"], "pass", "{once}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn a_failed_action_leaves_its_frame_and_the_tree_after_it() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let err = c
+        .call(
+            Method::ActPerform,
+            json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Remove"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    // The recorder may append network or log events alongside, so look
+    // for the frame and the tree after it rather than at fixed places.
+    let all = events(&c, run).await;
+    let frame = all.iter().rposition(|e| e["stream"] == "frame").unwrap();
+    png_frame(&all, all[frame]["seq"].as_u64().unwrap());
+    let tree = all[frame..].iter().find(|e| e["stream"] == "tree");
+    let tree = tree.unwrap_or_else(|| panic!("no tree after the frame: {all:?}"));
+    assert!(c.tree_body(tree).contains(r#""name":"Add""#), "{tree}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn every_settled_action_leaves_a_frame_caused_by_it() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    c.ok(
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Add"}}),
+    )
+    .await;
+    let all = events(&c, run).await;
+    let action = all.iter().rfind(|e| e["stream"] == "action").unwrap();
+    let cause = action["seq"].to_string();
+    let frame = all
+        .iter()
+        .find(|e| e["stream"] == "frame" && e["cause"] == cause.as_str())
+        .unwrap_or_else(|| panic!("no frame caused by action {cause}: {all:?}"));
+    png_frame(&all, frame["seq"].as_u64().unwrap());
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
 #[tokio::test]
