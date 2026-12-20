@@ -33,6 +33,7 @@ PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER),
                                              # or Firefox with PLUMB_BROWSER=firefox (see CONTRIBUTING.md);
                                              # its runs land in target/plumb/timelines
+PLUMB_E2E_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # re-record e2e/tapes
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own
 ```
@@ -43,10 +44,26 @@ node e2e/src/lint.ts e2e/suite               # the lint on its own
 | --- | --- | --- |
 | `sim` (default) | `src/sim.ts`: renders the live view over `testdata/timelines` and resolves locators against its semantic outline | The live view behaves as the tests say |
 | `mock` | The Rust mock protocol server (needs `PLUMB_BIN`) | Every call the suite makes is well formed; the mock's answers are canned |
-| `plumb` | `$PLUMB_BIN up`, started in this repository, so the root `plumb.toml`'s `[world]` applies and runs land in `target/plumb/timelines` (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes. The page still comes from the Node server over `testdata/timelines`, not `plumb view`, so the fixtures are fixed |
+| `plumb` | `$PLUMB_BIN up`, started in this repository, so the root `plumb.toml`'s `[world]` applies and runs land in `target/plumb/timelines` (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes. The live view's code comes from `liveview/dist` through the `[world]` fixtures, and the timelines it reads from each test's tape in `tapes/`, so no live view server runs |
 | `ws://...` | A running daemon | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.
+
+### Tapes
+
+With `plumb`, the network is gated: the live view's page and scripts are
+answered by fixtures from the built `liveview/dist`, and everything it
+fetches (`index.json`, run files, blobs) by the test's tape,
+`tapes/<test>.json`. The tapes name the live view's origin `{app}`, so they
+replay wherever the view opens; the suite opens it at `http://liveview.test/`,
+which nothing serves. A request no fixture or tape answers fails the test
+with its name.
+
+When the live view starts fetching something new, or `testdata/timelines`
+changes, re-record: `PLUMB_E2E_RECORD=1` runs the daemon with
+`--record-tapes` and serves `testdata/timelines` from a local live view
+server, and each test's session writes its tape when it ends. Review the
+tape changes with the change that needed them.
 
 Suite files take `test` from `src/harness.ts`, not `node:test`. A tool error
 (`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented` or

@@ -16,6 +16,7 @@ env = ["PLUMB_BIN"]
 # BiDi.
 [build.targets."npm:@plumb/e2e"]
 deps = ["cargo:plumb"]
+world = true
 env = [
   "PLUMB_BIN", "PLUMB_BROWSER",
   "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
@@ -43,9 +44,60 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 # The [world] table declares the world each test runs in: fixtures, tapes,
 # pass-through hosts, periodic polls, the clock, the random seed, device
 # settings and snapshots, with per-test overrides. spec/world.md says what
-# each field means and spec/world.schema.json fixes its shape. It stays
-# commented out until the engine reads it; with no [world]
-# table, nothing is controlled and every run declares its nondeterminism.
+# each field means and spec/world.schema.json fixes its shape.
+#
+# The e2e suite's tests run the live view, Plumb's own app under test, in
+# this world. Its code is served live, from the built liveview/dist, by the
+# fixtures below; the timelines it reads come from each test's tape in
+# e2e/tapes, recorded with `PLUMB_E2E_RECORD=1 npm run e2e:plumb -w e2e`.
+# The tapes name the live view's origin as {app}, so they replay wherever
+# the view is opened, with no live view server running.
+[world]
+seed = 0
+clock = { mode = "virtual", start = "2026-01-01T09:00:00Z" }
+
+[world.fixtures.liveview-page]
+match = { method = "GET", url = "http://*/" }
+response = { file = "liveview/dist/index.html", headers = { content-type = "text/html; charset=utf-8" } }
+
+# A deep link: the browser names the fragment in the request's URL.
+[world.fixtures.liveview-page-link]
+match = { method = "GET", url = "http://*/#*" }
+response = { file = "liveview/dist/index.html", headers = { content-type = "text/html; charset=utf-8" } }
+
+[world.fixtures.liveview-app]
+match = { method = "GET", url = "http://*/app.js" }
+response = { file = "liveview/dist/app.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-dom]
+match = { method = "GET", url = "http://*/dom.js" }
+response = { file = "liveview/dist/dom.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-index]
+match = { method = "GET", url = "http://*/index.js" }
+response = { file = "liveview/dist/index.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-model]
+match = { method = "GET", url = "http://*/model.js" }
+response = { file = "liveview/dist/model.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-outline]
+match = { method = "GET", url = "http://*/outline.js" }
+response = { file = "liveview/dist/outline.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-source]
+match = { method = "GET", url = "http://*/source.js" }
+response = { file = "liveview/dist/source.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-view]
+match = { method = "GET", url = "http://*/view.js" }
+response = { file = "liveview/dist/view.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.fixtures.liveview-vnode]
+match = { method = "GET", url = "http://*/vnode.js" }
+response = { file = "liveview/dist/vnode.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+# Other fields, for reference:
 #
 # [world]
 # network = "gated"                     # or "open"
@@ -70,5 +122,5 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 # changes.
 #
 # [[world.overrides]]
-# tests = "npm:@plumb/e2e::network log*"
+# tests = "@plumb/e2e::network log*"
 # device = { viewport = { width = 390, height = 844 } }
