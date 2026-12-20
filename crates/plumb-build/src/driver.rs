@@ -2,7 +2,7 @@
 //! builds, and runs tests, skipping a node whose hash and last result are
 //! unchanged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
@@ -11,14 +11,14 @@ use plumb_protocol::{
         TestRunParams,
     },
     tool::{ToolError, ToolResult},
-    world::{ClockDecl, Device, World},
+    world::{snapshot_inputs, ClockDecl, Device, World},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::cargo::Cargo;
 use crate::graph::Graph;
 use crate::npm::Npm;
-use crate::{files, BuildAdapter, Target};
+use crate::{files, world, BuildAdapter, Target};
 
 /// What one build or test call did.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,8 +109,25 @@ impl Driver {
         clock: Option<&ClockDecl>,
         seed: Option<u32>,
     ) -> ToolResult<SnapshotKey> {
-        let _ = (name, device, clock, seed);
-        todo!()
+        let world = self.config()?.world.unwrap_or_default();
+        let decl = world
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.get(name))
+            .ok_or_else(|| {
+                ToolError::Internal(format!(
+                    "plumb.toml: [world.snapshots] declares no snapshot {name}"
+                ))
+            })?;
+        let graph = self.graph()?;
+        let node = graph
+            .node_of(&format!("{}{name}", world::SNAPSHOT))
+            .ok_or_else(|| ToolError::Internal(format!("no graph node for snapshot {name}")))?;
+        Ok(SnapshotKey {
+            name: name.to_string(),
+            setup: decl.setup.clone(),
+            inputs: snapshot_inputs(&node.hash, device, clock, seed),
+        })
     }
 
     /// The names of the adapters in use.
@@ -128,13 +145,19 @@ impl Driver {
         let (graph, owner) = self.plan()?;
         let targets: Vec<String> = match &params.targets {
             Some(named) => {
-                if let Some(t) = named.iter().find(|t| !owner.contains_key(t.as_str())) {
+                // World nodes are known but have nothing to build.
+                let known = |t: &str| owner.contains_key(t) || graph.node_of(t).is_some();
+                if let Some(t) = named.iter().find(|t| !known(t)) {
                     return Err(ToolError::Internal(format!("no target named {t}")));
                 }
                 named.clone()
             }
             None => graph.nodes().flat_map(|n| n.members.clone()).collect(),
         };
+        let targets: Vec<String> = targets
+            .into_iter()
+            .filter(|t| owner.contains_key(t))
+            .collect();
         let mut items = Vec::new();
         for (i, adapter) in self.adapters.iter().enumerate() {
             let mine: Vec<String> = targets
@@ -165,6 +188,10 @@ impl Driver {
         // The nodes to run, by adapter, each with the slot it fills.
         let mut runs: BTreeMap<usize, Vec<(usize, &crate::graph::Node)>> = BTreeMap::new();
         for node in graph.nodes() {
+            // A world node has no tests; it reruns its dependents' instead.
+            let Some(adapter) = node.members.iter().find_map(|m| owner.get(m)).copied() else {
+                continue;
+            };
             if let Some(f) = &params.filter {
                 if !node.members.iter().any(|m| m.contains(f.as_str())) {
                     continue;
@@ -190,7 +217,6 @@ impl Driver {
                     continue;
                 }
             }
-            let adapter = owner[node.members[0].as_str()];
             runs.entry(adapter).or_default().push((slots.len(), node));
             slots.push(None);
         }
@@ -279,7 +305,13 @@ impl Driver {
                 targets.push(t);
             }
         }
-        self.config()?.apply(&self.root, &mut targets)?;
+        let config = self.config()?;
+        if config.uses_world() {
+            let known: BTreeSet<String> = owner.keys().cloned().collect();
+            let world = config.world.clone().unwrap_or_default();
+            targets.extend(world::targets(&self.root, &world, &known)?);
+        }
+        config.apply(&self.root, &mut targets)?;
         Ok((Graph::new(&self.root, &targets)?, owner))
     }
 
@@ -439,7 +471,11 @@ impl<'a> Watcher<'a> {
 /// inputs = ["spec"]          # files or directories, from the repo root
 /// deps = ["npm:@plumb/x"]    # extra edges, such as across ecosystems
 /// env = ["PLUMB_BIN"]        # variables whose values feed the hash
+/// world = true               # its tests run in the [world]: see crate::world
 /// ```
+///
+/// The `[world]` table (`spec/world.md`) adds the world's nodes; see
+/// [`crate::world`].
 #[derive(Debug, Default, Deserialize)]
 struct Config {
     #[serde(default)]
@@ -470,6 +506,12 @@ struct TargetConfig {
 }
 
 impl Config {
+    /// Whether the graph has world nodes: there is a `[world]` table, or a
+    /// target runs its tests in the world.
+    fn uses_world(&self) -> bool {
+        self.world.is_some() || self.build.targets.values().any(|t| t.world)
+    }
+
     fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
         for (id, extra) in &self.build.targets {
             let t = targets.iter_mut().find(|t| &t.id == id).ok_or_else(|| {
@@ -489,6 +531,10 @@ impl Config {
                 }
             }
             t.deps.extend(extra.deps.iter().cloned());
+            if extra.world {
+                let world = self.world.clone().unwrap_or_default();
+                t.deps.extend(world::used_by(&world, id));
+            }
             for var in &extra.env {
                 t.stamps.push(match std::env::var(var) {
                     Ok(v) => format!("env {var}={v}"),
@@ -1197,7 +1243,11 @@ mod tests {
         let g = d.graph().unwrap();
         assert_eq!(
             g.node("fake:tool").unwrap().deps,
-            ["world:snapshot:base", "world:snapshot:mobile", "world:table"]
+            [
+                "world:snapshot:base",
+                "world:snapshot:mobile",
+                "world:table"
+            ]
         );
         assert_eq!(
             g.node("fake:app").unwrap().deps,
@@ -1237,11 +1287,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outcomes(&r), [("fake:app", ItemOutcome::Pass)]);
-        assert!(repo
-            .fake
-            .calls()
-            .iter()
-            .all(|c| !c.contains("world:")));
+        assert!(repo.fake.calls().iter().all(|c| !c.contains("world:")));
     }
 
     #[test]
@@ -1253,8 +1299,16 @@ mod tests {
             locale: Some("en-GB".into()),
             ..Default::default()
         };
-        let key = d.snapshot_key("base", Some(&device), None, Some(3)).unwrap();
-        let setup_hash = d.graph().unwrap().node("world:snapshot:base").unwrap().hash.clone();
+        let key = d
+            .snapshot_key("base", Some(&device), None, Some(3))
+            .unwrap();
+        let setup_hash = d
+            .graph()
+            .unwrap()
+            .node("world:snapshot:base")
+            .unwrap()
+            .hash
+            .clone();
         assert_eq!(key.name, "base");
         assert_eq!(key.setup, "snap/base.ts#make");
         assert_eq!(
@@ -1263,9 +1317,13 @@ mod tests {
         );
 
         fs::write(root.join("snap/helper.ts"), "export const h = 2;\n").unwrap();
-        let changed = d.snapshot_key("base", Some(&device), None, Some(3)).unwrap();
+        let changed = d
+            .snapshot_key("base", Some(&device), None, Some(3))
+            .unwrap();
         assert_ne!(changed.id(), key.id());
-        let other_seed = d.snapshot_key("base", Some(&device), None, Some(4)).unwrap();
+        let other_seed = d
+            .snapshot_key("base", Some(&device), None, Some(4))
+            .unwrap();
         assert_ne!(other_seed.id(), changed.id());
 
         let err = d.snapshot_key("ghost", None, None, None).unwrap_err();

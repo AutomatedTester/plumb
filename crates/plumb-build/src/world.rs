@@ -42,18 +42,131 @@ pub fn is_world(id: &str) -> bool {
     id == TABLE || id.starts_with(SNAPSHOT) || id.starts_with(FIXTURE)
 }
 
-/// The world's nodes. `targets` are the adapters' target ids, which a
-/// setup module's package imports are matched against (as `npm:<name>`).
+/// The world's nodes, sorted by id. `known` are the adapters' target ids,
+/// which a setup module's package imports are matched against (as
+/// `npm:<name>`).
 pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResult<Vec<Target>> {
-    let _ = (root, world, known);
-    todo!()
+    let snapshots = world.snapshots.clone().unwrap_or_default();
+    let named = world.snapshot.iter().chain(
+        world
+            .overrides
+            .iter()
+            .flatten()
+            .filter_map(|o| o.snapshot.as_ref()),
+    );
+    for name in named {
+        if !snapshots.contains_key(name) {
+            return Err(internal(format!(
+                "plumb.toml: [world] starts tests from snapshot {name}, which [world.snapshots] does not declare"
+            )));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (name, decl) in &snapshots {
+        let module = setup_module(&decl.setup);
+        let entry = root.join(module);
+        if !entry.is_file() {
+            return Err(internal(format!(
+                "plumb.toml: the setup module of snapshot {name}, {module}, does not exist"
+            )));
+        }
+        let (inputs, packages) = closure(&entry);
+        out.push(Target {
+            id: format!("{SNAPSHOT}{name}"),
+            kind: TargetKind::Library,
+            inputs,
+            deps: packages
+                .into_iter()
+                .map(|p| format!("npm:{p}"))
+                .filter(|id| known.contains(id))
+                .collect(),
+            stamps: vec![format!("setup {}", decl.setup)],
+        });
+    }
+
+    for (name, files) in fixture_files(world) {
+        let mut inputs = Vec::new();
+        for file in files {
+            let path = root.join(&file);
+            if !path.is_file() {
+                return Err(internal(format!(
+                    "plumb.toml: the response file of fixture {name}, {file}, does not exist"
+                )));
+            }
+            inputs.push(path);
+        }
+        out.push(Target {
+            id: format!("{FIXTURE}{name}"),
+            kind: TargetKind::Library,
+            inputs,
+            deps: Vec::new(),
+            stamps: Vec::new(),
+        });
+    }
+
+    let table = serde_json::to_string(world).map_err(|e| internal(e.to_string()))?;
+    out.push(Target {
+        id: TABLE.to_string(),
+        kind: TargetKind::Library,
+        inputs: Vec::new(),
+        deps: Vec::new(),
+        stamps: vec![format!("world {table}")],
+    });
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
 }
 
 /// The world nodes that the tests of `target` can use, sorted. Always
 /// includes `world:table`.
 pub fn used_by(world: &World, target: &str) -> Vec<String> {
-    let _ = (world, target);
-    todo!()
+    let prefix = format!("{target}::");
+    let mut out = BTreeSet::from([TABLE.to_string()]);
+    if let Some(name) = &world.snapshot {
+        out.insert(format!("{SNAPSHOT}{name}"));
+    }
+    for o in world.overrides.iter().flatten() {
+        if let Some(name) = &o.snapshot {
+            if could_match_prefix(&o.tests, &prefix) {
+                out.insert(format!("{SNAPSHOT}{name}"));
+            }
+        }
+    }
+    let base: BTreeSet<&String> = world.fixtures.iter().flatten().map(|(n, _)| n).collect();
+    for (name, _) in fixture_files(world) {
+        // A fixture only an override declares reaches the tests it can
+        // match; one in the table reaches every test.
+        let reaches = base.contains(&name)
+            || world.overrides.iter().flatten().any(|o| {
+                o.fixtures.as_ref().is_some_and(|f| f.contains_key(&name))
+                    && could_match_prefix(&o.tests, &prefix)
+            });
+        if reaches {
+            out.insert(format!("{FIXTURE}{name}"));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Each fixture answered from a file, by name, with every file the table
+/// and its overrides give it.
+fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let all = world.fixtures.iter().chain(
+        world
+            .overrides
+            .iter()
+            .flatten()
+            .filter_map(|o| o.fixtures.as_ref()),
+    );
+    for fixtures in all {
+        for (name, f) in fixtures {
+            if let Some(file) = &f.response.file {
+                out.entry(name.clone()).or_default().insert(file.clone());
+            }
+        }
+    }
+    out
 }
 
 /// The module path of a `setup` declaration, without its `#export`.
@@ -64,17 +177,109 @@ pub fn setup_module(setup: &str) -> &str {
 /// Whether some string that starts with `prefix` matches `glob`, where `*`
 /// matches any run of characters and nothing else is special.
 pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
-    let _ = (glob, prefix);
-    todo!()
+    match glob.split_once('*') {
+        // The text before the first `*` must agree with the prefix as far
+        // as both go; the `*` can then take whatever the prefix has left.
+        Some((literal, _)) => literal.starts_with(prefix) || prefix.starts_with(literal),
+        None => glob.starts_with(prefix),
+    }
+}
+
+/// Every file a module reaches through relative imports, itself included,
+/// sorted, and the packages they import by name.
+fn closure(entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
+    let mut seen = BTreeSet::new();
+    let mut packages = BTreeSet::new();
+    let mut todo = vec![normalize(entry)];
+    while let Some(file) = todo.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        if !is_source(&file) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let dir = file.parent().unwrap_or(Path::new(""));
+        for spec in imports(&text) {
+            if let Some(name) = package_of(&spec) {
+                packages.insert(name.to_string());
+            } else if spec.starts_with('.') {
+                if let Some(found) = resolve(&dir.join(&spec)) {
+                    todo.push(found);
+                }
+            }
+        }
+    }
+    (seen.into_iter().collect(), packages)
+}
+
+/// The file a relative specifier names: as written, with a source
+/// extension added, with TypeScript's `.js` for `.ts` swap, or as a
+/// directory's `index`.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let path = normalize(path);
+    if path.is_file() {
+        return Some(path);
+    }
+    let with = |base: &Path, ext: &str| {
+        let mut s = base.as_os_str().to_owned();
+        s.push(".");
+        s.push(ext);
+        PathBuf::from(s)
+    };
+    let swaps: &[(&str, &[&str])] = &[
+        ("js", &["ts", "tsx"]),
+        ("jsx", &["tsx"]),
+        ("mjs", &["mts"]),
+        ("cjs", &["cts"]),
+    ];
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some((_, to)) = swaps.iter().find(|(from, _)| *from == ext) {
+            for to in *to {
+                let p = path.with_extension(to);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    SOURCE_EXTENSIONS
+        .iter()
+        .map(|ext| with(&path, ext))
+        .chain(
+            SOURCE_EXTENSIONS
+                .iter()
+                .map(|ext| with(&path.join("index"), ext)),
+        )
+        .find(|p| p.is_file())
+}
+
+/// Drops `.` and folds `..` without touching the file system, so a module
+/// reached two ways is one file.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e))
 }
 
 fn internal(msg: impl Into<String>) -> ToolError {
     ToolError::Internal(msg.into())
-}
-
-#[allow(dead_code)]
-fn unused(_: BTreeMap<(), ()>, _: PathBuf, _: Component, _: &[&str], _: TargetKind) {
-    let _ = (imports, package_of, SOURCE_EXTENSIONS);
 }
 
 #[cfg(test)]
@@ -125,7 +330,11 @@ mod tests {
              import * as lib from '../lib';\n\
              export function twoRunsOneFailed() {}\n",
         );
-        write(root, "e2e/snapshots/make.ts", "import '../shared/data.json';\n");
+        write(
+            root,
+            "e2e/snapshots/make.ts",
+            "import '../shared/data.json';\n",
+        );
         write(root, "e2e/shared/data.json", "{}");
         write(root, "e2e/lib/index.ts", "export const x = 1;\n");
         write(root, "e2e/snapshots/unrelated.ts", "export {};\n");
@@ -205,7 +414,11 @@ mod tests {
         assert_eq!(rel(t.path(), &found[0]), ["fixtures/index.json"]);
         assert!(found[2].inputs.is_empty());
         assert_eq!(found[2].stamps.len(), 1);
-        assert!(found[2].stamps[0].contains("\"seed\":3"), "{:?}", found[2].stamps);
+        assert!(
+            found[2].stamps[0].contains("\"seed\":3"),
+            "{:?}",
+            found[2].stamps
+        );
     }
 
     #[test]
@@ -217,7 +430,10 @@ mod tests {
                response = { file = "fixtures/gone.json" }"#,
         );
         let err = targets(t.path(), &w, &known(&[])).unwrap_err();
-        assert!(matches!(&err, ToolError::Internal(m) if m.contains("gone")), "{err:?}");
+        assert!(
+            matches!(&err, ToolError::Internal(m) if m.contains("gone")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -228,7 +444,10 @@ mod tests {
             "[[world.overrides]]\ntests = \"*\"\nsnapshot = \"ghost\"",
         ] {
             let err = targets(t.path(), &world(text), &known(&[])).unwrap_err();
-            assert!(matches!(&err, ToolError::Internal(m) if m.contains("ghost")), "{err:?}");
+            assert!(
+                matches!(&err, ToolError::Internal(m) if m.contains("ghost")),
+                "{err:?}"
+            );
         }
     }
 
