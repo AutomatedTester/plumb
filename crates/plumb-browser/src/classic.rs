@@ -348,7 +348,10 @@ impl Classic {
         self.options.apply(caps);
         // Plumb records over BiDi whether or not the client asked for it.
         // A key may not be in both alwaysMatch and firstMatch.
-        for entry in caps["firstMatch"].as_array_mut().into_iter().flatten() {
+        // `get_mut`, not indexing: indexing a missing key adds it as null,
+        // which chromedriver refuses.
+        let first_match = caps.get_mut("firstMatch").and_then(Value::as_array_mut);
+        for entry in first_match.into_iter().flatten() {
             if let Some(entry) = entry.as_object_mut() {
                 entry.remove("webSocketUrl");
             }
