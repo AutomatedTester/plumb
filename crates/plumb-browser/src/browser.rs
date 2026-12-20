@@ -624,6 +624,7 @@ impl Drop for Browser {
 /// [`BROWSER_EXIT`].
 pub(crate) fn remove_profile(profile: tempfile::TempDir) {
     let path = profile.keep();
+    end_processes_naming(&path);
     let deadline = std::time::Instant::now() + BROWSER_EXIT;
     loop {
         match std::fs::remove_dir_all(&path) {
@@ -636,6 +637,75 @@ pub(crate) fn remove_profile(profile: tempfile::TempDir) {
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Stops every process whose command line names `path`, waiting for them
+/// to exit and killing any still running after [`BROWSER_EXIT`]. Chrome's
+/// helpers (zygotes, renderers, the GPU, network and storage services) all
+/// name the profile, and they can outlive the browser process for a while
+/// on a busy machine, writing the profile back after it is removed. The
+/// path is a fresh temp directory, so nothing else names it. Blocking.
+#[cfg(target_os = "linux")]
+fn end_processes_naming(path: &Path) {
+    let users = processes_naming(path);
+    if users.is_empty() {
+        return;
+    }
+    signal_all(&users, "TERM");
+    if wait_for(|| processes_naming(path).is_empty(), BROWSER_EXIT) {
+        return;
+    }
+    signal_all(&processes_naming(path), "KILL");
+    wait_for(|| processes_naming(path).is_empty(), BROWSER_EXIT);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_processes_naming(_path: &Path) {}
+
+/// The running processes, other than this one, whose command line names
+/// `path`.
+#[cfg(target_os = "linux")]
+fn processes_naming(path: &Path) -> Vec<u32> {
+    let wanted = path.as_os_str().as_encoded_bytes();
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me && is_alive(pid))
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|cmdline| cmdline.windows(wanted.len()).any(|w| w == wanted))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn signal_all(pids: &[u32], name: &str) {
+    if pids.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .arg(format!("-{name}"))
+        .args(pids.iter().map(u32::to_string))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether `done` held within `limit`. Blocking.
+#[cfg(target_os = "linux")]
+fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// Whether an event is a message from the probe.
