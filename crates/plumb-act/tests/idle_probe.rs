@@ -1,16 +1,16 @@
-//! The idle probe (`probe/web/generated/idle.js`) in real Chrome, driven
-//! only through Plumb's own WebDriver BiDi driver, settling the way the
-//! action pipeline does.
+//! The idle probe (`probe/web/generated/idle.js`) in a real browser (Chrome,
+//! or Firefox with `PLUMB_BROWSER=firefox`), driven only through Plumb's own
+//! WebDriver BiDi driver, settling the way the action pipeline does.
 //!
-//! These need chromedriver and a Chrome of the same major version (see
-//! `LaunchOptions::from_env`). Without them a test says so and passes,
-//! unless `PLUMB_REQUIRE_BROWSER` is set, as it is in CI.
+//! These need that browser (see `LaunchOptions::try_from_env`). Without it
+//! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as it
+//! is in CI.
 
 use std::time::Duration;
 
 use plumb_act::{settle, SettleFrom};
 use plumb_browser::{
-    chromium::{Chromium, LaunchOptions},
+    browser::{Browser, BrowserKind, LaunchOptions},
     BrowserSession,
 };
 use serde_json::{json, Value};
@@ -25,16 +25,19 @@ const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
 /// The ceiling an action settles within.
 const CEILING: Duration = Duration::from_secs(10);
 
-async fn launch() -> Option<Chromium> {
-    let Some(options) = LaunchOptions::from_env() else {
-        assert!(
-            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-        );
-        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
+async fn launch() -> Option<Browser> {
+    let options = match LaunchOptions::try_from_env() {
+        Ok(options) => options,
+        Err(missing) => {
+            assert!(
+                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                "PLUMB_REQUIRE_BROWSER is set but {missing}"
+            );
+            eprintln!("skipped: {missing}");
+            return None;
+        }
     };
-    let browser = within(Chromium::launch(&options)).await.unwrap();
+    let browser = within(Browser::launch(&options)).await.unwrap();
     // The idle probe in every document, frames included, the way the
     // daemon's preload installs it.
     within(browser.add_preload_script(&format!(
@@ -77,7 +80,7 @@ async fn serve(html: &'static str) -> String {
 }
 
 /// Opens the page and waits for its probe's first idle.
-async fn open(browser: &Chromium, html: &'static str) {
+async fn open(browser: &Browser, html: &'static str) {
     let url = serve(html).await;
     within(browser.navigate(&url)).await.unwrap();
     within(settle(browser, SettleFrom::Load, CEILING))
@@ -219,7 +222,20 @@ async fn work_a_click_starts_inside_a_cross_origin_frame_is_waited_for() {
     let done = within(browser.probe_call(json!({"type": "done"})))
         .await
         .unwrap();
-    assert_eq!(done, json!(true), "settled before the frame's timer ran");
+    match browser.kind() {
+        BrowserKind::Chrome => {
+            assert_eq!(done, json!(true), "settled before the frame's timer ran")
+        }
+        // A known Firefox difference: input.performActions on the top
+        // context does not reach a cross-origin (out-of-process) frame, so
+        // the click lands on the top document and the frame starts nothing.
+        BrowserKind::Firefox => assert_eq!(
+            done,
+            json!(false),
+            "Firefox now delivers top-level input into cross-origin frames: \
+             expect the frame's work to be waited for, as in Chrome"
+        ),
+    }
     within(browser.close()).await.unwrap();
 }
 

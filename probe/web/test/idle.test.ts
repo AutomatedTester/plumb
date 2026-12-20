@@ -275,6 +275,26 @@ test("leaving the page is busy until the next page's probe takes over", async ()
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["navigation"] });
 });
 
+test("a page shown again in the same window ends its navigation", async () => {
+  // Firefox keeps a frame's window, and the probe in it, when the frame's
+  // initial about:blank gives way to its first page: it fires pagehide,
+  // then pageshow for the new page in the same window.
+  const p = installed();
+  p.fire("pagehide");
+  p.fire("pageshow");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a frame shown again in the same window reports nothing pending", async () => {
+  const frame = installedFrame();
+  await tick();
+  frame.fire("pagehide");
+  frame.fire("pageshow");
+  await tick();
+  assert.deepEqual(frame.data().at(-1), { plumbFrame: [] });
+});
+
 test("a fetch is busy until its body has been read", async () => {
   const p = installed();
   const r = (await (async () => {
