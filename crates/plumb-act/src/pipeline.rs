@@ -702,8 +702,29 @@ mod tests {
         assert!(!kinds(&p).contains(&"pointerDown".to_string()));
     }
 
+    /// The value of every key pressed, in order.
+    fn key_downs(p: &FakePage) -> Vec<Value> {
+        p.inputs()
+            .iter()
+            .flat_map(|payload| payload.as_array().cloned().unwrap_or_default())
+            .flat_map(|s| s["actions"].as_array().cloned().unwrap_or_default())
+            .filter(|a| a["type"] == "keyDown")
+            .map(|a| a["value"].clone())
+            .collect()
+    }
+
+    /// Select all: Control+A, or Command+A on a Mac.
+    fn select_all() -> [Value; 2] {
+        let modifier = if cfg!(target_os = "macos") {
+            "\u{E03D}"
+        } else {
+            "\u{E009}"
+        };
+        [json!(modifier), json!("a")]
+    }
+
     #[tokio::test]
-    async fn type_focuses_the_field_then_types_each_character() {
+    async fn type_focuses_the_field_selects_what_is_there_then_types_each_character() {
         let field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
         let p = FakePage::new(page(vec![field]));
         let t = FakeTimeline::default();
@@ -713,26 +734,46 @@ mod tests {
         let r = actor(&p, &t).perform(&params).await.unwrap();
 
         assert_eq!(r.received_by, "t1");
-        assert_eq!(
-            kinds(&p),
-            [
-                "pointerMove",
-                "pointerDown",
-                "pointerUp",
-                "keyDown",
-                "keyUp",
-                "keyDown",
-                "keyUp"
-            ]
-        );
-        let keys: Vec<Value> = p.inputs()[2][0]["actions"]
+        assert_eq!(&kinds(&p)[..3], ["pointerMove", "pointerDown", "pointerUp"]);
+        let [modifier, a] = select_all();
+        assert_eq!(key_downs(&p), [modifier, a, json!("4"), json!("2")]);
+    }
+
+    #[tokio::test]
+    async fn type_replaces_the_text_already_in_the_field() {
+        let mut field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        field.value = Some("1111".into());
+        let p = FakePage::new(page(vec![field]));
+        let t = FakeTimeline::default();
+        let mut params = act(Intent::Type, by_role_name("textbox", "Card number"));
+        params.text = Some("42".into());
+
+        actor(&p, &t).perform(&params).await.unwrap();
+
+        // The modifier is held while A is pressed, and released before the
+        // text is typed, so the text replaces the selection.
+        let keys: Vec<(String, Value)> = p.inputs()[2][0]["actions"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|a| a["type"] == "keyDown")
-            .map(|a| a["value"].clone())
+            .map(|a| (a["type"].as_str().unwrap().to_owned(), a["value"].clone()))
             .collect();
-        assert_eq!(keys, [json!("4"), json!("2")]);
+        let [modifier, a] = select_all();
+        let down = |v: &Value| ("keyDown".to_owned(), v.clone());
+        let up = |v: &Value| ("keyUp".to_owned(), v.clone());
+        assert_eq!(
+            keys,
+            [
+                down(&modifier),
+                down(&a),
+                up(&a),
+                up(&modifier),
+                down(&json!("4")),
+                up(&json!("4")),
+                down(&json!("2")),
+                up(&json!("2")),
+            ]
+        );
     }
 
     fn typing(text: &str) -> ActPerformParams {
@@ -775,12 +816,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typing_empty_text_focuses_and_sends_no_keys() {
+    async fn typing_empty_text_clears_the_field() {
         let p = card_field();
         let t = FakeTimeline::default();
         let r = actor(&p, &t).perform(&typing("")).await.unwrap();
         assert_eq!(r.outcome, Outcome::Pass);
-        assert_eq!(kinds(&p), ["pointerMove", "pointerDown", "pointerUp"]);
+        let [modifier, a] = select_all();
+        assert_eq!(key_downs(&p), [modifier, a, json!("\u{E003}")]);
     }
 
     #[tokio::test]
@@ -788,14 +830,10 @@ mod tests {
         let p = card_field();
         let t = FakeTimeline::default();
         actor(&p, &t).perform(&typing("a\n\t")).await.unwrap();
-        let keys: Vec<Value> = p.inputs()[2][0]["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|a| a["type"] == "keyDown")
-            .map(|a| a["value"].clone())
-            .collect();
-        assert_eq!(keys, [json!("a"), json!("\u{E007}"), json!("\u{E004}")]);
+        assert_eq!(
+            key_downs(&p)[2..],
+            [json!("a"), json!("\u{E007}"), json!("\u{E004}")]
+        );
     }
 
     #[tokio::test]
