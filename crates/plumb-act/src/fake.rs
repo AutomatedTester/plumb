@@ -106,6 +106,9 @@ pub struct PageState {
     pub on_snapshot: VecDeque<Reaction>,
     /// When set, the probe reports busy with these reasons and never idle.
     pub stuck: Option<Vec<String>>,
+    /// Set by a reaction: the input loads a new page, so after its mark the
+    /// old probe reports leaving and the new one its load.
+    pub navigates: bool,
     pub snapshots: usize,
 }
 
@@ -135,6 +138,7 @@ impl FakePage {
                 reactions: VecDeque::new(),
                 on_snapshot: VecDeque::new(),
                 stuck: None,
+                navigates: false,
                 snapshots: 0,
             }),
         }
@@ -240,6 +244,16 @@ impl BrowserSession for FakePage {
             s.messages.push_back(ProbeMessage::Busy {
                 reasons: vec!["input".into()],
             });
+            if std::mem::take(&mut s.navigates) {
+                s.messages.extend([
+                    ProbeMessage::Busy {
+                        reasons: vec!["navigation".into()],
+                    },
+                    ProbeMessage::Busy {
+                        reasons: vec!["load".into()],
+                    },
+                ]);
+            }
             match s.stuck.clone() {
                 Some(reasons) if i + 1 == marks => {
                     s.messages.push_back(ProbeMessage::Busy { reasons })
