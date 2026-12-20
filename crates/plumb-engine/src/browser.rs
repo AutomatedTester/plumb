@@ -51,7 +51,7 @@ const plumb = (globalThis.__plumbProbe ??= {{
     return handle(command);
   }},
 }});
-startIdle(window, send, () => plumb.version ?? 1);
+__plumbIdle.startIdle(window, send, () => plumb.version ?? 1);
 }}"#
     )
 }

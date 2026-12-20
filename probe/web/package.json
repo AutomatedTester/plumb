@@ -15,5 +15,11 @@
     "typecheck": "tsc -p tsconfig.check.json",
     "test": "node --test \"test/**/*.test.ts\"",
     "bundle": "node scripts/bundle.ts"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@selenium/atoms": "4.55.0"
   }
 }

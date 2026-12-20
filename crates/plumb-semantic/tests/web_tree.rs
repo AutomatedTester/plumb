@@ -100,13 +100,15 @@ contentinfo ""
         <tr><td>Socks</td><td>£3</td></tr></table>"##,
         tree: r##"
 table "Prices"
-  text "Prices"
-  row "Item Cost"
-    columnheader "Item"
-    columnheader "Cost"
-  row "Socks £3"
-    cell "Socks"
-    cell "£3"
+  caption ""
+    text "Prices"
+  rowgroup ""
+    row "Item Cost"
+      columnheader "Item"
+      columnheader "Cost"
+    row "Socks £3"
+      cell "Socks"
+      cell "£3"
 "##,
     },
     Fixture {
@@ -149,11 +151,10 @@ button "Help" [focusable] {press}
 "##,
     },
     Fixture {
-        name: "names from content include nested elements' names",
+        name: "names from content include nested elements' names; a button's children are presentational",
         html: r##"<button><img alt="Cart" width="8" height="8"> (3)</button>"##,
         tree: r##"
 button "Cart (3)" [focusable] {press}
-  img "Cart"
 "##,
     },
     Fixture {
@@ -177,6 +178,8 @@ text "Free"
         tree: r##"
 text "Country"
 combobox "Country" = "Spain" [focusable] {press}
+  option "France" [hidden] {press}
+  option "Spain" [hidden selected] {press}
 "##,
     },
     Fixture {
@@ -442,10 +445,11 @@ paragraph ""
 "##,
     },
     Fixture {
-        name: "inert content is hidden and cannot take focus",
-        html: r##"<div inert><button>Off</button></div>"##,
+        name: "inert content is left out, as in the browser's own tree",
+        html: r##"<div inert><button>Off</button></div><p>On</p>"##,
         tree: r##"
-button "Off" [hidden] {press}
+paragraph ""
+  text "On"
 "##,
     },
     Fixture {
@@ -454,6 +458,51 @@ button "Off" [hidden] {press}
         tree: r##"
 button "Upload" [focusable] {press}
 combobox "City" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "generated content counts toward names",
+        html: r##"<style>.search::before{content:"Search"}</style><button class="search"></button>"##,
+        tree: r##"
+button "Search" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "a header inside a shadow root's article is not a banner",
+        html: r##"<x-post></x-post><script>customElements.define("x-post", class extends HTMLElement {
+          constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<article><header>By Ada</header></article>"; } });</script>"##,
+        tree: r##"
+article ""
+  text "By Ada"
+"##,
+    },
+    Fixture {
+        name: "text that matches unrendered text is still visible",
+        html: r##"<title>Acme</title><div>Acme</div><p><span hidden>Save</span>Save</p>
+        <p><span style="visibility:hidden">Go</span>Go</p>"##,
+        tree: r##"
+text "Acme"
+paragraph ""
+  text "Save"
+paragraph ""
+  text "Go"
+"##,
+    },
+    Fixture {
+        name: "unnamed controls are still in the tree",
+        html: r##"<div contenteditable="true">Hi</div><input type="file">"##,
+        tree: r##"
+textbox "" = "Hi" [focusable] {type}
+button "" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "date and colour inputs are textboxes",
+        html: r##"<label>When <input type="date"></label><input type="color" aria-label="Tint">"##,
+        tree: r##"
+text "When"
+textbox "When" = "" [focusable] {type}
+textbox "Tint" = "#000000" [focusable] {type}
 "##,
     },
     Fixture {
@@ -791,6 +840,23 @@ async fn only_the_top_level_document_runs_the_tree_probe() {
     assert_eq!(
         page.eval_value("typeof frames[0].__plumbProbe").await,
         "undefined"
+    );
+    page.close().await;
+}
+
+#[tokio::test]
+async fn showing_an_element_does_not_churn_its_siblings() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load(r#"<nav aria-owns="x"><button id="b" hidden>B</button></nav><span id="x">Owned</span><p>a <span hidden id="h">x</span> b</p>"#)
+        .await;
+    let (v, _) = within(page.tree.snapshot()).await.unwrap();
+    page.eval(r#"document.getElementById("b").hidden = false; document.getElementById("h").hidden = false"#).await;
+    let d = diffs_after(&page, v).await.remove(0);
+    assert!(
+        d.ops.iter().all(|o| !matches!(o, TreeOp::Remove { .. })),
+        "only additions expected: {d:?}"
     );
     page.close().await;
 }
