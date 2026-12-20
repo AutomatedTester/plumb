@@ -112,17 +112,22 @@ impl Client {
         out
     }
 
+    /// The run's clock events, whole: `t` and `body`.
     async fn clock_events(&self, run: &str) -> Vec<Value> {
-        self.ok(
-            Method::TimelineQuery,
-            json!({"run": run, "streams": ["clock"]}),
-        )
-        .await["events"]
-            .as_array()
+        let events = self
+            .ok(
+                Method::TimelineQuery,
+                json!({"run": run, "streams": ["clock"]}),
+            )
+            .await;
+        events["events"].as_array().unwrap().clone()
+    }
+
+    fn run(&self, run: &str) -> plumb_protocol::timeline::Run {
+        plumb_timeline::Store::open(self._dir.path().join("timelines"))
             .unwrap()
-            .iter()
-            .map(|e| e["body"].clone())
-            .collect()
+            .run_info(run)
+            .unwrap()
     }
 }
 
@@ -154,8 +159,8 @@ async fn a_world_clock_starts_where_it_says_and_moves_only_when_advanced() {
     c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
         .await;
     assert_eq!(c.texts(s, "Loaded ").await, [format!("Loaded {START_MS}")]);
-    let first_random = c.texts(s, "Random ").await;
-    assert_eq!(first_random.len(), 1, "{first_random:?}");
+    // The first number seed 7 gives (probe/web's seededRandom).
+    assert_eq!(c.texts(s, "Random ").await, ["Random 0.2338277214186818"]);
 
     let now = c.ok(Method::ClockNow, json!({"session": s})).await;
     assert_eq!(now["mode"], "virtual", "{now}");
@@ -186,18 +191,83 @@ async fn a_world_clock_starts_where_it_says_and_moves_only_when_advanced() {
         c.texts(s, "Loaded ").await,
         [format!("Loaded {}", START_MS + 30_000)]
     );
-    assert_eq!(c.texts(s, "Random ").await, first_random);
+    assert_eq!(c.texts(s, "Random ").await, ["Random 0.2338277214186818"]);
+
+    // That page's own timer is next; moving to it moves the clock again,
+    // and a page loaded after that starts there.
+    let now = c.ok(Method::ClockNow, json!({"session": s})).await;
+    assert_eq!(now["next_due"], 60_000_000_000u64, "{now}");
+    let next = c
+        .ok(
+            Method::ClockAdvance,
+            json!({"session": s, "to": "next_timer"}),
+        )
+        .await;
+    assert_eq!(next["from"], 30_000_000_000u64, "{next}");
+    assert_eq!(next["to"], 60_000_000_000u64, "{next}");
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    assert_eq!(
+        c.texts(s, "Loaded ").await,
+        [format!("Loaded {}", START_MS + 60_000)]
+    );
 
     c.ok(Method::SessionEnd, json!({"session": s})).await;
     let clock = c.clock_events(run).await;
     assert_eq!(
-        clock[0],
+        clock[0]["body"],
         json!({"kind": "start", "mode": "virtual", "wall": "2026-01-01T09:00:00Z", "seed": 7}),
         "{clock:?}"
     );
-    assert_eq!(clock[1]["kind"], "advance", "{clock:?}");
-    assert_eq!(clock[1]["to"], 30_000_000_000u64, "{clock:?}");
-    assert_eq!(clock[1]["fired"], moved["fired"], "{clock:?}");
+    // Events are timed on the virtual clock: where it stood.
+    assert_eq!(clock[0]["t"], 0, "{clock:?}");
+    let advances: Vec<(&Value, &Value, &Value)> = clock
+        .iter()
+        .filter(|e| e["body"]["kind"] == "advance")
+        .map(|e| (&e["t"], &e["body"]["to"], &e["body"]["fired"]))
+        .collect();
+    let (at_30, at_60) = (json!(30_000_000_000u64), json!(60_000_000_000u64));
+    assert_eq!(
+        advances,
+        [
+            (&at_30, &at_30, &moved["fired"]),
+            (&at_60, &at_60, &next["fired"])
+        ],
+        "{clock:?}"
+    );
+    let record = c.run(run);
+    assert!(
+        !record.nondeterminism.iter().any(|n| n == "wall-clock"),
+        "{:?}",
+        record.nondeterminism
+    );
+}
+
+#[tokio::test]
+async fn a_world_with_a_real_clock_says_so_and_cannot_be_moved() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(
+        Some("[world]\nclock = { mode = \"real\" }\n"),
+        Some(options),
+    );
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    let now = c.ok(Method::ClockNow, json!({"session": s})).await;
+    assert_eq!(now["mode"], "real", "{now}");
+    let err = c
+        .call(Method::ClockAdvance, json!({"session": s, "ms": 1000}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{err:?}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let clock = c.clock_events(run).await;
+    assert_eq!(clock.len(), 1, "{clock:?}");
+    assert_eq!(clock[0]["body"]["kind"], "start", "{clock:?}");
+    assert_eq!(clock[0]["body"]["mode"], "real", "{clock:?}");
+    assert!(clock[0]["body"].get("seed").is_none(), "{clock:?}");
 }
 
 #[tokio::test]
@@ -228,10 +298,7 @@ async fn without_a_world_the_clock_is_real_and_cannot_be_moved() {
 
     c.ok(Method::SessionEnd, json!({"session": s})).await;
     assert_eq!(c.clock_events(run).await, Vec::<Value>::new());
-    let record = plumb_timeline::Store::open(c._dir.path().join("timelines"))
-        .unwrap()
-        .run_info(run)
-        .unwrap();
+    let record = c.run(run);
     // Asking a real clock to move is the caller's mistake, not the app's.
     assert_eq!(record.outcome, RunOutcome::Pass);
 }
