@@ -27,14 +27,14 @@ use plumb_protocol::{
         AssertResult, AssertStateParams, ClockAdvanceParams, ClockAdvanceResult, ClockState, Error,
         ErrorKind, Node, Outcome, ProbeClockConfig,
     },
-    timeline::{ClockMode, RunOutcome, Stream},
+    timeline::{ClockBody, ClockMode, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use serde_json::{json, Value};
 
-use crate::world::ClockConfig;
+use crate::world::SessionClock;
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
 pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
@@ -136,7 +136,7 @@ struct Live {
 /// A session's virtual clock and the preload script that starts each new
 /// document at its position.
 struct LiveClock {
-    clock: VirtualClock,
+    clock: Arc<VirtualClock>,
     /// The clock preload's id. Held across a whole advance, so that the
     /// script left registered is the one for where the clock ended.
     preload: tokio::sync::Mutex<String>,
@@ -215,13 +215,13 @@ impl Live {
 /// The sessions an engine has open.
 pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
-    /// The virtual clock each session runs on; `None` when time is real.
-    clock: Option<ClockConfig>,
+    /// The clock each session runs on.
+    clock: SessionClock,
     live: Mutex<HashMap<String, Arc<Live>>>,
 }
 
 impl Browsers {
-    pub(crate) fn new(options: Option<LaunchOptions>, clock: Option<ClockConfig>) -> Self {
+    pub(crate) fn new(options: Option<LaunchOptions>, clock: SessionClock) -> Self {
         Browsers {
             options,
             clock,
@@ -263,21 +263,34 @@ impl Browsers {
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Chromium::launch(options).await?);
+        // Under a virtual clock the run clock is virtual time too (an
+        // event's t is where the clock stood), so the run is not
+        // nondeterministic for its wall clock.
+        let mut run = run;
+        let clock = match &self.clock {
+            SessionClock::Virtual(config) => {
+                let clock = Arc::new(VirtualClock::new(config.start_ms, config.seed));
+                run.clock = Some(Box::new(RunClock {
+                    clock: clock.clone(),
+                    start_ms: config.start_ms,
+                }));
+                Some(clock)
+            }
+            _ => None,
+        };
+        let started_at = run.started_at.clone();
+        let started = Instant::now();
         let writer = Arc::new(Tracked {
             inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
-        let clock = self
-            .clock
-            .as_ref()
-            .map(|c| VirtualClock::new(c.start_ms, c.seed));
         let probes = async {
             record::subscribe(browser.bidi(), browser.context()).await?;
             let tree = WebTree::install(browser.clone()).await?;
             browser.add_preload_script(&idle_preload_script()).await?;
             let clock = match (clock, &self.clock) {
-                (Some(clock), Some(config)) => {
+                (Some(clock), SessionClock::Virtual(config)) => {
                     let id = browser
                         .add_preload_script(&clock_preload_script(&clock.probe_config()))
                         .await?;
@@ -290,6 +303,15 @@ impl Browsers {
                         clock,
                         preload: tokio::sync::Mutex::new(id),
                     })
+                }
+                (_, SessionClock::Real) => {
+                    let start = ClockBody::Start {
+                        mode: ClockMode::Real,
+                        wall: started_at,
+                        seed: None,
+                    };
+                    writer.append(Stream::Clock, None, to_body(&start)?)?;
+                    None
                 }
                 _ => None,
             };
@@ -310,7 +332,7 @@ impl Browsers {
             writer,
             recorder,
             worst: AtomicU8::new(PASS),
-            started: Instant::now(),
+            started,
             clock,
         });
         self.live
@@ -439,6 +461,10 @@ impl Browsers {
     /// preload is replaced whether or not the advance succeeded, since a
     /// page that did not settle has still moved. A real clock cannot be
     /// moved: that is the caller's mistake.
+    ///
+    /// Known gap: a document that loads during the advance (a timer that
+    /// navigates, say) starts from the preload registered before it, at
+    /// the clock's old position.
     pub(crate) async fn clock_advance(
         &self,
         session: &Session,
@@ -458,18 +484,24 @@ impl Browsers {
                 LOAD_CEILING,
             )
             .await;
-        let replaced = async {
-            let id = live
-                .browser
-                .add_preload_script(&clock_preload_script(&clock.clock.probe_config()))
-                .await?;
-            let old = std::mem::replace(&mut *preload, id);
-            live.browser.remove_preload_script(&old).await
-        }
+        let replaced = replace_preload(
+            live.browser.as_ref(),
+            &mut preload,
+            &clock_preload_script(&clock.clock.probe_config()),
+        )
         .await;
         let result = match (result, replaced) {
             (Ok(_), Err(e)) => Err(e.into()),
-            (result, _) => result,
+            (Err(e), Err(lost)) => {
+                // The advance's own error is the answer; keep this one too.
+                let _ = live.writer.append(
+                    Stream::Log,
+                    None,
+                    json!({"tool_error": format!("the clock preload was not replaced: {lost}")}),
+                );
+                Err(e)
+            }
+            (result, Ok(())) => result,
         };
         live.note(&result, |_| Outcome::Pass);
         result
@@ -493,6 +525,39 @@ impl Browsers {
         };
         live.note(&result, |_| Outcome::Pass);
         result
+    }
+}
+
+/// Registers `source` in place of the preload script `id` names, and
+/// updates `id`. Exactly one of the two stays registered: the new one, or,
+/// if the old one cannot be removed, the old one, so no document ever
+/// installs the clock probe twice.
+async fn replace_preload(browser: &Chromium, id: &mut String, source: &str) -> ToolResult<()> {
+    let new = browser.add_preload_script(source).await?;
+    match browser.remove_preload_script(id).await {
+        Ok(()) => {
+            *id = new;
+            Ok(())
+        }
+        Err(e) => match browser.remove_preload_script(&new).await {
+            Ok(()) => Err(e),
+            Err(again) => Err(ToolError::Internal(format!(
+                "two clock preloads are registered: {e}; {again}"
+            ))),
+        },
+    }
+}
+
+/// The run clock under a virtual clock: nanoseconds from the clock's start
+/// to where it stands, the space `clock.advance` reports in.
+struct RunClock {
+    clock: Arc<VirtualClock>,
+    start_ms: f64,
+}
+
+impl plumb_timeline::Clock for RunClock {
+    fn now(&self) -> u64 {
+        ((self.clock.now_ms() - self.start_ms).max(0.0) * 1e6).round() as u64
     }
 }
 
