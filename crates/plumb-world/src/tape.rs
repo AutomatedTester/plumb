@@ -1,7 +1,7 @@
 //! Where a test's tape lives: `<package>/<tapes.dir>/<suite>/<test>.json`
 //! (spec/world.md, "Tapes").
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::WorldError;
 
@@ -18,6 +18,15 @@ pub fn tape_path(
     suite: &str,
     test: &str,
 ) -> Result<PathBuf, WorldError> {
+    let dir = tapes_dir.unwrap_or(DEFAULT_TAPES_DIR);
+    let inside = |p: &str| {
+        Path::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    };
+    if !inside(dir) || !inside(suite) {
+        return Err(WorldError::BadTapePath(format!("{dir}/{suite}")));
+    }
     let suite = Path::new(suite).with_extension("");
     Ok(package
         .join(tapes_dir.unwrap_or(DEFAULT_TAPES_DIR))
@@ -44,7 +53,8 @@ pub fn file_name(test: &str) -> String {
 pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), WorldError> {
     let mut seen: std::collections::HashMap<String, &str> = Default::default();
     for test in tests {
-        let path = format!("{}.json", file_name(test));
+        // Lower case, since macOS and Windows file systems ignore case.
+        let path = format!("{}.json", file_name(test).to_ascii_lowercase());
         if let Some(first) = seen.get(&path) {
             return Err(WorldError::TapeClash {
                 first: (*first).to_owned(),

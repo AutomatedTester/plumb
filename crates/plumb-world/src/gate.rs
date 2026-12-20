@@ -2,7 +2,7 @@
 //! "Answering a request"): a fixture, then a pass-through host, then the
 //! test's tape, and otherwise nothing, so the request is refused.
 
-use plumb_protocol::world::{Fixture, RequestMatch, Tape, World};
+use plumb_protocol::world::{Fixture, NetworkMode, RequestMatch, Tape, World};
 
 use crate::{glob, host::HostPattern, WorldError};
 
@@ -40,6 +40,7 @@ pub enum Decision {
 #[derive(Debug, Clone)]
 pub struct Gate {
     mode: Mode,
+    open: bool,
     fixtures: Vec<(String, Fixture)>,
     pass_through: Vec<HostPattern>,
     polls: Vec<RequestMatch>,
@@ -67,6 +68,7 @@ impl Gate {
         };
         Ok(Self {
             mode,
+            open: world.network == Some(NetworkMode::Open),
             fixtures: world
                 .fixtures
                 .iter()
@@ -83,6 +85,9 @@ impl Gate {
     /// Decides what answers a request, and in replay marks the tape entry
     /// it uses as used.
     pub fn decide(&mut self, method: &str, url: &str) -> Result<Decision, WorldError> {
+        if self.open {
+            return Ok(Decision::Open);
+        }
         // 1. The most specific fixture that fits; a tie is the author's to fix.
         let mut best: Vec<&(String, Fixture)> = Vec::new();
         let mut best_score = 0;

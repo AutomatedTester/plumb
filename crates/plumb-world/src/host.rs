@@ -36,11 +36,7 @@ impl HostPattern {
         let (host, port) = if rest.starts_with('[') {
             let end = rest.find(']').ok_or_else(bad)?;
             let (host, after) = rest.split_at(end + 1);
-            let ok = host.len() > 2
-                && host[1..host.len() - 1]
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
-            if !ok || subdomains {
+            if subdomains || ipv6(host).is_none() {
                 return Err(bad());
             }
             let port = match after.strip_prefix(':') {
@@ -72,7 +68,7 @@ impl HostPattern {
         };
         Ok(Self {
             text: text.to_owned(),
-            host: host.to_ascii_lowercase(),
+            host: ipv6(host).unwrap_or_else(|| host.to_ascii_lowercase()),
             subdomains,
             port,
         })
@@ -99,7 +95,9 @@ impl HostPattern {
 }
 
 /// The host (lower case, IPv6 in brackets) and port of an absolute URL,
-/// with the scheme's default port filled in where it has one.
+/// with the scheme's default port filled in where it has one. `url` is the
+/// URL as the browser serialises it (as BiDi reports it), so it needs no
+/// further normalising.
 pub fn host_and_port(url: &str) -> Option<(String, Option<u16>)> {
     let (_, rest) = url.split_once("://")?;
     let scheme = &url[..url.find("://")?];
@@ -116,6 +114,9 @@ pub fn host_and_port(url: &str) -> Option<(String, Option<u16>)> {
     let (host, port) = if authority.starts_with('[') {
         let close = authority.find(']')?;
         let (host, after) = authority.split_at(close + 1);
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
         (host, after.strip_prefix(':'))
     } else {
         match authority.rsplit_once(':') {
@@ -130,7 +131,20 @@ pub fn host_and_port(url: &str) -> Option<(String, Option<u16>)> {
         Some(p) if !p.is_empty() => Some(p.parse().ok()?),
         _ => default_port(url),
     };
-    Some((host.to_ascii_lowercase(), port))
+    let host = if host.starts_with('[') {
+        ipv6(host)?
+    } else {
+        host.to_ascii_lowercase()
+    };
+    Some((host, port))
+}
+
+/// A bracketed IPv6 address in its canonical form (`[::1]`), or `None`
+/// when `host` is not one.
+fn ipv6(host: &str) -> Option<String> {
+    let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+    let addr: std::net::Ipv6Addr = inner.parse().ok()?;
+    Some(format!("[{addr}]"))
 }
 
 /// The default port of a URL's scheme, where it has one.
