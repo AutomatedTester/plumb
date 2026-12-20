@@ -64,7 +64,13 @@ pub(crate) async fn perform(
             if scrolled_from != Some(target.bounds) {
                 tried.clear();
             }
-            let points = wheel_points(actor, &root, target).await?;
+            // The viewport's centre first; other points only once a turn
+            // there has moved nothing, as finding them costs hit-tests.
+            let points = if tried.is_empty() {
+                vec![viewport_centre(&root)]
+            } else {
+                wheel_points(actor, &root, target).await?
+            };
             let next = points.into_iter().find(|p| !tried.contains(p));
             let Some(point) = next.filter(|_| wheels < MAX_WHEELS) else {
                 return Err(not_actionable(
@@ -362,16 +368,23 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, at: (f64, f64)) -> ActRes
     Ok(())
 }
 
-/// Where to turn the wheel to scroll the target into view, best first: the
-/// visible centre of each container around it, nearest first, where a
-/// hit-test reaches that container (so the scroller holding the target
-/// takes the turn), then the viewport's centre. Points are rounded, as the
-/// wheel takes whole pixels.
+/// The viewport's centre, rounded: the wheel takes whole pixels.
+fn viewport_centre(root: &Node) -> (f64, f64) {
+    let (x, y) = centre(&root.bounds);
+    (x.round(), y.round())
+}
+
+/// Where to turn the wheel to scroll the target into view: the viewport's
+/// centre, then the visible centre of each node around the target, nearest
+/// first, where a hit-test lands inside that node. The tree leaves out
+/// plain wrappers, so a node here is not always the element that scrolls,
+/// but a turn over the target's own table or list reaches the scroller
+/// holding it whenever something else sits under the viewport's centre.
 async fn wheel_points(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResult<Vec<(f64, f64)>> {
     let mut around = vec![];
     path_to(root, &target.id, &mut around);
-    let mut points = vec![];
-    // around[0] is the root, whose box is the viewport: it comes last.
+    let mut points = vec![viewport_centre(root)];
+    // around[0] is the root, whose box is the viewport.
     for container in around.iter().skip(1).rev() {
         let b = clip(&container.bounds, &root.bounds);
         if b.width < 1.0 || b.height < 1.0 {
@@ -387,11 +400,6 @@ async fn wheel_points(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResul
                 points.push(point);
             }
         }
-    }
-    let (x, y) = centre(&root.bounds);
-    let point = (x.round(), y.round());
-    if !points.contains(&point) {
-        points.push(point);
     }
     Ok(points)
 }
@@ -1001,39 +1009,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_wheel_turns_over_the_container_that_holds_the_target() {
+    async fn a_wheel_that_moves_nothing_is_turned_again_over_the_targets_container() {
         let p = FakePage::new(events_page(1200.0));
         let t = FakeTimeline::default();
-        p.on_input(scrolls_unless_over_detail);
-
-        let r = actor(&p, &t)
-            .perform(&tap("button", "Event 12"))
-            .await
-            .unwrap();
-
-        assert_eq!(r.received_by, "e12");
-        let (x, y) = p.state.lock().unwrap().inputs[0][0]["actions"][0]
-            .as_object()
-            .map(|a| (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap()))
-            .unwrap();
-        assert!(
-            (0.0..300.0).contains(&x) && (50.0..600.0).contains(&y),
-            "the wheel turned at {x},{y}, outside the table"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_wheel_that_moves_nothing_is_turned_again_elsewhere_before_giving_up() {
-        // The table's own point is covered by something that takes the
-        // wheel; the viewport's centre is not.
-        let p = FakePage::new(events_page(1200.0));
-        let t = FakeTimeline::default();
-        p.skip_input(); // over the table: nothing moves
-        p.on_input(|s| {
-            if wheel_at(s) == (400.0, 300.0) {
-                s.rerender(events_page(300.0));
-            }
-        });
+        p.on_input(scrolls_unless_over_detail); // at the centre: nothing
+        p.on_input(scrolls_unless_over_detail); // over the table
 
         let r = actor(&p, &t)
             .perform(&tap("button", "Event 12"))
@@ -1051,6 +1031,47 @@ mod tests {
                 "pointerUp"
             ]
         );
+        let at = |i: usize| {
+            let a = &p.inputs()[i][0]["actions"][0];
+            (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap())
+        };
+        assert_eq!(at(0), (400.0, 300.0));
+        let (x, y) = at(1);
+        assert!(
+            (0.0..300.0).contains(&x) && (50.0..600.0).contains(&y),
+            "the second turn was at {x},{y}, outside the table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_target_no_turn_will_move_fails_once_every_point_is_tried() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        // The centre, then the table: the detail pane is not around it.
+        assert_eq!(kinds(&p), ["scroll", "scroll"]);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_moves_but_never_arrives_stops_at_the_wheel_limit() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        for i in 0..30 {
+            // Each turn moves it, back and forth, never into view.
+            let y = if i % 2 == 0 { 1300.0 } else { 1200.0 };
+            p.on_input(move |s| s.rerender(events_page(y)));
+        }
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        assert_eq!(kinds(&p).len(), MAX_WHEELS as usize);
     }
 
     #[tokio::test]

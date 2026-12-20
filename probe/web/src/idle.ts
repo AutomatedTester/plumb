@@ -15,7 +15,8 @@
 //
 // Only the top-level document reports: frames share the channel and their
 // messages could not be told apart. Leaving the page is busy until the next
-// page's probe takes over. A fetch stays pending until its body is read.
+// page's probe takes over. A fetch stays pending until its body is read. A
+// wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
 // loop) counts as periodic, so it cannot keep the page busy forever. Timers
@@ -166,6 +167,9 @@ interface IdleWindow {
 
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
+
+/** How many quiet frames a wheel that has scrolled nothing stays pending. */
+export const WHEEL_FRAMES = 2;
 
 /**
  * Instruments a window so the tracker sees its pending work. Run it before
@@ -332,6 +336,42 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
   held("keydown", ["keyup"], "key pressed");
   held("scroll", ["scrollend"], "scroll");
+
+  // A wheel is pending until the scroll it starts takes over: under load
+  // the first scroll event can come frames after the wheel. A wheel that
+  // scrolls nothing is let go after WHEEL_FRAMES quiet frames.
+  let wheel: { end: () => void; frames: number } | undefined;
+  const watchWheel = () => {
+    if (!wheel) return;
+    if (++wheel.frames >= WHEEL_FRAMES) {
+      wheel.end();
+      wheel = undefined;
+    } else {
+      raf(watchWheel);
+    }
+  };
+  win.addEventListener(
+    "wheel",
+    () => {
+      if (wheel) {
+        wheel.frames = 0;
+        return;
+      }
+      wheel = { end: tracker.begin("wheel"), frames: 0 };
+      raf(watchWheel);
+    },
+    capture,
+  );
+  // Registered after the scroll hold, so "scroll" is pending before the
+  // wheel lets go.
+  win.addEventListener(
+    "scroll",
+    () => {
+      wheel?.end();
+      wheel = undefined;
+    },
+    capture,
+  );
 
   // The next page's probe reports from its own load.
   win.addEventListener("pagehide", () => void tracker.begin("navigation"), capture);
