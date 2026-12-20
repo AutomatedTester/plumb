@@ -168,7 +168,7 @@ struct State {
     /// Redirect hops due next, by request and redirect count: each is
     /// settled once the browser announces the hop, sends its response, or
     /// the request fails.
-    next_hops: HashSet<(String, u64)>,
+    next_hops: HashMap<(String, u64), String>,
     tool_errors: Vec<String>,
 }
 
@@ -330,6 +330,15 @@ impl Interceptor {
             }
         }
         let mut state = lock(&self.state);
+        // A hop the browser followed but never reported reached the
+        // network without the gate (a Chrome gap): never a quiet pass.
+        let mut skipped: Vec<_> = state.next_hops.drain().map(|(_, hop)| hop).collect();
+        skipped.sort();
+        for hop in skipped {
+            state.tool_errors.push(format!(
+                "{hop} reached the network without passing the gate (a browser gap)"
+            ));
+        }
         let incomplete = state
             .waiting
             .values()
@@ -480,6 +489,25 @@ fn is_browser_favicon(params: &Value) -> bool {
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// A redirect's `location` resolved against the URL it came from.
+fn resolve(from: &str, location: &str) -> String {
+    if location.contains("://") {
+        location.to_owned()
+    } else if location.starts_with("//") {
+        let scheme = from.split_once(':').map_or("http", |(scheme, _)| scheme);
+        format!("{scheme}:{location}")
+    } else if location.starts_with('/') {
+        match crate::drift::origin(from) {
+            Some(origin) => format!("{origin}{location}"),
+            None => location.to_owned(),
+        }
+    } else {
+        let base = from.split(['?', '#']).next().unwrap_or(from);
+        let dir = base.rsplit_once('/').map_or(base, |(dir, _)| dir);
+        format!("{dir}/{location}")
+    }
 }
 
 /// Whether a request for `url` goes to the network, where the gate applies.
@@ -873,7 +901,37 @@ impl Task {
                     })
                 });
             if redirects {
-                state.next_hops.insert((id.to_owned(), redirect_count + 1));
+                let location = response["headers"]
+                    .as_array()
+                    .and_then(|headers| {
+                        headers.iter().find(|h| {
+                            h["name"]
+                                .as_str()
+                                .is_some_and(|n| n.eq_ignore_ascii_case("location"))
+                        })
+                    })
+                    .and_then(|h| h["value"]["value"].as_str())
+                    .unwrap_or_default();
+                // Chrome can name the redirect's target as the request's URL
+                // here; the request as the gate saw it says where it came from.
+                let from = state
+                    .waiting
+                    .get(&(id.to_owned(), redirect_count))
+                    .map(|(_, r)| r.url.clone())
+                    .unwrap_or_else(|| {
+                        params["request"]["url"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
+                    });
+                let method = match response["status"].as_u64() {
+                    Some(307 | 308) => params["request"]["method"].as_str().unwrap_or("GET"),
+                    _ => "GET",
+                };
+                state.next_hops.insert(
+                    (id.to_owned(), redirect_count + 1),
+                    format!("{method} {}", resolve(&from, location)),
+                );
             }
             state.waiting.remove(&(id.to_owned(), redirect_count))
         };
@@ -1019,13 +1077,22 @@ impl Task {
         // and no next hop.
         let mut state = lock(&self.state);
         state.waiting.remove(&(id.to_owned(), redirect_count));
-        state.next_hops.retain(|(request, _)| request != id);
+        state.next_hops.retain(|(request, _), _| request != id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirects_location_resolves_against_where_it_came_from() {
+        let from = "http://a.test:8080/x/y?q=1";
+        assert_eq!(resolve(from, "https://b.test/z"), "https://b.test/z");
+        assert_eq!(resolve(from, "//b.test/z"), "http://b.test/z");
+        assert_eq!(resolve(from, "/z"), "http://a.test:8080/z");
+        assert_eq!(resolve(from, "z"), "http://a.test:8080/x/z");
+    }
 
     fn favicon_event(url: &str, initiator_type: Value) -> Value {
         json!({

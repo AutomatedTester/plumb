@@ -360,7 +360,7 @@ const REPLAY_PAGE: &str = "/__plumb_replay__";
 /// The origin of an absolute URL as the browser writes it: lower-case
 /// scheme and host, no user info, and no port when it is the scheme's
 /// default.
-fn origin(url: &str) -> Option<String> {
+pub(crate) fn origin(url: &str) -> Option<String> {
     let (scheme, _) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let (host, port) = crate::host::host_and_port(url)?;
