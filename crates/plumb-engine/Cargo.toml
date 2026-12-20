@@ -1,0 +1,22 @@
+[package]
+name = "plumb-engine"
+description = "Plumb's wired engine: the daemon's methods joined to the timeline, build driver, browser and actions (workstream W8)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+plumb-protocol.workspace = true
+plumb-daemon.workspace = true
+plumb-timeline.workspace = true
+plumb-build.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
