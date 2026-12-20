@@ -39,7 +39,7 @@ pub fn tape_path(
 /// The path of the tape of a test whose name does not say which suite
 /// file it is in, such as `@plumb/e2e::runs > lists them`:
 /// `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of the
-/// name after the last `::` (spec/world.md, "Tapes").
+/// name after the first `::` (spec/world.md, "Tapes").
 pub fn tape_path_by_name(
     package: &Path,
     tapes_dir: Option<&str>,
@@ -52,7 +52,8 @@ pub fn tape_path_by_name(
     {
         return Err(WorldError::BadTapePath(dir.to_owned()));
     }
-    let test = test.rsplit_once("::").map_or(test, |(_, t)| t);
+    // Package names hold no ':', so the first `::` ends the package.
+    let test = test.split_once("::").map_or(test, |(_, t)| t);
     Ok(package.join(dir).join(format!("{}.json", file_name(test))))
 }
 
@@ -172,6 +173,10 @@ mod tests {
         assert_eq!(
             tape_path_by_name(Path::new("e2e"), Some("rec"), "lists").unwrap(),
             Path::new("e2e/rec/lists.json")
+        );
+        assert_eq!(
+            tape_path_by_name(Path::new("e2e"), None, "@plumb/e2e::a::b > t").unwrap(),
+            Path::new("e2e/tapes/a--b---t.json")
         );
         assert!(tape_path_by_name(Path::new("e2e"), Some("../x"), "t").is_err());
     }

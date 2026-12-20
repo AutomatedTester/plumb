@@ -346,7 +346,8 @@ impl Interceptor {
             .collect();
         tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
         Report {
-            handled: std::mem::take(&mut state.handled),
+            // Kept, not taken: `Verdicts` still answers after stop.
+            handled: state.handled.clone(),
             recorded: state.slots.drain(..).flatten().collect(),
             incomplete,
             tool_errors,
