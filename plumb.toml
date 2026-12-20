@@ -12,7 +12,27 @@ deps = ["cargo:plumb"]
 env = ["PLUMB_BIN"]
 
 # The e2e suite drives the live view through the plumb binary: its mock
-# server, and a real daemon that opens Chrome over BiDi.
+# server, and a real daemon that opens Chrome or Firefox (PLUMB_BROWSER) over
+# BiDi.
 [build.targets."npm:@plumb/e2e"]
 deps = ["cargo:plumb"]
-env = ["PLUMB_BIN", "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH"]
+env = [
+  "PLUMB_BIN", "PLUMB_BROWSER",
+  "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
+]
+
+# The browser tests drive whichever browser PLUMB_BROWSER names, so a
+# result on one browser says nothing about the other, or about another
+# Firefox.
+[build.targets."cargo:plumb-browser"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
+
+[build.targets."cargo:plumb-semantic"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
+
+[build.targets."cargo:plumb-act"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
+
+[build.targets."cargo:plumb-engine"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
