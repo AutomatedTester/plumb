@@ -75,17 +75,19 @@ async fn fetch(browser: &Browser, url: &str) -> Value {
 /// `network.beforeRequestSent`, no `network.responseCompleted`. The hop
 /// reached the network without the gate, so it is not on the tape, and the
 /// gate must say so with a tool error naming it, never pass quietly.
-/// Gives whether that happened to `hop`.
+/// Gives whether that happened to `hop`, a request's method and URL.
 fn chrome_skipped_hop(browser: &Browser, tool_errors: &[String], hop: &str) -> bool {
     if tool_errors.is_empty() {
         return false;
     }
     assert_eq!(browser.kind(), BrowserKind::Chrome, "{tool_errors:?}");
-    assert_eq!(tool_errors.len(), 1, "{tool_errors:?}");
-    assert!(
-        tool_errors[0].contains(hop) && tool_errors[0].contains("without passing the gate"),
-        "{tool_errors:?}"
+    assert_eq!(
+        tool_errors,
+        [format!(
+            "{hop} reached the network without passing the gate (a browser gap)"
+        )]
     );
+    eprintln!("known difference: Chrome followed a redirect to {hop} without reporting it");
     true
 }
 
@@ -573,7 +575,7 @@ async fn record_mode_tapes_request_bodies() {
     .unwrap();
     assert_eq!(done["result"]["value"], "done", "{done}");
     let report = within(gate.stop()).await;
-    let skipped = chrome_skipped_hop(&browser, &report.tool_errors, &format!("{origin}/api"));
+    let skipped = chrome_skipped_hop(&browser, &report.tool_errors, &format!("POST {origin}/api"));
     let bodies: Vec<_> = report
         .recorded
         .iter()
@@ -655,6 +657,37 @@ async fn record_mode_tapes_a_response_that_completes_while_stopping() {
     assert_eq!(slow, vec![Some("late".to_owned())]);
 }
 
+/// A redirect the page does not follow has no next hop to report.
+#[tokio::test]
+async fn a_redirect_the_page_does_not_follow_is_no_tool_error() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    let manual = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": format!("fetch({:?}, {{redirect: 'manual'}}).then(r => r.type)", format!("{origin}/redirect")),
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(manual["result"]["value"], "opaqueredirect", "{manual}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
 #[tokio::test]
 async fn record_mode_tapes_redirects_and_compressed_bodies() {
     let Some(browser) = launch().await else {
@@ -679,7 +712,7 @@ async fn record_mode_tapes_redirects_and_compressed_bodies() {
         json!({"status": 200, "body": "zipped text"})
     );
     let report = within(gate.stop()).await;
-    let skipped = chrome_skipped_hop(&browser, &report.tool_errors, &format!("{origin}/api"));
+    let skipped = chrome_skipped_hop(&browser, &report.tool_errors, &format!("GET {origin}/api"));
     assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
     let statuses: Vec<_> = report
         .recorded

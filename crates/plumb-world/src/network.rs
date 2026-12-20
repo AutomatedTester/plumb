@@ -168,7 +168,7 @@ struct State {
     /// Redirect hops due next, by request and redirect count: each is
     /// settled once the browser announces the hop, sends its response, or
     /// the request fails.
-    next_hops: HashMap<(String, u64), String>,
+    next_hops: HashMap<(String, u64), Option<String>>,
     tool_errors: Vec<String>,
 }
 
@@ -278,7 +278,8 @@ impl Interceptor {
             request_bodies,
             fixtures: Fixtures { root: options.root },
             bodies: JoinSet::new(),
-            seen: HashSet::new(),
+            seen: HashMap::new(),
+            done: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
         };
@@ -332,7 +333,7 @@ impl Interceptor {
         let mut state = lock(&self.state);
         // A hop the browser followed but never reported reached the
         // network without the gate (a Chrome gap): never a quiet pass.
-        let mut skipped: Vec<_> = state.next_hops.drain().map(|(_, hop)| hop).collect();
+        let mut skipped: Vec<_> = state.next_hops.drain().filter_map(|(_, hop)| hop).collect();
         skipped.sort();
         for hop in skipped {
             state.tool_errors.push(format!(
@@ -489,25 +490,6 @@ fn is_browser_favicon(params: &Value) -> bool {
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
-}
-
-/// A redirect's `location` resolved against the URL it came from.
-fn resolve(from: &str, location: &str) -> String {
-    if location.contains("://") {
-        location.to_owned()
-    } else if location.starts_with("//") {
-        let scheme = from.split_once(':').map_or("http", |(scheme, _)| scheme);
-        format!("{scheme}:{location}")
-    } else if location.starts_with('/') {
-        match crate::drift::origin(from) {
-            Some(origin) => format!("{origin}{location}"),
-            None => location.to_owned(),
-        }
-    } else {
-        let base = from.split(['?', '#']).next().unwrap_or(from);
-        let dir = base.rsplit_once('/').map_or(base, |(dir, _)| dir);
-        format!("{dir}/{location}")
-    }
 }
 
 /// Whether a request for `url` goes to the network, where the gate applies.
@@ -678,8 +660,10 @@ struct Task {
     tape: Option<Tape>,
     tape_path: Option<String>,
     /// Every request and redirect hop the browser announced with
-    /// `network.beforeRequestSent`, ours or not.
-    seen: HashSet<(String, u64)>,
+    /// `network.beforeRequestSent`, ours or not, with its method and URL.
+    seen: HashMap<(String, u64), (String, String)>,
+    /// Every request and redirect hop whose response completed.
+    done: HashSet<(String, u64)>,
 }
 
 impl Task {
@@ -747,7 +731,19 @@ impl Task {
             params["redirectCount"].as_u64().unwrap_or(0),
         );
         lock(&self.state).next_hops.remove(&hop);
-        self.seen.insert(hop);
+        self.seen.insert(
+            hop,
+            (
+                params["request"]["method"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                params["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        );
         if escaped(params) {
             let request = &params["request"];
             lock(&self.state).tool_errors.push(format!(
@@ -888,11 +884,13 @@ impl Task {
             let mut state = lock(&self.state);
             state.next_hops.remove(&(id.to_owned(), redirect_count));
             let response = &params["response"];
+            let hop = (id.to_owned(), redirect_count + 1);
             // Only the statuses a browser follows.
             let redirects = matches!(
                 response["status"].as_u64(),
                 Some(301 | 302 | 303 | 307 | 308)
-            ) && !self.seen.contains(&(id.to_owned(), redirect_count + 1))
+            ) && !self.seen.contains_key(&hop)
+                && !self.done.contains(&hop)
                 && response["headers"].as_array().is_some_and(|headers| {
                     headers.iter().any(|h| {
                         h["name"]
@@ -901,41 +899,14 @@ impl Task {
                     })
                 });
             if redirects {
-                let location = response["headers"]
-                    .as_array()
-                    .and_then(|headers| {
-                        headers.iter().find(|h| {
-                            h["name"]
-                                .as_str()
-                                .is_some_and(|n| n.eq_ignore_ascii_case("location"))
-                        })
-                    })
-                    .and_then(|h| h["value"]["value"].as_str())
-                    .unwrap_or_default();
-                // Chrome can name the redirect's target as the request's URL
-                // here; the request as the gate saw it says where it came from.
-                let from = state
-                    .waiting
-                    .get(&(id.to_owned(), redirect_count))
-                    .map(|(_, r)| r.url.clone())
-                    .unwrap_or_else(|| {
-                        params["request"]["url"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
-                    });
-                let method = match response["status"].as_u64() {
-                    Some(307 | 308) => params["request"]["method"].as_str().unwrap_or("GET"),
-                    _ => "GET",
-                };
-                state.next_hops.insert(
-                    (id.to_owned(), redirect_count + 1),
-                    format!("{method} {}", resolve(&from, location)),
-                );
+                let hidden = self.hidden_hop(id, redirect_count, params);
+                state.next_hops.insert(hop, hidden);
             }
             state.waiting.remove(&(id.to_owned(), redirect_count))
         };
-        let Some((slot, request)) = waiting.or_else(|| self.unseen(params)) else {
+        let taped = waiting.or_else(|| self.unseen(params));
+        self.done.insert((id.to_owned(), redirect_count));
+        let Some((slot, request)) = taped else {
             return Ok(());
         };
         let response = &params["response"];
@@ -1017,6 +988,34 @@ impl Task {
         Ok(())
     }
 
+    /// The name of a redirect's next hop that the browser followed without
+    /// reporting it, when the gate would have held it: `None` when it
+    /// cannot tell, or the hop is not the gate's to answer.
+    ///
+    /// Chrome (seen on 159) can follow a redirect and send no event for the
+    /// next hop; its `network.responseCompleted` for the redirect then names
+    /// the target as the request's URL. That is how a hidden hop is told
+    /// from a redirect the page did not follow (`fetch` with `redirect:
+    /// "manual"`), whose URL stays the one the browser announced.
+    fn hidden_hop(&self, id: &str, redirect_count: u64, params: &Value) -> Option<String> {
+        let (method, announced) = self.seen.get(&(id.to_owned(), redirect_count))?;
+        let target = params["request"]["url"].as_str()?;
+        if target == announced || !on_the_network(target) {
+            return None;
+        }
+        let status = params["response"]["status"].as_u64()?;
+        // The Fetch standard's method for the next hop.
+        let method = match (status, method.as_str()) {
+            (301 | 302, "POST") => "GET",
+            (303, m) if m != "GET" && m != "HEAD" => "GET",
+            (_, m) => m,
+        };
+        match self.gate.clone().decide(method, target) {
+            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
+            _ => Some(format!("{method} {target}")),
+        }
+    }
+
     /// A response to a request the gate never saw. Chrome sometimes
     /// follows a redirect without sending `network.beforeRequestSent` for
     /// the next hop, and without blocking it. If the gate would have sent
@@ -1035,9 +1034,9 @@ impl Task {
         // Only a redirect hop whose previous hop the browser announced: a
         // request already in flight when the gate started is not ours.
         let follows_announced =
-            redirect_count > 0 && self.seen.contains(&(id.to_owned(), redirect_count - 1));
+            redirect_count > 0 && self.seen.contains_key(&(id.to_owned(), redirect_count - 1));
         if !follows_announced
-            || self.seen.contains(&(id.to_owned(), redirect_count))
+            || self.seen.contains_key(&(id.to_owned(), redirect_count))
             || !on_the_network(&url)
         {
             return None;
@@ -1084,15 +1083,6 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_redirects_location_resolves_against_where_it_came_from() {
-        let from = "http://a.test:8080/x/y?q=1";
-        assert_eq!(resolve(from, "https://b.test/z"), "https://b.test/z");
-        assert_eq!(resolve(from, "//b.test/z"), "http://b.test/z");
-        assert_eq!(resolve(from, "/z"), "http://a.test:8080/z");
-        assert_eq!(resolve(from, "z"), "http://a.test:8080/x/z");
-    }
 
     fn favicon_event(url: &str, initiator_type: Value) -> Value {
         json!({
