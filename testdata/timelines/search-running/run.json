@@ -1,0 +1,9 @@
+{
+  "id": "search-running",
+  "started_at": "2026-12-19T22:15:00Z",
+  "outcome": "running",
+  "nondeterminism": [
+    "wall-clock",
+    "live:search-app"
+  ]
+}

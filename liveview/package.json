@@ -4,10 +4,16 @@
   "private": true,
   "description": "Read-only timeline viewer, and Plumb's own app under test (workstream W7)",
   "type": "module",
-  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "scripts": {
     "build": "tsc -p .",
     "typecheck": "tsc -p tsconfig.check.json",
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "serve": "node dist/server.js --timelines ../testdata/timelines"
   }
 }

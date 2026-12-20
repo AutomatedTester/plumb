@@ -1,0 +1,12 @@
+# Plumb's config for its own repo. Zero config is the default; this file
+# only overrides. Phase 1 reads the [build] table.
+
+# Tests here read the schemas in spec/, outside the crate.
+[build.targets."cargo:plumb-protocol"]
+inputs = ["spec"]
+
+# The client's tests read spec/ and drive the plumb binary's mock server.
+[build.targets."npm:@plumb/client"]
+inputs = ["spec"]
+deps = ["cargo:plumb"]
+env = ["PLUMB_BIN"]

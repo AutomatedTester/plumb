@@ -1,0 +1,231 @@
+// The fluent API is sugar over the protocol: every call below must make
+// exactly one schema-valid protocol request, and turn its verdict into a
+// return (pass) or a typed error (fail or tool_error), and nothing more.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import addFormatsModule from "ajv-formats";
+import {
+  Session,
+  expect,
+  PlumbFailure,
+  PlumbToolError,
+  type Caller,
+  type Method,
+  type Methods,
+} from "../src/index.ts";
+
+const spec = join(import.meta.dirname, "../../../spec");
+const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
+const addFormats = addFormatsModule as unknown as (ajv: Ajv2020) => void;
+const ajv = new Ajv2020({ strict: false, allErrors: true });
+addFormats(ajv);
+ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
+ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
+
+const paramsDef: Record<Method, string> = {
+  "session.new": "SessionNewParams",
+  "session.end": "SessionRef",
+  "app.open": "AppOpenParams",
+  "act.perform": "ActPerformParams",
+  "tree.get": "TreeGetParams",
+  "assert.state": "AssertStateParams",
+  "assert.history": "AssertHistoryParams",
+  "timeline.query": "TimelineQueryParams",
+  "build.run": "BuildRunParams",
+  "test.run": "TestRunParams",
+};
+
+interface Call {
+  method: Method;
+  params: unknown;
+}
+
+/** A fake daemon that records each call, checks it against the schema and
+ * answers from a script. */
+class FakeDaemon implements Caller {
+  readonly calls: Call[] = [];
+  readonly answers: unknown[] = [];
+
+  call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]> {
+    const validate = ajv.getSchema(`https://plumb.dev/spec/protocol.schema.json#/$defs/${paramsDef[method]}`);
+    assert.ok(validate, `no params definition for ${method}`);
+    assert.ok(validate(params), `${method} params: ${JSON.stringify(validate.errors)}`);
+    this.calls.push({ method, params });
+    const answer = this.answers.shift();
+    if (answer instanceof Error) return Promise.reject(answer);
+    return Promise.resolve(answer as Methods[M]["result"]);
+  }
+}
+
+const pass = { outcome: "pass", detail: "ok" };
+const actPass = { outcome: "pass", received_by: "n2", diff: { from_version: 1, to_version: 2, ops: [] } };
+
+async function started(): Promise<{ daemon: FakeDaemon; session: Session }> {
+  const daemon = new FakeDaemon();
+  daemon.answers.push({ session: "s1", run: "r1" });
+  const session = await Session.start(daemon);
+  daemon.calls.length = 0;
+  return { daemon, session };
+}
+
+test("Session.start makes one session.new call and keeps its session and run", async () => {
+  const daemon = new FakeDaemon();
+  daemon.answers.push({ session: "s1", run: "r1" });
+  const session = await Session.start(daemon, { capabilities: ["read"] });
+  assert.equal(session.id, "s1");
+  assert.equal(session.run, "r1");
+  assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["read"] } }]);
+});
+
+test("open and end are one call each", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push({ version: 1 }, {});
+  assert.deepEqual(await session.open("http://localhost/"), { version: 1 });
+  await session.end();
+  assert.deepEqual(daemon.calls, [
+    { method: "app.open", params: { session: "s1", url: "http://localhost/" } },
+    { method: "session.end", params: { session: "s1" } },
+  ]);
+});
+
+test("app.button(name).tap() is one act.perform with a role-and-name locator", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push(actPass);
+  const result = await session.app.button("Checkout").tap();
+  assert.equal(result.received_by, "n2");
+  assert.deepEqual(daemon.calls, [
+    { method: "act.perform", params: { session: "s1", intent: "tap", locator: { role: "button", name: "Checkout" } } },
+  ]);
+});
+
+test("nesting a locator inside another sends a within chain", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push(actPass);
+  await session.app.region("Event 3").dialog("Payment").button("Pay").tap();
+  assert.deepEqual(daemon.calls[0]?.params, {
+    session: "s1",
+    intent: "tap",
+    locator: {
+      role: "button",
+      name: "Pay",
+      within: { role: "dialog", name: "Payment", within: { role: "region", name: "Event 3" } },
+    },
+  });
+});
+
+test("every intent maps to act.perform, with text where it takes one", async () => {
+  const { daemon, session } = await started();
+  const box = session.app.textbox("Card number");
+  daemon.answers.push(actPass, actPass, actPass, actPass);
+  await box.type("4242");
+  await session.app.role("combobox", "Country").choose("Wales");
+  await box.scroll();
+  await box.hover();
+  assert.deepEqual(
+    daemon.calls.map((c) => {
+      const p = c.params as { intent: string; text?: string };
+      return [p.intent, p.text];
+    }),
+    [["type", "4242"], ["choose", "Wales"], ["scroll", undefined], ["hover", undefined]],
+  );
+});
+
+test("a role without a name and a test handle are valid locators", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push(actPass, actPass);
+  await session.app.role("main").tap();
+  await session.app.handle("canvas-1").tap();
+  assert.deepEqual(
+    daemon.calls.map((c) => (c.params as { locator: unknown }).locator),
+    [{ role: "main" }, { handle: "canvas-1" }],
+  );
+});
+
+test("expect(...) matchers are one assert.state call each", async () => {
+  const { daemon, session } = await started();
+  const pay = session.app.button("Pay");
+  daemon.answers.push(pass, pass, pass, pass, pass, pass);
+  await expect(pay).toBeVisible();
+  await expect(pay).toBeHidden();
+  await expect(pay).toBeEnabled();
+  await expect(pay).toBeDisabled();
+  await expect(pay).toHaveValue("42");
+  await session.expect(pay).toHaveName("Pay now");
+  assert.deepEqual(
+    daemon.calls.map((c) => [c.method, (c.params as { expect: unknown }).expect]),
+    [
+      ["assert.state", { visible: true }],
+      ["assert.state", { visible: false }],
+      ["assert.state", { enabled: true }],
+      ["assert.state", { enabled: false }],
+      ["assert.state", { value: "42" }],
+      ["assert.state", { name: "Pay now" }],
+    ],
+  );
+});
+
+test("history predicates are one assert.history call each", async () => {
+  const { daemon, session } = await started();
+  const pay = session.app.button("Pay");
+  const post = { stream: "network", method: "POST", url: "/api/pay" } as const;
+  daemon.answers.push(pass, pass, pass);
+  await session.history.once(pay);
+  await session.history.never({ stream: "log", url: "/api/error" });
+  await session.history.before(pay, post);
+  assert.deepEqual(
+    daemon.calls.map((c) => c.params),
+    [
+      { session: "s1", predicate: "once", subject: { stream: "action", locator: { role: "button", name: "Pay" } } },
+      { session: "s1", predicate: "never", subject: { stream: "log", url: "/api/error" } },
+      {
+        session: "s1",
+        predicate: "before",
+        subject: { stream: "action", locator: { role: "button", name: "Pay" } },
+        other: post,
+      },
+    ],
+  );
+});
+
+test("a fail verdict throws PlumbFailure with the daemon's detail", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push({ outcome: "fail", detail: 'no heading "Done"', events: [4] });
+  await assert.rejects(expect(session.app.heading("Done")).toBeVisible(), (e: unknown) => {
+    assert.ok(e instanceof PlumbFailure);
+    assert.equal(e.message, 'no heading "Done"');
+    assert.deepEqual(e.events, [4]);
+    return true;
+  });
+});
+
+test("a tool_error verdict throws PlumbToolError, never PlumbFailure", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push({ outcome: "tool_error", detail: "browser gone" });
+  daemon.answers.push({ outcome: "tool_error", received_by: "", diff: { from_version: 1, to_version: 1, ops: [] } });
+  await assert.rejects(session.history.once(session.app.button("Pay")), (e: unknown) => {
+    assert.ok(e instanceof PlumbToolError);
+    assert.ok(!(e instanceof PlumbFailure));
+    return true;
+  });
+  await assert.rejects(session.app.button("Pay").tap(), PlumbToolError);
+});
+
+test("a failed action throws PlumbFailure", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push({ outcome: "fail", received_by: "n9", diff: { from_version: 1, to_version: 1, ops: [] } });
+  await assert.rejects(session.app.button("Pay").tap(), PlumbFailure);
+});
+
+test("tree() and timeline() are one call each, timeline on the session's run", async () => {
+  const { daemon, session } = await started();
+  daemon.answers.push({ version: 1, root: {}, bytes: 2, handles: [] }, { events: [], bytes: 0 });
+  await session.tree({ depth: 2 });
+  await session.timeline({ streams: ["action"] });
+  assert.deepEqual(daemon.calls, [
+    { method: "tree.get", params: { session: "s1", depth: 2 } },
+    { method: "timeline.query", params: { run: "r1", streams: ["action"] } },
+  ]);
+});
