@@ -58,6 +58,12 @@ impl BlobStore {
         // Trust a stored blob only if its size is right: a power loss
         // between rename and writeback can leave an empty file behind.
         if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+            // Mark it as written now, so pruning never takes a blob that a
+            // run is about to name.
+            let _ = fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
             return Ok(hash);
         }
         // Write beside the target, sync, and rename, so a reader never sees

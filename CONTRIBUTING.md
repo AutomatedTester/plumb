@@ -54,7 +54,9 @@ since they last passed, and `plumb query <run>` prints a run's events.
 the last passing run of the same test at the nearest ancestor commit) and
 prints the first event that differs, in one line. A run records its commit
 only when no tracked file had changed, and the default baseline also needs
-the run to record its test.
+the run to record its test. When Plumb opens the repo, it prunes passing runs older
+than a day that can never be a baseline again (an earlier pass of the same
+test at the same commit), and blobs no remaining run names.
 
 `plumb view` serves the live view of those runs (including runs still going)
 at http://127.0.0.1:7778/; build it first with `npm run build -w liveview`.
