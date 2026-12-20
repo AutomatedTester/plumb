@@ -165,7 +165,10 @@ impl Ends {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        drop(scratch);
+        // Removing a whole profile is blocking file work.
+        if let Some(scratch) = scratch {
+            let _ = tokio::task::spawn_blocking(move || drop(scratch)).await;
+        }
         let _ = self.finished.send(session.recorder.stop().await);
     }
 }

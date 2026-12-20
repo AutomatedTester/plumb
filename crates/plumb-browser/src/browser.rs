@@ -408,7 +408,19 @@ fn is_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Whether a process is still running: `kill -0` succeeds. Orphans are
+/// reaped by launchd, so a zombie does not linger.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
 fn is_alive(_pid: u32) -> bool {
     false
 }
@@ -546,6 +558,10 @@ impl Browser {
             self.browser.disarm();
             self.server.stop_after_close().await;
         } else {
+            // Stop the browser and let it exit before its profile goes.
+            std::mem::replace(&mut self.browser, BrowserGuard::none())
+                .stop()
+                .await;
             self.server.stop().await;
         }
         ended.map(drop).map_err(Into::into)
@@ -555,7 +571,9 @@ impl Browser {
 impl Drop for Browser {
     /// A browser dropped without [`Browser::close`] is stopped by its guard
     /// and server as they drop, but it exits a moment later, and its
-    /// profile can only be removed once it has. A thread waits for that.
+    /// profile can only be removed once it has. A thread waits for that,
+    /// for at most [`BROWSER_EXIT`]; if this process exits first, the
+    /// profile stays behind.
     fn drop(&mut self) {
         let Some(profile) = self.server.profile.take() else {
             return;
@@ -763,7 +781,10 @@ async fn try_start_driver(
     };
     let mut command = Command::new(binary);
     command.arg(format!("--port={port}"));
-    // Both drivers make the browser's profile in the temp directory.
+    // Both drivers make the browser's profile in the temp directory. On
+    // Linux, TMPDIR is where that is. Windows uses TMP and TEMP, and
+    // Chrome on macOS may not read TMPDIR, so there a killed driver can
+    // still leave a profile behind.
     command.env("TMPDIR", scratch);
     if browser == BrowserKind::Firefox {
         // Firefox's BiDi server on a port it picks, so sessions can run
