@@ -10,6 +10,7 @@ repository.workspace = true
 plumb-protocol.workspace = true
 plumb-browser.workspace = true
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
