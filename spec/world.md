@@ -136,10 +136,12 @@ with no newline at the end. For example, the key
 `sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa`.
 `snapshot.save` stores the session's browser state under that id;
 `snapshot.restore` puts it back into a fresh user context before the app
-opens (cookies through BiDi storage, local storage and IndexedDB through a
-script run on each origin, and session storage, which belongs to a tab, by
-a preload script in the test's first browsing context), and answers `not_found` (next: `snapshot.save`) for an id nothing
-has saved. Phase 2 snapshots browser state only; server state comes from
+opens: cookies through BiDi storage, then each origin's local storage,
+session storage and IndexedDB through a script run in the test's own tab
+at that origin, on a page Plumb answers itself so no app code runs.
+Session storage belongs to a tab, so writing it in the test's tab makes it
+the app's. `snapshot.restore` answers `not_found` (next: `snapshot.save`)
+for an id nothing has saved. Phase 2 snapshots browser state only; server state comes from
 tapes.
 
 ## Changing it
