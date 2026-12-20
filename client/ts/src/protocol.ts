@@ -133,6 +133,40 @@ export interface Event {
   body: Record<string, unknown>;
 }
 
+/** What answered a request in a gated world. */
+export type AnsweredBy =
+  | { kind: "fixture"; name: string }
+  | { kind: "tape"; tape: string; entry: number }
+  | { kind: "pass_through"; host: string };
+
+/** The body of an event on the network stream: one step of one request. */
+export interface NetworkBody {
+  phase: "request" | "response" | "error" | "refused";
+  /** The request's id, the same on each of its steps. */
+  request: string;
+  method: string;
+  url: string;
+  redirect_count?: number;
+  /** Required for a response. */
+  status?: number;
+  mime_type?: string;
+  from_cache?: boolean;
+  /** Required for an error. */
+  error?: string;
+  duration_ms?: number;
+  /** Never on a refused request. */
+  answered_by?: AnsweredBy;
+  periodic?: boolean;
+  request_body?: string;
+  response_body?: string;
+}
+
+/** The body of an event on the clock stream. from and to are nanoseconds on the run clock. */
+export type ClockBody =
+  | { kind: "start"; mode: "virtual" | "real"; wall: string; seed: number }
+  | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
+  | { kind: "escaped"; api: string; detail?: string };
+
 export interface EventMatcher {
   stream: Stream;
   locator?: Locator;

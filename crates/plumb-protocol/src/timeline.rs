@@ -50,3 +50,114 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_hash: Option<String>,
 }
+
+/// Which step of a request a [`NetworkBody`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkPhase {
+    /// The browser sent it.
+    Request,
+    /// It was answered.
+    Response,
+    /// It failed in the browser or on the network.
+    Error,
+    /// The world is gated and nothing declared answers it: the test fails
+    /// with its name.
+    Refused,
+}
+
+/// The body of an event on the network stream: one step of one request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkBody {
+    pub phase: NetworkPhase,
+    /// The request's id, the same on each of its steps.
+    pub request: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_count: Option<u64>,
+    /// Required for [`NetworkPhase::Response`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_cache: Option<bool>,
+    /// Required for [`NetworkPhase::Error`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// From the request step to this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    /// What answered it, when the world is gated. Never on a refused request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+    /// True when the request matched a declared poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic: Option<bool>,
+    /// The blob hash of the request body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// The blob hash of the response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<String>,
+}
+
+/// What answered a request in a gated world.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnsweredBy {
+    /// A fixture, by its name in `[world]`.
+    Fixture { name: String },
+    /// An entry of a tape: its path from the repository root and its index.
+    Tape { tape: String, entry: u64 },
+    /// A pass-through host, by the pattern that matched.
+    PassThrough { host: String },
+}
+
+/// Whether the run clock is virtual or wall time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockMode {
+    Virtual,
+    Real,
+}
+
+/// Why the virtual clock moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvanceReason {
+    /// `clock.advance` by a duration.
+    Duration,
+    /// `clock.advance` to the next due timer.
+    NextTimer,
+}
+
+/// The body of an event on the clock stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClockBody {
+    /// The run's first clock event.
+    Start {
+        mode: ClockMode,
+        /// RFC 3339 wall time the clock starts at.
+        wall: String,
+        seed: u32,
+    },
+    /// The virtual clock moved. `from` and `to` are nanoseconds on the run
+    /// clock, the space of [`Event::t`].
+    Advance {
+        from: u64,
+        to: u64,
+        reason: AdvanceReason,
+        fired: u64,
+    },
+    /// A timer or time source the probe could not take over: it runs on
+    /// real time and is declared as nondeterminism.
+    Escaped {
+        api: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}

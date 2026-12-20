@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+pub use crate::timeline::ClockMode;
+
 /// The `[world]` table of `plumb.toml`. Every field is optional.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,13 +131,6 @@ pub struct ClockDecl {
     /// RFC 3339; defaults to 2000-01-01T00:00:00Z.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClockMode {
-    Virtual,
-    Real,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
