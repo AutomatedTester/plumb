@@ -370,3 +370,18 @@ fn an_override_clock_that_does_not_parse_stops_the_engine() {
     };
     assert!(err.to_string().contains("next Tuesday"), "{err}");
 }
+
+#[test]
+fn a_real_clock_start_that_does_not_parse_stops_the_engine_when_an_override_could_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        "[world]\nclock = { mode = \"real\", start = \"next Tuesday\" }\n\
+         [[world.overrides]]\ntests = \"*\"\nclock = { mode = \"virtual\" }\n",
+    )
+    .unwrap();
+    let Err(err) = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")) else {
+        panic!("an engine started with a clock an override starts next Tuesday");
+    };
+    assert!(err.to_string().contains("next Tuesday"), "{err}");
+}
