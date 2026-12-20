@@ -348,3 +348,83 @@ fn long_values_are_cut_so_the_line_stays_one_short_line() {
     assert!(line.len() < 400, "{line}");
     assert!(!line.contains('\n'), "{line}");
 }
+
+#[test]
+fn long_urls_and_deep_paths_are_cut_too() {
+    let (r, b) = pair();
+    let url = format!("https://x.test/{}", "é".repeat(10_000));
+    let mut a = Log::new("r9", 0);
+    a.response("1", &url, 500);
+    let mut z = Log::new("r7", 0);
+    z.response("2", &url, 200);
+    let (x, y) = sides(&r, &a, &b, &z);
+    let line = compare(x, y).first.expect("a divergence").line;
+    assert!(line.chars().count() <= 300, "{line}");
+
+    let deep = |leaf: &str| {
+        let mut v = json!(leaf);
+        for _ in 0..500 {
+            v = json!({ "k".repeat(20): v });
+        }
+        v
+    };
+    let mut a = Log::new("r9", 0);
+    a.push(Stream::Log, deep("a"));
+    let mut z = Log::new("r7", 0);
+    z.push(Stream::Log, deep("b"));
+    let (x, y) = sides(&r, &a, &b, &z);
+    let line = compare(x, y).first.expect("a divergence").line;
+    assert!(line.chars().count() <= 300, "{line}");
+}
+
+#[test]
+fn a_changed_response_body_hash_is_a_changed_event() {
+    let (r, b) = pair();
+    let mut a = Log::new("r9", 0);
+    a.response("1", "https://x.test/api", 200);
+    a.events[0].body["response_body"] = json!(hash('a'));
+    let mut z = Log::new("r7", 0);
+    z.response("2", "https://x.test/api", 200);
+    z.events[0].body["response_body"] = json!(hash('b'));
+    let (x, y) = sides(&r, &a, &b, &z);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Changed);
+    assert!(first.line.contains("response_body is"), "{}", first.line);
+}
+
+#[test]
+fn several_extra_events_in_a_row_are_extra_not_changed() {
+    let (r, b) = pair();
+    let mut a = Log::new("r9", 0);
+    a.action("A").action("X").action("Y").action("B");
+    let mut z = Log::new("r7", 0);
+    z.action("A").action("B");
+    let (x, y) = sides(&r, &a, &b, &z);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Extra);
+    assert_eq!(first.event.map(|e| e.seq), Some(1));
+
+    let (x, y) = sides(&r, &z, &b, &a);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Missing);
+}
+
+#[test]
+fn events_are_walked_in_seq_order_whatever_order_they_come_in() {
+    let (r, b) = pair();
+    let mut a = Log::new("r9", 0);
+    a.action("Save")
+        .frame(&hash('1'))
+        .tree("passed")
+        .frame(&hash('2'));
+    a.events.reverse();
+    let mut z = Log::new("r7", 0);
+    z.action("Save").frame(&hash('1')).tree("failed");
+    let (x, y) = sides(&r, &a, &b, &z);
+    let result = compare(x, y);
+    assert_eq!(result.aligned, 1);
+    let first = result.first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Changed);
+    assert_eq!(first.frames.before.map(|f| f.seq), Some(1));
+    assert_eq!(first.frames.after.map(|f| f.seq), Some(3));
+}

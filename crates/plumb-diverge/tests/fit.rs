@@ -84,6 +84,35 @@ fn a_failure_to_store_is_the_tools() {
 }
 
 #[test]
+fn the_larger_body_goes_first_and_a_body_that_fits_stays() {
+    let (r, b) = (run("r9", RunOutcome::Fail), run("r7", RunOutcome::Pass));
+    let mut a = Log::new("r9", 0);
+    a.push(Stream::Log, json!({"text": "small"}));
+    let mut z = Log::new("r7", 0);
+    z.push(Stream::Log, json!({"text": "b".repeat(10_000)}));
+    let result = compare(
+        Side {
+            run: &r,
+            events: &a.events,
+        },
+        Side {
+            run: &b,
+            events: &z.events,
+        },
+    );
+    let mut stored = 0;
+    let mut put = |_: &[u8]| -> ToolResult<String> {
+        stored += 1;
+        Ok(hash('1'))
+    };
+    let result = fit(result, 4096, &mut put).unwrap();
+    assert_eq!(stored, 1);
+    let first = result.first.unwrap();
+    assert_eq!(first.event.unwrap().body, json!({"text": "small"}));
+    assert_eq!(first.counterpart.unwrap().body["blob"], json!(hash('1')));
+}
+
+#[test]
 fn every_kind_of_reply_matches_the_schema() {
     let (r, b) = (run("r9", RunOutcome::Fail), run("r7", RunOutcome::Pass));
     let logs = |names: &[&str], run: &str| {
@@ -113,6 +142,32 @@ fn every_kind_of_reply_matches_the_schema() {
             },
         );
         let result = fit(result, 1 << 20, &mut put).unwrap();
+        check(&result);
+    }
+    // Bodies cut to blob refs, and nondeterminism, are in the schema too.
+    let (mut r, mut b) = (r, b);
+    r.dep_hash = Some(hash('d'));
+    b.dep_hash = Some(hash('d'));
+    let mut a = Log::new("r9", 0);
+    a.push(Stream::Log, json!({"text": "a".repeat(10_000)}));
+    let mut z = Log::new("r7", 0);
+    z.push(Stream::Log, json!({"text": "b".repeat(10_000)}));
+    let result = compare(
+        Side {
+            run: &r,
+            events: &a.events,
+        },
+        Side {
+            run: &b,
+            events: &z.events,
+        },
+    );
+    assert!(result.nondeterminism.is_some());
+    check(&fit(result, 2048, &mut put).unwrap());
+}
+
+fn check(result: &DivergeResult) {
+    {
         let value = serde_json::to_value(&result).unwrap();
         let errors = plumb_protocol::validate::errors(
             plumb_protocol::validate::Schema::Protocol,

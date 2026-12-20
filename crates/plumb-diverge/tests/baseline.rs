@@ -133,3 +133,42 @@ fn git_counts_commits_back_to_an_ancestor() {
     let unknown = "0".repeat(40);
     assert_eq!(g.distance(&unknown, &commits[2]).unwrap(), None);
 }
+
+#[test]
+fn runs_started_in_the_same_second_go_by_their_order_in_the_store() {
+    let me = at("r10", "t", "c2", RunOutcome::Fail, "12:00:00");
+    let runs = vec![
+        at("r8", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r9", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r11", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        me.clone(),
+    ];
+    let found = accepted(&me, &runs, &History::new()).unwrap();
+    assert_eq!(found.map(|r| r.id.as_str()), Some("r11"));
+}
+
+#[test]
+fn git_takes_only_full_commit_ids_never_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+    let c0 = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "c1"]);
+    let c1 = git(d, &["rev-parse", "HEAD"]);
+    // A branch whose name is hex: never chosen by name.
+    git(d, &["branch", "cafe", &c0]);
+    let g = Git::new(d);
+    for name in ["cafe", "HEAD", "--all", &c0[..12], &c0.to_uppercase()] {
+        assert_eq!(g.distance(name, &c1).unwrap(), None, "{name}");
+    }
+    assert_eq!(g.distance(&c0, &c1).unwrap(), Some(1));
+}
+
+#[test]
+fn git_failing_is_a_tool_error_not_no_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = Git::new(dir.path().join("not-a-repo"));
+    let (a, b) = ("1".repeat(40), "2".repeat(40));
+    assert!(g.distance(&a, &b).is_err());
+}
