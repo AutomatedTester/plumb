@@ -275,6 +275,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::fake::{page, FakeClock, FakePage, FakeTimeline};
+    use plumb_protocol::protocol::ProbeMessage;
     use plumb_protocol::{
         protocol::{ClockTarget, ErrorKind},
         timeline::{AdvanceReason, ClockBody, ClockMode, Stream},
@@ -503,6 +504,103 @@ mod tests {
                 seed: Some(1234),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn the_advance_settles_on_its_own_mark_not_on_signals_left_from_before() {
+        // A due-now timer ran after the last settle: its busy ["timer"]
+        // and idle are still queued when the advance starts.
+        let p = page_with_timers(&[10.0]);
+        p.state.lock().unwrap().messages.extend([
+            ProbeMessage::Busy {
+                reasons: vec!["timer".into()],
+            },
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        clock.advance(&p, &t, &by_ms(10.0), SHORT).await.unwrap();
+        assert!(
+            p.state.lock().unwrap().messages.is_empty(),
+            "the advance's own busy and idle were left for the next call"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_advance_that_does_not_settle_still_moves_the_clock_and_records_escapes() {
+        let p = page_with_timers(&[10.0]);
+        {
+            let mut s = p.state.lock().unwrap();
+            s.stuck = Some(vec!["fetch GET /api/runs".into()]);
+            s.clock.as_mut().unwrap().escaped = vec![("Worker".into(), None)];
+        }
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let err = clock
+            .advance(&p, &t, &by_ms(10.0), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert_eq!(clock.now_ms(), START + 10.0);
+        assert!(matches!(
+            clock_events(&t)[0],
+            ClockBody::Advance { fired: 1, .. }
+        ));
+        assert_eq!(t.declared(), vec!["clock: Worker".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_probe_error_leaves_the_clock_where_it_was() {
+        let p = page_with_timers(&[]);
+        p.state.lock().unwrap().clock.as_mut().unwrap().now_ms = START + 50.0;
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        // The probe is ahead of the daemon: moving it to START + 10 throws.
+        let err = clock
+            .advance(&p, &t, &by_ms(10.0), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError);
+        assert_eq!(clock.now_ms(), START);
+        assert!(clock_events(&t).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_target_past_what_date_can_hold_is_invalid() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let err = clock
+            .advance(&p, &t, &by_ms(1e300), SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::InvalidParams);
+    }
+
+    #[tokio::test]
+    async fn a_probe_behind_the_clock_start_is_a_tool_error() {
+        let p = page_with_timers(&[]);
+        p.state.lock().unwrap().clock.as_mut().unwrap().now_ms = START - 1000.0;
+        let clock = VirtualClock::new(START, 0);
+        let err = clock.now(&p).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError);
+    }
+
+    #[test]
+    fn rfc3339_calendar_edge_cases() {
+        assert_eq!(wall_ms("2024-02-29T00:00:00Z"), Some(1_709_164_800_000.0));
+        assert_eq!(wall_ms("2023-02-29T00:00:00Z"), None);
+        assert_eq!(wall_ms("1900-02-29T00:00:00Z"), None);
+        assert_eq!(wall_ms("2000-02-29T00:00:00Z"), Some(951_782_400_000.0));
+        assert_eq!(
+            wall_ms("2000-01-01T00:00:00-05:30"),
+            Some(START + 19_800_000.0)
+        );
+        assert_eq!(wall_ms("2000-01-01T00:00:00.5Z"), Some(START + 500.0));
+        // Fractions are truncated to the millisecond, as Date.parse does.
+        assert_eq!(wall_ms("2000-01-01T00:00:00.9999Z"), Some(START + 999.0));
+        // Leap seconds: Date cannot hold them.
+        assert_eq!(wall_ms("2016-12-31T23:59:60Z"), None);
     }
 
     #[test]
