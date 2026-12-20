@@ -9,10 +9,11 @@
 //! and nanoseconds since the clock's start on the run clock (`t`, the space
 //! of `Event::t`).
 //!
-//! Only the top-level document's clock moves here. Frames have clock
-//! probes of their own, which the daemon should advance to the same
-//! position (top first, then frames in document order); the browser
-//! session cannot call a frame's probe yet.
+//! Every document has a clock probe of its own. An advance moves the
+//! frames' clocks first, in document order, then the top-level
+//! document's, whose `clock` mark the settle waits on; `fired` and
+//! `pending` count every document's timers, and the next timer may be a
+//! frame's.
 
 use std::{sync::Mutex, time::Duration};
 
@@ -81,7 +82,7 @@ impl VirtualClock {
 
     /// Reads the page's clock: `clock.now`.
     pub async fn now(&self, browser: &dyn BrowserSession) -> ActResult<ClockState> {
-        let state = probe_clock(browser, json!({"type": "clock.now"})).await?;
+        let state = clock_now(browser).await?;
         Ok(ClockState {
             mode: ClockMode::Virtual,
             t: self.run_ns(state.now_ms)?,
@@ -117,7 +118,7 @@ impl VirtualClock {
                 (from_ms + ms, AdvanceReason::Duration)
             }
             (None, Some(ClockTarget::NextTimer)) => {
-                let state = probe_clock(browser, json!({"type": "clock.now"})).await?;
+                let state = clock_now(browser).await?;
                 let to = state.next_due_ms.map_or(from_ms, |d| d.max(from_ms));
                 (to, AdvanceReason::NextTimer)
             }
@@ -136,7 +137,9 @@ impl VirtualClock {
         }
         let (from, to) = (self.run_ns(from_ms)?, self.run_ns(to_ms)?);
         drain(browser, timeline).await?;
-        let state = probe_clock(browser, json!({"type": "clock.advance", "to_ms": to_ms})).await?;
+        let command = json!({"type": "clock.advance", "to_ms": to_ms});
+        let (frames, lost) = frame_clocks(browser, &command).await?;
+        let state = combine(probe_clock(browser, command).await?, &frames);
         *self.now_ms.lock().expect("clock lock") = to_ms;
         let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await;
         // The clock moved whether or not the app then settled.
@@ -150,8 +153,15 @@ impl VirtualClock {
                 fired: state.fired,
             })?,
         )?;
-        let settled = settled?;
         let cause = seq.to_string();
+        for text in lost {
+            timeline.append(
+                Stream::Log,
+                Some(&cause),
+                json!({"level": "warn", "text": text}),
+            )?;
+        }
+        let settled = settled?;
         for (level, text) in settled.logs {
             timeline.append(
                 Stream::Log,
@@ -219,6 +229,61 @@ pub fn record_escapes(
 fn body(clock: &ClockBody) -> ActResult<Value> {
     serde_json::to_value(clock)
         .map_err(|e| ToolError::Internal(format!("cannot write a clock event: {e}")).into())
+}
+
+/// Every document's clock, read: the top-level document's position, with
+/// every document's pending timers.
+async fn clock_now(browser: &dyn BrowserSession) -> ActResult<ProbeClockState> {
+    let command = json!({"type": "clock.now"});
+    let (frames, _) = frame_clocks(browser, &command).await?;
+    Ok(combine(probe_clock(browser, command).await?, &frames))
+}
+
+/// Sends a clock command to every frame's probe, in document order. A
+/// frame with no probe (one that runs no scripts, say) is left out; any
+/// other frame that did not answer with a clock state is left out too,
+/// and named in the texts returned beside the states.
+async fn frame_clocks(
+    browser: &dyn BrowserSession,
+    command: &Value,
+) -> ActResult<(Vec<ProbeClockState>, Vec<String>)> {
+    let mut states = Vec::new();
+    let mut lost = Vec::new();
+    for (i, reply) in browser
+        .probe_call_frames(command.clone())
+        .await?
+        .into_iter()
+        .enumerate()
+    {
+        let parsed = reply.and_then(|v| {
+            serde_json::from_value::<ProbeClockState>(v.clone()).map_err(|e| {
+                ToolError::Internal(format!("its reply {v} is not a clock state: {e}"))
+            })
+        });
+        match parsed {
+            Ok(state) => states.push(state),
+            Err(e) if e.to_string().contains(NO_PROBE) => {}
+            Err(e) => lost.push(format!("frame {i}'s clock: {e}")),
+        }
+    }
+    Ok((states, lost))
+}
+
+/// What plumb-browser says of a document whose probe hook is missing.
+const NO_PROBE: &str = "there is no probe in this document";
+
+/// The top-level document's clock state with the frames' timers added:
+/// fired and pending summed, the earliest next due.
+fn combine(top: ProbeClockState, frames: &[ProbeClockState]) -> ProbeClockState {
+    frames.iter().fold(top, |mut all, f| {
+        all.fired += f.fired;
+        all.pending += f.pending;
+        all.next_due_ms = match (all.next_due_ms, f.next_due_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        all
+    })
 }
 
 /// Sends a clock command to the page's probe and reads its reply. A probe
