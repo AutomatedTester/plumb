@@ -47,7 +47,11 @@ pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<
             });
             let child = |tag: &str| case.children().find(|c| c.has_tag_name(tag));
             let (outcome, reason) = if let Some(f) = child("failure").or_else(|| child("error")) {
-                (ItemOutcome::Fail, Some(reason(f)))
+                let output = [Some(f), child("system-err"), child("system-out")];
+                (
+                    ItemOutcome::Fail,
+                    Some(reason(f, output.into_iter().flatten())),
+                )
             } else if child("skipped").is_some() {
                 (ItemOutcome::Skipped, None)
             } else {
@@ -63,18 +67,65 @@ pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<
     Ok(items)
 }
 
-/// The failure's message, or the first non-blank line of its text.
-fn reason(n: roxmltree::Node) -> String {
-    if let Some(m) = n.attribute("message").filter(|m| !m.trim().is_empty()) {
-        return m.trim().to_string();
-    }
-    n.text()
-        .unwrap_or_default()
-        .lines()
+/// The failure's message, or the first non-blank line of its text. A
+/// message that only says where a test panicked (nextest's) gets the
+/// panic's message from `output`, the failure's text and the test's
+/// captured output (up to its backtrace or backtrace note, on one line), so a reason
+/// says why as well as where.
+fn reason<'a, 'i: 'a>(
+    n: roxmltree::Node<'a, 'i>,
+    output: impl Iterator<Item = roxmltree::Node<'a, 'i>>,
+) -> String {
+    let Some(m) = n
+        .attribute("message")
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("failed")
-        .to_string()
+        .filter(|m| !m.is_empty())
+    else {
+        return n
+            .text()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("failed")
+            .to_string();
+    };
+    if !m.contains(" panicked at ") {
+        return m.to_string();
+    }
+    let header = format!("{m}:");
+    for node in output {
+        let text = node.text().unwrap_or_default();
+        let mut lines = text.lines().map(str::trim);
+        if lines.any(|l| l == header) {
+            let why: Vec<&str> = lines
+                .take_while(|l| {
+                    *l != "stack backtrace:"
+                        && !(l.starts_with("note: ") && l.contains("RUST_BACKTRACE"))
+                })
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !why.is_empty() {
+                return clip(&format!("{m}: {}", why.join(" ")));
+            }
+        }
+    }
+    m.to_string()
+}
+
+/// The most of a panic message a reason keeps.
+const MAX_REASON: usize = 2000;
+
+/// `reason`, cut at [`MAX_REASON`] bytes on a character boundary.
+fn clip(reason: &str) -> String {
+    if reason.len() <= MAX_REASON {
+        return reason.to_string();
+    }
+    let mut end = MAX_REASON;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &reason[..end])
 }
 
 #[cfg(test)]
@@ -119,6 +170,65 @@ mod tests {
                     None
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_panic_names_its_message_not_only_where_it_happened() {
+        // nextest's message is only the panic's location; the panic's own
+        // message follows it in the captured output, up to the note.
+        let xml = r#"<testsuites><testsuite name="plumb-browser">
+    <testcase name="browser::profile_goes" classname="plumb-browser">
+      <failure message="thread 'profile_goes' (12) panicked at tests/browser.rs:394:5" type="test failure">
+running 1 test
+thread 'profile_goes' (12) panicked at tests/browser.rs:394:5:
+the profile is still there after 30s: /tmp/x
+left: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</failure>
+    </testcase>
+    <testcase name="browser::silent" classname="plumb-browser">
+      <failure message="thread 'silent' (13) panicked at tests/browser.rs:9:1" type="test failure">no panic text here</failure>
+    </testcase>
+  </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![
+                item(
+                    "plumb-browser::browser::profile_goes",
+                    ItemOutcome::Fail,
+                    Some(
+                        "thread 'profile_goes' (12) panicked at tests/browser.rs:394:5: \
+                         the profile is still there after 30s: /tmp/x left: []"
+                    )
+                ),
+                item(
+                    "plumb-browser::browser::silent",
+                    ItemOutcome::Fail,
+                    Some("thread 'silent' (13) panicked at tests/browser.rs:9:1")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_message_stops_before_its_backtrace() {
+        let xml = r#"<testsuites><testsuite name="x">
+    <testcase name="t" classname="x">
+      <failure message="thread 't' (1) panicked at src/lib.rs:2:13">thread 't' (1) panicked at src/lib.rs:2:13:
+boom
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.</failure>
+    </testcase>
+  </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![item(
+                "x::t",
+                ItemOutcome::Fail,
+                Some("thread 't' (1) panicked at src/lib.rs:2:13: boom")
+            )]
         );
     }
 
