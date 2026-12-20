@@ -5,6 +5,7 @@
 //! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
 
 mod client;
+mod watch;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
 
@@ -64,6 +65,15 @@ enum Command {
         #[command(flatten)]
         daemon: DaemonArg,
     },
+    /// Rebuild and retest what each edit affects, until stopped. Each
+    /// build and test is a run the daemon records.
+    Watch {
+        /// How often to look for changes, in milliseconds.
+        #[arg(long, value_name = "MS", default_value_t = 500, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
     /// Print a run's timeline events, one JSON object per line.
     Query {
         /// The run id, as build, test or session.new reported it.
@@ -117,10 +127,15 @@ fn parse_stream(s: &str) -> Result<Stream, String> {
 /// the command runs in: the nearest directory up from here holding a
 /// `plumb.toml`, or else the current directory.
 fn engine() -> Result<Wired, String> {
+    let root = this_repo()?;
+    Wired::for_repo(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))
+}
+
+/// The repository the command runs in (see [`repo_root`]).
+fn this_repo() -> Result<std::path::PathBuf, String> {
     let here =
         std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-    let root = repo_root(&here).to_path_buf();
-    Wired::for_repo(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))
+    Ok(repo_root(&here).to_path_buf())
 }
 
 /// The repository `here` belongs to: the nearest directory up with a
@@ -198,6 +213,19 @@ async fn main() -> ExitCode {
             })
             .await
         }
+        Command::Watch { interval, daemon } => match this_repo() {
+            Ok(root) => {
+                let interval = std::time::Duration::from_millis(interval);
+                client_run(daemon, |mut c| async move {
+                    watch::watch(&mut c, root, interval).await
+                })
+                .await
+            }
+            Err(e) => {
+                eprintln!("plumb: {e}");
+                TOOL_ERROR
+            }
+        },
         Command::Query {
             run,
             streams,
