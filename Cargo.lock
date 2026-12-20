@@ -866,9 +866,11 @@ dependencies = [
  "plumb-protocol",
  "plumb-semantic",
  "plumb-timeline",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]
