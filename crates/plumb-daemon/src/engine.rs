@@ -11,8 +11,8 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, Error, Node, RunItem, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams,
-        TestRunParams, TimelineQueryParams,
+        ClockState, DivergeParams, DivergeResult, Error, Node, RunItem, SnapshotInfo,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -105,6 +105,12 @@ pub trait Engine: Send + Sync + 'static {
         _: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
         ni("snapshot.save")
+    }
+
+    /// Compares a run with its baseline. The daemon passes `max_bytes` on;
+    /// the engine cuts the reply to fit.
+    async fn diverge(&self, _: &DivergeParams) -> EngineResult<DivergeResult> {
+        ni("timeline.diverge")
     }
 
     async fn snapshot_restore(

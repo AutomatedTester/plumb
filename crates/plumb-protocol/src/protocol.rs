@@ -40,10 +40,12 @@ pub enum Method {
     SnapshotSave,
     #[serde(rename = "snapshot.restore")]
     SnapshotRestore,
+    #[serde(rename = "timeline.diverge")]
+    TimelineDiverge,
 }
 
 impl Method {
-    pub const ALL: [Method; 14] = [
+    pub const ALL: [Method; 15] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -58,6 +60,7 @@ impl Method {
         Method::ClockNow,
         Method::SnapshotSave,
         Method::SnapshotRestore,
+        Method::TimelineDiverge,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -78,6 +81,7 @@ impl Method {
             Method::ClockNow => Some("SessionRef"),
             Method::SnapshotSave => Some("SnapshotSaveParams"),
             Method::SnapshotRestore => Some("SnapshotRestoreParams"),
+            Method::TimelineDiverge => Some("DivergeParams"),
         }
     }
 
@@ -96,6 +100,7 @@ impl Method {
             Method::ClockAdvance => Some("ClockAdvanceResult"),
             Method::ClockNow => Some("ClockState"),
             Method::SnapshotSave | Method::SnapshotRestore => Some("SnapshotInfo"),
+            Method::TimelineDiverge => Some("DivergeResult"),
         }
     }
 
@@ -116,6 +121,7 @@ impl Method {
             Method::ClockNow => "clock.now",
             Method::SnapshotSave => "snapshot.save",
             Method::SnapshotRestore => "snapshot.restore",
+            Method::TimelineDiverge => "timeline.diverge",
         }
     }
 }
@@ -880,4 +886,102 @@ pub enum KeyPath {
 pub struct SnapshotRecord {
     pub key: Value,
     pub value: Value,
+}
+
+/// Compares a run's timeline with a baseline's. `baseline` defaults to the
+/// last passing run of the same test at the nearest ancestor commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergeParams {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DivergeOutcome {
+    Same,
+    Diverged,
+}
+
+/// The reply to `timeline.diverge`. `first` is present exactly when the
+/// outcome is [`DivergeOutcome::Diverged`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergeResult {
+    pub run: String,
+    pub baseline: String,
+    pub outcome: DivergeOutcome,
+    /// Events matched before the first difference, or in all.
+    pub aligned: u64,
+    /// Both runs have the same `dep_hash`.
+    pub same_inputs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Divergence>,
+    /// Present when the same inputs gave different outcomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nondeterminism: Option<Nondeterminism>,
+    pub bytes: u64,
+}
+
+/// Undeclared nondeterminism: the dependency that escaped, where Plumb can
+/// tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nondeterminism {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escaped: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DivergenceKind {
+    /// Both runs have an event here and they differ.
+    Changed,
+    /// The baseline has an event this run lacks.
+    Missing,
+    /// This run has an event the baseline lacks.
+    Extra,
+}
+
+/// The first difference between two timelines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Divergence {
+    pub kind: DivergenceKind,
+    /// The one-line report CI prints.
+    pub line: String,
+    /// This run's event; absent when the kind is `missing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+    /// The baseline's event; absent when the kind is `extra`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterpart: Option<Event>,
+    pub frames: DivergenceFrames,
+}
+
+/// The frames just before and after the difference, in each run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivergenceFrames {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<FrameRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<FrameRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_before: Option<FrameRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_after: Option<FrameRef>,
+}
+
+/// A frame event: its run, its seq and the blob holding the image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameRef {
+    pub run: String,
+    pub seq: u64,
+    pub blob: String,
 }

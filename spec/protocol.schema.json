@@ -54,7 +54,8 @@
         "clock.advance",
         "clock.now",
         "snapshot.save",
-        "snapshot.restore"
+        "snapshot.restore",
+        "timeline.diverge"
       ]
     },
     "Error": {
@@ -712,6 +713,76 @@
       "description": "An IndexedDB key path: one path, several, or null for out-of-line keys.",
       "type": ["string", "array", "null"],
       "items": { "type": "string" }
+    },
+    "DivergeParams": {
+      "description": "Aligns a run's timeline with a baseline's, event by event, and reports the first event that differs. baseline defaults to the accepted baseline: the last passing run of the same test at the nearest ancestor commit of the run's commit. With no baseline to compare against, it fails with not_found. max_bytes bounds the reply as in tree.get: an event body that does not fit is replaced by a BlobRef.",
+      "type": "object",
+      "required": ["run"],
+      "properties": { "run": { "type": "string" }, "baseline": { "type": "string" }, "max_bytes": { "type": "integer", "minimum": 1 } },
+      "additionalProperties": false
+    },
+    "DivergeResult": {
+      "description": "outcome same: the two timelines align to the end, aligned counting the events matched. diverged: first is the first difference, after aligned matching events. same_inputs is true when both runs have the same dep_hash. When it is true and their outcomes differ, the difference is undeclared nondeterminism, and nondeterminism names the dependency that escaped where Plumb can tell. bytes is the size of the reply.",
+      "type": "object",
+      "required": ["run", "baseline", "outcome", "aligned", "same_inputs", "bytes"],
+      "properties": {
+        "run": { "type": "string" },
+        "baseline": { "type": "string" },
+        "outcome": { "enum": ["same", "diverged"] },
+        "aligned": { "type": "integer", "minimum": 0 },
+        "same_inputs": { "type": "boolean" },
+        "first": { "$ref": "#/$defs/Divergence" },
+        "nondeterminism": { "type": "object", "properties": { "escaped": { "type": "string" } }, "additionalProperties": false },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "if": { "properties": { "outcome": { "const": "diverged" } } },
+      "then": { "required": ["first"] },
+      "else": { "not": { "anyOf": [{ "required": ["first"] }, { "required": ["nondeterminism"] }] } },
+      "additionalProperties": false
+    },
+    "Divergence": {
+      "description": "The first difference. changed: both runs have an event at this point and they differ. missing: the baseline has an event this run lacks. extra: this run has an event the baseline lacks. event is this run's, counterpart the baseline's. line is the one-line report CI prints. frames are the frames just before and after the difference in each run, each fetchable from the blob store by its hash; a frame that does not exist is absent.",
+      "type": "object",
+      "required": ["kind", "line", "frames"],
+      "properties": {
+        "kind": { "enum": ["changed", "missing", "extra"] },
+        "line": { "type": "string", "minLength": 1 },
+        "event": { "$ref": "timeline.schema.json#/$defs/Event" },
+        "counterpart": { "$ref": "timeline.schema.json#/$defs/Event" },
+        "frames": {
+          "type": "object",
+          "properties": {
+            "before": { "$ref": "#/$defs/FrameRef" },
+            "after": { "$ref": "#/$defs/FrameRef" },
+            "baseline_before": { "$ref": "#/$defs/FrameRef" },
+            "baseline_after": { "$ref": "#/$defs/FrameRef" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "changed" } } }, "then": { "required": ["event", "counterpart"] } },
+        {
+          "if": { "properties": { "kind": { "const": "missing" } } },
+          "then": { "required": ["counterpart"], "not": { "required": ["event"] } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "extra" } } },
+          "then": { "required": ["event"], "not": { "required": ["counterpart"] } }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "FrameRef": {
+      "description": "A frame event of a run: its run, its seq and the blob holding the image.",
+      "type": "object",
+      "required": ["run", "seq", "blob"],
+      "properties": {
+        "run": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "blob": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
     }
   }
 }

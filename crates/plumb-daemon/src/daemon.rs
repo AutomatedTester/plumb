@@ -12,8 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_protocol::protocol::{
-    Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult, SessionNewResult,
-    SessionRef, TimelineQueryParams, TreeGetParams,
+    DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult,
+    SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -212,6 +212,10 @@ impl Dispatch for Daemon {
             | Method::SnapshotSave
             | Method::SnapshotRestore => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
+            Method::TimelineDiverge => {
+                let params: DivergeParams = decode(params)?;
+                to_value(self.engine.diverge(&params).await?)
+            }
             Method::BuildRun => {
                 let run = self.next_id("r");
                 let items = self.engine.build(&run, decode(params)?).await?;

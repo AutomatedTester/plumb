@@ -70,6 +70,10 @@ impl Dispatch for Mock {
                 "blob": format!("sha256:{}", "ef".repeat(32)),
                 "bytes": 2
             }),
+            Method::TimelineDiverge => json!({
+                "run": RUN, "baseline": "r0", "outcome": "same", "aligned": 1,
+                "same_inputs": true, "bytes": 0
+            }),
             Method::ClockNow => json!({
                 "mode": "virtual", "t": 0, "wall_ms": 946_684_800_000_u64, "pending": 0
             }),

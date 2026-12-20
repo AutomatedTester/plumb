@@ -49,6 +49,12 @@ pub struct Run {
     pub nondeterminism: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_hash: Option<String>,
+    /// The test this run checked, as `RunItem::name` gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    /// The git commit the run was built from, in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// Which step of a request a [`NetworkBody`] records.

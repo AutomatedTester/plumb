@@ -44,7 +44,9 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "dep_hash": { "$ref": "#/$defs/Hash" }
+        "dep_hash": { "$ref": "#/$defs/Hash" },
+        "test": { "description": "The test this run checked, as RunItem.name gives it.", "type": "string" },
+        "commit": { "description": "The git commit the run was built from: a full SHA-1 or SHA-256 object name.", "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
       },
       "additionalProperties": false
     },

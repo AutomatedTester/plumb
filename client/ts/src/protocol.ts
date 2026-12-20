@@ -16,6 +16,7 @@ export const METHODS = [
   "clock.now",
   "snapshot.save",
   "snapshot.restore",
+  "timeline.diverge",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -200,6 +201,48 @@ export type ClockBody =
   | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
   | { kind: "escaped"; api: string; detail?: string };
 
+/** A run's record. test and commit let divergence find the accepted baseline. */
+export interface Run {
+  id: string;
+  started_at: string;
+  outcome: Outcome | "running";
+  nondeterminism: string[];
+  dep_hash?: string;
+  /** The test this run checked, as RunResult item names give it. */
+  test?: string;
+  /** The full git commit the run was built from. */
+  commit?: string;
+}
+
+/** A frame event of a run, fetchable from the blob store by its hash. */
+export interface FrameRef {
+  run: string;
+  seq: number;
+  blob: string;
+}
+
+/** The first difference: event is this run's, counterpart the baseline's. */
+export type Divergence = {
+  line: string;
+  frames: { before?: FrameRef; after?: FrameRef; baseline_before?: FrameRef; baseline_after?: FrameRef };
+} & (
+  | { kind: "changed"; event: Event; counterpart: Event }
+  | { kind: "missing"; counterpart: Event; event?: never }
+  | { kind: "extra"; event: Event; counterpart?: never }
+);
+
+/** The reply to timeline.diverge. first is present exactly when the outcome is diverged. */
+export type DivergeResult = {
+  run: string;
+  baseline: string;
+  aligned: number;
+  same_inputs: boolean;
+  bytes: number;
+} & (
+  | { outcome: "same"; first?: never; nondeterminism?: never }
+  | { outcome: "diverged"; first: Divergence; nondeterminism?: { escaped?: string } }
+);
+
 export interface EventMatcher {
   stream: Stream;
   locator?: Locator;
@@ -359,6 +402,7 @@ export interface Methods {
   "clock.now": { params: { session: string }; result: ClockState };
   "snapshot.save": { params: SnapshotKey & { session: string }; result: SnapshotInfo };
   "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
+  "timeline.diverge": { params: { run: string; baseline?: string; max_bytes?: number }; result: DivergeResult };
 }
 
 export interface Request<M extends Method = Method> {
