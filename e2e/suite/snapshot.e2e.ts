@@ -24,5 +24,6 @@ test("a run with no snapshot says it started from an empty browser", async () =>
   const { view } = await open({ run: "checkout-pass" });
   await expect(view.startingState("An empty browser: this run did not start from a snapshot.")).toBeVisible();
   await view.run("runs-from-snapshot").tap();
+  await expect(view.startingState("Snapshot two-runs-one-failed, restored at event 1 before the app opened")).toBeVisible();
   await expect(view.startingState("An empty browser: this run did not start from a snapshot.")).toBeHidden();
 });

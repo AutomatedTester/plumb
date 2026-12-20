@@ -221,3 +221,10 @@ test("a run that started from a snapshot names it", () => {
 test("a run with no snapshot says it started from an empty browser", () => {
   one(view(open("checkout-pass")), { role: "note", name: "An empty browser: this run did not start from a snapshot." });
 });
+
+test("a running run whose app has not opened does not yet say how it started", () => {
+  const { run, events } = fixture("runs-from-snapshot");
+  const ax = view(loaded(withRuns(), { ...run, outcome: "running" }, events.slice(0, 1)));
+  one(ax, { role: "note", name: "Not known yet: the app has not opened." });
+  assert.equal(find(ax, { role: "note", name: "An empty browser: this run did not start from a snapshot." }).length, 0);
+});

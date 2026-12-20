@@ -28,6 +28,7 @@ const validRun = def("timeline", "Run");
 const validEvent = def("timeline", "Event");
 const validNode = def("protocol", "Node");
 const validDiff = def("protocol", "TreeDiff");
+const validSnapshotState = def("protocol", "SnapshotState");
 
 interface Index {
   runs: string[];
@@ -77,6 +78,13 @@ for (const id of index.runs) {
       if (event.stream === "tree") {
         if ("root" in event.body) assert.ok(validNode(event.body["root"]), `${id}#${seq}: ${JSON.stringify(validNode.errors)}`);
         else assert.ok(validDiff(event.body["diff"]), `${id}#${seq}: ${JSON.stringify(validDiff.errors)}`);
+      }
+      if (event.stream === "action" && event.body["event"] === "snapshot.restored") {
+        const hex = String(event.body["state"]).slice("sha256:".length);
+        const path = join(timelines, "blobs", hex);
+        assert.ok(existsSync(path), `${id}#${seq}: the snapshot's state ${hex} is stored`);
+        assert.equal(readFileSync(path).length, event.body["bytes"], `${id}#${seq}: bytes is the state blob's size`);
+        assert.ok(validSnapshotState(read(path)), `${id}#${seq}: ${JSON.stringify(validSnapshotState.errors)}`);
       }
       if (typeof event.body["blob"] === "string") {
         const hex = event.body["blob"].slice("sha256:".length);
