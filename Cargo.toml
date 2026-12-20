@@ -25,6 +25,8 @@ tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 clap = { version = "4", features = ["derive"] }
 jsonschema = { version = "0.66", default-features = false }
+sha2 = "0.10"
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
