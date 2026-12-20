@@ -368,7 +368,8 @@ async fn a_failing_test_names_its_first_divergence_from_its_baseline() {
         items[0].reason.as_deref(),
         Some(
             "it broke; first divergence from r1 in run r2: event 2 (tree): \
-             diff.ops[0].fields.name is \"failed\"; the baseline r1 had \"passed\" at event 2"
+             diff.ops[0].fields.name is \"failed\"; the baseline r1 had \"passed\" at event 2; \
+             undeclared nondeterminism: same inputs, another outcome"
         )
     );
     // No passing run of u to compare with: it says why.

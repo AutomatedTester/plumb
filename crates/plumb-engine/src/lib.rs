@@ -18,6 +18,7 @@ pub mod world;
 pub use browser::{clock_preload_script, idle_preload_script, CLOCK_PROBE, IDLE_PROBE};
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -30,8 +31,8 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, DivergeParams, DivergeResult, Error, ErrorKind, Method, NextCall, Node,
-        Outcome, RunItem, TestRunParams, TimelineQueryParams,
+        ClockState, DivergeParams, DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall,
+        Node, Outcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -141,6 +142,17 @@ impl Wired {
         }
     }
 
+    /// `items` with each failing item's reason followed by the first
+    /// divergence of its test's run among `runs` (the runs its test run
+    /// made) from that run's accepted baseline, or why there is none.
+    pub async fn first_divergences(&self, items: Vec<RunItem>, runs: &[String]) -> Vec<RunItem> {
+        let (store, root, runs) = (self.store.clone(), self.root.clone(), runs.to_vec());
+        let fallback = items.clone();
+        tokio::task::spawn_blocking(move || first_divergences(&store, &root, items, &runs))
+            .await
+            .unwrap_or(fallback)
+    }
+
     /// `plumb.toml`'s `[world]` table, if it has one.
     pub fn world(&self) -> Option<&World> {
         self.world.as_ref()
@@ -174,18 +186,35 @@ impl Wired {
     }
 
     /// Runs `work` on the driver off the async threads, recording each item
-    /// it reports under `run`.
-    async fn recorded<F>(&self, run: &str, work: F) -> EngineResult<Vec<RunItem>>
+    /// it reports under `run`. With `explain`, each failing item's reason
+    /// also gets the first divergence of the run its test recorded meanwhile.
+    async fn recorded<F>(&self, run: &str, explain: bool, work: F) -> EngineResult<Vec<RunItem>>
     where
         F: FnOnce(&Driver) -> ToolResult<Report> + Send + 'static,
     {
         let driver = self.driver.clone();
         let writer = self.store.create_run(run, self.run_options().await)?;
+        let (store, root) = (self.store.clone(), self.root.clone());
         let report = tokio::task::spawn_blocking(move || {
+            let before: Option<HashSet<String>> = explain
+                .then(|| store.runs().ok())
+                .flatten()
+                .map(|runs| runs.into_iter().map(|r| r.id).collect());
             let driver = driver
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            work(&driver)
+            let mut report = work(&driver)?;
+            drop(driver);
+            if let Some(before) = before {
+                let made: Vec<String> = store
+                    .runs()?
+                    .into_iter()
+                    .map(|r| r.id)
+                    .filter(|id| !before.contains(id))
+                    .collect();
+                report.items = first_divergences(&store, &root, report.items, &made);
+            }
+            Ok(report)
         })
         .await
         .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}"))));
@@ -335,11 +364,11 @@ impl Engine for Wired {
 
     async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {
         self.check_targets(&params).await?;
-        self.recorded(run, move |d| d.build(&params)).await
+        self.recorded(run, false, move |d| d.build(&params)).await
     }
 
     async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {
-        self.recorded(run, move |d| d.test(&params)).await
+        self.recorded(run, true, move |d| d.test(&params)).await
     }
 }
 
@@ -364,18 +393,13 @@ fn diverge(store: &Store, root: &Path, params: &DivergeParams) -> EngineResult<D
             let git = plumb_diverge::baseline::Git::new(root);
             let found = plumb_diverge::baseline::accepted(&run, &runs, &git)?;
             found.cloned().ok_or_else(|| {
-                let why = match (&run.test, &run.commit) {
-                    (None, _) => "it records no test".to_string(),
-                    (_, None) => {
-                        "it records no commit (it ran outside git or on changed files)".to_string()
-                    }
-                    (Some(test), Some(_)) => {
-                        format!("no passing run of {test:?} at its commit or an ancestor")
-                    }
-                };
                 Error::new(
                     ErrorKind::NotFound,
-                    format!("no accepted baseline for run {:?}: {why}", run.id),
+                    format!(
+                        "no accepted baseline for run {:?}: {}",
+                        run.id,
+                        no_baseline(&run)
+                    ),
                 )
             })?
         }
@@ -399,6 +423,86 @@ fn diverge(store: &Store, root: &Path, params: &DivergeParams) -> EngineResult<D
     Ok(plumb_diverge::fit(result, max, &mut |bytes| {
         store.blobs().put(bytes).map(|h| h.0)
     })?)
+}
+
+/// Why `run` has no accepted baseline.
+fn no_baseline(run: &Run) -> String {
+    match (&run.test, &run.commit) {
+        (None, _) => "it records no test".to_string(),
+        (_, None) => "it records no commit (it ran outside git or on changed files)".to_string(),
+        (Some(test), Some(_)) => format!("no passing run of {test:?} at its commit or an ancestor"),
+    }
+}
+
+/// See [`Wired::first_divergences`]. A failing item's run is the last of
+/// `runs` that records its test, a failed one first.
+fn first_divergences(
+    store: &Store,
+    root: &Path,
+    items: Vec<RunItem>,
+    runs: &[String],
+) -> Vec<RunItem> {
+    let infos: Vec<Run> = runs
+        .iter()
+        .filter_map(|id| store.run_info(id).ok())
+        .collect();
+    items
+        .into_iter()
+        .map(|mut item| {
+            if item.outcome != ItemOutcome::Fail {
+                return item;
+            }
+            let of_test = || {
+                infos
+                    .iter()
+                    .filter(|r| r.test.as_deref() == Some(&item.name))
+            };
+            let Some(run) = of_test()
+                .rfind(|r| r.outcome == RunOutcome::Fail)
+                .or_else(|| of_test().next_back())
+            else {
+                return item;
+            };
+            let params = DivergeParams {
+                run: run.id.clone(),
+                baseline: None,
+                max_bytes: None,
+            };
+            let note = match diverge(store, root, &params) {
+                Ok(result) => match result.first {
+                    Some(first) => {
+                        let mut note = format!(
+                            "first divergence from {} in run {}: {}",
+                            result.baseline, run.id, first.line
+                        );
+                        if let Some(n) = result.nondeterminism {
+                            note.push_str(
+                                "; undeclared nondeterminism: same inputs, another outcome",
+                            );
+                            if let Some(escaped) = n.escaped {
+                                note.push_str(&format!(", escaped: {escaped}"));
+                            }
+                        }
+                        note
+                    }
+                    None => format!("run {} matches its baseline {}", run.id, result.baseline),
+                },
+                Err(e) if e.data.kind == ErrorKind::NotFound => {
+                    format!(
+                        "run {} has no accepted baseline: {}",
+                        run.id,
+                        no_baseline(run)
+                    )
+                }
+                Err(e) => format!("cannot compare run {}: {}", run.id, e.message),
+            };
+            item.reason = Some(match item.reason.take() {
+                Some(reason) => format!("{reason}; {note}"),
+                None => note,
+            });
+            item
+        })
+        .collect()
 }
 
 /// The current UTC time as RFC 3339, to the second.
