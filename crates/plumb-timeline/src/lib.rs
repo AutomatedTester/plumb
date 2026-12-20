@@ -14,10 +14,12 @@ use serde_json::Value;
 
 mod blob;
 pub mod history;
+mod prune;
 mod store;
 pub mod tree;
 
 pub use blob::BlobStore;
+pub use prune::Pruned;
 pub use store::{Clock, RunOptions, RunWriter, Store, WallClock};
 pub use tree::{Tree, TreeChanges};
 

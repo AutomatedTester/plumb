@@ -42,6 +42,11 @@ impl BlobStore {
         Ok(Self { root })
     }
 
+    /// The directory the blobs live in.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn path(&self, hash: &Hash) -> ToolResult<PathBuf> {
         Ok(self.root.join("sha256").join(hash.hex()?))
     }
