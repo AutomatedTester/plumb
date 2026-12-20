@@ -34,6 +34,14 @@ npm run build
 PLUMB_BIN=$PWD/target/debug/plumb npm test
 ```
 
+### Browser tests
+
+The `plumb-browser` tests drive a real headless Chrome through chromedriver,
+whose major version must match Chrome's. They look for `chromedriver` on
+`PATH`, or take `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS`
+(for example `--no-sandbox` in a container). Without a chromedriver they
+skip, except in CI, where `PLUMB_REQUIRE_BROWSER=1` makes them fail instead.
+
 ## Who owns what
 
 | Path | Workstream |
