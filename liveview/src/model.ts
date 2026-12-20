@@ -156,7 +156,40 @@ function describeExpect(expect: Record<string, unknown>): string {
     .join(", ");
 }
 
+/** The snapshot a run's browser state was restored from before the app
+ * opened: Plumb's snapshot.restored record (timeline SnapshotRestoredBody). */
+export interface StartingSnapshot {
+  /** The record's seq. */
+  seq: number;
+  name: string;
+  id: string;
+  /** The blob holding the snapshot's browser state. */
+  state: string;
+  bytes: number;
+}
+
+const isRestore = (e: TimelineEvent): boolean => e.stream === "action" && e.body["source"] === "plumb" && e.body["event"] === "snapshot.restored";
+
+/** The snapshot the run started from, if it was restored before any of the
+ * test's own actions. */
+export function startingSnapshot(events: readonly TimelineEvent[]): StartingSnapshot | undefined {
+  for (const event of events) {
+    if (isRestore(event)) {
+      const b = event.body;
+      return { seq: event.seq, name: String(b["name"]), id: String(b["id"]), state: String(b["state"]), bytes: Number(b["bytes"]) };
+    }
+    // The test's first action means the app has opened without one.
+    if (event.stream === "action" && event.body["source"] !== "plumb") return undefined;
+  }
+  return undefined;
+}
+
 function summarizeAction(body: Record<string, unknown>): string {
+  if (body["source"] === "plumb") {
+    return body["event"] === "snapshot.restored"
+      ? `restored snapshot ${String(body["name"])} (${String(body["bytes"])} bytes)`
+      : `plumb: ${String(body["event"])}`;
+  }
   const intent = String(body["intent"]);
   const locator = body["locator"] ? describeLocator(body["locator"] as LocatorLike) : "";
   let what: string;

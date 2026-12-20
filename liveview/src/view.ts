@@ -1,6 +1,6 @@
 // The live view as a pure function of its state. Every control has a role
 // and an accessible name, because Plumb tests this view by meaning.
-import { STREAMS, clockAt, describeAnswer, exchangesAt, formatTime, frameAt, summary, treeAt, type Exchange, type Run, type SemanticNode, type TimelineEvent } from "./model.ts";
+import { STREAMS, clockAt, startingSnapshot, describeAnswer, exchangesAt, formatTime, frameAt, summary, treeAt, type Exchange, type Run, type SemanticNode, type TimelineEvent } from "./model.ts";
 import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
 
 export const TITLE = "Plumb live view";
@@ -113,7 +113,21 @@ const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
   running: "This run has not finished.",
 };
 
-function runHeader(run: Run): ChildArg[] {
+/** What the run's browser held when the app opened. */
+function startingState(events: TimelineEvent[]): ChildArg[] {
+  const snapshot = startingSnapshot(events);
+  return [
+    h("h3", {}, "Starting state"),
+    snapshot
+      ? [
+          note(`Snapshot ${snapshot.name}, restored at event ${snapshot.seq} before the app opened`),
+          note(`Snapshot id ${snapshot.id}, ${snapshot.bytes} bytes of browser state`),
+        ]
+      : note("An empty browser: this run did not start from a snapshot."),
+  ];
+}
+
+function runHeader(run: Run, events: TimelineEvent[]): ChildArg[] {
   const note_ = OUTCOME_NOTES[run.outcome];
   return [
     h("h2", {}, `Run ${run.id}`),
@@ -124,6 +138,7 @@ function runHeader(run: Run): ChildArg[] {
     run.nondeterminism.length === 0
       ? note("None: this run was fully controlled.")
       : h("ul", { "aria-labelledby": "nondeterminism-heading" }, run.nondeterminism.map((n) => h("li", { "aria-label": n }, n))),
+    ...startingState(events),
   ];
 }
 
@@ -344,7 +359,7 @@ export function render(state: State, blobUrl: (hash: string) => string): VNode {
         {},
         current
           ? [
-              ...runHeader(current.run),
+              ...runHeader(current.run, current.events),
               streamFilter(state),
               eventTable(state, current.events),
               ...(state.seq === undefined
