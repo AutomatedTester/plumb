@@ -1,4 +1,4 @@
-// The semantic tree builder (workstream W4). Runs in the page.
+// The semantic tree builder. Runs in the page.
 //
 // Roles, names, values and the ARIA states come from the Selenium atoms'
 // accessibility snapshot, which follows WAI-ARIA 1.2, html-aam and accname

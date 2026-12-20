@@ -1,6 +1,6 @@
 [package]
 name = "plumb-daemon"
-description = "Plumb's daemon: sessions, JSON-RPC over WebSocket, and the mock server (workstream W1)"
+description = "Plumb's daemon: sessions, JSON-RPC over WebSocket, and the mock server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

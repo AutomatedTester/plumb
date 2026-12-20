@@ -426,6 +426,10 @@ pub const BUSY_INPUT: &str = "input";
 /// has not finished running.
 pub const BUSY_TIMER: &str = "timer";
 
+/// The busy reason that marks a move of the virtual clock: each
+/// `clock.advance` produces exactly one busy with only this reason.
+pub const BUSY_CLOCK: &str = "clock";
+
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
 /// for `clock.advance` and `clock.now`, and `null` for `register` and
@@ -495,6 +499,10 @@ pub struct ProbeClockConfig {
 pub struct SessionNewParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// The test this session checks, as `RunItem::name` gives it; the
+    /// daemon records it as the session's run's test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -832,7 +840,7 @@ pub enum SameSite {
     Default,
 }
 
-/// A cookie, as BiDi's `network.Cookie` gives it.
+/// A cookie, as BiDi's `network.Cookie` gives it, except for its expiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotCookie {
@@ -846,9 +854,11 @@ pub struct SnapshotCookie {
     /// How `value` is written: UTF-8 text when absent, or base64 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<crate::world::BodyEncoding>,
-    /// Seconds since the epoch; `None` for a session cookie.
+    /// Seconds from when the snapshot was saved until the cookie expires,
+    /// so a snapshot restored later still has the cookie for that long;
+    /// `None` for a session cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expiry: Option<u64>,
+    pub expires_in: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

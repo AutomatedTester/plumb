@@ -1,4 +1,4 @@
-//! Fakes of the neighbouring workstreams, so the pipeline is tested without
+//! Fakes of the neighbouring crates, so the pipeline is tested without
 //! a browser: a page that is both the browser session and the tree source,
 //! a resolver, and an in-memory timeline.
 
@@ -57,8 +57,8 @@ pub fn by_role_name(role: &str, name: &str) -> Locator {
     }
 }
 
-/// Matches role and name exactly, the way W4's resolver will for these
-/// simple trees.
+/// Matches role and name exactly, the way `plumb-semantic`'s resolver does
+/// for these simple trees.
 pub fn resolve(tree: &Node, locator: &Locator) -> ToolResult<Resolution> {
     fn walk<'a>(n: &'a Node, l: &Locator, out: &mut Vec<&'a Node>) {
         let role_ok = l.role.as_deref().map_or(true, |r| r == n.role);
@@ -116,10 +116,14 @@ pub struct PageState {
     pub snapshots: usize,
     /// The page's virtual clock, when the clock probe is installed.
     pub clock: Option<FakeClock>,
+    /// The page's frames' clocks, in document order; `None` for a frame
+    /// with no probe. A frame's advance runs what fell due and sends
+    /// nothing: frames never mark.
+    pub frames: Vec<Option<FakeClock>>,
 }
 
 /// A clock probe, like probe/web's: timers wait for `clock.advance`, which
-/// marks busy ["timer"] at once and goes idle once what fell due has run.
+/// marks busy ["clock"] at once and goes idle once what fell due has run.
 #[derive(Debug, Clone, Default)]
 pub struct FakeClock {
     pub now_ms: f64,
@@ -178,6 +182,7 @@ impl FakePage {
                 navigates: false,
                 snapshots: 0,
                 clock: None,
+                frames: Vec::new(),
             }),
         }
     }
@@ -220,6 +225,33 @@ impl FakePage {
     }
 }
 
+/// Answers `clock.now` and `clock.advance` in a frame.
+fn frame_clock_call(frame: &mut Option<FakeClock>, command: &Value) -> ToolResult<Value> {
+    let Some(clock) = frame.as_mut() else {
+        return Err(ToolError::Internal(
+            "there is no probe in this document".into(),
+        ));
+    };
+    match command["type"].as_str() {
+        Some("clock.now") => Ok(clock.state(0)),
+        Some("clock.advance") => {
+            let to = command["to_ms"].as_f64().unwrap_or(f64::NAN);
+            if to.is_nan() || to < clock.now_ms {
+                return Err(ToolError::Internal(format!(
+                    "the probe threw: cannot move the clock to {to}"
+                )));
+            }
+            let before = clock.due.len();
+            clock.due.retain(|d| *d > to);
+            clock.now_ms = to;
+            Ok(clock.state((before - clock.due.len()) as u64))
+        }
+        _ => Err(ToolError::Internal(
+            "the probe threw: not a clock command".into(),
+        )),
+    }
+}
+
 /// Answers `clock.now` and `clock.advance` when the page has a clock.
 fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
     let kind = command["type"].as_str()?;
@@ -254,7 +286,7 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
             .push_back(ProbeMessage::ClockEscaped { api, detail });
     }
     s.messages.push_back(ProbeMessage::Busy {
-        reasons: vec!["timer".into()],
+        reasons: vec![plumb_protocol::protocol::BUSY_CLOCK.into()],
     });
     if let Some(reasons) = after {
         s.messages.push_back(ProbeMessage::Busy { reasons });
@@ -291,6 +323,17 @@ impl BrowserSession for FakePage {
     }
     async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
         Ok("preload-1".into())
+    }
+    async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        let mut s = self.state.lock().unwrap();
+        let mut replies = Vec::new();
+        for i in 0..s.frames.len() {
+            let mut call = command.clone();
+            call["frame"] = serde_json::json!(i);
+            s.probe_calls.push(call);
+            replies.push(frame_clock_call(&mut s.frames[i], &command));
+        }
+        Ok(replies)
     }
     /// Like probe/web: `mark` reports busy ["input"] at once, then busy
     /// with any work the input started, then idle (or stays busy if stuck).

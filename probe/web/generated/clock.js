@@ -22,6 +22,7 @@ var __plumbClock = (() => {
   // src/clock.ts
   var clock_exports = {};
   __export(clock_exports, {
+    CLOCK: () => CLOCK,
     FRAME_MS: () => FRAME_MS,
     TIMER: () => TIMER,
     VirtualClock: () => VirtualClock,
@@ -49,12 +50,15 @@ var __plumbClock = (() => {
       changed: () => {
       },
       mark: () => {
+      },
+      settled: () => {
       }
     };
   }
 
   // src/clock.ts
   var TIMER = "timer";
+  var CLOCK = "clock";
   var FRAME_MS = 1e3 / 60;
   var NESTING_LIMIT = 5;
   var CLAMP_MS = 4;
@@ -147,10 +151,11 @@ var __plumbClock = (() => {
      * own with the clock at its due time. Throws for a `to` before the
      * clock's position.
      *
-     * Every advance marks the page busy with `timer` first, even one that
+     * Every advance marks the page busy with `clock` first, even one that
      * runs nothing: moving the clock can still finish an animation, whose
      * end events the page handles afterwards. The daemon settles on the
-     * idle that follows the mark.
+     * idle that follows the mark. Nothing else marks with `clock`, so a
+     * due-now timer's `timer` busy cannot be taken for it.
      */
     async advance(to) {
       if (!(to >= this.#now)) {
@@ -159,7 +164,7 @@ var __plumbClock = (() => {
       if (this.#advancing) throw new Error("the clock is already moving");
       let fired = 0;
       this.#advancing = true;
-      this.#hooks.mark(TIMER);
+      this.#hooks.mark(CLOCK);
       try {
         let next = this.#next();
         while (next && next.due <= to) {
@@ -177,6 +182,7 @@ var __plumbClock = (() => {
       } finally {
         this.#advancing = false;
         this.#hooks.changed();
+        this.#hooks.settled();
       }
       return this.state(fired);
     }
@@ -333,6 +339,7 @@ var __plumbClock = (() => {
       report,
       changed: () => link.changed(),
       mark: (reason) => link.mark(reason),
+      settled: () => link.settled(),
       moved: animations
     });
     link.virtual = true;

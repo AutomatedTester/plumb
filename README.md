@@ -5,7 +5,7 @@ services behind them. Plumb replaces each guess a test makes with a fact:
 the app says when it is settled, the tool owns time, network and data, and
 every run is recorded.
 
-Phase 1 goal: Plumb builds and tests Plumb.
+Goal: Plumb builds and tests Plumb.
 
 ## Layout
 

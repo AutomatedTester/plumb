@@ -7,7 +7,7 @@
 //                    directory; it drives Chrome over BiDi with
 //                    PLUMB_CHROMEDRIVER (or chromedriver on PATH), like
 //                    Plumb's own browser tests
-//   ws://host:port   a running daemon (integration, W8); the live view URL
+//   ws://host:port   a running daemon; the live view URL
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
 //
 // Each test gets its own session and opens the live view at a deep link.
