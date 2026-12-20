@@ -9,7 +9,8 @@ const browser = await remote({
   hostname,
   port: Number(port),
   logLevel: 'warn',
-  capabilities: { browserName: 'chrome', webSocketUrl: true },
+  // The browser Plumb is configured with; Plumb runs that one.
+  capabilities: { browserName: process.env.PLUMB_BROWSER ?? 'chrome', webSocketUrl: true },
 });
 if (!browser.isBidi) throw new Error('WebdriverIO did not start a BiDi session');
 
