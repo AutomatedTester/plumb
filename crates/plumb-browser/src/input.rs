@@ -1,21 +1,23 @@
 //! Routing input to the frame it is meant for.
 //!
-//! Firefox runs a cross-origin frame in its own process, and
-//! `input.performActions` sent to the top-level context does not reach it:
-//! a click aimed inside the frame lands on the top document, and keys typed
-//! while a field in the frame has focus go nowhere. Sent to the frame's own
-//! browsing context, with points relative to that frame, they arrive. So on
-//! Firefox, Plumb sends pointer input to the innermost frame under the
-//! first point the actions aim at, and pointer input with no point of its
-//! own (a press after a move) to the frame the pointer was last moved into.
-//! Key input goes to the innermost frame that holds focus (issue #46).
+//! A cross-origin frame runs in its own process, and `input.performActions`
+//! sent to the top-level context does not reliably reach it. In Firefox a
+//! click aimed inside the frame lands on the top document, and keys typed
+//! while a field in the frame has focus go nowhere. In Chrome on macOS a
+//! click sometimes lands on the top document, or only its press does, so
+//! the release never comes. Sent to the frame's own browsing context, with
+//! points relative to that frame, input arrives in both. So Plumb sends
+//! pointer input to the innermost frame under the first point the actions
+//! aim at, and pointer input with no point of its own (a press after a
+//! move) to the frame the pointer was last moved into. Key input goes to
+//! the innermost frame that holds focus (issue #46).
 //!
 //! Wheel input stays at the top: a wheel sent into a frame that cannot
 //! scroll does not scroll the page around it, and from the top it does.
 //! Every viewport point in a batch is moved by the same offset as its
 //! first, so a batch whose points span frames (a drag out of one) is not
 //! supported. Neither are transformed or zoomed frames, whose points are
-//! not scaled. Chrome delivers input to any frame and is left as it is.
+//! not scaled.
 
 use std::sync::Mutex;
 

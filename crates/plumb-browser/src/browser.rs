@@ -337,7 +337,7 @@ pub struct Browser {
     bidi: BidiClient,
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
-    /// Which frame Firefox input goes to.
+    /// Which frame input goes to.
     input: crate::input::Router,
     // Field order matters: the browser is stopped before its driver.
     browser: BrowserGuard,
@@ -776,11 +776,9 @@ impl BrowserSession for Browser {
     }
 
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
-        let (context, actions) = match self.kind {
-            BrowserKind::Chrome => (self.context.clone(), actions),
-            // Firefox delivers input only to the frame it is sent to.
-            BrowserKind::Firefox => self.input.route(&self.bidi, &self.context, actions).await?,
-        };
+        // Firefox delivers input only to the frame it is sent to, and
+        // Chrome on macOS only sometimes reaches a cross-origin frame.
+        let (context, actions) = self.input.route(&self.bidi, &self.context, actions).await?;
         self.bidi
             .command(
                 "input.performActions",
