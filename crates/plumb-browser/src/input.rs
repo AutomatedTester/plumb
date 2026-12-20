@@ -5,10 +5,19 @@
 //! a click aimed inside the frame lands on the top document, and keys typed
 //! while a field in the frame has focus go nowhere. Sent to the frame's own
 //! browsing context, with points relative to that frame, they arrive. So on
-//! Firefox, Plumb sends pointer and wheel input to the innermost frame under
-//! the first point the actions aim at, and key input to the innermost frame
-//! that holds focus (issue #46). Chrome delivers either way and is left as
-//! it is.
+//! Firefox, Plumb sends pointer input to the innermost frame under the
+//! first point the actions aim at, and pointer input with no point of its
+//! own (a press after a move) to the frame the pointer was last moved into.
+//! Key input goes to the innermost frame that holds focus (issue #46).
+//!
+//! Wheel input stays at the top: a wheel sent into a frame that cannot
+//! scroll does not scroll the page around it, and from the top it does.
+//! Every viewport point in a batch is moved by the same offset as its
+//! first, so a batch whose points span frames (a drag out of one) is not
+//! supported. Neither are transformed or zoomed frames, whose points are
+//! not scaled. Chrome delivers input to any frame and is left as it is.
+
+use std::sync::Mutex;
 
 use plumb_protocol::tool::ToolResult;
 use serde_json::{json, Value};
@@ -25,7 +34,7 @@ const SANDBOX: &str = "plumb-input";
 const MAX_DEPTH: usize = 16;
 
 /// The frame under a point: its window and where its content box starts,
-/// or null if the point is not over a loaded frame.
+/// or null if the point is not over a frame.
 const FRAME_AT: &str = r#"(x, y) => {
   const el = document.elementFromPoint(x, y);
   if (!el || (el.localName !== "iframe" && el.localName !== "frame") || !el.contentWindow) {
@@ -54,38 +63,42 @@ const FOCUSED_FRAME: &str = r#"() => {
 enum Aim {
     /// The frame under this viewport point.
     Point(f64, f64),
+    /// The frame the pointer was last moved into.
+    Pointer,
     /// The frame that holds focus.
     Focus,
     /// The top-level context.
     Top,
 }
 
-/// Pointer and wheel input goes where its first viewport point is; key
-/// input goes where focus is; anything else stays at the top.
+/// Pointer input goes where its first viewport point is, or with no point,
+/// where the pointer already is; key input goes where focus is; anything
+/// else, wheel input included, stays at the top.
 fn aim(actions: &Value) -> Aim {
     let sources = actions.as_array().map(Vec::as_slice).unwrap_or_default();
-    for source in sources {
-        if !matches!(source["type"].as_str(), Some("pointer" | "wheel")) {
-            continue;
-        }
+    let mut any_pointer = false;
+    for source in sources.iter().filter(|s| s["type"] == "pointer") {
+        any_pointer = true;
         let steps = source["actions"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if let Some(point) = steps.iter().find_map(viewport_point) {
-            return Aim::Point(point.0, point.1);
+        if let Some((x, y)) = steps.iter().find_map(viewport_point) {
+            return Aim::Point(x, y);
         }
     }
-    if sources.iter().any(|s| s["type"] == "key") {
+    if any_pointer {
+        Aim::Pointer
+    } else if sources.iter().any(|s| s["type"] == "key") {
         Aim::Focus
     } else {
         Aim::Top
     }
 }
 
-/// The viewport point a pointer move or wheel scroll aims at, if it has one.
+/// The viewport point a pointer move aims at, if it has one.
 fn viewport_point(step: &Value) -> Option<(f64, f64)> {
-    if !matches!(step["type"].as_str(), Some("pointerMove" | "scroll")) {
+    if step["type"] != "pointerMove" {
         return None;
     }
     if !(step["origin"].is_null() || step["origin"] == "viewport") {
@@ -94,41 +107,84 @@ fn viewport_point(step: &Value) -> Option<(f64, f64)> {
     Some((step["x"].as_f64()?, step["y"].as_f64()?))
 }
 
-/// Moves every viewport point in `actions` by `-offset`, into the
-/// coordinates of a frame whose content box starts at `offset`.
+/// Moves every pointer's viewport points in `actions` by `-offset`, into
+/// the coordinates of a frame whose content box starts at `offset`.
 fn shift(actions: &mut Value, (dx, dy): (f64, f64)) {
     let Some(sources) = actions.as_array_mut() else {
         return;
     };
-    for source in sources {
+    for source in sources.iter_mut().filter(|s| s["type"] == "pointer") {
         let Some(steps) = source["actions"].as_array_mut() else {
             continue;
         };
         for step in steps {
-            if viewport_point(step).is_none() {
+            let Some((x, y)) = viewport_point(step) else {
                 continue;
-            }
-            let x = step["x"].as_f64().unwrap_or_default() - dx;
-            let y = step["y"].as_f64().unwrap_or_default() - dy;
-            step["x"] = json!(x);
-            step["y"] = json!(y);
+            };
+            step["x"] = json!(x - dx);
+            step["y"] = json!(y - dy);
         }
     }
 }
 
-/// The context `actions` should be sent to, starting from `top`, with
-/// their points moved into that context's coordinates.
-pub(crate) async fn route(
+/// Where input goes in one top-level context, remembering which frame the
+/// pointer is in.
+#[derive(Debug, Default)]
+pub(crate) struct Router {
+    /// The frame the pointer was last moved into, if not the top.
+    pointer: Mutex<Option<String>>,
+}
+
+impl Router {
+    /// Forgets the pointer's frame, as when the top document is replaced.
+    pub(crate) fn reset(&self) {
+        self.set_pointer(None);
+    }
+
+    fn set_pointer(&self, frame: Option<String>) {
+        *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    }
+
+    /// The context `actions` should be sent to, starting from `top`, with
+    /// their points moved into that context's coordinates.
+    pub(crate) async fn route(
+        &self,
+        bidi: &BidiClient,
+        top: &str,
+        actions: Value,
+    ) -> ToolResult<(String, Value)> {
+        match aim(&actions) {
+            Aim::Top => Ok((top.to_owned(), actions)),
+            Aim::Pointer => {
+                let frame = self
+                    .pointer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                Ok((frame.unwrap_or_else(|| top.to_owned()), actions))
+            }
+            aim @ Aim::Point(..) => {
+                let (context, actions) = find(bidi, top, aim, actions).await?;
+                self.set_pointer((context != top).then(|| context.clone()));
+                Ok((context, actions))
+            }
+            aim @ Aim::Focus => find(bidi, top, aim, actions).await,
+        }
+    }
+}
+
+/// Looks up the frame `aim` names, starting from `top`, and moves the
+/// points in `actions` into its coordinates.
+async fn find(
     bidi: &BidiClient,
     top: &str,
+    aim: Aim,
     mut actions: Value,
 ) -> ToolResult<(String, Value)> {
-    let aim = aim(&actions);
     let mut context = top.to_owned();
     let (mut x, mut y) = match aim {
-        Aim::Top => return Ok((context, actions)),
         Aim::Point(x, y) => (x, y),
-        Aim::Focus => (0.0, 0.0),
+        _ => (0.0, 0.0),
     };
     let (mut dx, mut dy) = (0.0, 0.0);
     for _ in 0..MAX_DEPTH {
@@ -167,11 +223,13 @@ pub(crate) async fn route(
         let [window, left, top] = parts else {
             return Err(internal(format!("bad frame for input: {value}")));
         };
-        let Some(child) = window["value"]["context"].as_str() else {
-            return Err(internal(format!("bad frame window for input: {window}")));
+        let (Some(child), Some(left), Some(top)) = (
+            window["value"]["context"].as_str(),
+            remote_value_to_json(left).as_f64(),
+            remote_value_to_json(top).as_f64(),
+        ) else {
+            return Err(internal(format!("bad frame for input: {value}")));
         };
-        let left = remote_value_to_json(left).as_f64().unwrap_or_default();
-        let top = remote_value_to_json(top).as_f64().unwrap_or_default();
         context = child.to_owned();
         x -= left;
         y -= top;
@@ -203,12 +261,21 @@ mod tests {
     }
 
     #[test]
-    fn a_wheel_aims_at_where_it_scrolls() {
+    fn a_press_with_no_point_aims_where_the_pointer_is() {
+        let press = json!([{
+            "type": "pointer", "id": "mouse",
+            "actions": [{"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]
+        }]);
+        assert_eq!(aim(&press), Aim::Pointer);
+    }
+
+    #[test]
+    fn a_wheel_stays_at_the_top() {
         let wheel = json!([{
             "type": "wheel", "id": "wheel",
             "actions": [{"type": "scroll", "x": 10, "y": 20, "deltaX": 0, "deltaY": 100}]
         }]);
-        assert_eq!(aim(&wheel), Aim::Point(10.0, 20.0));
+        assert_eq!(aim(&wheel), Aim::Top);
     }
 
     #[test]
@@ -228,34 +295,33 @@ mod tests {
                 {"type": "pause", "duration": 0}
             ]
         }]);
-        assert_eq!(aim(&moves), Aim::Top);
+        assert_eq!(aim(&moves), Aim::Pointer);
     }
 
     #[test]
-    fn shifting_moves_only_viewport_points() {
-        let mut actions = json!([{
-            "type": "pointer", "id": "mouse",
-            "actions": [
-                {"type": "pointerMove", "x": 50, "y": 60},
-                {"type": "pointerMove", "x": 5, "y": 5, "origin": "pointer"},
-                {"type": "pointerMove", "x": 70, "y": 80, "origin": "viewport"},
-                {"type": "pointerDown", "button": 0}
-            ]
-        }]);
+    fn shifting_moves_only_pointer_viewport_points() {
+        let mut actions = json!([
+            {
+                "type": "pointer", "id": "mouse",
+                "actions": [
+                    {"type": "pointerMove", "x": 50, "y": 60},
+                    {"type": "pointerMove", "x": 5, "y": 5, "origin": "pointer"},
+                    {"type": "pointerMove", "x": 70, "y": 80, "origin": "viewport"},
+                    {"type": "pointerDown", "button": 0}
+                ]
+            },
+            {
+                "type": "wheel", "id": "wheel",
+                "actions": [{"type": "scroll", "x": 50, "y": 60, "deltaX": 0, "deltaY": 1}]
+            }
+        ]);
         shift(&mut actions, (42.0, 52.0));
         let steps = &actions[0]["actions"];
-        assert_eq!(
-            (steps[0]["x"].clone(), steps[0]["y"].clone()),
-            (json!(8.0), json!(8.0))
-        );
-        assert_eq!(
-            (steps[1]["x"].clone(), steps[1]["y"].clone()),
-            (json!(5), json!(5))
-        );
-        assert_eq!(
-            (steps[2]["x"].clone(), steps[2]["y"].clone()),
-            (json!(28.0), json!(28.0))
-        );
+        let at = |i: usize| (steps[i]["x"].clone(), steps[i]["y"].clone());
+        assert_eq!(at(0), (json!(8.0), json!(8.0)));
+        assert_eq!(at(1), (json!(5), json!(5)));
+        assert_eq!(at(2), (json!(28.0), json!(28.0)));
         assert_eq!(steps[3], json!({"type": "pointerDown", "button": 0}));
+        assert_eq!(actions[1]["actions"][0]["x"], json!(50));
     }
 }
