@@ -1,5 +1,5 @@
 //! Typing into a field that already holds text, in real Chrome, through the
-//! whole action pipeline: the tree probe (W4) and the idle probe (W5) in the
+//! whole action pipeline: the tree probe and the idle probe in the
 //! page, driven only through Plumb's own WebDriver BiDi driver.
 //!
 //! Typing selects what is in the field first, with Control+A, or Command+A

@@ -1,5 +1,5 @@
 // Where rung 1 sends its WebDriver session: PLUMB_WEBDRIVER_URL, the HTTP
-// WebDriver endpoint (Plumb's in W8). WebdriverIO creates the session there
+// WebDriver endpoint (such as Plumb's). WebdriverIO creates the session there
 // and takes the BiDi WebSocket URL from the session's reply.
 
 export interface WebDriverTarget {

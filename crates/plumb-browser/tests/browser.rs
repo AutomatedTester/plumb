@@ -596,5 +596,13 @@ async fn probe_call_in_every_document_goes_top_first_then_frames_in_document_ord
             json!("a1")
         ]
     );
+    // The frames alone, in the same order, without the top document.
+    let frames: Vec<serde_json::Value> = within(browser.probe_call_frames(command.clone()))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.unwrap()["doc"].clone())
+        .collect();
+    assert_eq!(frames, docs[1..]);
     within(browser.close()).await.unwrap();
 }

@@ -1,5 +1,5 @@
 # Plumb's config for its own repo. Zero config is the default; this file
-# only overrides. Phase 1 reads the [build] table.
+# only overrides. Plumb reads the [build] table.
 
 # Tests here read the schemas in spec/, outside the crate.
 [build.targets."cargo:plumb-protocol"]
@@ -44,7 +44,7 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 # pass-through hosts, periodic polls, the clock, the random seed, device
 # settings and snapshots, with per-test overrides. spec/world.md says what
 # each field means and spec/world.schema.json fixes its shape. It stays
-# commented out until the engine reads it (phase 2, P7); with no [world]
+# commented out until the engine reads it; with no [world]
 # table, nothing is controlled and every run declares its nondeterminism.
 #
 # [world]

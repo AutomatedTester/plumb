@@ -98,7 +98,7 @@ test("a root op replaces the whole tree, as a navigation does, even when the ver
   assert.ok(names(tree.root).includes("heading Order confirmed"), "the input tree is unchanged");
 });
 
-test("summary describes the phase 2 clock events", () => {
+test("summary describes the clock events", () => {
   const clock = (body: Record<string, unknown>) => summary({ seq: 0, t: 0, stream: "clock", run: "r", body });
   assert.equal(clock({ kind: "start", mode: "real", wall: "2026-12-20T15:00:00Z" }), "wall-clock");
   assert.equal(
@@ -132,7 +132,7 @@ test("exchangesAt scrubs: a request answered later is pending, one not yet sent 
   assert.equal(exchangesAt(events, 1).length, 0);
 });
 
-test("exchangesAt reads phase 1 bodies, which have only a response step", () => {
+test("exchangesAt reads bodies that have only a response step", () => {
   const { events } = fixture("checkout-fail");
   const pay = exchangesAt(events, 16).find((x) => x.url === "/api/pay");
   assert.deepEqual({ seq: pay?.seq, status: pay?.status, duration: pay?.duration_ms, answeredBy: pay?.answeredBy }, { seq: 12, status: 502, duration: 31, answeredBy: undefined });

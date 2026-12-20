@@ -21,7 +21,7 @@ test everything; read it too.
 - Keep pull requests small and against `trunk`. CI must pass before merge.
 - Contract changes (`spec/` plus the matching types in
   `crates/plumb-protocol` and `client/ts`) go in their own pull request, with
-  nothing else in it, because every workstream builds on them. The schema
+  nothing else in it, because all other work builds on them. The schema
   tests fail until the types match, so a schema change alone will not pass
   CI. See "The spec is the source of truth" in CONTRIBUTING.md for the order
   of steps.
@@ -34,25 +34,32 @@ test everything; read it too.
   yours when its base branch goes, and a closed pull request cannot be
   reopened onto a deleted base.
 
+## Naming
+
+- Do not name workstreams or phases (W0-W8, P0-P7, "phase 1") in code,
+  comments, docs or package metadata. Say what the code does, or name the
+  crate or package that does it. Planning docs about the phases themselves
+  live outside the repository.
+
 ## Who owns what
 
-Stay inside the paths your workstream owns. A change outside them goes to
-that workstream, or in its own pull request. This table mirrors the one in
+Stay inside the paths of the area you work on. A change outside them goes
+to the work on that area, or in its own pull request. This table mirrors the one in
 CONTRIBUTING.md; change both together.
 
-| Path | Workstream |
+| Path | Area |
 | --- | --- |
-| `spec/`, `crates/plumb-protocol` | W0 (contracts) |
-| `crates/plumb-daemon`, `crates/plumb` | W1 daemon, protocol server, CLI |
-| `crates/plumb-timeline` | W2 timeline store and queries |
-| `crates/plumb-browser` | W3 browser driver and BiDi endpoint |
-| `crates/plumb-semantic`, `probe/web` (tree) | W4 semantic model for web |
-| `crates/plumb-act`, `probe/web` (idle) | W5 settling, actions, assertions |
-| `crates/plumb-build` | W6 build driver and hashed graph |
-| `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
-| `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
+| `spec/`, `crates/plumb-protocol` | Contracts |
+| `crates/plumb-daemon`, `crates/plumb` | Daemon, protocol server, CLI |
+| `crates/plumb-timeline` | Timeline store and queries |
+| `crates/plumb-browser` | Browser driver and BiDi endpoint |
+| `crates/plumb-semantic`, `probe/web` (tree) | Semantic model for web |
+| `crates/plumb-act`, `probe/web` (idle) | Settling, actions, assertions |
+| `crates/plumb-build` | Build driver and hashed graph |
+| `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
+| `crates/plumb-engine`, `.github/workflows` | Integration: the wired engine and CI |
+| `crates/plumb-diverge` | First divergence |
 | `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
-| `crates/plumb-diverge` | P4 first divergence |
 
 ## End-to-end suite (`e2e/`)
 
