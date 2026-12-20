@@ -461,6 +461,30 @@ mod tests {
     }
 
     #[test]
+    fn a_fixture_file_a_package_builds_depends_on_that_package() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("view/src")).unwrap();
+        fs::write(t.path().join("view/package.json"), r#"{"name":"@x/view"}"#).unwrap();
+        let w = world(
+            r#"[world.fixtures.page]
+               match = { url = "http://x/" }
+               response = { file = "view/dist/index.html" }"#,
+        );
+        // Not built yet, as on a fresh checkout: the package's build makes it.
+        let found = targets(t.path(), &w, &known(&["npm:@x/view"])).unwrap();
+        let page = found.iter().find(|n| n.id == "world:fixture:page").unwrap();
+        assert_eq!(page.deps, vec!["npm:@x/view".to_owned()]);
+        assert!(page.inputs.is_empty(), "{:?}", page.inputs);
+        // Built, it is still the package's output, hashed through it.
+        fs::create_dir_all(t.path().join("view/dist")).unwrap();
+        fs::write(t.path().join("view/dist/index.html"), "<p>").unwrap();
+        let found = targets(t.path(), &w, &known(&["npm:@x/view"])).unwrap();
+        let page = found.iter().find(|n| n.id == "world:fixture:page").unwrap();
+        assert_eq!(page.deps, vec!["npm:@x/view".to_owned()]);
+        assert!(page.inputs.is_empty(), "{:?}", page.inputs);
+    }
+
+    #[test]
     fn a_missing_fixture_file_is_a_tool_error() {
         let t = tempfile::tempdir().unwrap();
         let w = world(
