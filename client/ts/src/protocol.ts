@@ -80,9 +80,10 @@ export const PROBE_GLOBAL = "__plumbProbe";
 
 /**
  * Busy reasons with a fixed meaning: a fresh page before its load event,
- * unhandled input, and a timer due at or before the clock's position.
+ * unhandled input, a timer due at or before the clock's position, and the
+ * virtual clock's move (one per `clock.advance`).
  */
-export const BUSY_REASONS = ["load", "input", "timer"] as const;
+export const BUSY_REASONS = ["load", "input", "timer", "clock"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
