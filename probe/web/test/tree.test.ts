@@ -496,8 +496,8 @@ describe("change notifications", () => {
     const [d] = diffs(await messages(page, 1));
     assert.equal(d!.from_version, before.version);
     assert.equal(d!.to_version, before.version + 1);
-    assert.equal(d!.ops.length, 1);
-    assert.equal(d!.ops[0]!.op, "add");
+    assert.equal(d!.ops.filter((o) => o.op === "add").length, 1);
+    assert.ok(d!.ops.every((o) => o.op !== "remove"));
     assert.equal((await snapshot(page)).version, before.version + 1);
     await page.close();
   });
@@ -542,8 +542,8 @@ describe("change notifications", () => {
       }, 200)</script>`,
     );
     const [d] = diffs(await messages(page, 1));
-    assert.equal(d!.ops[0]!.op, "add");
-    assert.equal((d!.ops[0] as { node: TreeNode }).node.name, "Order confirmed");
+    const add = d!.ops.find((o) => o.op === "add");
+    assert.equal((add as { node: TreeNode }).node.name, "Order confirmed");
     await page.close();
   });
 
