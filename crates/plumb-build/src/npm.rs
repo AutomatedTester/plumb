@@ -253,6 +253,16 @@ fn read_manifest(path: &Path) -> ToolResult<Manifest> {
 }
 
 impl Npm {
+    /// The directory of the workspace package called `name`, or `None` when
+    /// no workspace package has that name.
+    pub fn package_dir(&self, name: &str) -> ToolResult<Option<PathBuf>> {
+        Ok(self
+            .packages()?
+            .into_iter()
+            .find(|p| p.name == name)
+            .map(|p| p.dir))
+    }
+
     fn packages(&self) -> ToolResult<Vec<Package>> {
         let root = read_manifest(&self.root.join("package.json"))?;
         let patterns = match root.workspaces {
@@ -442,6 +452,21 @@ mod tests {
         let p = root.join(p);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, c).unwrap();
+    }
+
+    #[test]
+    fn a_package_name_finds_its_directory() {
+        let t = workspace();
+        let npm = Npm::new(t.path());
+        assert_eq!(
+            npm.package_dir("@x/a").unwrap(),
+            Some(t.path().join("packages/a"))
+        );
+        assert_eq!(
+            npm.package_dir("cli").unwrap(),
+            Some(t.path().join("tools/cli"))
+        );
+        assert_eq!(npm.package_dir("@x/none").unwrap(), None);
     }
 
     /// `@x/a` with tests; `@x/b` imports `@x/a` without declaring it;
