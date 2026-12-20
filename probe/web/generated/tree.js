@@ -1565,10 +1565,10 @@ var __plumbTree = (() => {
 
   // src/tree.ts
   var TEXTLIKE_INPUTS = /* @__PURE__ */ new Set(["date", "datetime-local", "month", "week", "time", "color"]);
-  function departure(el, role, kind, hidden, browser) {
+  function departure(el, role, kind, hidden, browser, name) {
     const t = tag(el);
     if (browser === "firefox") {
-      const why = firefoxDeparture(el, role, kind);
+      const why = firefoxDeparture(el, role, kind, name);
       if (why) return why;
     }
     if (kind === "role") {
@@ -1584,7 +1584,7 @@ var __plumbTree = (() => {
       if (role === "iframe" && t === "iframe") {
         return "the browser's accessibility locator does not match iframes";
       }
-      if (TABLE_ROLES.has(role) && isLayoutTable(el.closest("table"))) {
+      if (browser === "chrome" && TABLE_ROLES.has(role) && isLayoutTable(el.closest("table"))) {
         return "the browser treats a table without headers or a caption as a layout table";
       }
       const modal = el.ownerDocument.querySelector(":modal");
@@ -1607,12 +1607,9 @@ var __plumbTree = (() => {
     }
     return null;
   }
-  function firefoxDeparture(el, role, kind) {
+  function firefoxDeparture(el, role, kind, name) {
     const t = tag(el);
     if (kind === "role") {
-      if (el.getRootNode() instanceof ShadowRoot) {
-        return "Firefox's accessibility locator does not search inside shadow roots";
-      }
       if (role === "rowgroup" && ["tbody", "thead", "tfoot"].includes(t) && !el.hasAttribute("role")) {
         return "Firefox does not expose a table's row groups";
       }
@@ -1623,18 +1620,16 @@ var __plumbTree = (() => {
       if (role === "textbox" && t === "input" && el.type === "password") {
         return "Firefox's locator does not report a password input as a textbox";
       }
-      if (role === "img" && t === "img" && el.naturalWidth === 0) {
-        return "Firefox does not expose an image that has not loaded as an image";
-      }
-      if (role === "textbox" && t === "input" && el.type === "color") {
-        return "Plumb reports a colour input as a textbox; Firefox calls it a button";
+      const img = el;
+      if (role === "img" && t === "img" && img.complete && img.naturalWidth === 0 && img.alt !== "") {
+        return "Firefox does not expose an image that failed to load as an image";
       }
       return null;
     }
     if (role === "button" && t === "input" && el.type === "submit" && !el.hasAttribute("value")) {
       return 'Firefox names a submit input without a value "Submit Query"';
     }
-    if (t === "li" && getComputedStyle(el).display === "list-item" && getComputedStyle(el).listStyleType !== "none") {
+    if (t === "li" && el.hasAttribute("role") && !el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby") && getComputedStyle(el).display === "list-item" && getComputedStyle(el).listStyleType !== "none" && name === collapse(el.textContent ?? "")) {
       return "Firefox puts a list item's marker in its name when the item has another role";
     }
     return null;
@@ -1650,7 +1645,7 @@ var __plumbTree = (() => {
     if (!table || table.hasAttribute("role")) return false;
     return !table.querySelector("th, caption, thead, [role], [aria-label]") && !table.hasAttribute("aria-label") && !table.hasAttribute("summary");
   }
-  function browserOnly(el) {
+  function browserOnly(el, browser) {
     const root = el.getRootNode();
     if (root instanceof ShadowRoot && root.host.shadowRoot !== root) {
       const host = root.host;
@@ -1664,7 +1659,7 @@ var __plumbTree = (() => {
     }
     for (let n = el; n; n = flatParent(n)) {
       if (!isElement2(n)) continue;
-      if (n.getAttribute("aria-hidden") === "true") {
+      if (browser === "chrome" && n.getAttribute("aria-hidden") === "true") {
         return "the browser's accessibility locator still matches aria-hidden content";
       }
       if (n === el) continue;
@@ -2129,16 +2124,16 @@ var __plumbTree = (() => {
     win.addEventListener("resize", schedule);
     doc.fonts?.addEventListener("loadingdone", schedule);
     return {
-      identify(elements, browser = "chrome") {
+      identify(elements, browser) {
         return elements.map((el) => ({
           id: emitted.get(el) ?? null,
           label: collapse(el.getAttribute("aria-label") ?? el.textContent ?? "").slice(0, 80),
-          explained: emitted.has(el) ? null : (browser === "firefox" ? firefoxOnly(el) : null) ?? browserOnly(el)
+          explained: emitted.has(el) ? null : (browser === "firefox" ? firefoxOnly(el) : null) ?? browserOnly(el, browser)
         }));
       },
-      explain(id, role, kind, hidden, browser = "chrome") {
+      explain(id, role, kind, hidden, browser, name) {
         const n = byId.get(id);
-        return n && isElement2(n) ? departure(n, role, kind, hidden, browser) : null;
+        return n && isElement2(n) ? departure(n, role, kind, hidden, browser, name) : null;
       },
       snapshot() {
         flush();

@@ -300,6 +300,7 @@ pub async fn cross_check(
         bidi,
         context,
         browser,
+        starts: start_nodes(bidi, context, browser).await?,
     };
 
     let mut out = Vec::new();
@@ -314,10 +315,15 @@ pub async fn cross_check(
             t.id.as_ref()
                 .map_or(true, |id| !mine.iter().any(|n| n.id == *id))
         }) {
-            // A node the probe has under another role is explained, if at
-            // all, by why the probe gives it that role.
+            // A node the probe has under another role of its own is
+            // explained, if at all, by why the probe gives it that role. One
+            // the probe calls generic (or text) has lost its role: that is
+            // never explained here.
             let explained = match t.id.as_deref().and_then(|id| by_id.get(id)) {
-                Some(n) => probe.explain(n, "role").await?,
+                Some(n) if n.role != "text" && !PLAIN.contains(&n.role.as_str()) => {
+                    probe.explain(n, "role").await?
+                }
+                Some(_) => None,
                 None => t.explained.clone(),
             };
             out.push(Disagreement {
@@ -374,6 +380,54 @@ struct Probe<'a> {
     bidi: &'a plumb_browser::bidi::BidiClient,
     context: &'a str,
     browser: BrowserKind,
+    /// Where the locator starts, when the whole document is not enough.
+    starts: Option<Vec<Value>>,
+}
+
+/// Firefox's accessibility locator does not search inside shadow roots,
+/// so for Firefox it starts from the document and from every open shadow
+/// root in it. Chrome's searches them from the document. `None` means the
+/// whole document.
+async fn start_nodes(
+    bidi: &plumb_browser::bidi::BidiClient,
+    context: &str,
+    browser: BrowserKind,
+) -> ToolResult<Option<Vec<Value>>> {
+    if browser != BrowserKind::Firefox {
+        return Ok(None);
+    }
+    const ROOTS: &str = "() => {
+        const roots = [document];
+        for (let i = 0; i < roots.length; i++) {
+            const walker = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
+            for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+                if (el.shadowRoot) roots.push(el.shadowRoot);
+            }
+        }
+        return roots;
+    }";
+    let result = bidi
+        .command(
+            "script.callFunction",
+            serde_json::json!({
+                "functionDeclaration": ROOTS,
+                "target": {"context": context},
+                "awaitPromise": false,
+                "resultOwnership": "none",
+            }),
+        )
+        .await?;
+    let roots: Vec<Value> = result["result"]["value"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node["sharedId"].as_str())
+        .map(|id| serde_json::json!({"sharedId": id}))
+        .collect();
+    if roots.is_empty() {
+        return Err(internal(format!("the page's shadow roots: {result}")));
+    }
+    Ok(Some(roots))
 }
 
 impl Probe<'_> {
@@ -394,15 +448,16 @@ impl Probe<'_> {
         if let Some(name) = name {
             value["name"] = serde_json::json!(name);
         }
+        let mut params = serde_json::json!({
+            "context": self.context,
+            "locator": {"type": "accessibility", "value": value},
+        });
+        if let Some(starts) = &self.starts {
+            params["startNodes"] = Value::Array(starts.clone());
+        }
         let found = self
             .bidi
-            .command(
-                "browsingContext.locateNodes",
-                serde_json::json!({
-                    "context": self.context,
-                    "locator": {"type": "accessibility", "value": value},
-                }),
-            )
+            .command("browsingContext.locateNodes", params)
             .await?;
         let mut arguments: Vec<Value> = vec![serde_json::json!({
             "type": "string", "value": self.browser.name(),
@@ -439,11 +494,12 @@ impl Probe<'_> {
             .collect();
         args.push(serde_json::json!({"type": "boolean", "value": hidden}));
         args.push(serde_json::json!({"type": "string", "value": self.browser.name()}));
+        args.push(serde_json::json!({"type": "string", "value": n.name}));
         let reply = call(
             self.bidi,
             self.context,
-            "(id, role, kind, hidden, browser) => \
-             JSON.stringify(globalThis.__plumbProbe.tree.explain(id, role, kind, hidden, browser))",
+            "(id, role, kind, hidden, browser, name) => JSON.stringify(\
+             globalThis.__plumbProbe.tree.explain(id, role, kind, hidden, browser, name))",
             args,
         )
         .await?;
