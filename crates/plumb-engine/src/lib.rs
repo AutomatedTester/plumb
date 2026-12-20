@@ -226,9 +226,11 @@ impl Wired {
 #[async_trait]
 impl Engine for Wired {
     async fn session_started(&self, session: &Session) -> EngineResult<()> {
-        self.browsers
-            .start(&self.store, session, self.run_options().await)
-            .await
+        let run = RunOptions {
+            test: session.test.clone(),
+            ..self.run_options().await
+        };
+        self.browsers.start(&self.store, session, run).await
     }
 
     async fn session_ended(&self, session: &Session) -> EngineResult<()> {
