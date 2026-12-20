@@ -21,6 +21,7 @@
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -68,10 +69,46 @@ pub(crate) type Body = Full<Bytes>;
 pub(crate) struct Classic {
     options: LaunchOptions,
     timelines: Timelines,
-    finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
+    /// Where the endpoint listens, for `webSocketUrl` without a Host.
+    addr: SocketAddr,
+    ends: Ends,
     http: Client<HttpConnector, Body>,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
+
+/// What ending a session needs, shared with the task that notices Chrome
+/// going away.
+#[derive(Clone)]
+struct Ends {
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
+}
+
+impl Ends {
+    /// Finishes a session's recording and stops its chromedriver. `deleted`
+    /// says the client deleted it, so Chrome has already closed.
+    async fn end(&self, id: &str, deleted: bool) {
+        let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        else {
+            return;
+        };
+        if deleted {
+            session
+                .browser
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disarm();
+        }
+        let _ = session.driver.lock().await.kill().await;
+        let _ = self.finished.send(session.recorder.stop().await);
+    }
+}
+
+/// The largest request body Plumb accepts.
+const MAX_BODY: usize = 64 << 20;
 
 /// One classic session and the Chrome behind it.
 struct Session {
@@ -79,7 +116,7 @@ struct Session {
     recorder: Arc<Recorder>,
     next_id: AtomicU64,
     /// Plumb's own BiDi connection, for recording.
-    _bidi: BidiClient,
+    _bidi: Arc<BidiClient>,
     // Field order matters: Chrome is stopped before chromedriver.
     browser: Mutex<BrowserGuard>,
     driver: tokio::sync::Mutex<Child>,
@@ -114,19 +151,29 @@ impl Classic {
     pub(crate) fn new(
         options: LaunchOptions,
         timelines: Timelines,
+        addr: SocketAddr,
         finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
     ) -> Self {
         Self {
             options,
             timelines,
-            finished,
+            addr,
+            ends: Ends {
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                finished,
+            },
             http: Client::builder(TokioExecutor::new()).build_http(),
-            sessions: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Whether a classic session with this id exists.
+    pub(crate) fn has_session(&self, id: &str) -> bool {
+        self.session(id).is_some()
+    }
+
     fn session(&self, id: &str) -> Option<Arc<Session>> {
-        self.sessions
+        self.ends
+            .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
@@ -136,13 +183,21 @@ impl Classic {
     /// Answers one classic HTTP request.
     pub(crate) async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
         let method = request.method().clone();
+        // Forwarded with its query, matched without.
+        let target = request
+            .uri()
+            .path_and_query()
+            .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
         let path = request.uri().path().to_owned();
         let host = request
             .headers()
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
             .map(str::to_owned);
-        let body = match request.into_body().collect().await {
+        let body = match http_body_util::Limited::new(request.into_body(), MAX_BODY)
+            .collect()
+            .await
+        {
             Ok(body) => body.to_bytes(),
             Err(e) => return error(StatusCode::BAD_REQUEST, "invalid argument", &e.to_string()),
         };
@@ -159,10 +214,18 @@ impl Classic {
                     &e.to_string(),
                 ),
             },
+            _ if session_id(&path).is_none() => error(
+                StatusCode::NOT_FOUND,
+                "unknown command",
+                &format!("{method} {path} is not a WebDriver command"),
+            ),
             _ => {
                 match session_id(&path).and_then(|id| self.session(id).map(|s| (id.to_owned(), s)))
                 {
-                    Some((id, session)) => self.command(&id, &session, method, &path, body).await,
+                    Some((id, session)) => {
+                        self.command(&id, &session, method, &path, &target, body)
+                            .await
+                    }
                     None => error(
                         StatusCode::NOT_FOUND,
                         "invalid session id",
@@ -222,11 +285,19 @@ impl Classic {
                 .is_some_and(|all| all.iter().any(|c| c["webSocketUrl"] == true));
         self.options.apply(caps);
         // Plumb records over BiDi whether or not the client asked for it.
+        // A key may not be in both alwaysMatch and firstMatch.
+        for entry in caps["firstMatch"].as_array_mut().into_iter().flatten() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("webSocketUrl");
+            }
+        }
+        if !caps["alwaysMatch"].is_object() {
+            caps["alwaysMatch"] = json!({});
+        }
         caps["alwaysMatch"]["webSocketUrl"] = json!(true);
 
-        let writer = (self.timelines)()?;
-        writer.declare_nondeterminism("wall-clock")?;
-        writer.declare_nondeterminism("no-probe")?;
+        // Until the session is stored, a failure kills chromedriver and
+        // Chrome on drop, and no timeline has been started.
         let (driver, port) = start_chromedriver(&self.options.chromedriver).await?;
         let (status, mut value) = self
             .forward(
@@ -249,9 +320,13 @@ impl Classic {
             .as_str()
             .ok_or_else(|| internal("chromedriver returned no webSocketUrl"))?
             .to_owned();
-        let bidi = BidiClient::connect(&upstream).await?;
-        let recorder = Arc::new(Recorder::start(bidi.events(), writer));
+        let bidi = Arc::new(BidiClient::connect(&upstream).await?);
+        let events = bidi.events();
         record::subscribe_everywhere(&bidi).await?;
+        let writer = (self.timelines)()?;
+        writer.declare_nondeterminism("wall-clock")?;
+        writer.declare_nondeterminism("no-probe")?;
+        let recorder = Arc::new(Recorder::start(events, writer));
 
         let wd = cause(0);
         recorder.set_cause(Some(wd.clone())).await;
@@ -269,25 +344,34 @@ impl Classic {
             .await?;
 
         if wants_bidi {
-            let host = host.map_or_else(|| "127.0.0.1".to_owned(), str::to_owned);
+            let host = host.map_or_else(|| self.addr.to_string(), str::to_owned);
             created["capabilities"]["webSocketUrl"] = json!(format!("ws://{host}/session/{id}"));
         } else if let Some(caps) = created["capabilities"].as_object_mut() {
             caps.remove("webSocketUrl");
         }
-        self.sessions
+        self.ends
+            .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
-                id,
+                id.clone(),
                 Arc::new(Session {
                     port,
                     recorder,
                     next_id: AtomicU64::new(1),
-                    _bidi: bidi,
+                    _bidi: Arc::clone(&bidi),
                     browser: Mutex::new(browser),
                     driver: tokio::sync::Mutex::new(driver),
                 }),
             );
+        // If Chrome or chromedriver goes away without a DELETE, end the
+        // session so its recording is finished. A client that just stops
+        // talking keeps its session until the endpoint is dropped.
+        let ends = self.ends.clone();
+        tokio::spawn(async move {
+            bidi.closed().await;
+            ends.end(&id, false).await;
+        });
         Ok(json_response(StatusCode::OK, value))
     }
 
@@ -297,6 +381,7 @@ impl Classic {
         session: &Session,
         method: Method,
         path: &str,
+        target: &str,
         body: Bytes,
     ) -> Response<Body> {
         let n = session.next_id.fetch_add(1, Ordering::Relaxed);
@@ -311,8 +396,12 @@ impl Classic {
             .await;
         let deleting =
             method == Method::DELETE && path.trim_end_matches('/') == format!("/session/{id}");
-        let result = self.forward(session.port, method.clone(), path, body).await;
-        let status = result.as_ref().map_or(StatusCode::BAD_GATEWAY, |(s, _)| *s);
+        let result = self
+            .forward(session.port, method.clone(), target, body)
+            .await;
+        let status = result
+            .as_ref()
+            .map_or(StatusCode::INTERNAL_SERVER_ERROR, |(s, _)| *s);
         let _ = session
             .recorder
             .action_caused_by(
@@ -328,11 +417,15 @@ impl Classic {
             self.frame(id, session, caused).await;
         }
         if deleting {
-            self.end(id, status.is_success()).await;
+            self.ends.end(id, status.is_success()).await;
         }
         match result {
             Ok((status, value)) => json_response(status, value),
-            Err(e) => error(StatusCode::BAD_GATEWAY, "unknown error", &e.to_string()),
+            Err(e) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown error",
+                &e.to_string(),
+            ),
         }
     }
 
@@ -354,27 +447,6 @@ impl Classic {
         if let Some(png) = png {
             let _ = session.recorder.frame_caused_by(&png, Some(cause)).await;
         }
-    }
-
-    /// Finishes a deleted session's recording and stops its chromedriver.
-    async fn end(&self, id: &str, deleted: bool) {
-        let Some(session) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id)
-        else {
-            return;
-        };
-        if deleted {
-            session
-                .browser
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .disarm();
-        }
-        let _ = session.driver.lock().await.kill().await;
-        let _ = self.finished.send(session.recorder.stop().await);
     }
 
     /// Passes a client's BiDi socket for a classic session through to
