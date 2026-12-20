@@ -56,8 +56,8 @@ pub(crate) fn key(e: &Event, origin: Option<&str>) -> (Stream, Value) {
                     obj.remove(field);
                 }
                 if let (Some(origin), Some(Value::String(url))) = (origin, obj.get_mut("url")) {
-                    if let Some(rest) = url.strip_prefix(origin) {
-                        if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+                    if let Some((own, rest)) = web_origin(url) {
+                        if own == origin {
                             *url = format!("{APP}{rest}");
                         }
                     }
@@ -77,16 +77,30 @@ pub(crate) fn key(e: &Event, origin: Option<&str>) -> (Stream, Value) {
 /// How a run's app origin reads in a compared URL, as in tapes.
 pub const APP: &str = "{app}";
 
-/// A run's app origin: the origin of its first request, which is the page
-/// its first `app.open` loaded.
-fn app_origin(events: &[&Event]) -> Option<String> {
-    let url = events
-        .iter()
-        .filter(|e| e.stream == Stream::Network)
-        .find_map(|e| e.body.get("url")?.as_str())?;
+/// The origin of an `http` or `https` URL, lowercased and without its
+/// userinfo, and the rest of the URL after it. Other URLs (`data:`,
+/// `about:`, `blob:`) have no origin to replace.
+fn web_origin(url: &str) -> Option<(String, &str)> {
     let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    (!host.is_empty()).then(|| (format!("{scheme}://{}", host.to_ascii_lowercase()), rest))
+}
+
+/// A run's app origin: the origin of its first web request, which is the
+/// page its first `app.open` loaded.
+fn app_origin(events: &[&Event]) -> Option<String> {
+    let network = || events.iter().filter(|e| e.stream == Stream::Network);
+    let origin = |e: &&&Event| Some(web_origin(e.body.get("url")?.as_str()?)?.0);
+    network()
+        .filter(|e| e.body.get("phase") == Some(&json!("request")))
+        .find_map(|e| origin(&e))
+        .or_else(|| network().find_map(|e| origin(&e)))
 }
 
 /// Whether a run's clock is virtual, by its first `clock` `start` event.
@@ -97,23 +111,32 @@ fn on_virtual_clock(events: &[&Event]) -> bool {
         .is_some_and(|e| e.body.get("mode") == Some(&json!("virtual")))
 }
 
-/// Splits events into units compared as a whole: on a virtual clock,
-/// network events in a row with the same `t` and `cause` are one unit,
-/// since their order is the browser's; every other event is its own.
-fn units(events: &[&Event], group: bool) -> Vec<std::ops::Range<usize>> {
-    let mut out: Vec<std::ops::Range<usize>> = vec![];
-    for (i, e) in events.iter().enumerate() {
-        let joins = group
-            && e.stream == Stream::Network
-            && e.cause.is_some()
-            && out.last().is_some_and(|u| {
-                let prev = events[u.end - 1];
-                prev.stream == Stream::Network && prev.t == e.t && prev.cause == e.cause
-            });
-        match out.last_mut() {
-            Some(u) if joins => u.end = i + 1,
-            _ => out.push(i..i + 1),
+/// Positions of events compared as a whole, in `seq` order.
+type Unit = Vec<usize>;
+
+/// Splits events into units compared as a whole. On a virtual clock, the
+/// network events of a block of events in a row with the same `t` and
+/// `cause` (none counts as the same) are one unit, since their order is the
+/// browser's; it comes first, then the block's other events one by one.
+/// Every other event is its own unit.
+fn units(events: &[&Event], group: bool) -> Vec<Unit> {
+    if !group {
+        return (0..events.len()).map(|i| vec![i]).collect();
+    }
+    let mut out = vec![];
+    let mut start = 0;
+    while start < events.len() {
+        let (t, cause) = (events[start].t, &events[start].cause);
+        let end = (start..events.len())
+            .find(|&i| events[i].t != t || events[i].cause != *cause)
+            .unwrap_or(events.len());
+        let (network, other): (Unit, Unit) =
+            (start..end).partition(|&i| events[i].stream == Stream::Network);
+        if !network.is_empty() {
+            out.push(network);
         }
+        out.extend(other.into_iter().map(|i| vec![i]));
+        start = end;
     }
     out
 }
@@ -164,11 +187,23 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     let kb: Vec<_> = b.iter().map(|e| key(e, ob.as_deref())).collect();
     let group = on_virtual_clock(&all_a) && on_virtual_clock(&all_b);
     let (ua, ub) = (units(&a, group), units(&b, group));
-    // Two units match when their events pair up, in any order.
-    let same = |i: usize, j: usize| {
-        let (x, y) = (&ka[ua[i].clone()], &kb[ub[j].clone()]);
-        x.len() == y.len() && pair_up(x, y) == (vec![], vec![])
+    // Each event's key as text, and each unit's sorted, so two units match,
+    // in any order, when their sorted keys are equal.
+    let text = |k: &(Stream, Value)| serde_json::to_string(k).unwrap_or_default();
+    let (ta, tb): (Vec<String>, Vec<String>) =
+        (ka.iter().map(text).collect(), kb.iter().map(text).collect());
+    let sorted = |units: &[Unit], texts: &[String]| -> Vec<Vec<String>> {
+        units
+            .iter()
+            .map(|u| {
+                let mut v: Vec<String> = u.iter().map(|&i| texts[i].clone()).collect();
+                v.sort_unstable();
+                v
+            })
+            .collect()
     };
+    let (sa, sb) = (sorted(&ua, &ta), sorted(&ub, &tb));
+    let same = |i: usize, j: usize| sa[i] == sb[j];
     let n = (0..ua.len().min(ub.len()))
         .take_while(|&i| same(i, i))
         .count();
@@ -216,16 +251,16 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     };
     // The differing event in each run, as positions in `a` and `b`.
     let (kind, at_a, at_b) = match unit_kind {
-        DivergenceKind::Extra => (unit_kind, Some(ua[n].start), None),
-        DivergenceKind::Missing => (unit_kind, None, Some(ub[n].start)),
+        DivergenceKind::Extra => (unit_kind, Some(ua[n][0]), None),
+        DivergenceKind::Missing => (unit_kind, None, Some(ub[n][0])),
         DivergenceKind::Changed => {
-            let (ra, rb) = (ua[n].clone(), ub[n].clone());
-            let (left, right) = pair_up(&ka[ra.clone()], &kb[rb.clone()]);
+            let (ra, rb) = (&ua[n], &ub[n]);
+            let pick = |u: &Unit, texts: &[String]| -> Vec<String> {
+                u.iter().map(|&i| texts[i].clone()).collect()
+            };
+            let (left, right) = pair_up(&pick(ra, &ta), &pick(rb, &tb));
             result.aligned += (ra.len() - left.len()) as u64;
-            let (x, y) = (
-                left.first().map(|i| ra.start + i),
-                right.first().map(|j| rb.start + j),
-            );
+            let (x, y) = (left.first().map(|&i| ra[i]), right.first().map(|&j| rb[j]));
             let kind = match (x, y) {
                 (Some(_), Some(_)) => DivergenceKind::Changed,
                 (Some(_), None) => DivergenceKind::Extra,
@@ -237,11 +272,20 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     let event = at_a.map(|i| a[i].clone());
     let counterpart = at_b.map(|j| b[j].clone());
 
-    // Where the difference sits in each run: at its event, or, where the
-    // run has none, just before its next unit (or at its end).
-    let here = |side: &[&Event], units: &[std::ops::Range<usize>], own: Option<usize>| match own {
+    // Where the difference sits in each run: at its event; where the run
+    // has none, after its whole group when the difference is inside one,
+    // else just before its next unit (or at its end).
+    let here = |side: &[&Event], units: &[Unit], own: Option<usize>| match own {
         Some(i) => side[i].seq,
-        None => units.get(n).map_or(u64::MAX, |u| side[u.start].seq),
+        None if unit_kind == DivergenceKind::Changed => units[n]
+            .iter()
+            .map(|&i| side[i].seq)
+            .max()
+            .unwrap_or(u64::MAX),
+        None => units
+            .get(n)
+            .and_then(|u| u.iter().map(|&i| side[i].seq).min())
+            .unwrap_or(u64::MAX),
     };
     let (run_at, base_at) = (here(&a, &ua, at_a), here(&b, &ub, at_b));
     let (before, after) = frames_around(&all_a, run_at);
