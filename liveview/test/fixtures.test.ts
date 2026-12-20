@@ -111,9 +111,9 @@ test("a run's diverge.json is a valid divergence whose events and frames are the
 });
 
 /** The first divergence as spec/diverge.md defines it, walked here so the
- * fixtures say what timeline.diverge would. One assumption, asked of P4:
- * a wall-clock run's clock start leaves out `wall`, or two such runs
- * would always differ at their first event. */
+ * fixtures say what timeline.diverge would. A wall-clock run's clock
+ * start leaves out `wall`, as plumb-diverge does, or two such runs would
+ * always differ at their first event. */
 function firstDivergence(run: Ev[], baseline: Ev[]): { aligned: number; kind?: string; seq?: number } {
   const takesPart = (e: Ev) => e.stream !== "frame" && e.body["periodic"] !== true && !(e.stream === "clock" && e.body["kind"] === "escaped");
   const comparable = (e: Ev): unknown => {
