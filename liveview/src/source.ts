@@ -1,4 +1,4 @@
-// Where the live view reads timelines from. Phase 1 reads the read-only
+// Where the live view reads timelines from. It reads the read-only
 // timeline layout of testdata/timelines over HTTP; see that directory's README.
 import { parseEvents, type DivergeResult, type Run, type TimelineEvent } from "./model.ts";
 

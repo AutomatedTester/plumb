@@ -2,12 +2,11 @@
 // WebdriverIO suite in BiDi mode, written the way an existing suite would be,
 // with no Plumb code in it. Today it drives Chrome through chromedriver, or
 // Firefox through geckodriver (see capabilities.ts for the browser it picks).
-// Integration (W8) points it at Plumb by setting PLUMB_WEBDRIVER_URL, the
-// only change rung 1 asks of a suite, and Plumb records each session as a
-// timeline.
+// Setting PLUMB_WEBDRIVER_URL points it at Plumb, the only change rung 1
+// asks of a suite, and Plumb records each session as a timeline.
 //
-//   PLUMB_WEBDRIVER_URL   http(s)://host:port of a WebDriver endpoint (Plumb's in
-//                         W8); the BiDi WebSocket URL comes from its session reply
+//   PLUMB_WEBDRIVER_URL   http(s)://host:port of a WebDriver endpoint, such as
+//                         Plumb's; the BiDi WebSocket URL comes from its session reply
 //   PLUMB_BROWSER         chrome (the default) or firefox; see capabilities.ts
 //
 // Without a probe there is no idle signal, so these runs rely on WebdriverIO's

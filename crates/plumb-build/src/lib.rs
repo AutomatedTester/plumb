@@ -73,7 +73,7 @@ pub trait BuildAdapter: Send + Sync {
     }
 }
 
-/// The stub every caller uses until W6 lands.
+/// The stub for callers with no build driver.
 #[derive(Debug, Default)]
 pub struct Unimplemented;
 
