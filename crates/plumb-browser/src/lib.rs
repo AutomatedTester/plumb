@@ -4,6 +4,8 @@
 //! BiDi endpoint that lets existing suites connect through Plumb. Until then
 //! [`Unimplemented`] answers every call with a tool error.
 
+pub mod bidi;
+
 use async_trait::async_trait;
 use plumb_protocol::{
     protocol::ProbeMessage,
