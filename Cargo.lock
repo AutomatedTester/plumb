@@ -845,6 +845,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plumb-diverge"
+version = "0.1.0"
+dependencies = [
+ "plumb-protocol",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "plumb-engine"
 version = "0.1.0"
 dependencies = [

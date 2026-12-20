@@ -313,6 +313,54 @@ fn runs_record_outcome_nondeterminism_and_dependency_hash() {
 }
 
 #[test]
+fn runs_record_the_test_and_commit_they_checked() {
+    let (_d, store) = store();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let w = store
+        .create_run(
+            "r1",
+            RunOptions {
+                test: Some("e2e/suite/runs.test.ts".into()),
+                commit: Some(commit.into()),
+                ..stepped()
+            },
+        )
+        .unwrap();
+    w.finish(RunOutcome::Pass).unwrap();
+    let run = store.run_info("r1").unwrap();
+    assert_eq!(run.test.as_deref(), Some("e2e/suite/runs.test.ts"));
+    assert_eq!(run.commit.as_deref(), Some(commit));
+
+    store.create_run("r2", stepped()).unwrap();
+    let run = store.run_info("r2").unwrap();
+    assert_eq!((run.test, run.commit), (None, None));
+}
+
+#[test]
+fn a_commit_must_be_a_full_lowercase_id() {
+    let (_d, store) = store();
+    for bad in [
+        "main",
+        "0123abc",
+        &"A".repeat(40),
+        &"A".repeat(64),
+        &"g".repeat(40),
+        &"0".repeat(41),
+    ] {
+        let options = RunOptions {
+            commit: Some(bad.to_string()),
+            ..stepped()
+        };
+        assert!(is_internal(store.create_run("r1", options)), "{bad}");
+    }
+    let options = RunOptions {
+        commit: Some("f".repeat(64)),
+        ..stepped()
+    };
+    store.create_run("r1", options).unwrap();
+}
+
+#[test]
 fn the_wall_clock_is_declared_nondeterministic() {
     let (_d, store) = store();
     let w = store
