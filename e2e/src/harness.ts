@@ -3,6 +3,9 @@
 //   unset or "sim"   the simulated daemon over testdata/timelines (default)
 //   "mock"           the Rust mock protocol server (needs PLUMB_BIN); its
 //                    canned answers check that every call is well formed
+//   "plumb"          a real daemon, `$PLUMB_BIN up`, started in a scratch
+//                    directory; it drives Chrome over BiDi (needs
+//                    PLUMB_CHROMEDRIVER, like Plumb's own browser tests)
 //   ws://host:port   a running daemon (integration, W8); the live view URL
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
 //
@@ -13,6 +16,8 @@ import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
@@ -22,7 +27,8 @@ import { toolErrorOf } from "./outcome.ts";
 const target = process.env["PLUMB_E2E_DAEMON"] ?? "sim";
 const bin = process.env["PLUMB_BIN"];
 
-const skip = target === "mock" && !bin ? "set PLUMB_BIN to run the suite against the mock server" : false;
+const skip =
+  (target === "mock" || target === "plumb") && !bin ? `set PLUMB_BIN to run the suite against ${target}` : false;
 
 /** A suite test. Skipped when the chosen daemon is unavailable; a tool error
  * marks it TODO with the tool error's detail instead of failing it. */
@@ -39,12 +45,15 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   });
 }
 
-async function startMock(path: string, children: ChildProcess[]): Promise<string> {
-  const child = spawn(path, ["mock-server", "--listen", "127.0.0.1:0"], { stdio: ["ignore", "pipe", "inherit"] });
+/** Starts `plumb <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
+async function startPlumb(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
+  // A real daemon records its sessions; keep them out of the repo's runs.
+  const cwd = command === "up" ? mkdtempSync(join(tmpdir(), "plumb-e2e-")) : undefined;
+  const child = spawn(path, [command, "--listen", "127.0.0.1:0"], { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
-    child.once("exit", (code) => reject(new Error(`mock server exited with ${code} before listening`)));
+    child.once("exit", (code) => reject(new Error(`plumb ${command} exited with ${code} before listening`)));
   });
   const listening = (async () => {
     const lines = createInterface({ input: child.stdout! });
@@ -56,7 +65,7 @@ async function startMock(path: string, children: ChildProcess[]): Promise<string
         return match[1]!;
       }
     }
-    throw new Error("mock server closed its output before listening");
+    throw new Error(`plumb ${command} closed its output before listening`);
   })();
   return Promise.race([listening, exited]);
 }
@@ -81,7 +90,10 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       caller = new SimDaemon();
       return;
     }
-    const url = target === "mock" ? await startMock(bin!, children) : target;
+    const url =
+      target === "mock" ? await startPlumb(bin!, "mock-server", children)
+      : target === "plumb" ? await startPlumb(bin!, "up", children)
+      : target;
     client = await PlumbClient.connect(url);
     caller = client;
     const given = process.env["PLUMB_LIVEVIEW_URL"];

@@ -27,6 +27,7 @@ npm test -w e2e                              # lint, unit tests, suite (simulate
 npm run e2e -w e2e                           # the suite only, simulated
 CHROME_BIN=/path/to/chrome npm run rung1 -w e2e   # rung 1, straight to Chromium (npm test needs Chrome too)
 PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
+PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER)
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own
 ```
@@ -37,6 +38,7 @@ node e2e/src/lint.ts e2e/suite               # the lint on its own
 | --- | --- | --- |
 | `sim` (default) | `src/sim.ts`: renders the live view over `testdata/timelines` and resolves locators against its semantic outline | The live view behaves as the tests say |
 | `mock` | The Rust mock protocol server (needs `PLUMB_BIN`) | Every call the suite makes is well formed; the mock's answers are canned |
+| `plumb` | `$PLUMB_BIN up`, started in a scratch directory (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes |
 | `ws://...` | A running daemon (integration, W8) | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.
