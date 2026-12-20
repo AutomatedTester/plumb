@@ -109,7 +109,11 @@ export interface ProbeReplies {
 /** globalThis.__plumbProbe: shared by every probe in a page. */
 export interface ProbeHook {
   /** By command type. A handler answers with ProbeReplies[type], or a promise of it. */
-  handlers: Partial<Record<ProbeCommand["type"], (command: ProbeCommand) => unknown>>;
+  handlers: {
+    [T in ProbeCommand["type"]]?: (
+      command: Extract<ProbeCommand, { type: T }>,
+    ) => ProbeReplies[T] | Promise<ProbeReplies[T]>;
+  };
   /** Runs the handler for command.type, and throws when there is none. */
   call(command: ProbeCommand): unknown;
   /** The latest tree version, while the tree probe is installed. */

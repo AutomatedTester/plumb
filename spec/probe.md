@@ -32,7 +32,7 @@ Every probe in a page shares one hook object, `globalThis.__plumbProbe`
 globalThis.__plumbProbe = {
   handlers: { /* command type -> (command) => reply */ },
   call(command) { /* dispatches on command.type */ },
-  version: 0, // only while a tree probe is installed
+  version: 1, // only while the tree probe is installed
 };
 ```
 
@@ -41,7 +41,8 @@ globalThis.__plumbProbe = {
 - `version`, when the tree probe is installed, is the version of the
   latest tree it built or diffed to. Other probes, such as the idle probe,
   read it to report `idle` at the right version. Only the tree probe
-  writes it.
+  writes it. Its first tree is version 1; with no tree probe installed,
+  an idle probe reports version 0.
 - `call(command)` takes a `ProbeCommand`, looks up
   `handlers[command.type]` and returns what the handler returns. It throws
   when there is no handler for that type.
@@ -57,6 +58,13 @@ globalThis.__plumbProbe = {
   | `hitTest` | `ProbeHitTest`: a node id, or `null` |
   | `register` | `null` |
 
+  `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
+  `Node`'s `bounds`. `register` declares app work: periodic work is never
+  waited for. The hook has no command that ends work, so non-periodic
+  work registered through it keeps the page busy until the page unloads;
+  the daemon sends `register` only for periodic work. Non-periodic work is
+  declared by the app in the page, where it gets a function that ends it.
+
 - A missing hook, a missing handler, a thrown error or a rejected promise
   is a tool error, never a pass or a fail.
 
@@ -66,12 +74,16 @@ A `busy` message lists why the page is not settled. Most reasons are free
 text for people to read, such as `fetch GET /api/cart`. Two have a fixed
 meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
-- `load`: the probe is fresh and its page has not fired `load`. A fresh
-  probe sends `busy` with `load` at once, even on a page that has already
-  loaded, so the daemon can tell the new page's signals from the old
-  page's.
+- `load`: the probe is fresh and its page has not fired `load`. The first
+  message a fresh probe sends is exactly `{"type": "busy", "reasons":
+  ["load"]}`, even on a page that has already loaded, so the daemon can
+  tell the new page's signals from the old page's. Later `busy` messages
+  may list `load` among other reasons until the load event.
 - `input`: the probe has seen an input that the page has not finished
-  handling. It is sent at once, before the page's own handlers run.
+  handling. Each committing input (`pointerdown`, `keydown`, `wheel`)
+  produces exactly one `busy` whose only reason is `input`, sent at once,
+  before the page's own handlers run. The daemon counts these against the
+  inputs it sent.
 
 ## Changing it
 

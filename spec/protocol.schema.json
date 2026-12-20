@@ -252,7 +252,7 @@
       "const": "plumb.probe"
     },
     "ProbeGlobal": {
-      "description": "The property of globalThis that holds the probe hook: { handlers, call }. See spec/probe.md.",
+      "description": "The property of globalThis that holds the probe hook: { handlers, call, version }, where version is set only while the tree probe is installed. See spec/probe.md.",
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
@@ -271,6 +271,7 @@
         {
           "type": "object",
           "required": ["type", "x", "y"],
+          "description": "x and y are viewport CSS pixels, the space of Node bounds.",
           "properties": { "type": { "const": "hitTest" }, "x": { "type": "number" }, "y": { "type": "number" } },
           "additionalProperties": false
         },
@@ -298,8 +299,7 @@
     },
     "ProbeHitTest": {
       "description": "The probe's reply to a hitTest command: the id of the node at the point, or null when no node is there.",
-      "type": ["string", "null"],
-      "minLength": 1
+      "type": ["string", "null"]
     },
     "SessionNewParams": {
       "type": "object",

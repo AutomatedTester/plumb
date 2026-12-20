@@ -88,16 +88,15 @@ test("the probe types describe schema-valid messages, commands and replies", () 
   for (const h of hits) assert.ok(validate("protocol", "ProbeHitTest", h));
 });
 
-test("a ProbeHook dispatches on the command type", async () => {
+test("ProbeHook types each handler by its command and reply", () => {
+  // A compile-time check: a handler gets its own command type and must
+  // answer with its reply type. The real dispatcher lives in the probes.
   const hook: ProbeHook = {
-    version: 0,
-    handlers: { hitTest: (c) => (c.type === "hitTest" && c.x > 0 ? "n1" : null) },
-    call(command) {
-      const handle = this.handlers[command.type];
-      if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
-      return handle(command);
-    },
+    version: 1,
+    handlers: { hitTest: (c) => (c.x > 0 ? "n1" : null), register: () => null },
+    call: () => null,
   };
-  assert.equal(await hook.call({ type: "hitTest", x: 1, y: 1 }), "n1");
-  assert.throws(() => hook.call({ type: "snapshot" }), /no handler for snapshot/);
+  // @ts-expect-error snapshot must answer with a ProbeSnapshot
+  hook.handlers.snapshot = () => "n1";
+  assert.equal(hook.handlers.hitTest?.({ type: "hitTest", x: 1, y: 1 }), "n1");
 });
