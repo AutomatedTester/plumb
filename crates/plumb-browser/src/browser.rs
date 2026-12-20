@@ -776,11 +776,7 @@ impl BrowserSession for Browser {
     }
 
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
-        let (context, actions) = match self.kind {
-            BrowserKind::Chrome => (self.context.clone(), actions),
-            // Firefox delivers input only to the frame it is sent to.
-            BrowserKind::Firefox => self.input.route(&self.bidi, &self.context, actions).await?,
-        };
+        let (context, actions) = self.input.route(&self.bidi, &self.context, actions).await?;
         self.bidi
             .command(
                 "input.performActions",
