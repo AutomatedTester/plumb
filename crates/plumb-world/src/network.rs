@@ -400,8 +400,13 @@ fn is_browser_favicon(params: &Value) -> bool {
 /// Whether a `network.beforeRequestSent` is a network request that no
 /// intercept held: it reached the real network ungated.
 fn escaped(params: &Value) -> bool {
-    let _ = params;
-    false
+    let url = params["request"]["url"].as_str().unwrap_or_default();
+    let network = ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| {
+            url.len() >= scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme)
+        });
+    network && params["isBlocked"].as_bool() != Some(true)
 }
 
 /// `network.provideResponse` params.
@@ -601,6 +606,15 @@ impl Task {
     }
 
     async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
+        if escaped(params) {
+            let request = &params["request"];
+            lock(&self.state).tool_errors.push(format!(
+                "{} {} reached the network without passing the gate (a browser gap)",
+                request["method"].as_str().unwrap_or_default(),
+                request["url"].as_str().unwrap_or_default(),
+            ));
+            return Ok(());
+        }
         if !self.ours(params) {
             return Ok(());
         }
