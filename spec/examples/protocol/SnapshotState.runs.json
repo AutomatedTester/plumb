@@ -1,7 +1,7 @@
 {
   "cookies": [
     { "name": "sid", "value": "abc123", "domain": "127.0.0.1", "path": "/", "http_only": true, "secure": false, "same_site": "lax" },
-    { "name": "theme", "value": "dark", "domain": ".example.com", "path": "/", "http_only": false, "secure": true, "same_site": "none", "expiry": 1798761600 }
+    { "name": "theme", "value": "dark", "domain": ".example.com", "path": "/", "http_only": false, "secure": true, "same_site": "none", "expires_in": 86400 }
   ],
   "origins": [
     {

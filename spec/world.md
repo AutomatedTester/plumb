@@ -151,9 +151,11 @@ opens: cookies through BiDi storage, then each origin's local storage,
 session storage and IndexedDB through a script run in the test's own tab
 at that origin, on a page Plumb answers itself so no app code runs.
 Session storage belongs to a tab, so writing it in the test's tab makes it
-the app's. `snapshot.restore` answers `not_found` (next: `snapshot.save`)
-for an id nothing has saved. Snapshots hold browser state only; server state comes from
-tapes.
+the app's. A cookie keeps the time it had left when the snapshot was saved
+(`expires_in`, in whole seconds), so a snapshot restored a year later still
+has its cookies, each for the time it had left. `snapshot.restore` answers
+`not_found` (next: `snapshot.save`) for an id nothing has saved. Snapshots
+hold browser state only; server state comes from tapes.
 
 A run that starts from a snapshot records it on the action stream when the
 restore finishes, before the app opens: `SnapshotRestoredBody` in
