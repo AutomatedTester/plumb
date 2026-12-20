@@ -3,7 +3,20 @@
 //! its time, so a slow run says where the time went.
 
 use std::ffi::OsStr;
-use std::time::Duration;
+use std::io;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+/// Runs `cmd` like [`Command::output`], logging its time when
+/// `PLUMB_TIMINGS` is set.
+pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
+    let start = Instant::now();
+    let out = cmd.output();
+    if std::env::var_os("PLUMB_TIMINGS").is_some_and(|v| !v.is_empty()) {
+        eprintln!("{}", line(tool, cmd.get_args(), start.elapsed()));
+    }
+    out
+}
 
 /// The log line for one command: `plumb: <secs>s <tool> <args>`.
 pub(crate) fn line<'a>(
@@ -11,8 +24,12 @@ pub(crate) fn line<'a>(
     args: impl IntoIterator<Item = &'a OsStr>,
     took: Duration,
 ) -> String {
-    let _ = (tool, args, took);
-    String::new()
+    let mut line = format!("plumb: {:>6.1}s {tool}", took.as_secs_f64());
+    for a in args {
+        line.push(' ');
+        line.push_str(&a.to_string_lossy());
+    }
+    line
 }
 
 #[cfg(test)]

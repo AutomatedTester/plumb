@@ -311,8 +311,7 @@ impl Npm {
             options.push("\"");
             cmd.env("NODE_OPTIONS", options);
         }
-        cmd.output()
-            .map_err(|e| internal(format!("cannot run npm: {e}")))
+        crate::timing::output("npm", &mut cmd).map_err(|e| internal(format!("cannot run npm: {e}")))
     }
 }
 
