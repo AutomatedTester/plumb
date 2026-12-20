@@ -82,3 +82,43 @@ fn a_failure_to_store_is_the_tools() {
     };
     assert!(fit(diverged(10_000), 1024, &mut put).is_err());
 }
+
+#[test]
+fn every_kind_of_reply_matches_the_schema() {
+    let (r, b) = (run("r9", RunOutcome::Fail), run("r7", RunOutcome::Pass));
+    let logs = |names: &[&str], run: &str| {
+        let mut log = Log::new(run, 0);
+        log.frame(&hash('f'));
+        for n in names {
+            log.action(n);
+        }
+        log
+    };
+    let mut put = |_: &[u8]| -> ToolResult<String> { Ok(hash('9')) };
+    for (mine, theirs) in [
+        (vec!["a", "b"], vec!["a", "b"]),
+        (vec!["a", "x"], vec!["a", "b"]),
+        (vec!["a"], vec!["a", "b"]),
+        (vec!["a", "b"], vec!["a"]),
+    ] {
+        let (a, z) = (logs(&mine, "r9"), logs(&theirs, "r7"));
+        let result = compare(
+            Side {
+                run: &r,
+                events: &a.events,
+            },
+            Side {
+                run: &b,
+                events: &z.events,
+            },
+        );
+        let result = fit(result, 1 << 20, &mut put).unwrap();
+        let value = serde_json::to_value(&result).unwrap();
+        let errors = plumb_protocol::validate::errors(
+            plumb_protocol::validate::Schema::Protocol,
+            "DivergeResult",
+            &value,
+        );
+        assert!(errors.is_empty(), "{value}: {errors:?}");
+    }
+}
