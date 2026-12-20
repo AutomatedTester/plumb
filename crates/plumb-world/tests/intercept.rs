@@ -208,6 +208,17 @@ async fn serve() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
                     let _ = socket.shutdown().await;
                     return;
                 }
+                if path == "/missing" {
+                    // Chunked and kept alive, as Node's http server sends it.
+                    let reply = "HTTP/1.1 404 Not Found\r\ncache-control: no-store\r\n\
+                                 access-control-allow-origin: *\r\n\
+                                 connection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n\
+                                 a\r\nnot found\n\r\n0\r\n\r\n";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = socket.read(&mut buf).await;
+                    return;
+                }
                 if path == "/gzip" {
                     // "zipped text", gzipped.
                     let gz: &[u8] = &[
@@ -686,6 +697,47 @@ async fn a_redirect_the_page_does_not_follow_is_no_tool_error() {
     assert_eq!(manual["result"]["value"], "opaqueredirect", "{manual}");
     let report = within(gate.stop()).await;
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// A page may look at a response's status and never read its body (a
+/// missing optional file, say); the browser then never reports the response
+/// complete. It is taped from its status and headers, not lost.
+#[tokio::test]
+async fn record_mode_tapes_a_response_whose_body_the_page_never_reads() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    let status = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": format!("fetch({:?}).then(r => r.status)", format!("{origin}/missing")),
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(status["result"]["value"], 404, "{status}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
+    let missing: Vec<_> = report
+        .recorded
+        .iter()
+        .filter(|e| e.request.url.ends_with("/missing"))
+        .map(|e| e.response.status)
+        .collect();
+    assert_eq!(missing, vec![404]);
 }
 
 #[tokio::test]
