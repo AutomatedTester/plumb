@@ -16,7 +16,7 @@
         "run": { "type": "string" },
         "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
         "body": {
-          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, and on the clock stream a ClockBody.",
+          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, and on the clock stream a ClockBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody.",
           "oneOf": [{ "type": "object", "not": { "required": ["blob"] } }, { "$ref": "#/$defs/BlobRef" }]
         }
       },
@@ -29,6 +29,13 @@
         {
           "if": { "required": ["stream"], "properties": { "stream": { "const": "clock" } } },
           "then": { "properties": { "body": { "oneOf": [{ "$ref": "#/$defs/ClockBody" }, { "$ref": "#/$defs/BlobRef" }] } } }
+        },
+        {
+          "if": {
+            "required": ["stream", "body"],
+            "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "snapshot.restored" } } } }
+          },
+          "then": { "properties": { "body": { "$ref": "#/$defs/SnapshotRestoredBody" } } }
         }
       ]
     },
@@ -145,6 +152,20 @@
           "additionalProperties": false
         }
       ]
+    },
+    "SnapshotRestoredBody": {
+      "description": "Plumb's record, on the action stream, that a run's browser state was restored from a snapshot (snapshot.restore), written when the restore finishes and before the app opens, so the run started from it. name and id are the snapshot's (protocol SnapshotInfo), state is the blob holding its SnapshotState and bytes that blob's size. The blob is named state, not blob, because a body with a blob field is a BlobRef.",
+      "type": "object",
+      "required": ["source", "event", "name", "id", "state", "bytes"],
+      "properties": {
+        "source": { "const": "plumb" },
+        "event": { "const": "snapshot.restored" },
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "id": { "$ref": "#/$defs/Hash" },
+        "state": { "$ref": "#/$defs/Hash" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
     },
     "AdvanceReason": {
       "description": "duration: clock.advance by a duration. next_timer: clock.advance to the next due timer.",

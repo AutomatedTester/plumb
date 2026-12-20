@@ -50,6 +50,11 @@ records the run as a timeline under `target/plumb/timelines`. With
 as CI does.
 `plumb test --affected` skips tests whose dependency hash has not changed
 since they last passed, and `plumb query <run>` prints a run's events.
+`plumb diverge <run>` compares a run with its baseline (`--baseline`, or
+the last passing run of the same test at the nearest ancestor commit) and
+prints the first event that differs, in one line. A run records its commit
+only when no tracked file had changed, and the default baseline also needs
+the run to record its test.
 
 `plumb view` serves the live view of those runs (including runs still going)
 at http://127.0.0.1:7778/; build it first with `npm run build -w liveview`.

@@ -26,6 +26,9 @@ after leaving out the fields that differ between any two runs:
 - on every event: `seq`, `t`, `run` and `cause`;
 - on the network stream: `request` (the browser's id), `duration_ms` and
   `from_cache`.
+- on the clock stream, a `start` event's `wall` when its `mode` is `real`:
+  a real clock starts at whatever the time was. A virtual clock's start is
+  pinned, so it is compared in full.
 
 Blob hashes (`response_body`, `request_body`, a `BlobRef`) compare as
 values, so a changed body is a changed event. The first event that does not

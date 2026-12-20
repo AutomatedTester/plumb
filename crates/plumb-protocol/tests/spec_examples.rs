@@ -12,7 +12,7 @@ use plumb_protocol::{
         SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
         TreeDiff, TreeGetResult,
     },
-    timeline::{ClockBody, Event, NetworkBody, Run},
+    timeline::{ClockBody, Event, NetworkBody, Run, SnapshotRestoredBody},
     world::{Tape, World},
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -89,6 +89,7 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "Run" => roundtrip_as::<Run>(value),
         "NetworkBody" => roundtrip_as::<NetworkBody>(value),
         "ClockBody" => roundtrip_as::<ClockBody>(value),
+        "SnapshotRestoredBody" => roundtrip_as::<SnapshotRestoredBody>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
