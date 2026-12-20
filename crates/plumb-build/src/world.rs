@@ -375,6 +375,35 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_module_outside_the_repo_is_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        write(t.path(), "outside.ts", "export {};\n");
+        fs::create_dir_all(&root).unwrap();
+        let abs = t.path().join("outside.ts");
+        for setup in ["../outside.ts".to_string(), abs.display().to_string()] {
+            let w = world(&format!("[world.snapshots.out]\nsetup = {setup:?}"));
+            let err = targets(&root, &w, &known(&[])).unwrap_err();
+            assert!(
+                matches!(&err, ToolError::Internal(m) if m.contains("out") && m.contains("outside")),
+                "{setup}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn imports_that_leave_the_repo_are_not_hashed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        write(t.path(), "elsewhere.ts", "export {};\n");
+        write(&root, "s/a.ts", "import '../../elsewhere';\n");
+        let w = world("[world.snapshots.s]\nsetup = \"s/a.ts\"");
+        let found = targets(&root, &w, &known(&[])).unwrap();
+        let snap = found.iter().find(|t| t.id == "world:snapshot:s").unwrap();
+        assert_eq!(rel(&root, snap), ["s/a.ts"]);
+    }
+
+    #[test]
     fn an_import_cycle_between_setup_modules_ends() {
         let t = tempfile::tempdir().unwrap();
         write(t.path(), "s/a.ts", "import './b';\n");

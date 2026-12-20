@@ -1270,6 +1270,30 @@ mod tests {
     }
 
     #[test]
+    fn a_world_node_in_a_cycle_does_not_reach_the_adapter() {
+        // A setup module that imports the package whose tests use it puts
+        // the snapshot and the package in one cycle.
+        let repo = world_repo();
+        let root = repo.dir.path();
+        let mut fake = repo.fake.clone();
+        for t in &mut fake.targets {
+            if t.id == "fake:app" {
+                t.id = "npm:app".into();
+            }
+        }
+        fs::write(root.join("snap/base.ts"), "import 'app';\n").unwrap();
+        let toml = fs::read_to_string(root.join("plumb.toml")).unwrap();
+        fs::write(root.join("plumb.toml"), toml.replace("fake:app", "npm:app")).unwrap();
+        let d = Driver::new(root).with_adapter(fake.clone());
+        let r = d.test(&all()).unwrap();
+        assert!(
+            r.items.iter().all(|i| i.outcome != ItemOutcome::ToolError),
+            "{r:?}"
+        );
+        assert!(fake.calls().iter().all(|c| !c.contains("world:")));
+    }
+
+    #[test]
     fn world_nodes_are_never_built_or_tested() {
         let repo = world_repo();
         let d = repo.driver();
