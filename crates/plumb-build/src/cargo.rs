@@ -135,6 +135,41 @@ impl BuildAdapter for Cargo {
             }
         }
     }
+
+    /// `cargo fmt --check`, clippy with warnings denied, and doctests,
+    /// which nextest does not run, over the whole workspace.
+    fn check(&self) -> ToolResult<Vec<RunItem>> {
+        let checks: [(&str, &[&str]); 3] = [
+            ("check: cargo fmt", &["fmt", "--all", "--check"]),
+            (
+                "check: cargo clippy",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
+                "check: cargo doctest",
+                &["test", "--workspace", "--all-features", "--doc"],
+            ),
+        ];
+        checks
+            .into_iter()
+            .map(|(name, args)| {
+                let out = self.run(&args.iter().map(OsString::from).collect::<Vec<_>>())?;
+                Ok(if out.status.success() {
+                    item(name, ItemOutcome::Pass, None)
+                } else {
+                    item(name, ItemOutcome::Fail, Some(check_failure(&out)))
+                })
+            })
+            .collect()
+    }
 }
 
 /// Targets from `cargo metadata --format-version 1 --no-deps` output. An
@@ -377,6 +412,21 @@ fn first_error(stderr: &[u8]) -> String {
         .unwrap_or("cargo failed")
         .trim()
         .to_string()
+}
+
+/// Why a check failed: the first line naming a file or an error in its
+/// output (rustfmt's `Diff in <file>`, a failed doctest's `<file> - <item>`),
+/// else the first error on stderr.
+fn check_failure(out: &Output) -> String {
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Diff in ") || l.starts_with("error") || l.ends_with("FAILED"));
+    match line {
+        Some(l) => l.to_string(),
+        None => first_error(&out.stderr),
+    }
 }
 
 /// Removes ANSI escape sequences (`ESC [ ... letter`).

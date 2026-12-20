@@ -201,6 +201,15 @@ impl Driver {
             }
         }
         self.save(&results)?;
+        // Testing everything also runs every static check.
+        if params.selection == Selection::All && params.filter.is_none() {
+            for adapter in &self.adapters {
+                match adapter.check() {
+                    Ok(found) => items.extend(found),
+                    Err(e) => items.push(tool_error(&format!("check: {}", adapter.name()), &e)),
+                }
+            }
+        }
         Ok(Report::from_items(items))
     }
 

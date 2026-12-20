@@ -171,6 +171,31 @@ impl BuildAdapter for Npm {
         }
         Ok(items)
     }
+
+    /// Each package's `typecheck` script, where it has one.
+    fn check(&self) -> ToolResult<Vec<RunItem>> {
+        let mut items = Vec::new();
+        for p in self.packages()? {
+            if !p.manifest.scripts.contains_key("typecheck") {
+                continue;
+            }
+            let name = format!("check: npm typecheck {}", p.name);
+            let out = self.npm(&["run", "typecheck"], &p, None)?;
+            items.push(if out.status.success() {
+                item(&name, ItemOutcome::Pass, None)
+            } else {
+                // tsc writes its errors to stdout.
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let why = stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| l.contains("error"))
+                    .map_or_else(|| failure(&out), str::to_string);
+                item(&name, ItemOutcome::Fail, Some(why))
+            });
+        }
+        Ok(items)
+    }
 }
 
 const PREFIX: &str = "npm:";
