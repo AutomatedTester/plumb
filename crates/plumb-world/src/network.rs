@@ -74,8 +74,11 @@ const STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// are still waiting for their response. The browser can tell the page a
 /// response is done before it sends `network.responseCompleted`; a
 /// request still open after this quiet spell (a stream, a long poll) is
-/// reported incomplete.
+/// reported incomplete. Such requests are waited for no longer than
+/// [`RESPONSE_GRACE`] in all, even on a page whose other traffic never
+/// goes quiet.
 const RESPONSE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+const RESPONSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Anything that owns a BiDi connection the interceptor can use.
 pub trait HasBidi: Send + Sync + 'static {
@@ -306,9 +309,7 @@ impl Interceptor {
         let mut tool_errors = Vec::new();
         let owner = self.owner.clone();
         let bidi = owner.bidi();
-        if self.task.as_ref().is_some_and(|t| !t.is_finished()) {
-            self.wait_for_stragglers().await;
-        }
+        self.wait_for_stragglers().await;
         // Barrier: every event sent before this reply is already queued,
         // and the task handles queued events before it ends.
         if let Some(intercept) = self.intercept.take() {
@@ -348,11 +349,18 @@ impl Interceptor {
     /// Waits, up to [`STRAGGLER_GRACE`] in all, until no redirect is
     /// waiting for its next hop and no request is waiting for its
     /// response. A request waiting for its response is waited for only
-    /// until [`RESPONSE_QUIET`] passes with no network event: it may never
-    /// end (a stream, a long poll), and is then reported incomplete.
+    /// until [`RESPONSE_QUIET`] passes with no network event, and for no
+    /// more than [`RESPONSE_GRACE`]: it may never end (a stream, a long
+    /// poll), and is then reported incomplete. Nothing is waited for once
+    /// the event task has ended.
     async fn wait_for_stragglers(&self) {
-        let deadline = tokio::time::Instant::now() + STRAGGLER_GRACE;
+        let start = tokio::time::Instant::now();
+        let deadline = start + STRAGGLER_GRACE;
+        let responses_deadline = start + RESPONSE_GRACE;
         loop {
+            if self.task.as_ref().map_or(true, |t| t.is_finished()) {
+                return;
+            }
             let progress = self.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
@@ -361,7 +369,7 @@ impl Interceptor {
                 if !state.next_hops.is_empty() {
                     deadline
                 } else if !state.waiting.is_empty() {
-                    deadline.min(tokio::time::Instant::now() + RESPONSE_QUIET)
+                    responses_deadline.min(tokio::time::Instant::now() + RESPONSE_QUIET)
                 } else {
                     return;
                 }
