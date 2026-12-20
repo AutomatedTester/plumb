@@ -2,9 +2,15 @@
 //! do the work. Integration (W8) grows it one method at a time; every method
 //! it does not override still answers `not_implemented`.
 //!
-//! Today: `build.run` and `test.run` through the build driver, and
-//! `timeline.query` from the timeline store. Every build and test run is
-//! recorded, one `log` event per item, so a run's evidence outlives it.
+//! Today: `build.run` and `test.run` through the build driver,
+//! `timeline.query` from the timeline store, and browser sessions
+//! (`app.open`, `act.perform`, `tree.get`, `assert.state`,
+//! `assert.history`) in real Chrome over WebDriver BiDi. Every run is
+//! recorded, so a run's evidence outlives it.
+
+mod browser;
+
+pub use browser::{idle_preload_script, IDLE_PROBE};
 
 use std::{
     path::{Path, PathBuf},
@@ -14,11 +20,12 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
-use plumb_daemon::engine::{Engine, EngineResult};
+use plumb_daemon::engine::{Engine, EngineResult, Session};
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, Error, ErrorKind, Method, NextCall, Outcome, RunItem, TestRunParams,
-        TimelineQueryParams,
+        ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
+        AssertResult, AssertStateParams, BuildRunParams, Error, ErrorKind, Method, NextCall, Node,
+        Outcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -32,28 +39,35 @@ pub struct Wired {
     /// runs take turns on it.
     driver: Arc<Mutex<Driver>>,
     store: Store,
+    browsers: browser::Browsers,
 }
 
 impl Wired {
     /// An engine for the repository at `root`: adapters for whatever it
-    /// contains, and timelines under `target/plumb/timelines`.
+    /// contains, timelines under `target/plumb/timelines`, and browsers as
+    /// `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` say.
     pub fn for_repo(root: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = root.into();
         let timelines = root.join("target").join("plumb").join("timelines");
-        Wired::new(Driver::for_repo(root), timelines)
+        Ok(Wired::new(Driver::for_repo(root), timelines)?
+            .with_browser(plumb_browser::chromium::LaunchOptions::from_env()))
     }
 
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         Ok(Wired {
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
+            browsers: browser::Browsers::new(None),
         })
     }
 
     /// Opens browser sessions with `options`; `None` makes every session a
     /// tool error that says how to configure one.
-    pub fn with_browser(self, _options: Option<plumb_browser::chromium::LaunchOptions>) -> Wired {
-        self
+    pub fn with_browser(self, options: Option<plumb_browser::chromium::LaunchOptions>) -> Wired {
+        Wired {
+            browsers: browser::Browsers::new(options),
+            ..self
+        }
     }
 
     /// Where timelines are kept.
@@ -143,6 +157,52 @@ impl Wired {
 
 #[async_trait]
 impl Engine for Wired {
+    async fn session_started(&self, session: &Session) -> EngineResult<()> {
+        self.browsers.start(&self.store, session).await
+    }
+
+    async fn session_ended(&self, session: &Session) -> EngineResult<()> {
+        self.browsers.end(session).await
+    }
+
+    async fn app_open(
+        &self,
+        session: &Session,
+        params: AppOpenParams,
+    ) -> EngineResult<AppOpenResult> {
+        self.browsers.open(session, params).await
+    }
+
+    async fn act(
+        &self,
+        session: &Session,
+        params: ActPerformParams,
+    ) -> EngineResult<ActPerformResult> {
+        self.browsers.act(session, params).await
+    }
+
+    async fn tree(&self, session: &Session) -> EngineResult<(u64, Node)> {
+        self.browsers.tree(session).await
+    }
+
+    async fn assert_state(
+        &self,
+        session: &Session,
+        params: AssertStateParams,
+    ) -> EngineResult<AssertResult> {
+        self.browsers.assert_state(session, params).await
+    }
+
+    async fn assert_history(
+        &self,
+        session: &Session,
+        params: AssertHistoryParams,
+    ) -> EngineResult<AssertResult> {
+        self.browsers
+            .assert_history(&self.store, session, params)
+            .await
+    }
+
     async fn events(&self, params: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
         if self.store.run_info(&params.run).is_err() {
             return Err(
@@ -174,7 +234,7 @@ impl Engine for Wired {
 }
 
 /// The current UTC time as RFC 3339, to the second.
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
