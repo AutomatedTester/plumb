@@ -12,12 +12,8 @@ use std::{path::PathBuf, process::Stdio};
 
 use plumb_protocol::timeline::Stream;
 use serde_json::{json, Value};
-use support::{endpoint, serve, within};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    process::Command,
-};
+use support::{endpoint, http, http_with, serve, within};
+use tokio::process::Command;
 
 fn wdio_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/wdio");
@@ -31,48 +27,6 @@ fn wdio_dir() -> Option<PathBuf> {
     );
     eprintln!("skipped: WebdriverIO is not installed in {}", dir.display());
     None
-}
-
-/// One plain HTTP/1.1 request, as any WebDriver client would send it.
-async fn http(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (u16, Value) {
-    http_with(addr, method, path, body, &[]).await
-}
-
-/// Like [`http`], with extra headers; a `host` header replaces the default.
-async fn http_with(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (u16, Value) {
-    let mut tcp = TcpStream::connect(addr).await.unwrap();
-    let body = body.map(|b| b.to_string()).unwrap_or_default();
-    let host = headers
-        .iter()
-        .find(|(name, _)| *name == "host")
-        .map_or_else(|| addr.to_string(), |(_, value)| (*value).to_owned());
-    let extra: String = headers
-        .iter()
-        .filter(|(name, _)| *name != "host")
-        .map(|(name, value)| format!("{name}: {value}\r\n"))
-        .collect();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nhost: {host}\r\n{extra}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    tcp.write_all(request.as_bytes()).await.unwrap();
-    let mut response = Vec::new();
-    tcp.read_to_end(&mut response).await.unwrap();
-    let response = String::from_utf8(response).unwrap();
-    let status = response[9..12].parse().unwrap();
-    let body = response.split_once("\r\n\r\n").unwrap().1;
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
 #[tokio::test]
