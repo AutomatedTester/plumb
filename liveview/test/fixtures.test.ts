@@ -28,6 +28,7 @@ const validRun = def("timeline", "Run");
 const validEvent = def("timeline", "Event");
 const validNode = def("protocol", "Node");
 const validDiff = def("protocol", "TreeDiff");
+const validDivergence = def("protocol", "DivergeResult");
 
 interface Index {
   runs: string[];
@@ -77,6 +78,29 @@ for (const id of index.runs) {
     });
   });
 }
+
+test("a run's diverge.json is a valid divergence whose events and frames are the runs' own", () => {
+  const found = index.runs.filter((id) => existsSync(join(timelines, id, "diverge.json")));
+  assert.ok(found.length >= 1, "at least one run records its first divergence");
+  const eventOf = (run: string, seq: number): unknown => JSON.parse(readFileSync(join(timelines, run, "events.jsonl"), "utf8").split("\n")[seq]!);
+  for (const id of found) {
+    const result = read(join(timelines, id, "diverge.json")) as {
+      run: string;
+      baseline: string;
+      first?: { event?: { seq: number }; counterpart?: { seq: number }; frames: Record<string, { run: string; seq: number; blob: string }> };
+    };
+    assert.ok(validDivergence(result), `${id}: ${JSON.stringify(validDivergence.errors)}`);
+    assert.equal(result.run, id);
+    assert.ok(index.runs.includes(result.baseline), `${id}: its baseline ${result.baseline} is a fixture run`);
+    const first = result.first;
+    if (!first) continue;
+    if (first.event) assert.deepEqual(first.event, eventOf(id, first.event.seq));
+    if (first.counterpart) assert.deepEqual(first.counterpart, eventOf(result.baseline, first.counterpart.seq));
+    for (const frame of Object.values(first.frames)) {
+      assert.deepEqual((eventOf(frame.run, frame.seq) as { body: { blob: string } }).body.blob, frame.blob);
+    }
+  }
+});
 
 test("every blob is stored under its own SHA-256", () => {
   for (const name of readdirSync(join(timelines, "blobs"))) {

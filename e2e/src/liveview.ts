@@ -32,6 +32,12 @@ export class LiveView {
   }
   frame(seq: number, recordedAt: number): Element { return this.detail(seq).img(`Frame from event ${recordedAt}`); }
 
+  /** The first divergence of the open run from its baseline. */
+  divergence(baseline: string): Element { return this.session.app.region(`First divergence from ${baseline}`); }
+  divergenceNote(baseline: string, text: string): Element { return this.divergence(baseline).role("note", text); }
+  showDivergentEvent(baseline: string, seq: number): Element { return this.divergence(baseline).button(`Show event ${seq}`); }
+  divergenceFrame(baseline: string, name: string): Element { return this.divergence(baseline).img(name); }
+
   network(): Element { return this.session.app.table("Network log"); }
   exchange(seq: number, method: string, url: string, status: number, ms: number): Element {
     return this.network().row(`Event ${seq} ${method} ${url} ${status} ${ms} ms`);

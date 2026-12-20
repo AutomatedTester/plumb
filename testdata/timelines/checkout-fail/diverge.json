@@ -1,0 +1,64 @@
+{
+  "run": "checkout-fail",
+  "baseline": "checkout-pass",
+  "outcome": "diverged",
+  "aligned": 12,
+  "same_inputs": false,
+  "first": {
+    "kind": "changed",
+    "line": "event 12 (network): POST /api/pay answered 502; the baseline checkout-pass answered 200 at event 12",
+    "event": {
+      "seq": 12,
+      "t": 875000000,
+      "stream": "network",
+      "run": "checkout-fail",
+      "cause": "a4",
+      "body": {
+        "phase": "response",
+        "request": "12",
+        "method": "POST",
+        "url": "/api/pay",
+        "status": 502,
+        "duration_ms": 31
+      }
+    },
+    "counterpart": {
+      "seq": 12,
+      "t": 875000000,
+      "stream": "network",
+      "run": "checkout-pass",
+      "cause": "a4",
+      "body": {
+        "phase": "response",
+        "request": "12",
+        "method": "POST",
+        "url": "/api/pay",
+        "status": 200,
+        "duration_ms": 27
+      }
+    },
+    "frames": {
+      "before": {
+        "run": "checkout-fail",
+        "seq": 8,
+        "blob": "sha256:f953121984effa3e13a474d3936a3f4c907ab6acbb44d3aa0a9a8e06aafafa29"
+      },
+      "after": {
+        "run": "checkout-fail",
+        "seq": 15,
+        "blob": "sha256:7a6232323c9a95bdb8946ae35137459ace01ea6c91a8a2bbe162ba01f1c064ac"
+      },
+      "baseline_before": {
+        "run": "checkout-pass",
+        "seq": 8,
+        "blob": "sha256:f953121984effa3e13a474d3936a3f4c907ab6acbb44d3aa0a9a8e06aafafa29"
+      },
+      "baseline_after": {
+        "run": "checkout-pass",
+        "seq": 15,
+        "blob": "sha256:4782d1ca35879921c71d042a6c5ff4697ace5535a6bfe8d0587c26547d3236b5"
+      }
+    }
+  },
+  "bytes": 1649
+}

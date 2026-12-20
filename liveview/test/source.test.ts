@@ -48,3 +48,18 @@ test("blobUrl points at the content-addressed store", () => {
   );
   assert.throws(() => source.blobUrl("md5:abc"), /not a sha256/);
 });
+
+test("divergence() reads a run's first divergence from its baseline", async () => {
+  const result = await source.divergence("checkout-fail");
+  assert.equal(result?.baseline, "checkout-pass");
+  assert.equal(result?.first?.event?.seq, 12);
+});
+
+test("divergence() is undefined for a run with no divergence recorded", async () => {
+  assert.equal(await source.divergence("checkout-pass"), undefined);
+});
+
+test("divergence() rejects on any other failure", async () => {
+  const broken = new HttpSource("http://host/timelines/", async () => new Response("boom", { status: 500, statusText: "Internal Server Error" }));
+  await assert.rejects(broken.divergence("checkout-fail"), /500/);
+});
