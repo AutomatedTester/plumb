@@ -911,6 +911,103 @@ mod tests {
         assert_eq!(body["name"], "Pay");
     }
 
+    /// A row in an Events table on the left, and a detail pane on the
+    /// right under the viewport's centre that takes any wheel turned over
+    /// it (a nested scroller), as in the Live view.
+    fn events_page(row_y: f64) -> Node {
+        let mut row = node("e12", "button", "Event 12", (20.0, row_y, 200.0, 20.0));
+        let mut table = node("t1", "table", "Events", (0.0, 50.0, 300.0, 550.0));
+        table.children = vec![row];
+        let detail = node("d1", "region", "Detail", (300.0, 0.0, 500.0, 600.0));
+        page(vec![table, detail])
+    }
+
+    /// Where the last wheel turned.
+    fn wheel_at(s: &crate::fake::PageState) -> (f64, f64) {
+        let a = &s.inputs.last().unwrap()[0]["actions"][0];
+        (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap())
+    }
+
+    /// The page scrolls only when the wheel turns outside the detail pane.
+    fn scrolls_unless_over_detail(s: &mut crate::fake::PageState) {
+        let (x, _) = wheel_at(s);
+        if x < 300.0 {
+            s.rerender(events_page(300.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wheel_turns_over_the_container_that_holds_the_target() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        p.on_input(scrolls_unless_over_detail);
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
+        let (x, y) = p.state.lock().unwrap().inputs[0][0]["actions"][0]
+            .as_object()
+            .map(|a| (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap()))
+            .unwrap();
+        assert!(
+            (0.0..300.0).contains(&x) && (50.0..600.0).contains(&y),
+            "the wheel turned at {x},{y}, outside the table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wheel_that_moves_nothing_is_turned_again_elsewhere_before_giving_up() {
+        // The table's own point is covered by something that takes the
+        // wheel; the viewport's centre is not.
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        p.skip_input(); // over the table: nothing moves
+        p.on_input(|s| {
+            if wheel_at(s) == (400.0, 300.0) {
+                s.rerender(events_page(300.0));
+            }
+        });
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
+        assert_eq!(
+            kinds(&p),
+            [
+                "scroll",
+                "scroll",
+                "pointerMove",
+                "pointerDown",
+                "pointerUp"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_scroll_takes_as_many_wheel_turns_as_it_needs() {
+        // Each turn moves the page 200px, and the row starts 1400px down:
+        // more turns than the attempts allowed for a tree that will not
+        // hold still.
+        let p = FakePage::new(events_page(1700.0));
+        let t = FakeTimeline::default();
+        for y in [1500.0, 1300.0, 1100.0, 900.0, 700.0, 500.0, 300.0] {
+            p.on_input(move |s| s.rerender(events_page(y)));
+        }
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
+    }
+
     #[tokio::test]
     async fn a_node_the_wheel_cannot_bring_into_view_says_so() {
         let mut low = pay();
