@@ -638,7 +638,7 @@
       "additionalProperties": false
     },
     "SnapshotCookie": {
-      "description": "A cookie, as BiDi's network.Cookie gives it. expiry is seconds since the epoch; absent for a session cookie.",
+      "description": "A cookie, as BiDi's network.Cookie gives it, except for its expiry. expires_in is the seconds from when the snapshot was saved until the cookie expires, so a snapshot restored later still has the cookie for that long; absent for a session cookie.",
       "type": "object",
       "required": ["name", "value", "domain", "path", "http_only", "secure", "same_site"],
       "properties": {
@@ -649,8 +649,8 @@
         "http_only": { "type": "boolean" },
         "secure": { "type": "boolean" },
         "same_site": { "enum": ["strict", "lax", "none", "default"] },
-          "encoding": { "description": "How value is written: UTF-8 text when absent, or base64 bytes.", "enum": ["utf8", "base64"] },
-        "expiry": { "type": "integer", "minimum": 0 }
+        "encoding": { "description": "How value is written: UTF-8 text when absent, or base64 bytes.", "enum": ["utf8", "base64"] },
+        "expires_in": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
