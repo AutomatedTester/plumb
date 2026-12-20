@@ -3,11 +3,17 @@
 //! store's root, named by the hex of its id, so a snapshot outlives the
 //! engine that saved it.
 //!
-//! A blob is kept while some run names it (a restore's `snapshot.restored`
-//! record does), and pruning may remove it once none does. A snapshot whose
-//! blob is gone is not found, so the client saves it again.
+//! Pruning removes blobs no run names, once they are old; [`keep`] makes
+//! every saved snapshot's blob new again first, so a snapshot stays until
+//! it is saved over. A snapshot whose blob is gone anyway is not found, so
+//! the client saves it again.
 
-use std::path::PathBuf;
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
 
 use plumb_daemon::engine::EngineResult;
 use plumb_protocol::{
@@ -39,11 +45,25 @@ pub(crate) fn put(store: &Store, info: &SnapshotInfo) -> EngineResult<()> {
         |e: std::io::Error| ToolError::Internal(format!("cannot save snapshot {}: {e}", info.id));
     std::fs::create_dir_all(dir).map_err(failed)?;
     let json = serde_json::to_vec(info).expect("a snapshot info is JSON");
-    // Written beside it, then renamed: a reader sees the old record or the
-    // new one, never half of one.
-    let partial = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&partial, json).map_err(failed)?;
-    std::fs::rename(&partial, &path).map_err(failed)?;
+    // Written beside it under a name no other save uses, synced, then
+    // renamed: a reader sees the old record or the new one, never half of
+    // one, and saves of the same id at once each succeed.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let partial = path.with_extension(format!(
+        "json.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = std::fs::File::create(&partial)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        std::fs::rename(&partial, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written.map_err(failed)?;
     Ok(())
 }
 
@@ -77,6 +97,35 @@ pub(crate) fn get(store: &Store, id: &str) -> EngineResult<(SnapshotInfo, Vec<u8
     }
     let state = store.blobs().get(&blob)?;
     Ok((info, state))
+}
+
+/// Marks every saved snapshot's blob as written now, so pruning, which
+/// removes only old blobs no run names, keeps them. Best effort: a record
+/// or blob that cannot be read or touched is left for pruning.
+pub(crate) fn keep(store: &Store) {
+    let Ok(entries) = std::fs::read_dir(store.root().join("snapshots")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension() != Some("json".as_ref()) {
+            continue;
+        }
+        let Some(info) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SnapshotInfo>(&bytes).ok())
+        else {
+            continue;
+        };
+        let hash = Hash(info.blob);
+        let Ok(hex) = hash.hex() else {
+            continue;
+        };
+        let blob = store.blobs().root().join("sha256").join(hex);
+        if let Ok(file) = std::fs::File::options().write(true).open(&blob) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
 }
 
 #[cfg(test)]

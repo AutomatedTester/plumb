@@ -116,6 +116,7 @@ impl Wired {
             .map(|r| r.id.as_str())
             .collect();
         let removed = self.store.remove_runs(&gone, cutoff)?;
+        snapshots::keep(&self.store);
         let gc = self.store.collect_blobs(cutoff)?;
         Ok((removed, gc))
     }

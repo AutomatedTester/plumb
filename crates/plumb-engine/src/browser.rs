@@ -146,6 +146,9 @@ struct Live {
     /// Whether `app.open` has been called: a snapshot is restored only
     /// before it.
     opened: std::sync::atomic::AtomicBool,
+    /// The idle preload's id: a restore takes it out while the restore's
+    /// own pages load, so their loads cannot settle the app's.
+    idle_preload: tokio::sync::Mutex<String>,
     /// The session's virtual clock; `None` when time is real.
     clock: Option<LiveClock>,
 }
@@ -318,7 +321,7 @@ impl Browsers {
         let probes = async {
             record::subscribe(tab.bidi(), tab.context()).await?;
             let tree = WebTree::install(tab.clone()).await?;
-            tab.add_preload_script(&idle_preload_script()).await?;
+            let idle = tab.add_preload_script(&idle_preload_script()).await?;
             let clock = match (clock, &self.clock) {
                 (Some(clock), SessionClock::Virtual(config)) => {
                     let id = tab
@@ -345,9 +348,9 @@ impl Browsers {
                 }
                 _ => None,
             };
-            ToolResult::Ok((tree, clock))
+            ToolResult::Ok((tree, idle, clock))
         };
-        let (tree, clock) = match probes.await {
+        let (tree, idle, clock) = match probes.await {
             Ok(probes) => probes,
             Err(e) => {
                 let _ = recorder.stop().await;
@@ -364,6 +367,7 @@ impl Browsers {
             recorder,
             worst: AtomicU8::new(PASS),
             opened: std::sync::atomic::AtomicBool::new(false),
+            idle_preload: tokio::sync::Mutex::new(idle),
             started,
             clock,
         });
@@ -554,18 +558,31 @@ impl Browsers {
                 "snapshot.restore comes before app.open: this session has opened the app",
             ));
         }
-        let (info, bytes) = crate::snapshots::get(store, &params.id)?;
+        let (info, bytes) = match crate::snapshots::get(store, &params.id) {
+            Ok(found) => found,
+            // An unsaved snapshot says nothing about the app; one Plumb
+            // cannot read is the tool's.
+            Err(e) => {
+                if e.data.kind != ErrorKind::NotFound {
+                    live.note::<()>(&Err(e.clone()), |_| Outcome::Pass);
+                }
+                return Err(e);
+            }
+        };
         let result = async {
             let state: SnapshotState = serde_json::from_slice(&bytes).map_err(|e| {
                 ToolError::Internal(format!("snapshot {} is not a snapshot state: {e}", info.id))
             })?;
             live.writer.quiet.store(true, Ordering::SeqCst);
-            let restored = plumb_world::snapshot::restore(
-                live.tab.bidi(),
-                live.tab.user_context(),
-                live.tab.context(),
-                &state,
-            )
+            let restored = without_probes(&live, async {
+                plumb_world::snapshot::restore(
+                    live.tab.bidi(),
+                    live.tab.user_context(),
+                    live.tab.context(),
+                    &state,
+                )
+                .await
+            })
             .await;
             // Every event the restore caused is in before the run hears
             // again: the recorder handles this after them.
@@ -658,6 +675,45 @@ impl Browsers {
         live.note(&result, |_| Outcome::Pass);
         result
     }
+}
+
+/// Runs `work` with the idle and clock probes out of new documents, then
+/// puts them back (the clock's at where the clock is), so the pages `work`
+/// loads send nothing a later settle could take for the app's. The tree
+/// probe stays: it only reports versions, which settling ignores.
+async fn without_probes<T>(
+    live: &Live,
+    work: impl std::future::Future<Output = ToolResult<T>>,
+) -> ToolResult<T> {
+    let tab = live.tab.as_ref();
+    let mut idle = live.idle_preload.lock().await;
+    let mut clock = match &live.clock {
+        Some(c) => Some((c, c.preload.lock().await)),
+        None => None,
+    };
+    tab.remove_preload_script(&idle).await?;
+    let clock_out = match &clock {
+        Some((_, id)) => tab.remove_preload_script(id).await,
+        None => Ok(()),
+    };
+    let result = match &clock_out {
+        Ok(()) => work.await,
+        Err(e) => Err(e.clone()),
+    };
+    // Put back whatever was taken out, whatever happened.
+    let back = async {
+        *idle = tab.add_preload_script(&idle_preload_script()).await?;
+        if let (Some((c, id)), Ok(())) = (&mut clock, &clock_out) {
+            **id = tab
+                .add_preload_script(&clock_preload_script(&c.clock.probe_config()))
+                .await?;
+        }
+        ToolResult::Ok(())
+    }
+    .await;
+    let value = result?;
+    back?;
+    Ok(value)
 }
 
 /// Registers `source` in place of the preload script `id` names, and
