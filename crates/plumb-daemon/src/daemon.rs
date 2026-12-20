@@ -221,3 +221,36 @@ fn to_value<T: Serialize>(result: T) -> EngineResult<Value> {
     serde_json::to_value(result)
         .map_err(|e| Error::new(ErrorKind::ToolError, format!("cannot encode result: {e}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Unwired;
+
+    #[tokio::test]
+    async fn a_call_that_looked_up_its_session_before_it_ended_is_not_found() {
+        let daemon = Daemon::new(Unwired);
+        let created = daemon.session_new().await.unwrap();
+        let id = created["session"].as_str().unwrap().to_string();
+        // The call found its entry, then lost the race to session.end.
+        let stale = daemon.entry(&id).unwrap();
+        daemon
+            .session_end(SessionRef {
+                session: id.clone(),
+            })
+            .await
+            .unwrap();
+        let e = daemon
+            .call_on(stale, Method::TreeGet, json!({"session": id}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn params_the_types_cannot_read_are_a_tool_error() {
+        // The schema already accepted them, so the types and schema disagree.
+        let e = decode::<SessionRef>(json!({})).unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::ToolError);
+    }
+}

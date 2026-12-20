@@ -78,7 +78,8 @@ impl Engine for Shared {
             ));
         }
         let from = q.from_seq.unwrap_or(0);
-        Ok((from..5)
+        let to = q.to_seq.unwrap_or(4).min(4);
+        Ok((from..=to)
             .map(|seq| Event {
                 seq,
                 t: seq,
@@ -125,13 +126,15 @@ fn run(args: &[&str]) -> (i32, String, String) {
 
 #[tokio::test]
 async fn up_reports_its_address_and_answers_the_protocol() {
-    let mut child = plumb()
-        .args(["up", "--listen", "127.0.0.1:0"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        plumb()
+            .args(["up", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
+    BufReader::new(child.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
     let url = line
@@ -151,9 +154,18 @@ async fn up_reports_its_address_and_answers_the_protocol() {
             break serde_json::from_str::<Value>(&t).unwrap();
         }
     };
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(child);
     assert!(reply["result"]["session"].is_string(), "{reply}");
+}
+
+/// Stops a child process even when the test fails first.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 // ---------------------------------------------------------------- test
@@ -285,7 +297,40 @@ fn ci_does_not_test_a_broken_build() {
     assert_eq!(fake.calls.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn ci_does_not_test_when_the_build_could_not_tell() {
+    let fake = Arc::new(Fake {
+        build_items: vec![item(
+            "cargo:plumb",
+            ItemOutcome::ToolError,
+            Some("cargo crashed"),
+        )],
+        test_items: vec![item("unit::adds", ItemOutcome::Pass, None)],
+        ..Fake::default()
+    });
+    let url = daemon(fake.clone());
+    let (code, out, _) = run(&["ci", "--daemon", &url]);
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+}
+
 // ---------------------------------------------------------------- query
+
+#[test]
+fn query_passes_the_sequence_range_through() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, out, err) = run(&["query", "r1", "--from", "2", "--to", "3", "--daemon", &url]);
+    assert_eq!(code, 0, "{err}");
+    let seqs: Vec<u64> = out
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, vec![2, 3]);
+}
 
 #[test]
 fn query_prints_every_event_as_a_json_line_across_pages() {
@@ -320,6 +365,13 @@ fn without_daemon_the_cli_runs_one_in_process() {
     let (code, _, err) = run(&["test"]);
     assert_eq!(code, 3, "{err}");
     assert!(err.contains("not implemented"), "{err}");
+}
+
+#[test]
+fn a_daemon_that_is_not_a_websocket_url_is_a_usage_error() {
+    let (code, _, err) = run(&["test", "--daemon", "localhost:7777"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("ws://"), "{err}");
 }
 
 #[test]

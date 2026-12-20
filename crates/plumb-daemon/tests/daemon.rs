@@ -65,6 +65,22 @@ fn checkout() -> Node {
     )
 }
 
+/// A list of 50 rows, each holding one cell. The row ids need encoding to
+/// fit the handle pattern.
+fn wide() -> Node {
+    let rows = (0..50)
+        .map(|i| {
+            node(
+                &format!("row/{i}"),
+                "row",
+                &format!("Row number {i}"),
+                vec![node(&format!("cell/{i}"), "cell", "x", vec![])],
+            )
+        })
+        .collect();
+    node("list", "list", "Orders", rows)
+}
+
 fn event(seq: u64) -> Event {
     Event {
         seq,
@@ -89,6 +105,12 @@ struct Fake {
     /// When set, `build.run` reports that it started, then hangs until its
     /// future is dropped, which fires the second sender.
     hang_build: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Sender<()>)>>,
+    /// When set, `act.perform` reports that it started, then hangs.
+    hang_act: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// Serve a wide list instead of the checkout tree.
+    wide: bool,
+    /// How many times `session_ended` ran.
+    ended: AtomicUsize,
 }
 
 /// Sends on drop, so a test can see a call's future was dropped.
@@ -103,10 +125,22 @@ impl Drop for DropSignal {
 
 #[async_trait]
 impl Engine for Fake {
-    async fn app_open(&self, _: &Session, _: AppOpenParams) -> EngineResult<AppOpenResult> {
+    async fn session_ended(&self, _: &Session) -> EngineResult<()> {
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn app_open(&self, _: &Session, p: AppOpenParams) -> EngineResult<AppOpenResult> {
+        if p.url.contains("panic") {
+            panic!("engine bug");
+        }
         Ok(AppOpenResult { version: 1 })
     }
     async fn act(&self, _: &Session, _: ActPerformParams) -> EngineResult<ActPerformResult> {
+        let hang = self.hang_act.lock().unwrap().take();
+        if let Some(started) = hang {
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        }
         let now = self.acting.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_acting.fetch_max(now, Ordering::SeqCst);
         self.acted.notify_waiters();
@@ -137,7 +171,7 @@ impl Engine for Fake {
         })
     }
     async fn tree(&self, _: &Session) -> EngineResult<(u64, Node)> {
-        Ok((7, checkout()))
+        Ok((7, if self.wide { wide() } else { checkout() }))
     }
     async fn assert_state(&self, _: &Session, _: AssertStateParams) -> EngineResult<AssertResult> {
         Ok(AssertResult {
@@ -390,8 +424,14 @@ async fn a_tool_error_item_without_failures_is_a_tool_error_run() {
 }
 
 #[tokio::test]
-async fn an_empty_run_passes() {
+async fn an_empty_run_is_a_tool_error_because_nothing_was_checked() {
     let r = run_outcome(vec![]).await;
+    assert_eq!(r["outcome"], "tool_error");
+}
+
+#[tokio::test]
+async fn a_run_where_everything_was_skipped_passes() {
+    let r = run_outcome(vec![item("a", ItemOutcome::Skipped)]).await;
     assert_eq!(r["outcome"], "pass");
 }
 
@@ -404,7 +444,7 @@ async fn tree_get_reports_its_size_and_cuts_nothing_by_default() {
     let r = ok(rpc(&daemon, "tree.get", json!({"session": s})).await);
     assert_eq!(r["version"], 7);
     assert_eq!(r["root"], serde_json::to_value(checkout()).unwrap());
-    assert_eq!(r["bytes"], r["root"].to_string().len());
+    assert_eq!(r["bytes"], r.to_string().len());
     assert_eq!(r["handles"], json!([]));
 }
 
@@ -418,7 +458,7 @@ async fn tree_get_depth_cuts_deeper_nodes_and_hands_back_a_handle() {
     assert_eq!(dialog["id"], "n1");
     assert_eq!(dialog["children"], json!([]));
     assert_eq!(r["handles"], json!(["h:n1"]));
-    assert_eq!(r["bytes"], r["root"].to_string().len());
+    assert_eq!(r["bytes"], r.to_string().len());
 }
 
 #[tokio::test]
@@ -445,6 +485,10 @@ async fn tree_get_max_bytes_keeps_the_reply_within_budget() {
     .await);
     schema_valid("TreeGetResult", &r);
     assert!(r["bytes"].as_u64().unwrap() <= budget, "{r}");
+    assert!(
+        r.to_string().len() as u64 <= budget,
+        "the whole reply counts: {r}"
+    );
     assert!(!r["handles"].as_array().unwrap().is_empty());
 }
 
@@ -500,6 +544,7 @@ async fn timeline_query_pages_by_bytes_with_next_seq() {
     let events = r["events"].as_array().unwrap();
     assert!(!events.is_empty() && events.len() < 10, "{}", events.len());
     assert!(r["bytes"].as_u64().unwrap() <= budget);
+    assert_eq!(r["bytes"], r.to_string().len());
     let next = r["next_seq"].as_u64().unwrap();
     assert_eq!(next, events.len() as u64);
 
@@ -531,6 +576,59 @@ async fn timeline_query_always_makes_progress() {
     .await);
     assert_eq!(r["events"].as_array().unwrap().len(), 1);
     assert_eq!(r["next_seq"], 1);
+}
+
+#[tokio::test]
+async fn every_row_of_a_wide_list_can_be_reached_by_following_handles() {
+    let daemon = Daemon::new(Fake {
+        wide: true,
+        ..Fake::default()
+    });
+    let (s, _) = new_session(&daemon).await;
+    let budget = 1500;
+    let mut rows = Vec::new();
+    let mut pending = vec![None::<String>];
+    let mut calls = 0;
+    while let Some(handle) = pending.pop() {
+        calls += 1;
+        assert!(calls < 200, "handles never ran out");
+        let mut params = json!({"session": s, "max_bytes": budget});
+        if let Some(h) = &handle {
+            params["handle"] = json!(h);
+        }
+        let r = ok(rpc(&daemon, "tree.get", params).await);
+        schema_valid("TreeGetResult", &r);
+        assert!(r.to_string().len() <= budget, "over budget: {r}");
+        for h in r["handles"].as_array().unwrap() {
+            let h = h.as_str().unwrap().to_string();
+            assert_ne!(
+                Some(&h),
+                handle.as_ref(),
+                "a handle must not point back at itself"
+            );
+            pending.insert(0, Some(h));
+        }
+        if r["root"]["id"] == "list" {
+            for row in r["root"]["children"].as_array().unwrap() {
+                rows.push(row["id"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    let expected: Vec<String> = (0..50).map(|i| format!("row/{i}")).collect();
+    assert_eq!(rows, expected);
+}
+
+#[tokio::test]
+async fn an_encoded_handle_drills_into_its_node() {
+    let daemon = Daemon::new(Fake {
+        wide: true,
+        ..Fake::default()
+    });
+    let (s, _) = new_session(&daemon).await;
+    let h = plumb_daemon::bound::handle_for("row/7");
+    let r = ok(rpc(&daemon, "tree.get", json!({"session": s, "handle": h})).await);
+    assert_eq!(r["root"]["id"], "row/7");
+    assert_eq!(r["root"]["children"][0]["id"], "cell/7");
 }
 
 // ---------------------------------------------------------------- over the wire
@@ -604,6 +702,84 @@ async fn closing_the_connection_cancels_its_calls() {
 }
 
 #[tokio::test]
+async fn an_engine_panic_is_a_tool_error_reply() {
+    let mut socket = start(Daemon::new(Fake::default())).await;
+    send(&mut socket, 1, "session.new", json!({})).await;
+    let Response::Ok(created) = recv(&mut socket).await else {
+        panic!()
+    };
+    let s = created.result["session"].as_str().unwrap().to_string();
+    send(
+        &mut socket,
+        2,
+        "app.open",
+        json!({"session": s, "url": "http://panic/"}),
+    )
+    .await;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), recv(&mut socket))
+        .await
+        .expect("no reply to a call whose engine panicked");
+    let Response::Err(e) = reply else {
+        panic!("expected an error, got {reply:?}")
+    };
+    assert_eq!(e.id, Some(2));
+    assert_eq!(e.error.data.kind, ErrorKind::ToolError);
+}
+
+#[tokio::test]
+async fn a_binary_frame_gets_an_invalid_request_reply() {
+    let mut socket = start(Daemon::new(Fake::default())).await;
+    socket
+        .send(Message::Binary(b"{}".to_vec().into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), recv(&mut socket))
+        .await
+        .expect("no reply to a binary frame");
+    let Response::Err(e) = reply else {
+        panic!("expected an error, got {reply:?}")
+    };
+    assert_eq!(e.id, None);
+    assert_eq!(e.error.data.kind, ErrorKind::InvalidRequest);
+}
+
+#[tokio::test]
+async fn ending_a_session_finishes_even_if_its_caller_goes_away() {
+    let (started_tx, started_rx) = oneshot::channel();
+    let fake = Arc::new(Fake::default());
+    *fake.hang_act.lock().unwrap() = Some(started_tx);
+    let mut socket = start(Daemon::new(SharedFake(fake.clone()))).await;
+    send(&mut socket, 1, "session.new", json!({})).await;
+    let Response::Ok(created) = recv(&mut socket).await else {
+        panic!()
+    };
+    let s = created.result["session"].as_str().unwrap().to_string();
+    let locator = json!({"role": "button", "name": "Pay"});
+    send(
+        &mut socket,
+        2,
+        "act.perform",
+        json!({"session": s, "intent": "tap", "locator": locator}),
+    )
+    .await;
+    started_rx.await.unwrap();
+    // session.end now waits behind the hanging act. A later call's reply
+    // tells us the daemon has picked the end up.
+    send(&mut socket, 3, "session.end", json!({"session": s})).await;
+    send(&mut socket, 4, "session.new", json!({})).await;
+    assert_eq!(reply_id(&recv(&mut socket).await), Some(4));
+    socket.close(None).await.unwrap();
+    drop(socket);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while fake.ended.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session was never torn down");
+}
+
+#[tokio::test]
 async fn calls_on_one_session_run_one_at_a_time() {
     let fake = Arc::new(Fake::default());
     let daemon = Daemon::new(SharedFake(fake.clone()));
@@ -666,6 +842,9 @@ struct SharedFake(Arc<Fake>);
 
 #[async_trait]
 impl Engine for SharedFake {
+    async fn session_ended(&self, s: &Session) -> EngineResult<()> {
+        self.0.session_ended(s).await
+    }
     async fn act(&self, s: &Session, p: ActPerformParams) -> EngineResult<ActPerformResult> {
         self.0.act(s, p).await
     }
