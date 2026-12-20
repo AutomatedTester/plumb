@@ -513,6 +513,7 @@ async fn record_mode_tapes_redirects_and_compressed_bodies() {
     );
     let report = within(gate.stop()).await;
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
     let statuses: Vec<_> = report
         .recorded
         .iter()
