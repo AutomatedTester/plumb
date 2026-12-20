@@ -339,7 +339,14 @@ fn runs_record_the_test_and_commit_they_checked() {
 #[test]
 fn a_commit_must_be_a_full_lowercase_id() {
     let (_d, store) = store();
-    for bad in ["main", "0123abc", &"A".repeat(40), &"0".repeat(41)] {
+    for bad in [
+        "main",
+        "0123abc",
+        &"A".repeat(40),
+        &"A".repeat(64),
+        &"g".repeat(40),
+        &"0".repeat(41),
+    ] {
         let options = RunOptions {
             commit: Some(bad.to_string()),
             ..stepped()
