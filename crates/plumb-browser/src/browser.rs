@@ -586,8 +586,28 @@ impl Drop for Browser {
             while is_alive(pid) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            drop(profile);
+            remove_profile(profile);
         });
+    }
+}
+
+/// Removes a browser's profile directory. Blocking. The browser's helper
+/// processes (renderers, the GPU process) can outlive it for a moment and
+/// still write there, so a removal that fails is tried again, for at most
+/// [`BROWSER_EXIT`].
+pub(crate) fn remove_profile(profile: tempfile::TempDir) {
+    let path = profile.keep();
+    let deadline = std::time::Instant::now() + BROWSER_EXIT;
+    loop {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if std::time::Instant::now() >= deadline => {
+                eprintln!("plumb: could not remove {}: {e}", path.display());
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -620,7 +640,9 @@ impl BidiServer {
     /// Firefox running, so this is what closes it.
     pub(crate) async fn stop(&mut self) {
         let _ = self.process.kill().await;
-        drop(self.profile.take());
+        if let Some(profile) = self.profile.take() {
+            let _ = tokio::task::spawn_blocking(move || remove_profile(profile)).await;
+        }
     }
 
     /// Like [`BidiServer::stop`], but first gives a Firefox that was told

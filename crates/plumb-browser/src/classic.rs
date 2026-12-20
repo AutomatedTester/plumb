@@ -51,7 +51,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     bidi::BidiClient,
-    browser::{internal, start_driver, BrowserGuard, BrowserKind, LaunchOptions},
+    browser::{internal, remove_profile, start_driver, BrowserGuard, BrowserKind, LaunchOptions},
     endpoint::{Socket, Timelines},
     record::{self, Recorder},
 };
@@ -167,7 +167,7 @@ impl Ends {
             .take();
         // Removing a whole profile is blocking file work.
         if let Some(scratch) = scratch {
-            let _ = tokio::task::spawn_blocking(move || drop(scratch)).await;
+            let _ = tokio::task::spawn_blocking(move || remove_profile(scratch)).await;
         }
         let _ = self.finished.send(session.recorder.stop().await);
     }
