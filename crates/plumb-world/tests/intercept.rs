@@ -332,8 +332,21 @@ async fn an_undeclared_request_is_refused_by_name() {
             "http://app.test/undeclared?x=1".to_owned()
         )]
     );
+    // A recorder looks each request's verdict up by id and redirect count,
+    // and it is there once the browser has sent the request's last event.
+    let verdicts = gate.verdicts();
+    for h in gate.handled() {
+        assert_eq!(verdicts.of(&h.request, h.redirect_count), Some(h));
+    }
+    assert_eq!(verdicts.of("no such request", 0), None);
     let report = within(gate.stop()).await;
     assert_eq!(report.handled.last().unwrap().verdict, Verdict::Refused);
+    let last = report.handled.last().unwrap();
+    assert_eq!(
+        verdicts.of(&last.request, last.redirect_count).as_ref(),
+        Some(last),
+        "verdicts outlive stop"
+    );
     assert!(report
         .handled
         .iter()

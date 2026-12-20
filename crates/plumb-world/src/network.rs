@@ -172,6 +172,26 @@ struct State {
     tool_errors: Vec<String>,
 }
 
+/// What the gate decided for each request, for a recorder that writes the
+/// browser's network events: see [`Interceptor::verdicts`].
+#[derive(Clone)]
+pub struct Verdicts(Arc<Mutex<State>>);
+
+impl Verdicts {
+    /// The gate's decision for a request, by its id and redirect count.
+    /// A decision is in place before the browser is told it, so once the
+    /// browser sends a response or an error for a request it holds, its
+    /// verdict is here. `None` for a request the gate never held.
+    pub fn of(&self, request: &str, redirect_count: u64) -> Option<Handled> {
+        lock(&self.0)
+            .handled
+            .iter()
+            .rev()
+            .find(|h| h.request == request && h.redirect_count == redirect_count)
+            .cloned()
+    }
+}
+
 /// Gates one test's network until [`Interceptor::stop`].
 pub struct Interceptor {
     owner: Arc<dyn HasBidi>,
@@ -304,6 +324,12 @@ impl Interceptor {
         lock(&self.state).handled.clone()
     }
 
+    /// A handle that looks up what the gate decided for a request, and
+    /// outlives [`Interceptor::stop`].
+    pub fn verdicts(&self) -> Verdicts {
+        Verdicts(self.state.clone())
+    }
+
     /// Stops gating and reports what happened. Every request blocked
     /// before this call is answered first.
     pub async fn stop(mut self) -> Report {
@@ -349,7 +375,8 @@ impl Interceptor {
             .collect();
         tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
         Report {
-            handled: std::mem::take(&mut state.handled),
+            // Kept, not taken: `Verdicts` still answers after stop.
+            handled: state.handled.clone(),
             recorded: state.slots.drain(..).flatten().collect(),
             incomplete,
             tool_errors,
@@ -842,7 +869,7 @@ impl Task {
             ),
         };
         let what = format!("{method} {url}");
-        let mut handled = Handled {
+        let handled = Handled {
             request: id.clone(),
             redirect_count,
             method,
@@ -850,9 +877,16 @@ impl Task {
             verdict,
             periodic,
         };
-        if let Verdict::ToolError(e) = &handled.verdict {
-            lock(&self.state).tool_errors.push(format!("{what}: {e}"));
-        }
+        // In place before the browser hears it, so a recorder that sees the
+        // request's response or error finds it (see `Verdicts::of`).
+        let index = {
+            let mut state = lock(&self.state);
+            if let Verdict::ToolError(e) = &handled.verdict {
+                state.tool_errors.push(format!("{what}: {e}"));
+            }
+            state.handled.push(handled);
+            state.handled.len() - 1
+        };
         let bidi = self.owner.bidi();
         match bidi.command(command, args).await {
             Ok(_) => {}
@@ -867,13 +901,12 @@ impl Task {
                 let e = format!("{what}: the browser refused {command}: {e}");
                 let mut state = lock(&self.state);
                 state.tool_errors.push(e.clone());
-                handled.verdict = Verdict::ToolError(e);
+                state.handled[index].verdict = Verdict::ToolError(e);
                 if let Some((slot, _)) = state.waiting.remove(&(id, redirect_count)) {
                     state.slots[slot] = None;
                 }
             }
         }
-        lock(&self.state).handled.push(handled);
         Ok(())
     }
 
