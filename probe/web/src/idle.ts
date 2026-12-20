@@ -14,8 +14,10 @@
 // it is released, so the click or keyup handlers run before idle.
 //
 // Only the top-level document reports: frames share the channel and their
-// messages could not be told apart. A frame's probe posts its committing
-// inputs to the top window instead, which marks them. Leaving the page is
+// messages could not be told apart. A frame's probe tracks its own work the
+// same way but posts to the top window instead: each committing input, which
+// the top marks, and each change in what the frame has pending, which the
+// top reports as its own, as "frame <reason>". Leaving the page is
 // busy until the next page's probe takes over. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
@@ -115,6 +117,11 @@ export class IdleTracker {
     this.#schedule();
   }
 
+  /** Checks now instead of later, for when there will be no later. */
+  flush(): void {
+    this.#evaluate();
+  }
+
   /** Reports the current state on the next check even if unchanged. */
   announce(): void {
     this.#last = undefined;
@@ -157,6 +164,7 @@ interface IdleWindow {
   cancelAnimationFrame: (id: number) => void;
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   top?: unknown;
+  closed?: boolean;
   document?: {
     readyState?: string;
     getAnimations?: () => Array<{
@@ -183,24 +191,86 @@ function isForwardedInput(data: unknown): boolean {
   );
 }
 
+/** A frame's pending reasons, as it posts them to the top window. */
+function frameState(data: unknown): string[] | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const reasons = (data as Record<string, unknown>)["plumbFrame"];
+  return Array.isArray(reasons) && reasons.every((r) => typeof r === "string")
+    ? (reasons as string[])
+    : undefined;
+}
+
+/** The top window, as a frame sees it: only postMessage is reachable. */
+export interface TopWindow {
+  postMessage(data: unknown, origin: string): void;
+}
+
 /**
- * In a frame, which does not report on the shared channel: posts each
- * committing input to the top window, whose probe marks it. Posting works
- * across origins. Only the mark crosses over: work the frame starts (its
- * fetches, timers, frames) is not tracked, so an action in a frame settles
- * once the top-level page is quiet. A page that posts the same message adds
- * a mark, which can end a wait one input early; if the top's probe is not
- * installed (mid-navigation), the mark is lost and the wait ends not_idle.
+ * The `send` for a tracker in a frame, which never uses the shared channel.
+ * An input mark becomes `{plumbInput: true}`, which the top marks as its
+ * own input; every other report becomes `{plumbFrame: reasons}`, the
+ * frame's pending work, empty when it is quiet. Posting works across
+ * origins. If the top's probe is not installed (mid-navigation), the post
+ * is lost.
  */
-function forwardInputs(win: IdleWindow): void {
-  const top = win.top as { postMessage?: (data: unknown, origin: string) => void };
-  if (typeof top?.postMessage !== "function") return;
-  for (const type of COMMITTING_INPUTS) {
-    win.addEventListener(type, () => top.postMessage!(FORWARDED_INPUT, "*"), {
-      capture: true,
-      passive: true,
-    });
-  }
+export function frameSender(top: TopWindow): (m: IdleMessage) => void {
+  return (m) => {
+    const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
+    top.postMessage(
+      mark ? FORWARDED_INPUT : { plumbFrame: m.type === "busy" ? m.reasons : [] },
+      "*",
+    );
+  };
+}
+
+/**
+ * In the top window: the work each frame has reported, by the frame's
+ * window, which stays the same when the frame navigates. A frame is busy
+ * with "input" from its input mark until it reports what that input
+ * started, so the top cannot go idle in between. A removed frame's window
+ * is closed and is forgotten. `raf` is the page's own, not the tracked one,
+ * or looking again would itself be pending work.
+ */
+function trackFrames(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  raf: (cb: (t: number) => void) => number,
+): void {
+  const frames = new Map<IdleWindow, string[]>();
+  tracker.addCheck(() => {
+    const reasons: string[] = [];
+    for (const [frame, pending] of frames) {
+      if (frame.closed) frames.delete(frame);
+      else reasons.push(...pending.map((r) => `frame ${r}`));
+    }
+    // A frame says nothing when it is removed: look again next frame.
+    if (reasons.length > 0) raf(() => tracker.recheck());
+    return reasons;
+  });
+  win.addEventListener(
+    "message",
+    (e?: unknown) => {
+      const event = e as
+        | { data?: unknown; source?: unknown; stopImmediatePropagation?: () => void }
+        | undefined;
+      const source = event?.source as IdleWindow | null | undefined;
+      const fromFrame = typeof source === "object" && source !== null && source !== win;
+      if (isForwardedInput(event?.data)) {
+        event?.stopImmediatePropagation?.();
+        if (fromFrame) frames.set(source, [INPUT]);
+        tracker.input();
+        return;
+      }
+      const state = frameState(event?.data);
+      if (state === undefined) return;
+      event?.stopImmediatePropagation?.();
+      if (!fromFrame) return;
+      if (state.length > 0) frames.set(source, state);
+      else frames.delete(source);
+      tracker.recheck();
+    },
+    { capture: true },
+  );
 }
 
 /**
@@ -209,10 +279,7 @@ function forwardInputs(win: IdleWindow): void {
  */
 export function installIdle(target: Window, tracker: IdleTracker): void {
   const win = target as unknown as IdleWindow;
-  if (win.top !== undefined && win.top !== target) {
-    forwardInputs(win);
-    return;
-  }
+  const isChild = win.top !== undefined && win.top !== target;
   const raf = win.requestAnimationFrame.bind(win);
 
   // Every fresh probe marks its page, even one that has already loaded:
@@ -346,17 +413,8 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   for (const type of COMMITTING_INPUTS) {
     win.addEventListener(type, () => tracker.input(), capture);
   }
-  // A frame's probe forwards its inputs here, to be marked like ours.
-  win.addEventListener(
-    "message",
-    (e?: unknown) => {
-      const event = e as { data?: unknown; stopImmediatePropagation?: () => void } | undefined;
-      if (!isForwardedInput(event?.data)) return;
-      event?.stopImmediatePropagation?.();
-      tracker.input();
-    },
-    { capture: true },
-  );
+  // Frames post their inputs and their work here, to be counted as ours.
+  if (!isChild) trackFrames(win, tracker, raf);
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.
   const held = (press: string, releases: string[], reason: string) => {
@@ -419,8 +477,16 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     capture,
   );
 
-  // The next page's probe reports from its own load.
-  win.addEventListener("pagehide", () => void tracker.begin("navigation"), capture);
+  // The next page's probe reports from its own load. A frame reports at
+  // once: a page being hidden may run no more tasks.
+  win.addEventListener(
+    "pagehide",
+    () => {
+      void tracker.begin("navigation");
+      if (isChild) tracker.flush();
+    },
+    capture,
+  );
 
   tracker.announce();
 }
@@ -476,9 +542,11 @@ export function startIdle(
   // A hidden page gets no frames: fall back to a task.
   const afterFrame = (cb: () => void) =>
     target.document.hidden ? task(cb) : void raf(() => task(cb));
-  const tracker = new IdleTracker(send, version, afterFrame);
+  const top = target.top;
+  const inFrame = top !== null && top !== undefined && top !== target;
+  const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
   installIdle(target, tracker);
-  if (target.top === target || target.top === undefined) {
+  if (!inFrame) {
     const g = globalThis as { __plumbProbe?: ProbeHandlers };
     const probe = (g.__plumbProbe ??= {
       handlers: {},

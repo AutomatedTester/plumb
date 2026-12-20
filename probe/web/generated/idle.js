@@ -27,6 +27,7 @@ var __plumbIdle = (() => {
     LOAD: () => LOAD,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
+    frameSender: () => frameSender,
     installIdle: () => installIdle,
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
@@ -97,6 +98,10 @@ var __plumbIdle = (() => {
     recheck() {
       this.#schedule();
     }
+    /** Checks now instead of later, for when there will be no later. */
+    flush() {
+      this.#evaluate();
+    }
     /** Reports the current state on the next check even if unchanged. */
     announce() {
       this.#last = void 0;
@@ -129,22 +134,57 @@ var __plumbIdle = (() => {
   function isForwardedInput(data) {
     return typeof data === "object" && data !== null && data["plumbInput"] === true;
   }
-  function forwardInputs(win) {
-    const top = win.top;
-    if (typeof top?.postMessage !== "function") return;
-    for (const type of COMMITTING_INPUTS) {
-      win.addEventListener(type, () => top.postMessage(FORWARDED_INPUT, "*"), {
-        capture: true,
-        passive: true
-      });
-    }
+  function frameState(data) {
+    if (typeof data !== "object" || data === null) return void 0;
+    const reasons = data["plumbFrame"];
+    return Array.isArray(reasons) && reasons.every((r) => typeof r === "string") ? reasons : void 0;
+  }
+  function frameSender(top) {
+    return (m) => {
+      const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
+      top.postMessage(
+        mark ? FORWARDED_INPUT : { plumbFrame: m.type === "busy" ? m.reasons : [] },
+        "*"
+      );
+    };
+  }
+  function trackFrames(win, tracker, raf) {
+    const frames = /* @__PURE__ */ new Map();
+    tracker.addCheck(() => {
+      const reasons = [];
+      for (const [frame, pending] of frames) {
+        if (frame.closed) frames.delete(frame);
+        else reasons.push(...pending.map((r) => `frame ${r}`));
+      }
+      if (reasons.length > 0) raf(() => tracker.recheck());
+      return reasons;
+    });
+    win.addEventListener(
+      "message",
+      (e) => {
+        const event = e;
+        const source = event?.source;
+        const fromFrame = typeof source === "object" && source !== null && source !== win;
+        if (isForwardedInput(event?.data)) {
+          event?.stopImmediatePropagation?.();
+          if (fromFrame) frames.set(source, [INPUT]);
+          tracker.input();
+          return;
+        }
+        const state = frameState(event?.data);
+        if (state === void 0) return;
+        event?.stopImmediatePropagation?.();
+        if (!fromFrame) return;
+        if (state.length > 0) frames.set(source, state);
+        else frames.delete(source);
+        tracker.recheck();
+      },
+      { capture: true }
+    );
   }
   function installIdle(target, tracker) {
     const win = target;
-    if (win.top !== void 0 && win.top !== target) {
-      forwardInputs(win);
-      return;
-    }
+    const isChild = win.top !== void 0 && win.top !== target;
     const raf = win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
       const end = tracker.loading();
@@ -266,16 +306,7 @@ var __plumbIdle = (() => {
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(type, () => tracker.input(), capture);
     }
-    win.addEventListener(
-      "message",
-      (e) => {
-        const event = e;
-        if (!isForwardedInput(event?.data)) return;
-        event?.stopImmediatePropagation?.();
-        tracker.input();
-      },
-      { capture: true }
-    );
+    if (!isChild) trackFrames(win, tracker, raf);
     const held = (press, releases, reason) => {
       let release;
       win.addEventListener(
@@ -329,7 +360,14 @@ var __plumbIdle = (() => {
       },
       capture
     );
-    win.addEventListener("pagehide", () => void tracker.begin("navigation"), capture);
+    win.addEventListener(
+      "pagehide",
+      () => {
+        void tracker.begin("navigation");
+        if (isChild) tracker.flush();
+      },
+      capture
+    );
     tracker.announce();
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
@@ -368,9 +406,11 @@ var __plumbIdle = (() => {
       channel.port2.postMessage(null);
     };
     const afterFrame = (cb) => target.document.hidden ? task(cb) : void raf(() => task(cb));
-    const tracker = new IdleTracker(send, version, afterFrame);
+    const top = target.top;
+    const inFrame = top !== null && top !== void 0 && top !== target;
+    const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
     installIdle(target, tracker);
-    if (target.top === target || target.top === void 0) {
+    if (!inFrame) {
       const g = globalThis;
       const probe = g.__plumbProbe ??= {
         handlers: {},
