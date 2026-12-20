@@ -49,7 +49,8 @@ enum Command {
         /// Address to listen on. Port 0 picks a free port.
         #[arg(long, default_value = "127.0.0.1:7778")]
         listen: SocketAddr,
-        /// The built live view. Default: liveview/dist in this repo.
+        /// The built live view. Default: PLUMB_LIVEVIEW_DIR, else liveview/dist
+        /// in this repo, else in the Plumb checkout plumb was built from.
         #[arg(long, value_name = "DIR")]
         assets: Option<std::path::PathBuf>,
     },
@@ -157,8 +158,22 @@ async fn start_view(
         .expect("bound listener has an address");
     println!("plumb live view on {}", plumb_engine::view::url(addr));
     let timelines = root.join("target").join("plumb").join("timelines");
-    let assets = assets.unwrap_or_else(|| root.join("liveview").join("dist"));
+    let assets = assets.unwrap_or_else(|| liveview_assets(root));
     Ok(plumb_engine::view::serve(listener, timelines, assets))
+}
+
+/// The built live view: `PLUMB_LIVEVIEW_DIR`, else this repo's
+/// `liveview/dist` if it has one, else the one in the Plumb checkout this
+/// binary was built from.
+fn liveview_assets(root: &std::path::Path) -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("PLUMB_LIVEVIEW_DIR") {
+        return dir.into();
+    }
+    let here = root.join("liveview").join("dist");
+    if here.is_dir() {
+        return here;
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../liveview/dist")
 }
 
 /// The repository `here` belongs to: the nearest directory up with a
@@ -191,7 +206,11 @@ async fn main() -> ExitCode {
                 if let Some(addr) = view {
                     let root = here_root();
                     match start_view(addr, &root, None).await {
-                        Ok(serving) => drop(tokio::spawn(serving)),
+                        Ok(serving) => drop(tokio::spawn(async move {
+                            if let Err(e) = serving.await {
+                                eprintln!("plumb: the live view stopped: {e}");
+                            }
+                        })),
                         Err(code) => return ExitCode::from(code),
                     }
                 }

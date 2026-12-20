@@ -38,7 +38,7 @@ node e2e/src/lint.ts e2e/suite               # the lint on its own
 | --- | --- | --- |
 | `sim` (default) | `src/sim.ts`: renders the live view over `testdata/timelines` and resolves locators against its semantic outline | The live view behaves as the tests say |
 | `mock` | The Rust mock protocol server (needs `PLUMB_BIN`) | Every call the suite makes is well formed; the mock's answers are canned |
-| `plumb` | `$PLUMB_BIN up`, started in a scratch directory (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes |
+| `plumb` | `$PLUMB_BIN up`, started in a scratch directory (needs `PLUMB_CHROMEDRIVER`) | The real thing: Plumb drives Chrome over BiDi and settles on its probes. The page still comes from the Node server over `testdata/timelines`, not `plumb view`, so the fixtures are fixed |
 | `ws://...` | A running daemon (integration, W8) | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.

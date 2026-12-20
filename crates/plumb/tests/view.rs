@@ -48,6 +48,8 @@ fn start(dir: &Path, args: &[&str], prefix: &str) -> (KillOnDrop, String) {
     let mut child = KillOnDrop(
         plumb()
             .current_dir(dir)
+            // No built live view, so the page says how to build one.
+            .env("PLUMB_LIVEVIEW_DIR", dir.join("no-liveview"))
             .args(args)
             .stdout(Stdio::piped())
             .spawn()
@@ -95,7 +97,7 @@ fn view_serves_the_runs_of_the_repo_it_is_run_in() {
     let (status, body) = get(&url, &format!("/timelines/{run}/run.json"));
     assert_eq!(status, 200);
     assert!(body.contains("tool_error"), "{body}");
-    // This repo has no built live view: the page says how to get one.
+    // There is no built live view: the page says how to get one.
     let (status, body) = get(&url, "/");
     assert_eq!(status, 503);
     assert!(body.contains("npm run build -w liveview"), "{body}");

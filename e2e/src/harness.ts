@@ -16,7 +16,7 @@ import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
@@ -45,10 +45,14 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   });
 }
 
+/** Scratch directories of real daemons, removed when the suite ends. */
+const scratch: string[] = [];
+
 /** Starts `plumb <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
 async function startPlumb(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
   // A real daemon records its sessions; keep them out of the repo's runs.
   const cwd = command === "up" ? mkdtempSync(join(tmpdir(), "plumb-e2e-")) : undefined;
+  if (cwd) scratch.push(cwd);
   const child = spawn(path, [command, "--listen", "127.0.0.1:0"], { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
@@ -112,6 +116,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       await server?.close();
     } finally {
       for (const child of children) child.kill();
+      for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
     }
   });
 
