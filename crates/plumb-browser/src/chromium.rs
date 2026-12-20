@@ -86,7 +86,7 @@ impl LaunchOptions {
 
 impl LaunchOptions {
     /// Adds Plumb's Chrome settings to `session.new` capabilities: headless,
-    /// the extra arguments, and the binary unless the caller chose one.
+    /// the extra arguments, and Plumb's binary.
     pub(crate) fn apply(&self, capabilities: &mut Value) {
         if !capabilities.is_object() {
             *capabilities = json!({});
@@ -130,7 +130,9 @@ impl LaunchOptions {
             args.push(json!("--headless=new"));
             args.extend(self.args.iter().map(|a| json!(a)));
         }
-        if let (Some(binary), None) = (&self.chrome, chrome.get("binary")) {
+        // Plumb's configured Chrome wins: the browser belongs to the
+        // daemon, and a client should not choose what program it runs.
+        if let Some(binary) = &self.chrome {
             chrome["binary"] = json!(binary);
         }
     }
@@ -527,7 +529,8 @@ mod tests {
         );
         assert_eq!(
             caps["firstMatch"][0]["goog:chromeOptions"],
-            json!({"binary": "/mine", "args": ["--headless=new", "--no-sandbox"]})
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]}),
+            "Plumb's configured Chrome wins over a client's binary"
         );
         assert_eq!(
             caps["firstMatch"][1]["goog:chromeOptions"],

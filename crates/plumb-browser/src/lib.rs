@@ -6,6 +6,7 @@
 
 pub mod bidi;
 pub mod chromium;
+mod classic;
 pub mod endpoint;
 pub mod record;
 

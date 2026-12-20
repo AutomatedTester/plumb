@@ -1,0 +1,9 @@
+{
+  "name": "plumb-browser-wdio-check",
+  "private": true,
+  "description": "An unchanged WebdriverIO BiDi script, pointed at Plumb's endpoint by crates/plumb-browser/tests/webdriverio.rs",
+  "type": "module",
+  "dependencies": {
+    "webdriverio": "9.33.1"
+  }
+}

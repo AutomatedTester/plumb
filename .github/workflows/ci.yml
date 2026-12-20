@@ -35,6 +35,11 @@ jobs:
         with:
           chrome-version: stable
           install-chromedriver: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install WebdriverIO for the BiDi endpoint check
+        run: npm ci --prefix crates/plumb-browser/tests/wdio
       - run: cargo test --workspace --all-features
         env:
           # The browser tests fail, rather than skip, when this is set.

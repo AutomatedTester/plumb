@@ -1,7 +1,9 @@
 //! The BiDi endpoint: rung 1 of the adoption ladder.
 //!
 //! An existing WebDriver BiDi client connects to Plumb instead of to a
-//! browser. Each connection gets its own daemon-owned Chrome; the client's
+//! browser. A client that starts its session over classic WebDriver HTTP,
+//! as WebdriverIO does, is served on the same port (see `classic.rs`).
+//! A client that speaks only BiDi connects to `ws://<addr>/session`. Each connection gets its own daemon-owned Chrome; the client's
 //! commands and the browser's replies and events pass through unchanged,
 //! and the session is recorded as a timeline run:
 //!
@@ -15,14 +17,25 @@
 //! - a frame after each command that changes what is on screen
 //!   (navigate, reload, history traversal, input).
 //!
+//! Only clients on this machine are served: requests with a non-local
+//! `Origin` or `Host` are refused, so a web page cannot start a browser.
+//!
 //! Runs through the endpoint have no probe, so they declare `wall-clock`
 //! and `no-probe` nondeterminism.
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
+};
+
+use hyper::{body::Incoming, header, upgrade::Upgraded, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio_tungstenite::{
+    tungstenite::{handshake::derive_accept_key, protocol::Role},
+    WebSocketStream,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -30,7 +43,7 @@ use plumb_protocol::tool::ToolResult;
 use plumb_timeline::TimelineWriter;
 use serde_json::{json, Value};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     process::Child,
     sync::{broadcast, mpsc},
     task::{JoinHandle, JoinSet},
@@ -41,8 +54,12 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::{
     bidi::{BidiClient, BidiError, BidiEvent},
     chromium::{internal, start_chromedriver, BrowserGuard, LaunchOptions},
+    classic::{json_response, session_id, Body, Classic},
     record::{self, Recorder},
 };
+
+/// A client's WebSocket, after the HTTP upgrade.
+pub(crate) type Socket = WebSocketStream<TokioIo<Upgraded>>;
 
 /// Makes the timeline writer for each new session.
 pub type Timelines = Arc<dyn Fn() -> ToolResult<Arc<dyn TimelineWriter>> + Send + Sync>;
@@ -101,15 +118,29 @@ impl Endpoint {
         let listener = TcpListener::bind(addr).await.map_err(internal)?;
         let addr = listener.local_addr().map_err(internal)?;
         let (report, finished) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            classic: Classic::new(
+                options.clone(),
+                Arc::clone(&timelines),
+                addr,
+                report.clone(),
+            ),
+            options,
+            timelines,
+            report,
+        });
         let accept = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let options = options.clone();
-                let timelines = Arc::clone(&timelines);
-                let report = report.clone();
+                let shared = Arc::clone(&shared);
                 tokio::spawn(async move {
-                    if let Some(outcome) = connection(tcp, options, timelines).await {
-                        let _ = report.send(outcome);
-                    }
+                    let service = hyper::service::service_fn(move |request| {
+                        let shared = Arc::clone(&shared);
+                        async move { Ok::<_, Infallible>(route(shared, request).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service)
+                        .with_upgrades()
+                        .await;
                 });
             }
         });
@@ -140,6 +171,141 @@ impl Endpoint {
             .await
             .unwrap_or_else(|| Err(internal("the endpoint stopped")))
     }
+}
+
+/// What every connection shares.
+struct Shared {
+    options: LaunchOptions,
+    timelines: Timelines,
+    report: mpsc::UnboundedSender<ToolResult<()>>,
+    classic: Classic,
+}
+
+/// Sends WebSocket upgrades to the BiDi side and everything else to the
+/// classic side.
+async fn route(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Body> {
+    if let Err(why) = from_this_machine(&request) {
+        return refuse(StatusCode::FORBIDDEN, "unknown error", &why);
+    }
+    let upgrade = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if !upgrade {
+        return shared.classic.handle(request).await;
+    }
+    let version_13 = request
+        .headers()
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .is_some_and(|v| v.as_bytes() == b"13");
+    let key = request.headers().get(header::SEC_WEBSOCKET_KEY).cloned();
+    let (Some(key), true, true) = (key, version_13, request.method() == hyper::Method::GET) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "a WebSocket upgrade needs GET, Sec-WebSocket-Version 13 and a key",
+        );
+    };
+    let path = request.uri().path().to_owned();
+    let classic_id = session_id(&path).map(str::to_owned);
+    if let Some(id) = &classic_id {
+        if !shared.classic.has_session(id) {
+            return refuse(
+                StatusCode::NOT_FOUND,
+                "invalid session id",
+                "no such session",
+            );
+        }
+    } else if path != "/session" {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"value": {"error": "unknown command", "message": format!("no BiDi endpoint at {path}"), "stacktrace": ""}}),
+        );
+    }
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        match classic_id {
+            Some(id) => shared.classic.bidi(&id, socket).await,
+            None => {
+                if let Some(outcome) = connection(
+                    socket,
+                    shared.options.clone(),
+                    Arc::clone(&shared.timelines),
+                )
+                .await
+                {
+                    let _ = shared.report.send(outcome);
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(
+            header::SEC_WEBSOCKET_ACCEPT,
+            derive_accept_key(key.as_bytes()),
+        )
+        .body(Body::default())
+        .expect("a valid response")
+}
+
+fn refuse(status: StatusCode, error: &str, message: &str) -> Response<Body> {
+    json_response(
+        status,
+        json!({"value": {"error": error, "message": message, "stacktrace": ""}}),
+    )
+}
+
+/// Plumb starts browsers and runs whatever Chrome it is told to, so only
+/// clients on this machine may use it. A web page can reach a local port
+/// too: refuse any request from another origin, and any request whose Host
+/// is not this machine, which is what a DNS rebinding page would send.
+fn from_this_machine(request: &Request<Incoming>) -> Result<(), String> {
+    fn local(host: &str) -> bool {
+        let host = host.trim();
+        let name = if let Some(rest) = host.strip_prefix('[') {
+            rest.split(']').next().unwrap_or_default()
+        } else {
+            host.rsplit_once(':').map_or(host, |(name, port)| {
+                if port.chars().all(|c| c.is_ascii_digit()) {
+                    name
+                } else {
+                    host
+                }
+            })
+        };
+        name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+    let header = |name| {
+        request
+            .headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap_or("\u{0}").to_owned())
+    };
+    if let Some(origin) = header(header::ORIGIN) {
+        let host = origin
+            .split_once("://")
+            .map_or(origin.as_str(), |(_, rest)| rest);
+        if !local(host) {
+            return Err(format!("requests from {origin} are not allowed"));
+        }
+    }
+    if let Some(host) = header(header::HOST) {
+        if !local(&host) {
+            return Err(format!("requests for host {host} are not allowed"));
+        }
+    }
+    Ok(())
 }
 
 /// A BiDi error reply, as the spec shapes it.
@@ -185,11 +351,10 @@ fn parse(text: &str) -> Result<Command, Message> {
 /// Serves one client connection. Returns the session's outcome if one was
 /// started.
 async fn connection(
-    tcp: TcpStream,
+    socket: Socket,
     options: LaunchOptions,
     timelines: Timelines,
 ) -> Option<ToolResult<()>> {
-    let socket = tokio_tungstenite::accept_async(tcp).await.ok()?;
     let (mut sink, mut incoming) = socket.split();
     let (to_client, mut outgoing) = mpsc::unbounded_channel::<Message>();
     tokio::spawn(async move {
@@ -364,9 +529,7 @@ impl Session {
     /// leaves, or Chrome goes away, then finishes the recording.
     async fn run(
         mut self,
-        mut incoming: futures_util::stream::SplitStream<
-            tokio_tungstenite::WebSocketStream<TcpStream>,
-        >,
+        mut incoming: futures_util::stream::SplitStream<Socket>,
     ) -> ToolResult<()> {
         let mut commands = JoinSet::new();
         let mut ended = false;
@@ -428,10 +591,7 @@ impl Session {
         // client's socket.
         drop(self.replies);
         let _ = (&mut self.forward).await;
-        match Arc::try_unwrap(self.recorder) {
-            Ok(recorder) => recorder.stop().await,
-            Err(_) => Err(internal("the recording was still in use")),
-        }
+        self.recorder.stop().await
     }
 }
 
