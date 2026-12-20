@@ -80,6 +80,9 @@ const STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const RESPONSE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 const RESPONSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long stop asks for the body of a response the page never read.
+const UNREAD_BODY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Anything that owns a BiDi connection the interceptor can use.
 pub trait HasBidi: Send + Sync + 'static {
     fn bidi(&self) -> &BidiClient;
@@ -169,6 +172,9 @@ struct State {
     /// settled once the browser announces the hop, sends its response, or
     /// the request fails.
     next_hops: HashMap<(String, u64), Option<String>>,
+    /// Record mode: the response of each waiting request whose headers
+    /// have arrived (`network.responseStarted`).
+    started: HashMap<(String, u64), Value>,
     tool_errors: Vec<String>,
 }
 
@@ -192,7 +198,10 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
 fn is_network_event(event: &BidiEvent) -> bool {
     matches!(
         event.method.as_str(),
-        "network.beforeRequestSent" | "network.responseCompleted" | "network.fetchError"
+        "network.beforeRequestSent"
+            | "network.responseStarted"
+            | "network.responseCompleted"
+            | "network.fetchError"
     )
 }
 
@@ -231,8 +240,17 @@ impl Interceptor {
             "network.responseCompleted",
             "network.fetchError",
         ];
+        let mut wanted = wanted;
+        let mut phases = vec!["beforeRequestSent"];
         let mut request_bodies = false;
         if options.mode == Mode::Record {
+            // A response the page never reads may never complete; its
+            // headers still say what it was (see `Interceptor::unread`).
+            wanted.push("network.responseStarted");
+            // Held there too: Chrome reports a response's headers only once
+            // it has sniffed its type, which needs a body the page may
+            // never read; held, they come first.
+            phases.push("responseStarted");
             let collect = |types: Value| {
                 bidi.command(
                     "network.addDataCollector",
@@ -257,10 +275,7 @@ impl Interceptor {
             .await?;
         me.subscription = subscribed["subscription"].as_str().map(str::to_owned);
         let intercept = bidi
-            .command(
-                "network.addIntercept",
-                scope(json!({"phases": ["beforeRequestSent"]})),
-            )
+            .command("network.addIntercept", scope(json!({"phases": phases})))
             .await?;
         me.intercept = Some(
             intercept["intercept"]
@@ -325,6 +340,7 @@ impl Interceptor {
             let _ = stop.send(());
             let _ = task.await;
         }
+        self.unread().await;
         for (method, params) in self.cleanup() {
             if let Err(e) = bidi.command(method, params).await {
                 tool_errors.push(format!("{method}: {e}"));
@@ -353,6 +369,58 @@ impl Interceptor {
             recorded: state.slots.drain(..).flatten().collect(),
             incomplete,
             tool_errors,
+        }
+    }
+
+    /// Tapes each request still waiting whose response started but never
+    /// completed: the page looked at the status and never read the body (a
+    /// missing optional file, say), so the browser never reported it
+    /// complete. The body is taped when the browser can give it whole;
+    /// otherwise an error status (not 2xx) is taped with no body, which is
+    /// what the page saw. A successful response whose body is still coming
+    /// (a stream) stays incomplete.
+    async fn unread(&self) {
+        let started: Vec<_> = {
+            let state = lock(&self.state);
+            state
+                .waiting
+                .keys()
+                .filter_map(|key| state.started.get(key).map(|r| (key.clone(), r.clone())))
+                .collect()
+        };
+        let bidi = self.owner.bidi();
+        for ((id, redirect_count), response) in started {
+            let mut data = json!({"dataType": "response", "request": id});
+            if let Some(collector) = &self.collector {
+                data["collector"] = json!(collector);
+                data["disown"] = json!(true);
+            }
+            let got =
+                tokio::time::timeout(UNREAD_BODY_WAIT, bidi.command("network.getData", data)).await;
+            let status = response["status"].as_u64().unwrap_or(0) as u16;
+            let (body, encoding) = match got {
+                Ok(Ok(got)) => tape_body(&got["bytes"]),
+                _ if !(200..300).contains(&status) => (None, None),
+                _ => continue,
+            };
+            let mut state = lock(&self.state);
+            let Some((slot, request)) = state.waiting.remove(&(id, redirect_count)) else {
+                continue;
+            };
+            let headers = tape_headers(&response["headers"]).map(|mut h| {
+                h.retain(|k, _| !UNTAPED_HEADERS.contains(&k.as_str()));
+                h
+            });
+            let body = body.filter(|b| !b.is_empty());
+            state.slots[slot] = Some(TapeEntry {
+                request,
+                response: TapeResponse {
+                    status,
+                    headers: headers.filter(|h| !h.is_empty()),
+                    encoding: body.as_ref().and(encoding),
+                    body,
+                },
+            });
         }
     }
 
@@ -699,6 +767,7 @@ impl Task {
             let result = match event.method.as_str() {
                 "network.beforeRequestSent" => self.before_request(&event.params).await,
                 "network.responseCompleted" => self.completed(&event.params).await,
+                "network.responseStarted" => self.started(&event.params).await,
                 "network.fetchError" => {
                     self.failed(&event.params);
                     Ok(())
@@ -1067,6 +1136,39 @@ impl Task {
                 None
             }
         }
+    }
+
+    /// Keeps the response of a waiting request whose headers arrived, and
+    /// lets it go on. A response the gate answered itself (a fixture, the
+    /// browser's favicon) may already be gone; only one sent to the network
+    /// failing to go on is Plumb's failure.
+    async fn started(&mut self, params: &Value) -> ToolResult<()> {
+        let id = params["request"]["request"].as_str().unwrap_or_default();
+        let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
+        let key = (id.to_owned(), redirect_count);
+        let sent = {
+            let mut state = lock(&self.state);
+            let sent = state.waiting.contains_key(&key);
+            if sent {
+                state.started.insert(key, params["response"].clone());
+            }
+            sent
+        };
+        if !self.ours(params) {
+            return Ok(());
+        }
+        let continued = self
+            .owner
+            .bidi()
+            .command("network.continueResponse", json!({"request": id}))
+            .await;
+        if let (Err(e), true) = (continued, sent) {
+            let url = params["request"]["url"].as_str().unwrap_or_default();
+            lock(&self.state).tool_errors.push(format!(
+                "{url}: the browser refused network.continueResponse: {e}"
+            ));
+        }
+        Ok(())
     }
 
     fn failed(&mut self, params: &Value) {
