@@ -118,6 +118,20 @@ jobs:
           node-version: 22
       - name: "Stage 0: build plumb with cargo"
         run: cargo build --release -p plumb
+      # Diagnosis (to be removed): log every chromedriver session verbosely.
+      - name: Wrap chromedriver to keep its logs
+        id: wrap
+        env:
+          REAL: ${{ steps.chrome.outputs.chromedriver-path }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cdlogs"
+          w="$RUNNER_TEMP/chromedriver-logged"
+          printf '#!/bin/sh\nexec "%s" --verbose --log-path="%s/cd-$$.log" "$@"\n' "$REAL" "$RUNNER_TEMP/cdlogs" > "$w"
+          chmod +x "$w"
+          cat "$w"
+          echo "path=$w" >> "$GITHUB_OUTPUT"
+          "${{ steps.chrome.outputs.chrome-path }}" --version
+          "$REAL" --version
       - name: "Stage 1: plumb tests plumb-act in real Chrome"
         run: |
           rm -rf target/plumb
@@ -127,11 +141,13 @@ jobs:
           PLUMB_BROWSER: chrome
           PLUMB_REQUIRE_BROWSER: "1"
           PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          PLUMB_CHROMEDRIVER: ${{ steps.wrap.outputs.path }}
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: plumb-timelines-macos-act
-          path: target/plumb/timelines
+          path: |
+            target/plumb/timelines
+            ${{ runner.temp }}/cdlogs
           retention-days: 7
