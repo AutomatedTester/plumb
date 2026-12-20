@@ -34,6 +34,12 @@ export interface ClockLink {
   changed(): void;
   /** Reports a busy with this single reason at once. */
   mark(reason: string): void;
+  /**
+   * An advance has run what fell due. In a frame, the idle probe reports
+   * what is pending at once, so the top-level document hears of it before
+   * the daemon advances that document and its idle can count.
+   */
+  settled(): void;
   /** The window's own timers, when the clock was installed first. */
   native?: NativeTimers;
 }
@@ -61,5 +67,6 @@ export function clockLink(win: object): ClockLink {
     reasons: () => [],
     changed: () => {},
     mark: () => {},
+    settled: () => {},
   });
 }

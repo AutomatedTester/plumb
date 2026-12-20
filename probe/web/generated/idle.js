@@ -54,6 +54,8 @@ var __plumbIdle = (() => {
       changed: () => {
       },
       mark: () => {
+      },
+      settled: () => {
       }
     };
   }
@@ -239,7 +241,9 @@ var __plumbIdle = (() => {
     const isChild = win.top !== void 0 && win.top !== target;
     const clock = clockLink(target);
     clock.changed = () => tracker.recheck();
-    clock.mark = (reason) => tracker.mark(reason);
+    clock.mark = isChild ? () => tracker.recheck() : (reason) => tracker.mark(reason);
+    clock.settled = isChild ? () => tracker.flush() : () => {
+    };
     tracker.addCheck(() => clock.reasons());
     const virtual = clock.virtual;
     const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
