@@ -79,7 +79,8 @@ pub struct Actor<'a> {
 }
 
 impl<'a> Actor<'a> {
-    /// An actor using `plumb-semantic`'s locator resolution and the default limits.
+    /// An actor using `plumb-semantic`'s locator resolution and the default
+    /// limits.
     pub fn new(
         browser: &'a dyn BrowserSession,
         tree: &'a dyn TreeSource,

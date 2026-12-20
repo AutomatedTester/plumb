@@ -1,4 +1,4 @@
-// A simulated daemon for the e2e suite until it runs on the real daemon.
+// A simulated daemon, the e2e suite's default target.
 // It plays the daemon, the browser and the live view in one process:
 // app.open renders the live view for the URL's #run=&event= deep link over
 // testdata/timelines, and locators resolve against the view's semantic
@@ -7,7 +7,7 @@
 // view's real behaviour.
 //
 // It is a test double, not a second implementation: no settling, no frames,
-// no timeline. Pointing the suite at the real daemon replaces it.
+// no timeline.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {

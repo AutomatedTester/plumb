@@ -43,8 +43,8 @@ test everything; read it too.
 
 ## Who owns what
 
-Stay inside the paths your area owns. A change outside them goes to that
-area's work, or in its own pull request. This table mirrors the one in
+Stay inside the paths of the area you work on. A change outside them goes
+to the work on that area, or in its own pull request. This table mirrors the one in
 CONTRIBUTING.md; change both together.
 
 | Path | Area |

@@ -57,8 +57,8 @@ pub fn by_role_name(role: &str, name: &str) -> Locator {
     }
 }
 
-/// Matches role and name exactly, the way `plumb-semantic`'s resolver does for these
-/// simple trees.
+/// Matches role and name exactly, the way `plumb-semantic`'s resolver does
+/// for these simple trees.
 pub fn resolve(tree: &Node, locator: &Locator) -> ToolResult<Resolution> {
     fn walk<'a>(n: &'a Node, l: &Locator, out: &mut Vec<&'a Node>) {
         let role_ok = l.role.as_deref().map_or(true, |r| r == n.role);

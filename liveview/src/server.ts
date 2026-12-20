@@ -2,8 +2,8 @@
 //
 //   node liveview/dist/server.js --timelines testdata/timelines [--listen 127.0.0.1:0]
 //
-// Prints "listening on http://HOST:PORT/" once ready. The wired engine moves
-// serving into the daemon; until then the e2e suite starts this server.
+// Prints "listening on http://HOST:PORT/" once ready. `plumb view` serves the
+// live view too; the e2e suite starts this server.
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";

@@ -4,7 +4,7 @@ Plumb climbs its own adoption ladder on its live view:
 
 | Rung | Here | What it is |
 | --- | --- | --- |
-| 1: Record | `rung1/` | A stock WebdriverIO suite in BiDi mode: CSS selectors and WebdriverIO's own waits, no Plumb code. CI points it at Plumb's WebDriver endpoint (`PLUMB_WEBDRIVER_URL=http://host:port`; the BiDi WebSocket comes from the session) so Plumb records it. No probe, so its runs are declared nondeterministic, and the no-sleep lint does not apply. |
+| 1: Record | `rung1/` | A stock WebdriverIO suite in BiDi mode: CSS selectors and WebdriverIO's own waits, no Plumb code. Setting `PLUMB_WEBDRIVER_URL=http://host:port` to Plumb's WebDriver endpoint points it at Plumb (the BiDi WebSocket comes from the session), so Plumb records it. No probe, so its runs are declared nondeterministic, and the no-sleep lint does not apply. |
 | 2: Probe | `suite/` | The same behaviour through `@plumb/client`, by role and name only, with no sleeps, waits, retries or polling. |
 | 5: Impact graph | `crates/plumb-build` | Change-aware reruns of both. |
 
@@ -17,7 +17,7 @@ rung1/*.rung1.ts   rung 1: a stock WebdriverIO BiDi suite of the live view
 suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log, the world (what answered each request, the clock)
 src/liveview.ts    the live view described by meaning (roles and names)
 src/harness.ts     starts the daemon the suite talks to; one session per test
-src/sim.ts         a simulated daemon over testdata/timelines (until the suite runs on the real daemon)
+src/sim.ts         a simulated daemon over testdata/timelines, the suite's default target
 src/lint.ts        the no-sleep lint; also requires each suite file's `// @live` header
 src/outcome.ts     tells tool errors apart from the app's failures
 ```

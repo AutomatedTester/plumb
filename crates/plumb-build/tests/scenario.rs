@@ -1,5 +1,6 @@
-//! The build driver's acceptance scenario on a generated repo with real tools: a Cargo
-//! workspace (`app` depends on `core`) and an npm workspace (`@x/web`).
+//! The build driver's acceptance scenario on a generated repo with real
+//! tools: a Cargo workspace (`app` depends on `core`) and an npm workspace
+//! (`@x/web`).
 //!
 //! 1. The first `test affected` runs every test.
 //! 2. A rerun with no changes skips 100% of tests, naming the hash.
