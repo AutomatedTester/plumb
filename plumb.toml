@@ -34,6 +34,9 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 [build.targets."cargo:plumb-act"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
+[build.targets."cargo:plumb-world"]
+env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
+
 [build.targets."cargo:plumb-engine"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
