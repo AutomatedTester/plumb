@@ -167,9 +167,30 @@ mod tests {
 
     #[tokio::test]
     async fn after_a_load_the_first_idle_ends_the_wait() {
-        let p = page_saying(vec![ProbeMessage::Idle { version: 1 }]);
+        let p = page_saying(vec![busy(&["load"]), ProbeMessage::Idle { version: 1 }]);
         let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
         assert_eq!(s.version, 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_load_signals_left_over_from_the_last_page_are_ignored() {
+        // The old page went busy and idle again after the last settle; the
+        // new page's probe starts busy with "load".
+        let p = page_saying(vec![
+            busy(&["timer"]),
+            ProbeMessage::Idle { version: 9 },
+            busy(&["load", "fetch GET /app.js"]),
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
+        assert_eq!(s.version, 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_load_an_idle_without_the_new_page_is_not_idle() {
+        let p = page_saying(vec![ProbeMessage::Idle { version: 9 }]);
+        let err = settle(&p, SettleFrom::Load, SHORT).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
     }
 
     #[tokio::test]
