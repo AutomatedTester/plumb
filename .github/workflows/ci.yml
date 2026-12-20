@@ -36,9 +36,10 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      # Both legs install Chrome: rung 1 of the e2e suite drives Chrome
-      # straight through chromedriver, whichever browser Plumb drives.
+      # Every browser test, rung 1 included, drives the browser
+      # PLUMB_BROWSER names, so only the Chrome leg installs Chrome.
       - name: Install Chrome and a matching chromedriver
+        if: matrix.browser == 'chrome'
         id: chrome
         uses: browser-actions/setup-chrome@v1
         with:
@@ -94,4 +95,53 @@ jobs:
           path: |
             target/plumb/timelines
             target/plumb/e2e-daemons
+          retention-days: 7
+
+  # Typing selects a field's text with Command+A on a Mac and Control+A
+  # everywhere else. The Linux legs only prove the Control path, so this job
+  # runs plumb-act's real-browser tests on macOS to prove the Command path.
+  macos-act:
+    name: Plumb tests plumb-act on macOS (Command+A typing)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      # The runner's own Google Chrome and its matching chromedriver. The
+      # Chromium build setup-chrome installs on macOS cannot start its
+      # sandboxed helpers (their Mach port lookups are denied), so every
+      # page hangs.
+      - name: Use the runner's Google Chrome and chromedriver
+        id: chrome
+        run: |
+          chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          driver="$CHROMEWEBDRIVER/chromedriver"
+          "$chrome" --version
+          "$driver" --version
+          echo "chrome-path=$chrome" >> "$GITHUB_OUTPUT"
+          echo "chromedriver-path=$driver" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: "Stage 0: build plumb with cargo"
+        run: cargo build --release -p plumb
+      - name: "Stage 1: plumb tests plumb-act in real Chrome"
+        run: |
+          rm -rf target/plumb
+          ./target/release/plumb test --filter plumb-act
+        env:
+          PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
+          PLUMB_BROWSER: chrome
+          PLUMB_REQUIRE_BROWSER: "1"
+          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+      - name: Keep the run's timelines
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plumb-timelines-macos-act
+          path: target/plumb/timelines
           retention-days: 7
