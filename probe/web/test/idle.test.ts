@@ -1,0 +1,308 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { IdleTracker, installIdle, type IdleMessage } from "../src/idle.ts";
+
+/** Lets queued microtasks (the tracker's re-check) run. */
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function tracker(version = 1) {
+  const sent: IdleMessage[] = [];
+  const t = new IdleTracker((m) => sent.push(m), () => version, queueMicrotask);
+  return { t, sent };
+}
+
+test("work that starts and ends reports busy then idle with the tree version", async () => {
+  const { t, sent } = tracker(7);
+  const end = t.begin("fetch GET /api/orders");
+  await tick();
+  end();
+  await tick();
+  assert.deepEqual(sent, [
+    { type: "busy", reasons: ["fetch GET /api/orders"] },
+    { type: "idle", version: 7 },
+  ]);
+});
+
+test("every input reports busy with reason input at once, then idle", async () => {
+  const { t, sent } = tracker();
+  t.input();
+  assert.deepEqual(sent, [{ type: "busy", reasons: ["input"] }]);
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("an input that starts work stays busy until the work ends", async () => {
+  const { t, sent } = tracker();
+  t.input();
+  const end = t.begin("fetch POST /api/pay");
+  await tick();
+  assert.deepEqual(sent, [
+    { type: "busy", reasons: ["input"] },
+    { type: "busy", reasons: ["fetch POST /api/pay"] },
+  ]);
+  end();
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("all pending reasons are named together", async () => {
+  const { t, sent } = tracker();
+  t.begin("fetch GET /a");
+  t.begin("timer 300ms");
+  await tick();
+  assert.deepEqual(sent, [{ type: "busy", reasons: ["fetch GET /a", "timer 300ms"] }]);
+});
+
+test("ending the same work twice is harmless", async () => {
+  const { t, sent } = tracker();
+  const end = t.begin("x");
+  end();
+  end();
+  await tick();
+  assert.deepEqual(sent, []);
+  assert.equal(t.idle, true);
+});
+
+test("declared periodic work is ignored, one-off registered work is not", async () => {
+  const { t, sent } = tracker();
+  t.register("analytics-flush", true);
+  await tick();
+  assert.deepEqual(sent, []);
+  const done = t.register("checkout-sync", false);
+  await tick();
+  assert.deepEqual(sent, [{ type: "busy", reasons: ["work checkout-sync"] }]);
+  done();
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+/** Just enough of a window for the instrumentation. */
+function fakeWindow() {
+  const listeners = new Map<string, Array<() => void>>();
+  const timers = new Map<number, () => void>();
+  const frames = new Map<number, () => void>();
+  let nextId = 1;
+  let resolveFetch: (r: unknown) => void = () => {};
+  let resolveBody: (v: unknown) => void = () => {};
+  const win: Record<string, unknown> & {
+    fetch: (input: unknown, init?: unknown) => Promise<unknown>;
+    setTimeout: (cb: () => void, ms?: number) => number;
+    clearTimeout: (id: number) => void;
+    requestAnimationFrame: (cb: () => void) => number;
+    cancelAnimationFrame: (id: number) => void;
+    addEventListener: (type: string, cb: () => void) => void;
+    document: { getAnimations: () => Array<{ playState: string; effect: unknown }> };
+  } = {
+    fetch: (_input: unknown, _init?: unknown) =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
+    setTimeout: (cb: () => void, _ms?: number) => {
+      const id = nextId++;
+      timers.set(id, cb);
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
+    },
+    requestAnimationFrame: (cb: () => void) => {
+      const id = nextId++;
+      frames.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame: (id: number) => {
+      frames.delete(id);
+    },
+    addEventListener: (type: string, cb: () => void) => {
+      listeners.set(type, [...(listeners.get(type) ?? []), cb]);
+    },
+    document: { getAnimations: () => [] as Array<{ playState: string; effect: unknown }> },
+  };
+  return {
+    win,
+    fire: (type: string) => (listeners.get(type) ?? []).forEach((cb) => cb()),
+    runTimer: (id: number) => {
+      const cb = timers.get(id);
+      timers.delete(id);
+      cb?.();
+    },
+    runFrames: () => {
+      const due = [...frames.values()];
+      frames.clear();
+      due.forEach((cb) => cb());
+    },
+    resolveFetch: () =>
+      resolveFetch({
+        ok: true,
+        json: () =>
+          new Promise((resolve) => {
+            resolveBody = resolve;
+          }),
+      }),
+    resolveBody: () => resolveBody({ total: 42 }),
+  };
+}
+
+function installed() {
+  const w = fakeWindow();
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  return { ...w, t, sent };
+}
+
+test("a pending fetch is busy until it settles, named by method and URL", async () => {
+  const p = installed();
+  const pending = p.win.fetch("/api/orders", { method: "POST" });
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["fetch POST /api/orders"] }]);
+  p.resolveFetch();
+  await pending;
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a timer that is due is busy until it fires or is cleared", async () => {
+  const p = installed();
+  const a = p.win.setTimeout(() => {}, 300);
+  const b = p.win.setTimeout(() => {}, 10);
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["timer 300ms", "timer 10ms"] }]);
+  p.runTimer(a);
+  p.win.clearTimeout(b);
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a pending animation frame is a pending render", async () => {
+  const p = installed();
+  p.win.requestAnimationFrame(() => {});
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["render"] }]);
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a committing input is seen before the page's own handlers", async () => {
+  const p = installed();
+  for (const type of ["pointerdown", "keydown", "wheel"]) {
+    p.fire(type);
+  }
+  assert.equal(p.sent.filter((m) => m.type === "busy").length, 3);
+  p.fire("pointermove");
+  assert.equal(p.sent.filter((m) => m.type === "busy").length, 3);
+});
+
+test("a running finite animation is busy; an infinite one is periodic and ignored", async () => {
+  const w = fakeWindow();
+  let animations = [
+    { playState: "running", effect: { getComputedTiming: () => ({ iterations: 1 }) } },
+    { playState: "running", effect: { getComputedTiming: () => ({ iterations: Infinity }) } },
+  ];
+  w.win.document.getAnimations = () => animations;
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  t.input();
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "busy", reasons: ["animation"] });
+  animations = [];
+  w.runFrames();
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a press stays busy until the button is released", async () => {
+  const p = installed();
+  p.fire("pointerdown");
+  await tick();
+  assert.notDeepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.fire("pointerup");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a key stays busy until it is released", async () => {
+  const p = installed();
+  p.fire("keydown");
+  await tick();
+  assert.notDeepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.fire("keyup");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("only the input mark is exactly [input]; pending input has its own reason", async () => {
+  const p = installed();
+  p.fire("pointerdown");
+  await tick();
+  const marks = p.sent.filter((m) => m.type === "busy" && m.reasons.join() === "input");
+  assert.equal(marks.length, 1);
+});
+
+test("a frame inside a frame does not install a second tracker", async () => {
+  const w = fakeWindow();
+  w.win["top"] = {};
+  w.win["self"] = w.win;
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  w.fire("pointerdown");
+  w.win.setTimeout(() => {}, 10);
+  await tick();
+  assert.deepEqual(sent, []);
+});
+
+test("a timer re-armed from its own callback is a poll, not pending work", async () => {
+  const p = installed();
+  let rearmed = 0;
+  const id = p.win.setTimeout(() => {
+    rearmed = p.win.setTimeout(() => {}, 1000);
+  }, 1000);
+  p.runTimer(id);
+  await tick();
+  assert.ok(rearmed > 0);
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("an animation loop is not a pending render", async () => {
+  const p = installed();
+  const loop = () => {
+    p.win.requestAnimationFrame(loop);
+  };
+  p.win.requestAnimationFrame(loop);
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("leaving the page is busy until the next page's probe takes over", async () => {
+  const p = installed();
+  p.fire("pagehide");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["navigation"] });
+});
+
+test("a fetch is busy until its body has been read", async () => {
+  const p = installed();
+  const r = (await (async () => {
+    const pending = p.win.fetch("/api/total");
+    p.resolveFetch();
+    return pending;
+  })()) as { json: () => Promise<unknown> };
+  const body = r.json();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["read GET /api/total"] });
+  p.resolveBody();
+  await body;
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("scrolling is busy until it ends", async () => {
+  const p = installed();
+  p.fire("scroll");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["scroll"] });
+  p.fire("scrollend");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});

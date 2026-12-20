@@ -1,0 +1,94 @@
+//! What the daemon delegates to: the browser, semantic model, actions,
+//! timeline and build driver, behind one trait.
+//!
+//! The daemon itself owns sessions, run ids, params decoding, byte budgets
+//! and error shaping. An [`Engine`] only does the work. Every method has a
+//! default that answers `not_implemented`, so an engine can be wired up one
+//! workstream at a time and [`Unwired`] is a valid engine on its own.
+
+use async_trait::async_trait;
+use plumb_protocol::{
+    protocol::{
+        ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
+        AssertResult, AssertStateParams, BuildRunParams, Error, Node, RunItem, TestRunParams,
+        TimelineQueryParams,
+    },
+    timeline::Event,
+    tool::ToolError,
+};
+
+/// An engine answers with a protocol [`Error`], so it can say `not_found` or
+/// `ambiguous` as well as fail. A [`ToolError`] converts with `?` or `.into()`.
+pub type EngineResult<T> = Result<T, Error>;
+
+/// One open session, as the daemon tracks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub id: String,
+    /// The run this session's events are recorded under.
+    pub run: String,
+}
+
+fn ni<T>(what: &'static str) -> EngineResult<T> {
+    Err(ToolError::NotImplemented(what).into())
+}
+
+#[async_trait]
+pub trait Engine: Send + Sync + 'static {
+    /// A session was created. Engines open browsers and timelines here.
+    async fn session_started(&self, _session: &Session) -> EngineResult<()> {
+        Ok(())
+    }
+
+    /// A session was ended. Engines release what they opened.
+    async fn session_ended(&self, _session: &Session) -> EngineResult<()> {
+        Ok(())
+    }
+
+    async fn app_open(&self, _: &Session, _: AppOpenParams) -> EngineResult<AppOpenResult> {
+        ni("app.open")
+    }
+
+    async fn act(&self, _: &Session, _: ActPerformParams) -> EngineResult<ActPerformResult> {
+        ni("act.perform")
+    }
+
+    /// The whole current tree and its version. The daemon cuts it to fit.
+    async fn tree(&self, _: &Session) -> EngineResult<(u64, Node)> {
+        ni("tree.get")
+    }
+
+    async fn assert_state(&self, _: &Session, _: AssertStateParams) -> EngineResult<AssertResult> {
+        ni("assert.state")
+    }
+
+    async fn assert_history(
+        &self,
+        _: &Session,
+        _: AssertHistoryParams,
+    ) -> EngineResult<AssertResult> {
+        ni("assert.history")
+    }
+
+    /// Events of a run, filtered by run, streams and sequence range, in
+    /// sequence order. The daemon applies `max_bytes`.
+    async fn events(&self, _: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
+        ni("timeline.query")
+    }
+
+    /// Builds under a run id the daemon allocated.
+    async fn build(&self, _run: &str, _: BuildRunParams) -> EngineResult<Vec<RunItem>> {
+        ni("build.run")
+    }
+
+    /// Runs tests under a run id the daemon allocated.
+    async fn test(&self, _run: &str, _: TestRunParams) -> EngineResult<Vec<RunItem>> {
+        ni("test.run")
+    }
+}
+
+/// An engine with nothing wired in: every call is `not_implemented`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Unwired;
+
+impl Engine for Unwired {}
