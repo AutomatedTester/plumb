@@ -209,6 +209,27 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
     }
 
     #[test]
+    fn a_panic_message_stops_before_its_backtrace() {
+        let xml = r#"<testsuites><testsuite name="x">
+    <testcase name="t" classname="x">
+      <failure message="thread 't' (1) panicked at src/lib.rs:2:13">thread 't' (1) panicked at src/lib.rs:2:13:
+boom
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.</failure>
+    </testcase>
+  </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![item(
+                "x::t",
+                ItemOutcome::Fail,
+                Some("thread 't' (1) panicked at src/lib.rs:2:13: boom")
+            )]
+        );
+    }
+
+    #[test]
     fn reads_a_node_test_report_with_nested_suites() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <testsuites>
