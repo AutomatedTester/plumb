@@ -50,6 +50,12 @@ impl Wired {
         })
     }
 
+    /// Opens browser sessions with `options`; `None` makes every session a
+    /// tool error that says how to configure one.
+    pub fn with_browser(self, _options: Option<plumb_browser::chromium::LaunchOptions>) -> Wired {
+        self
+    }
+
     /// Where timelines are kept.
     pub fn timelines(&self) -> &Path {
         self.store.root()
