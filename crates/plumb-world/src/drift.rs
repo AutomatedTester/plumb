@@ -4,7 +4,14 @@
 //! taped one by shape, not by value: the status, the content type, and for
 //! JSON the keys and the type at each path. Values are expected to change.
 
-use plumb_protocol::world::{BodyEncoding, HeaderValue, Tape, TapeResponse};
+use std::sync::Arc;
+
+use plumb_protocol::{
+    tool::{ToolError, ToolResult},
+    world::{BodyEncoding, HeaderValue, Tape, TapeResponse},
+};
+
+use crate::network::HasBidi;
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
@@ -322,6 +329,17 @@ pub fn check(
             })
         })
         .collect()
+}
+
+/// Sends each of a tape's requests to the real source through the
+/// browser, in `context`, and reports the entries whose responses drifted.
+pub async fn replay<B: HasBidi>(
+    owner: Arc<B>,
+    context: &str,
+    tape: &Tape,
+) -> ToolResult<Vec<Drifted>> {
+    let _ = (owner, context, tape);
+    Err(ToolError::NotImplemented("tape replay"))
 }
 
 #[cfg(test)]
