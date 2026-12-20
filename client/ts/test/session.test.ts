@@ -40,6 +40,7 @@ const paramsDef: Record<Method, string> = {
   "clock.now": "SessionRef",
   "snapshot.save": "SnapshotSaveParams",
   "snapshot.restore": "SnapshotRestoreParams",
+  "timeline.diverge": "DivergeParams",
 };
 
 interface Call {

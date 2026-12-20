@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use plumb_protocol::{
     protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        DivergeParams, DivergeResult,
         Locator, Node, ProbeClockConfig, ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage,
         ProbeSnapshot, Request, Response, RunResult, SnapshotInfo, SnapshotKey,
         SnapshotRestoreParams, SnapshotSaveParams, SnapshotState, TreeDiff, TreeGetResult,
@@ -78,6 +79,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ProbeClockConfig" => roundtrip_as::<ProbeClockConfig>(value),
         "ProbeClockState" => roundtrip_as::<ProbeClockState>(value),
         "SnapshotKey" => roundtrip_as::<SnapshotKey>(value),
+        "DivergeParams" => roundtrip_as::<DivergeParams>(value),
+        "DivergeResult" => roundtrip_as::<DivergeResult>(value),
         "SnapshotSaveParams" => roundtrip_as::<SnapshotSaveParams>(value),
         "SnapshotRestoreParams" => roundtrip_as::<SnapshotRestoreParams>(value),
         "SnapshotInfo" => roundtrip_as::<SnapshotInfo>(value),

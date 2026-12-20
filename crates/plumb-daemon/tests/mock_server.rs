@@ -64,6 +64,7 @@ fn valid_params(method: Method) -> Value {
             "session": "s1", "name": "empty", "setup": "e2e/snapshots/empty.ts",
             "inputs": format!("sha256:{}", "ab".repeat(32))
         }),
+        Method::TimelineDiverge => json!({"run": "r1"}),
         Method::SnapshotRestore => {
             json!({"session": "s1", "id": format!("sha256:{}", "cd".repeat(32))})
         }

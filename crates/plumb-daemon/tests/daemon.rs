@@ -323,6 +323,7 @@ async fn an_unwired_daemon_answers_every_method_with_not_implemented() {
         ("test.run", json!({"selection": "all"})),
         ("clock.advance", json!({"session": s, "ms": 1000})),
         ("clock.now", json!({"session": s})),
+        ("timeline.diverge", json!({"run": run})),
         (
             "snapshot.save",
             json!({"session": s, "name": "empty", "setup": "e2e/snapshots/empty.ts",

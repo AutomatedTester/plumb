@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
 import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId } from "../src/index.ts";
-import type { SnapshotKey, SnapshotState } from "../src/index.ts";
+import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
@@ -186,4 +186,38 @@ test("snapshot requests and state are schema-valid", () => {
     origins: [{ origin: "https://x.test", local_storage: { k: "v" }, session_storage: {}, indexed_db: [] }],
   };
   assert.ok(validate("protocol", "SnapshotState", state));
+});
+
+test("timeline.diverge requests and replies are schema-valid", () => {
+  const msg = request(9, "timeline.diverge", { run: "r9", baseline: "r7", max_bytes: 4096 });
+  assert.ok(validate("protocol", "Request", msg));
+  assert.ok(validate("protocol", "DivergeParams", msg.params));
+  const replies: DivergeResult[] = [
+    { run: "r9", baseline: "r7", outcome: "same", aligned: 4, same_inputs: true, bytes: 80 },
+    {
+      run: "r9",
+      baseline: "r7",
+      outcome: "diverged",
+      aligned: 4,
+      same_inputs: true,
+      bytes: 300,
+      first: {
+        kind: "missing",
+        line: "event 4 (log): the baseline logged a warning this run did not",
+        counterpart: { seq: 4, t: 0, stream: "log", run: "r7", body: { level: "warn", text: "slow" } },
+        frames: { baseline_after: { run: "r7", seq: 5, blob: `sha256:${"ab".repeat(32)}` } },
+      },
+      nondeterminism: {},
+    },
+  ];
+  for (const r of replies) assert.ok(validate("protocol", "DivergeResult", r), JSON.stringify(r));
+  const run: Run = {
+    id: "r1",
+    started_at: "2026-12-20T15:00:00Z",
+    outcome: "pass",
+    nondeterminism: [],
+    test: "npm:@plumb/e2e::t",
+    commit: "5eeb30a0f1c3d6e2b9a4c7d8e1f2a3b4c5d6e7f8",
+  };
+  assert.ok(validate("timeline", "Run", run));
 });
