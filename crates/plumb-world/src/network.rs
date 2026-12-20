@@ -10,7 +10,8 @@
 //! | pass-through, record | `network.continueRequest` |
 //! | refused, or a tool error | `network.failRequest` |
 //!
-//! In record mode a `network.addDataCollector` keeps response bodies, and
+//! In record mode a `network.addDataCollector` keeps request and response
+//! bodies, and
 //! each recorded exchange is written once its `network.responseCompleted`
 //! arrives. An open world (`network = "open"`) intercepts nothing.
 //!
@@ -68,6 +69,16 @@ pub const MAX_RECORDED_BODY: u64 = 16 * 1024 * 1024;
 /// fetch would otherwise lose the hop from its tape. A redirect the page
 /// asked not to follow (`redirect: "manual"`) costs this wait once.
 const STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long stop waits, after the last network event, for requests that
+/// are still waiting for their response. The browser can tell the page a
+/// response is done before it sends `network.responseCompleted`; a
+/// request still open after this quiet spell (a stream, a long poll) is
+/// reported incomplete. Such requests are waited for no longer than
+/// [`RESPONSE_GRACE`] in all, even on a page whose other traffic never
+/// goes quiet.
+const RESPONSE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+const RESPONSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Anything that owns a BiDi connection the interceptor can use.
 pub trait HasBidi: Send + Sync + 'static {
@@ -157,7 +168,7 @@ struct State {
     /// Redirect hops due next, by request and redirect count: each is
     /// settled once the browser announces the hop, sends its response, or
     /// the request fails.
-    next_hops: HashSet<(String, u64)>,
+    next_hops: HashMap<(String, u64), Option<String>>,
     tool_errors: Vec<String>,
 }
 
@@ -220,16 +231,25 @@ impl Interceptor {
             "network.responseCompleted",
             "network.fetchError",
         ];
+        let mut request_bodies = false;
         if options.mode == Mode::Record {
-            let collector = bidi
-                .command(
+            let collect = |types: Value| {
+                bidi.command(
                     "network.addDataCollector",
                     scope(json!({
-                        "dataTypes": ["response"],
+                        "dataTypes": types,
                         "maxEncodedDataSize": MAX_RECORDED_BODY,
                     })),
                 )
-                .await?;
+            };
+            // A browser that can't keep request data still tapes responses.
+            let collector = match collect(json!(["request", "response"])).await {
+                Ok(collector) => {
+                    request_bodies = true;
+                    collector
+                }
+                Err(_) => collect(json!(["response"])).await?,
+            };
             me.collector = collector["collector"].as_str().map(str::to_owned);
         }
         let subscribed = bidi
@@ -255,9 +275,11 @@ impl Interceptor {
             gate,
             intercept: me.intercept.clone(),
             collector: me.collector.clone(),
+            request_bodies,
             fixtures: Fixtures { root: options.root },
             bodies: JoinSet::new(),
-            seen: HashSet::new(),
+            seen: HashMap::new(),
+            done: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
         };
@@ -288,9 +310,7 @@ impl Interceptor {
         let mut tool_errors = Vec::new();
         let owner = self.owner.clone();
         let bidi = owner.bidi();
-        if self.task.as_ref().is_some_and(|t| !t.is_finished()) {
-            self.wait_for_next_hops().await;
-        }
+        self.wait_for_stragglers().await;
         // Barrier: every event sent before this reply is already queued,
         // and the task handles queued events before it ends.
         if let Some(intercept) = self.intercept.take() {
@@ -311,6 +331,15 @@ impl Interceptor {
             }
         }
         let mut state = lock(&self.state);
+        // A hop the browser followed but never reported reached the
+        // network without the gate (a Chrome gap): never a quiet pass.
+        let mut skipped: Vec<_> = state.next_hops.drain().filter_map(|(_, hop)| hop).collect();
+        skipped.sort();
+        for hop in skipped {
+            state.tool_errors.push(format!(
+                "{hop} reached the network without passing the gate (a browser gap)"
+            ));
+        }
         let incomplete = state
             .waiting
             .values()
@@ -327,22 +356,35 @@ impl Interceptor {
         }
     }
 
-    /// Waits, up to [`STRAGGLER_GRACE`], until no redirect is waiting
-    /// for its next hop. A request still waiting for its response is not
-    /// waited for: it may never end (a stream, a long poll), and is
-    /// reported incomplete.
-    async fn wait_for_next_hops(&self) {
-        let deadline = tokio::time::Instant::now() + STRAGGLER_GRACE;
+    /// Waits, up to [`STRAGGLER_GRACE`] in all, until no redirect is
+    /// waiting for its next hop and no request is waiting for its
+    /// response. A request waiting for its response is waited for only
+    /// until [`RESPONSE_QUIET`] passes with no network event, and for no
+    /// more than [`RESPONSE_GRACE`]: it may never end (a stream, a long
+    /// poll), and is then reported incomplete. Nothing is waited for once
+    /// the event task has ended.
+    async fn wait_for_stragglers(&self) {
+        let start = tokio::time::Instant::now();
+        let deadline = start + STRAGGLER_GRACE;
+        let responses_deadline = start + RESPONSE_GRACE;
         loop {
+            if self.task.as_ref().map_or(true, |t| t.is_finished()) {
+                return;
+            }
             let progress = self.progress.notified();
             tokio::pin!(progress);
             progress.as_mut().enable();
-            {
-                if lock(&self.state).next_hops.is_empty() {
+            let until = {
+                let state = lock(&self.state);
+                if !state.next_hops.is_empty() {
+                    deadline
+                } else if !state.waiting.is_empty() {
+                    responses_deadline.min(tokio::time::Instant::now() + RESPONSE_QUIET)
+                } else {
                     return;
                 }
-            }
-            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+            };
+            if tokio::time::timeout_at(until, progress).await.is_err() {
                 return;
             }
         }
@@ -576,6 +618,13 @@ fn bytes_text(v: &Value) -> Option<String> {
     }
 }
 
+/// Whether a request with this method can carry a body worth taping.
+fn has_request_body(method: &str) -> bool {
+    !["GET", "HEAD", "OPTIONS"]
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(method))
+}
+
 /// A BiDi `BytesValue` as a tape body: UTF-8 text when it is, else base64.
 fn tape_body(v: &Value) -> (Option<String>, Option<BodyEncoding>) {
     let Some(value) = v["value"].as_str() else {
@@ -602,6 +651,8 @@ struct Task {
     gate: Gate,
     intercept: Option<String>,
     collector: Option<String>,
+    /// Whether the collector keeps request data.
+    request_bodies: bool,
     fixtures: Fixtures,
     /// Record mode: response bodies being fetched, off the event path so a
     /// slow `network.getData` never holds up answering a request.
@@ -609,8 +660,10 @@ struct Task {
     tape: Option<Tape>,
     tape_path: Option<String>,
     /// Every request and redirect hop the browser announced with
-    /// `network.beforeRequestSent`, ours or not.
-    seen: HashSet<(String, u64)>,
+    /// `network.beforeRequestSent`, ours or not, with its method and URL.
+    seen: HashMap<(String, u64), (String, String)>,
+    /// Every request and redirect hop whose response completed.
+    done: HashSet<(String, u64)>,
 }
 
 impl Task {
@@ -678,7 +731,19 @@ impl Task {
             params["redirectCount"].as_u64().unwrap_or(0),
         );
         lock(&self.state).next_hops.remove(&hop);
-        self.seen.insert(hop);
+        self.seen.insert(
+            hop,
+            (
+                params["request"]["method"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                params["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        );
         if escaped(params) {
             let request = &params["request"];
             lock(&self.state).tool_errors.push(format!(
@@ -819,11 +884,13 @@ impl Task {
             let mut state = lock(&self.state);
             state.next_hops.remove(&(id.to_owned(), redirect_count));
             let response = &params["response"];
+            let hop = (id.to_owned(), redirect_count + 1);
             // Only the statuses a browser follows.
             let redirects = matches!(
                 response["status"].as_u64(),
                 Some(301 | 302 | 303 | 307 | 308)
-            ) && !self.seen.contains(&(id.to_owned(), redirect_count + 1))
+            ) && !self.seen.contains_key(&hop)
+                && !self.done.contains(&hop)
                 && response["headers"].as_array().is_some_and(|headers| {
                     headers.iter().any(|h| {
                         h["name"]
@@ -832,11 +899,14 @@ impl Task {
                     })
                 });
             if redirects {
-                state.next_hops.insert((id.to_owned(), redirect_count + 1));
+                let hidden = self.hidden_hop(id, redirect_count, params);
+                state.next_hops.insert(hop, hidden);
             }
             state.waiting.remove(&(id.to_owned(), redirect_count))
         };
-        let Some((slot, request)) = waiting.or_else(|| self.unseen(params)) else {
+        let taped = waiting.or_else(|| self.unseen(params));
+        self.done.insert((id.to_owned(), redirect_count));
+        let Some((slot, request)) = taped else {
             return Ok(());
         };
         let response = &params["response"];
@@ -862,27 +932,88 @@ impl Task {
                 .headers
                 .as_ref()
                 .is_some_and(|h| h.contains_key("location"));
-        if redirect {
-            lock(&self.state).slots[slot] = Some(entry);
-            return Ok(());
-        }
-        let mut data = json!({"dataType": "response", "request": id});
-        if let Some(collector) = &self.collector {
-            data["collector"] = json!(collector);
-            data["disown"] = json!(true);
-        }
+        // Request data is kept, not disowned: every hop of a redirect that
+        // resends its body (307, 308) shares the request's id. Removing the
+        // collector at stop frees it.
+        let data = |data_type: &str, disown: bool| {
+            let mut data = json!({"dataType": data_type, "request": id});
+            if let Some(collector) = &self.collector {
+                data["collector"] = json!(collector);
+                data["disown"] = json!(disown);
+            }
+            data
+        };
+        // Only a request that carries a body has request data.
+        let body_size = params["request"]["bodySize"].as_u64().unwrap_or(0);
+        let request_data = (self.request_bodies && has_request_body(&entry.request.method))
+            .then(|| data("request", false));
+        let response_data = (!redirect).then(|| data("response", true));
+        let what = format!("{} {}", entry.request.method, entry.request.url);
         let owner = self.owner.clone();
         let state = self.state.clone();
         self.bodies.spawn(async move {
-            // An empty answer has no data to get.
-            if let Ok(got) = owner.bidi().command("network.getData", data).await {
-                let (body, encoding) = tape_body(&got["bytes"]);
-                entry.response.body = body.filter(|b| !b.is_empty());
-                entry.response.encoding = encoding;
+            // An empty body has no data to get, so a failed getData is one.
+            let get = |data: Value| {
+                let owner = owner.clone();
+                async move {
+                    match owner.bidi().command("network.getData", data).await {
+                        Ok(got) => {
+                            let (body, encoding) = tape_body(&got["bytes"]);
+                            (body.filter(|b| !b.is_empty()), encoding)
+                        }
+                        Err(_) => (None, None),
+                    }
+                }
+            };
+            if let Some(data) = request_data {
+                (entry.request.body, entry.request.encoding) = get(data).await;
+                if entry.request.body.is_none() {
+                    entry.request.encoding = None;
+                    // Too big to keep, or gone: a replay would send no body.
+                    if body_size > 0 {
+                        lock(&state).tool_errors.push(format!(
+                            "{what}: its {body_size}-byte request body could not be taped"
+                        ));
+                    }
+                }
+            }
+            if let Some(data) = response_data {
+                (entry.response.body, entry.response.encoding) = get(data).await;
+                if entry.response.body.is_none() {
+                    entry.response.encoding = None;
+                }
             }
             lock(&state).slots[slot] = Some(entry);
         });
         Ok(())
+    }
+
+    /// The name of a redirect's next hop that the browser followed without
+    /// reporting it, when the gate would have held it: `None` when it
+    /// cannot tell, or the hop is not the gate's to answer.
+    ///
+    /// Chrome (seen on 159) can follow a redirect and send no event for the
+    /// next hop; its `network.responseCompleted` for the redirect then names
+    /// the target as the request's URL. That is how a hidden hop is told
+    /// from a redirect the page did not follow (`fetch` with `redirect:
+    /// "manual"`), whose URL stays the one the browser announced.
+    fn hidden_hop(&self, id: &str, redirect_count: u64, params: &Value) -> Option<String> {
+        let (method, announced) = self.seen.get(&(id.to_owned(), redirect_count))?;
+        let target = params["request"]["url"].as_str()?;
+        if target == announced || !on_the_network(target) {
+            return None;
+        }
+        let status = params["response"]["status"].as_u64()?;
+        // The Fetch standard's method for the next hop.
+        let method = match (status, method.as_str()) {
+            (301 | 302, "POST") => "GET",
+            (303, m) if m != "GET" && m != "HEAD" => "GET",
+            (_, m) => m,
+        };
+        match self.gate.clone().decide(method, target) {
+            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
+            _ => Some(format!("{method} {target}")),
+        }
     }
 
     /// A response to a request the gate never saw. Chrome sometimes
@@ -903,9 +1034,9 @@ impl Task {
         // Only a redirect hop whose previous hop the browser announced: a
         // request already in flight when the gate started is not ours.
         let follows_announced =
-            redirect_count > 0 && self.seen.contains(&(id.to_owned(), redirect_count - 1));
+            redirect_count > 0 && self.seen.contains_key(&(id.to_owned(), redirect_count - 1));
         if !follows_announced
-            || self.seen.contains(&(id.to_owned(), redirect_count))
+            || self.seen.contains_key(&(id.to_owned(), redirect_count))
             || !on_the_network(&url)
         {
             return None;
@@ -945,7 +1076,7 @@ impl Task {
         // and no next hop.
         let mut state = lock(&self.state);
         state.waiting.remove(&(id.to_owned(), redirect_count));
-        state.next_hops.retain(|(request, _)| request != id);
+        state.next_hops.retain(|(request, _), _| request != id);
     }
 }
 
