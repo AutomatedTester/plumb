@@ -234,6 +234,7 @@ async fn a_new_session_without_first_match_is_made() {
     };
     let addr = endpoint.local_addr();
     for caps in [
+        json!({}),
         json!({"capabilities": {}}),
         json!({"capabilities": {"alwaysMatch": {"webSocketUrl": true}}}),
     ] {
