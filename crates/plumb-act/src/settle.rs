@@ -7,6 +7,8 @@ use plumb_protocol::protocol::{
     Error, ErrorKind, LogLevel, Method, NextCall, ProbeMessage, BUSY_TIMER,
 };
 
+use plumb_timeline::TimelineWriter;
+
 use crate::ActResult;
 
 /// Which idle signal ends the wait.
@@ -54,6 +56,37 @@ pub async fn settle(
     from: SettleFrom,
     ceiling: Duration,
 ) -> ActResult<Settled> {
+    let mut escaped = Vec::new();
+    let mut settled = settle_with(browser, from, ceiling, &mut |api, detail| {
+        escaped.push((api, detail));
+        Ok(())
+    })
+    .await?;
+    settled.escaped = escaped;
+    Ok(settled)
+}
+
+/// Like [`settle`], but records each time source the clock probe reports
+/// escaping as it arrives, so none is lost when the app never settles
+/// (the probe reports each kind only once). `Settled::escaped` is empty.
+pub async fn settle_recording(
+    browser: &dyn BrowserSession,
+    from: SettleFrom,
+    ceiling: Duration,
+    timeline: &dyn TimelineWriter,
+) -> ActResult<Settled> {
+    settle_with(browser, from, ceiling, &mut |api, detail| {
+        crate::record_escapes(timeline, &[(api, detail)])
+    })
+    .await
+}
+
+async fn settle_with(
+    browser: &dyn BrowserSession,
+    from: SettleFrom,
+    ceiling: Duration,
+    on_escape: &mut (dyn FnMut(String, Option<String>) -> ActResult<()> + Send),
+) -> ActResult<Settled> {
     let deadline = tokio::time::Instant::now() + ceiling;
     // Marks still to see before an idle counts: the inputs sent, or the
     // new page's load.
@@ -64,7 +97,6 @@ pub async fn settle(
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
     let mut navigated = false;
-    let mut escaped = Vec::new();
     loop {
         let message = match tokio::time::timeout_at(deadline, browser.next_probe_message()).await {
             Ok(message) => message?,
@@ -90,12 +122,12 @@ pub async fn settle(
                     version,
                     logs,
                     navigated,
-                    escaped,
+                    escaped: Vec::new(),
                 });
             }
             ProbeMessage::Idle { .. } => pending.clear(),
             ProbeMessage::Log { level, text } => logs.push((level, text)),
-            ProbeMessage::ClockEscaped { api, detail } => escaped.push((api, detail)),
+            ProbeMessage::ClockEscaped { api, detail } => on_escape(api, detail)?,
             ProbeMessage::TreeDiff { .. } | ProbeMessage::Version { .. } => {}
         }
     }

@@ -11,7 +11,7 @@ use plumb_protocol::{
 use plumb_semantic::Resolution;
 use serde_json::{json, Value};
 
-use crate::{diff::diff, settle, ActResult, Actor, SettleFrom};
+use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom};
 
 /// Where the pipeline will press, once it has aimed on a still tree.
 struct Aim {
@@ -245,13 +245,13 @@ fn webdriver_key(c: char) -> String {
 /// Settles after `inputs` marks and records the logs; says whether a new
 /// page loaded on the way.
 async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<bool> {
-    let settled = settle(
+    let settled = settle_recording(
         actor.browser,
         SettleFrom::Input { inputs },
         actor.config.idle_ceiling,
+        actor.timeline,
     )
     .await?;
-    crate::record_escapes(actor.timeline, &settled.escaped)?;
     for (level, text) in settled.logs {
         actor.timeline.append(
             Stream::Log,
@@ -380,13 +380,13 @@ async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, at: (f64, f64)) -> ActRes
             }],
         }]))
         .await?;
-    let settled = settle(
+    settle_recording(
         actor.browser,
         SettleFrom::Input { inputs: 1 },
         actor.config.idle_ceiling,
+        actor.timeline,
     )
     .await?;
-    crate::record_escapes(actor.timeline, &settled.escaped)?;
     Ok(())
 }
 

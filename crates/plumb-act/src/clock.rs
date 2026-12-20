@@ -20,7 +20,7 @@ use plumb_browser::BrowserSession;
 use plumb_protocol::{
     protocol::{
         ClockAdvanceParams, ClockAdvanceResult, ClockState, ClockTarget, Error, ErrorKind,
-        ProbeClockConfig, ProbeClockState,
+        ProbeClockConfig, ProbeClockState, ProbeMessage,
     },
     timeline::{AdvanceReason, ClockBody, ClockMode, Stream},
     tool::ToolError,
@@ -28,7 +28,7 @@ use plumb_protocol::{
 use plumb_timeline::TimelineWriter;
 use serde_json::{json, Value};
 
-use crate::{settle, ActResult, SettleFrom};
+use crate::{settle_recording, ActResult, SettleFrom};
 
 /// One session's virtual clock: where it started, where it is, and the
 /// seed for random numbers.
@@ -37,7 +37,12 @@ pub struct VirtualClock {
     start_ms: f64,
     seed: u32,
     now_ms: Mutex<f64>,
+    /// Held for a whole advance, so two never overlap.
+    moving: tokio::sync::Mutex<()>,
 }
+
+/// The latest time `Date` can hold, in ms.
+const MAX_WALL_MS: f64 = 8.64e15;
 
 impl VirtualClock {
     /// A clock at `start_ms` (a `Date.now` value; see [`wall_ms`]).
@@ -46,6 +51,7 @@ impl VirtualClock {
             start_ms,
             seed,
             now_ms: Mutex::new(start_ms),
+            moving: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -78,17 +84,25 @@ impl VirtualClock {
         let state = probe_clock(browser, json!({"type": "clock.now"})).await?;
         Ok(ClockState {
             mode: ClockMode::Virtual,
-            t: self.run_ns(state.now_ms),
+            t: self.run_ns(state.now_ms)?,
             wall_ms: state.now_ms,
             pending: state.pending,
-            next_due: state.next_due_ms.map(|d| self.run_ns(d)),
+            next_due: state.next_due_ms.map(|d| self.run_ns(d)).transpose()?,
         })
     }
 
     /// Moves the clock by `ms`, or to the next due timer (staying put when
     /// none is pending): the probe runs everything due on the way, then
     /// this settles on the idle after the probe's mark and records the
-    /// move. An app still busy at `ceiling` fails with `not_idle`.
+    /// move. An app still busy at `ceiling` fails with `not_idle`, but the
+    /// clock has moved all the same: callers replace the clock probe's
+    /// preload from [`probe_config`](Self::probe_config) after every
+    /// advance, whatever it returned.
+    ///
+    /// The probe marks an advance with a busy whose only reason is
+    /// `timer`, which a timer due now can also send. Signals already
+    /// queued are read and set aside first, so the settle starts from the
+    /// advance; one still in flight from the page can end it early.
     pub async fn advance(
         &self,
         browser: &dyn BrowserSession,
@@ -96,6 +110,7 @@ impl VirtualClock {
         params: &ClockAdvanceParams,
         ceiling: Duration,
     ) -> ActResult<ClockAdvanceResult> {
+        let _moving = self.moving.lock().await;
         let from_ms = self.now_ms();
         let (to_ms, reason) = match (params.ms, params.to) {
             (Some(ms), None) if ms.is_finite() && ms >= 0.0 => {
@@ -113,10 +128,17 @@ impl VirtualClock {
                 ))
             }
         };
+        if to_ms > MAX_WALL_MS {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!("cannot move the clock to {to_ms}: past the latest time Date can hold"),
+            ));
+        }
+        let (from, to) = (self.run_ns(from_ms)?, self.run_ns(to_ms)?);
+        drain(browser, timeline).await?;
         let state = probe_clock(browser, json!({"type": "clock.advance", "to_ms": to_ms})).await?;
         *self.now_ms.lock().expect("clock lock") = to_ms;
-        let settled = settle(browser, SettleFrom::Clock, ceiling).await;
-        let (from, to) = (self.run_ns(from_ms), self.run_ns(to_ms));
+        let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await;
         // The clock moved whether or not the app then settled.
         let seq = timeline.append(
             Stream::Clock,
@@ -129,7 +151,6 @@ impl VirtualClock {
             })?,
         )?;
         let settled = settled?;
-        record_escapes(timeline, &settled.escaped)?;
         let cause = seq.to_string();
         for (level, text) in settled.logs {
             timeline.append(
@@ -144,14 +165,35 @@ impl VirtualClock {
             fired: state.fired,
             wall_ms: state.now_ms,
             pending: state.pending,
-            next_due: state.next_due_ms.map(|d| self.run_ns(d)),
+            next_due: state.next_due_ms.map(|d| self.run_ns(d)).transpose()?,
         })
     }
 
-    /// A `Date.now` value as nanoseconds since the clock's start.
-    fn run_ns(&self, ms: f64) -> u64 {
-        ((ms - self.start_ms).max(0.0) * 1e6).round() as u64
+    /// A `Date.now` value as nanoseconds since the clock's start. A time
+    /// before the start means the probe is out of step with the daemon.
+    fn run_ns(&self, ms: f64) -> ActResult<u64> {
+        if !(ms >= self.start_ms && ms <= MAX_WALL_MS) {
+            return Err(ToolError::Internal(format!(
+                "the page's clock reads {ms}, outside the clock's range from {}",
+                self.start_ms
+            ))
+            .into());
+        }
+        Ok(((ms - self.start_ms) * 1e6).round() as u64)
     }
+}
+
+/// Reads and sets aside the probe messages already queued, recording any
+/// escaped time sources among them.
+async fn drain(browser: &dyn BrowserSession, timeline: &dyn TimelineWriter) -> ActResult<()> {
+    // next_probe_message is cancel-safe: one not ready now stays queued.
+    while let Ok(message) = tokio::time::timeout(Duration::ZERO, browser.next_probe_message()).await
+    {
+        if let ProbeMessage::ClockEscaped { api, detail } = message? {
+            record_escapes(timeline, &[(api, detail)])?;
+        }
+    }
+    Ok(())
 }
 
 /// Records each time source the probe could not take over as a `clock`
@@ -213,7 +255,8 @@ pub fn wall_ms(text: &str) -> Option<f64> {
     if !(1..=12).contains(&mo) || !(1..=days_in_month(y, mo)).contains(&d) {
         return None;
     }
-    if h > 23 || mi > 59 || s > 60 {
+    // No leap seconds: Date cannot hold them.
+    if h > 23 || mi > 59 || s > 59 {
         return None;
     }
     let mut i = 19;
@@ -247,7 +290,8 @@ pub fn wall_ms(text: &str) -> Option<f64> {
     };
     let days = days_from_civil(y, mo, d);
     let secs = days * 86_400 + h * 3600 + mi * 60 + s - offset_min * 60;
-    Some(secs as f64 * 1000.0 + (fraction * 1000.0).round())
+    // Truncated to the millisecond, as Date.parse does.
+    Some(secs as f64 * 1000.0 + (fraction * 1000.0).floor())
 }
 
 fn days_in_month(y: i64, m: i64) -> i64 {
@@ -542,10 +586,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
         assert_eq!(clock.now_ms(), START + 10.0);
-        assert!(matches!(
-            clock_events(&t)[0],
-            ClockBody::Advance { fired: 1, .. }
-        ));
+        assert!(clock_events(&t)
+            .iter()
+            .any(|e| matches!(e, ClockBody::Advance { fired: 1, .. })));
         assert_eq!(t.declared(), vec!["clock: Worker".to_string()]);
     }
 
