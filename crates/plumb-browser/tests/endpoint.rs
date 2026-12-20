@@ -2,17 +2,10 @@
 
 mod support;
 
-use std::sync::Arc;
-
 use futures_util::{SinkExt, StreamExt};
-use plumb_browser::{
-    chromium::LaunchOptions,
-    endpoint::{Endpoint, Timelines},
-};
 use plumb_protocol::timeline::Stream;
-use plumb_timeline::TimelineWriter;
 use serde_json::{json, Value};
-use support::{serve, within, FakeTimeline};
+use support::{endpoint, serve, within};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -83,24 +76,6 @@ impl Client {
             }
         }
     }
-}
-
-async fn endpoint() -> Option<(Endpoint, Arc<FakeTimeline>)> {
-    let Some(options) = LaunchOptions::from_env() else {
-        assert!(
-            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
-        );
-        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
-    };
-    let timeline = Arc::new(FakeTimeline::default());
-    let shared = timeline.clone();
-    let timelines: Timelines = Arc::new(move || Ok(shared.clone() as Arc<dyn TimelineWriter>));
-    let endpoint = Endpoint::bind("127.0.0.1:0", options, timelines)
-        .await
-        .unwrap();
-    Some((endpoint, timeline))
 }
 
 #[tokio::test]

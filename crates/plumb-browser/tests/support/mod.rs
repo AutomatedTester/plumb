@@ -3,7 +3,12 @@
 
 use std::{future::Future, sync::Mutex, time::Duration};
 
-use plumb_browser::chromium::{Chromium, LaunchOptions};
+use std::sync::Arc;
+
+use plumb_browser::{
+    chromium::{Chromium, LaunchOptions},
+    endpoint::{Endpoint, Timelines},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -59,6 +64,25 @@ pub async fn serve(html: &'static str) -> String {
         }
     });
     format!("http://{addr}/")
+}
+
+/// Starts a BiDi endpoint whose sessions all record into one fake timeline.
+pub async fn endpoint() -> Option<(Endpoint, Arc<FakeTimeline>)> {
+    let Some(options) = LaunchOptions::from_env() else {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
+        return None;
+    };
+    let timeline = Arc::new(FakeTimeline::default());
+    let shared = timeline.clone();
+    let timelines: Timelines = Arc::new(move || Ok(shared.clone() as Arc<dyn TimelineWriter>));
+    let endpoint = Endpoint::bind("127.0.0.1:0", options, timelines)
+        .await
+        .unwrap();
+    Some((endpoint, timeline))
 }
 
 /// One appended event, as the fake timeline saw it.
