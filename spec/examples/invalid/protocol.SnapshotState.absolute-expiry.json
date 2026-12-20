@@ -1,0 +1,6 @@
+{
+  "cookies": [
+    { "name": "theme", "value": "dark", "domain": ".example.com", "path": "/", "http_only": false, "secure": true, "same_site": "none", "expiry": 1798761600 }
+  ],
+  "origins": []
+}
