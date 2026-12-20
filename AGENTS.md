@@ -50,6 +50,7 @@ CONTRIBUTING.md; change both together.
 | `crates/plumb-act`, `probe/web` (idle) | W5 settling, actions, assertions |
 | `crates/plumb-build` | W6 build driver and hashed graph |
 | `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
+| `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
 
 ## End-to-end suite (`e2e/`)
 
