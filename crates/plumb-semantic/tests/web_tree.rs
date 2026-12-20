@@ -387,8 +387,16 @@ button "Far" [focusable] {press}
 "##,
     },
     Fixture {
-        name: "an element whose visible strip is under the scrollbar is not hidden",
+        name: "an element that peeks out only beside the scrollbar is not hidden",
         html: r##"<div style="width:300vw;height:1px"></div>
+       <button style="position:absolute;left:10px;top:calc(100vh - 25px);height:40px">Low</button>"##,
+        tree: r##"
+button "Low" [focusable] {press}
+"##,
+    },
+    Fixture {
+        name: "in standards mode too, an element beside the scrollbar is not hidden",
+        html: r##"<!doctype html><div style="width:300vw;height:1px"></div>
        <button style="position:absolute;left:10px;top:calc(100vh - 25px);height:40px">Low</button>"##,
         tree: r##"
 button "Low" [focusable] {press}
