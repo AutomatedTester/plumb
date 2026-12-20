@@ -54,7 +54,7 @@ function fakeWindow() {
     reportError: (e: unknown) => errors.push(e),
     addEventListener: () => {},
     Worker: class {
-      constructor(readonly url: string) {
+      constructor(url: string) {
         escaped.push(url);
       }
     },
@@ -88,9 +88,9 @@ test("Date reads the virtual clock and still builds the dates it is given", asyn
 
 test("performance.now is 0 at the document's start and moves with the clock", async () => {
   const p = installed();
-  assert.equal(p.win.performance.now(), 0);
+  assert.equal(p.win.performance!.now(), 0);
   await p.clock.advance(START + 250);
-  assert.equal(p.win.performance.now(), 250);
+  assert.equal(p.win.performance!.now(), 250);
 });
 
 test("a timer due later waits for clock.advance, which runs timers in due order", async () => {
@@ -377,11 +377,25 @@ for (const clockFirst of [true, false]) {
   });
 }
 
-test("with the clock first, the idle probe still looks again on real frames", async () => {
+test("with the clock first, the idle probe still looks again on real frames", async (t) => {
   const w = fakeWindow();
   installClockOn(w.win, () => {}, { now_ms: START, seed: 0 }, (cb) => void setImmediate(cb));
   const sent: IdleMessage[] = [];
   (w.win as Record<string, unknown>)["document"] = { hidden: false, readyState: "complete" };
+  // startIdle's task queue is a MessageChannel: close it afterwards, or
+  // its open port keeps the test running.
+  const channels: MessageChannel[] = [];
+  const Native = globalThis.MessageChannel;
+  globalThis.MessageChannel = class extends Native {
+    constructor() {
+      super();
+      channels.push(this);
+    }
+  };
+  t.after(() => {
+    globalThis.MessageChannel = Native;
+    channels.forEach((c) => c.port1.close());
+  });
   startIdle(w.win as never, (m) => sent.push(m), () => 1);
   // The idle probe's own "look again" goes to the browser's real frames,
   // not to the virtual clock, which would never run it.
