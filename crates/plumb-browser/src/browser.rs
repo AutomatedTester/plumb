@@ -564,7 +564,7 @@ impl Browser {
         self.bidi
             .command(
                 "session.subscribe",
-                json!({"events": ["script.message"], "contexts": [tab.context]}),
+                json!({"events": ["script.message"], "userContexts": [tab.user_context]}),
             )
             .await?;
         Ok(tab)
@@ -595,13 +595,13 @@ impl Tab {
     /// Removes the tab's user context, which closes the tab and discards
     /// its cookies and storage.
     pub async fn close(mut self) -> ToolResult<()> {
-        self.closed = true;
         self.bidi()
             .command(
                 "browser.removeUserContext",
                 json!({"userContext": self.user_context}),
             )
             .await?;
+        self.closed = true;
         Ok(())
     }
 
@@ -609,6 +609,7 @@ impl Tab {
         Driving {
             bidi: self.browser.bidi(),
             context: &self.context,
+            scope: json!({"userContexts": [self.user_context]}),
             probe: &self.probe,
         }
     }
@@ -616,23 +617,12 @@ impl Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        if self.closed {
-            return;
+        if !self.closed {
+            self.browser.bidi.send_and_forget(
+                "browser.removeUserContext",
+                json!({"userContext": self.user_context}),
+            );
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let browser = Arc::clone(&self.browser);
-        let user_context = std::mem::take(&mut self.user_context);
-        runtime.spawn(async move {
-            let _ = browser
-                .bidi
-                .command(
-                    "browser.removeUserContext",
-                    json!({"userContext": user_context}),
-                )
-                .await;
-        });
     }
 }
 
@@ -844,6 +834,9 @@ async fn try_start_driver(browser: BrowserKind, binary: &Path) -> ToolResult<(Ch
 struct Driving<'a> {
     bidi: &'a BidiClient,
     context: &'a str,
+    /// Where preload scripts run: the context and its frames, or a whole
+    /// user context (popups included).
+    scope: Value,
     probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
 }
 
@@ -863,17 +856,19 @@ impl Driving<'_> {
     async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
         let result = self
             .bidi
-            .command(
-                "script.addPreloadScript",
-                json!({
+            .command("script.addPreloadScript", {
+                let mut params = json!({
                     "functionDeclaration": source,
                     "arguments": [{"type": "channel", "value": {
                         "channel": PROBE_CHANNEL,
                         "serializationOptions": {"maxObjectDepth": null},
                     }}],
-                    "contexts": [self.context],
-                }),
-            )
+                });
+                if let (Value::Object(p), Value::Object(scope)) = (&mut params, &self.scope) {
+                    p.extend(scope.clone());
+                }
+                params
+            })
             .await?;
         result["script"]
             .as_str()
@@ -984,6 +979,7 @@ impl Browser {
         Driving {
             bidi: &self.bidi,
             context: &self.context,
+            scope: json!({"contexts": [self.context]}),
             probe: &self.probe,
         }
     }

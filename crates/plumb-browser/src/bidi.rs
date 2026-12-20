@@ -216,6 +216,14 @@ impl BidiClient {
         rx.await.unwrap_or(Err(BidiError::Closed))
     }
 
+    /// Sends a command without waiting for, or keeping, its reply: for
+    /// clean-up where nobody is left to wait, such as in `Drop`.
+    pub fn send_and_forget(&self, method: &str, params: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let text = json!({"id": id, "method": method, "params": params}).to_string();
+        let _ = self.outgoing.send(Message::Text(text.into()));
+    }
+
     /// Resolves once the connection has closed, for whatever reason.
     pub async fn closed(&self) {
         let mut closed = self.closed.clone();
@@ -271,7 +279,9 @@ fn dispatch(
         };
         taps.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(keep, tx)| !(keep.0)(&event) || tx.send(event.clone()).is_ok());
+            .retain(|(keep, tx)| {
+                !tx.is_closed() && (!(keep.0)(&event) || tx.send(event.clone()).is_ok())
+            });
         let _ = events.send(event);
         return;
     }

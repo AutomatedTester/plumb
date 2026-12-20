@@ -206,11 +206,12 @@ async fn a_popup_in_the_tabs_user_context_runs_its_probe_too() {
     let browser = Arc::new(browser);
     let tab = within(browser.isolated()).await.unwrap();
     within(tab.add_preload_script(
-        "(send) => send({type: 'log', level: 'info', text: location.search || 'opener'})",
+        "(send) => location.protocol !== 'http:' || send({type: 'log', level: 'info', text: location.search || 'opener'})",
     ))
     .await
     .unwrap();
     // A popup needs a user gesture: a click on a link that opens one.
+    // Firefox also runs preload scripts in a popup's first, blank document.
     let url = serve(
         "<a href=\"?popup\" target=\"_blank\" style=\"position:fixed;left:0;top:0;width:100px;height:100px\">open</a>",
     )
