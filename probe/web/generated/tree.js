@@ -11,7 +11,54 @@
 // (zero size, fully transparent, or covered at its centre) is "hidden";
 // what is not rendered at all, or is aria-hidden, is left out.
 
+                         
+            
+            
+                
+                 
+ 
+
 /** One node of the semantic tree; mirrors Node in spec/protocol.schema.json. */
+                           
+             
+               
+               
+                 
+                   
+                    
+                 
+                 
+                       
+ 
+
+                             
+                
+                
+                 
+                    
+                     
+                  
+ 
+
+                    
+                                                                
+                                
+                                                     
+
+                           
+                       
+                     
+                
+ 
+
+                                                                 
+
+                            
+                                                  
+                                               
+               
+ 
+
 
 const STATE_ORDER = [
   "hidden",

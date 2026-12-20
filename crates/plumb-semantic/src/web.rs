@@ -24,14 +24,19 @@ use crate::TreeSource;
 /// The tree probe as a plain script that defines `createTreeProbe`.
 pub const TREE_PROBE: &str = include_str!("../../../probe/web/generated/tree.js");
 
-/// The preload function that installs the tree probe in every page.
+/// The preload function that installs the tree probe in every top-level
+/// page.
 ///
-/// Other probes (the idle signal) register their own handlers on the same
-/// `globalThis.__plumbProbe`, so each command type is answered by whoever
-/// registered it.
+/// `globalThis.__plumbProbe` is shared by every probe: an object with a
+/// `handlers` map from command type to function and a `call(command)` that
+/// dispatches on `command.type`. A probe creates it if it is missing and
+/// adds its own handlers; it never replaces the object.
 pub fn preload_script() -> String {
     format!(
         r#"(send) => {{
+// Frames share the probe channel, and their diffs could not be told apart
+// from the page's: only the top-level document builds a tree.
+if (window !== window.top) return;
 {TREE_PROBE}
 const plumb = (globalThis.__plumbProbe ??= {{
   handlers: {{}},

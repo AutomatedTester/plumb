@@ -1,5 +1,7 @@
 // Writes generated/tree.js from src/tree.ts: types stripped and `export`
 // dropped, leaving a plain script the daemon wraps in its preload function.
+// stripTypeScriptTypes is still experimental in Node 22; if a Node update
+// changes its output, the up-to-date test says to re-run this.
 // Run with `npm run bundle -w probe/web`.
 
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
@@ -9,13 +11,14 @@ const HEADER =
   "// Generated from probe/web/src/tree.ts by `npm run bundle -w probe/web`. Do not edit.\n";
 
 export function bundle(source: string): string {
-  const js = stripTypeScriptTypes(source, { mode: "strip" })
-    .replace(/^export /gm, "")
-    // Stripping leaves blank space where types were; keep the file tidy.
-    .replace(/[ \t]+$/gm, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return `${HEADER}${js}\n`;
+  // Stripping blanks types out in place, so the text of everything else,
+  // string and template literals included, is left exactly as written.
+  // tree.ts only exports declarations, so dropping the keyword is enough.
+  const js = stripTypeScriptTypes(source, { mode: "strip" }).replace(
+    /^export (?=(async )?(function|const|let|class) )/gm,
+    "",
+  );
+  return `${HEADER}${js}`;
 }
 
 if (import.meta.main) {
