@@ -34,6 +34,31 @@ var __plumbIdle = (() => {
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
+
+  // src/probe.ts
+  function probeGlobal(win) {
+    const g = win;
+    return g.__plumbProbe ??= {
+      handlers: {},
+      call(command) {
+        const handle = this.handlers[command.type];
+        if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
+        return handle(command);
+      }
+    };
+  }
+  function clockLink(win) {
+    return probeGlobal(win).clock ??= {
+      virtual: false,
+      reasons: () => [],
+      changed: () => {
+      },
+      mark: () => {
+      }
+    };
+  }
+
+  // src/idle.ts
   var INPUT = "input";
   var LOAD = "load";
   var TIMER_HORIZON_MS = 5e3;
@@ -73,8 +98,15 @@ var __plumbIdle = (() => {
     }
     /** Reports an input at once, then re-checks. */
     input() {
-      this.#send({ type: "busy", reasons: [INPUT] });
-      this.#last = JSON.stringify([INPUT]);
+      this.mark(INPUT);
+    }
+    /**
+     * Reports a busy with this single reason at once, then re-checks: an
+     * input, or the virtual clock starting to run what fell due.
+     */
+    mark(reason) {
+      this.#send({ type: "busy", reasons: [reason] });
+      this.#last = JSON.stringify([reason]);
       this.#schedule();
     }
     /**
@@ -205,7 +237,12 @@ var __plumbIdle = (() => {
   function installIdle(target, tracker) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
-    const raf = win.requestAnimationFrame.bind(win);
+    const clock = clockLink(target);
+    clock.changed = () => tracker.recheck();
+    clock.mark = (reason) => tracker.mark(reason);
+    tracker.addCheck(() => clock.reasons());
+    const virtual = clock.virtual;
+    const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
       const end = isChild ? tracker.begin(LOAD) : tracker.loading();
       if (win.document.readyState === "complete") end();
@@ -254,18 +291,34 @@ var __plumbIdle = (() => {
         }
       };
     }
-    const setTimeout = win.setTimeout.bind(win);
+    const setTimeout = clock.native?.setTimeout ?? win.setTimeout.bind(win);
     const clearTimeout = win.clearTimeout.bind(win);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
+    if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+    const getAnimations = win.document?.getAnimations;
+    if (getAnimations) {
+      tracker.addCheck(() => {
+        if (clock.virtual) return [];
+        const running = (win.document?.getAnimations?.() ?? []).some(
+          (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
+        );
+        if (running) later(() => tracker.recheck());
+        return running ? ["animation"] : [];
+      });
+    }
+    installInputs(win, tracker, isChild, later);
+  }
+  function trackTimers(win, tracker, setTimeout, clearTimeout, raf) {
     const timers = /* @__PURE__ */ new Map();
     let inTimer = false;
+    const nativeSetTimeout = setTimeout;
     win.setTimeout = (cb, ms, ...args) => {
       const delay = Number(ms ?? 0) || 0;
       if (typeof cb !== "function" || delay > TIMER_HORIZON_MS || inTimer) {
-        return setTimeout(cb, ms, ...args);
+        return nativeSetTimeout(cb, ms, ...args);
       }
       const end = tracker.begin(`timer ${delay}ms`);
-      const id = setTimeout(
+      const id = nativeSetTimeout(
         (...a) => {
           timers.delete(id);
           inTimer = true;
@@ -313,16 +366,8 @@ var __plumbIdle = (() => {
       frames.delete(id);
       cancelAnimationFrame(id);
     };
-    const getAnimations = win.document?.getAnimations;
-    if (getAnimations) {
-      tracker.addCheck(() => {
-        const running = (win.document?.getAnimations?.() ?? []).some(
-          (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
-        );
-        if (running) later(() => tracker.recheck());
-        return running ? ["animation"] : [];
-      });
-    }
+  }
+  function installInputs(win, tracker, isChild, later) {
     const capture = { capture: true, passive: true };
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(type, () => tracker.input(), capture);
@@ -502,7 +547,8 @@ var __plumbIdle = (() => {
     return `${method} ${url}`;
   }
   function startIdle(target, send, version) {
-    const raf = target.requestAnimationFrame.bind(target);
+    const native = clockLink(target).native;
+    const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
     const channel = new MessageChannel();
     const queue = [];
     channel.port1.onmessage = () => queue.shift()?.();
@@ -512,7 +558,7 @@ var __plumbIdle = (() => {
     };
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
-    const setTimer = target.setTimeout.bind(target);
+    const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
     const afterFrame = (cb) => {
       if (target.document.hidden) return task(cb);
       if (!inFrame) return void raf(() => task(cb));
@@ -528,16 +574,7 @@ var __plumbIdle = (() => {
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
     installIdle(target, tracker);
     if (!inFrame) {
-      const g = globalThis;
-      const probe = g.__plumbProbe ??= {
-        handlers: {},
-        call(command) {
-          const handle = this.handlers[command.type];
-          if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
-          return handle(command);
-        }
-      };
-      registerIdleHandlers(probe, tracker);
+      registerIdleHandlers(probeGlobal(target), tracker);
     }
     return tracker;
   }

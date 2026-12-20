@@ -7,7 +7,7 @@
 //
 // It is a test double, not a second implementation: no settling, no frames,
 // no timeline. W8 points the suite at the real daemon instead.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   PlumbError,
@@ -22,7 +22,7 @@ import {
 } from "../../client/ts/src/index.ts";
 import { find, outline, type AxNode } from "../../liveview/src/outline.ts";
 import { initial, loaded, parseHash, render, update, type State } from "../../liveview/src/view.ts";
-import { parseEvents, type Run } from "../../liveview/src/model.ts";
+import { parseEvents, type DivergeResult, type Run } from "../../liveview/src/model.ts";
 
 export const TIMELINES = join(import.meta.dirname, "../../testdata/timelines");
 
@@ -76,7 +76,9 @@ export class SimDaemon implements Caller {
       this.#state = { ...this.#state, error: `No run named ${id}` };
       return;
     }
-    this.#state = loaded(this.#state, run, parseEvents(this.#read(join(id, "events.jsonl"))));
+    const diverge = join(this.#timelines, id, "diverge.json");
+    const divergence = existsSync(diverge) ? (JSON.parse(this.#read(join(id, "diverge.json"))) as DivergeResult) : undefined;
+    this.#state = loaded(this.#state, run, parseEvents(this.#read(join(id, "events.jsonl"))), divergence);
   }
 
   #tree(): AxNode {
