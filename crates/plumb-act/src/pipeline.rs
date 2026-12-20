@@ -4,7 +4,7 @@
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
-        NextCall, Node, Outcome,
+        NextCall, Node, Outcome, ProbeCommand,
     },
     timeline::Stream,
 };
@@ -143,8 +143,16 @@ pub(crate) async fn perform(
                 settle_and_log(actor, presses, &cause).await?;
             }
         }
-        // Hover only moves; scroll already settled after each wheel turn.
-        Intent::Hover | Intent::Scroll => {}
+        Intent::Hover => {
+            // The probe marks no pointer move, and the browser sends none
+            // when the pointer is already there: ask it to mark this one.
+            let mark =
+                serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
+            actor.browser.probe_call(mark).await?;
+            settle_and_log(actor, 1, &cause).await?;
+        }
+        // Scroll already settled after each wheel turn.
+        Intent::Scroll => {}
     }
 
     let (to_version, after) = actor.tree.snapshot().await?;
