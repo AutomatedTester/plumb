@@ -88,6 +88,16 @@ jobs:
         env:
           PLUMB_BIN: ${{ github.workspace }}/bin/plumb
           PLUMB_CHROME_ARGS: --no-sandbox
+          # The e2e suite's own daemons record its sessions here.
+          PLUMB_E2E_KEEP: ${{ github.workspace }}/e2e-daemons
+      - name: Keep the e2e daemons' timelines
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-daemons-typescript
+          path: e2e-daemons
+          if-no-files-found: ignore
+          retention-days: 7
 
   plumb:
     name: Plumb builds and tests Plumb (plumb ci)
