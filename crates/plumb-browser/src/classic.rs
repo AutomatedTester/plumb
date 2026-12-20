@@ -3,7 +3,7 @@
 //! WebdriverIO and most other clients create their session over classic
 //! WebDriver HTTP with `webSocketUrl: true`, then open the BiDi socket that
 //! the new session names, and keep sending some commands over HTTP. Plumb
-//! starts a chromedriver and Chrome for each such session, passes every
+//! starts a driver (chromedriver or geckodriver) and a browser for each such session, passes every
 //! HTTP request and BiDi message through, hands the client a
 //! `webSocketUrl` that points back at Plumb, and records the session:
 //!
@@ -14,15 +14,15 @@
 //! - each BiDi command on the client's socket and its reply, as in
 //!   [`crate::endpoint`];
 //! - network and log events, through Plumb's own BiDi connection to the
-//!   session (chromedriver sends each connection only the events it
+//!   session (the browser sends each connection only the events it
 //!   subscribed to, so nothing leaks to the client);
 //! - a frame after each HTTP or BiDi command that changes what is on
 //!   screen, before the response goes back.
 //!
-//! A session ends when its client deletes it, when Chrome or chromedriver
+//! A session ends when its client deletes it, when the browser or its driver
 //! goes away, or when it has been idle for the endpoint's idle timeout:
 //! no HTTP command in flight and no BiDi socket open. Plumb then deletes
-//! the session in chromedriver, records an action
+//! the session in the driver, records an action
 //! `{source: "plumb", event: "session.reaped", idle_ms}` and finishes the
 //! recording.
 
@@ -51,7 +51,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     bidi::BidiClient,
-    browser::{internal, start_driver, BrowserGuard, LaunchOptions},
+    browser::{internal, start_driver, BrowserGuard, BrowserKind, LaunchOptions},
     endpoint::{Socket, Timelines},
     record::{self, Recorder},
 };
@@ -69,7 +69,7 @@ const BIDI_CHANGES_SCREEN: [&str; 4] = [
 ];
 /// How long a frame may take; an open dialog can stall a screenshot.
 const FRAME: Duration = Duration::from_secs(5);
-/// How long deleting an idle session may take before Chrome is killed.
+/// How long deleting an idle session may take before the browser is killed.
 const SESSION_END: Duration = Duration::from_secs(10);
 
 pub(crate) type Body = Full<Bytes>;
@@ -85,8 +85,8 @@ pub(crate) struct Classic {
     idle_timeout: Option<Duration>,
 }
 
-/// What ending a session needs, shared with the task that notices Chrome
-/// going away.
+/// What ending a session needs, shared with the task that notices the
+/// browser going away.
 #[derive(Clone)]
 struct Ends {
     sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
@@ -95,7 +95,7 @@ struct Ends {
 
 impl Ends {
     /// Ends a session, if it has not ended already. `deleted` says the
-    /// client deleted it, so Chrome has already closed.
+    /// client deleted it, so the browser has already closed.
     async fn end(&self, id: &str, deleted: bool) {
         let Some(session) = self
             .sessions
@@ -143,7 +143,7 @@ impl Ends {
         Some(Idle::Taken(session, idle))
     }
 
-    /// Finishes a session's recording and stops its chromedriver.
+    /// Finishes a session's recording and stops its driver.
     async fn finish(&self, session: &Session, deleted: bool) {
         if deleted {
             session
@@ -154,6 +154,22 @@ impl Ends {
         }
         let _ = session.driver.lock().await.kill().await;
         let _ = self.finished.send(session.recorder.stop().await);
+    }
+}
+
+/// Marks a session's DELETE as with the driver until dropped.
+struct Deleting<'a>(&'a AtomicBool);
+
+impl<'a> Deleting<'a> {
+    fn start(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -203,7 +219,7 @@ impl Drop for Busy {
     }
 }
 
-/// One classic session and the Chrome behind it.
+/// One classic session and the browser behind it.
 struct Session {
     port: u16,
     activity: Mutex<Activity>,
@@ -220,7 +236,7 @@ struct Session {
     /// The browser's BiDi socket for this session, as the driver gave it:
     /// chromedriver serves it on its own port, Firefox on another.
     upstream: String,
-    // Field order matters: Chrome is stopped before chromedriver.
+    // Field order matters: the browser is stopped before its driver.
     browser: Mutex<BrowserGuard>,
     driver: tokio::sync::Mutex<Child>,
 }
@@ -258,6 +274,7 @@ impl Classic {
         finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
         idle_timeout: Option<Duration>,
     ) -> Self {
+        let browser = options.browser;
         Self {
             options,
             timelines,
@@ -269,7 +286,10 @@ impl Classic {
             // geckodriver closes each connection after its reply, so a
             // pooled connection would fail the next request.
             http: Client::builder(TokioExecutor::new())
-                .pool_max_idle_per_host(0)
+                .pool_max_idle_per_host(match browser {
+                    BrowserKind::Chrome => usize::MAX,
+                    BrowserKind::Firefox => 0,
+                })
                 .build_http(),
             idle_timeout,
         }
@@ -342,7 +362,7 @@ impl Classic {
         }
     }
 
-    /// Sends a request to a session's chromedriver and returns its status
+    /// Sends a request to a session's driver and returns its status
     /// and JSON body.
     async fn forward(
         &self,
@@ -374,7 +394,7 @@ impl Classic {
         // Plumb records over BiDi whether or not the client asked for it.
         // A key may not be in both alwaysMatch and firstMatch.
         // `get_mut`, not indexing: indexing a missing key adds it as null,
-        // which chromedriver refuses.
+        // which the drivers refuse.
         let first_match = caps.get_mut("firstMatch").and_then(Value::as_array_mut);
         for entry in first_match.into_iter().flatten() {
             if let Some(entry) = entry.as_object_mut() {
@@ -386,8 +406,8 @@ impl Classic {
         }
         caps["alwaysMatch"]["webSocketUrl"] = json!(true);
 
-        // Until the session is stored, a failure kills chromedriver and
-        // Chrome on drop, and no timeline has been started.
+        // Until the session is stored, a failure kills the driver and the
+        // browser on drop, and no timeline has been started.
         let (driver, port) = start_driver(&self.options).await?;
         let (status, mut value) = self
             .forward(
@@ -404,11 +424,21 @@ impl Classic {
         let browser = BrowserGuard::from_session(created);
         let id = created["sessionId"]
             .as_str()
-            .ok_or_else(|| internal(format!("chromedriver returned no session id: {created}")))?
+            .ok_or_else(|| {
+                internal(format!(
+                    "{} returned no session id: {created}",
+                    self.options.browser.driver_name()
+                ))
+            })?
             .to_owned();
         let upstream = created["capabilities"]["webSocketUrl"]
             .as_str()
-            .ok_or_else(|| internal("chromedriver returned no webSocketUrl"))?
+            .ok_or_else(|| {
+                internal(format!(
+                    "{} returned no webSocketUrl",
+                    self.options.browser.driver_name()
+                ))
+            })?
             .to_owned();
         let bidi = Arc::new(BidiClient::connect(&upstream).await?);
         let events = bidi.events();
@@ -461,7 +491,7 @@ impl Classic {
                     driver: tokio::sync::Mutex::new(driver),
                 }),
             );
-        // If Chrome or chromedriver goes away without a DELETE, end the
+        // If the browser or its driver goes away without a DELETE, end the
         // session so its recording is finished.
         let ends = self.ends.clone();
         let closed = id.clone();
@@ -498,9 +528,9 @@ impl Classic {
             .await;
         let deleting =
             method == Method::DELETE && path.trim_end_matches('/') == format!("/session/{id}");
-        if deleting {
-            session.deleting.store(true, Ordering::SeqCst);
-        }
+        // Cleared however this ends, so a client that hangs up mid-DELETE
+        // leaves the session to end when its browser goes.
+        let _deleting = deleting.then(|| Deleting::start(&session.deleting));
         let result = self
             .forward(session.port, method.clone(), target, body)
             .await;
@@ -627,7 +657,7 @@ impl Classic {
     }
 }
 
-/// Sends a request to chromedriver on `port` and returns its status and
+/// Sends a request to the driver on `port` and returns its status and
 /// JSON body.
 async fn forward(
     http: &Client<HttpConnector, Body>,
@@ -659,7 +689,7 @@ async fn forward(
 }
 
 /// Ends a session once it has been idle for `timeout`: deletes it in
-/// chromedriver, so Chrome closes, records why, and finishes the
+/// the driver, so the browser closes, records why, and finishes the
 /// recording. Returns when the session has ended, however it ended.
 async fn reap(ends: Ends, http: Client<HttpConnector, Body>, id: String, timeout: Duration) {
     let (session, idle) = loop {

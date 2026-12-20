@@ -111,7 +111,7 @@ impl BrowserKind {
     }
 
     /// The WebDriver server for classic clients.
-    fn driver_name(self) -> &'static str {
+    pub(crate) fn driver_name(self) -> &'static str {
         match self {
             Self::Chrome => "chromedriver",
             Self::Firefox => "geckodriver",
@@ -333,6 +333,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
 #[derive(Debug)]
 pub struct Browser {
     kind: BrowserKind,
+    pid: Option<u32>,
     bidi: BidiClient,
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
@@ -352,13 +353,20 @@ pub(crate) struct BrowserGuard {
 impl BrowserGuard {
     /// Guards the browser that a `session.new` result names.
     pub(crate) fn from_session(session: &Value) -> Self {
-        let capabilities = &session["capabilities"];
         Self {
-            pid: capabilities["goog:processID"]
-                .as_u64()
-                .or_else(|| capabilities["moz:processID"].as_u64())
-                .and_then(|pid| u32::try_from(pid).ok()),
+            pid: session_pid(session),
         }
+    }
+
+    /// Guards the browser a `session.new` result names, unless `server`
+    /// is that browser: then the server owns its process, and a second
+    /// kill by pid could reach a process that reused it.
+    pub(crate) fn for_session_on(server: &BidiServer, session: &Value) -> Self {
+        let mut guard = Self::from_session(session);
+        if server.kind == BrowserKind::Firefox {
+            guard.disarm();
+        }
+        guard
     }
 
     pub(crate) fn disarm(&mut self) {
@@ -379,6 +387,15 @@ impl Drop for BrowserGuard {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// The browser's process id, as a `session.new` result reports it.
+fn session_pid(session: &Value) -> Option<u32> {
+    let capabilities = &session["capabilities"];
+    capabilities["goog:processID"]
+        .as_u64()
+        .or_else(|| capabilities["moz:processID"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 /// Guards against killing an unrelated process that reused the browser's
@@ -422,7 +439,8 @@ impl Browser {
             .command("session.new", json!({"capabilities": capabilities}))
             .await?;
         // From here on, a failure or a cancelled launch stops the browser.
-        let browser = BrowserGuard::from_session(&session);
+        let pid = session_pid(&session);
+        let browser = BrowserGuard::for_session_on(&server, &session);
         let tree = bidi
             .command("browsingContext.getTree", json!({"maxDepth": 0}))
             .await?;
@@ -442,6 +460,7 @@ impl Browser {
         .await?;
         Ok(Self {
             kind: options.browser,
+            pid,
             bidi,
             context,
             probe,
@@ -462,7 +481,7 @@ impl Browser {
 
     /// The browser's process id, as the browser or its driver reported it.
     pub fn browser_pid(&self) -> Option<u32> {
-        self.browser.pid
+        self.pid
     }
 
     /// The top-level browsing context this session drives.

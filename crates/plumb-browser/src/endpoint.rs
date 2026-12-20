@@ -3,7 +3,7 @@
 //! An existing WebDriver BiDi client connects to Plumb instead of to a
 //! browser. A client that starts its session over classic WebDriver HTTP,
 //! as WebdriverIO does, is served on the same port (see `classic.rs`).
-//! A client that speaks only BiDi connects to `ws://<addr>/session`. Each connection gets its own daemon-owned Chrome; the client's
+//! A client that speaks only BiDi connects to `ws://<addr>/session`. Each connection gets its own daemon-owned browser; the client's
 //! commands and the browser's replies and events pass through unchanged,
 //! and the session is recorded as a timeline run:
 //!
@@ -71,11 +71,11 @@ const CHANGES_SCREEN: [&str; 4] = [
     "input.performActions",
 ];
 
-/// How long Chrome may take to start a session.
+/// How long the browser may take to start a session.
 const SESSION_START: Duration = Duration::from_secs(60);
 /// How long a frame may take; an open dialog can stall a screenshot.
 const FRAME: Duration = Duration::from_secs(5);
-/// How long ending an abandoned session may take before Chrome is killed.
+/// How long ending an abandoned session may take before the browser is killed.
 const SESSION_END: Duration = Duration::from_secs(10);
 
 /// Events Plumb follows to know the browsing context tree, so that the
@@ -95,7 +95,7 @@ pub struct EndpointConfig {
     /// A classic WebDriver session with no HTTP command in flight and no
     /// open BiDi socket is ended once it has been idle this long, as if
     /// its client had sent DELETE. Clients that leave without one would
-    /// otherwise keep Chrome running. `None` never ends idle sessions.
+    /// otherwise keep the browser running. `None` never ends idle sessions.
     /// Values under [`MIN_IDLE_TIMEOUT`] are raised to it.
     pub idle_timeout: Option<Duration>,
 }
@@ -309,7 +309,7 @@ fn refuse(status: StatusCode, error: &str, message: &str) -> Response<Body> {
     )
 }
 
-/// Plumb starts browsers and runs whatever Chrome it is told to, so only
+/// Plumb starts browsers and runs whatever browser it is told to, so only
 /// clients on this machine may use it. A web page can reach a local port
 /// too: refuse any request from another origin, and any request whose Host
 /// is not this machine, which is what a DNS rebinding page would send.
@@ -469,7 +469,7 @@ async fn connection(
     Some(session.run(incoming).await)
 }
 
-/// Why a session could not start: Chrome refused it (passed to the client
+/// Why a session could not start: the browser refused it (passed to the client
 /// as is) or Plumb failed.
 enum Failed {
     Refused { error: String, message: String },
@@ -501,7 +501,7 @@ async fn subscribe_plumb(bidi: &BidiClient) -> Result<(), BidiError> {
     Ok(())
 }
 
-/// A client's BiDi session and the Chrome behind it.
+/// A client's BiDi session and the browser behind it.
 struct Session {
     bidi: Arc<BidiClient>,
     recorder: Arc<Recorder>,
@@ -537,14 +537,20 @@ impl Session {
             .await?;
         let result = timeout(SESSION_START, bidi.command("session.new", params))
             .await
-            .unwrap_or_else(|_| Err(BidiError::Transport("Chrome did not start in time".into())));
-        let browser = BrowserGuard::from_session(result.as_ref().unwrap_or(&Value::Null));
+            .unwrap_or_else(|_| {
+                Err(BidiError::Transport(format!(
+                    "{} did not start in time",
+                    options.browser
+                )))
+            });
+        let browser =
+            BrowserGuard::for_session_on(&server, result.as_ref().unwrap_or(&Value::Null));
         recorder.action(reply_body(new.id, &result)).await?;
         let mut result = result?;
         timeout(SESSION_START, subscribe_plumb(&bidi))
             .await
             .unwrap_or_else(|_| Err(BidiError::Transport("subscribing took too long".into())))?;
-        // chromedriver's own socket would let the client bypass Plumb.
+        // The browser's own socket would let the client bypass Plumb.
         if let Some(caps) = result["capabilities"].as_object_mut() {
             caps.remove("webSocketUrl");
         }
@@ -572,7 +578,7 @@ impl Session {
     }
 
     /// Passes commands through until the client ends the session or
-    /// leaves, or Chrome goes away, then finishes the recording.
+    /// leaves, or the browser goes away, then finishes the recording.
     async fn run(
         mut self,
         mut incoming: futures_util::stream::SplitStream<Socket>,
@@ -620,7 +626,7 @@ impl Session {
             }
         }
         if !ended {
-            // The client left, or Chrome went away, without ending the
+            // The client left, or the browser went away, without ending the
             // session. Commands still in flight may never finish.
             ended = matches!(
                 timeout(SESSION_END, self.bidi.command("session.end", json!({}))).await,
