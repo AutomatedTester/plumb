@@ -13,20 +13,42 @@ pub const DEFAULT_TAPES_DIR: &str = "tapes";
 /// when `None`), `suite` the suite file's path within the package (such as
 /// `suite/runs.test.ts`) and `test` the test's name.
 pub fn tape_path(package: &Path, tapes_dir: Option<&str>, suite: &str, test: &str) -> PathBuf {
-    let _ = (tapes_dir, suite, test);
-    package.to_path_buf()
+    let suite = Path::new(suite).with_extension("");
+    package
+        .join(tapes_dir.unwrap_or(DEFAULT_TAPES_DIR))
+        .join(suite)
+        .join(format!("{}.json", file_name(test)))
 }
 
 /// A test name as a file name: each character outside `A-Za-z0-9._-`
 /// becomes `-`.
 pub fn file_name(test: &str) -> String {
-    test.to_owned()
+    test.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// Checks that no two tests of a suite record to the same tape. `tests`
 /// are the suite's test names; the error names the first clash.
 pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), WorldError> {
-    let _ = tests.into_iter().count();
+    let mut seen: std::collections::HashMap<String, &str> = Default::default();
+    for test in tests {
+        let path = format!("{}.json", file_name(test));
+        if let Some(first) = seen.get(&path) {
+            return Err(WorldError::TapeClash {
+                first: (*first).to_owned(),
+                second: test.to_owned(),
+                path,
+            });
+        }
+        seen.insert(path, test);
+    }
     Ok(())
 }
 

@@ -5,10 +5,50 @@
 
 use plumb_protocol::world::World;
 
+use crate::glob;
+
 /// The world `test` runs in. `overrides` is cleared in the result.
 pub fn for_test(world: &World, test: &str) -> World {
-    let _ = test;
-    world.clone()
+    let mut out = World {
+        overrides: None,
+        ..world.clone()
+    };
+    let overrides = world.overrides.as_deref().unwrap_or_default();
+    for o in overrides.iter().filter(|o| glob::matches(&o.tests, test)) {
+        if let Some(fixtures) = &o.fixtures {
+            let mine = out.fixtures.get_or_insert_with(Default::default);
+            mine.extend(fixtures.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Some(tapes) = &o.tapes {
+            let mine = out.tapes.get_or_insert_with(Default::default);
+            if tapes.dir.is_some() {
+                mine.dir.clone_from(&tapes.dir);
+            }
+        }
+        replace(&mut out.pass_through, &o.pass_through);
+        replace(&mut out.polls, &o.polls);
+        if let Some(clock) = &o.clock {
+            let mine = out.clock.get_or_insert_with(Default::default);
+            replace(&mut mine.mode, &clock.mode);
+            replace(&mut mine.start, &clock.start);
+        }
+        replace(&mut out.seed, &o.seed);
+        if let Some(device) = &o.device {
+            let mine = out.device.get_or_insert_with(Default::default);
+            replace(&mut mine.locale, &device.locale);
+            replace(&mut mine.timezone, &device.timezone);
+            replace(&mut mine.viewport, &device.viewport);
+        }
+        replace(&mut out.snapshot, &o.snapshot);
+    }
+    out
+}
+
+/// A field the override gives replaces the table's.
+fn replace<T: Clone>(mine: &mut Option<T>, theirs: &Option<T>) {
+    if theirs.is_some() {
+        mine.clone_from(theirs);
+    }
 }
 
 #[cfg(test)]

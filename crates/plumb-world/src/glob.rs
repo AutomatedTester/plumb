@@ -4,15 +4,33 @@
 
 /// Whether `glob` matches the whole of `text`.
 pub fn matches(glob: &str, text: &str) -> bool {
-    let _ = (glob, text);
-    false
+    // Greedy match with backtracking to the last star only: linear in
+    // practice and never exponential, since a star can always absorb more.
+    let (g, t) = (glob.as_bytes(), text.as_bytes());
+    let (mut gi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if gi < g.len() && g[gi] == b'*' {
+            star = Some((gi, ti));
+            gi += 1;
+        } else if gi < g.len() && g[gi] == t[ti] {
+            gi += 1;
+            ti += 1;
+        } else if let Some((sg, st)) = star {
+            gi = sg + 1;
+            ti = st + 1;
+            star = Some((sg, st + 1));
+        } else {
+            return false;
+        }
+    }
+    g[gi..].iter().all(|&c| c == b'*')
 }
 
 /// How specific a glob is: its characters that are not `*`. When several
 /// fixtures fit a request, the most specific wins.
 pub fn specificity(glob: &str) -> usize {
-    let _ = glob;
-    0
+    glob.chars().filter(|&c| c != '*').count()
 }
 
 #[cfg(test)]

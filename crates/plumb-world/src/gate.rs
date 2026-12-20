@@ -48,45 +48,108 @@ impl Gate {
     /// The gate for a test whose world (after overrides) is `world`. In
     /// replay, `tape` is the test's tape, or `None` when it has none.
     pub fn new(world: &World, mode: Mode, tape: Option<&Tape>) -> Result<Self, WorldError> {
-        let _ = (world, tape);
+        let pass_through = world
+            .pass_through
+            .iter()
+            .flatten()
+            .map(|h| HostPattern::parse(h))
+            .collect::<Result<_, _>>()?;
+        let tape: Vec<_> = match (mode, tape) {
+            (Mode::Replay, Some(t)) => t
+                .entries
+                .iter()
+                .map(|e| (e.request.method.clone(), e.request.url.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(Self {
             mode,
-            fixtures: Vec::new(),
-            pass_through: Vec::new(),
-            polls: Vec::new(),
-            tape: Vec::new(),
-            used: Vec::new(),
+            fixtures: world
+                .fixtures
+                .iter()
+                .flatten()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            pass_through,
+            polls: world.polls.clone().unwrap_or_default(),
+            used: vec![false; tape.len()],
+            tape,
         })
     }
 
     /// Decides what answers a request, and in replay marks the tape entry
     /// it uses as used.
     pub fn decide(&mut self, method: &str, url: &str) -> Result<Decision, WorldError> {
-        let _ = (
-            method,
-            url,
-            &self.fixtures,
-            &self.pass_through,
-            &self.tape,
-            &mut self.used,
-            self.mode,
-        );
-        Ok(Decision::Refused)
+        // 1. The most specific fixture that fits; a tie is the author's to fix.
+        let mut best: Vec<&(String, Fixture)> = Vec::new();
+        let mut best_score = 0;
+        for f in self
+            .fixtures
+            .iter()
+            .filter(|(_, f)| fits(&f.matches, method, url))
+        {
+            let score = glob::specificity(&f.1.matches.url);
+            if best.is_empty() || score > best_score {
+                best = vec![f];
+                best_score = score;
+            } else if score == best_score {
+                best.push(f);
+            }
+        }
+        match best.as_slice() {
+            [] => {}
+            [(name, fixture)] => {
+                return Ok(Decision::Fixture {
+                    name: name.clone(),
+                    fixture: fixture.clone(),
+                })
+            }
+            tied => {
+                return Err(WorldError::FixtureTie {
+                    fixtures: tied.iter().map(|(n, _)| n.clone()).collect(),
+                    method: method.to_owned(),
+                    url: url.to_owned(),
+                })
+            }
+        }
+        // 2. A pass-through host.
+        if let Some(h) = self.pass_through.iter().find(|h| h.matches(url)) {
+            return Ok(Decision::PassThrough {
+                host: h.text.clone(),
+            });
+        }
+        if self.mode == Mode::Record {
+            return Ok(Decision::Record);
+        }
+        // 3. The first unused tape entry with the same method and URL.
+        let found =
+            self.tape.iter().enumerate().position(|(i, (m, u))| {
+                !self.used[i] && m.eq_ignore_ascii_case(method) && u == url
+            });
+        Ok(match found {
+            Some(entry) => {
+                self.used[entry] = true;
+                Decision::Tape { entry }
+            }
+            // 4. Nothing declared answers it.
+            None => Decision::Refused,
+        })
     }
 
     /// Whether a request is a declared poll: periodic work that settling
     /// does not wait for.
     pub fn is_poll(&self, method: &str, url: &str) -> bool {
-        let _ = (method, url, &self.polls);
-        false
+        self.polls.iter().any(|m| fits(m, method, url))
     }
 }
 
 /// Whether a request fits a `match`: the method without regard to case,
 /// when given, and the URL glob over the whole URL.
 pub fn fits(m: &RequestMatch, method: &str, url: &str) -> bool {
-    let _ = (m, method, url);
-    glob::matches("", "x")
+    m.method
+        .as_deref()
+        .map_or(true, |want| want.eq_ignore_ascii_case(method))
+        && glob::matches(&m.url, url)
 }
 
 #[cfg(test)]
