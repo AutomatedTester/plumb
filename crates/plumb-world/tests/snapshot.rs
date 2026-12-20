@@ -252,3 +252,139 @@ async fn an_empty_state_restores_to_nothing() {
     );
     within(browser.close()).await.unwrap();
 }
+
+/// Cookies as BiDi reports them, without what only says how the browser
+/// stored them.
+async fn cookies(bidi: &plumb_browser::bidi::BidiClient, uc: &str) -> Vec<serde_json::Value> {
+    let r = within(bidi.command(
+        "storage.getCookies",
+        json!({"partition": {"type": "storageKey", "userContext": uc}}),
+    ))
+    .await
+    .unwrap();
+    let mut out: Vec<serde_json::Value> = r["cookies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            let o = c.as_object_mut().unwrap();
+            o.retain(|k, _| !k.starts_with("goog:") && k != "size");
+            c
+        })
+        .collect();
+    out.sort_by_key(|c| c["name"].to_string());
+    out
+}
+
+#[tokio::test]
+async fn restored_cookies_keep_every_attribute() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let bidi = browser.bidi();
+    let port = serve(|_, _| "<title>c</title>".into()).await;
+    let (uc, ctx) = fresh(bidi).await;
+    navigate(bidi, &ctx, &format!("http://127.0.0.1:{port}/")).await;
+    eval(bidi, &ctx, "document.cookie = 'plain=1; path=/'; 1").await;
+    for cookie in [
+        json!({"name": "secret", "value": {"type": "string", "value": "s"}, "domain": "127.0.0.1",
+               "path": "/", "httpOnly": true, "secure": false, "sameSite": "lax", "expiry": 4102444800u64}),
+        json!({"name": "wide", "value": {"type": "string", "value": "w"}, "domain": ".plumb.test",
+               "path": "/app", "httpOnly": false, "secure": true, "sameSite": "none"}),
+    ] {
+        within(bidi.command(
+            "storage.setCookie",
+            json!({"cookie": cookie, "partition": {"type": "storageKey", "userContext": uc}}),
+        ))
+        .await
+        .unwrap();
+    }
+    let state = within(capture(bidi, &uc)).await.unwrap();
+    let (fresh_uc, fresh_ctx) = fresh(bidi).await;
+    within(restore(bidi, &fresh_uc, &fresh_ctx, &state))
+        .await
+        .unwrap();
+    assert_eq!(cookies(bidi, &fresh_uc).await, cookies(bidi, &uc).await);
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_record_the_browser_refuses_fails_the_restore_instead_of_hanging() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let bidi = browser.bidi();
+    let port = serve(|_, _| "<title>x</title>".into()).await;
+    let state: SnapshotState = serde_json::from_value(json!({
+        "cookies": [],
+        "origins": [{
+            "origin": format!("http://127.0.0.1:{port}"),
+            "local_storage": {}, "session_storage": {},
+            "indexed_db": [{"name": "db", "version": 1, "stores": [{
+                "name": "s", "key_path": null, "auto_increment": false, "indexes": [],
+                // An object is not a valid IndexedDB key.
+                "records": [{"key": {"not": "a key"}, "value": 1}],
+            }]}],
+        }],
+    }))
+    .unwrap();
+    let (uc, ctx) = fresh(bidi).await;
+    let err = within(restore(bidi, &uc, &ctx, &state)).await.unwrap_err();
+    assert!(
+        matches!(&err, plumb_protocol::tool::ToolError::Internal(m) if m.contains("127.0.0.1")),
+        "{err:?}"
+    );
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_value_json_cannot_hold_is_a_tool_error_naming_where_it_is() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let bidi = browser.bidi();
+    let port = serve(|_, _| "<title>x</title>".into()).await;
+    let (uc, ctx) = fresh(bidi).await;
+    navigate(bidi, &ctx, &format!("http://127.0.0.1:{port}/")).await;
+    eval(
+        bidi,
+        &ctx,
+        r#"new Promise((ok) => {
+            const open = indexedDB.open("dates", 1);
+            open.onupgradeneeded = () => open.result.createObjectStore("when");
+            open.onsuccess = () => {
+              const tx = open.result.transaction("when", "readwrite");
+              tx.objectStore("when").put(new Date(0), "epoch");
+              tx.oncomplete = () => { open.result.close(); ok("ok"); };
+            };
+          })"#,
+    )
+    .await;
+    let err = within(capture(bidi, &uc)).await.unwrap_err();
+    assert!(
+        matches!(&err, plumb_protocol::tool::ToolError::Internal(m)
+            if m.contains("dates") && m.contains("when") && m.contains("epoch")),
+        "{err:?}"
+    );
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_app_that_replaces_builtins_does_not_change_the_snapshot() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let bidi = browser.bidi();
+    let port = serve(|_, _| {
+        "<script>localStorage.setItem('k', 'v'); JSON.stringify = () => 'nope'; \
+         Storage.prototype.getItem = () => 'lie';</script>"
+            .into()
+    })
+    .await;
+    let (uc, ctx) = fresh(bidi).await;
+    navigate(bidi, &ctx, &format!("http://127.0.0.1:{port}/")).await;
+    let state = within(capture(bidi, &uc)).await.unwrap();
+    assert_eq!(state.origins[0].local_storage["k"], "v");
+    within(browser.close()).await.unwrap();
+}
