@@ -45,6 +45,21 @@ in one matches its own event in the other. The group comes first, then the
 block's other events in `seq` order. A real clock gives no two events the
 same `t` on purpose, so there every event stands alone.
 
+Tree events compare by the tree they leave, not by how the probe split
+changes into diffs, which follows real frame timing. Where the tree is
+known after a tree event (after a full snapshot, or a diff whose first op
+is `root`, and the diffs that apply after it), the event compares as the
+whole tree without node ids, and its versions do not count. A tree event
+followed at once by another tree event with the same `cause` (no `cause`
+counts as the same), both leaving a known tree, is not compared: the
+later one carries the tree they reach together. Any other event between
+them keeps both, so a state the app shows and takes back still counts.
+Where the tree is not known (no root yet, an op that does not apply), a
+diff compares by its `ops` alone. A body stored as a blob, such as the
+evidence snapshot at a failure, compares by its hash and leaves the tree
+as it was. A divergence in a tree names the first place the two trees
+differ.
+
 Blob hashes (`response_body`, `request_body`, a `BlobRef`) compare as
 values, so a changed body is a changed event. The first event that does not
 match is `changed` when both runs have one there, `missing` when only the
