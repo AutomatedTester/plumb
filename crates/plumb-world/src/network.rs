@@ -969,7 +969,10 @@ impl Task {
                 });
             if redirects {
                 let hidden = self.hidden_hop(id, redirect_count, params);
-                state.next_hops.insert(hop, hidden);
+                let due = state.next_hops.entry(hop).or_insert(None);
+                if due.is_none() {
+                    *due = hidden;
+                }
             }
             state.waiting.remove(&(id.to_owned(), redirect_count))
         };
@@ -1085,6 +1088,27 @@ impl Task {
         }
     }
 
+    /// The name of a redirect hop whose response started but which the
+    /// browser never announced, when the gate would have held it.
+    fn hidden_started(&self, key: &(String, u64), params: &Value) -> Option<String> {
+        let (id, redirect_count) = key;
+        let follows_announced =
+            *redirect_count > 0 && self.seen.contains_key(&(id.clone(), redirect_count - 1));
+        if !follows_announced || self.seen.contains_key(key) {
+            return None;
+        }
+        let request = &params["request"];
+        let method = request["method"].as_str()?;
+        let url = request["url"].as_str()?;
+        if !on_the_network(url) {
+            return None;
+        }
+        match self.gate.clone().decide(method, url) {
+            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
+            _ => Some(format!("{method} {url}")),
+        }
+    }
+
     /// A response to a request the gate never saw. Chrome sometimes
     /// follows a redirect without sending `network.beforeRequestSent` for
     /// the next hop, and without blocking it. If the gate would have sent
@@ -1146,8 +1170,14 @@ impl Task {
         let id = params["request"]["request"].as_str().unwrap_or_default();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let key = (id.to_owned(), redirect_count);
+        // A redirect hop the browser never announced, held here: unless its
+        // response completes, it reached the network without the gate.
+        let hidden = self.hidden_started(&key, params);
         let sent = {
             let mut state = lock(&self.state);
+            if let Some(hop) = hidden {
+                state.next_hops.insert(key.clone(), Some(hop));
+            }
             let sent = state.waiting.contains_key(&key);
             if sent {
                 state.started.insert(key, params["response"].clone());
