@@ -7,9 +7,9 @@
 
 mod web;
 
-use plumb_protocol::protocol::{ProbeMessage, TreeDiff, TreeOp};
+use plumb_protocol::protocol::{Node, ProbeMessage, TreeDiff, TreeOp};
 use plumb_semantic::{
-    web::{cross_check, Difference},
+    web::{cross_check, Difference, Disagreement},
     TreeSource, TreeStore,
 };
 use web::*;
@@ -509,6 +509,64 @@ textbox "Tint" = "#000000" [focusable] {type}
 "##,
     },
     Fixture {
+        name: "a named div keeps its name; a title names a span",
+        html: r##"<div aria-label="Card">Body</div><span title="Tip">i</span>"##,
+        tree: r##"
+generic "Card"
+  text "Body"
+generic "Tip"
+  text "i"
+"##,
+    },
+    Fixture {
+        name: "an inline svg is an image or a graphics document",
+        html: r##"<svg width="20" height="20" role="img" aria-label="Logo"><rect width="20" height="20"/></svg><svg width="20" height="20" aria-label="Mark"><rect width="20" height="20"/></svg>"##,
+        tree: r##"
+img "Logo"
+graphics-document "Mark"
+"##,
+    },
+    Fixture {
+        name: "an iframe is a node of its own",
+        html: r##"<iframe title="Ad" srcdoc="<p>x</p>"></iframe>"##,
+        tree: r##"
+iframe "Ad" [focusable]
+"##,
+    },
+    Fixture {
+        name: "an unnamed form is not a landmark",
+        html: r##"<form><button>Send</button></form><form aria-label="Search"><input aria-label="Query"></form>"##,
+        tree: r##"
+button "Send" [focusable] {press}
+form "Search"
+  textbox "Query" = "" [focusable] {type}
+"##,
+    },
+    Fixture {
+        name: "a figure is named by its caption",
+        html: r##"<figure><img alt="Cat" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="><figcaption>A cat</figcaption></figure>"##,
+        tree: r##"
+figure "A cat"
+  img "Cat"
+  text "A cat"
+"##,
+    },
+    Fixture {
+        name: "a table without headers is still a table",
+        html: r##"<table><tr><td>One</td></tr></table>"##,
+        tree: r##"
+table ""
+  rowgroup ""
+    row "One"
+      cell "One"
+"##,
+    },
+    Fixture {
+        name: "a non-breaking space stays in a name",
+        html: "<button>Pay\u{a0}now</button><button aria-label=\"  x  y \">Z</button>",
+        tree: "button \"Pay\u{a0}now\" [focusable] {press}\nbutton \"x y\" [focusable] {press}",
+    },
+    Fixture {
         name: "a container whose centre is covered is not hidden",
         html: r##"<main style="height:400px"><h1>Top</h1></main>
        <div style="position:fixed;left:0;right:0;top:150px;height:100px;background:white"></div>"##,
@@ -957,4 +1015,136 @@ async fn the_cross_check_catches_a_tree_that_is_wrong() {
         "{found:?}"
     );
     page.close().await;
+}
+
+/// Cross-checks `root` after `corrupt` changes it as a buggy probe might,
+/// and returns the disagreements nobody explained.
+async fn unexplained_after(
+    page: &Page,
+    html: &str,
+    corrupt: impl FnOnce(&mut Node),
+) -> Vec<Disagreement> {
+    page.load(html).await;
+    let (_, mut root) = within(page.tree.snapshot()).await.unwrap();
+    corrupt(&mut root);
+    let found = within(cross_check(
+        page.browser.bidi(),
+        page.browser.context(),
+        &root,
+    ))
+    .await
+    .unwrap();
+    found
+        .into_iter()
+        .filter(|d| d.explained.is_none())
+        .collect()
+}
+
+#[tokio::test]
+async fn known_departures_do_not_excuse_a_wrong_role() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let cases: &[(&str, &str)] = &[
+        (r#"<input type="date" aria-label="When">"#, "button"),
+        (r#"<details><summary>More</summary>x</details>"#, "link"),
+        (r#"<input type="file" aria-label="Upload">"#, "link"),
+        (
+            r#"<div contenteditable="true" aria-label="Editor">Hi</div>"#,
+            "button",
+        ),
+        (r#"<iframe title="Ad" srcdoc="x"></iframe>"#, "button"),
+    ];
+    let mut missed = Vec::new();
+    for (html, role) in cases {
+        let found =
+            unexplained_after(&page, html, |root| root.children[0].role = (*role).into()).await;
+        if !found
+            .iter()
+            .any(|d| d.role == *role && d.difference == Difference::OnlyInProbe)
+        {
+            missed.push(format!("{html} as {role}: {found:?}"));
+        }
+    }
+    page.close().await;
+    assert!(missed.is_empty(), "explained away:\n{}", missed.join("\n"));
+}
+
+#[tokio::test]
+async fn content_behind_a_modal_must_be_hidden() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let html = r#"<button>Behind</button><dialog><p>Hi</p></dialog>
+        <script>document.querySelector("dialog").showModal()</script>"#;
+    let found = unexplained_after(&page, html, |root| {
+        let behind = root
+            .children
+            .iter_mut()
+            .find(|n| n.name == "Behind")
+            .unwrap();
+        behind.states.retain(|s| s != "hidden");
+    })
+    .await;
+    page.close().await;
+    assert!(
+        found
+            .iter()
+            .any(|d| d.name == "Behind" && d.difference == Difference::OnlyInProbe),
+        "{found:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_cross_check_catches_a_lost_name() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let found = unexplained_after(
+        &page,
+        r##"<button>Pay</button><a href="#">Home</a>"##,
+        |root| {
+            for n in &mut root.children {
+                n.name.clear();
+            }
+        },
+    )
+    .await;
+    page.close().await;
+    for role in ["button", "link"] {
+        assert!(
+            found
+                .iter()
+                .any(|d| d.role == role && d.difference == Difference::Name),
+            "{role}: {found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_cross_check_asks_about_roles_the_probe_never_reported() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    let html = r#"<div role="toolbar" aria-label="Tools"><button>Cut</button></div>
+        <ul role="tree" aria-label="Files"><li role="treeitem">a</li></ul>
+        <div role="alert">Saved</div><meter value="1" aria-label="Level"></meter>"#;
+    let found = unexplained_after(&page, html, |root| {
+        root.children.retain(|n| n.role == "button");
+        fn keep(n: &mut Node) {
+            n.children.retain(|c| c.role == "button");
+            n.children.iter_mut().for_each(keep);
+        }
+        keep(root);
+    })
+    .await;
+    page.close().await;
+    for role in ["toolbar", "tree", "treeitem", "alert", "meter"] {
+        assert!(
+            found
+                .iter()
+                .any(|d| d.role == role && d.difference == Difference::OnlyInBrowser),
+            "{role}: {found:?}"
+        );
+    }
 }
