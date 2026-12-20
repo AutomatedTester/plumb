@@ -403,11 +403,22 @@ var __plumbIdle = (() => {
       },
       capture
     );
+    let navigating;
     win.addEventListener(
       "pagehide",
       () => {
-        void tracker.begin("navigation");
+        navigating ??= tracker.begin("navigation");
         if (isChild) tracker.flush();
+      },
+      capture
+    );
+    win.addEventListener(
+      "pageshow",
+      () => {
+        if (!navigating) return;
+        navigating();
+        navigating = void 0;
+        tracker.announce();
       },
       capture
     );

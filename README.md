@@ -33,3 +33,7 @@ cargo run -p plumb -- mock-server --listen 127.0.0.1:7777
 
 The mock server answers every protocol method with a canned, schema-valid
 reply. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build and test.
+
+## License
+
+Plumb is licensed under the [Apache License, Version 2.0](LICENSE).
