@@ -37,6 +37,13 @@ pub const EVENTS: [&str; 4] = [
     "log.entryAdded",
 ];
 
+/// Asks the remote end to send [`EVENTS`] for every browsing context.
+pub async fn subscribe_everywhere(bidi: &BidiClient) -> ToolResult<()> {
+    bidi.command("session.subscribe", json!({"events": EVENTS}))
+        .await?;
+    Ok(())
+}
+
 /// Asks the remote end to send [`EVENTS`] for one browsing context.
 pub async fn subscribe(bidi: &BidiClient, context: &str) -> ToolResult<()> {
     bidi.command(
@@ -51,7 +58,9 @@ pub async fn subscribe(bidi: &BidiClient, context: &str) -> ToolResult<()> {
 /// only after every event already received, so it lands in order.
 enum Op {
     Cause(Option<String>, oneshot::Sender<()>),
-    Frame(Vec<u8>, oneshot::Sender<ToolResult<u64>>),
+    /// A frame, with the cause to use instead of the current one, if any.
+    Frame(Vec<u8>, Option<String>, oneshot::Sender<ToolResult<u64>>),
+    Action(Value, Option<String>, oneshot::Sender<ToolResult<u64>>),
     Stop(oneshot::Sender<Option<ToolError>>),
 }
 
@@ -94,11 +103,11 @@ impl Task {
         }
     }
 
-    fn frame(&mut self, png: &[u8]) -> ToolResult<u64> {
+    fn frame(&mut self, png: &[u8], cause: Option<&str>) -> ToolResult<u64> {
         let hash = self.writer.put_blob(png)?;
         self.writer.append(
             Stream::Frame,
-            self.cause.as_deref(),
+            cause.or(self.cause.as_deref()),
             json!({"blob": hash.0, "media_type": "image/png"}),
         )
     }
@@ -114,8 +123,12 @@ impl Task {
                             self.cause = cause;
                             let _ = done.send(());
                         }
-                        Some(Op::Frame(png, done)) => {
-                            let _ = done.send(self.frame(&png));
+                        Some(Op::Frame(png, cause, done)) => {
+                            let _ = done.send(self.frame(&png, cause.as_deref()));
+                        }
+                        Some(Op::Action(body, cause, done)) => {
+                            let cause = cause.as_deref().or(self.cause.as_deref());
+                            let _ = done.send(self.writer.append(Stream::Action, cause, body));
                         }
                         Some(Op::Stop(done)) => {
                             let _ = done.send(self.failure.take());
@@ -177,9 +190,31 @@ impl Recorder {
     /// Stores a PNG frame and appends it to the frame stream. Returns its
     /// sequence number.
     pub async fn frame(&self, png: &[u8]) -> ToolResult<u64> {
+        self.frame_caused_by(png, None).await
+    }
+
+    /// Like [`Recorder::frame`], but caused by `cause` rather than the
+    /// current cause, for a frame taken after the cause moved on.
+    pub async fn frame_caused_by(&self, png: &[u8], cause: Option<String>) -> ToolResult<u64> {
         let (done, wait) = oneshot::channel();
         self.ops
-            .send(Op::Frame(png.to_vec(), done))
+            .send(Op::Frame(png.to_vec(), cause, done))
+            .map_err(|_| stopped())?;
+        wait.await.map_err(|_| stopped())?
+    }
+
+    /// Appends an action event, with the current cause, after every event
+    /// already received.
+    pub async fn action(&self, body: Value) -> ToolResult<u64> {
+        self.action_caused_by(body, None).await
+    }
+
+    /// Like [`Recorder::action`], but caused by `cause` rather than the
+    /// current cause, for a reply that arrives after the cause moved on.
+    pub async fn action_caused_by(&self, body: Value, cause: Option<String>) -> ToolResult<u64> {
+        let (done, wait) = oneshot::channel();
+        self.ops
+            .send(Op::Action(body, cause, done))
             .map_err(|_| stopped())?;
         wait.await.map_err(|_| stopped())?
     }
