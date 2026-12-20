@@ -708,6 +708,8 @@ async fn the_root_covers_the_viewport_without_its_scrollbars() {
         return;
     };
     // Wider and taller than the window, so classic scrollbars take room.
+    // Overlay scrollbars (Firefox here) take none, and there the two sizes
+    // agree either way: this catches Chrome, whose scrollbars are classic.
     page.load(r#"<!doctype html><div style="width:300vw;height:300vh"></div>"#)
         .await;
     let (_, root) = within(page.tree.snapshot()).await.unwrap();
