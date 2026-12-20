@@ -129,6 +129,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `crates/plumb-build` | W6 build driver and hashed graph |
 | `liveview`, `client/ts`, `e2e`, `testdata` | W7 live view, client, e2e suite |
 | `crates/plumb-engine`, `.github/workflows` | W8 integration: the wired engine and CI |
+| `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
 | `crates/plumb-diverge` | P4 first divergence |
 
 Stubs answer with a `not_implemented` tool error until their workstream
