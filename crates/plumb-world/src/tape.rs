@@ -36,6 +36,27 @@ pub fn tape_path(
         .join(format!("{}.json", file_name(test))))
 }
 
+/// The path of the tape of a test whose name does not say which suite
+/// file it is in, such as `@plumb/e2e::runs > lists them`:
+/// `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of the
+/// name after the first `::` (spec/world.md, "Tapes").
+pub fn tape_path_by_name(
+    package: &Path,
+    tapes_dir: Option<&str>,
+    test: &str,
+) -> Result<PathBuf, WorldError> {
+    let dir = tapes_dir.unwrap_or(DEFAULT_TAPES_DIR);
+    if !Path::new(dir)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(WorldError::BadTapePath(dir.to_owned()));
+    }
+    // Package names hold no ':', so the first `::` ends the package.
+    let test = test.split_once("::").map_or(test, |(_, t)| t);
+    Ok(package.join(dir).join(format!("{}.json", file_name(test))))
+}
+
 /// A test name as a file name: each character outside `A-Za-z0-9._-`
 /// becomes `-`.
 pub fn file_name(test: &str) -> String {
@@ -220,6 +241,23 @@ mod tests {
             Some("https://app.test")
         );
         assert_eq!(app_origin("about:blank"), None);
+    }
+
+    #[test]
+    fn a_test_whose_name_has_no_suite_file_keeps_its_tape_in_the_tapes_dir() {
+        assert_eq!(
+            tape_path_by_name(Path::new("e2e"), None, "@plumb/e2e::runs > lists them").unwrap(),
+            Path::new("e2e/tapes/runs---lists-them.json")
+        );
+        assert_eq!(
+            tape_path_by_name(Path::new("e2e"), Some("rec"), "lists").unwrap(),
+            Path::new("e2e/rec/lists.json")
+        );
+        assert_eq!(
+            tape_path_by_name(Path::new("e2e"), None, "@plumb/e2e::a::b > t").unwrap(),
+            Path::new("e2e/tapes/a--b---t.json")
+        );
+        assert!(tape_path_by_name(Path::new("e2e"), Some("../x"), "t").is_err());
     }
 
     #[test]
