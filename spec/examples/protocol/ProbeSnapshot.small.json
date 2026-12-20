@@ -1,0 +1,1 @@
+{"version":7,"root":{"id":"n1","role":"document","name":"Checkout","states":[],"actions":[],"bounds":{"x":0,"y":0,"width":800,"height":600},"children":[{"id":"n2","role":"button","name":"Pay","states":["focusable"],"actions":["press"],"bounds":{"x":300,"y":250,"width":80,"height":32},"children":[]}]}}

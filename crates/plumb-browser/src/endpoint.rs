@@ -86,8 +86,36 @@ const TREE_EVENTS: [&str; 2] = [
     "browsingContext.contextDestroyed",
 ];
 
+/// How long a classic WebDriver session may sit idle before Plumb ends
+/// it, by default. Selenium Grid's session timeout has the same default.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How an [`Endpoint`] treats its sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointConfig {
+    /// A classic WebDriver session with no HTTP command in flight and no
+    /// open BiDi socket is ended once it has been idle this long, as if
+    /// its client had sent DELETE. Clients that leave without one would
+    /// otherwise keep Chrome running. `None` never ends idle sessions.
+    /// Values under [`MIN_IDLE_TIMEOUT`] are raised to it.
+    pub idle_timeout: Option<Duration>,
+}
+
+/// The shortest idle timeout, so a session is not ended between two
+/// commands that a client sends one after the other.
+pub const MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+        }
+    }
+}
+
 /// A listening BiDi endpoint. Dropping it stops accepting connections;
-/// sessions already running carry on until their client leaves.
+/// sessions already running carry on until their client leaves or, for
+/// classic sessions, until they have been idle for the idle timeout.
 pub struct Endpoint {
     addr: SocketAddr,
     finished: tokio::sync::Mutex<mpsc::UnboundedReceiver<ToolResult<()>>>,
@@ -109,11 +137,22 @@ impl Drop for Endpoint {
 }
 
 impl Endpoint {
-    /// Listens on `addr`, such as `127.0.0.1:0`.
+    /// Listens on `addr`, such as `127.0.0.1:0`, with the default
+    /// [`EndpointConfig`].
     pub async fn bind(
         addr: &str,
         options: LaunchOptions,
         timelines: Timelines,
+    ) -> ToolResult<Self> {
+        Self::bind_with(addr, options, timelines, EndpointConfig::default()).await
+    }
+
+    /// Like [`Endpoint::bind`], with its configuration.
+    pub async fn bind_with(
+        addr: &str,
+        options: LaunchOptions,
+        timelines: Timelines,
+        config: EndpointConfig,
     ) -> ToolResult<Self> {
         let listener = TcpListener::bind(addr).await.map_err(internal)?;
         let addr = listener.local_addr().map_err(internal)?;
@@ -124,6 +163,7 @@ impl Endpoint {
                 Arc::clone(&timelines),
                 addr,
                 report.clone(),
+                config.idle_timeout.map(|t| t.max(MIN_IDLE_TIMEOUT)),
             ),
             options,
             timelines,
@@ -209,15 +249,22 @@ async fn route(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Body
     };
     let path = request.uri().path().to_owned();
     let classic_id = session_id(&path).map(str::to_owned);
-    if let Some(id) = &classic_id {
-        if !shared.classic.has_session(id) {
-            return refuse(
-                StatusCode::NOT_FOUND,
-                "invalid session id",
-                "no such session",
-            );
-        }
-    } else if path != "/session" {
+    // Claimed before the upgrade, so it cannot be reaped before the
+    // socket is attached.
+    let claimed = match &classic_id {
+        Some(id) => match shared.classic.claim(id) {
+            Some(busy) => Some(busy),
+            None => {
+                return refuse(
+                    StatusCode::NOT_FOUND,
+                    "invalid session id",
+                    "no such session",
+                )
+            }
+        },
+        None => None,
+    };
+    if classic_id.is_none() && path != "/session" {
         return json_response(
             StatusCode::NOT_FOUND,
             json!({"value": {"error": "unknown command", "message": format!("no BiDi endpoint at {path}"), "stacktrace": ""}}),
@@ -229,8 +276,8 @@ async fn route(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Body
         };
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
-        match classic_id {
-            Some(id) => shared.classic.bidi(&id, socket).await,
+        match classic_id.zip(claimed) {
+            Some((id, busy)) => shared.classic.bidi(busy, &id, socket).await,
             None => {
                 if let Some(outcome) = connection(
                     socket,

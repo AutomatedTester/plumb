@@ -6,7 +6,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { METHODS, request } from "../src/index.ts";
+import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request } from "../src/index.ts";
+import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
 
 const spec = join(import.meta.dirname, "../../../spec");
 const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
@@ -52,4 +53,50 @@ test("request() builds schema-valid requests", () => {
   });
   assert.ok(validate("protocol", "Request", msg));
   assert.ok(validate("protocol", "ActPerformParams", msg.params));
+});
+
+test("the probe channel and global match the schema", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as {
+    $defs: { ProbeChannel: { const: string }; ProbeGlobal: { const: string }; ProbeBusyReason: { enum: string[] } };
+  };
+  assert.equal(PROBE_CHANNEL, schema.$defs.ProbeChannel.const);
+  assert.equal(PROBE_GLOBAL, schema.$defs.ProbeGlobal.const);
+  assert.deepEqual([...BUSY_REASONS], schema.$defs.ProbeBusyReason.enum);
+});
+
+test("the probe types describe schema-valid messages, commands and replies", () => {
+  const messages: ProbeMessage[] = [
+    { type: "idle", version: 3 },
+    { type: "busy", reasons: ["fetch /api"] },
+    { type: "log", level: "warn", text: "slow" },
+    { type: "version", version: 4 },
+    { type: "tree.diff", diff: { from_version: 3, to_version: 4, ops: [{ op: "remove", id: "n2" }] } },
+  ];
+  for (const m of messages) assert.ok(validate("protocol", "ProbeMessage", m), JSON.stringify(m));
+  const commands: ProbeCommand[] = [
+    { type: "snapshot" },
+    { type: "hitTest", x: 1, y: 2 },
+    { type: "register", work: "upload", periodic: false },
+  ];
+  for (const c of commands) assert.ok(validate("protocol", "ProbeCommand", c), JSON.stringify(c));
+  const snapshot: ProbeSnapshot = {
+    version: 1,
+    root: { id: "n1", role: "document", name: "", states: [], actions: [], bounds: { x: 0, y: 0, width: 1, height: 1 }, children: [] },
+  };
+  assert.ok(validate("protocol", "ProbeSnapshot", snapshot));
+  const hits: ProbeHitTest[] = ["n1", null];
+  for (const h of hits) assert.ok(validate("protocol", "ProbeHitTest", h));
+});
+
+test("ProbeHook types each handler by its command and reply", () => {
+  // A compile-time check: a handler gets its own command type and must
+  // answer with its reply type. The real dispatcher lives in the probes.
+  const hook: ProbeHook = {
+    version: 1,
+    handlers: { hitTest: (c) => (c.x > 0 ? "n1" : null), register: () => null },
+    call: () => null,
+  };
+  // @ts-expect-error snapshot must answer with a ProbeSnapshot
+  hook.handlers.snapshot = () => "n1";
+  assert.equal(hook.handlers.hitTest?.({ type: "hitTest", x: 1, y: 1 }), "n1");
 });
