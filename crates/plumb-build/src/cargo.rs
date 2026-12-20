@@ -264,7 +264,9 @@ impl Cargo {
         if let Some((k, v)) = self.env_for_test {
             cmd.env(k, v);
         }
-        cmd.args(args)
+        // Colour codes would hide `error` at the start of a line.
+        cmd.env("CARGO_TERM_COLOR", "never")
+            .args(args)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()
@@ -368,13 +370,33 @@ fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {
 
 /// The first `error` line of cargo's stderr, or its last line.
 fn first_error(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
+    let text = strip_ansi(&String::from_utf8_lossy(stderr));
     text.lines()
         .find(|l| l.starts_with("error"))
         .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty()))
         .unwrap_or("cargo failed")
         .trim()
         .to_string()
+}
+
+/// Removes ANSI escape sequences (`ESC [ ... letter`).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn internal(msg: impl Into<String>) -> ToolError {
