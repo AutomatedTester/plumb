@@ -490,6 +490,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_action_record_names_the_nodes_around_the_one_it_reached() {
+        let mut dialog = node("d1", "dialog", "Payment", (50.0, 50.0, 400.0, 300.0));
+        dialog.children = vec![pay()];
+        let p = FakePage::new(page(vec![dialog]));
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        let body = t.events.lock().unwrap()[0].body.clone();
+        assert_eq!(
+            body["ancestors"],
+            json!([
+                {"node": "d1", "role": "dialog", "name": "Payment"},
+                {"node": "root", "role": "document", "name": ""}
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn every_action_is_recorded_with_its_tree_diff() {
         let p = FakePage::new(page(vec![pay()]));
         let t = FakeTimeline::default();

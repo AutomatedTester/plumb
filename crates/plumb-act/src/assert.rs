@@ -549,6 +549,112 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
     }
 
+    /// Button "a" tapped in the Runs list of the Live view.
+    fn tapped_in_runs() -> FakeTimeline {
+        FakeTimeline::with(vec![(
+            Stream::Action,
+            json!({
+                "intent": "tap",
+                "locator": {"role": "button", "name": "a"},
+                "node": "b1", "role": "button", "name": "a",
+                "ancestors": [
+                    {"node": "l1", "role": "list", "name": "Runs"},
+                    {"node": "m1", "role": "main", "name": "Live view"},
+                    {"node": "root", "role": "document", "name": ""}
+                ]
+            }),
+        )])
+    }
+
+    fn within(inner: Locator, outer: Locator) -> Locator {
+        Locator {
+            within: Some(Box::new(outer)),
+            ..inner
+        }
+    }
+
+    fn tapped(locator: Locator, predicate: HistoryPredicate) -> Outcome {
+        let mut m = on(Stream::Action);
+        m.locator = Some(locator);
+        assert_history(&tapped_in_runs(), "r1", &history(predicate, m, None))
+            .unwrap()
+            .outcome
+    }
+
+    #[test]
+    fn a_within_locator_matches_an_action_inside_that_ancestor() {
+        let runs = by_role_name("list", "Runs");
+        let in_runs = within(by_role_name("button", "a"), runs.clone());
+        assert_eq!(tapped(in_runs, HistoryPredicate::Once), Outcome::Pass);
+
+        // Nested withins match ancestors further out, in order.
+        let main = by_role_name("main", "Live view");
+        let nested = within(by_role_name("button", "a"), within(runs, main));
+        assert_eq!(tapped(nested, HistoryPredicate::Once), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_within_locator_does_not_match_outside_that_ancestor() {
+        let events = by_role_name("table", "Events");
+        let in_events = within(by_role_name("button", "a"), events);
+        assert_eq!(tapped(in_events, HistoryPredicate::Never), Outcome::Pass);
+
+        // Order matters: the main is around the list, not inside it.
+        let upside_down = within(
+            by_role_name("button", "a"),
+            within(
+                by_role_name("main", "Live view"),
+                by_role_name("list", "Runs"),
+            ),
+        );
+        assert_eq!(tapped(upside_down, HistoryPredicate::Never), Outcome::Pass);
+    }
+
+    #[test]
+    fn an_actions_ancestors_are_not_mistaken_for_nodes_tapped() {
+        let runs = by_role_name("list", "Runs");
+        assert_eq!(tapped(runs, HistoryPredicate::Never), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_within_locator_matches_a_node_added_inside_that_ancestor() {
+        let run = FakeTimeline::with(vec![(
+            Stream::Tree,
+            json!({"diff": {"from_version": 1, "to_version": 2, "ops": [{
+                "op": "add", "parent": "root", "index": 0,
+                "node": {"id": "d1", "role": "dialog", "name": "Payment",
+                    "states": [], "actions": [],
+                    "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
+                    "children": [{"id": "a1", "role": "alert", "name": "Declined",
+                        "states": [], "actions": [],
+                        "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
+                        "children": []}]}
+            }]}}),
+        )]);
+        let alert = |outer: &str| {
+            let mut m = on(Stream::Tree);
+            m.locator = Some(within(
+                by_role_name("alert", "Declined"),
+                by_role_name("dialog", outer),
+            ));
+            m
+        };
+        let once = assert_history(
+            &run,
+            "r1",
+            &history(HistoryPredicate::Once, alert("Payment"), None),
+        )
+        .unwrap();
+        assert_eq!(once.outcome, Outcome::Pass, "{}", once.detail);
+        let never = assert_history(
+            &run,
+            "r1",
+            &history(HistoryPredicate::Never, alert("Cookies"), None),
+        )
+        .unwrap();
+        assert_eq!(never.outcome, Outcome::Pass, "{}", never.detail);
+    }
+
     fn checkout_run_with_node_names() -> FakeTimeline {
         FakeTimeline::with(vec![(
             Stream::Action,
