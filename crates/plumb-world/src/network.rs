@@ -1,0 +1,957 @@
+//! The gated network on a real browser, over WebDriver BiDi.
+//!
+//! An [`Interceptor`] adds a `network.addIntercept` at `beforeRequestSent`
+//! for the whole session (pages, workers and service workers alike) and
+//! answers each blocked request as its test's [`Gate`] decides:
+//!
+//! | Decision | BiDi command |
+//! | --- | --- |
+//! | fixture, tape entry | `network.provideResponse` with the canned response |
+//! | pass-through, record | `network.continueRequest` |
+//! | refused, or a tool error | `network.failRequest` |
+//!
+//! In record mode a `network.addDataCollector` keeps response bodies, and
+//! each recorded exchange is written once its `network.responseCompleted`
+//! arrives. An open world (`network = "open"`) intercepts nothing.
+//!
+//! The interceptor reports what answered each request ([`Handled`]) and
+//! the tape it recorded ([`Report`]); writing them to the timeline and to
+//! disk is the engine's job.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use base64::Engine as _;
+use futures_util::FutureExt as _;
+use plumb_browser::{
+    bidi::{BidiClient, BidiError, BidiEvent},
+    browser::Browser,
+};
+use plumb_protocol::{
+    timeline::AnsweredBy,
+    tool::{ToolError, ToolResult},
+    world::{
+        BodyEncoding, Fixture, HeaderValue, NetworkMode, Tape, TapeEntry, TapeHeaders, TapeRequest,
+        TapeResponse, World,
+    },
+};
+use serde_json::{json, Value};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
+
+use crate::gate::{Decision, Gate, Mode};
+
+/// Response headers a tape leaves out: record mode tapes the decoded body,
+/// so the wire's encoding and length no longer describe it, and the rest
+/// belong to one connection.
+const UNTAPED_HEADERS: [&str; 6] = [
+    "content-encoding",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+];
+
+/// The largest response body record mode keeps, in bytes.
+pub const MAX_RECORDED_BODY: u64 = 16 * 1024 * 1024;
+
+/// Anything that owns a BiDi connection the interceptor can use.
+pub trait HasBidi: Send + Sync + 'static {
+    fn bidi(&self) -> &BidiClient;
+}
+
+impl HasBidi for Browser {
+    fn bidi(&self) -> &BidiClient {
+        Browser::bidi(self)
+    }
+}
+
+impl HasBidi for BidiClient {
+    fn bidi(&self) -> &BidiClient {
+        self
+    }
+}
+
+/// What one test's gated network needs.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The test's world, after overrides (see [`crate::overrides::for_test`]).
+    pub world: World,
+    pub mode: Mode,
+    /// In replay, the test's tape, if it has one.
+    pub tape: Option<Tape>,
+    /// The tape's path from the repository root, as events name it.
+    pub tape_path: Option<String>,
+    /// The directory of `plumb.toml`, which fixture `file`s are relative to.
+    pub root: PathBuf,
+    /// The top-level browsing contexts to gate; `None` gates the whole
+    /// session, workers included.
+    pub contexts: Option<Vec<String>>,
+}
+
+/// How one request was answered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Answered. `None` in record mode, where the real network answered a
+    /// request that goes on the tape.
+    Answered(Option<AnsweredBy>),
+    /// Nothing declared answers it: the test fails with its name.
+    Refused,
+    /// The browser's own request for `/favicon.ico`, which no page asked
+    /// for and nothing declared answers: answered 404, never taped and
+    /// never refused. Firefox makes it; Chrome headless does not.
+    BrowserFavicon,
+    /// The world could not decide (such as a fixture tie, or a fixture file
+    /// that cannot be read): a tool error, never a pass or a fail.
+    ToolError(String),
+}
+
+/// One request the interceptor saw, in the order they arrived.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handled {
+    /// The BiDi request id, the same on each of its redirects.
+    pub request: String,
+    pub redirect_count: u64,
+    pub method: String,
+    pub url: String,
+    pub verdict: Verdict,
+    /// True when it matched a declared poll.
+    pub periodic: bool,
+}
+
+/// What the interceptor did, once stopped.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Report {
+    pub handled: Vec<Handled>,
+    /// In record mode, the exchanges in the order their requests were sent.
+    pub recorded: Vec<TapeEntry>,
+    /// In record mode, requests sent to the real network whose response
+    /// never completed (such as an open event stream), by method and URL.
+    pub incomplete: Vec<(String, String)>,
+    /// Plumb's own failures while gating: a request the world could not
+    /// decide, a command the browser rejected, a lost connection. Any one
+    /// makes the test a tool error, never a pass or a fail.
+    pub tool_errors: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    handled: Vec<Handled>,
+    /// Record mode: one slot per request sent, filled when it completes.
+    slots: Vec<Option<TapeEntry>>,
+    waiting: HashMap<(String, u64), (usize, TapeRequest)>,
+    tool_errors: Vec<String>,
+}
+
+/// Gates one test's network until [`Interceptor::stop`].
+pub struct Interceptor {
+    owner: Arc<dyn HasBidi>,
+    state: Arc<Mutex<State>>,
+    intercept: Option<String>,
+    collector: Option<String>,
+    subscription: Option<String>,
+    task: Option<JoinHandle<()>>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_network_event(event: &BidiEvent) -> bool {
+    matches!(
+        event.method.as_str(),
+        "network.beforeRequestSent" | "network.responseCompleted" | "network.fetchError"
+    )
+}
+
+impl Interceptor {
+    /// Starts gating. Returns once the intercept is in place, so every
+    /// request sent after this is answered by the world.
+    pub async fn start<B: HasBidi>(owner: Arc<B>, options: Options) -> ToolResult<Self> {
+        let owner: Arc<dyn HasBidi> = owner;
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut me = Self {
+            owner: owner.clone(),
+            state: state.clone(),
+            intercept: None,
+            collector: None,
+            subscription: None,
+            task: None,
+            stop: None,
+        };
+        if options.world.network == Some(NetworkMode::Open) {
+            return Ok(me);
+        }
+        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
+        let bidi = owner.bidi();
+        let events = bidi.events_where(is_network_event);
+        let scope = |mut params: Value| {
+            if let Some(contexts) = &options.contexts {
+                params["contexts"] = json!(contexts);
+            }
+            params
+        };
+        // Responses too, in replay as well: a redirect hop the browser never
+        // announced shows up only as its response (see `Task::unseen`).
+        let wanted = vec![
+            "network.beforeRequestSent",
+            "network.responseCompleted",
+            "network.fetchError",
+        ];
+        if options.mode == Mode::Record {
+            let collector = bidi
+                .command(
+                    "network.addDataCollector",
+                    scope(json!({
+                        "dataTypes": ["response"],
+                        "maxEncodedDataSize": MAX_RECORDED_BODY,
+                    })),
+                )
+                .await?;
+            me.collector = collector["collector"].as_str().map(str::to_owned);
+        }
+        let subscribed = bidi
+            .command("session.subscribe", scope(json!({"events": wanted})))
+            .await?;
+        me.subscription = subscribed["subscription"].as_str().map(str::to_owned);
+        let intercept = bidi
+            .command(
+                "network.addIntercept",
+                scope(json!({"phases": ["beforeRequestSent"]})),
+            )
+            .await?;
+        me.intercept = Some(
+            intercept["intercept"]
+                .as_str()
+                .ok_or_else(|| ToolError::Internal(format!("addIntercept answered {intercept}")))?
+                .to_owned(),
+        );
+        let task = Task {
+            owner,
+            state,
+            gate,
+            intercept: me.intercept.clone(),
+            collector: me.collector.clone(),
+            fixtures: Fixtures { root: options.root },
+            bodies: JoinSet::new(),
+            seen: HashSet::new(),
+            tape: options.tape,
+            tape_path: options.tape_path,
+        };
+        let (stop, stopped) = oneshot::channel();
+        me.stop = Some(stop);
+        me.task = Some(tokio::spawn(task.run(events, stopped)));
+        Ok(me)
+    }
+
+    /// The requests refused so far, by method and URL: each fails the test.
+    pub fn refused(&self) -> Vec<(String, String)> {
+        lock(&self.state)
+            .handled
+            .iter()
+            .filter(|h| h.verdict == Verdict::Refused)
+            .map(|h| (h.method.clone(), h.url.clone()))
+            .collect()
+    }
+
+    /// Every request handled so far.
+    pub fn handled(&self) -> Vec<Handled> {
+        lock(&self.state).handled.clone()
+    }
+
+    /// Stops gating and reports what happened. Every request blocked
+    /// before this call is answered first.
+    pub async fn stop(mut self) -> Report {
+        let mut tool_errors = Vec::new();
+        let owner = self.owner.clone();
+        let bidi = owner.bidi();
+        // Barrier: every event sent before this reply is already queued,
+        // and the task handles queued events before it ends.
+        if let Some(intercept) = self.intercept.take() {
+            if let Err(e) = bidi
+                .command("network.removeIntercept", json!({"intercept": intercept}))
+                .await
+            {
+                tool_errors.push(format!("removing the network intercept: {e}"));
+            }
+        }
+        if let (Some(task), Some(stop)) = (self.task.take(), self.stop.take()) {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
+        for (method, params) in self.cleanup() {
+            if let Err(e) = bidi.command(method, params).await {
+                tool_errors.push(format!("{method}: {e}"));
+            }
+        }
+        let mut state = lock(&self.state);
+        let incomplete = state
+            .waiting
+            .values()
+            .map(|(slot, r)| (*slot, (r.method.clone(), r.url.clone())))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect();
+        tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
+        Report {
+            handled: std::mem::take(&mut state.handled),
+            recorded: state.slots.drain(..).flatten().collect(),
+            incomplete,
+            tool_errors,
+        }
+    }
+
+    /// The commands that undo what [`Interceptor::start`] set up, other
+    /// than the intercept itself.
+    fn cleanup(&mut self) -> Vec<(&'static str, Value)> {
+        let mut commands = Vec::new();
+        if let Some(collector) = self.collector.take() {
+            commands.push((
+                "network.removeDataCollector",
+                json!({"collector": collector}),
+            ));
+        }
+        if let Some(subscription) = self.subscription.take() {
+            commands.push((
+                "session.unsubscribe",
+                json!({"subscriptions": [subscription]}),
+            ));
+        }
+        commands
+    }
+}
+
+impl Drop for Interceptor {
+    /// Dropped without [`Interceptor::stop`] (a panic, a cancelled test):
+    /// remove the intercept anyway, or every later request in the session
+    /// would stay blocked. The commands are queued on the connection now,
+    /// ahead of anything sent after the drop; their replies are not
+    /// awaited. The task answers what it already received, then ends.
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let mut commands = Vec::new();
+        if let Some(intercept) = self.intercept.take() {
+            commands.push(("network.removeIntercept", json!({"intercept": intercept})));
+        }
+        commands.extend(self.cleanup());
+        for (method, params) in commands {
+            // The first poll sends the command; the reply is not needed.
+            let _ = self.owner.bidi().command(method, params).now_or_never();
+        }
+    }
+}
+
+struct Fixtures {
+    root: PathBuf,
+}
+
+impl Fixtures {
+    /// A fixture's response as `network.provideResponse` params.
+    fn response(&self, request: &str, fixture: &Fixture) -> Result<Value, String> {
+        let r = &fixture.response;
+        let mut headers: Vec<(String, String)> = r
+            .headers
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let has = |headers: &[(String, String)], name: &str| {
+            headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+        };
+        let body = if let Some(json) = &r.json {
+            if !has(&headers, "content-type") {
+                headers.push(("content-type".into(), "application/json".into()));
+            }
+            Some(("string", json.to_string()))
+        } else if let Some(file) = &r.file {
+            let path = self.root.join(file);
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("fixture file {}: {e}", path.display()))?;
+            Some((
+                "base64",
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            ))
+        } else {
+            r.body.clone().map(|b| ("string", b))
+        };
+        Ok(provide(request, r.status.unwrap_or(200), &headers, body))
+    }
+}
+
+/// Whether a `network.beforeRequestSent` is the browser's own favicon
+/// request: an image fetch of `/favicon.ico` that no element, script or
+/// navigation started.
+fn is_browser_favicon(params: &Value) -> bool {
+    let request = &params["request"];
+    let url = request["url"].as_str().unwrap_or_default();
+    let path = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or_default();
+    path == "/favicon.ico"
+        && request["destination"].as_str() == Some("image")
+        && request["initiatorType"].is_null()
+        && params["navigation"].is_null()
+}
+
+/// Whether a `network.beforeRequestSent` is a network request that no
+/// intercept held: it reached the real network ungated.
+fn escaped(params: &Value) -> bool {
+    let url = params["request"]["url"].as_str().unwrap_or_default();
+    on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// Whether a request for `url` goes to the network, where the gate applies.
+fn on_the_network(url: &str) -> bool {
+    ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| url.len() >= scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme))
+}
+
+/// `network.provideResponse` params.
+fn provide(
+    request: &str,
+    status: u16,
+    headers: &[(String, String)],
+    body: Option<(&str, String)>,
+) -> Value {
+    let headers: Vec<Value> = headers
+        .iter()
+        .map(|(name, value)| json!({"name": name, "value": {"type": "string", "value": value}}))
+        .collect();
+    let mut params = json!({
+        "request": request,
+        "statusCode": status,
+        "reasonPhrase": reason(status),
+        "headers": headers,
+    });
+    if let Some((kind, value)) = body {
+        params["body"] = json!({"type": kind, "value": value});
+    }
+    params
+}
+
+/// The standard reason phrase, which some browsers require.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+/// A tape entry's response as `network.provideResponse` params.
+fn from_tape(request: &str, entry: &TapeEntry) -> Value {
+    let r = &entry.response;
+    let headers: Vec<(String, String)> = r
+        .headers
+        .iter()
+        .flatten()
+        .flat_map(|(name, value)| match value {
+            HeaderValue::One(v) => vec![(name.clone(), v.clone())],
+            HeaderValue::Many(vs) => vs.iter().map(|v| (name.clone(), v.clone())).collect(),
+        })
+        .collect();
+    let body = r.body.clone().map(|b| match r.encoding {
+        Some(BodyEncoding::Base64) => ("base64", b),
+        _ => ("string", b),
+    });
+    provide(request, r.status, &headers, body)
+}
+
+/// The request headers a recorded tape keeps: only what shapes the
+/// answer, so cookies and the like stay out.
+fn recorded_request_headers(headers: &Value) -> Option<TapeHeaders> {
+    tape_headers(headers)
+        .map(|mut h| {
+            h.retain(|k, _| k == "content-type" || k == "accept");
+            h
+        })
+        .filter(|h| !h.is_empty())
+}
+
+/// BiDi headers (`[{name, value: {type, value}}]`) as tape headers.
+fn tape_headers(headers: &Value) -> Option<TapeHeaders> {
+    let mut out: TapeHeaders = BTreeMap::new();
+    for h in headers.as_array()? {
+        let (Some(name), Some(value)) = (h["name"].as_str(), bytes_text(&h["value"])) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        // Chrome joins a header sent more than once with newlines, which
+        // cannot appear in one value; Firefox sends each on its own.
+        for value in value.split('\n') {
+            let value = value.to_owned();
+            match out.remove(&name) {
+                None => out.insert(name.clone(), HeaderValue::One(value)),
+                Some(HeaderValue::One(first)) => {
+                    out.insert(name.clone(), HeaderValue::Many(vec![first, value]))
+                }
+                Some(HeaderValue::Many(mut all)) => {
+                    all.push(value);
+                    out.insert(name.clone(), HeaderValue::Many(all))
+                }
+            };
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A BiDi `BytesValue` as text, when it is text.
+fn bytes_text(v: &Value) -> Option<String> {
+    let value = v["value"].as_str()?;
+    match v["type"].as_str()? {
+        "string" => Some(value.to_owned()),
+        "base64" => base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok()),
+        _ => None,
+    }
+}
+
+/// A BiDi `BytesValue` as a tape body: UTF-8 text when it is, else base64.
+fn tape_body(v: &Value) -> (Option<String>, Option<BodyEncoding>) {
+    let Some(value) = v["value"].as_str() else {
+        return (None, None);
+    };
+    match v["type"].as_str() {
+        Some("base64") => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .unwrap_or_default();
+            match String::from_utf8(bytes) {
+                Ok(text) => (Some(text), None),
+                Err(_) => (Some(value.to_owned()), Some(BodyEncoding::Base64)),
+            }
+        }
+        _ => (Some(value.to_owned()), None),
+    }
+}
+
+struct Task {
+    owner: Arc<dyn HasBidi>,
+    state: Arc<Mutex<State>>,
+    gate: Gate,
+    intercept: Option<String>,
+    collector: Option<String>,
+    fixtures: Fixtures,
+    /// Record mode: response bodies being fetched, off the event path so a
+    /// slow `network.getData` never holds up answering a request.
+    bodies: JoinSet<()>,
+    tape: Option<Tape>,
+    tape_path: Option<String>,
+    /// Every request and redirect hop the browser announced with
+    /// `network.beforeRequestSent`, ours or not.
+    seen: HashSet<(String, u64)>,
+}
+
+impl Task {
+    /// Handles events until told to stop, then handles every event already
+    /// queued (everything the remote end sent before the reply that came
+    /// before the stop) and ends.
+    async fn run(
+        mut self,
+        mut events: mpsc::UnboundedReceiver<BidiEvent>,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        loop {
+            let event = tokio::select! {
+                biased;
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    None => return,
+                },
+                _ = &mut stop => {
+                    while let Ok(event) = events.try_recv() {
+                        self.handle(event).await;
+                    }
+                    while self.bodies.join_next().await.is_some() {}
+                    return;
+                }
+            };
+            self.handle(event).await;
+        }
+    }
+
+    async fn handle(&mut self, event: BidiEvent) {
+        {
+            let result = match event.method.as_str() {
+                "network.beforeRequestSent" => self.before_request(&event.params).await,
+                "network.responseCompleted" => self.completed(&event.params).await,
+                "network.fetchError" => {
+                    self.failed(&event.params);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                lock(&self.state).tool_errors.push(e.to_string());
+            }
+        }
+    }
+
+    fn ours(&self, params: &Value) -> bool {
+        let Some(mine) = &self.intercept else {
+            return false;
+        };
+        params["isBlocked"].as_bool() == Some(true)
+            && params["intercepts"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(mine)))
+    }
+
+    async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
+        self.seen.insert((
+            params["request"]["request"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            params["redirectCount"].as_u64().unwrap_or(0),
+        ));
+        if escaped(params) {
+            let request = &params["request"];
+            lock(&self.state).tool_errors.push(format!(
+                "{} {} reached the network without passing the gate (a browser gap)",
+                request["method"].as_str().unwrap_or_default(),
+                request["url"].as_str().unwrap_or_default(),
+            ));
+            return Ok(());
+        }
+        if !self.ours(params) {
+            return Ok(());
+        }
+        let request = &params["request"];
+        let id = request["request"].as_str().unwrap_or_default().to_owned();
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let url = request["url"].as_str().unwrap_or_default().to_owned();
+        let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
+        let periodic = self.gate.is_poll(&method, &url);
+        let decision = self.gate.decide(&method, &url);
+        let favicon = is_browser_favicon(params)
+            && matches!(decision, Ok(Decision::Refused | Decision::Record));
+        let (verdict, command, args) = match decision {
+            _ if favicon => (
+                Verdict::BrowserFavicon,
+                "network.provideResponse",
+                provide(&id, 404, &[], None),
+            ),
+            Ok(Decision::Fixture { name, fixture }) => {
+                match self.fixtures.response(&id, &fixture) {
+                    Ok(params) => (
+                        Verdict::Answered(Some(AnsweredBy::Fixture { name })),
+                        "network.provideResponse",
+                        params,
+                    ),
+                    Err(e) => (
+                        Verdict::ToolError(e),
+                        "network.failRequest",
+                        json!({"request": id}),
+                    ),
+                }
+            }
+            Ok(Decision::Tape { entry }) => {
+                let tape = self.tape.as_ref().expect("a tape decision has a tape");
+                (
+                    Verdict::Answered(Some(AnsweredBy::Tape {
+                        tape: self.tape_path.clone().unwrap_or_default(),
+                        entry: entry as u64,
+                    })),
+                    "network.provideResponse",
+                    from_tape(&id, &tape.entries[entry]),
+                )
+            }
+            Ok(Decision::PassThrough { host }) => (
+                Verdict::Answered(Some(AnsweredBy::PassThrough { host })),
+                "network.continueRequest",
+                json!({"request": id}),
+            ),
+            Ok(Decision::Open) => (
+                Verdict::Answered(None),
+                "network.continueRequest",
+                json!({"request": id}),
+            ),
+            Ok(Decision::Record) => {
+                let mut state = lock(&self.state);
+                let slot = state.slots.len();
+                state.slots.push(None);
+                let headers = recorded_request_headers(&request["headers"]);
+                state.waiting.insert(
+                    (id.clone(), redirect_count),
+                    (
+                        slot,
+                        TapeRequest {
+                            method: method.clone(),
+                            url: url.clone(),
+                            headers,
+                            body: None,
+                            encoding: None,
+                        },
+                    ),
+                );
+                (
+                    Verdict::Answered(None),
+                    "network.continueRequest",
+                    json!({"request": id}),
+                )
+            }
+            Ok(Decision::Refused) => (
+                Verdict::Refused,
+                "network.failRequest",
+                json!({"request": id}),
+            ),
+            Err(e) => (
+                Verdict::ToolError(e.to_string()),
+                "network.failRequest",
+                json!({"request": id}),
+            ),
+        };
+        let what = format!("{method} {url}");
+        let mut handled = Handled {
+            request: id.clone(),
+            redirect_count,
+            method,
+            url,
+            verdict,
+            periodic,
+        };
+        if let Verdict::ToolError(e) = &handled.verdict {
+            lock(&self.state).tool_errors.push(format!("{what}: {e}"));
+        }
+        let bidi = self.owner.bidi();
+        match bidi.command(command, args).await {
+            Ok(_) => {}
+            // The page went away while we decided: nothing waits for it.
+            Err(BidiError::Command { error, .. }) if error == "no such request" => {}
+            Err(e) => {
+                // Never leave the request blocked: fail it, and the failure
+                // is Plumb's, not the app's.
+                let _ = bidi
+                    .command("network.failRequest", json!({"request": id}))
+                    .await;
+                let e = format!("{what}: the browser refused {command}: {e}");
+                let mut state = lock(&self.state);
+                state.tool_errors.push(e.clone());
+                handled.verdict = Verdict::ToolError(e);
+                if let Some((slot, _)) = state.waiting.remove(&(id, redirect_count)) {
+                    state.slots[slot] = None;
+                }
+            }
+        }
+        lock(&self.state).handled.push(handled);
+        Ok(())
+    }
+
+    async fn completed(&mut self, params: &Value) -> ToolResult<()> {
+        let id = params["request"]["request"].as_str().unwrap_or_default();
+        let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
+        let waiting = lock(&self.state)
+            .waiting
+            .remove(&(id.to_owned(), redirect_count));
+        let Some((slot, request)) = waiting.or_else(|| self.unseen(params)) else {
+            return Ok(());
+        };
+        let response = &params["response"];
+        let status = response["status"].as_u64().unwrap_or(0) as u16;
+        let headers = tape_headers(&response["headers"]).map(|mut h| {
+            h.retain(|k, _| !UNTAPED_HEADERS.contains(&k.as_str()));
+            h
+        });
+        let mut entry = TapeEntry {
+            request,
+            response: TapeResponse {
+                status,
+                headers: headers.filter(|h| !h.is_empty()),
+                body: None,
+                encoding: None,
+            },
+        };
+        // A redirect's body is never shown, and on Firefox asking for it
+        // waits for the final response, which is blocked behind us.
+        let redirect = (300..400).contains(&status)
+            && entry
+                .response
+                .headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key("location"));
+        if redirect {
+            lock(&self.state).slots[slot] = Some(entry);
+            return Ok(());
+        }
+        let mut data = json!({"dataType": "response", "request": id});
+        if let Some(collector) = &self.collector {
+            data["collector"] = json!(collector);
+            data["disown"] = json!(true);
+        }
+        let owner = self.owner.clone();
+        let state = self.state.clone();
+        self.bodies.spawn(async move {
+            // An empty answer has no data to get.
+            if let Ok(got) = owner.bidi().command("network.getData", data).await {
+                let (body, encoding) = tape_body(&got["bytes"]);
+                entry.response.body = body.filter(|b| !b.is_empty());
+                entry.response.encoding = encoding;
+            }
+            lock(&state).slots[slot] = Some(entry);
+        });
+        Ok(())
+    }
+
+    /// A response to a request the gate never saw. Chrome sometimes
+    /// follows a redirect without sending `network.beforeRequestSent` for
+    /// the next hop, and without blocking it. If the gate would have sent
+    /// that request to the network and the tape, nothing was lost and the
+    /// exchange is taped (the returned slot); if it would have let it
+    /// through to a pass-through host, nothing is taped; otherwise the
+    /// request escaped the gate, and that is a tool error. The hop's slot
+    /// is taken when its response completes, so on a busy page it can land
+    /// after requests sent later.
+    fn unseen(&mut self, params: &Value) -> Option<(usize, TapeRequest)> {
+        let request = &params["request"];
+        let id = request["request"].as_str().unwrap_or_default();
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let url = request["url"].as_str().unwrap_or_default().to_owned();
+        let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
+        // Only a redirect hop whose previous hop the browser announced: a
+        // request already in flight when the gate started is not ours.
+        let follows_announced =
+            redirect_count > 0 && self.seen.contains(&(id.to_owned(), redirect_count - 1));
+        if !follows_announced
+            || self.seen.contains(&(id.to_owned(), redirect_count))
+            || !on_the_network(&url)
+        {
+            return None;
+        }
+        let mut state = lock(&self.state);
+        // A copy, so asking uses up no tape entry.
+        match self.gate.clone().decide(&method, &url) {
+            // The gate would have sent it to the network as well.
+            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
+            Ok(Decision::Record) => {
+                let slot = state.slots.len();
+                state.slots.push(None);
+                Some((
+                    slot,
+                    TapeRequest {
+                        method,
+                        url,
+                        headers: recorded_request_headers(&request["headers"]),
+                        body: None,
+                        encoding: None,
+                    },
+                ))
+            }
+            _ => {
+                state.tool_errors.push(format!(
+                    "{method} {url} reached the network without passing the gate (a browser gap)"
+                ));
+                None
+            }
+        }
+    }
+
+    fn failed(&mut self, params: &Value) {
+        let id = params["request"]["request"].as_str().unwrap_or_default();
+        let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
+        // A request that failed on the real network has nothing to tape.
+        lock(&self.state)
+            .waiting
+            .remove(&(id.to_owned(), redirect_count));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn favicon_event(url: &str, initiator_type: Value) -> Value {
+        json!({
+            "navigation": null,
+            "request": {"url": url, "destination": "image", "initiatorType": initiator_type},
+        })
+    }
+
+    #[test]
+    fn the_browsers_own_favicon_request_is_recognised() {
+        assert!(is_browser_favicon(&favicon_event(
+            "http://app.test/favicon.ico",
+            Value::Null
+        )));
+        // An <img> the page asked for is the app's.
+        assert!(!is_browser_favicon(&favicon_event(
+            "http://app.test/favicon.ico",
+            json!("img")
+        )));
+        assert!(!is_browser_favicon(&favicon_event(
+            "http://app.test/a/favicon.ico",
+            Value::Null
+        )));
+        assert!(!is_browser_favicon(&favicon_event(
+            "http://app.test/favicon.ico?v=2",
+            Value::Null
+        )));
+    }
+
+    #[test]
+    fn a_network_request_the_intercept_did_not_hold_escaped_the_gate() {
+        let event = |url: &str, blocked: bool| json!({"isBlocked": blocked, "intercepts": [], "request": {"url": url}});
+        assert!(escaped(&event("http://app.test/api", false)));
+        assert!(escaped(&event("wss://app.test/live", false)));
+        assert!(!escaped(&event("http://app.test/api", true)));
+        assert!(!escaped(&event("data:text/plain,hi", false)));
+        assert!(!escaped(&event("blob:http://app.test/1", false)));
+    }
+
+    #[test]
+    fn chrome_joins_repeated_headers_with_newlines() {
+        let headers = json!([
+            {"name": "Set-Cookie", "value": {"type": "string", "value": "a=1\nb=2"}},
+            {"name": "set-cookie", "value": {"type": "string", "value": "c=3"}},
+            {"name": "Content-Type", "value": {"type": "string", "value": "text/plain"}},
+        ]);
+        let got = tape_headers(&headers).unwrap();
+        assert_eq!(
+            got["set-cookie"],
+            HeaderValue::Many(vec!["a=1".into(), "b=2".into(), "c=3".into()])
+        );
+        assert_eq!(got["content-type"], HeaderValue::One("text/plain".into()));
+    }
+
+    #[test]
+    fn bodies_stay_text_when_they_are() {
+        assert_eq!(
+            tape_body(&json!({"type": "base64", "value": "aGk="})),
+            (Some("hi".into()), None)
+        );
+        assert_eq!(
+            tape_body(&json!({"type": "base64", "value": "/w=="})),
+            (Some("/w==".into()), Some(BodyEncoding::Base64))
+        );
+    }
+}

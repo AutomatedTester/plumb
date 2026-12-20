@@ -31,6 +31,19 @@ pub trait BrowserSession: Send + Sync {
     async fn add_preload_script(&self, source: &str) -> ToolResult<String>;
     /// Sends a probe command to the page and returns its reply.
     async fn probe_call(&self, command: Value) -> ToolResult<Value>;
+    /// Unregisters a script [`add_preload_script`](Self::add_preload_script)
+    /// returned the id of. Pages already loaded keep it; new ones do not
+    /// run it.
+    async fn remove_preload_script(&self, _id: &str) -> ToolResult<()> {
+        Err(ToolError::NotImplemented("remove_preload_script"))
+    }
+    /// Sends a probe command to every document of the page: the top-level
+    /// document first, then its frames in document order, depth first.
+    /// One reply per document, an error for a document whose probe did
+    /// not answer. By default, the top-level document only.
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        Ok(vec![self.probe_call(command).await])
+    }
     /// The next message the probe sent on its channel.
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage>;
     /// Dispatches primitive input as BiDi `input.performActions` sources.

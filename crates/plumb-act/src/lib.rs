@@ -18,6 +18,7 @@
 //! viewport.
 
 mod assert;
+mod clock;
 mod diff;
 mod pipeline;
 mod settle;
@@ -38,8 +39,9 @@ use plumb_semantic::{Resolution, TreeSource};
 use plumb_timeline::TimelineWriter;
 
 pub use assert::assert_history;
+pub use clock::{record_escapes, wall_ms, VirtualClock};
 pub use diff::diff;
-pub use settle::{settle, SettleFrom, Settled};
+pub use settle::{settle, settle_recording, SettleFrom, Settled};
 
 /// What every call in this crate returns: a value, or an actionable protocol
 /// error (not found, ambiguous, not actionable, not idle, or a tool error).
