@@ -62,6 +62,61 @@ async fn an_abandoned_classic_session_is_ended_and_recorded_as_reaped() {
     assert!(reaped[0].body["idle_ms"].as_u64().unwrap() >= 1000);
 }
 
+/// The profile directory the driver made for a session's browser, as its
+/// capabilities report it.
+fn profile_dir(created: &Value) -> std::path::PathBuf {
+    let caps = &created["value"]["capabilities"];
+    caps["moz:profile"]
+        .as_str()
+        .or_else(|| caps["chrome"]["userDataDir"].as_str())
+        .unwrap_or_else(|| panic!("no profile directory in {caps}"))
+        .into()
+}
+
+#[tokio::test]
+async fn an_abandoned_session_leaves_no_browser_profile_behind() {
+    let Some((endpoint, _)) = endpoint_with(idle_after(1.0)).await else {
+        return;
+    };
+    let (_, created) = new_session(endpoint.local_addr(), false).await;
+    let profile = profile_dir(&created);
+    assert!(profile.exists(), "{}", profile.display());
+    // The client goes away without a DELETE.
+    within(endpoint.next_finished()).await.unwrap();
+    assert!(
+        !profile.exists(),
+        "the session's profile is still there: {}",
+        profile.display()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_whose_browser_dies_leaves_no_browser_profile_behind() {
+    let Some((endpoint, _)) = endpoint_with(idle_after(300.0)).await else {
+        return;
+    };
+    let (_, created) = new_session(endpoint.local_addr(), true).await;
+    let profile = profile_dir(&created);
+    let caps = &created["value"]["capabilities"];
+    let pid = caps["moz:processID"]
+        .as_u64()
+        .or_else(|| caps["goog:processID"].as_u64())
+        .unwrap_or_else(|| panic!("no browser pid in {caps}"));
+    // The browser goes away without a DELETE.
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    within(endpoint.next_finished()).await.unwrap();
+    assert!(
+        !profile.exists(),
+        "the session's profile is still there: {}",
+        profile.display()
+    );
+}
+
 #[tokio::test]
 async fn a_session_whose_client_keeps_talking_is_not_reaped() {
     let Some((endpoint, _)) = endpoint_with(idle_after(2.0)).await else {
