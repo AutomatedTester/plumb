@@ -1,6 +1,8 @@
 //! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
-//! reads it at startup. Today only the clock and the seed are used; the
-//! network, device and snapshots are read but not yet applied.
+//! reads it at startup, and the world each session's test runs in: the
+//! table with the overrides that name the test applied. Today only the
+//! clock and the seed are used; the network, device and snapshots are read
+//! but not yet applied.
 
 use std::path::Path;
 
@@ -91,7 +93,7 @@ pub(crate) struct ClockConfig {
 /// `[world]` or its `clock.mode` is `real`. A `clock.start` that is not an
 /// RFC 3339 time is a tool error.
 ///
-/// Overrides are not applied: a session does not know which test it runs.
+/// Overrides are not applied here: see [`for_session`].
 pub(crate) fn clock(world: Option<&World>) -> ToolResult<SessionClock> {
     let Some(world) = world else {
         return Ok(SessionClock::Unset);
@@ -103,16 +105,51 @@ pub(crate) fn clock(world: Option<&World>) -> ToolResult<SessionClock> {
     let wall = decl
         .start
         .unwrap_or_else(|| DEFAULT_CLOCK_START.to_string());
-    let start_ms = wall_ms(&wall).ok_or_else(|| {
-        ToolError::Internal(format!(
-            "plumb.toml: [world] clock.start {wall:?} is not an RFC 3339 time, such as {DEFAULT_CLOCK_START}"
-        ))
-    })?;
+    let start_ms = start_ms(&wall)?;
     Ok(SessionClock::Virtual(ClockConfig {
         wall,
         start_ms,
         seed: world.seed.unwrap_or(0),
     }))
+}
+
+/// A `clock.start` as a `Date.now` value, or a tool error naming it.
+fn start_ms(wall: &str) -> ToolResult<f64> {
+    wall_ms(wall).ok_or_else(|| {
+        ToolError::Internal(format!(
+            "plumb.toml: [world] clock.start {wall:?} is not an RFC 3339 time, such as {DEFAULT_CLOCK_START}"
+        ))
+    })
+}
+
+/// Checks what of `world` would otherwise fail only when a session starts:
+/// its clock, and each override's clock start.
+pub(crate) fn check(world: Option<&World>) -> ToolResult<()> {
+    clock(world)?;
+    let overrides = world
+        .and_then(|w| w.overrides.as_deref())
+        .unwrap_or_default();
+    for start in overrides
+        .iter()
+        .filter_map(|o| o.clock.as_ref()?.start.as_deref())
+    {
+        start_ms(start)?;
+    }
+    Ok(())
+}
+
+/// The world a session runs in: `world` with the overrides whose `tests`
+/// glob matches the session's test applied, or none of them when the
+/// session names no test.
+pub(crate) fn for_session(world: Option<&World>, test: Option<&str>) -> Option<World> {
+    let world = world?;
+    Some(match test {
+        Some(test) => plumb_world::overrides::for_test(world, test),
+        None => World {
+            overrides: None,
+            ..world.clone()
+        },
+    })
 }
 
 #[cfg(test)]

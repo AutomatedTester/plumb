@@ -331,8 +331,11 @@ async fn a_test_runs_on_the_clock_its_overrides_declare() {
         async move {
             let new = c.ok(Method::SessionNew, json!({"test": test})).await;
             let s = new["session"].as_str().unwrap().to_string();
-            c.ok(Method::AppOpen, json!({"session": s, "url": url("<p>Hi</p>")}))
-                .await;
+            c.ok(
+                Method::AppOpen,
+                json!({"session": s, "url": url("<p>Hi</p>")}),
+            )
+            .await;
             let now = c.ok(Method::ClockNow, json!({"session": s})).await;
             c.ok(Method::SessionEnd, json!({"session": s})).await;
             now
@@ -341,7 +344,11 @@ async fn a_test_runs_on_the_clock_its_overrides_declare() {
     // Its override moves the start; the rest of [world] still holds.
     let slow = start("@x/a::slow sync").await;
     assert_eq!(slow["mode"], "virtual", "{slow}");
-    assert_eq!(slow["wall_ms"].as_f64(), Some(1_780_272_000_000.0), "{slow}");
+    assert_eq!(
+        slow["wall_ms"].as_f64(),
+        Some(1_780_272_000_000.0),
+        "{slow}"
+    );
     // An override can turn the virtual clock off for its tests.
     let real = start("@x/a::real time").await;
     assert_eq!(real["mode"], "real", "{real}");

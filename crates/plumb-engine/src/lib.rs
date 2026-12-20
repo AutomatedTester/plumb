@@ -122,12 +122,12 @@ impl Wired {
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = driver.root().to_path_buf();
         let world = world::load(&root)?;
-        let clock = world::clock(world.as_ref())?;
+        world::check(world.as_ref())?;
         Ok(Wired {
             root,
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, clock),
+            browsers: browser::Browsers::new(None, world.clone()),
             world,
         })
     }
