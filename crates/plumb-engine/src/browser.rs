@@ -61,9 +61,10 @@ __plumbIdle.startIdle(window, send, () => plumb.version ?? 1);
 const LOAD_CEILING: Duration = Duration::from_secs(30);
 
 /// Worst outcome so far, as a number so it can be raised without a lock.
+/// Ranked so the worst is the largest: a fail outranks a tool error.
 const PASS: u8 = 0;
-const FAIL: u8 = 1;
-const TOOL_ERROR: u8 = 2;
+const TOOL_ERROR: u8 = 1;
+const FAIL: u8 = 2;
 
 /// One live session.
 struct Live {
@@ -95,11 +96,7 @@ impl Live {
             },
         };
         // Fail outranks a tool error: the app was shown to be wrong.
-        let _ = self
-            .worst
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |was| {
-                (was != FAIL && seen != was).then_some(seen)
-            });
+        self.worst.fetch_max(seen, Ordering::SeqCst);
     }
 }
 
