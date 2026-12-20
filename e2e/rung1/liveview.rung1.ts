@@ -25,7 +25,7 @@ test("the live view lists every recorded run", async () => {
   await b.$(runButton("search-running")).waitForExist();
   assert.equal(await b.$("h1").getText(), "Plumb live view");
   const runs = await b.$$('nav[aria-label="Runs"] button').map((el) => el.getText());
-  assert.deepEqual(runs, ["checkout-pass", "checkout-fail", "login-tool-error", "search-running", "runs-gated"]);
+  assert.deepEqual(runs, ["checkout-pass", "checkout-fail", "login-tool-error", "search-running", "runs-gated", "runs-from-snapshot"]);
 });
 
 test("choosing a failing run shows its outcome", async () => {

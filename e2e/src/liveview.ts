@@ -22,6 +22,11 @@ export class LiveView {
   events(): Element { return this.session.app.table("Events"); }
   event(seq: number): Element { return this.events().button(`Event ${seq}`); }
 
+  /** An event's one-line summary in the event list. */
+  eventSummary(text: string): Element { return this.events().role("cell", text); }
+  /** A line about the run's starting state: its snapshot, or an empty browser. */
+  startingState(text: string): Element { return this.session.app.role("note", text); }
+
   /** The detail of the selected event. */
   detail(seq: number): Element { return this.session.app.region(`Event ${seq}`); }
   tree(seq: number): Element { return this.detail(seq).list("Semantic tree"); }
