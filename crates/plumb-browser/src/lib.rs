@@ -10,6 +10,7 @@ pub mod browser;
 pub mod chromium;
 mod classic;
 pub mod endpoint;
+mod input;
 pub mod record;
 
 use async_trait::async_trait;
