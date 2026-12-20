@@ -284,11 +284,6 @@ mod tests {
             changes,
             vec![
                 Change::Type {
-                    path: "$.next".into(),
-                    taped: "null".into(),
-                    live: "string".into()
-                },
-                Change::Type {
                     path: "$.runs[].id".into(),
                     taped: "string".into(),
                     live: "number".into()
@@ -304,9 +299,9 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(changes[1].to_string(), "$.runs[].id was string, now number");
-        assert_eq!(changes[2].to_string(), "$.runs[].n is gone");
-        assert_eq!(changes[3].to_string(), "$.runs[].name is new");
+        assert_eq!(changes[0].to_string(), "$.runs[].id was string, now number");
+        assert_eq!(changes[1].to_string(), "$.runs[].n is gone");
+        assert_eq!(changes[2].to_string(), "$.runs[].name is new");
     }
 
     #[test]
@@ -377,5 +372,117 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_order_of_array_elements_never_matters() {
+        let same = |a: &str, b: &str| assert_eq!(compare(&json(a), &json(b)), vec![], "{a} vs {b}");
+        same(
+            r#"[{"m":{"a":1}},{"m":{"b":2}}]"#,
+            r#"[{"m":{"b":2}},{"m":{"a":1}}]"#,
+        );
+        same(r#"[null,{"x":1}]"#, r#"[{"x":1}]"#);
+        same(r#"[1,"a"]"#, r#"["a",1]"#);
+        same(r#"[[1],[]]"#, r#"[[],[2]]"#);
+    }
+
+    #[test]
+    fn a_kind_the_tape_never_had_is_drift_and_a_narrower_one_is_not() {
+        assert_eq!(
+            compare(&json(r#"[{"a":1},{"a":"s"}]"#), &json(r#"[{"a":2}]"#)),
+            vec![]
+        );
+        assert_eq!(
+            compare(&json(r#"[{"a":1}]"#), &json(r#"[{"a":1},{"a":true}]"#)),
+            vec![Change::Type {
+                path: "$[].a".into(),
+                taped: "number".into(),
+                live: "boolean or number".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn null_fits_any_kind() {
+        assert_eq!(
+            compare(&json(r#"{"a":null}"#), &json(r#"{"a":"x"}"#)),
+            vec![]
+        );
+        assert_eq!(
+            compare(&json(r#"{"a":"x"}"#), &json(r#"{"a":null}"#)),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn keys_only_some_elements_carry_are_optional() {
+        // `tag` was optional in the tape and is still optional, or absent.
+        assert_eq!(
+            compare(
+                &json(r#"[{"id":1,"tag":"x"},{"id":2}]"#),
+                &json(r#"[{"id":3},{"id":4}]"#)
+            ),
+            vec![]
+        );
+        assert_eq!(
+            compare(
+                &json(r#"[{"id":1},{"id":2}]"#),
+                &json(r#"[{"id":3,"tag":"y"},{"id":4}]"#)
+            ),
+            vec![]
+        );
+        // `id` was in every element and is in none now.
+        assert_eq!(
+            compare(&json(r#"[{"id":1},{"id":2}]"#), &json(r#"[{"key":1}]"#)),
+            vec![
+                Change::Removed {
+                    path: "$[].id".into()
+                },
+                Change::Added {
+                    path: "$[].key".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn base64_json_bodies_compare_as_json() {
+        let mut taped = json(r#"{"a":1}"#);
+        taped.body = Some("eyJhIjoxfQ==".into()); // {"a":1}
+        taped.encoding = Some(BodyEncoding::Base64);
+        assert_eq!(compare(&taped, &json(r#"{"a":2}"#)), vec![]);
+        assert_eq!(compare(&json(r#"{"a":2}"#), &taped), vec![]);
+    }
+
+    #[test]
+    fn a_body_that_vanished_is_drift() {
+        assert_eq!(
+            compare(
+                &json(r#"{"a":1}"#),
+                &response(200, Some("application/json"), "")
+            ),
+            vec![Change::Type {
+                path: "$".into(),
+                taped: "object".into(),
+                live: "no body".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn legacy_json_types_count_and_a_missing_type_reads_as_none() {
+        assert_eq!(
+            compare(
+                &response(200, Some("text/json"), r#"{"a":1}"#),
+                &response(200, Some("text/json"), r#"{"b":1}"#)
+            )
+            .len(),
+            2
+        );
+        let change = &compare(
+            &response(200, None, "x"),
+            &response(200, Some("text/html"), "x"),
+        )[0];
+        assert_eq!(change.to_string(), "content type was (none), now text/html");
     }
 }

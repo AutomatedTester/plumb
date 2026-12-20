@@ -144,6 +144,12 @@ mod tests {
         assert_eq!(read(&path), Ok(Some(tape())));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.ends_with("}\n"), "{text}");
+        // Written whole or not at all: no temporary file is left beside it.
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("lists-runs.json")]);
         assert!(text.lines().count() > 5, "pretty-printed: {text}");
     }
 
@@ -164,12 +170,18 @@ mod tests {
             Err(WorldError::BadTape { path: p, .. }) => assert_eq!(p, path.display().to_string()),
             other => panic!("expected BadTape, got {other:?}"),
         }
+        // A later version may add fields: the version is what to report.
         std::fs::write(
             &path,
-            "{\"version\": 2, \"test\": \"t\", \"recorded_at\": \"x\", \"entries\": []}",
+            r#"{"version": 2, "test": "t", "recorded_at": "x", "entries": [], "more": 1}"#,
         )
         .unwrap();
-        assert!(matches!(read(&path), Err(WorldError::BadTape { .. })));
+        match read(&path) {
+            Err(WorldError::BadTape { why, .. }) => {
+                assert_eq!(why, "version 2, and Plumb reads version 1")
+            }
+            other => panic!("expected BadTape, got {other:?}"),
+        }
     }
 
     #[test]
