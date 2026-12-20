@@ -36,6 +36,26 @@ pub fn tape_path(
         .join(format!("{}.json", file_name(test))))
 }
 
+/// The path of the tape of a test whose name does not say which suite
+/// file it is in, such as `@plumb/e2e::runs > lists them`:
+/// `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of the
+/// name after the last `::` (spec/world.md, "Tapes").
+pub fn tape_path_by_name(
+    package: &Path,
+    tapes_dir: Option<&str>,
+    test: &str,
+) -> Result<PathBuf, WorldError> {
+    let dir = tapes_dir.unwrap_or(DEFAULT_TAPES_DIR);
+    if !Path::new(dir)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(WorldError::BadTapePath(dir.to_owned()));
+    }
+    let test = test.rsplit_once("::").map_or(test, |(_, t)| t);
+    Ok(package.join(dir).join(format!("{}.json", file_name(test))))
+}
+
 /// A test name as a file name: each character outside `A-Za-z0-9._-`
 /// becomes `-`.
 pub fn file_name(test: &str) -> String {
