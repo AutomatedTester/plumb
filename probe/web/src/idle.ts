@@ -17,7 +17,11 @@
 // messages could not be told apart. A frame's probe tracks its own work the
 // same way but posts to the top window instead: each committing input, which
 // the top marks, and each change in what the frame has pending, which the
-// top reports as its own, as "frame <reason>". Leaving the page is
+// top reports as its own, as "frame <reason>". Two gaps remain: work the
+// top starts in a frame by posting to it is not waited for (the top can go
+// idle before the frame's report arrives), and any frame can post an input
+// mark it never follows with a report, which holds the page busy until the
+// daemon's ceiling. Leaving the page is
 // busy until the next page's probe takes over. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
@@ -166,6 +170,7 @@ interface IdleWindow {
   top?: unknown;
   closed?: boolean;
   document?: {
+    hidden?: boolean;
     readyState?: string;
     getAnimations?: () => Array<{
       playState: string;
@@ -228,14 +233,13 @@ export function frameSender(top: TopWindow): (m: IdleMessage) => void {
  * window, which stays the same when the frame navigates. A frame is busy
  * with "input" from its input mark until it reports what that input
  * started, so the top cannot go idle in between. A removed frame's window
- * is closed and is forgotten. `raf` is the page's own, not the tracked one,
- * or looking again would itself be pending work.
+ * is closed and is forgotten. When an iframe element has loaded, its
+ * frame's "load" and "navigation" end: a frame that may not run scripts
+ * (sandbox without allow-scripts), or that shows a page the probe never
+ * reaches (an error page, a PDF), says nothing more. `later` must not be
+ * tracked work, or looking again would itself be pending.
  */
-function trackFrames(
-  win: IdleWindow,
-  tracker: IdleTracker,
-  raf: (cb: (t: number) => void) => number,
-): void {
+function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => void) => void): void {
   const frames = new Map<IdleWindow, string[]>();
   tracker.addCheck(() => {
     const reasons: string[] = [];
@@ -244,7 +248,7 @@ function trackFrames(
       else reasons.push(...pending.map((r) => `frame ${r}`));
     }
     // A frame says nothing when it is removed: look again next frame.
-    if (reasons.length > 0) raf(() => tracker.recheck());
+    if (reasons.length > 0) later(() => tracker.recheck());
     return reasons;
   });
   win.addEventListener(
@@ -271,6 +275,21 @@ function trackFrames(
     },
     { capture: true },
   );
+  // Load events do not bubble, but they pass the window while capturing.
+  win.addEventListener(
+    "load",
+    (e?: unknown) => {
+      const frame = (e as { target?: { contentWindow?: unknown } } | undefined)?.target
+        ?.contentWindow as IdleWindow | null | undefined;
+      const pending = frame ? frames.get(frame) : undefined;
+      if (!frame || !pending) return;
+      const left = pending.filter((r) => r !== LOAD && r !== "navigation");
+      if (left.length > 0) frames.set(frame, left);
+      else frames.delete(frame);
+      tracker.recheck();
+    },
+    { capture: true },
+  );
 }
 
 /**
@@ -283,9 +302,11 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   const raf = win.requestAnimationFrame.bind(win);
 
   // Every fresh probe marks its page, even one that has already loaded:
-  // the daemon waits for the mark after each navigation.
+  // the daemon waits for the mark after each navigation. A frame's load is
+  // only pending work, reported from a task like the rest: a frame that may
+  // not run scripts runs the probe but no tasks, and must post nothing.
   if (win.document?.readyState !== undefined) {
-    const end = tracker.loading();
+    const end = isChild ? tracker.begin(LOAD) : tracker.loading();
     if (win.document.readyState === "complete") end();
     else win.addEventListener("load", end, { once: true });
   }
@@ -337,6 +358,11 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
 
   const setTimeout = win.setTimeout.bind(win);
   const clearTimeout = win.clearTimeout.bind(win);
+  // Looks again after the next frame, untracked. Chrome runs no animation
+  // frames in a hidden page, nor in a hidden cross-origin frame, so a frame
+  // and a hidden page use a short timer instead.
+  const later = (cb: () => void) =>
+    isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
   const timers = new Map<number, () => void>();
   let inTimer = false;
   win.setTimeout = (cb: unknown, ms?: number, ...args: unknown[]) => {
@@ -404,7 +430,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
           Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1),
       );
       // Animations say nothing when they end: look again next frame.
-      if (running) raf(() => tracker.recheck());
+      if (running) later(() => tracker.recheck());
       return running ? ["animation"] : [];
     });
   }
@@ -414,7 +440,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     win.addEventListener(type, () => tracker.input(), capture);
   }
   // Frames post their inputs and their work here, to be counted as ours.
-  if (!isChild) trackFrames(win, tracker, raf);
+  if (!isChild) trackFrames(win, tracker, later);
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.
   const held = (press: string, releases: string[], reason: string) => {
@@ -451,7 +477,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
       wheel.end();
       wheel = undefined;
     } else {
-      raf(watchWheel);
+      later(watchWheel);
     }
   };
   win.addEventListener(
@@ -462,7 +488,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
         return;
       }
       wheel = { end: tracker.begin("wheel"), frames: 0 };
-      raf(watchWheel);
+      later(watchWheel);
     },
     capture,
   );
@@ -539,11 +565,13 @@ export function startIdle(
     queue.push(cb);
     channel.port2.postMessage(null);
   };
-  // A hidden page gets no frames: fall back to a task.
-  const afterFrame = (cb: () => void) =>
-    target.document.hidden ? task(cb) : void raf(() => task(cb));
   const top = target.top;
   const inFrame = top !== null && top !== undefined && top !== target;
+  // A hidden page gets no frames, and neither does a hidden cross-origin
+  // frame, which cannot tell it is hidden: fall back to a task. A frame
+  // always does, since what it reports is waited on by the top.
+  const afterFrame = (cb: () => void) =>
+    inFrame || target.document.hidden ? task(cb) : void raf(() => task(cb));
   const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
   installIdle(target, tracker);
   if (!inFrame) {

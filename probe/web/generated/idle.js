@@ -148,7 +148,7 @@ var __plumbIdle = (() => {
       );
     };
   }
-  function trackFrames(win, tracker, raf) {
+  function trackFrames(win, tracker, later) {
     const frames = /* @__PURE__ */ new Map();
     tracker.addCheck(() => {
       const reasons = [];
@@ -156,7 +156,7 @@ var __plumbIdle = (() => {
         if (frame.closed) frames.delete(frame);
         else reasons.push(...pending.map((r) => `frame ${r}`));
       }
-      if (reasons.length > 0) raf(() => tracker.recheck());
+      if (reasons.length > 0) later(() => tracker.recheck());
       return reasons;
     });
     win.addEventListener(
@@ -181,13 +181,26 @@ var __plumbIdle = (() => {
       },
       { capture: true }
     );
+    win.addEventListener(
+      "load",
+      (e) => {
+        const frame = e?.target?.contentWindow;
+        const pending = frame ? frames.get(frame) : void 0;
+        if (!frame || !pending) return;
+        const left = pending.filter((r) => r !== LOAD && r !== "navigation");
+        if (left.length > 0) frames.set(frame, left);
+        else frames.delete(frame);
+        tracker.recheck();
+      },
+      { capture: true }
+    );
   }
   function installIdle(target, tracker) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
     const raf = win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
-      const end = tracker.loading();
+      const end = isChild ? tracker.begin(LOAD) : tracker.loading();
       if (win.document.readyState === "complete") end();
       else win.addEventListener("load", end, { once: true });
     }
@@ -236,6 +249,7 @@ var __plumbIdle = (() => {
     }
     const setTimeout = win.setTimeout.bind(win);
     const clearTimeout = win.clearTimeout.bind(win);
+    const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
     const timers = /* @__PURE__ */ new Map();
     let inTimer = false;
     win.setTimeout = (cb, ms, ...args) => {
@@ -298,7 +312,7 @@ var __plumbIdle = (() => {
         const running = (win.document?.getAnimations?.() ?? []).some(
           (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
         );
-        if (running) raf(() => tracker.recheck());
+        if (running) later(() => tracker.recheck());
         return running ? ["animation"] : [];
       });
     }
@@ -306,7 +320,7 @@ var __plumbIdle = (() => {
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(type, () => tracker.input(), capture);
     }
-    if (!isChild) trackFrames(win, tracker, raf);
+    if (!isChild) trackFrames(win, tracker, later);
     const held = (press, releases, reason) => {
       let release;
       win.addEventListener(
@@ -337,7 +351,7 @@ var __plumbIdle = (() => {
         wheel.end();
         wheel = void 0;
       } else {
-        raf(watchWheel);
+        later(watchWheel);
       }
     };
     win.addEventListener(
@@ -348,7 +362,7 @@ var __plumbIdle = (() => {
           return;
         }
         wheel = { end: tracker.begin("wheel"), frames: 0 };
-        raf(watchWheel);
+        later(watchWheel);
       },
       capture
     );
@@ -405,9 +419,9 @@ var __plumbIdle = (() => {
       queue.push(cb);
       channel.port2.postMessage(null);
     };
-    const afterFrame = (cb) => target.document.hidden ? task(cb) : void raf(() => task(cb));
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
+    const afterFrame = (cb) => inFrame || target.document.hidden ? task(cb) : void raf(() => task(cb));
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
     installIdle(target, tracker);
     if (!inFrame) {
