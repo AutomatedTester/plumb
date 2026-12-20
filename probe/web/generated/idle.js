@@ -378,8 +378,9 @@ var __plumbIdle = (() => {
     let wheel;
     const watchWheel = () => {
       if (!wheel) return;
-      const limit = wheelCanScroll(win, wheel.event) && !cancelled(wheel.event) ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES;
-      if (++wheel.frames >= limit) {
+      const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
+      const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+      if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
         wheel.end();
         wheel = void 0;
       } else {
@@ -389,12 +390,12 @@ var __plumbIdle = (() => {
     win.addEventListener(
       "wheel",
       (event) => {
+        const boxes = scrollableBy(win, event).map((b) => [b, b.scrollTop, b.scrollLeft]);
         if (wheel) {
-          wheel.frames = 0;
-          wheel.event = event;
+          Object.assign(wheel, { frames: 0, event, boxes });
           return;
         }
-        wheel = { end: tracker.begin("wheel"), frames: 0, event };
+        wheel = { end: tracker.begin("wheel"), frames: 0, event, boxes };
         later(watchWheel);
       },
       capture
@@ -436,27 +437,43 @@ var __plumbIdle = (() => {
   }
   function room(position, shown, content, delta) {
     if (delta > 0) return position + shown < content - 1;
-    if (delta < 0) return position > 0;
+    if (delta < 0) return position >= 1;
     return false;
   }
-  function wheelCanScroll(win, event) {
+  function hasRoom(box, s, dx, dy, scrolls) {
+    const left = s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
+    return scrolls(s.overflowX) && room(left, box.clientWidth, box.scrollWidth, dx) || scrolls(s.overflowY) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy);
+  }
+  function stopsChaining(s, dx, dy) {
+    const stops = (o) => o === "contain" || o === "none";
+    return dy !== 0 && stops(s.overscrollBehaviorY) || dx !== 0 && stops(s.overscrollBehaviorX);
+  }
+  var boxScrolls = (o) => o === "auto" || o === "scroll" || o === "overlay";
+  var pageScrolls = (o) => o !== "hidden" && o !== "clip";
+  function scrollableBy(win, event) {
     const e = event;
     const style = win.getComputedStyle;
-    if (!e || typeof e.composedPath !== "function" || !style) return false;
+    if (!e || typeof e.composedPath !== "function" || !style) return [];
+    const read = (n) => style.call(win, n);
     const dx = e.deltaX ?? 0;
     const dy = e.deltaY ?? 0;
-    const page = win.document?.scrollingElement;
-    const fits = (box, x, y, scrolls) => scrolls(x) && room(box.scrollLeft, box.clientWidth, box.scrollWidth, dx) || scrolls(y) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy);
-    const boxScrolls = (o) => o === "auto" || o === "scroll" || o === "overlay";
+    const doc = win.document;
+    const page = doc?.scrollingElement;
     for (const n of e.composedPath()) {
-      if (!isScrollBox(n) || n === page) continue;
-      const s2 = style.call(win, n);
-      if (fits(n, s2.overflowX, s2.overflowY, boxScrolls)) return true;
+      if (!isScrollBox(n) || n === page || n === doc?.documentElement) continue;
+      const s2 = read(n);
+      if (!boxScrolls(s2.overflowX) && !boxScrolls(s2.overflowY)) continue;
+      if (hasRoom(n, s2, dx, dy, boxScrolls)) return [n];
+      if (stopsChaining(s2, dx, dy)) return [];
     }
-    if (!isScrollBox(page)) return false;
-    const root = win.document?.documentElement;
-    const s = style.call(win, isScrollBox(root) ? root : page);
-    return fits(page, s.overflowX, s.overflowY, (o) => o !== "hidden" && o !== "clip");
+    if (!isScrollBox(page)) return [];
+    const root = doc?.documentElement;
+    let s = read(isScrollBox(root) ? root : page);
+    if (s.overflowX === "visible" && s.overflowY === "visible" && isScrollBox(doc?.body)) {
+      const body = read(doc.body);
+      s = { ...s, overflowX: body.overflowX, overflowY: body.overflowY };
+    }
+    return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
   function trackBody(response, what, tracker) {

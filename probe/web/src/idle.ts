@@ -178,6 +178,7 @@ interface IdleWindow {
   document?: {
     scrollingElement?: unknown;
     documentElement?: unknown;
+    body?: unknown;
     hidden?: boolean;
     readyState?: string;
     getAnimations?: () => Array<{
@@ -523,16 +524,21 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   win.addEventListener("scrollend", endScroll, capture);
 
   // A wheel is pending until the scroll it starts takes over: under load
-  // the first scroll event can come frames after the wheel. A wheel over
-  // something with room to scroll its way, that the page has not
-  // cancelled, waits up to WHEEL_SCROLL_FRAMES frames for it; any other
-  // wheel is let go after WHEEL_FRAMES quiet frames.
-  let wheel: { end: () => void; frames: number; event: unknown } | undefined;
+  // the first scroll event can come frames after the wheel. Which boxes
+  // the wheel can move is read while the wheel is dispatched, as its path
+  // is gone afterwards. If any can move and the page has not cancelled
+  // the wheel, it waits up to WHEEL_SCROLL_FRAMES frames for a scroll
+  // event or for one of those boxes to move (a scroll inside a shadow
+  // root sends no event out here); any other wheel is let go after
+  // WHEEL_FRAMES quiet frames.
+  let wheel:
+    | { end: () => void; frames: number; event: unknown; boxes: Array<[ScrollBox, number, number]> }
+    | undefined;
   const watchWheel = () => {
     if (!wheel) return;
-    const limit =
-      wheelCanScroll(win, wheel.event) && !cancelled(wheel.event) ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES;
-    if (++wheel.frames >= limit) {
+    const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
+    const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+    if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
       wheel.end();
       wheel = undefined;
     } else {
@@ -542,12 +548,12 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   win.addEventListener(
     "wheel",
     (event) => {
+      const boxes = scrollableBy(win, event).map((b): [ScrollBox, number, number] => [b, b.scrollTop, b.scrollLeft]);
       if (wheel) {
-        wheel.frames = 0;
-        wheel.event = event;
+        Object.assign(wheel, { frames: 0, event, boxes });
         return;
       }
-      wheel = { end: tracker.begin("wheel"), frames: 0, event };
+      wheel = { end: tracker.begin("wheel"), frames: 0, event, boxes };
       later(watchWheel);
     },
     capture,
@@ -603,6 +609,15 @@ interface ScrollBox {
   clientWidth: number;
 }
 
+/** The computed style a wheel's boxes are judged by. */
+interface BoxStyle {
+  overflowX: string;
+  overflowY: string;
+  overscrollBehaviorX?: string;
+  overscrollBehaviorY?: string;
+  direction?: string;
+}
+
 interface WheelLike {
   deltaX?: number;
   deltaY?: number;
@@ -617,40 +632,67 @@ function cancelled(event: unknown): boolean {
   return (event as { defaultPrevented?: boolean } | undefined)?.defaultPrevented === true;
 }
 
-/** Whether a box has room to move by this much on one axis. */
+/**
+ * Whether a box has room to move by this much on one axis. Positions can
+ * be fractional, so within a pixel of either end is the end.
+ */
 function room(position: number, shown: number, content: number, delta: number): boolean {
-  // Scroll positions can be fractional: a pixel short of the end is the end.
   if (delta > 0) return position + shown < content - 1;
-  if (delta < 0) return position > 0;
+  if (delta < 0) return position >= 1;
   return false;
 }
 
+/** Whether a box can move on either axis by the wheel's deltas. */
+function hasRoom(box: ScrollBox, s: BoxStyle, dx: number, dy: number, scrolls: (o: string) => boolean): boolean {
+  // Right to left, scrollLeft runs from 0 at the start down to negative.
+  const left = s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
+  return (
+    (scrolls(s.overflowX) && room(left, box.clientWidth, box.scrollWidth, dx)) ||
+    (scrolls(s.overflowY) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy))
+  );
+}
+
+/** Whether a box at its end keeps the wheel from reaching the boxes outside it. */
+function stopsChaining(s: BoxStyle, dx: number, dy: number): boolean {
+  const stops = (o?: string) => o === "contain" || o === "none";
+  return (dy !== 0 && stops(s.overscrollBehaviorY)) || (dx !== 0 && stops(s.overscrollBehaviorX));
+}
+
+const boxScrolls = (o: string) => o === "auto" || o === "scroll" || o === "overlay";
+const pageScrolls = (o: string) => o !== "hidden" && o !== "clip";
+
 /**
- * Whether a wheel event can scroll something: a box on its path, or the
- * page, that lets its content scroll and has room to move the wheel's way.
- * The page's own scroller scrolls unless it hides its overflow; any other
- * box only when its overflow is auto, scroll or overlay.
+ * The boxes a wheel event can move, read while it is dispatched: the
+ * nearest box on its path whose overflow is auto, scroll or overlay and
+ * that has room to move the wheel's way, else the page's own scroller if
+ * the wheel reaches it and it has room. The page scrolls unless its
+ * viewport hides its overflow, which is the root's overflow, or the
+ * body's when the root's is visible.
  */
-function wheelCanScroll(win: IdleWindow, event: unknown): boolean {
+function scrollableBy(win: IdleWindow, event: unknown): ScrollBox[] {
   const e = event as WheelLike | undefined;
   const style = win.getComputedStyle;
-  if (!e || typeof e.composedPath !== "function" || !style) return false;
+  if (!e || typeof e.composedPath !== "function" || !style) return [];
+  const read = (n: unknown) => style.call(win, n as never) as BoxStyle;
   const dx = e.deltaX ?? 0;
   const dy = e.deltaY ?? 0;
-  const page = win.document?.scrollingElement;
-  const fits = (box: ScrollBox, x: string, y: string, scrolls: (o: string) => boolean) =>
-    (scrolls(x) && room(box.scrollLeft, box.clientWidth, box.scrollWidth, dx)) ||
-    (scrolls(y) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy));
-  const boxScrolls = (o: string) => o === "auto" || o === "scroll" || o === "overlay";
+  const doc = win.document;
+  const page = doc?.scrollingElement;
   for (const n of e.composedPath()) {
-    if (!isScrollBox(n) || n === page) continue;
-    const s = style.call(win, n as never);
-    if (fits(n, s.overflowX, s.overflowY, boxScrolls)) return true;
+    if (!isScrollBox(n) || n === page || n === doc?.documentElement) continue;
+    const s = read(n);
+    if (!boxScrolls(s.overflowX) && !boxScrolls(s.overflowY)) continue;
+    if (hasRoom(n, s, dx, dy, boxScrolls)) return [n];
+    if (stopsChaining(s, dx, dy)) return [];
   }
-  if (!isScrollBox(page)) return false;
-  const root = win.document?.documentElement;
-  const s = style.call(win, (isScrollBox(root) ? root : page) as never);
-  return fits(page, s.overflowX, s.overflowY, (o) => o !== "hidden" && o !== "clip");
+  if (!isScrollBox(page)) return [];
+  const root = doc?.documentElement;
+  let s = read(isScrollBox(root) ? root : page);
+  if (s.overflowX === "visible" && s.overflowY === "visible" && isScrollBox(doc?.body)) {
+    const body = read(doc.body);
+    s = { ...s, overflowX: body.overflowX, overflowY: body.overflowY };
+  }
+  return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
 }
 
 const BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];

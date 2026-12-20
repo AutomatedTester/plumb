@@ -428,7 +428,7 @@ test("a wheel that scrolls nothing is busy for two quiet frames at most", async 
 });
 
 /** A box that scrolls: `top` of `height` shown out of `content`. */
-function scroller(top: number, height = 600, content = 2000, overflow = "auto") {
+function scroller(top: number, height = 600, content = 2000, overflow = "auto", extra: Record<string, string> = {}) {
   return {
     scrollTop: top,
     scrollLeft: 0,
@@ -436,26 +436,41 @@ function scroller(top: number, height = 600, content = 2000, overflow = "auto") 
     clientWidth: 800,
     scrollHeight: content,
     scrollWidth: 800,
-    overflow,
+    style: { overflowX: overflow, overflowY: overflow, ...extra },
   };
 }
 
-/** A window whose page is the given root scroller, with an element inside. */
-function installedPage(root: ReturnType<typeof scroller>) {
+type Box = { style: Record<string, string> };
+
+/** A plain box that does not scroll. */
+const plain = (): Box => ({ style: { overflowX: "visible", overflowY: "visible" } });
+
+/** A window whose page is the given root scroller, with an optional body. */
+function installedPage(root: ReturnType<typeof scroller>, body?: Box) {
   const p = installed();
   const doc = p.win.document as Record<string, unknown>;
   doc["scrollingElement"] = root;
   doc["documentElement"] = root;
-  p.win["getComputedStyle"] = (el: { overflow: string }) => ({
-    overflowX: el.overflow,
-    overflowY: el.overflow,
-  });
-  return p;
+  doc["body"] = body;
+  p.win["getComputedStyle"] = (el: Box) => el.style;
+  /**
+   * Turns the wheel over `path`, innermost first. As in a browser, the
+   * event's path is there only while it is dispatched.
+   */
+  const turn = (path: unknown[], deltaY: number, deltaX = 0) => {
+    let during = path;
+    const event = { deltaX, deltaY, defaultPrevented: false, composedPath: () => during };
+    p.fire("wheel", event);
+    during = [];
+    return event;
+  };
+  return { ...p, turn };
 }
 
-/** A wheel turned over `path` (innermost first), as the browser sends it. */
-function wheelOver(path: unknown[], deltaY: number) {
-  return { deltaX: 0, deltaY, defaultPrevented: false, composedPath: () => path };
+/** Runs `n` frames, then lets the re-check report. */
+async function frames(p: { runFrames: () => void }, n: number) {
+  for (let i = 0; i < n; i++) p.runFrames();
+  await tick();
 }
 
 test("a wheel over a page that can scroll its way waits for the scroll to start", async () => {
@@ -463,13 +478,9 @@ test("a wheel over a page that can scroll its way waits for the scroll to start"
   // the wheel event. Reporting idle before it starts lets the next tree
   // show the page where it was, and a second wheel overshoots.
   const root = scroller(0, 600, 2000, "visible");
-  const p = installedPage(root);
-  const button = { overflow: "visible" };
-  p.fire("wheel", wheelOver([button, root], 400));
-  for (let i = 0; i < 5; i++) {
-    p.runFrames();
-    await tick();
-  }
+  const p = installedPage(root, plain());
+  p.turn([plain(), root], 400);
+  await frames(p, 5);
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
   p.fire("scroll");
   p.fire("scrollend");
@@ -479,52 +490,73 @@ test("a wheel over a page that can scroll its way waits for the scroll to start"
 
 test("a wheel that should scroll but never does is let go after a while", async () => {
   const root = scroller(0, 600, 2000, "visible");
-  const p = installedPage(root);
-  p.fire("wheel", wheelOver([root], 400));
-  for (let i = 0; i < WHEEL_SCROLL_FRAMES - 1; i++) p.runFrames();
-  await tick();
+  const p = installedPage(root, plain());
+  p.turn([root], 400);
+  await frames(p, WHEEL_SCROLL_FRAMES - 1);
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
-  p.runFrames();
-  await tick();
+  await frames(p, 1);
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });
 
 test("a wheel with nothing left to scroll its way is let go after two frames", async () => {
-  for (const [root, inner, deltaY] of [
-    // The page is at its bottom and the wheel turns down.
-    [scroller(1400, 600, 2000, "visible"), { overflow: "visible" }, 400],
-    // The page is at its top and the wheel turns up.
-    [scroller(0, 600, 2000, "visible"), { overflow: "visible" }, -400],
-    // The page hides its overflow; the inner box fits its content.
-    [scroller(0, 600, 2000, "hidden"), scroller(0, 300, 300), 400],
-  ] as const) {
-    const p = installedPage(root);
-    p.fire("wheel", wheelOver([inner, root], deltaY));
-    p.runFrames();
-    p.runFrames();
-    await tick();
-    assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  const cases: Array<[string, ReturnType<typeof scroller>, Box, unknown[], number]> = [
+    ["the page is at its bottom", scroller(1400, 600, 2000, "visible"), plain(), [plain()], 400],
+    ["the page is at its top", scroller(0, 600, 2000, "visible"), plain(), [plain()], -400],
+    ["the root hides its overflow", scroller(0, 600, 2000, "hidden"), plain(), [scroller(0, 300, 300)], 400],
+    ["the body hides the page's overflow", scroller(0, 600, 2000, "visible"), scroller(0, 2000, 2000, "hidden"), [], 400],
+    [
+      "an inner box at its end keeps the wheel from the page",
+      scroller(0, 600, 2000, "visible"),
+      plain(),
+      [scroller(600, 300, 900, "auto", { overscrollBehaviorY: "contain" })],
+      400,
+    ],
+  ];
+  for (const [why, root, body, inner, deltaY] of cases) {
+    const p = installedPage(root, body);
+    p.turn([...inner, root], deltaY);
+    await frames(p, 2);
+    assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 }, why);
   }
 });
 
 test("a wheel over an inner box that can scroll waits, even when the page cannot", async () => {
-  const p = installedPage(scroller(0, 600, 600, "visible"));
+  const p = installedPage(scroller(0, 600, 600, "visible"), plain());
   const list = scroller(0, 300, 900);
-  p.fire("wheel", wheelOver([{ overflow: "visible" }, list], 100));
-  for (let i = 0; i < 5; i++) p.runFrames();
-  await tick();
+  p.turn([plain(), list], 100);
+  await frames(p, 5);
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
+});
+
+test("a wheel whose box moves without a scroll event out here is let go", async () => {
+  // A scroll inside a shadow root sends no scroll event to the window.
+  const p = installedPage(scroller(0, 600, 600, "visible"), plain());
+  const list = scroller(0, 300, 900);
+  p.turn([plain(), list], 100);
+  await frames(p, 1);
+  list.scrollTop = 100;
+  await frames(p, 1);
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a wheel right to left is judged by how far the box is from its start", async () => {
+  const p = installedPage(scroller(0, 600, 600, "visible"), plain());
+  // At its start: scrollLeft 0. Turning right goes past the start.
+  const rtl = { ...scroller(0, 300, 300), scrollWidth: 1600, style: { overflowX: "auto", overflowY: "auto", direction: "rtl" } };
+  p.turn([rtl], 0, 100);
+  await frames(p, 2);
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.turn([rtl], 0, -100);
+  await frames(p, 2);
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["wheel"] });
 });
 
 test("a wheel the page cancels is let go after two frames", async () => {
   const root = scroller(0, 600, 2000, "visible");
-  const p = installedPage(root);
-  const wheel = wheelOver([root], 400);
-  p.fire("wheel", wheel);
+  const p = installedPage(root, plain());
+  const wheel = p.turn([root], 400);
   wheel.defaultPrevented = true; // the app's own handler, after the probe's
-  p.runFrames();
-  p.runFrames();
-  await tick();
+  await frames(p, 2);
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });
 
