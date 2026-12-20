@@ -888,4 +888,70 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(reason(1).contains("error"), "{:?}", reason(1));
         assert!(reason(2).contains("src/lib.rs"), "{:?}", reason(2));
     }
+
+    #[test]
+    fn a_crate_without_a_library_skips_the_doctests() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("Cargo.toml"),
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(t.path().join("src")).unwrap();
+        fs::write(t.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::Pass),
+                ("check: cargo clippy", ItemOutcome::Pass),
+                ("check: cargo doctest", ItemOutcome::Skipped),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_cargo_tool_is_a_tool_error_not_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = lint_crate("pub fn two() -> u32 {\n    2\n}\n");
+        let fake = t.path().join("fake-cargo");
+        fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             fmt) echo 'error: no such command: `fmt`' >&2; exit 101;;\n\
+             clippy) echo \"error: 'cargo-clippy' is not installed for the toolchain 'stable'\" >&2; exit 1;;\n\
+             *) exit 0;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        cargo.cargo = fake.into();
+        let items = cargo.check().unwrap();
+        assert_eq!(
+            names_and_outcomes(&items),
+            [
+                ("check: cargo fmt", ItemOutcome::ToolError),
+                ("check: cargo clippy", ItemOutcome::ToolError),
+                ("check: cargo doctest", ItemOutcome::Pass),
+            ]
+        );
+        assert!(items[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("no such command"));
+    }
+
+    #[test]
+    fn a_clippy_failure_says_where() {
+        let t = lint_crate("pub fn len(x: &Vec<u32>) -> usize {\n    x.len()\n}\n");
+        let items = Cargo::with_runner(t.path(), TestRunner::Libtest)
+            .check()
+            .unwrap();
+        let reason = items[1].reason.as_deref().unwrap();
+        assert!(reason.contains("src/lib.rs:1"), "{reason:?}");
+    }
 }
