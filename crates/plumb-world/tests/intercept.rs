@@ -70,6 +70,25 @@ async fn fetch(browser: &Browser, url: &str) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
+/// Known difference: Chrome (seen on 159, under load) can follow a
+/// redirect without ever reporting its next hop: no
+/// `network.beforeRequestSent`, no `network.responseCompleted`. The hop
+/// reached the network without the gate, so it is not on the tape, and the
+/// gate must say so with a tool error naming it, never pass quietly.
+/// Gives whether that happened to `hop`.
+fn chrome_skipped_hop(browser: &Browser, tool_errors: &[String], hop: &str) -> bool {
+    if tool_errors.is_empty() {
+        return false;
+    }
+    assert_eq!(browser.kind(), BrowserKind::Chrome, "{tool_errors:?}");
+    assert_eq!(tool_errors.len(), 1, "{tool_errors:?}");
+    assert!(
+        tool_errors[0].contains(hop) && tool_errors[0].contains("without passing the gate"),
+        "{tool_errors:?}"
+    );
+    true
+}
+
 /// The page's body text.
 async fn page_text(browser: &Browser) -> String {
     let result = within(browser.bidi().command(
@@ -554,7 +573,7 @@ async fn record_mode_tapes_request_bodies() {
     .unwrap();
     assert_eq!(done["result"]["value"], "done", "{done}");
     let report = within(gate.stop()).await;
-    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let skipped = chrome_skipped_hop(&browser, &report.tool_errors, &format!("{origin}/api"));
     let bodies: Vec<_> = report
         .recorded
         .iter()
@@ -573,24 +592,25 @@ async fn record_mode_tapes_request_bodies() {
         BrowserKind::Chrome => None,
         _ => Some(BodyEncoding::Base64),
     };
-    assert_eq!(
-        bodies,
-        vec![
-            (
-                "POST".to_owned(),
-                Some(r#"{"name":"run","n":1}"#.to_owned()),
-                None
-            ),
-            (
-                "PUT".to_owned(),
-                Some("AJ+Slg==".to_owned()),
-                bytes_encoding
-            ),
-            // A 307 resends the body, and both hops are taped with it.
-            ("POST".to_owned(), Some("again".to_owned()), None),
-            ("POST".to_owned(), Some("again".to_owned()), None),
-        ]
-    );
+    let mut expected = vec![
+        (
+            "POST".to_owned(),
+            Some(r#"{"name":"run","n":1}"#.to_owned()),
+            None,
+        ),
+        (
+            "PUT".to_owned(),
+            Some("AJ+Slg==".to_owned()),
+            bytes_encoding,
+        ),
+        // A 307 resends the body, and both hops are taped with it.
+        ("POST".to_owned(), Some("again".to_owned()), None),
+        ("POST".to_owned(), Some("again".to_owned()), None),
+    ];
+    if skipped {
+        expected.pop();
+    }
+    assert_eq!(bodies, expected);
 }
 
 /// The browser can tell the page a response is done before it reports the
@@ -659,22 +679,26 @@ async fn record_mode_tapes_redirects_and_compressed_bodies() {
         json!({"status": 200, "body": "zipped text"})
     );
     let report = within(gate.stop()).await;
-    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let skipped = chrome_skipped_hop(&browser, &report.tool_errors, &format!("{origin}/api"));
     assert!(report.incomplete.is_empty(), "{:?}", report.incomplete);
     let statuses: Vec<_> = report
         .recorded
         .iter()
         .map(|e| (e.request.url.clone(), e.response.status))
         .collect();
-    assert_eq!(
-        statuses,
-        vec![
-            (format!("{origin}/"), 200),
-            (format!("{origin}/redirect"), 302),
-            (format!("{origin}/api"), 200),
-            (format!("{origin}/gzip"), 200),
-        ]
-    );
+    let mut expected = vec![
+        (format!("{origin}/"), 200),
+        (format!("{origin}/redirect"), 302),
+        (format!("{origin}/api"), 200),
+        (format!("{origin}/gzip"), 200),
+    ];
+    if skipped {
+        // Nothing to replay: the tape lacks the hop.
+        expected.remove(2);
+        assert_eq!(statuses, expected);
+        return;
+    }
+    assert_eq!(statuses, expected);
 
     let tape = Tape {
         version: 1,
