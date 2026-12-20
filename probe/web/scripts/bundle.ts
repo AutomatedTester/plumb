@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 /** The probes the daemon injects, by source file name. */
-export const PROBES = ["tree", "idle"] as const;
+export const PROBES = ["tree", "idle", "clock"] as const;
 export type Probe = (typeof PROBES)[number];
 
 /** The global each probe's bundle defines, such as `__plumbTree`. */

@@ -912,11 +912,14 @@ name = "plumb-world"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "futures-util",
+ "plumb-browser",
  "plumb-protocol",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
