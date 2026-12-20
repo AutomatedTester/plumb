@@ -132,7 +132,7 @@
       "additionalProperties": false
     },
     "PassThrough": {
-      "description": "Hosts whose requests go to the real network, unrecorded and unanswered by tapes. Each is a declared source of nondeterminism.",
+      "description": "Hosts whose requests go to the real network, in replay and in record mode alike: they are never written to a tape nor answered from one. Each is a declared source of nondeterminism.",
       "type": "array",
       "items": { "$ref": "#/$defs/HostPattern" }
     },
@@ -188,7 +188,7 @@
       "$ref": "#/$defs/Name"
     },
     "SnapshotDecl": {
-      "description": "How to build a snapshot. setup names the function that builds it: a module path relative to the directory of plumb.toml, then optionally # and an export name (the default export when absent). The build graph hashes the module and what it imports as the snapshot's inputs.",
+      "description": "How to build a snapshot. setup names the function that builds it: a module path relative to the directory of plumb.toml, then optionally # and an export name (the default export when absent). The build graph hashes the module and what it imports; with the device, clock and seed that hash makes the snapshot's inputs (see spec/world.md).",
       "type": "object",
       "required": ["setup"],
       "properties": {
@@ -197,7 +197,7 @@
       "additionalProperties": false
     },
     "Tape": {
-      "description": "One test's recorded traffic, in <package>/tapes/<suite>/<test>.json. In replay, each request is answered by the first unused entry with the same method and URL.",
+      "description": "One test's recorded traffic, in <package>/<tapes.dir>/<suite>/<test>.json. In replay, each request is answered by the first unused entry with the same method and URL.",
       "type": "object",
       "required": ["version", "test", "recorded_at", "entries"],
       "properties": {
@@ -218,7 +218,7 @@
           "properties": {
             "method": { "type": "string", "minLength": 1 },
             "url": { "type": "string", "minLength": 1 },
-            "headers": { "$ref": "#/$defs/Headers" },
+            "headers": { "$ref": "#/$defs/TapeHeaders" },
             "body": { "type": "string" },
             "encoding": { "$ref": "#/$defs/BodyEncoding" }
           },
@@ -229,7 +229,7 @@
           "required": ["status"],
           "properties": {
             "status": { "$ref": "#/$defs/Status" },
-            "headers": { "$ref": "#/$defs/Headers" },
+            "headers": { "$ref": "#/$defs/TapeHeaders" },
             "body": { "type": "string" },
             "encoding": { "$ref": "#/$defs/BodyEncoding" }
           },
@@ -237,6 +237,12 @@
         }
       },
       "additionalProperties": false
+    },
+    "TapeHeaders": {
+      "description": "Header names in lower case. A header sent more than once, such as set-cookie, keeps each value, in order, in a list.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+      "additionalProperties": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" }, "minItems": 2 }] }
     },
     "BodyEncoding": {
       "description": "How body is written: utf8 text (the default) or base64 bytes.",

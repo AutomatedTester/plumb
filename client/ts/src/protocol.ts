@@ -325,7 +325,9 @@ export interface SnapshotState {
     path: string;
     http_only: boolean;
     secure: boolean;
-    same_site: "strict" | "lax" | "none";
+    same_site: "strict" | "lax" | "none" | "default";
+    /** How value is written: UTF-8 text when absent, or base64 bytes. */
+    encoding?: "utf8" | "base64";
     /** Seconds since the epoch; absent for a session cookie. */
     expiry?: number;
   }[];

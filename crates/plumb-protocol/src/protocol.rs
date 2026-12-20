@@ -1,9 +1,19 @@
 //! JSON-RPC messages, the semantic tree and the probe channel.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::timeline::{ClockMode, Event, Stream};
+
+/// A field that must be present but may be `null`: unlike a plain
+/// `Option`, a missing field is an error, as in the schema.
+fn nullable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
+}
 
 /// The protocol's version marker, always `"2.0"`.
 pub const JSONRPC: &str = "2.0";
@@ -464,7 +474,8 @@ pub struct ProbeClockState {
     /// Timers and animation frames this command ran (0 for `clock.now`).
     pub fired: u64,
     pub pending: u64,
-    /// When the earliest pending timer is due; `None` when none is.
+    /// When the earliest pending timer is due; `None` (null) when none is.
+    #[serde(deserialize_with = "nullable")]
     pub next_due_ms: Option<f64>,
 }
 
@@ -817,6 +828,8 @@ pub enum SameSite {
     Strict,
     Lax,
     None,
+    /// The browser's default, for a cookie set without the attribute.
+    Default,
 }
 
 /// A cookie, as BiDi's `network.Cookie` gives it.
@@ -830,6 +843,9 @@ pub struct SnapshotCookie {
     pub http_only: bool,
     pub secure: bool,
     pub same_site: SameSite,
+    /// How `value` is written: UTF-8 text when absent, or base64 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<crate::world::BodyEncoding>,
     /// Seconds since the epoch; `None` for a session cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry: Option<u64>,
@@ -856,7 +872,8 @@ pub struct SnapshotDatabase {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotStore {
     pub name: String,
-    /// `None` for out-of-line keys.
+    /// `None` (null) for out-of-line keys.
+    #[serde(deserialize_with = "nullable")]
     pub key_path: Option<KeyPath>,
     pub auto_increment: bool,
     pub indexes: Vec<SnapshotIndex>,
@@ -867,6 +884,7 @@ pub struct SnapshotStore {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotIndex {
     pub name: String,
+    #[serde(deserialize_with = "nullable")]
     pub key_path: Option<KeyPath>,
     pub unique: bool,
     pub multi_entry: bool,

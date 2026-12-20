@@ -184,7 +184,7 @@ pub struct TapeRequest {
     pub method: String,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headers: Option<BTreeMap<String, String>>,
+    pub headers: Option<TapeHeaders>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,7 +196,7 @@ pub struct TapeRequest {
 pub struct TapeResponse {
     pub status: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headers: Option<BTreeMap<String, String>>,
+    pub headers: Option<TapeHeaders>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,4 +209,63 @@ pub struct TapeResponse {
 pub enum BodyEncoding {
     Utf8,
     Base64,
+}
+
+/// A tape's headers, by lower-case name.
+pub type TapeHeaders = BTreeMap<String, HeaderValue>;
+
+/// One header value, or each value of a header sent more than once (such
+/// as `set-cookie`), in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HeaderValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// The wall time a virtual clock starts at when `[world]` gives none.
+pub const DEFAULT_CLOCK_START: &str = "2000-01-01T00:00:00Z";
+
+/// A snapshot's `inputs`: the setup function's dependency hash folded
+/// with the test's device, clock and seed, since each can change what the
+/// setup function stores. `sha256:<hex>` of the lines
+/// `plumb.snapshot-inputs.v1`, `setup=<hash>`, `locale=..`, `timezone=..`,
+/// `viewport=<w>x<h>[@<dpr>]`, `clock=<mode>@<start>` and `seed=<n>`,
+/// joined by newlines, with absent device fields empty and the clock and
+/// seed at their defaults. See `spec/world.md`.
+pub fn snapshot_inputs(
+    setup_hash: &str,
+    device: Option<&Device>,
+    clock: Option<&ClockDecl>,
+    seed: Option<u32>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let device = device.cloned().unwrap_or_default();
+    let viewport = device.viewport.map_or(String::new(), |v| {
+        let dpr = v
+            .device_pixel_ratio
+            .map_or(String::new(), |d| format!("@{d}"));
+        format!("{}x{}{dpr}", v.width, v.height)
+    });
+    let clock = clock.cloned().unwrap_or_default();
+    let mode = match clock.mode.unwrap_or(ClockMode::Virtual) {
+        ClockMode::Virtual => "virtual",
+        ClockMode::Real => "real",
+    };
+    let start = clock.start.as_deref().unwrap_or(DEFAULT_CLOCK_START);
+    let text = [
+        "plumb.snapshot-inputs.v1".to_string(),
+        format!("setup={setup_hash}"),
+        format!("locale={}", device.locale.unwrap_or_default()),
+        format!("timezone={}", device.timezone.unwrap_or_default()),
+        format!("viewport={viewport}"),
+        format!("clock={mode}@{start}"),
+        format!("seed={}", seed.unwrap_or(0)),
+    ]
+    .join("\n");
+    let hex: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
 }

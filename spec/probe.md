@@ -109,12 +109,19 @@ the animations the page drives, `Math.random` and
   daemon replaces this preload script each time the clock moves.
   `performance.now()` is 0 at the document's start. Random numbers come
   from a fixed generator seeded with `seed` in each document.
+- **Due now.** A timer due at or before the clock's position, such as
+  `setTimeout(f, 0)`, runs as an ordinary task without waiting for the
+  clock to move, and the probe reports busy with `timer` until it has
+  finished. `requestIdleCallback` callbacks are timers due now. A timer due
+  later waits for `clock.advance`, and does not keep the page busy.
 - **Moving.** `clock.advance` with `to_ms` runs every timer and animation
   frame due at or before `to_ms`, in due order (ties in the order they were
   scheduled), with the clock set to each one's due time while it runs, then
   leaves the clock at `to_ms`. Animation frames fall due every 1000/60 ms
   while a callback is waiting. A `to_ms` before the clock's position is a
-  tool error. `clock.now` reads the clock and runs nothing.
+  tool error. `clock.now` reads the clock and runs nothing. Every document
+  of the page has its own probe; the daemon advances each one to the same
+  `to_ms`, the top-level document first, then frames in document order.
 - **Replies.** Both reply `ProbeClockState`: the clock's position, the
   number of timers and frames this command ran, the number still pending,
   and when the earliest is due (`null` when none is).

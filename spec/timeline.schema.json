@@ -67,7 +67,7 @@
         "method": { "type": "string" },
         "url": { "type": "string" },
         "redirect_count": { "type": "integer", "minimum": 0 },
-        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "status": { "description": "The HTTP status; 0 when the browser saw none, as for an opaque response.", "type": "integer", "minimum": 0, "maximum": 599 },
         "mime_type": { "type": "string" },
         "from_cache": { "type": "boolean" },
         "error": { "description": "What went wrong, for phase error.", "type": "string" },

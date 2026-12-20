@@ -551,7 +551,7 @@
       "additionalProperties": false
     },
     "ClockAdvanceParams": {
-      "description": "Moves the session's virtual clock forward by ms milliseconds, or to the next due timer. Timers due on the way run in due order, and the call returns once the app is settled. On a session whose clock is real, it fails with invalid_params.",
+      "description": "Moves the session's virtual clock forward by ms milliseconds, or to the next due timer. Timers due on the way run in due order, and the call returns once the app is settled. With no timer pending, to next_timer moves nothing and reports fired 0, from equal to to. On a session whose clock is real, it fails with invalid_params.",
       "type": "object",
       "required": ["session"],
       "properties": { "session": { "type": "string" }, "ms": { "type": "number", "minimum": 0 }, "to": { "const": "next_timer" } },
@@ -648,7 +648,8 @@
         "path": { "type": "string" },
         "http_only": { "type": "boolean" },
         "secure": { "type": "boolean" },
-        "same_site": { "enum": ["strict", "lax", "none"] },
+        "same_site": { "enum": ["strict", "lax", "none", "default"] },
+          "encoding": { "description": "How value is written: UTF-8 text when absent, or base64 bytes.", "enum": ["utf8", "base64"] },
         "expiry": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
@@ -715,14 +716,14 @@
       "items": { "type": "string" }
     },
     "DivergeParams": {
-      "description": "Aligns a run's timeline with a baseline's, event by event, and reports the first event that differs. baseline defaults to the accepted baseline: the last passing run of the same test at the nearest ancestor commit of the run's commit. With no baseline to compare against, it fails with not_found. max_bytes bounds the reply as in tree.get: an event body that does not fit is replaced by a BlobRef.",
+      "description": "Aligns a run's timeline with a baseline's, event by event, and reports the first event that differs. baseline defaults to the accepted baseline: the last passing run of the same test at the nearest ancestor commit of the run's commit. With no baseline to compare against, it fails with not_found. max_bytes bounds the reply as in tree.get: an event body that does not fit is replaced by a BlobRef. spec/diverge.md says which events and fields are compared.",
       "type": "object",
       "required": ["run"],
       "properties": { "run": { "type": "string" }, "baseline": { "type": "string" }, "max_bytes": { "type": "integer", "minimum": 1 } },
       "additionalProperties": false
     },
     "DivergeResult": {
-      "description": "outcome same: the two timelines align to the end, aligned counting the events matched. diverged: first is the first difference, after aligned matching events. same_inputs is true when both runs have the same dep_hash. When it is true and their outcomes differ, the difference is undeclared nondeterminism, and nondeterminism names the dependency that escaped where Plumb can tell. bytes is the size of the reply.",
+      "description": "outcome same: the two timelines align to the end, aligned counting the events matched. diverged: first is the first difference, after aligned matching events. same_inputs is true when both runs have a dep_hash and it is the same. When it is true and their outcomes differ, the difference is undeclared nondeterminism, and nondeterminism names the dependency that escaped where Plumb can tell. bytes is the size of the reply.",
       "type": "object",
       "required": ["run", "baseline", "outcome", "aligned", "same_inputs", "bytes"],
       "properties": {

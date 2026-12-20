@@ -77,9 +77,12 @@ export interface World extends WorldSettings {
 
 export type BodyEncoding = "utf8" | "base64";
 
+/** By lower-case name; a header sent more than once (set-cookie) keeps each value in a list. */
+export type TapeHeaders = Record<string, string | string[]>;
+
 export interface TapeEntry {
-  request: { method: string; url: string; headers?: Record<string, string>; body?: string; encoding?: BodyEncoding };
-  response: { status: number; headers?: Record<string, string>; body?: string; encoding?: BodyEncoding };
+  request: { method: string; url: string; headers?: TapeHeaders; body?: string; encoding?: BodyEncoding };
+  response: { status: number; headers?: TapeHeaders; body?: string; encoding?: BodyEncoding };
 }
 
 /** One test's recorded traffic, in <package>/tapes/<suite>/<test>.json. */
@@ -88,4 +91,32 @@ export interface Tape {
   test: string;
   recorded_at: string;
   entries: TapeEntry[];
+}
+
+/** The wall time a virtual clock starts at when [world] gives none. */
+export const DEFAULT_CLOCK_START = "2000-01-01T00:00:00Z";
+
+/**
+ * A snapshot's inputs: the setup function's dependency hash folded with the
+ * test's device, clock and seed. The same as Rust's snapshot_inputs; see
+ * spec/world.md.
+ */
+export async function snapshotInputs(
+  setupHash: string,
+  world: { device?: Device; clock?: ClockDecl; seed?: number },
+): Promise<string> {
+  const device = world.device ?? {};
+  const v = device.viewport;
+  const viewport = v ? `${v.width}x${v.height}${v.device_pixel_ratio === undefined ? "" : `@${v.device_pixel_ratio}`}` : "";
+  const text = [
+    "plumb.snapshot-inputs.v1",
+    `setup=${setupHash}`,
+    `locale=${device.locale ?? ""}`,
+    `timezone=${device.timezone ?? ""}`,
+    `viewport=${viewport}`,
+    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}`,
+    `seed=${world.seed ?? 0}`,
+  ].join("\n");
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return `sha256:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
