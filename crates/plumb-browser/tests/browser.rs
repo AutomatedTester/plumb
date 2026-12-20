@@ -177,6 +177,40 @@ async fn dropping_the_session_without_closing_still_stops_the_browser() {
     .await;
 }
 
+#[tokio::test]
+async fn closing_the_browser_removes_its_profile() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    assert!(profile.exists());
+    within(browser.close()).await.unwrap();
+    assert!(!profile.exists(), "{}", profile.display());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_the_browser_removes_its_profile_once_it_exits() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let profile = browser
+        .profile_dir()
+        .expect("the browser has a profile directory")
+        .to_owned();
+    drop(browser);
+    // The browser exits asynchronously; bound the wait rather than sleep.
+    within(async {
+        while profile.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 #[cfg(target_os = "linux")]
 fn is_running(pid: u32) -> bool {
     // A zombie has exited; it only waits for its parent to reap it.

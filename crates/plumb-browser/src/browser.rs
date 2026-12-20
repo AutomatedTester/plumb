@@ -528,6 +528,12 @@ impl Browser {
         &self.context
     }
 
+    /// The directory holding the browser's profile, removed once the
+    /// browser has stopped.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.server.profile.as_ref().map(tempfile::TempDir::path)
+    }
+
     /// Ends the BiDi session and closes the browser, then stops its driver.
     pub async fn close(mut self) -> ToolResult<()> {
         let ended = match self.kind {
