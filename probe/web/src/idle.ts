@@ -157,6 +157,7 @@ interface IdleWindow {
   cancelAnimationFrame: (id: number) => void;
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   top?: unknown;
+  CSS?: { supports?: (property: string, value: string) => boolean };
   document?: {
     readyState?: string;
     getAnimations?: () => Array<{
@@ -171,6 +172,14 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
 /** How many quiet frames a wheel that has scrolled nothing stays pending. */
 export const WHEEL_FRAMES = 2;
+
+/** In Gecko, how many frames without a scroll event end a scroll. */
+export const SCROLL_QUIET_FRAMES = 5;
+
+/** Whether the page runs in Gecko (Firefox), which knows -moz- properties. */
+function isGecko(win: IdleWindow): boolean {
+  return win.CSS?.supports?.("-moz-appearance", "none") === true;
+}
 
 /** What a frame's probe posts to the top window for each committing input. */
 const FORWARDED_INPUT = { plumbInput: true } as const;
@@ -381,7 +390,38 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   };
   held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
   held("keydown", ["keyup"], "key pressed");
-  held("scroll", ["scrollend"], "scroll");
+  // A scroll is pending until scrollend. Headless Firefox (no async
+  // pan-zoom) sends none after a wheel scroll, so in Gecko a scroll also
+  // ends once the page has gone SCROLL_QUIET_FRAMES frames without a scroll
+  // event. Chrome always waits for scrollend: an app may act on it, and
+  // scroll snapping starts after it. Each hold has its own watcher, so a
+  // scroll that ends and starts again is not counted twice. A hidden page
+  // runs no frames; there, as before, only scrollend ends a scroll.
+  const quietEnds = isGecko(win);
+  let scroll: { end: () => void; frames: number } | undefined;
+  const endScroll = () => {
+    scroll?.end();
+    scroll = undefined;
+  };
+  const watchScroll = (held: NonNullable<typeof scroll>) => {
+    if (scroll !== held) return;
+    if (++held.frames >= SCROLL_QUIET_FRAMES) endScroll();
+    else raf(() => watchScroll(held));
+  };
+  win.addEventListener(
+    "scroll",
+    () => {
+      if (scroll) {
+        scroll.frames = 0;
+        return;
+      }
+      const held = { end: tracker.begin("scroll"), frames: 0 };
+      scroll = held;
+      if (quietEnds) raf(() => watchScroll(held));
+    },
+    capture,
+  );
+  win.addEventListener("scrollend", endScroll, capture);
 
   // A wheel is pending until the scroll it starts takes over: under load
   // the first scroll event can come frames after the wheel. A wheel that
