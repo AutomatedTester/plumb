@@ -34,7 +34,8 @@ npm run build
 PLUMB_BIN=$PWD/target/debug/plumb npm test
 ```
 
-Or let Plumb do it, as CI does: build `plumb` with cargo (CI uses `--release`), then
+Or let Plumb do it, as CI does: build `plumb` with cargo (CI builds it with
+`--release`), then
 
 ```sh
 PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
