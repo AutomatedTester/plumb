@@ -136,6 +136,27 @@ impl BuildAdapter for Cargo {
         }
     }
 
+    /// With nextest, every node's crates build and run in one `cargo
+    /// nextest run`, so the build is shared and slow tests in one crate
+    /// overlap with the rest. When that run builds nothing to report on,
+    /// some crate did not compile: each node then runs on its own so the
+    /// failure lands on the crate that has it.
+    fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
+        if self.runner != TestRunner::Nextest || nodes.len() < 2 {
+            return nodes.iter().map(|targets| self.test(targets)).collect();
+        }
+        let targets: Vec<String> = nodes.iter().flat_map(|n| n.iter().cloned()).collect();
+        let packages = match packages(&targets) {
+            Ok(p) => p,
+            Err(e) => return nodes.iter().map(|_| Err(e.clone())).collect(),
+        };
+        match self.nextest_report(&packages) {
+            Ok(Some(items)) => split_by_node(items, nodes).into_iter().map(Ok).collect(),
+            Ok(None) => nodes.iter().map(|targets| self.test(targets)).collect(),
+            Err(e) => nodes.iter().map(|_| Err(e.clone())).collect(),
+        }
+    }
+
     /// `cargo fmt --check`, clippy with warnings denied, and doctests,
     /// which nextest does not run, over the whole workspace.
     fn check(&self) -> ToolResult<Vec<RunItem>> {
@@ -356,6 +377,33 @@ impl Cargo {
     }
 
     fn nextest(&self, targets: &[String], packages: &[&str]) -> ToolResult<Vec<RunItem>> {
+        let (report, out) = self.nextest_run(packages)?;
+        match report {
+            Some(items) => Ok(items),
+            None if !out.status.success() => {
+                let reason = first_error(&out.stderr);
+                Ok(targets
+                    .iter()
+                    .map(|t| item(t, ItemOutcome::Fail, Some(reason.clone())))
+                    .collect())
+            }
+            None => Err(internal("nextest passed but wrote no report")),
+        }
+    }
+
+    /// One nextest run's items, or `None` when it failed without a report
+    /// (a crate did not compile).
+    fn nextest_report(&self, packages: &[&str]) -> ToolResult<Option<Vec<RunItem>>> {
+        let (report, out) = self.nextest_run(packages)?;
+        match report {
+            None if out.status.success() => Err(internal("nextest passed but wrote no report")),
+            report => Ok(report),
+        }
+    }
+
+    /// Runs nextest over `packages`, with its JUnit report read back if
+    /// it wrote one.
+    fn nextest_run(&self, packages: &[&str]) -> ToolResult<(Option<Vec<RunItem>>, Output)> {
         #[derive(Deserialize)]
         struct Dirs {
             target_directory: PathBuf,
@@ -378,21 +426,34 @@ impl Cargo {
             Ok(xml) => {
                 let mut items = junit::parse(&xml)?;
                 items.sort_by(|a, b| a.name.cmp(&b.name));
-                Ok(items)
+                Ok((Some(items), out))
             }
-            Err(_) if !out.status.success() => {
-                let reason = first_error(&out.stderr);
-                Ok(targets
-                    .iter()
-                    .map(|t| item(t, ItemOutcome::Fail, Some(reason.clone())))
-                    .collect())
-            }
+            Err(_) if !out.status.success() => Ok((None, out)),
             Err(e) => Err(internal(format!(
                 "nextest wrote no report at {}: {e}",
                 report.display()
             ))),
         }
     }
+}
+
+/// Hands each item of a run over several nodes back to the node of its
+/// crate: nextest names every test `<package>::...` or `<package> ...`.
+/// An item no node claims stays with the first, so it is still reported.
+fn split_by_node(items: Vec<RunItem>, nodes: &[&[String]]) -> Vec<Vec<RunItem>> {
+    let mut split: Vec<Vec<RunItem>> = nodes.iter().map(|_| Vec::new()).collect();
+    for i in items {
+        let package = i.name.split([':', ' ']).next().unwrap_or_default();
+        let at = nodes
+            .iter()
+            .position(|n| {
+                n.iter()
+                    .any(|t| t.strip_prefix(PREFIX) == Some(package) || *t == i.name)
+            })
+            .unwrap_or(0);
+        split[at].push(i);
+    }
+    split
 }
 
 fn packages(targets: &[String]) -> ToolResult<Vec<&str>> {

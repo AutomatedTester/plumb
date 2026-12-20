@@ -144,8 +144,11 @@ impl Driver {
     pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
-        let mut items = Vec::new();
-        let mut tested = Vec::new();
+        // What each node reports, in dependency order: its remembered
+        // items when it is skipped, else the slot its run fills in.
+        let mut slots: Vec<Option<Vec<RunItem>>> = Vec::new();
+        // The nodes to run, by adapter, each with the slot it fills.
+        let mut runs: BTreeMap<usize, Vec<(usize, &crate::graph::Node)>> = BTreeMap::new();
         for node in graph.nodes() {
             if let Some(f) = &params.filter {
                 if !node.members.iter().any(|m| m.contains(f.as_str())) {
@@ -159,33 +162,57 @@ impl Driver {
                     .filter(|r| r.hash == node.hash && r.passed())
                 {
                     let reason = format!("unchanged at {}; passed last run", node.hash);
-                    items.extend(last.items.iter().map(|i| RunItem {
-                        name: i.name.clone(),
-                        outcome: ItemOutcome::Skipped,
-                        reason: Some(reason.clone()),
-                    }));
+                    slots.push(Some(
+                        last.items
+                            .iter()
+                            .map(|i| RunItem {
+                                name: i.name.clone(),
+                                outcome: ItemOutcome::Skipped,
+                                reason: Some(reason.clone()),
+                            })
+                            .collect(),
+                    ));
                     continue;
                 }
             }
-            let adapter = &self.adapters[owner[node.members[0].as_str()]];
-            match adapter.test(&node.members) {
-                Ok(found) => {
-                    results.nodes.insert(
-                        node.id.clone(),
-                        NodeResult {
-                            hash: node.hash.clone(),
-                            items: found.clone(),
-                        },
-                    );
-                    items.extend(found);
-                }
-                Err(e) => {
-                    results.nodes.remove(&node.id);
-                    items.push(tool_error(&node.id, &e));
-                }
-            }
-            tested.push((node.id.clone(), node.hash.clone()));
+            let adapter = owner[node.members[0].as_str()];
+            runs.entry(adapter).or_default().push((slots.len(), node));
+            slots.push(None);
         }
+        // Each adapter gets all its nodes at once, so a tool that can
+        // share one build and one pool of workers across them does.
+        let mut tested = Vec::new();
+        for (adapter, nodes) in runs {
+            let members: Vec<&[String]> = nodes.iter().map(|(_, n)| n.members.as_slice()).collect();
+            let mut found = self.adapters[adapter].test_nodes(&members).into_iter();
+            for (slot, node) in nodes {
+                let found = found.next().unwrap_or_else(|| {
+                    Err(ToolError::Internal(format!(
+                        "{} gave no result for {}",
+                        self.adapters[adapter].name(),
+                        node.id
+                    )))
+                });
+                slots[slot] = Some(match found {
+                    Ok(found) => {
+                        results.nodes.insert(
+                            node.id.clone(),
+                            NodeResult {
+                                hash: node.hash.clone(),
+                                items: found.clone(),
+                            },
+                        );
+                        found
+                    }
+                    Err(e) => {
+                        results.nodes.remove(&node.id);
+                        vec![tool_error(&node.id, &e)]
+                    }
+                });
+                tested.push((node.id.clone(), node.hash.clone()));
+            }
+        }
+        let mut items: Vec<RunItem> = slots.into_iter().flatten().flatten().collect();
         // A result only counts for the content it ran against: forget any
         // node whose inputs moved while the tests ran.
         if !tested.is_empty() {
