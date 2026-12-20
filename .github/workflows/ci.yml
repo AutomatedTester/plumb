@@ -121,10 +121,14 @@ jobs:
           PLUMB_CHROME_ARGS: --no-sandbox
           CHROMEDRIVER_PATH: ${{ steps.chrome.outputs.chromedriver-path }}
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          # The e2e suite's own daemons record its sessions here.
+          PLUMB_E2E_KEEP: ${{ github.workspace }}/target/plumb/e2e-daemons
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: plumb-timelines
-          path: target/plumb/timelines
+          path: |
+            target/plumb/timelines
+            target/plumb/e2e-daemons
           retention-days: 7
