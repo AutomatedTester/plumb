@@ -5,8 +5,9 @@
 //! Today: `build.run` and `test.run` through the build driver,
 //! `timeline.query` from the timeline store, and browser sessions
 //! (`app.open`, `act.perform`, `tree.get`, `assert.state`,
-//! `assert.history`) in real Chrome over WebDriver BiDi. Every run is
-//! recorded, so a run's evidence outlives it.
+//! `assert.history`) in real Chrome over WebDriver BiDi, and
+//! `timeline.diverge` through plumb-diverge. Every run is recorded with the
+//! commit it ran at, so a run's evidence outlives it.
 
 mod browser;
 pub mod view;
@@ -25,8 +26,8 @@ use plumb_daemon::engine::{Engine, EngineResult, Session};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, Error, ErrorKind, Method, NextCall, Node,
-        Outcome, RunItem, TestRunParams, TimelineQueryParams,
+        AssertResult, AssertStateParams, BuildRunParams, DivergeParams, DivergeResult, Error,
+        ErrorKind, Method, NextCall, Node, Outcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -41,6 +42,9 @@ pub struct Wired {
     driver: Arc<Mutex<Driver>>,
     store: Store,
     browsers: browser::Browsers,
+    /// The repository: its git history gives each run's commit and the
+    /// accepted baseline.
+    root: PathBuf,
 }
 
 impl Wired {
@@ -56,6 +60,7 @@ impl Wired {
 
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         Ok(Wired {
+            root: driver.root().to_path_buf(),
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None),
@@ -81,6 +86,23 @@ impl Wired {
         self.store.run_info(run)
     }
 
+    /// How every run starts: now, at the commit checked out when no tracked
+    /// file has changed (otherwise the run is of no commit's code).
+    pub(crate) async fn run_options(&self) -> RunOptions {
+        let root = self.root.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            plumb_diverge::baseline::Git::new(root).clean_head()
+        })
+        .await
+        .ok()
+        .flatten();
+        RunOptions {
+            started_at: now_rfc3339(),
+            commit,
+            ..RunOptions::default()
+        }
+    }
+
     /// Runs `work` on the driver off the async threads, recording each item
     /// it reports under `run`.
     async fn recorded<F>(&self, run: &str, work: F) -> EngineResult<Vec<RunItem>>
@@ -88,13 +110,7 @@ impl Wired {
         F: FnOnce(&Driver) -> ToolResult<Report> + Send + 'static,
     {
         let driver = self.driver.clone();
-        let writer = self.store.create_run(
-            run,
-            RunOptions {
-                started_at: now_rfc3339(),
-                ..RunOptions::default()
-            },
-        )?;
+        let writer = self.store.create_run(run, self.run_options().await)?;
         let report = tokio::task::spawn_blocking(move || {
             let driver = driver
                 .lock()
@@ -159,7 +175,9 @@ impl Wired {
 #[async_trait]
 impl Engine for Wired {
     async fn session_started(&self, session: &Session) -> EngineResult<()> {
-        self.browsers.start(&self.store, session).await
+        self.browsers
+            .start(&self.store, session, self.run_options().await)
+            .await
     }
 
     async fn session_ended(&self, session: &Session) -> EngineResult<()> {
@@ -224,6 +242,13 @@ impl Engine for Wired {
         Ok(self.store.query(&params.run, &query)?.events)
     }
 
+    async fn diverge(&self, params: &DivergeParams) -> EngineResult<DivergeResult> {
+        let (store, root, params) = (self.store.clone(), self.root.clone(), params.clone());
+        tokio::task::spawn_blocking(move || diverge(&store, &root, &params))
+            .await
+            .unwrap_or_else(|e| Err(ToolError::Internal(format!("diverge panicked: {e}")).into()))
+    }
+
     async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {
         self.check_targets(&params).await?;
         self.recorded(run, move |d| d.build(&params)).await
@@ -232,6 +257,64 @@ impl Engine for Wired {
     async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {
         self.recorded(run, move |d| d.test(&params)).await
     }
+}
+
+/// A run's record, or `not_found` when the store has no such run. Any
+/// other failure to read it is the tool's.
+fn known_run(store: &Store, run: &str) -> EngineResult<Run> {
+    store.run_info(run).map_err(|e| match &e {
+        ToolError::Internal(m) if m.starts_with("no run ") || m.starts_with("run id ") => {
+            Error::new(ErrorKind::NotFound, format!("no run {run:?}"))
+        }
+        _ => e.into(),
+    })
+}
+
+/// `timeline.diverge`, off the async threads: it reads whole timelines.
+fn diverge(store: &Store, root: &Path, params: &DivergeParams) -> EngineResult<DivergeResult> {
+    let run = known_run(store, &params.run)?;
+    let baseline = match &params.baseline {
+        Some(id) => known_run(store, id)?,
+        None => {
+            let runs = store.runs()?;
+            let git = plumb_diverge::baseline::Git::new(root);
+            let found = plumb_diverge::baseline::accepted(&run, &runs, &git)?;
+            found.cloned().ok_or_else(|| {
+                let why = match (&run.test, &run.commit) {
+                    (None, _) => "it records no test".to_string(),
+                    (_, None) => {
+                        "it records no commit (it ran outside git or on changed files)".to_string()
+                    }
+                    (Some(test), Some(_)) => {
+                        format!("no passing run of {test:?} at its commit or an ancestor")
+                    }
+                };
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!("no accepted baseline for run {:?}: {why}", run.id),
+                )
+            })?
+        }
+    };
+    let all = Query::default();
+    let events = store.query(&run.id, &all)?.events;
+    let baseline_events = store.query(&baseline.id, &all)?.events;
+    let result = plumb_diverge::compare(
+        plumb_diverge::Side {
+            run: &run,
+            events: &events,
+        },
+        plumb_diverge::Side {
+            run: &baseline,
+            events: &baseline_events,
+        },
+    );
+    let max = params
+        .max_bytes
+        .unwrap_or(plumb_daemon::bound::DEFAULT_MAX_BYTES);
+    Ok(plumb_diverge::fit(result, max, &mut |bytes| {
+        store.blobs().put(bytes).map(|h| h.0)
+    })?)
 }
 
 /// The current UTC time as RFC 3339, to the second.
