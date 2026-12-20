@@ -1,5 +1,8 @@
 # Phase 1 CI is the self-hosting bootstrap: build plumb with cargo, then let
-# it build, check and test the whole repo with `./plumb ci`.
+# it build, check and test the whole repo with `./plumb ci`. It runs once per
+# browser: Plumb drives Chrome (through chromedriver) and Firefox (over its
+# own BiDi server, with geckodriver for classic WebDriver clients), and
+# PLUMB_BROWSER picks which one every browser test and daemon uses.
 name: CI
 
 on:
@@ -20,21 +23,40 @@ env:
 
 jobs:
   plumb:
-    name: Plumb builds and tests Plumb (plumb ci)
+    name: Plumb builds and tests Plumb (plumb ci, ${{ matrix.browser }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
+      # Both legs install Chrome: rung 1 of the e2e suite drives Chrome
+      # straight through chromedriver, whichever browser Plumb drives.
       - name: Install Chrome and a matching chromedriver
         id: chrome
         uses: browser-actions/setup-chrome@v1
         with:
           chrome-version: stable
           install-chromedriver: true
+      - name: Install Firefox
+        if: matrix.browser == 'firefox'
+        id: firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: latest
+      - name: Point Plumb at Firefox and the runner's geckodriver
+        if: matrix.browser == 'firefox'
+        run: |
+          echo "PLUMB_FIREFOX=${{ steps.firefox.outputs.firefox-path }}" >> "$GITHUB_ENV"
+          echo "PLUMB_GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
+          "${{ steps.firefox.outputs.firefox-path }}" --version
+          "$GECKOWEBDRIVER/geckodriver" --version
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -51,6 +73,7 @@ jobs:
           ./target/release/plumb ci
         env:
           PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
+          PLUMB_BROWSER: ${{ matrix.browser }}
           PLUMB_REQUIRE_BROWSER: "1"
           PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
           PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
@@ -63,7 +86,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plumb-timelines
+          name: plumb-timelines-${{ matrix.browser }}
           path: |
             target/plumb/timelines
             target/plumb/e2e-daemons
