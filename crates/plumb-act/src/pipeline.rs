@@ -119,29 +119,13 @@ pub(crate) async fn perform(
         Intent::Tap | Intent::Choose => press(actor, &cause).await?,
         Intent::Type => {
             press(actor, &cause).await?;
-            let keys: Vec<Value> = params
-                .text
-                .as_deref()
-                .unwrap_or_default()
-                .chars()
-                .flat_map(|c| {
-                    let key = webdriver_key(c);
-                    [
-                        json!({"type": "keyDown", "value": key}),
-                        json!({"type": "keyUp", "value": key}),
-                    ]
-                })
-                .collect();
-            if !keys.is_empty() {
-                let presses = keys.len() / 2;
-                actor
-                    .browser
-                    .perform_input(
-                        json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]),
-                    )
-                    .await?;
-                settle_and_log(actor, presses, &cause).await?;
-            }
+            let keys = replace_keys(params.text.as_deref().unwrap_or_default());
+            let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
+            actor
+                .browser
+                .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
+                .await?;
+            settle_and_log(actor, presses, &cause).await?;
         }
         // Hover only moves; scroll already settled after each wheel turn.
         Intent::Hover | Intent::Scroll => {}
@@ -170,6 +154,37 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<()> {
         ]))
         .await?;
     settle_and_log(actor, 1, cause).await
+}
+
+/// The modifier that selects all with A: Command on a Mac, else Control.
+const SELECT_ALL_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "\u{E03D}"
+} else {
+    "\u{E009}"
+};
+
+/// The WebDriver Backspace key.
+const BACKSPACE: &str = "\u{E003}";
+
+/// The key actions that replace a focused field's text with `text`: select
+/// all, then type over the selection, or delete it when `text` is empty.
+fn replace_keys(text: &str) -> Vec<Value> {
+    let down = |key: &str| json!({"type": "keyDown", "value": key});
+    let up = |key: &str| json!({"type": "keyUp", "value": key});
+    let mut keys = vec![
+        down(SELECT_ALL_MODIFIER),
+        down("a"),
+        up("a"),
+        up(SELECT_ALL_MODIFIER),
+    ];
+    if text.is_empty() {
+        keys.extend([down(BACKSPACE), up(BACKSPACE)]);
+    }
+    for c in text.chars() {
+        let key = webdriver_key(c);
+        keys.extend([down(&key), up(&key)]);
+    }
+    keys
 }
 
 /// The WebDriver key for a character: Enter and Tab have their own codes.
