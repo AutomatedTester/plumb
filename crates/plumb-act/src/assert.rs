@@ -6,7 +6,7 @@ use plumb_protocol::{
         AssertHistoryParams, AssertResult, AssertStateParams, Error, ErrorKind, EventMatcher,
         HistoryPredicate, Locator, Node, Outcome, StateExpectation,
     },
-    timeline::Event,
+    timeline::{Event, Stream},
 };
 use plumb_semantic::Resolution;
 use plumb_timeline::TimelineReader;
@@ -113,10 +113,13 @@ pub fn assert_history(
     params: &AssertHistoryParams,
 ) -> ActResult<AssertResult> {
     for m in std::iter::once(&params.subject).chain(&params.other) {
-        if m.locator.as_ref().is_some_and(|l| l.within.is_some()) {
+        let within = m.locator.as_ref().is_some_and(|l| l.within.is_some());
+        if within && m.stream != Stream::Action {
+            // A diff names an added node's parent only by id, so what is
+            // around it cannot be told from the event alone.
             return Err(Error::new(
                 ErrorKind::InvalidParams,
-                "history matchers do not support within",
+                "within is only supported on action matchers",
             ));
         }
     }
@@ -177,24 +180,72 @@ fn agrees(want: &Option<String>, found: Option<&Value>) -> bool {
 
 /// Whether a body mentions a node the locator describes: any object with a
 /// `role`, anywhere in it, whose role, name and id (`id`, or `node` in an
-/// action record) agree. An action's own `locator` says how a test found
-/// the node, not what it reached, so it is never searched.
+/// action record) agree. A `within` must agree with a node around it: one
+/// whose `children` hold it, or one in its `ancestors` (an action record
+/// lists its target's, nearest first). An action's own `locator` says how a
+/// test found the node, not what it reached, and its `ancestors` are not
+/// what it reached either, so neither is searched.
 fn mentions(body: &Value, l: &Locator) -> bool {
-    match body {
+    search(body, l, &[])
+}
+
+type Obj = serde_json::Map<String, Value>;
+
+/// `around` holds the nodes enclosing `v` in the body, nearest first.
+fn search(v: &Value, l: &Locator, around: &[&Obj]) -> bool {
+    match v {
         Value::Object(obj) => {
-            let id = obj.get("id").or_else(|| obj.get("node"));
-            let is_node = obj.get("role").is_some_and(Value::is_string)
-                && agrees(&l.role, obj.get("role"))
-                && agrees(&l.name, obj.get("name"))
-                && agrees(&l.handle, id);
-            is_node
-                || obj
+            let is_node = obj.get("role").is_some_and(Value::is_string);
+            if is_node && describes(obj, l) {
+                let listed = obj.get("ancestors").and_then(Value::as_array);
+                let chain: Vec<&Obj> = around
                     .iter()
-                    .any(|(key, v)| key != "locator" && mentions(v, l))
+                    .copied()
+                    .chain(listed.into_iter().flatten().filter_map(Value::as_object))
+                    .collect();
+                if inside(l.within.as_deref(), &chain) {
+                    return true;
+                }
+            }
+            let mut inner = Vec::with_capacity(around.len() + 1);
+            inner.push(obj);
+            inner.extend_from_slice(around);
+            obj.iter().any(|(key, v)| match key.as_str() {
+                "locator" | "ancestors" => false,
+                "children" if is_node => search(v, l, &inner),
+                _ => search(v, l, around),
+            })
         }
-        Value::Array(items) => items.iter().any(|v| mentions(v, l)),
+        Value::Array(items) => items.iter().any(|v| search(v, l, around)),
         _ => false,
     }
+}
+
+/// Whether a node object's role, name and id agree with the locator's.
+fn describes(obj: &Obj, l: &Locator) -> bool {
+    let id = obj.get("id").or_else(|| obj.get("node"));
+    obj.get("role").is_some_and(Value::is_string)
+        && agrees(&l.role, obj.get("role"))
+        && l.name.as_deref().map_or(true, |want| {
+            obj.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| normalize(name) == normalize(want))
+        })
+        && agrees(&l.handle, id)
+}
+
+/// Whitespace collapsed, as the resolver compares names.
+fn normalize(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether some node in `chain` (nearest first) agrees with `within`, with
+/// its own `within` agreeing further out: what `within` means to the
+/// resolver (`plumb_semantic::resolve`), kept in step with it. Action
+/// records written before they listed ancestors match no `within`.
+fn inside(within: Option<&Locator>, chain: &[&Obj]) -> bool {
+    let Some(w) = within else { return true };
+    (0..chain.len()).any(|i| describes(chain[i], w) && inside(w.within.as_deref(), &chain[i + 1..]))
 }
 
 #[cfg(test)]
@@ -547,6 +598,99 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
+    }
+
+    /// Button "a" tapped in the Runs list of the Live view.
+    fn tapped_in_runs() -> FakeTimeline {
+        FakeTimeline::with(vec![(
+            Stream::Action,
+            json!({
+                "intent": "tap",
+                "locator": {"role": "button", "name": "a"},
+                "node": "b1", "role": "button", "name": "a",
+                "ancestors": [
+                    {"node": "l1", "role": "list", "name": "Runs"},
+                    {"node": "m1", "role": "main", "name": "Live view"},
+                    {"node": "root", "role": "document", "name": ""}
+                ]
+            }),
+        )])
+    }
+
+    fn within(inner: Locator, outer: Locator) -> Locator {
+        Locator {
+            within: Some(Box::new(outer)),
+            ..inner
+        }
+    }
+
+    fn tapped(locator: Locator, predicate: HistoryPredicate) -> Outcome {
+        let mut m = on(Stream::Action);
+        m.locator = Some(locator);
+        assert_history(&tapped_in_runs(), "r1", &history(predicate, m, None))
+            .unwrap()
+            .outcome
+    }
+
+    #[test]
+    fn a_within_locator_matches_an_action_inside_that_ancestor() {
+        let runs = by_role_name("list", "Runs");
+        let in_runs = within(by_role_name("button", "a"), runs.clone());
+        assert_eq!(tapped(in_runs, HistoryPredicate::Once), Outcome::Pass);
+
+        // Nested withins match ancestors further out, in order.
+        let main = by_role_name("main", "Live view");
+        let nested = within(by_role_name("button", "a"), within(runs, main));
+        assert_eq!(tapped(nested, HistoryPredicate::Once), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_within_locator_does_not_match_outside_that_ancestor() {
+        let events = by_role_name("table", "Events");
+        let in_events = within(by_role_name("button", "a"), events);
+        assert_eq!(tapped(in_events, HistoryPredicate::Never), Outcome::Pass);
+
+        // Order matters: the main is around the list, not inside it.
+        let upside_down = within(
+            by_role_name("button", "a"),
+            within(
+                by_role_name("main", "Live view"),
+                by_role_name("list", "Runs"),
+            ),
+        );
+        assert_eq!(tapped(upside_down, HistoryPredicate::Never), Outcome::Pass);
+    }
+
+    #[test]
+    fn an_actions_ancestors_are_not_mistaken_for_nodes_tapped() {
+        let runs = by_role_name("list", "Runs");
+        assert_eq!(tapped(runs, HistoryPredicate::Never), Outcome::Pass);
+    }
+
+    #[test]
+    fn within_on_anything_but_actions_is_invalid_params() {
+        // A diff names an added node's parent only by id, so what is around
+        // it cannot be told from the event alone.
+        let mut m = on(Stream::Tree);
+        m.locator = Some(within(
+            by_role_name("alert", "Declined"),
+            by_role_name("dialog", "Payment"),
+        ));
+        let err = assert_history(
+            &tapped_in_runs(),
+            "r1",
+            &history(HistoryPredicate::Never, m, None),
+        )
+        .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::InvalidParams);
+        assert!(err.message.contains("within"), "{}", err.message);
+    }
+
+    #[test]
+    fn names_compare_with_whitespace_collapsed_as_the_resolver_does() {
+        let runs = by_role_name("list", "  Runs ");
+        let in_runs = within(by_role_name("button", "a\n"), runs);
+        assert_eq!(tapped(in_runs, HistoryPredicate::Once), Outcome::Pass);
     }
 
     fn checkout_run_with_node_names() -> FakeTimeline {
