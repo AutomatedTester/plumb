@@ -25,7 +25,7 @@ test("the live view lists every recorded run", async () => {
   await b.$(runButton("search-running")).waitForExist();
   assert.equal(await b.$("h1").getText(), "Plumb live view");
   const runs = await b.$$('nav[aria-label="Runs"] button').map((el) => el.getText());
-  assert.deepEqual(runs, ["checkout-pass", "checkout-fail", "login-tool-error", "search-running"]);
+  assert.deepEqual(runs, ["checkout-pass", "checkout-fail", "login-tool-error", "search-running", "runs-gated"]);
 });
 
 test("choosing a failing run shows its outcome", async () => {
@@ -84,5 +84,5 @@ test("the network log shows the failed payment request", async () => {
   await b.url(url("#run=checkout-fail"));
   await b.$('table[aria-label="Network log"] tr.failed').waitForExist();
   const failed = await b.$$('table[aria-label="Network log"] tr.failed td').map((el) => el.getText());
-  assert.deepEqual(failed, ["Event 12", "POST", "/api/pay", "502", "31 ms"]);
+  assert.deepEqual(failed, ["Event 12", "POST", "/api/pay", "502", "31 ms", "the network"]);
 });
