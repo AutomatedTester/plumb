@@ -87,6 +87,7 @@ pub struct BidiClient {
     pending: Arc<Mutex<Pending>>,
     outgoing: mpsc::UnboundedSender<Message>,
     events: broadcast::Sender<BidiEvent>,
+    taps: Arc<Mutex<Vec<Tap>>>,
     reader: JoinHandle<()>,
     closed: watch::Receiver<bool>,
 }
@@ -98,6 +99,10 @@ impl Drop for BidiClient {
         self.reader.abort();
     }
 }
+
+/// A filtered, unbounded copy of the event stream: see
+/// [`BidiClient::events_where`].
+type Tap = (fn(&BidiEvent) -> bool, mpsc::UnboundedSender<BidiEvent>);
 
 /// Forgets a command's entry if its caller stops waiting for the reply.
 struct Forget<'a> {
@@ -124,6 +129,7 @@ impl BidiClient {
             waiting: HashMap::new(),
         }));
         let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let taps: Arc<Mutex<Vec<Tap>>> = Arc::new(Mutex::new(Vec::new()));
         let (outgoing, mut queue) = mpsc::unbounded_channel::<Message>();
         let (close, closed) = watch::channel(false);
         let close = Arc::new(close);
@@ -148,6 +154,7 @@ impl BidiClient {
         let reader = {
             let pending = Arc::clone(&pending);
             let events = events.clone();
+            let taps = Arc::clone(&taps);
             tokio::spawn(async move {
                 while let Some(Ok(message)) = stream.next().await {
                     let text = match message {
@@ -158,8 +165,10 @@ impl BidiClient {
                     let Ok(value) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
-                    dispatch(value, &pending, &events);
+                    dispatch(value, &pending, &events, &taps);
                 }
+                // Ending the taps tells their readers the connection closed.
+                taps.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 lock(&pending).close();
                 close.send_replace(true);
             })
@@ -170,6 +179,7 @@ impl BidiClient {
             pending,
             outgoing,
             events,
+            taps,
             reader,
             closed,
         })
@@ -207,6 +217,21 @@ impl BidiClient {
     pub fn events(&self) -> broadcast::Receiver<BidiEvent> {
         self.events.subscribe()
     }
+
+    /// Every event sent after this call that `keep` accepts, on a queue of
+    /// its own that never drops any, however busy the connection. An event
+    /// is queued before the reply to any command the remote end answered
+    /// after sending it, so a command's reply is a barrier: everything sent
+    /// before it is already in the queue. The queue ends when the
+    /// connection closes.
+    pub fn events_where(&self, keep: fn(&BidiEvent) -> bool) -> mpsc::UnboundedReceiver<BidiEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.taps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((keep, tx));
+        rx
+    }
 }
 
 fn lock(pending: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
@@ -216,16 +241,25 @@ fn lock(pending: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
 
 /// Routes one message from the remote end: a reply to its waiting command,
 /// an event to the subscribers. Anything else is ignored.
-fn dispatch(message: Value, pending: &Mutex<Pending>, events: &broadcast::Sender<BidiEvent>) {
+fn dispatch(
+    message: Value,
+    pending: &Mutex<Pending>,
+    events: &broadcast::Sender<BidiEvent>,
+    taps: &Mutex<Vec<Tap>>,
+) {
     let kind = message["type"].as_str().unwrap_or_default();
     if kind == "event" {
         let Some(method) = message["method"].as_str() else {
             return;
         };
-        let _ = events.send(BidiEvent {
+        let event = BidiEvent {
             method: method.to_owned(),
             params: message["params"].clone(),
-        });
+        };
+        taps.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(keep, tx)| !keep(&event) || tx.send(event.clone()).is_ok());
+        let _ = events.send(event);
         return;
     }
     let Some(id) = message["id"].as_u64() else {

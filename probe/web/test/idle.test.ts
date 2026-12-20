@@ -306,3 +306,29 @@ test("scrolling is busy until it ends", async () => {
   await tick();
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });
+
+test("a fresh page reports busy with reason load at once, then idle after its load event", async () => {
+  // The daemon tells a new page's signals from the last page's by this
+  // mark, so it cannot wait for the first re-check: a quick page may have
+  // loaded by then.
+  const w = fakeWindow();
+  (w.win.document as Record<string, unknown>)["readyState"] = "loading";
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  assert.deepEqual(sent, [{ type: "busy", reasons: ["load"] }]);
+  w.fire("load");
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a page that has already loaded still sends its load mark, then idle", async () => {
+  // The daemon waits for the mark after every navigation, so a probe that
+  // starts late must not leave it waiting.
+  const w = fakeWindow();
+  (w.win.document as Record<string, unknown>)["readyState"] = "complete";
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  assert.deepEqual(sent, [{ type: "busy", reasons: ["load"] }]);
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});

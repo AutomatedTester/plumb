@@ -187,3 +187,42 @@ fn is_running(pid: u32) -> bool {
         })
         .unwrap_or(false)
 }
+
+#[tokio::test]
+async fn probe_messages_survive_a_flood_of_other_browser_events() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    // A recorder listens to console output on the same connection; a page
+    // that logs a lot must not crowd out the probe's messages.
+    within(browser.bidi().command(
+        "session.subscribe",
+        json!({"events": ["log.entryAdded"], "contexts": [browser.context()]}),
+    ))
+    .await
+    .unwrap();
+    within(browser.add_preload_script(
+        "(send) => send({type: 'log', level: 'info', text: 'before the flood'})",
+    ))
+    .await
+    .unwrap();
+    let url = serve("<script>for (let i = 0; i < 20000; i++) console.log(i)</script>").await;
+    within(browser.navigate(&url)).await.unwrap();
+    // BiDi keeps order on a connection: this reply comes after every
+    // console event the page's script raised.
+    within(browser.bidi().command(
+        "script.evaluate",
+        json!({"expression": "1", "target": {"context": browser.context()}, "awaitPromise": false}),
+    ))
+    .await
+    .unwrap();
+    let message = within(browser.next_probe_message()).await.unwrap();
+    assert_eq!(
+        message,
+        ProbeMessage::Log {
+            level: LogLevel::Info,
+            text: "before the flood".into()
+        }
+    );
+    within(browser.close()).await.unwrap();
+}
