@@ -133,6 +133,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_load_after_the_input_says_the_page_was_replaced() {
+        let p = page_saying(vec![
+            busy(&["load"]), // the last navigation's, before this input
+            ProbeMessage::Idle { version: 3 },
+            busy(&["input"]),
+            ProbeMessage::Idle { version: 3 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert!(!s.navigated);
+
+        let p = page_saying(vec![
+            busy(&["input"]),
+            busy(&["navigation"]),
+            busy(&["load"]),
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
+            .await
+            .unwrap();
+        assert!(s.navigated);
+    }
+
+    #[tokio::test]
     async fn an_idle_from_before_the_input_is_ignored() {
         let p = page_saying(vec![
             ProbeMessage::Idle { version: 3 },

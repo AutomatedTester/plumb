@@ -522,6 +522,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tap_that_loads_a_page_with_the_same_root_id_replies_with_the_new_root() {
+        // The web probe names every page's root n0 and numbers nodes from
+        // scratch, so ids say nothing across a navigation: the load does.
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let receipt = page(vec![node("b1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))]);
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| {
+            s.rerender(next_page);
+            s.navigates = true;
+        });
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+    }
+
+    #[tokio::test]
     async fn every_action_is_recorded_with_its_tree_diff() {
         let p = FakePage::new(page(vec![pay()]));
         let t = FakeTimeline::default();
