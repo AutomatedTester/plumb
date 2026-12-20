@@ -1,5 +1,6 @@
 {
   "name": "@plumb/e2e",
+  "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
   "description": "Plumb's own end-to-end tests of the live view (workstream W7)",

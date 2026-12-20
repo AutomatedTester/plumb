@@ -1,5 +1,6 @@
 {
   "name": "plumb-browser-wdio-check",
+  "license": "Apache-2.0",
   "private": true,
   "description": "An unchanged WebdriverIO BiDi script, pointed at Plumb's endpoint by crates/plumb-browser/tests/webdriverio.rs",
   "type": "module",
