@@ -41,7 +41,9 @@ type Sessions = Arc<Mutex<HashMap<String, Arc<Entry>>>>;
 pub struct Daemon {
     engine: Arc<dyn Engine>,
     sessions: Sessions,
-    /// Distinguishes this daemon's ids from an earlier daemon's.
+    /// Distinguishes this daemon's ids from an earlier daemon's, and from
+    /// another daemon's started in the same millisecond (several can share
+    /// one timeline store, as the e2e suite's do).
     epoch: String,
     counter: AtomicU64,
 }
@@ -54,7 +56,7 @@ impl Daemon {
         Daemon {
             engine: Arc::new(engine),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            epoch: format!("{millis:x}"),
+            epoch: format!("{millis:x}p{:x}", std::process::id()),
             counter: AtomicU64::new(0),
         }
     }
