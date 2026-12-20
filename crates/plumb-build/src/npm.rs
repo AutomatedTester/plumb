@@ -368,15 +368,24 @@ impl Reports {
         Ok(Reports { dir })
     }
 
-    /// The reporter module, as a file URL node accepts on any platform.
+    /// The reporter module, as a percent-encoded file URL node accepts on
+    /// any platform.
     fn reporter_url(&self) -> String {
         let path = self.dir.join("reporter.mjs");
         let path = path.to_string_lossy().replace('\\', "/");
-        if path.starts_with('/') {
-            format!("file://{path}")
+        let mut url = String::from(if path.starts_with('/') {
+            "file://"
         } else {
-            format!("file:///{path}")
+            "file:///"
+        });
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
+                url.push(char::from(b));
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
         }
+        url
     }
 
     /// Every non-empty report the script's runs wrote, oldest first.
@@ -739,6 +748,18 @@ mod tests {
         let items = Npm::new(t.path()).test(&["npm:@x/a".into()]).unwrap();
         let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["@x/a::first run", "@x/a::second run"]);
+    }
+
+    #[test]
+    fn the_reporter_url_escapes_what_a_url_would_misread() {
+        let reports = Reports {
+            dir: PathBuf::from("/tmp/p q%r#s"),
+        };
+        assert_eq!(
+            reports.reporter_url(),
+            "file:///tmp/p%20q%25r%23s/reporter.mjs"
+        );
+        std::mem::forget(reports);
     }
 
     #[test]
