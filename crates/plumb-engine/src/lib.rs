@@ -148,7 +148,7 @@ impl Wired {
     pub async fn first_divergences(&self, items: Vec<RunItem>, runs: &[String]) -> Vec<RunItem> {
         let (store, root, runs) = (self.store.clone(), self.root.clone(), runs.to_vec());
         let fallback = items.clone();
-        tokio::task::spawn_blocking(move || first_divergences(&store, &root, items, &runs))
+        tokio::task::spawn_blocking(move || first_divergences(&store, &root, items, &runs, None))
             .await
             .unwrap_or(fallback)
     }
@@ -196,24 +196,26 @@ impl Wired {
         let writer = self.store.create_run(run, self.run_options().await)?;
         let (store, root) = (self.store.clone(), self.root.clone());
         let report = tokio::task::spawn_blocking(move || {
+            let driver = driver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Under the driver's lock, so another test run's runs are not
+            // taken for this one's. Explaining is best effort: a store that
+            // cannot be read leaves the report as the tests gave it.
             let before: Option<HashSet<String>> = explain
                 .then(|| store.runs().ok())
                 .flatten()
                 .map(|runs| runs.into_iter().map(|r| r.id).collect());
-            let driver = driver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut report = work(&driver)?;
-            drop(driver);
-            if let Some(before) = before {
-                let made: Vec<String> = store
-                    .runs()?
-                    .into_iter()
-                    .map(|r| r.id)
+            if let (Some(before), Ok(all)) = (before, store.runs()) {
+                let made: Vec<String> = all
+                    .iter()
+                    .map(|r| r.id.clone())
                     .filter(|id| !before.contains(id))
                     .collect();
-                report.items = first_divergences(&store, &root, report.items, &made);
+                report.items = first_divergences(&store, &root, report.items, &made, Some(&all));
             }
+            drop(driver);
             Ok(report)
         })
         .await
@@ -385,13 +387,31 @@ fn known_run(store: &Store, run: &str) -> EngineResult<Run> {
 
 /// `timeline.diverge`, off the async threads: it reads whole timelines.
 fn diverge(store: &Store, root: &Path, params: &DivergeParams) -> EngineResult<DivergeResult> {
+    diverge_among(store, root, params, None)
+}
+
+/// [`diverge`], finding the baseline among `all` runs when given rather
+/// than reading the store's.
+fn diverge_among(
+    store: &Store,
+    root: &Path,
+    params: &DivergeParams,
+    all: Option<&[Run]>,
+) -> EngineResult<DivergeResult> {
     let run = known_run(store, &params.run)?;
     let baseline = match &params.baseline {
         Some(id) => known_run(store, id)?,
         None => {
-            let runs = store.runs()?;
+            let read;
+            let runs = match all {
+                Some(all) => all,
+                None => {
+                    read = store.runs()?;
+                    &read
+                }
+            };
             let git = plumb_diverge::baseline::Git::new(root);
-            let found = plumb_diverge::baseline::accepted(&run, &runs, &git)?;
+            let found = plumb_diverge::baseline::accepted(&run, runs, &git)?;
             found.cloned().ok_or_else(|| {
                 Error::new(
                     ErrorKind::NotFound,
@@ -435,13 +455,23 @@ fn no_baseline(run: &Run) -> String {
 }
 
 /// See [`Wired::first_divergences`]. A failing item's run is the last of
-/// `runs` that records its test, a failed one first.
+/// `runs` that records its test, a failed one first. `all` is every run in
+/// the store, when the caller has read them already.
 fn first_divergences(
     store: &Store,
     root: &Path,
     items: Vec<RunItem>,
     runs: &[String],
+    all: Option<&[Run]>,
 ) -> Vec<RunItem> {
+    let read;
+    let all = match all {
+        Some(all) => Some(all),
+        None => {
+            read = store.runs().ok();
+            read.as_deref()
+        }
+    };
     let infos: Vec<Run> = runs
         .iter()
         .filter_map(|id| store.run_info(id).ok())
@@ -468,7 +498,7 @@ fn first_divergences(
                 baseline: None,
                 max_bytes: None,
             };
-            let note = match diverge(store, root, &params) {
+            let note = match diverge_among(store, root, &params, all) {
                 Ok(result) => match result.first {
                     Some(first) => {
                         let mut note = format!(
@@ -496,6 +526,8 @@ fn first_divergences(
                 }
                 Err(e) => format!("cannot compare run {}: {}", run.id, e.message),
             };
+            // Reasons are one line each in plumb's report.
+            let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
             item.reason = Some(match item.reason.take() {
                 Some(reason) => format!("{reason}; {note}"),
                 None => note,
