@@ -15,4 +15,4 @@ env = ["PLUMB_BIN"]
 # server, and a real daemon that opens Chrome over BiDi.
 [build.targets."npm:@plumb/e2e"]
 deps = ["cargo:plumb"]
-env = ["PLUMB_BIN", "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS"]
+env = ["PLUMB_BIN", "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH"]

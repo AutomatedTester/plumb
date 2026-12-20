@@ -79,9 +79,15 @@ jobs:
       - name: Test (including the TS client against the Rust mock server)
         # The runner's own chromedriver matches its Chrome, so rung 1 needs no
         # download.
-        run: CHROMEDRIVER_PATH="$CHROMEWEBDRIVER/chromedriver" npm test
+        # The e2e suite also runs through a real daemon, which drives the
+        # runner's Chrome with its matching chromedriver.
+        run: |
+          export CHROMEDRIVER_PATH="$CHROMEWEBDRIVER/chromedriver"
+          export PLUMB_CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          npm test
         env:
           PLUMB_BIN: ${{ github.workspace }}/bin/plumb
+          PLUMB_CHROME_ARGS: --no-sandbox
 
   plumb:
     name: Plumb builds and tests Plumb (plumb ci)
