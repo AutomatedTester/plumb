@@ -226,3 +226,23 @@ async fn web_socket_url_in_first_match_still_makes_a_session() {
     assert_eq!(status, 200);
     within(endpoint.next_finished()).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_new_session_without_first_match_is_made() {
+    let Some((endpoint, _)) = endpoint().await else {
+        return;
+    };
+    let addr = endpoint.local_addr();
+    for caps in [
+        json!({}),
+        json!({"capabilities": {}}),
+        json!({"capabilities": {"alwaysMatch": {"webSocketUrl": true}}}),
+    ] {
+        let (status, body) = within(http(addr, "POST", "/session", Some(caps.clone()))).await;
+        assert_eq!(status, 200, "{caps}: {body}");
+        let id = body["value"]["sessionId"].as_str().unwrap();
+        let (status, _) = within(http(addr, "DELETE", &format!("/session/{id}"), None)).await;
+        assert_eq!(status, 200);
+        within(endpoint.next_finished()).await.unwrap();
+    }
+}
