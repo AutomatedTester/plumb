@@ -164,3 +164,74 @@ fn diffs_with_no_tree_before_them_compare_without_their_versions() {
     let result = result(&a, &z);
     assert_eq!(result.outcome, DivergeOutcome::Same, "{:?}", result.first);
 }
+
+// ------------------------------------------------------- from the review
+
+#[test]
+fn an_evidence_snapshot_in_one_run_leaves_its_tree_followed() {
+    let mut a = Log::new("r9", 0);
+    page(&mut a, 0).action("Save");
+    a.push(
+        Stream::Tree,
+        json!({"blob": common::hash('e'), "media_type": "application/json"}),
+    );
+    diff(&mut a, 1, json!([rename("n1", "Saving")]));
+    a.action("Close");
+    diff(&mut a, 2, json!([rename("n1", "Done")]));
+
+    let mut z = Log::new("r7", 0);
+    page(&mut z, 0).action("Save");
+    diff(&mut z, 1, json!([rename("n1", "Saving")]));
+    z.action("Close");
+    diff(&mut z, 2, json!([rename("n1", "Done!")]));
+
+    // The evidence is extra; after it, the trees still compare as trees.
+    let first = result(&a, &z).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Extra);
+    assert_eq!(first.event.as_ref().map(|e| e.seq), Some(2));
+    // Without the evidence, the last trees differ by the button's name.
+    let mut a = a;
+    a.events.remove(2);
+    let first = result(&a, &z).first.expect("a divergence");
+    assert!(
+        first.line.contains("tree.children[0].name"),
+        "{}",
+        first.line
+    );
+}
+
+#[test]
+fn tree_events_with_no_cause_do_not_merge_across_other_events() {
+    // A banner shows and goes again; only one run shows it.
+    let mut a = Log::new("r9", 0);
+    page(&mut a, 0);
+    diff(&mut a, 1, json!([rename("n1", "Error")]));
+    a.action("Retry");
+    diff(&mut a, 2, json!([rename("n1", "Save")]));
+    let mut z = Log::new("r7", 0);
+    page(&mut z, 0).action("Retry");
+    diff(&mut z, 1, json!([rename("n1", "Save")]));
+    for log in [&mut a, &mut z] {
+        for e in log.events.iter_mut().filter(|e| e.stream == Stream::Tree) {
+            e.cause = None;
+        }
+    }
+    let first = result(&a, &z).first.expect("a divergence");
+    assert_eq!(first.event.as_ref().map(|e| e.seq), Some(1));
+}
+
+#[test]
+fn a_root_op_followed_by_more_ops_starts_a_known_tree() {
+    let root = node("n0", "page", vec![node("n1", "Save", vec![])]);
+    let ops = |name: &str| json!([{"op": "root", "node": root}, rename("n1", name)]);
+    let mut a = Log::new("r9", 0);
+    diff(&mut a, 3, ops("Go"));
+    let mut z = Log::new("r7", 0);
+    diff(&mut z, 0, ops("Stop"));
+    let first = result(&a, &z).first.expect("a divergence");
+    assert!(
+        first.line.contains("tree.children[0].name"),
+        "{}",
+        first.line
+    );
+}
