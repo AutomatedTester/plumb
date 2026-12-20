@@ -338,8 +338,8 @@ impl Cargo {
         cmd.env("CARGO_TERM_COLOR", "never")
             .args(args)
             .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        crate::timing::output("cargo", &mut cmd)
             .map_err(|e| internal(format!("cannot run cargo: {e}")))
     }
 

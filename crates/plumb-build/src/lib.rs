@@ -17,6 +17,7 @@ pub mod files;
 pub mod graph;
 pub mod junit;
 pub mod npm;
+mod timing;
 
 use std::path::PathBuf;
 
