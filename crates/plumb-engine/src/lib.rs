@@ -43,7 +43,7 @@ use plumb_protocol::{
     tool::{ToolError, ToolResult},
     world::World,
 };
-use plumb_timeline::{Query, RunOptions, Store, TimelineWriter};
+use plumb_timeline::{Hash, Query, RunOptions, Store, TimelineWriter};
 use serde_json::json;
 
 /// How long a passing run that divergence no longer needs is kept, so a
@@ -68,17 +68,25 @@ pub struct Wired {
     root: PathBuf,
     /// `plumb.toml`'s `[world]` table, read once at startup.
     world: Option<World>,
+    /// The inputs the tests that open sessions run on, when the build
+    /// driver said (see [`Wired::with_dep_hash`]).
+    dep_hash: Option<Hash>,
 }
 
 impl Wired {
     /// An engine for the repository at `root`: adapters for whatever it
-    /// contains, timelines under `target/plumb/timelines`, and browsers as
-    /// `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` say.
+    /// contains, timelines under `target/plumb/timelines`, browsers as
+    /// `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` say, and
+    /// session runs on the inputs `PLUMB_DEP_HASH` names. The build driver
+    /// sets that for a test script, so a daemon the script starts records
+    /// which inputs its sessions' tests ran on.
     pub fn for_repo(root: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = root.into();
         let timelines = root.join("target").join("plumb").join("timelines");
+        let dep_hash = std::env::var("PLUMB_DEP_HASH").ok().map(Hash);
         let wired = Wired::new(Driver::for_repo(root), timelines)?
-            .with_browser(plumb_browser::chromium::LaunchOptions::from_env());
+            .with_browser(plumb_browser::chromium::LaunchOptions::from_env())
+            .with_dep_hash(dep_hash)?;
         wired.prune_now_and_then();
         Ok(wired)
     }
@@ -140,6 +148,7 @@ impl Wired {
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None, world.clone(), root),
             world,
+            dep_hash: None,
         })
     }
 
@@ -171,6 +180,22 @@ impl Wired {
             browsers: self.browsers.recording_tapes(),
             ..self
         }
+    }
+
+    /// Records `dep_hash` on every session's run: the hash of the inputs
+    /// the tests that open sessions run on, so two runs of a test on the
+    /// same inputs that end differently are nondeterministic. A hash that
+    /// is not `sha256:` and 64 hex digits is a tool error.
+    pub fn with_dep_hash(self, dep_hash: Option<Hash>) -> ToolResult<Wired> {
+        if let Some(hash) = &dep_hash {
+            hash.hex().map_err(|_| {
+                ToolError::Internal(format!(
+                    "PLUMB_DEP_HASH {:?} is not a dependency hash (sha256: and 64 hex digits)",
+                    hash.0
+                ))
+            })?;
+        }
+        Ok(Wired { dep_hash, ..self })
     }
 
     /// `plumb.toml`'s `[world]` table, if it has one.
@@ -329,6 +354,7 @@ impl Engine for Wired {
         let building = key.is_some() && !saved;
         let run = RunOptions {
             test: if building { None } else { session.test.clone() },
+            dep_hash: self.dep_hash.clone(),
             ..self.run_options().await
         };
         self.browsers.start(&self.store, session, run).await?;
