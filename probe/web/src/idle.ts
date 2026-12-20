@@ -32,6 +32,12 @@
 // Work re-armed from its own callback (a polling setTimeout, an animation
 // loop) counts as periodic, so it cannot keep the page busy forever. Timers
 // further out than TIMER_HORIZON_MS are background work too.
+//
+// Under a virtual clock (src/clock.ts) the clock probe owns timers,
+// animation frames and animations: the page is busy with "timer" only while
+// a timer due now waits or runs, or clock.advance runs what fell due.
+
+import { clockLink, probeGlobal, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[] }
@@ -94,8 +100,16 @@ export class IdleTracker {
 
   /** Reports an input at once, then re-checks. */
   input(): void {
-    this.#send({ type: "busy", reasons: [INPUT] });
-    this.#last = JSON.stringify([INPUT]);
+    this.mark(INPUT);
+  }
+
+  /**
+   * Reports a busy with this single reason at once, then re-checks: an
+   * input, or the virtual clock starting to run what fell due.
+   */
+  mark(reason: string): void {
+    this.#send({ type: "busy", reasons: [reason] });
+    this.#last = JSON.stringify([reason]);
     this.#schedule();
   }
 
@@ -324,7 +338,15 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
 export function installIdle(target: Window, tracker: IdleTracker): void {
   const win = target as unknown as IdleWindow;
   const isChild = win.top !== undefined && win.top !== target;
-  const raf = win.requestAnimationFrame.bind(win);
+  // Under a virtual clock the clock probe owns timers and frames: it
+  // reports "timer" while one is due now, and the rest wait for the clock.
+  // Its preload may run before or after this one (see ClockLink).
+  const clock = clockLink(target);
+  clock.changed = () => tracker.recheck();
+  clock.mark = (reason) => tracker.mark(reason);
+  tracker.addCheck(() => clock.reasons());
+  const virtual = clock.virtual;
+  const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
 
   // Every fresh probe marks its page, even one that has already loaded:
   // the daemon waits for the mark after each navigation. A frame's load is
@@ -381,22 +403,54 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     };
   }
 
-  const setTimeout = win.setTimeout.bind(win);
+  const setTimeout = clock.native?.setTimeout ?? win.setTimeout.bind(win);
   const clearTimeout = win.clearTimeout.bind(win);
   // Looks again after the next frame, untracked. Chrome runs no animation
   // frames in a hidden page, nor in a hidden cross-origin frame, so a frame
   // and a hidden page use a short timer instead.
   const later = (cb: () => void) =>
     isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
+  if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+
+  const getAnimations = win.document?.getAnimations;
+  if (getAnimations) {
+    tracker.addCheck(() => {
+      // The virtual clock pauses animations and moves them itself.
+      if (clock.virtual) return [];
+      const running = (win.document?.getAnimations?.() ?? []).some(
+        (a) =>
+          a.playState === "running" &&
+          Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1),
+      );
+      // Animations say nothing when they end: look again next frame.
+      if (running) later(() => tracker.recheck());
+      return running ? ["animation"] : [];
+    });
+  }
+  installInputs(win, tracker, isChild, later);
+}
+
+/**
+ * Real-clock timers and animation frames: one due within TIMER_HORIZON_MS,
+ * or a frame requested outside a frame, is pending until it runs.
+ */
+function trackTimers(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  setTimeout: (cb: () => void, ms?: number) => number,
+  clearTimeout: (id: number | undefined) => void,
+  raf: (cb: (t: number) => void) => number,
+): void {
   const timers = new Map<number, () => void>();
   let inTimer = false;
+  const nativeSetTimeout = setTimeout as (cb: unknown, ms?: number, ...args: unknown[]) => number;
   win.setTimeout = (cb: unknown, ms?: number, ...args: unknown[]) => {
     const delay = Number(ms ?? 0) || 0;
     if (typeof cb !== "function" || delay > TIMER_HORIZON_MS || inTimer) {
-      return setTimeout(cb, ms, ...args);
+      return nativeSetTimeout(cb, ms, ...args);
     }
     const end = tracker.begin(`timer ${delay}ms`);
-    const id = setTimeout(
+    const id = nativeSetTimeout(
       (...a: unknown[]) => {
         timers.delete(id);
         inTimer = true;
@@ -445,21 +499,18 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     frames.delete(id);
     cancelAnimationFrame(id);
   };
+}
 
-  const getAnimations = win.document?.getAnimations;
-  if (getAnimations) {
-    tracker.addCheck(() => {
-      const running = (win.document?.getAnimations?.() ?? []).some(
-        (a) =>
-          a.playState === "running" &&
-          Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1),
-      );
-      // Animations say nothing when they end: look again next frame.
-      if (running) later(() => tracker.recheck());
-      return running ? ["animation"] : [];
-    });
-  }
-
+/**
+ * Inputs, scrolling, frames and navigation: everything the idle probe
+ * watches that is not a timer.
+ */
+function installInputs(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  isChild: boolean,
+  later: (cb: () => void) => void,
+): void {
   const capture = { capture: true, passive: true };
   for (const type of COMMITTING_INPUTS) {
     win.addEventListener(type, () => tracker.input(), capture);
@@ -735,7 +786,9 @@ export function startIdle(
   send: (m: IdleMessage) => void,
   version: () => number,
 ): IdleTracker {
-  const raf = target.requestAnimationFrame.bind(target);
+  // The window's own frames and timers, even under a virtual clock.
+  const native = clockLink(target).native;
+  const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
   const channel = new MessageChannel();
   const queue: Array<() => void> = [];
   channel.port1.onmessage = () => queue.shift()?.();
@@ -750,7 +803,7 @@ export function startIdle(
   // looks after the next frame or a short timer, whichever comes first
   // (work started while rendering, such as an observer's, is seen when
   // the frame renders). The timer is the page's own, not a tracked one.
-  const setTimer = target.setTimeout.bind(target);
+  const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
   const afterFrame = (cb: () => void) => {
     if (target.document.hidden) return task(cb);
     if (!inFrame) return void raf(() => task(cb));
@@ -766,25 +819,13 @@ export function startIdle(
   const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
   installIdle(target, tracker);
   if (!inFrame) {
-    const g = globalThis as { __plumbProbe?: ProbeHandlers };
-    const probe = (g.__plumbProbe ??= {
-      handlers: {},
-      call(command: { type: string }) {
-        const handle = this.handlers[command.type];
-        if (!handle) throw new Error(`the probe has no handler for ${command.type}`);
-        return handle(command);
-      },
-    } as ProbeHandlers);
-    registerIdleHandlers(probe, tracker);
+    registerIdleHandlers(probeGlobal(target), tracker);
   }
   return tracker;
 }
 
 /** The part of `globalThis.__plumbProbe` the idle probe adds to. */
-export interface ProbeHandlers {
-  handlers: Record<string, (command: unknown) => unknown>;
-  call?(command: { type: string }): unknown;
-}
+export type ProbeHandlers = ProbeGlobal;
 
 /**
  * Adds the idle probe's commands to the shared probe object: `mark` marks
