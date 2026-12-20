@@ -48,6 +48,10 @@ runs them too; `plumb test --affected` and `--filter` leave them out. It
 records the run as a timeline under `target/plumb/timelines`.
 `plumb test --affected` skips tests whose dependency hash has not changed
 since they last passed, and `plumb query <run>` prints a run's events.
+
+CI runs `plumb ci` once on Chrome and once on Firefox, both on Linux. A
+smaller macOS job runs `plumb test --filter plumb-act` in real Chrome,
+because typing selects a field's text with Command+A on a Mac.
 `plumb view` serves the live view of those runs (including runs still going)
 at http://127.0.0.1:7778/; build it first with `npm run build -w liveview`.
 
