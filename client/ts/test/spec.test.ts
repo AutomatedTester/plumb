@@ -27,7 +27,7 @@ function validate(schema: string, def: string, value: unknown): boolean {
 }
 
 for (const schema of ["protocol", "timeline", "world"]) {
-  for (const file of readdirSync(join(spec, "examples", schema))) {
+  for (const file of readdirSync(join(spec, "examples", schema)).filter((f) => f.endsWith(".json"))) {
     test(`${schema}/${file} is valid`, () => {
       const def = file.split(".")[0]!;
       assert.ok(validate(schema, def, read(join(spec, "examples", schema, file))));

@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plumb.dev/spec/world.schema.json",
+  "title": "Plumb world",
+  "description": "What a test's world is made of: the [world] table of plumb.toml (fixtures, tapes, pass-through hosts, periodic polls, the clock, the random seed, device settings and snapshots, with per-test overrides) and the tape file format. See spec/world.md. Unstable draft.",
+  "$defs": {
+    "World": {
+      "description": "The [world] table of plumb.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2).",
+      "type": "object",
+      "properties": {
+        "network": {
+          "description": "gated (the default): every request must be answered by a fixture, a tape or a declared pass-through, and any other request is refused and fails the test by name. open: requests reach the network as in phase 1, and the run declares network nondeterminism.",
+          "enum": ["gated", "open"]
+        },
+        "fixtures": { "$ref": "#/$defs/Fixtures" },
+        "tapes": { "$ref": "#/$defs/TapesDecl" },
+        "pass_through": { "$ref": "#/$defs/PassThrough" },
+        "polls": { "$ref": "#/$defs/Polls" },
+        "clock": { "$ref": "#/$defs/ClockDecl" },
+        "seed": { "$ref": "#/$defs/Seed" },
+        "device": { "$ref": "#/$defs/Device" },
+        "snapshots": {
+          "description": "Named snapshots of browser state, by name.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/Name" },
+          "additionalProperties": { "$ref": "#/$defs/SnapshotDecl" }
+        },
+        "snapshot": { "$ref": "#/$defs/SnapshotName" },
+        "overrides": {
+          "description": "Per-test changes, applied in order on top of the table: a later override wins field by field, and fixtures merge by name.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorldOverride" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorldOverride": {
+      "description": "Changes for the tests whose names match the glob in tests. network and snapshots are set for the whole repository and cannot be overridden.",
+      "type": "object",
+      "required": ["tests"],
+      "properties": {
+        "tests": { "$ref": "#/$defs/TestGlob" },
+        "fixtures": { "$ref": "#/$defs/Fixtures" },
+        "tapes": { "$ref": "#/$defs/TapesDecl" },
+        "pass_through": { "$ref": "#/$defs/PassThrough" },
+        "polls": { "$ref": "#/$defs/Polls" },
+        "clock": { "$ref": "#/$defs/ClockDecl" },
+        "seed": { "$ref": "#/$defs/Seed" },
+        "device": { "$ref": "#/$defs/Device" },
+        "snapshot": { "$ref": "#/$defs/SnapshotName" }
+      },
+      "additionalProperties": false
+    },
+    "Name": {
+      "description": "The name of a fixture or snapshot, as timeline events and reports show it.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "TestGlob": {
+      "description": "A glob over test names as RunItem.name gives them, such as npm:@plumb/e2e::live view/*. * matches any run of characters.",
+      "type": "string",
+      "minLength": 1
+    },
+    "UrlGlob": {
+      "description": "A whole URL, scheme to query, where * matches any run of characters, including / and ?. No other character is special.",
+      "type": "string",
+      "minLength": 1
+    },
+    "HostPattern": {
+      "description": "A host and optional port: example.com, *.example.com (any subdomain, not example.com itself), localhost:7778, 127.0.0.1:* (any port) or [::1]:8080. No port means the scheme's default port.",
+      "type": "string",
+      "pattern": "^(\\*\\.)?([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*|\\[[0-9A-Fa-f:.]+\\])(:([0-9]{1,5}|\\*))?$"
+    },
+    "RequestMatch": {
+      "description": "Which requests a fixture answers or a poll covers. method, when given, is compared without regard to case; with no method, any method matches.",
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "method": { "type": "string", "minLength": 1 },
+        "url": { "$ref": "#/$defs/UrlGlob" }
+      },
+      "additionalProperties": false
+    },
+    "Fixtures": {
+      "description": "Fixtures by name. When more than one matches a request, the one whose url glob has the most characters that are not * wins; a tie is a tool error.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/Name" },
+      "additionalProperties": { "$ref": "#/$defs/Fixture" }
+    },
+    "Fixture": {
+      "description": "A canned answer to the requests that match.",
+      "type": "object",
+      "required": ["match", "response"],
+      "properties": {
+        "match": { "$ref": "#/$defs/RequestMatch" },
+        "response": { "$ref": "#/$defs/FixtureResponse" }
+      },
+      "additionalProperties": false
+    },
+    "FixtureResponse": {
+      "description": "At most one of body (text), json (any JSON value, sent as application/json unless headers say otherwise) and file (a path relative to the directory of plumb.toml, which the build graph hashes as an input). None means an empty body.",
+      "type": "object",
+      "properties": {
+        "status": { "$ref": "#/$defs/Status", "description": "Defaults to 200." },
+        "headers": { "$ref": "#/$defs/Headers" },
+        "body": { "type": "string" },
+        "json": {},
+        "file": { "type": "string", "minLength": 1 }
+      },
+      "not": {
+        "anyOf": [
+          { "required": ["body", "json"] },
+          { "required": ["body", "file"] },
+          { "required": ["json", "file"] }
+        ]
+      },
+      "additionalProperties": false
+    },
+    "Status": { "type": "integer", "minimum": 100, "maximum": 599 },
+    "Headers": {
+      "description": "Header names in lower case, each with one value.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+      "additionalProperties": { "type": "string" }
+    },
+    "TapesDecl": {
+      "description": "Where a package keeps its tapes. A test's tape is <package>/<dir>/<suite>/<test>.json, where <package> is the directory of the package that owns the test. dir defaults to tapes.",
+      "type": "object",
+      "properties": {
+        "dir": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "PassThrough": {
+      "description": "Hosts whose requests go to the real network, unrecorded and unanswered by tapes. Each is a declared source of nondeterminism.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/HostPattern" }
+    },
+    "Polls": {
+      "description": "Requests that are periodic work: settling never waits for them, and divergence does not count them.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/RequestMatch" }
+    },
+    "ClockDecl": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "virtual (the default): time moves only on clock.advance. real: time is wall time, and the run declares clock nondeterminism.",
+          "enum": ["virtual", "real"]
+        },
+        "start": {
+          "description": "The wall time the virtual clock starts at, as an RFC 3339 string (in TOML, a quoted string, not a TOML datetime). Defaults to 2000-01-01T00:00:00Z.",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Seed": {
+      "description": "The seed for Math.random and crypto.getRandomValues. Defaults to 0. Every run records the seed it used.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "Device": {
+      "description": "Device settings, applied through BiDi emulation. A missing field keeps the browser's own setting, and the run declares it as nondeterminism.",
+      "type": "object",
+      "properties": {
+        "locale": { "description": "A BCP 47 language tag, such as en-GB.", "type": "string", "minLength": 1 },
+        "timezone": { "description": "An IANA time zone, such as Europe/London, or UTC.", "type": "string", "minLength": 1 },
+        "viewport": { "$ref": "#/$defs/Viewport" }
+      },
+      "additionalProperties": false
+    },
+    "Viewport": {
+      "description": "CSS pixels. device_pixel_ratio keeps the browser's when absent.",
+      "type": "object",
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "device_pixel_ratio": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "SnapshotName": {
+      "description": "The snapshot each test starts from: a key of snapshots. With none, a test starts from an empty user context.",
+      "$ref": "#/$defs/Name"
+    },
+    "SnapshotDecl": {
+      "description": "How to build a snapshot. setup names the function that builds it: a module path relative to the directory of plumb.toml, then optionally # and an export name (the default export when absent). The build graph hashes the module and what it imports as the snapshot's inputs.",
+      "type": "object",
+      "required": ["setup"],
+      "properties": {
+        "setup": { "type": "string", "pattern": "^[^#]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" }
+      },
+      "additionalProperties": false
+    },
+    "Tape": {
+      "description": "One test's recorded traffic, in <package>/tapes/<suite>/<test>.json. In replay, each request is answered by the first unused entry with the same method and URL.",
+      "type": "object",
+      "required": ["version", "test", "recorded_at", "entries"],
+      "properties": {
+        "version": { "const": 1 },
+        "test": { "description": "The test's name, as RunItem.name gives it.", "type": "string" },
+        "recorded_at": { "type": "string", "format": "date-time" },
+        "entries": { "type": "array", "items": { "$ref": "#/$defs/TapeEntry" } }
+      },
+      "additionalProperties": false
+    },
+    "TapeEntry": {
+      "type": "object",
+      "required": ["request", "response"],
+      "properties": {
+        "request": {
+          "type": "object",
+          "required": ["method", "url"],
+          "properties": {
+            "method": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "minLength": 1 },
+            "headers": { "$ref": "#/$defs/Headers" },
+            "body": { "type": "string" },
+            "encoding": { "$ref": "#/$defs/BodyEncoding" }
+          },
+          "additionalProperties": false
+        },
+        "response": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": { "$ref": "#/$defs/Status" },
+            "headers": { "$ref": "#/$defs/Headers" },
+            "body": { "type": "string" },
+            "encoding": { "$ref": "#/$defs/BodyEncoding" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "BodyEncoding": {
+      "description": "How body is written: utf8 text (the default) or base64 bytes.",
+      "enum": ["utf8", "base64"]
+    }
+  }
+}
