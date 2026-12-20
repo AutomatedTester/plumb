@@ -141,7 +141,7 @@ session storage and IndexedDB through a script run in the test's own tab
 at that origin, on a page Plumb answers itself so no app code runs.
 Session storage belongs to a tab, so writing it in the test's tab makes it
 the app's. `snapshot.restore` answers `not_found` (next: `snapshot.save`)
-for an id nothing has saved. Phase 2 snapshots browser state only; server state comes from
+for an id nothing has saved. Snapshots hold browser state only; server state comes from
 tapes.
 
 ## Changing it
