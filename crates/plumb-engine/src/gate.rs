@@ -15,10 +15,10 @@ use plumb_build::npm::Npm;
 use plumb_protocol::{
     timeline::NetworkPhase,
     tool::{ToolError, ToolResult},
-    world::{Tape, World},
+    world::{RequestMatch, Tape, World},
 };
 use plumb_world::{
-    gate::Mode,
+    gate::{fits, Mode},
     network::{Interceptor, Options, Verdict, Verdicts},
     tape,
 };
@@ -38,12 +38,19 @@ pub(crate) struct SessionGate {
     mode: Mode,
     tape: Option<TapeFile>,
     recorded_at: String,
+    /// The world's declared polls.
+    polls: Vec<RequestMatch>,
+    /// The session's test, when it named one.
+    test: Option<String>,
 }
 
 /// What a session's gate left when it stopped.
 pub(crate) struct Finished {
     /// Plumb's failures: each makes the run a tool error.
     pub tool_errors: Vec<String>,
+    /// Every request the gate refused, named `METHOD url`: each fails the
+    /// test.
+    pub refused: Vec<String>,
 }
 
 impl SessionGate {
@@ -84,12 +91,17 @@ impl SessionGate {
             mode,
             tape,
             recorded_at: started_at.to_owned(),
+            polls: world.polls.clone().unwrap_or_default(),
+            test: test.map(str::to_owned),
         })
     }
 
-    /// The gate's decisions, for annotating the run's network events.
-    pub(crate) fn verdicts(&self) -> Verdicts {
-        self.interceptor.verdicts()
+    /// What annotates the run's network events with the gate's decisions.
+    pub(crate) fn annotator(&self) -> Annotator {
+        Annotator {
+            verdicts: self.interceptor.verdicts(),
+            polls: self.polls.clone(),
+        }
     }
 
     /// The requests refused so far, each named `METHOD url`.
@@ -104,6 +116,12 @@ impl SessionGate {
     /// Stops gating, and in record mode writes the test's tape.
     pub(crate) async fn finish(self) -> Finished {
         let report = self.interceptor.stop().await;
+        let refused = report
+            .handled
+            .iter()
+            .filter(|h| h.verdict == Verdict::Refused)
+            .map(|h| format!("{} {}", h.method, h.url))
+            .collect();
         let mut tool_errors = report.tool_errors;
         if self.mode == Mode::Record {
             for (method, url) in &report.incomplete {
@@ -123,28 +141,38 @@ impl SessionGate {
                         tool_errors.push(e.to_string());
                     }
                 }
-                None => tool_errors.push(
-                    "record mode needs the session's test (session.new's test) to know \
-                     where its tape goes"
+                None => tool_errors.push(match &self.test {
+                    Some(test) => format!(
+                        "record mode puts a test's tape in its npm package, but the test \
+                         {test:?} names none: name it `<package>::<title>`"
+                    ),
+                    None => "record mode needs the session's test (session.new's test) to \
+                             know where its tape goes"
                         .to_owned(),
-                ),
+                }),
             }
         }
-        Finished { tool_errors }
+        Finished {
+            tool_errors,
+            refused,
+        }
     }
 }
 
 /// The tape of `test`, a `<package>::<title>` name; `None` when the name
-/// names no package. When replaying, a package that is not here has no
-/// tapes, so its test's requests go unanswered; when recording, the tape
-/// has nowhere to go, which is Plumb's failure.
+/// names no package. When replaying in a repository with no npm package
+/// of that name, the test has no tape, so its requests go unanswered;
+/// when recording, the tape has nowhere to go, which is Plumb's failure.
 fn tape_file(root: &Path, world: &World, test: &str, mode: Mode) -> ToolResult<Option<TapeFile>> {
     let Some((package, _)) = test.split_once("::") else {
         return Ok(None);
     };
-    let found = match Npm::new(root).package_dir(package) {
-        Err(_) | Ok(None) if mode == Mode::Replay => return Ok(None),
-        found => found?,
+    if mode == Mode::Replay && !root.join("package.json").exists() {
+        return Ok(None);
+    }
+    let found = match Npm::new(root).package_dir(package)? {
+        None if mode == Mode::Replay => return Ok(None),
+        found => found,
     };
     let Some(dir) = found else {
         return Err(ToolError::Internal(format!(
@@ -166,35 +194,48 @@ fn tape_file(root: &Path, world: &World, test: &str, mode: Mode) -> ToolResult<O
     }))
 }
 
-/// Adds the gate's decision to a network event's body. A response says
-/// what answered it; a refused request's fetch error becomes its one
-/// `refused` step (`spec/world.md`).
-pub(crate) fn annotate(verdicts: &Verdicts, body: &mut Value) {
-    let Some(request) = body["request"].as_str().map(str::to_owned) else {
-        return;
-    };
-    let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
-    let Some(handled) = verdicts.of(&request, redirect_count) else {
-        return;
-    };
-    let Ok(phase) = serde_json::from_value::<NetworkPhase>(body["phase"].clone()) else {
-        return;
-    };
-    if handled.periodic {
-        body["periodic"] = json!(true);
-    }
-    match (phase, &handled.verdict) {
-        (NetworkPhase::Response, Verdict::Answered(Some(by))) => {
-            if let Ok(by) = serde_json::to_value(by) {
-                body["answered_by"] = by;
+/// Adds the gate's decisions to the run's network events.
+pub(crate) struct Annotator {
+    verdicts: Verdicts,
+    polls: Vec<RequestMatch>,
+}
+
+impl Annotator {
+    /// Adds the gate's decision to a network event's body. Every step of
+    /// a request that fits a declared poll is periodic; that is known from
+    /// its method and URL, since the gate may not have decided yet when the
+    /// request's own step is written. A response says what answered it; a refused request's fetch
+    /// error becomes its one `refused` step (`spec/world.md`). The gate
+    /// decides before it tells the browser, so both are known by then.
+    pub(crate) fn annotate(&self, body: &mut Value) {
+        let Ok(phase) = serde_json::from_value::<NetworkPhase>(body["phase"].clone()) else {
+            return;
+        };
+        if let (Some(method), Some(url)) = (body["method"].as_str(), body["url"].as_str()) {
+            if self.polls.iter().any(|m| fits(m, method, url)) {
+                body["periodic"] = json!(true);
             }
         }
-        (NetworkPhase::Error, Verdict::Refused) => {
-            body["phase"] = json!(NetworkPhase::Refused);
-            if let Some(map) = body.as_object_mut() {
-                map.remove("error");
+        let Some(request) = body["request"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
+        let Some(handled) = self.verdicts.of(&request, redirect_count) else {
+            return;
+        };
+        match (phase, &handled.verdict) {
+            (NetworkPhase::Response, Verdict::Answered(Some(by))) => {
+                if let Ok(by) = serde_json::to_value(by) {
+                    body["answered_by"] = by;
+                }
             }
+            (NetworkPhase::Error, Verdict::Refused) => {
+                body["phase"] = json!(NetworkPhase::Refused);
+                if let Some(map) = body.as_object_mut() {
+                    map.remove("error");
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }

@@ -101,8 +101,8 @@ struct Tracked {
     inner: Arc<dyn TimelineWriter>,
     last_action: Mutex<Option<u64>>,
     /// The gate's decisions, once the session's network is gated: network
-    /// events are written with them (see [`gate::annotate`]).
-    verdicts: std::sync::OnceLock<plumb_world::network::Verdicts>,
+    /// events are written with them (see [`gate::Annotator`]).
+    annotator: std::sync::OnceLock<gate::Annotator>,
 }
 
 impl TimelineWriter for Tracked {
@@ -112,8 +112,8 @@ impl TimelineWriter for Tracked {
     fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
         let mut body = body;
         if stream == Stream::Network {
-            if let Some(verdicts) = self.verdicts.get() {
-                gate::annotate(verdicts, &mut body);
+            if let Some(annotator) = self.annotator.get() {
+                annotator.annotate(&mut body);
             }
         }
         let seq = self.inner.append(stream, cause, body)?;
@@ -319,7 +319,7 @@ impl Browsers {
         let writer = Arc::new(Tracked {
             inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
-            verdicts: std::sync::OnceLock::new(),
+            annotator: std::sync::OnceLock::new(),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
@@ -336,7 +336,7 @@ impl Browsers {
                         &started_at,
                     )
                     .await?;
-                    let _ = writer.verdicts.set(gate.verdicts());
+                    let _ = writer.annotator.set(gate.annotator());
                     Some(gate)
                 }
                 None => None,
@@ -410,11 +410,12 @@ impl Browsers {
         // The gate first: it answers what it still holds, and the recorder
         // then writes those answers. A refused request fails the test,
         // whether or not a check saw it.
-        if let Some(gate) = live.gate.lock().await.take() {
-            if !gate.refused().is_empty() {
+        let gate = live.gate.lock().await.take();
+        if let Some(gate) = gate {
+            let finished = gate.finish().await;
+            if !finished.refused.is_empty() {
                 live.worst.fetch_max(FAIL, Ordering::SeqCst);
             }
-            let finished = gate.finish().await;
             for e in &finished.tool_errors {
                 let _ = live
                     .writer
@@ -669,7 +670,7 @@ impl Live {
         let new = refused.get(told..).unwrap_or_default();
         if !new.is_empty() {
             let names = new.join(", ");
-            assert.detail = if assert.outcome == Outcome::Fail {
+            assert.detail = if assert.outcome != Outcome::Pass {
                 format!("{}; and nothing in [world] answers {names}", assert.detail)
             } else {
                 format!("nothing in [world] answers {names}")
