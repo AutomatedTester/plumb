@@ -125,6 +125,19 @@ jobs:
           node-version: 22
       - name: "Stage 0: build plumb with cargo"
         run: cargo build --release -p plumb
+      - name: "Diagnostic: idle_probe five times with full output"
+        if: always()
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "::group::run $i"
+            cargo test --release -p plumb-act --test idle_probe -- --test-threads=1 2>&1 | tail -60 || true
+            echo "::endgroup::"
+          done
+        env:
+          PLUMB_BROWSER: chrome
+          PLUMB_REQUIRE_BROWSER: "1"
+          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
       - name: "Stage 1: plumb tests plumb-act in real Chrome"
         run: |
           rm -rf target/plumb
