@@ -179,6 +179,128 @@ async fn a_failed_check_makes_the_session_run_fail() {
     assert_eq!(c.run(run).outcome, RunOutcome::Fail);
 }
 
+/// The run's events, as JSON.
+async fn events(c: &Client, run: &str) -> Vec<Value> {
+    c.ok(Method::TimelineQuery, json!({"run": run})).await["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Checks `seq` is a frame event holding a PNG, and returns it.
+fn png_frame(events: &[Value], seq: u64) -> &Value {
+    let frame = events
+        .iter()
+        .find(|e| e["seq"] == seq)
+        .unwrap_or_else(|| panic!("no event {seq}"));
+    assert_eq!(frame["stream"], "frame", "{frame}");
+    assert_eq!(frame["body"]["media_type"], "image/png", "{frame}");
+    assert!(
+        frame["body"]["blob"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"),
+        "{frame}"
+    );
+    frame
+}
+
+#[tokio::test]
+async fn a_failed_check_names_the_frame_and_tree_it_failed_on() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let seen = c
+        .ok(
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "button", "name": "Add"}, "expect": {"enabled": false}}),
+        )
+        .await;
+    assert_eq!(seen["outcome"], "fail", "{seen}");
+    let named: Vec<u64> = seen["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events in {seen}"))
+        .iter()
+        .map(|e| e.as_u64().unwrap())
+        .collect();
+    let all = events(&c, run).await;
+    let streams: Vec<&str> = named
+        .iter()
+        .map(|seq| {
+            all.iter().find(|e| e["seq"] == *seq).unwrap()["stream"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(streams, ["frame", "tree"], "{seen}");
+    png_frame(&all, named[0]);
+    let tree = all.iter().find(|e| e["seq"] == named[1]).unwrap();
+    assert!(
+        tree["body"].to_string().contains(r#""name":"Add""#),
+        "{tree}"
+    );
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn a_failed_action_leaves_its_frame_and_tree_as_the_runs_last_events() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    let err = c
+        .call(
+            Method::ActPerform,
+            json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Remove"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    let all = events(&c, run).await;
+    let last: Vec<&str> = all[all.len() - 2..]
+        .iter()
+        .map(|e| e["stream"].as_str().unwrap())
+        .collect();
+    assert_eq!(last, ["frame", "tree"], "{all:?}");
+    png_frame(&all, all[all.len() - 2]["seq"].as_u64().unwrap());
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn every_settled_action_leaves_a_frame_caused_by_it() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+        .await;
+    c.ok(
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Add"}}),
+    )
+    .await;
+    let all = events(&c, run).await;
+    let action = all.iter().rfind(|e| e["stream"] == "action").unwrap();
+    let frame = all.last().unwrap();
+    png_frame(&all, frame["seq"].as_u64().unwrap());
+    assert_eq!(frame["cause"], action["seq"].to_string(), "{frame}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
 #[tokio::test]
 async fn without_a_browser_a_session_is_a_tool_error_that_says_what_is_missing() {
     let c = Client::new(None);
