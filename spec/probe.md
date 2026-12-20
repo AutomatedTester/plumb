@@ -101,7 +101,8 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   timer's `timer` busy cannot be taken for the clock's move. Only the
   top-level document sends it: a frame's advance reports only what it
   then has pending, which reaches the daemon as a `frame …` reason. The
-  daemon advances every document before it settles.
+  daemon advances every frame before the top-level document, and settles
+  after that.
 
 ## The clock probe
 
@@ -131,7 +132,10 @@ the animations the page drives, `Math.random` and
   while a callback is waiting. A `to_ms` before the clock's position is a
   tool error. `clock.now` reads the clock and runs nothing. Every document
   of the page has its own probe; the daemon advances each one to the same
-  `to_ms`, the top-level document first, then frames in document order.
+  `to_ms`: the frames first, in document order, then the top-level
+  document last. So what a frame's advance leaves pending has been
+  reported to the top-level document before its advance sends the
+  `clock` mark, and the idle after the mark covers the frames too.
 - **Replies.** Both reply `ProbeClockState`: the clock's position, the
   number of timers and frames this command ran, the number still pending,
   and when the earliest is due (`null` when none is).
