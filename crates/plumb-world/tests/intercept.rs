@@ -440,8 +440,8 @@ async fn a_tape_replays_the_app_on_any_origin() {
         recorded_at: "2026-12-20T15:00:00Z".into(),
         entries: report.recorded,
     };
-    // Nothing listens on port 9: only the tape can answer.
-    let elsewhere = "http://127.0.0.1:9";
+    // A host nothing serves: only the tape can answer.
+    let elsewhere = "http://replayed.test:8123";
     let gate = within(Interceptor::start(
         browser.clone(),
         options(World::default(), Mode::Replay, Some(tape)),
@@ -463,6 +463,8 @@ async fn a_tape_replays_the_app_on_any_origin() {
         report
             .handled
             .iter()
+            // Firefox also asks for the favicon itself.
+            .filter(|h| h.verdict != Verdict::BrowserFavicon)
             .all(|h| matches!(h.verdict, Verdict::Answered(Some(AnsweredBy::Tape { .. })))),
         "{:?}",
         report.handled

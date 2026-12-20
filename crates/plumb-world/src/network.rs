@@ -45,7 +45,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::gate::{Decision, Gate, Mode};
+use crate::{
+    gate::{Decision, Gate, Mode},
+    tape,
+};
 
 /// Response headers a tape leaves out: record mode tapes the decoded body,
 /// so the wire's encoding and length no longer describe it, and the rest
@@ -152,6 +155,9 @@ pub struct Report {
 #[derive(Debug, Default)]
 struct State {
     handled: Vec<Handled>,
+    /// The app's origin, from the session's first `app.open`: tapes write
+    /// it as `{app}`.
+    app_origin: Option<String>,
     /// Record mode: one slot per request sent, filled when it completes.
     slots: Vec<Option<TapeEntry>>,
     waiting: HashMap<(String, u64), (usize, TapeRequest)>,
@@ -276,6 +282,17 @@ impl Interceptor {
         me.stop = Some(stop);
         me.task = Some(tokio::spawn(task.run(events, stopped)));
         Ok(me)
+    }
+
+    /// Sets the app's origin from `url`, the URL the session first opens
+    /// the app at; later calls change nothing (spec/world.md, "Tapes").
+    /// Call it before navigating there. A URL with no network origin, such
+    /// as `about:blank`, sets nothing.
+    pub fn set_app_origin(&self, url: &str) {
+        let mut state = lock(&self.state);
+        if state.app_origin.is_none() {
+            state.app_origin = tape::app_origin(url);
+        }
     }
 
     /// The requests refused so far, by method and URL: each fails the test.
@@ -717,6 +734,10 @@ impl Task {
         let url = request["url"].as_str().unwrap_or_default().to_owned();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let periodic = self.gate.is_poll(&method, &url);
+        let app = lock(&self.state).app_origin.clone();
+        if let (Some(app), None) = (&app, self.gate.app_origin()) {
+            self.gate.set_app_origin(app);
+        }
         let decision = self.gate.decide(&method, &url);
         let favicon = is_browser_favicon(params)
             && matches!(decision, Ok(Decision::Refused | Decision::Record));
@@ -772,7 +793,7 @@ impl Task {
                         slot,
                         TapeRequest {
                             method: method.clone(),
-                            url: url.clone(),
+                            url: tape::to_taped(&url, app.as_deref()),
                             headers,
                             body: None,
                             encoding: None,
@@ -964,6 +985,7 @@ impl Task {
             return None;
         }
         let mut state = lock(&self.state);
+        let taped_url = tape::to_taped(&url, state.app_origin.as_deref());
         // A copy, so asking uses up no tape entry.
         match self.gate.clone().decide(&method, &url) {
             // The gate would have sent it to the network as well.
@@ -975,7 +997,7 @@ impl Task {
                     slot,
                     TapeRequest {
                         method,
-                        url,
+                        url: taped_url,
                         headers: recorded_request_headers(&request["headers"]),
                         body: None,
                         encoding: None,

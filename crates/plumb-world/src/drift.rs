@@ -314,7 +314,8 @@ pub struct Drifted {
 
 /// Compares each live response with its tape entry, in order. `live` gives
 /// the response for entry `i`, or an error saying why the request failed,
-/// which counts as drift.
+/// which counts as drift. The app's own entries (`{app}`) are the code
+/// under test, not a source that drifts, and are skipped.
 pub fn check(
     tape: &Tape,
     mut live: impl FnMut(usize) -> Result<TapeResponse, String>,
@@ -322,6 +323,7 @@ pub fn check(
     tape.entries
         .iter()
         .enumerate()
+        .filter(|(_, entry)| !crate::tape::is_app_url(&entry.request.url))
         .filter_map(|(i, entry)| {
             let changes = match live(i) {
                 Ok(response) => compare(&entry.response, &response),
@@ -345,7 +347,11 @@ pub async fn replay<B: HasBidi>(
     tape: &Tape,
 ) -> ToolResult<Vec<Drifted>> {
     let mut live = Vec::with_capacity(tape.entries.len());
-    for entry in &tape.entries {
+    for entry in tape
+        .entries
+        .iter()
+        .filter(|e| !crate::tape::is_app_url(&e.request.url))
+    {
         live.push(replay_one(owner.clone(), context, &entry.request).await?);
     }
     let mut live = live.into_iter();
@@ -360,7 +366,7 @@ const REPLAY_PAGE: &str = "/__plumb_replay__";
 /// The origin of an absolute URL as the browser writes it: lower-case
 /// scheme and host, no user info, and no port when it is the scheme's
 /// default.
-fn origin(url: &str) -> Option<String> {
+pub(crate) fn origin(url: &str) -> Option<String> {
     let (scheme, _) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let (host, port) = crate::host::host_and_port(url)?;

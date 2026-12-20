@@ -50,6 +50,42 @@ pub fn file_name(test: &str) -> String {
         .collect()
 }
 
+/// How a tape writes the app's origin (spec/world.md, "Tapes").
+pub const APP: &str = "{app}";
+
+/// The origin of the URL an app is opened at, as the browser writes it:
+/// `None` for a URL with no network origin, such as `about:blank`.
+pub fn app_origin(url: &str) -> Option<String> {
+    if !(url.contains("://")) {
+        return None;
+    }
+    crate::drift::origin(url)
+}
+
+/// `url` as a tape writes it: the app's origin becomes [`APP`].
+pub fn to_taped(url: &str, app: Option<&str>) -> String {
+    match app.and_then(|app| url.strip_prefix(app)) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '?', '#']) => {
+            format!("{APP}{rest}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// A taped URL as the current session sends it: [`APP`] becomes the
+/// app's origin, once the app is open.
+pub fn from_taped(url: &str, app: Option<&str>) -> String {
+    match (url.strip_prefix(APP), app) {
+        (Some(rest), Some(app)) => format!("{app}{rest}"),
+        _ => url.to_owned(),
+    }
+}
+
+/// Whether a taped URL is the app's own.
+pub fn is_app_url(url: &str) -> bool {
+    url.starts_with(APP)
+}
+
 /// Checks that no two tests of a suite record to the same tape. `tests`
 /// are the suite's test names; the error names the first clash.
 pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), WorldError> {
