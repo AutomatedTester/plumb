@@ -40,9 +40,12 @@ async function openRun(id: string, seq?: number): Promise<void> {
     let next = loaded(state, run, events, divergence);
     if (seq !== undefined) next = update(next, { type: "event", seq });
     show(next);
-    remember(id);
+    // Only a run the view could show is worth reopening.
+    if (state.current?.run.id === id) remember(id);
+    else forget(id);
   } catch (e) {
     if (load !== loads) return;
+    forget(id);
     show({ ...state, error: `Could not load run ${id}: ${(e as Error).message}` });
   }
 }
@@ -62,6 +65,15 @@ function remember(id: string): void {
     localStorage.setItem(REMEMBERED_RUN, id);
   } catch {
     // Not remembered; nothing else changes.
+  }
+}
+
+/** Stops reopening `id`, a run that could not be loaded or shown. */
+function forget(id: string): void {
+  try {
+    if (localStorage.getItem(REMEMBERED_RUN) === id) localStorage.removeItem(REMEMBERED_RUN);
+  } catch {
+    // Nothing was remembered.
   }
 }
 
