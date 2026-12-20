@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, ItemOutcome, Outcome, RunItem, RunResult, Selection, TestRunParams,
+        BuildRunParams, ItemOutcome, Outcome, RunItem, RunResult, Selection, SnapshotKey,
+        TestRunParams,
     },
     tool::{ToolError, ToolResult},
+    world::{ClockDecl, Device, World},
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +98,19 @@ impl Driver {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The key of snapshot `name` for a test with this device, clock and
+    /// seed: the setup hash is the hash of the snapshot's node.
+    pub fn snapshot_key(
+        &self,
+        name: &str,
+        device: Option<&Device>,
+        clock: Option<&ClockDecl>,
+        seed: Option<u32>,
+    ) -> ToolResult<SnapshotKey> {
+        let _ = (name, device, clock, seed);
+        todo!()
     }
 
     /// The names of the adapters in use.
@@ -429,6 +444,8 @@ impl<'a> Watcher<'a> {
 struct Config {
     #[serde(default)]
     build: BuildConfig,
+    #[serde(default)]
+    world: Option<World>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -447,6 +464,9 @@ struct TargetConfig {
     deps: Vec<String>,
     #[serde(default)]
     env: Vec<String>,
+    /// The target's tests run in the `[world]`.
+    #[serde(default)]
+    world: bool,
 }
 
 impl Config {
@@ -1119,6 +1139,137 @@ mod tests {
             repo.fake.calls(),
             ["test fake:lib", "test fake:app", "test fake:tool"]
         );
+    }
+
+    /// A repo whose `fake:app` and `fake:tool` run in the world: both
+    /// start from snapshot `base` (whose setup imports a helper), and
+    /// `fake:tool`'s tests from `mobile`.
+    fn world_repo() -> Repo {
+        let repo = Repo::new();
+        let root = repo.dir.path();
+        fs::create_dir_all(root.join("snap")).unwrap();
+        fs::write(
+            root.join("snap/base.ts"),
+            "import { h } from './helper.js';\nexport function make() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("snap/helper.ts"), "export const h = 1;\n").unwrap();
+        fs::write(root.join("snap/mobile.ts"), "export default 1;\n").unwrap();
+        write_world_toml(root, 0);
+        repo
+    }
+
+    fn write_world_toml(root: &Path, seed: u32) {
+        fs::write(
+            root.join("plumb.toml"),
+            format!(
+                r#"
+                [world]
+                snapshot = "base"
+                seed = {seed}
+
+                [world.snapshots.base]
+                setup = "snap/base.ts#make"
+
+                [world.snapshots.mobile]
+                setup = "snap/mobile.ts"
+
+                [[world.overrides]]
+                tests = "fake:tool::*"
+                snapshot = "mobile"
+
+                [build.targets."fake:app"]
+                world = true
+
+                [build.targets."fake:tool"]
+                world = true
+                "#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_setup_change_reruns_exactly_the_targets_that_can_use_its_snapshot() {
+        let repo = world_repo();
+        let root = repo.dir.path();
+        let d = repo.driver();
+        let g = d.graph().unwrap();
+        assert_eq!(
+            g.node("fake:tool").unwrap().deps,
+            ["world:snapshot:base", "world:snapshot:mobile", "world:table"]
+        );
+        assert_eq!(
+            g.node("fake:app").unwrap().deps,
+            ["fake:lib", "world:snapshot:base", "world:table"]
+        );
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+
+        fs::write(root.join("snap/helper.ts"), "export const h = 2;\n").unwrap();
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:app", "test fake:tool"]);
+
+        fs::write(root.join("snap/mobile.ts"), "export default 2;\n").unwrap();
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:tool"]);
+
+        write_world_toml(root, 7);
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls(), ["test fake:app", "test fake:tool"]);
+    }
+
+    #[test]
+    fn world_nodes_are_never_built_or_tested() {
+        let repo = world_repo();
+        let d = repo.driver();
+        let r = d.test(&all()).unwrap();
+        assert!(
+            r.items.iter().all(|i| !i.name.starts_with("world:")),
+            "{r:?}"
+        );
+        let r = d.build(&BuildRunParams::default()).unwrap();
+        assert!(r.items.iter().all(|i| !i.name.starts_with("world:")));
+        // Watch names changed world nodes along with their dependents.
+        let r = d
+            .build(&BuildRunParams {
+                targets: Some(vec!["world:snapshot:base".into(), "fake:app".into()]),
+            })
+            .unwrap();
+        assert_eq!(outcomes(&r), [("fake:app", ItemOutcome::Pass)]);
+        assert!(repo
+            .fake
+            .calls()
+            .iter()
+            .all(|c| !c.contains("world:")));
+    }
+
+    #[test]
+    fn a_snapshot_key_folds_the_setup_hash_with_the_tests_world() {
+        let repo = world_repo();
+        let root = repo.dir.path();
+        let d = repo.driver();
+        let device = plumb_protocol::world::Device {
+            locale: Some("en-GB".into()),
+            ..Default::default()
+        };
+        let key = d.snapshot_key("base", Some(&device), None, Some(3)).unwrap();
+        let setup_hash = d.graph().unwrap().node("world:snapshot:base").unwrap().hash.clone();
+        assert_eq!(key.name, "base");
+        assert_eq!(key.setup, "snap/base.ts#make");
+        assert_eq!(
+            key.inputs,
+            plumb_protocol::world::snapshot_inputs(&setup_hash, Some(&device), None, Some(3))
+        );
+
+        fs::write(root.join("snap/helper.ts"), "export const h = 2;\n").unwrap();
+        let changed = d.snapshot_key("base", Some(&device), None, Some(3)).unwrap();
+        assert_ne!(changed.id(), key.id());
+        let other_seed = d.snapshot_key("base", Some(&device), None, Some(4)).unwrap();
+        assert_ne!(other_seed.id(), changed.id());
+
+        let err = d.snapshot_key("ghost", None, None, None).unwrap_err();
+        assert!(matches!(err, ToolError::Internal(m) if m.contains("ghost")));
     }
 
     #[test]

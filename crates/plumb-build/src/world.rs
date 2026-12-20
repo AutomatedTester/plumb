@@ -1,0 +1,296 @@
+//! The world's nodes in the build graph, from `plumb.toml`'s `[world]`
+//! table (see `spec/world.md`).
+//!
+//! - `world:snapshot:<name>` stands for a snapshot's setup function: its
+//!   inputs are the setup module and every module it imports by relative
+//!   path, and it depends on the packages it imports by name. Its hash is
+//!   the setup hash that [`snapshot_inputs`] folds into the snapshot's key,
+//!   so a changed setup function gives a new snapshot id.
+//! - `world:fixture:<name>` stands for a fixture whose response is a file.
+//! - `world:table` stands for the `[world]` table itself, so a changed
+//!   device, clock, seed or inline fixture changes it.
+//!
+//! A target whose tests run in the world says so in its `[build]` entry
+//! (`world = true`). It then depends on `world:table`, every file fixture,
+//! and each snapshot its tests can start from: the default `snapshot`, and
+//! the `snapshot` of each override whose `tests` glob can match one of its
+//! tests. So a changed setup function reruns exactly the targets that can
+//! use it. World nodes are never built or tested themselves.
+//!
+//! [`snapshot_inputs`]: plumb_protocol::world::snapshot_inputs
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use plumb_protocol::{
+    tool::{ToolError, ToolResult},
+    world::World,
+};
+
+use crate::npm::{imports, package_of, SOURCE_EXTENSIONS};
+use crate::{Target, TargetKind};
+
+/// The id prefix of a snapshot's node.
+pub const SNAPSHOT: &str = "world:snapshot:";
+/// The id prefix of a file fixture's node.
+pub const FIXTURE: &str = "world:fixture:";
+/// The id of the `[world]` table's node.
+pub const TABLE: &str = "world:table";
+
+/// Whether a target id names a world node.
+pub fn is_world(id: &str) -> bool {
+    id == TABLE || id.starts_with(SNAPSHOT) || id.starts_with(FIXTURE)
+}
+
+/// The world's nodes. `targets` are the adapters' target ids, which a
+/// setup module's package imports are matched against (as `npm:<name>`).
+pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResult<Vec<Target>> {
+    let _ = (root, world, known);
+    todo!()
+}
+
+/// The world nodes that the tests of `target` can use, sorted. Always
+/// includes `world:table`.
+pub fn used_by(world: &World, target: &str) -> Vec<String> {
+    let _ = (world, target);
+    todo!()
+}
+
+/// The module path of a `setup` declaration, without its `#export`.
+pub fn setup_module(setup: &str) -> &str {
+    setup.split_once('#').map_or(setup, |(module, _)| module)
+}
+
+/// Whether some string that starts with `prefix` matches `glob`, where `*`
+/// matches any run of characters and nothing else is special.
+pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
+    let _ = (glob, prefix);
+    todo!()
+}
+
+fn internal(msg: impl Into<String>) -> ToolError {
+    ToolError::Internal(msg.into())
+}
+
+#[allow(dead_code)]
+fn unused(_: BTreeMap<(), ()>, _: PathBuf, _: Component, _: &[&str], _: TargetKind) {
+    let _ = (imports, package_of, SOURCE_EXTENSIONS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(root: &Path, path: &str, content: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn world(toml_text: &str) -> World {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            world: World,
+        }
+        toml::from_str::<Doc>(toml_text).unwrap().world
+    }
+
+    fn known(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn rel(root: &Path, t: &Target) -> Vec<String> {
+        t.inputs
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_node_covers_its_setup_module_and_what_it_imports() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        write(
+            root,
+            "e2e/snapshots/runs.ts",
+            "import { make } from './make.js';\n\
+             import { client } from '@plumb/client';\n\
+             import lodash from 'lodash';\n\
+             import * as lib from '../lib';\n\
+             export function twoRunsOneFailed() {}\n",
+        );
+        write(root, "e2e/snapshots/make.ts", "import '../shared/data.json';\n");
+        write(root, "e2e/shared/data.json", "{}");
+        write(root, "e2e/lib/index.ts", "export const x = 1;\n");
+        write(root, "e2e/snapshots/unrelated.ts", "export {};\n");
+        let w = world(
+            r#"[world.snapshots.two-runs-one-failed]
+               setup = "e2e/snapshots/runs.ts#twoRunsOneFailed""#,
+        );
+        let found = targets(root, &w, &known(&["npm:@plumb/client", "npm:@plumb/e2e"])).unwrap();
+        let snap = found
+            .iter()
+            .find(|t| t.id == "world:snapshot:two-runs-one-failed")
+            .unwrap();
+        assert_eq!(
+            rel(root, snap),
+            [
+                "e2e/lib/index.ts",
+                "e2e/shared/data.json",
+                "e2e/snapshots/make.ts",
+                "e2e/snapshots/runs.ts",
+            ]
+        );
+        assert_eq!(snap.deps, ["npm:@plumb/client"]);
+        assert_eq!(snap.kind, TargetKind::Library);
+    }
+
+    #[test]
+    fn a_missing_setup_module_is_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        let w = world(
+            r#"[world.snapshots.empty]
+               setup = "e2e/snapshots/nothing.ts""#,
+        );
+        let err = targets(t.path(), &w, &known(&[])).unwrap_err();
+        assert!(
+            matches!(&err, ToolError::Internal(m) if m.contains("empty") && m.contains("e2e/snapshots/nothing.ts")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_import_cycle_between_setup_modules_ends() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "s/a.ts", "import './b';\n");
+        write(t.path(), "s/b.ts", "import './a';\n");
+        let w = world("[world.snapshots.s]\nsetup = \"s/a.ts\"");
+        let found = targets(t.path(), &w, &known(&[])).unwrap();
+        let snap = found.iter().find(|t| t.id == "world:snapshot:s").unwrap();
+        assert_eq!(rel(t.path(), snap), ["s/a.ts", "s/b.ts"]);
+    }
+
+    #[test]
+    fn file_fixtures_and_the_table_are_nodes() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "fixtures/index.json", "{}");
+        write(t.path(), "fixtures/other.json", "[]");
+        let w = world(
+            r#"[world]
+               seed = 3
+               [world.fixtures.index]
+               match = { url = "http://x/index.json" }
+               response = { file = "fixtures/index.json" }
+               [world.fixtures.inline]
+               match = { url = "http://x/inline" }
+               response = { body = "hi" }
+               [[world.overrides]]
+               tests = "npm:@plumb/e2e::*"
+               [world.overrides.fixtures.other]
+               match = { url = "http://x/other" }
+               response = { file = "fixtures/other.json" }"#,
+        );
+        let found = targets(t.path(), &w, &known(&[])).unwrap();
+        let ids: Vec<&str> = found.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["world:fixture:index", "world:fixture:other", "world:table"]
+        );
+        assert_eq!(rel(t.path(), &found[0]), ["fixtures/index.json"]);
+        assert!(found[2].inputs.is_empty());
+        assert_eq!(found[2].stamps.len(), 1);
+        assert!(found[2].stamps[0].contains("\"seed\":3"), "{:?}", found[2].stamps);
+    }
+
+    #[test]
+    fn a_missing_fixture_file_is_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        let w = world(
+            r#"[world.fixtures.gone]
+               match = { url = "http://x/" }
+               response = { file = "fixtures/gone.json" }"#,
+        );
+        let err = targets(t.path(), &w, &known(&[])).unwrap_err();
+        assert!(matches!(&err, ToolError::Internal(m) if m.contains("gone")), "{err:?}");
+    }
+
+    #[test]
+    fn naming_an_undeclared_snapshot_is_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        for text in [
+            "[world]\nsnapshot = \"ghost\"",
+            "[[world.overrides]]\ntests = \"*\"\nsnapshot = \"ghost\"",
+        ] {
+            let err = targets(t.path(), &world(text), &known(&[])).unwrap_err();
+            assert!(matches!(&err, ToolError::Internal(m) if m.contains("ghost")), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_uses_the_default_snapshot_and_overrides_that_can_reach_it() {
+        let w = world(
+            r#"[world]
+               snapshot = "base"
+               [world.snapshots.base]
+               setup = "s/base.ts"
+               [world.snapshots.mobile]
+               setup = "s/mobile.ts"
+               [world.snapshots.unused]
+               setup = "s/unused.ts"
+               [world.fixtures.f]
+               match = { url = "http://x/" }
+               response = { file = "f.json" }
+               [world.fixtures.inline]
+               match = { url = "http://x/i" }
+               response = { body = "" }
+               [[world.overrides]]
+               tests = "npm:@plumb/e2e::mobile *"
+               snapshot = "mobile""#,
+        );
+        assert_eq!(
+            used_by(&w, "npm:@plumb/e2e"),
+            [
+                "world:fixture:f",
+                "world:snapshot:base",
+                "world:snapshot:mobile",
+                "world:table",
+            ]
+        );
+        assert_eq!(
+            used_by(&w, "npm:@plumb/client"),
+            ["world:fixture:f", "world:snapshot:base", "world:table"]
+        );
+        assert!(used_by(&World::default(), "npm:@plumb/e2e") == ["world:table"]);
+    }
+
+    #[test]
+    fn prefix_matching() {
+        assert!(could_match_prefix("*", "npm:a::"));
+        assert!(could_match_prefix("npm:a::x*", "npm:a::"));
+        assert!(could_match_prefix("npm:a*", "npm:a::"));
+        assert!(could_match_prefix("npm:a::exact", "npm:a::"));
+        assert!(!could_match_prefix("npm:ab::*", "npm:a::"));
+        assert!(!could_match_prefix("npm:a", "npm:a::"));
+        assert!(could_match_prefix("*::mobile*", "npm:a::"));
+    }
+
+    #[test]
+    fn setup_module_drops_the_export() {
+        assert_eq!(setup_module("e2e/s.ts#make"), "e2e/s.ts");
+        assert_eq!(setup_module("e2e/s.ts"), "e2e/s.ts");
+    }
+
+    #[test]
+    fn world_ids() {
+        assert!(is_world("world:table"));
+        assert!(is_world("world:snapshot:x"));
+        assert!(is_world("world:fixture:x"));
+        assert!(!is_world("npm:world"));
+    }
+}
