@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use plumb_protocol::{
     protocol::{DivergeResult, Error, ErrorKind, Method, RunResult},
-    validate::PROTOCOL_SCHEMA,
+    validate::{PROTOCOL_SCHEMA, SERVICES_SCHEMA, TIMELINE_SCHEMA, WORLD_SCHEMA},
 };
 use serde_json::{Map, Value};
 
@@ -40,10 +40,29 @@ pub fn listing() -> String {
     text
 }
 
+/// The spec's schema files by name, parsed once.
+fn schemas() -> &'static [(&'static str, Value); 4] {
+    static SCHEMAS: OnceLock<[(&'static str, Value); 4]> = OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        let parse = |text: &str| serde_json::from_str(text).expect("the schemas are JSON");
+        [
+            ("protocol.schema.json", parse(PROTOCOL_SCHEMA)),
+            ("timeline.schema.json", parse(TIMELINE_SCHEMA)),
+            ("world.schema.json", parse(WORLD_SCHEMA)),
+            ("services.schema.json", parse(SERVICES_SCHEMA)),
+        ]
+    })
+}
+
+fn defs_of(file: &str) -> &'static Value {
+    schemas()
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map_or(&Value::Null, |(_, schema)| &schema["$defs"])
+}
+
 fn defs() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    &SCHEMA.get_or_init(|| serde_json::from_str(PROTOCOL_SCHEMA).expect("the schema is JSON"))
-        ["$defs"]
+    defs_of("protocol.schema.json")
 }
 
 /// How an option's value becomes a param.
@@ -89,15 +108,25 @@ fn params(method: Method) -> Vec<(String, Kind, bool, Option<String>)> {
     found
 }
 
-/// Follows `$ref`s within the protocol schema.
-fn resolve(mut schema: &Value) -> &Value {
+/// Follows `$ref`s from the protocol schema, into the other spec files too.
+fn resolve(schema: &'static Value) -> &'static Value {
+    let mut schema = schema;
+    let mut file = "protocol.schema.json";
     for _ in 0..8 {
-        match schema["$ref"]
-            .as_str()
-            .and_then(|r| r.strip_prefix("#/$defs/"))
-        {
-            Some(name) => schema = &defs()[name],
-            None => break,
+        let Some(reference) = schema["$ref"].as_str() else {
+            break;
+        };
+        let (target, pointer) = reference.split_once('#').unwrap_or((reference, ""));
+        if !target.is_empty() {
+            file = schemas()
+                .iter()
+                .map(|(name, _)| *name)
+                .find(|name| *name == target)
+                .unwrap_or(file);
+        }
+        match pointer.strip_prefix("/$defs/") {
+            Some(name) if defs_of(file).get(name).is_some() => schema = &defs_of(file)[name],
+            _ => break,
         }
     }
     schema
@@ -134,12 +163,13 @@ fn parse(method: Method, args: &[String]) -> Result<Parsed, String> {
         daemon: None,
         help: false,
     };
+    // Help wins over anything else on the line, even a bad option.
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        parsed.help = true;
+        return Ok(parsed);
+    }
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
-        if arg == "-h" || arg == "--help" {
-            parsed.help = true;
-            continue;
-        }
         let Some(option) = arg.strip_prefix("--") else {
             return Err(format!("unexpected {arg:?}: every param is an --option"));
         };
@@ -148,7 +178,8 @@ fn parse(method: Method, args: &[String]) -> Result<Parsed, String> {
             None => (option, None),
         };
         match name {
-            "json" if inline.is_none() => {
+            "json" if inline.is_some() => return Err("--json takes no value".into()),
+            "json" => {
                 parsed.json = true;
                 continue;
             }
@@ -192,7 +223,9 @@ fn parse(method: Method, args: &[String]) -> Result<Parsed, String> {
                 to_value(text, *kind, name)?
             }
         };
-        parsed.params.insert(param, value);
+        if parsed.params.insert(param, value).is_some() {
+            return Err(format!("--{name} is given twice"));
+        }
     }
     Ok(parsed)
 }

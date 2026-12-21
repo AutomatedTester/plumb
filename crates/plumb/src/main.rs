@@ -2,7 +2,8 @@
 //! protocol; this binary also contains the daemon itself.
 //!
 //! Exit codes: 0 pass, 1 fail, 2 the request was wrong (bad arguments, an
-//! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
+//! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail;
+//! a session denied a capability exits 3 too, spec/agents.md).
 
 mod client;
 mod methods;
@@ -256,9 +257,15 @@ async fn main() -> ExitCode {
     // `plumb <noun> <verb>` calls a protocol method (spec/agents.md); the
     // short commands (`plumb test`, `plumb build`) keep their meaning when
     // no verb follows.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(method) = methods::method_of(&args) {
-        return ExitCode::from(methods::command(method, &args[2..]).await);
+    // Arguments that are not UTF-8 go to clap, which takes them as paths.
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
+    if let Some(args) = args {
+        if let Some(method) = methods::method_of(&args) {
+            return ExitCode::from(methods::command(method, &args[2..]).await);
+        }
     }
     let help = format!(
         "{}\nExit codes: 0 pass, 1 fail, 2 bad request, 3 tool error (Plumb itself failed).",

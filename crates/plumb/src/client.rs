@@ -22,15 +22,19 @@ impl Failure {
         match self {
             Failure::Transport(_) => 3,
             Failure::Rpc(e) => match e.data.kind {
-                ErrorKind::ToolError | ErrorKind::NotImplemented | ErrorKind::NotIdle => 3,
+                // capability_denied is not the app's failure: the session
+                // lacked what the call needs (spec/agents.md).
+                ErrorKind::ToolError
+                | ErrorKind::NotImplemented
+                | ErrorKind::NotIdle
+                | ErrorKind::CapabilityDenied => 3,
                 ErrorKind::ParseError
                 | ErrorKind::InvalidRequest
                 | ErrorKind::MethodNotFound
                 | ErrorKind::InvalidParams
                 | ErrorKind::NotFound
                 | ErrorKind::Ambiguous
-                | ErrorKind::NotActionable
-                | ErrorKind::CapabilityDenied => 2,
+                | ErrorKind::NotActionable => 2,
             },
         }
     }

@@ -112,7 +112,8 @@ lists a method's options from the schema. An error report lists the
 values that would have worked (`choices`), the elements a locator matched
 (`candidate`) and each next call as a command to run, with why. The short
 commands (`plumb test`, `plumb build`, `plumb diverge`) keep their meaning
-when no verb follows.
+when no verb follows, so `plumb build run` is `build.run`, not a build of a
+target named `run`.
 
 ### Browser tests
 
