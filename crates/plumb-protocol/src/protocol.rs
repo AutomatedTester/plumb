@@ -511,6 +511,49 @@ pub struct SessionNewResult {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// The snapshot the session's test starts from, when its world names
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SessionSnapshot>,
+}
+
+/// The snapshot a session's test starts from: its key, its id, and whether
+/// the session was restored from it before `session.new` answered. When
+/// `restored` is false nothing has saved that id yet, and this session only
+/// builds it (its run is not recorded as a run of the test): the client
+/// builds the state with the setup function in this session, saves it with
+/// `snapshot.save` and this key, ends this session, and starts a new
+/// session for the test, which is restored from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSnapshot {
+    pub name: String,
+    pub setup: String,
+    pub inputs: String,
+    pub id: String,
+    pub restored: bool,
+}
+
+impl SessionSnapshot {
+    /// The snapshot `key` names, restored or not.
+    pub fn new(key: &SnapshotKey, restored: bool) -> Self {
+        SessionSnapshot {
+            name: key.name.clone(),
+            setup: key.setup.clone(),
+            inputs: key.inputs.clone(),
+            id: key.id(),
+            restored,
+        }
+    }
+
+    /// Its key, as `snapshot.save` takes it.
+    pub fn key(&self) -> SnapshotKey {
+        SnapshotKey {
+            name: self.name.clone(),
+            setup: self.setup.clone(),
+            inputs: self.inputs.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1012,4 +1055,22 @@ pub struct FrameRef {
     pub run: String,
     pub seq: u64,
     pub blob: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_snapshot_carries_its_keys_id_and_gives_the_key_back() {
+        let key = SnapshotKey {
+            name: "two-runs-one-failed".into(),
+            setup: "e2e/snapshots/runs.ts#twoRunsOneFailed".into(),
+            inputs: format!("sha256:{}", "ab".repeat(32)),
+        };
+        let snapshot = SessionSnapshot::new(&key, true);
+        assert_eq!(snapshot.id, key.id());
+        assert!(snapshot.restored);
+        assert_eq!(snapshot.key(), key);
+    }
 }

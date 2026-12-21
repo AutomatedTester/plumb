@@ -7,12 +7,15 @@
 //! (`app.open`, `act.perform`, `tree.get`, `assert.state`,
 //! `assert.history`) in real Chrome over WebDriver BiDi, and
 //! `timeline.diverge` through plumb-diverge, and the virtual clock
-//! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares.
+//! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares,
+//! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
+//! browser state.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
 mod gate;
+mod snapshots;
 pub mod view;
 pub mod world;
 
@@ -32,7 +35,8 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
         ClockState, DivergeParams, DivergeResult, Error, ErrorKind, Method, NextCall, Node,
-        Outcome, RunItem, TestRunParams, TimelineQueryParams,
+        Outcome, RunItem, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -113,6 +117,7 @@ impl Wired {
             .map(|r| r.id.as_str())
             .collect();
         let removed = self.store.remove_runs(&gone, cutoff)?;
+        snapshots::keep(&self.store);
         let gc = self.store.collect_blobs(cutoff)?;
         Ok((removed, gc))
     }
@@ -315,6 +320,26 @@ impl Engine for Wired {
 
     async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
         self.browsers.clock_now(session).await
+    }
+
+    async fn snapshot_save(
+        &self,
+        session: &Session,
+        params: SnapshotSaveParams,
+    ) -> EngineResult<SnapshotInfo> {
+        self.browsers
+            .snapshot_save(&self.store, session, params)
+            .await
+    }
+
+    async fn snapshot_restore(
+        &self,
+        session: &Session,
+        params: SnapshotRestoreParams,
+    ) -> EngineResult<SnapshotInfo> {
+        self.browsers
+            .snapshot_restore(&self.store, session, params)
+            .await
     }
 
     async fn events(&self, params: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
