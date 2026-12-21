@@ -73,6 +73,33 @@ other request goes to the real network and is written to the test's tape.
 request, and divergence does not count them. A poll still needs an answer
 from the list above.
 
+### Holding responses
+
+In replay, the responses the gate gives itself (from a fixture or a tape)
+reach the page in a fixed order, so two runs of a test see the same
+responses at the same points:
+
+1. **In request order.** The gate holds each response it gives and
+   releases them one at a time, in the order the browser sent their
+   requests. It releases the next one only once the browser has finished
+   delivering the one before: its response completed, or its request
+   failed or was cancelled. Concurrent fetches therefore resolve in the
+   order the page started them.
+2. **Not during an action's input.** While the daemon dispatches an
+   action's input (`input.performActions` for a click, a key or a scroll),
+   no held response is released. Release resumes once the dispatch
+   returns, so a response can never land between an input's events, and
+   the page handles the input before any response that was waiting.
+   Navigation (`app.open`) and `clock.advance` do not hold: the requests
+   they cause are what the page is waiting for.
+
+Responses from the real network (pass-through, and every request in
+record mode) are not held: their timing is already declared
+nondeterminism. A held response whose turn never comes, because the one
+before it is still open when the test ends (a stream, a long poll), is not
+an error: it is released when the session ends, like any other request
+the gate still holds.
+
 ### Tapes
 
 A test's tape is `<package>/<tapes.dir>/<suite>/<test>.json`, where
