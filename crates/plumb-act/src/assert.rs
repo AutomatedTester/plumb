@@ -4,12 +4,14 @@
 use plumb_protocol::{
     protocol::{
         AssertHistoryParams, AssertResult, AssertStateParams, Error, ErrorKind, EventMatcher,
-        HistoryPredicate, Locator, Node, Outcome, StateExpectation,
+        HistoryPredicate, Locator, Node, Outcome, ServiceEventKind, ServiceEventPhase,
+        StateExpectation,
     },
     timeline::{Event, Stream},
 };
 use plumb_semantic::Resolution;
 use plumb_timeline::TimelineReader;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
@@ -122,6 +124,7 @@ pub fn assert_history(
                 "within is only supported on action matchers",
             ));
         }
+        check_matcher(m)?;
     }
     let other = match (params.predicate, &params.other) {
         (HistoryPredicate::Before, None) => {
@@ -162,13 +165,68 @@ pub fn assert_history(
     })
 }
 
+/// Refuses a matcher that no event could match, whose `never` would always
+/// pass: a field that events of its stream do not have, or fields of
+/// service events of different kinds.
+fn check_matcher(m: &EventMatcher) -> ActResult<()> {
+    use ServiceEventKind::{Job, Query, Request};
+    let refuse = |why: String| Err(Error::new(ErrorKind::InvalidParams, why));
+    if m.stream == Stream::Span {
+        return refuse("the span stream cannot be matched: spans are sampled detail".into());
+    }
+    // Each field given that only service events have, with the kind that
+    // has it (`kind` itself first, so the others are held against it).
+    let mut fields: Vec<(&str, ServiceEventKind)> = Vec::new();
+    fields.extend(m.kind.map(|k| ("kind", k)));
+    fields.extend(m.phase.map(|p| {
+        let request = matches!(p, ServiceEventPhase::Received | ServiceEventPhase::Answered);
+        ("phase", if request { Request } else { Job })
+    }));
+    fields.extend(m.path.as_ref().map(|_| ("path", Request)));
+    fields.extend(m.job.as_ref().map(|_| ("job", Job)));
+    fields.extend(m.database.as_ref().map(|_| ("database", Query)));
+    if m.stream != Stream::Service {
+        return match fields.first() {
+            Some((field, _)) => refuse(format!("{field} is only supported on service matchers")),
+            None => Ok(()),
+        };
+    }
+    fields.extend(m.method.as_ref().map(|_| ("method", Request)));
+    for (field, set) in [("locator", m.locator.is_some()), ("url", m.url.is_some())] {
+        if set {
+            return refuse(format!("{field} is not supported on service matchers"));
+        }
+    }
+    match fields.first() {
+        Some(&(first, kind)) => match fields.iter().find(|(_, k)| *k != kind) {
+            Some((field, _)) => refuse(format!(
+                "no service event has both that {first} and that {field}: they are of \
+                 different kinds"
+            )),
+            None => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
 /// Whether an event matches: same stream, and every field the matcher
-/// sets agrees with the event body.
+/// sets agrees with the event's body, or with its origin for `process`.
 fn matches(m: &EventMatcher, e: &Event) -> bool {
     let field = |want: &Option<String>, key: &str| agrees(want, e.body.get(key));
     e.stream == m.stream
         && field(&m.method, "method")
         && field(&m.url, "url")
+        && names(m.kind, e.body.get("kind"))
+        && names(m.phase, e.body.get("phase"))
+        && field(&m.job, "job")
+        && field(&m.database, "database")
+        && m.path.as_deref().map_or(true, |glob| {
+            let path = e.body.get("path").and_then(Value::as_str);
+            path.is_some_and(|p| plumb_world::glob::matches(glob, p))
+        })
+        && m.process.as_deref().map_or(true, |want| {
+            e.origin.as_ref().is_some_and(|o| o.process == want)
+        })
         && m.locator.as_ref().map_or(true, |l| mentions(&e.body, l))
 }
 
@@ -176,6 +234,11 @@ fn matches(m: &EventMatcher, e: &Event) -> bool {
 fn agrees(want: &Option<String>, found: Option<&Value>) -> bool {
     want.as_deref()
         .map_or(true, |w| found.and_then(Value::as_str) == Some(w))
+}
+
+/// Whether an unset or set `kind` or `phase` agrees with the body's.
+fn names(want: Option<impl Serialize>, found: Option<&Value>) -> bool {
+    want.map_or(true, |w| serde_json::to_value(w).ok().as_ref() == found)
 }
 
 /// Whether a body mentions a node the locator describes: any object with a
@@ -256,10 +319,7 @@ mod tests {
     use crate::fake::{self, by_role_name, node, page, FakePage, FakeTimeline};
     use crate::ActConfig;
     use plumb_protocol::{
-        protocol::{
-            ErrorKind, EventMatcher, HistoryPredicate, Locator, Outcome, ServiceEventKind,
-            ServiceEventPhase, StateExpectation,
-        },
+        protocol::{ErrorKind, EventMatcher, HistoryPredicate, Locator, Outcome, StateExpectation},
         timeline::{Origin, Stream},
     };
     use serde_json::json;
