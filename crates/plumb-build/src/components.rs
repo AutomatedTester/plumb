@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::npm::{Npm, Reports};
 use crate::world::{closure, normalize};
-use crate::{junit, BuildAdapter, Target, TargetKind};
+use crate::{junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
 
 /// The id prefix of a component's node.
 pub const PREFIX: &str = "component:";
@@ -560,11 +560,16 @@ impl BuildAdapter for Components {
         nodes: &[&[String]],
         hashes: &[&str],
     ) -> Vec<ToolResult<Vec<RunItem>>> {
-        nodes
-            .iter()
-            .zip(hashes)
-            .map(|(targets, hash)| self.test_at(targets, Some(hash)))
+        self.test_timed_nodes(nodes, hashes)
+            .into_iter()
+            .map(|(ran, _)| ran)
             .collect()
+    }
+
+    fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        one_by_one(nodes, hashes, |targets, hash| {
+            self.test_at(targets, Some(hash))
+        })
     }
 }
 
