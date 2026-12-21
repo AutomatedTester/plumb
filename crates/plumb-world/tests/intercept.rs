@@ -1236,6 +1236,28 @@ async fn held_responses_reach_the_page_in_request_order() {
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
 }
 
+/// A [`Holder`](plumb_world::network::Holder) holds and resumes the
+/// gate's responses without borrowing the interceptor, and a resume needs
+/// no await (a drop guard's).
+#[tokio::test]
+async fn a_holder_holds_without_the_interceptor() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    let holder = gate.holder();
+    let mut events = watch_completions(&browser);
+    within(holder.hold_responses(true)).await;
+    eval(&browser, &fetch_all("abc", "b")).await;
+    within(gate.until_held(3)).await;
+    assert_eq!(eval(&browser, "order.join('')").await["value"], "");
+    holder.resume_responses();
+    eval(&browser, "done").await;
+    let report = within(gate.stop()).await;
+    assert_eq!(completions(&mut events, 3).await, "abc");
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
 /// A redirect keeps its request's place: its next hop goes before the
 /// requests the page made after it.
 #[tokio::test]
