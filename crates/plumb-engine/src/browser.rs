@@ -275,6 +275,11 @@ impl Browsers {
         }
     }
 
+    /// Whether tapes are replayed or recorded.
+    pub(crate) fn tapes(&self) -> plumb_world::gate::Mode {
+        self.tapes
+    }
+
     pub(crate) fn recording_tapes(self) -> Self {
         Browsers {
             tapes: plumb_world::gate::Mode::Record,
@@ -300,11 +305,14 @@ impl Browsers {
             })
     }
 
+    /// Starts the session's browser and run. `tape` names the test whose
+    /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        tape: Option<&str>,
     ) -> EngineResult<()> {
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
@@ -355,7 +363,7 @@ impl Browsers {
                         browser.clone(),
                         world,
                         &self.root,
-                        session.test.as_deref(),
+                        tape,
                         self.tapes,
                         &started_at,
                     )
@@ -601,7 +609,7 @@ impl Browsers {
                 bytes: bytes.len() as u64,
                 databases: None,
             };
-            crate::snapshots::put(store, &info)?;
+            crate::snapshots::put(store, self.tapes, &info)?;
             Ok(info)
         }
         .await;
@@ -626,7 +634,7 @@ impl Browsers {
                 "snapshot.restore comes before app.open: this session has opened the app",
             ));
         }
-        let (info, bytes) = match crate::snapshots::get(store, &params.id) {
+        let (info, bytes) = match crate::snapshots::get(store, self.tapes, &params.id) {
             Ok(found) => found,
             // An unsaved snapshot says nothing about the app; one Plumb
             // cannot read is the tool's.

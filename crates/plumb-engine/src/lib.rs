@@ -166,7 +166,12 @@ impl Wired {
     /// Runs sessions in record mode: requests that no fixture or
     /// pass-through host answers go to the real network, and each session's
     /// test gets its tape written when the session ends (`spec/world.md`).
+    ///
+    /// Snapshots saved while recording last only as long as this engine:
+    /// each recording sees the live network afresh, and the app it records
+    /// may be served at another origin each time.
     pub fn recording_tapes(self) -> Wired {
+        snapshots::forget_recordings(&self.store);
         Wired {
             browsers: self.browsers.recording_tapes(),
             ..self
@@ -320,7 +325,7 @@ impl Engine for Wired {
         let key = self.snapshot_key(session).await?;
         let saved = match &key {
             None => false,
-            Some(key) => match snapshots::get(&self.store, &key.id()) {
+            Some(key) => match snapshots::get(&self.store, self.browsers.tapes(), &key.id()) {
                 Ok(_) => true,
                 Err(e) if e.data.kind == ErrorKind::NotFound => false,
                 Err(e) => return Err(e),
@@ -331,7 +336,19 @@ impl Engine for Wired {
             test: if building { None } else { session.test.clone() },
             ..self.run_options().await
         };
-        self.browsers.start(&self.store, session, run).await?;
+        // The session that builds a snapshot has the snapshot's own tape,
+        // `<package>::snapshot <name>`, so the test's tape holds only the
+        // test's requests.
+        let tape = match (&key, session.test.as_deref()) {
+            (Some(key), Some(test)) if building => {
+                let package = test.split_once("::").map_or(test, |(p, _)| p);
+                Some(format!("{package}::snapshot {}", key.name))
+            }
+            _ => session.test.clone(),
+        };
+        self.browsers
+            .start(&self.store, session, run, tape.as_deref())
+            .await?;
         let Some(key) = key else { return Ok(None) };
         if saved {
             let params = SnapshotRestoreParams {
