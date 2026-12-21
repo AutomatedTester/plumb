@@ -442,4 +442,13 @@ async fn a_passing_test_whose_timeline_changed_on_the_same_inputs_says_so() {
     let items = r.engine.first_divergences(items, &runs).await;
     assert!(items[0].reason.is_some());
     assert_eq!(items[1].reason, None, "said once");
+
+    // A test that opens two sessions makes two runs that differ: neither
+    // is the other's baseline, and both match the earlier one in turn.
+    record(&r.store, "x0", Some("x"), Some(c0), "shown", pass);
+    record(&r.store, "x1", Some("x"), Some(c1), "hidden", pass);
+    record(&r.store, "x2", Some("x"), Some(c1), "shown", pass);
+    let runs = ["x1", "x2"].map(String::from);
+    let items = r.engine.first_divergences(vec![passed("x")], &runs).await;
+    assert_eq!(items[0].reason, None, "compared with x0, not with x1");
 }
