@@ -1101,3 +1101,249 @@ async fn a_favicon_the_page_asks_for_is_the_apps() {
         report.handled
     );
 }
+
+/// Runs `expression` in the page, awaiting a promise, and gives its value.
+async fn eval(browser: &Browser, expression: &str) -> Value {
+    let result = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": expression,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    result["result"].clone()
+}
+
+/// A world whose page is `http://app.test/`, whose `/a`, `/b` and `/c`
+/// answer their own letter (`/a` with a large body after the letter, so
+/// it takes the browser longest to deliver), and whose `/r` redirects to
+/// `/c`.
+fn letters() -> World {
+    let mut fixtures = BTreeMap::from([(
+        "page".into(),
+        fixture("http://app.test/", html("<p>app</p>")),
+    )]);
+    for letter in ["a", "b", "c"] {
+        let body = match letter {
+            "a" => format!("a{}", " ".repeat(8 << 20)),
+            _ => letter.into(),
+        };
+        fixtures.insert(
+            letter.into(),
+            fixture(
+                &format!("http://app.test/{letter}"),
+                FixtureResponse {
+                    body: Some(body),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    fixtures.insert(
+        "r".into(),
+        fixture(
+            "http://app.test/r",
+            FixtureResponse {
+                status: Some(302),
+                headers: Some(BTreeMap::from([("location".into(), "/c".into())])),
+                ..Default::default()
+            },
+        ),
+    );
+    World {
+        fixtures: Some(fixtures),
+        ..Default::default()
+    }
+}
+
+/// Starts fetches of `paths` in that order. Each, once the page has its
+/// response (the body read, except for the paths in `unread`, whose
+/// status alone is looked at), adds its path's letter to `window.order`; `window.done`
+/// resolves to that order. Gives nothing back, so it never waits.
+fn fetch_all(paths: &str, unread: &str) -> String {
+    format!(
+        "window.order = []; window.done = Promise.all({paths:?}.split('').map(\
+         l => fetch('/' + l).then(r => {unread:?}.includes(l) ? r.status : r.text()).then(() => order.push(l))))\
+         .then(() => order.join('')); 0"
+    )
+}
+
+/// Watches the browser's `network.responseCompleted` events for
+/// `http://app.test/<path>` URLs, for [`completions`].
+fn watch_completions(
+    browser: &Browser,
+) -> tokio::sync::mpsc::UnboundedReceiver<plumb_browser::bidi::BidiEvent> {
+    browser
+        .bidi()
+        .events_where(|e| e.method == "network.responseCompleted")
+}
+
+/// The first `n` paths whose responses the browser finished delivering,
+/// in that order. The browser can report a response finished after the
+/// page has used it, so this waits for them.
+async fn completions(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<plumb_browser::bidi::BidiEvent>,
+    n: usize,
+) -> String {
+    let mut out = String::new();
+    while out.len() < n {
+        let event = within(events.recv()).await.expect("events end");
+        let url = event.params["request"]["url"].as_str().unwrap_or_default();
+        // Firefox fetches the favicon itself, and reports a redirect's
+        // first hop only after its last.
+        match url.strip_prefix("http://app.test/") {
+            Some("favicon.ico" | "r") | None => {}
+            Some(path) => out.push_str(path),
+        }
+    }
+    out
+}
+
+async fn gated(browser: &Arc<Browser>) -> Interceptor {
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(letters(), Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    gate
+}
+
+/// While an action's input is dispatched no response is released; once
+/// release resumes, the responses reach the page one at a time in the
+/// order the page asked for them, even one whose body it never reads and
+/// one that takes long to deliver.
+#[tokio::test]
+async fn held_responses_reach_the_page_in_request_order() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    let mut events = watch_completions(&browser);
+    within(gate.hold_responses(true)).await;
+    eval(&browser, &fetch_all("abc", "b")).await;
+    within(gate.until_held(3)).await;
+    // All three are decided, and none has reached the page.
+    assert_eq!(eval(&browser, "order.join('')").await["value"], "");
+    within(gate.hold_responses(false)).await;
+    eval(&browser, "done").await;
+    let report = within(gate.stop()).await;
+    // `/a` is the slowest to deliver, yet it finished first.
+    assert_eq!(completions(&mut events, 3).await, "abc");
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// A [`Holder`](plumb_world::network::Holder) holds and resumes the
+/// gate's responses without borrowing the interceptor, and a resume needs
+/// no await (a drop guard's).
+#[tokio::test]
+async fn a_holder_holds_without_the_interceptor() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    let holder = gate.holder();
+    let mut events = watch_completions(&browser);
+    within(holder.hold_responses(true)).await;
+    eval(&browser, &fetch_all("abc", "b")).await;
+    within(gate.until_held(3)).await;
+    assert_eq!(eval(&browser, "order.join('')").await["value"], "");
+    holder.resume_responses();
+    eval(&browser, "done").await;
+    let report = within(gate.stop()).await;
+    assert_eq!(completions(&mut events, 3).await, "abc");
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    // Once the gate has stopped, a holder kept from it holds nothing and
+    // does not wait.
+    let started = std::time::Instant::now();
+    holder.hold_responses(true).await;
+    holder.resume_responses();
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+/// A redirect keeps its request's place: its next hop goes before the
+/// requests the page made after it.
+#[tokio::test]
+async fn a_held_redirect_keeps_its_place() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    let mut events = watch_completions(&browser);
+    within(gate.hold_responses(true)).await;
+    eval(&browser, &fetch_all("rab", "")).await;
+    within(gate.until_held(3)).await;
+    within(gate.hold_responses(false)).await;
+    eval(&browser, "done").await;
+    let report = within(gate.stop()).await;
+    // `/r`'s next hop `/c` first, then the rest.
+    assert_eq!(completions(&mut events, 3).await, "cab");
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// A request the page gives up on while it waits its turn does not hold
+/// up the ones after it, whether or not the browser reports it.
+#[tokio::test]
+async fn an_aborted_held_request_does_not_block_the_next() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    within(gate.hold_responses(true)).await;
+    eval(
+        &browser,
+        "window.stop = new AbortController(); \
+         fetch('/a', {signal: stop.signal}).catch(() => {}); \
+         window.b = fetch('/b').then(r => r.text()); 0",
+    )
+    .await;
+    within(gate.until_held(2)).await;
+    eval(&browser, "stop.abort(); 0").await;
+    within(gate.hold_responses(false)).await;
+    assert_eq!(eval(&browser, "b").await["value"], "b");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// A navigation is never queued behind the responses of the page it
+/// replaces.
+#[tokio::test]
+async fn a_navigation_is_not_held_behind_the_page_it_leaves() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    within(gate.hold_responses(true)).await;
+    eval(&browser, &fetch_all("ab", "")).await;
+    within(gate.until_held(2)).await;
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    assert_eq!(page_text(&browser).await, "app");
+    within(gate.hold_responses(false)).await;
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// A response still held when the gate stops is released, never left
+/// blocked.
+#[tokio::test]
+async fn a_held_response_is_released_when_the_gate_stops() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = gated(&browser).await;
+    within(gate.hold_responses(true)).await;
+    eval(&browser, &fetch_all("abc", "b")).await;
+    within(gate.until_held(3)).await;
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    // All at once: the order is no longer the gate's to keep.
+    eval(&browser, "done").await;
+    assert_eq!(
+        eval(&browser, "order.slice().sort().join('')").await["value"],
+        "abc"
+    );
+}
