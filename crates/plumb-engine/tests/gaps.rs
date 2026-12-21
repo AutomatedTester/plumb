@@ -571,12 +571,75 @@ async fn a_base_that_names_nothing_lists_the_ones_that_would() {
 }
 
 #[tokio::test]
-async fn the_unverified_list_asked_for_by_name_is_not_implemented() {
-    let r = Repo::new();
-    let err = r
-        .engine
-        .graph_gaps(against("trunk", &[GapList::Unverified]))
-        .await
-        .unwrap_err();
-    assert_eq!(err.data.kind, ErrorKind::NotImplemented);
+async fn a_changed_function_no_test_checks_is_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node --test"}}"#,
+    );
+    write(".gitignore", "/target\nnode_modules\n");
+    let app = "export function tax(n) {\n  return n / 5;\n}\n\nexport function old(n) {\n  return n;\n}\n";
+    write("shop/main.js", app);
+    let test = |checks: &str| {
+        format!(
+            "import {{ test }} from \"node:test\";\nimport assert from \"node:assert\";\n\
+             import * as shop from \"./main.js\";\ntest(\"works\", () => {{ {checks} }});\n"
+        )
+    };
+    write("shop/main.test.js", &test("shop.tax(5);"));
+    git(d, &["init", "-q", "-b", "trunk"]);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "base"]);
+    let engine = Wired::for_repo(d).unwrap();
+    let affected = || TestRunParams {
+        selection: Selection::Affected,
+        filter: None,
+        max_bytes: None,
+    };
+    let unverified = || async {
+        let params = against("trunk", &[GapList::Unverified]);
+        engine.graph_gaps(params).await.unwrap().unverified.unwrap()
+    };
+
+    let edited = app.replace("n / 5", "n * 0.2");
+    write("shop/main.js", &edited);
+    let found = unverified().await;
+    assert_eq!(
+        lines(&found),
+        [
+            "npm:shop: its tests have not passed on this code, so whether a test checks \
+          tax (shop/main.js:1) is not known"
+        ]
+    );
+    assert_eq!(found[0].next[0].method, Method::TestRun);
+
+    engine.test("t1", affected()).await.unwrap();
+    let found = unverified().await;
+    assert_eq!(
+        lines(&found),
+        ["when tax (shop/main.js:1) returns the wrong thing, the 1 test that runs still passes"],
+        "old did not change"
+    );
+    assert_eq!(found[0].target, "npm:shop");
+    assert_eq!(found[0].tests.as_deref().unwrap(), ["shop::works"]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("shop/main.js")).unwrap(),
+        edited
+    );
+    // Left out unless asked for: it runs tests, and the other lists do not.
+    let all = GraphGapsParams {
+        lists: None,
+        ..against("trunk", &[])
+    };
+    assert_eq!(engine.graph_gaps(all).await.unwrap().unverified, None);
+
+    write("shop/main.test.js", &test("assert.equal(shop.tax(5), 1);"));
+    engine.test("t2", affected()).await.unwrap();
+    assert_eq!(unverified().await, []);
 }
