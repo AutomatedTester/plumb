@@ -7,10 +7,11 @@
 //! `protocol.schema.json` keep their names; others are named
 //! `<file>.<name>`, such as `timeline.Event`.
 //!
-//! Some MCP hosts take no combinator at the top of an input schema, so a
-//! top-level `oneOf`, `anyOf`, `allOf` or `if`/`then`/`else` is dropped:
-//! what it would have required becomes optional, and the daemon still
-//! checks the original.
+//! Some MCP hosts take no combinator at the top of an input schema, so in
+//! an input schema a top-level `oneOf`, `anyOf`, `allOf` or
+//! `if`/`then`/`else` is dropped: what it would have required becomes
+//! optional, and the daemon still checks the original. Output schemas keep
+//! theirs: they say exactly what the daemon returns.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -37,7 +38,7 @@ const COMBINATORS: [&str; 7] = ["oneOf", "anyOf", "allOf", "if", "then", "else",
 /// The input schema of the tool for `method`.
 pub fn input_schema(method: Method) -> Value {
     match method.params_def() {
-        Some(def) => bundle(def),
+        Some(def) => bundle(def, true),
         None => empty_object(),
     }
 }
@@ -45,7 +46,7 @@ pub fn input_schema(method: Method) -> Value {
 /// The output schema of the tool for `method`.
 pub fn output_schema(method: Method) -> Value {
     match method.result_def() {
-        Some(def) => bundle(def),
+        Some(def) => bundle(def, false),
         None => empty_object(),
     }
 }
@@ -123,8 +124,9 @@ fn target<'a>(file: &'a str, reference: &'a str) -> (&'a str, &'a str) {
     (target_file, name)
 }
 
-/// A protocol definition with everything it refers to under `$defs`.
-fn bundle(def: &str) -> Value {
+/// A protocol definition with everything it refers to under `$defs`, its
+/// top-level combinators dropped if `flat`.
+fn bundle(def: &str, flat: bool) -> Value {
     let mut queue = VecDeque::new();
     let mut bundled = BTreeMap::new();
     let mut root = definition(PROTOCOL, def);
@@ -142,7 +144,9 @@ fn bundle(def: &str) -> Value {
     let Value::Object(mut top) = root else {
         panic!("{def} is not an object schema");
     };
-    flatten(&mut top);
+    if flat {
+        flatten(&mut top);
+    }
     if !bundled.is_empty() {
         top.insert("$defs".into(), Value::Object(bundled.into_iter().collect()));
     }

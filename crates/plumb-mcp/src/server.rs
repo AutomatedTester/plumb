@@ -7,11 +7,13 @@
 
 use std::{
     collections::HashMap,
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
-use plumb_protocol::protocol::{Error, Method};
+use futures_util::FutureExt;
+use plumb_protocol::protocol::{Error, ErrorKind, Method};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
@@ -28,10 +30,17 @@ pub const HANDLE_URI: &str = "plumb://handle/";
 /// for another gets the newest.
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// The first version with tool titles, output schemas, structured content
+/// and resource links. Versions are dates, so they compare as strings.
+const STRUCTURED: &str = "2025-06-18";
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+/// MCP's code for a resource that does not exist.
+const RESOURCE_NOT_FOUND: i64 = -32002;
 
 const INSTRUCTIONS: &str = "Each tool is one Plumb protocol method (spec/agents.md). \
 Start with session_new, drive the app with app_open, tree_get and act_perform, check with \
@@ -84,6 +93,8 @@ where
     });
 
     let running: Running = Arc::default();
+    // The version initialize agreed; until then, the newest.
+    let mut version: &'static str = VERSIONS[0];
     let mut calls = JoinSet::new();
     let mut lines = input.lines();
     let read = loop {
@@ -113,8 +124,22 @@ where
             (Some(method), None) => notification(method, &message, &running),
             (Some(method), Some(id)) => {
                 let key = id.to_string();
-                let method = method.to_string();
+                if running
+                    .lock()
+                    .expect("running calls lock")
+                    .contains_key(&key)
+                {
+                    let error =
+                        RpcError::new(INVALID_REQUEST, format!("request {key} is still running"));
+                    let _ = replies.send(error_reply(id, error));
+                    continue;
+                }
                 let params = message.get("params").cloned().unwrap_or(json!({}));
+                if method == "initialize" {
+                    version = agreed(&params);
+                }
+                let structured = version >= STRUCTURED;
+                let method = method.to_string();
                 let backend = backend.clone();
                 let replies = replies.clone();
                 let done = running.clone();
@@ -123,7 +148,17 @@ where
                 // once still finds itself there to remove.
                 let mut listed = running.lock().expect("running calls lock");
                 let handle = calls.spawn(async move {
-                    let reply = match request(&method, params, backend.as_ref()).await {
+                    let answer =
+                        AssertUnwindSafe(request(&method, params, structured, backend.as_ref()))
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(RpcError::new(
+                                    INTERNAL_ERROR,
+                                    format!("plumb failed while answering {method}"),
+                                ))
+                            });
+                    let reply = match answer {
                         Ok(result) => {
                             json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
                         }
@@ -137,9 +172,9 @@ where
             }
             // A reply to a request this server never sends.
             (None, Some(_)) if message.get("method").is_none() => {}
-            _ => {
+            (_, id) => {
                 let error = RpcError::new(INVALID_REQUEST, "not a JSON-RPC request");
-                let _ = replies.send(error_reply(Value::Null, error));
+                let _ = replies.send(error_reply(id.unwrap_or(Value::Null), error));
             }
         }
     };
@@ -172,12 +207,19 @@ fn error_reply(id: Value, error: RpcError) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": body}).to_string()
 }
 
-async fn request(method: &str, params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
+/// Answers one request. `structured`: the agreed version has output
+/// schemas, structured content and resource links.
+async fn request(
+    method: &str,
+    params: Value,
+    structured: bool,
+    backend: &dyn Backend,
+) -> Result<Value, RpcError> {
     match method {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": schema::tools()})),
-        "tools/call" => tools_call(params, backend).await,
+        "tools/list" => Ok(json!({"tools": tools(structured)})),
+        "tools/call" => tools_call(params, structured, backend).await,
         "resources/list" => Ok(json!({"resources": []})),
         "resources/templates/list" => Ok(json!({"resourceTemplates": [{
             "uriTemplate": format!("{HANDLE_URI}{{handle}}"),
@@ -196,12 +238,18 @@ async fn request(method: &str, params: Value, backend: &dyn Backend) -> Result<V
     }
 }
 
-fn initialize(params: &Value) -> Value {
+/// The version a client's initialize asks for, if this server speaks it,
+/// else the newest.
+fn agreed(params: &Value) -> &'static str {
     let asked = params.get("protocolVersion").and_then(Value::as_str);
-    let version = VERSIONS
+    VERSIONS
         .into_iter()
         .find(|v| Some(*v) == asked)
-        .unwrap_or(VERSIONS[0]);
+        .unwrap_or(VERSIONS[0])
+}
+
+fn initialize(params: &Value) -> Value {
+    let version = agreed(params);
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}, "resources": {}},
@@ -210,7 +258,25 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-async fn tools_call(params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
+/// Every tool, without what versions before [`STRUCTURED`] lack.
+fn tools(structured: bool) -> Vec<Value> {
+    let mut tools = schema::tools();
+    if !structured {
+        for tool in &mut tools {
+            if let Value::Object(tool) = tool {
+                tool.remove("title");
+                tool.remove("outputSchema");
+            }
+        }
+    }
+    tools
+}
+
+async fn tools_call(
+    params: Value,
+    structured: bool,
+    backend: &dyn Backend,
+) -> Result<Value, RpcError> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -222,10 +288,22 @@ async fn tools_call(params: Value, backend: &dyn Backend) -> Result<Value, RpcEr
     })?;
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     Ok(match backend.call(method, arguments).await {
-        Ok(result) => {
+        Ok(result) if structured => {
             let mut content = vec![json!({"type": "text", "text": result.to_string()})];
             content.extend(handle_links(&result));
             json!({"content": content, "structuredContent": result, "isError": false})
+        }
+        Ok(result) => {
+            // No resource links before 2025-06-18: name each handle's
+            // resource in text instead.
+            let mut content = vec![json!({"type": "text", "text": result.to_string()})];
+            content.extend(handle_links(&result).into_iter().map(|link| {
+                json!({"type": "text", "text": format!(
+                    "Cut to fit max_bytes; read the rest as the resource {}",
+                    link["uri"].as_str().unwrap_or_default()
+                )})
+            }));
+            json!({"content": content, "isError": false})
         }
         Err(error) => {
             let text = serde_json::to_string(&error).expect("errors always serialize");
@@ -275,7 +353,10 @@ async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, R
             "text": part.to_string(),
         }]})),
         Err(error) => Err(RpcError {
-            code: error.code,
+            code: match error.data.kind {
+                ErrorKind::NotFound => RESOURCE_NOT_FOUND,
+                _ => error.code,
+            },
             message: error.message,
             data: Some(serde_json::to_value(&error.data).expect("errors always serialize")),
         }),

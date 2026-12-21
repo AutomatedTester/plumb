@@ -884,6 +884,7 @@ name = "plumb-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "jsonschema",
  "plumb-protocol",
  "serde_json",
