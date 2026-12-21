@@ -634,6 +634,15 @@ fn header<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Whether a request is for a snapshot restore page
+/// ([`crate::snapshot::RESTORE_PATH`] on any origin), which
+/// [`crate::snapshot::restore`] answers itself: the gate leaves it alone.
+fn is_restore_page(params: &Value) -> bool {
+    let url = params["request"]["url"].as_str().unwrap_or_default();
+    let before_query = url.split(['?', '#']).next().unwrap_or_default();
+    on_the_network(url) && before_query.ends_with(crate::snapshot::RESTORE_PATH)
+}
+
 /// Whether a request for `url` goes to the network, where the gate applies.
 fn on_the_network(url: &str) -> bool {
     ["http://", "https://", "ws://", "wss://"]
@@ -865,6 +874,14 @@ impl Task {
                 .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(mine)))
     }
 
+    /// Whether another intercept, besides the gate's, holds the request.
+    fn held_by_another(&self, params: &Value) -> bool {
+        params["intercepts"].as_array().is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id.as_str().is_some() && id.as_str() != self.intercept.as_deref())
+        })
+    }
+
     async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
         let hop = (
             params["request"]["request"]
@@ -896,7 +913,9 @@ impl Task {
             ));
             return Ok(());
         }
-        if !self.ours(params) {
+        // Snapshot restore answers its own pages with its own intercept;
+        // one that no other intercept holds is the gate's to answer.
+        if !self.ours(params) || (is_restore_page(params) && self.held_by_another(params)) {
             return Ok(());
         }
         let request = &params["request"];

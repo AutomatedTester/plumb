@@ -12,6 +12,7 @@ use plumb_browser::{
     BrowserSession,
 };
 use plumb_protocol::{
+    protocol::{SnapshotOrigin, SnapshotState},
     timeline::AnsweredBy,
     world::{
         BodyEncoding, Fixture, FixtureResponse, HeaderValue, NetworkMode, RequestMatch, Tape,
@@ -461,6 +462,72 @@ async fn a_tape_answers_in_replay() {
     assert_eq!(
         verdicts,
         vec![tape_entry(0), tape_entry(1), Verdict::Refused]
+    );
+}
+
+/// Snapshot restore answers its own pages with its own intercept while the
+/// gate is on: the gate leaves them alone and never refuses them.
+#[tokio::test]
+async fn the_gate_leaves_snapshot_restore_pages_to_restore() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    let state = SnapshotState {
+        cookies: Vec::new(),
+        origins: vec![SnapshotOrigin {
+            origin: "http://restored.test:8123".into(),
+            local_storage: BTreeMap::from([("runs".into(), "2".into())]),
+            session_storage: BTreeMap::new(),
+            indexed_db: Vec::new(),
+        }],
+    };
+    within(plumb_world::snapshot::restore(
+        browser.bidi(),
+        "default",
+        browser.context(),
+        &state,
+    ))
+    .await
+    .unwrap();
+    // Without restore, the app's own request for that path is gated.
+    let page = format!(
+        "fetch('http://restored.test:8123{}?q').then(r => 'answered', e => 'refused')",
+        plumb_world::snapshot::RESTORE_PATH
+    );
+    let fetched = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": page,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(fetched["result"]["value"], "refused", "{fetched}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let verdicts: Vec<_> = report
+        .handled
+        .iter()
+        .filter(|h| h.url.contains(plumb_world::snapshot::RESTORE_PATH))
+        .map(|h| (h.url.clone(), h.verdict.clone()))
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![(
+            format!(
+                "http://restored.test:8123{}?q",
+                plumb_world::snapshot::RESTORE_PATH
+            ),
+            Verdict::Refused
+        )]
     );
 }
 
