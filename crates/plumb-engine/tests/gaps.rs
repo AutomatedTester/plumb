@@ -79,6 +79,11 @@ struct Repo {
 
 impl Repo {
     fn new() -> Repo {
+        Repo::with_config("")
+    }
+
+    /// One whose `plumb.toml` is `config`.
+    fn with_config(config: &str) -> Repo {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         git(d, &["init", "-q", "-b", "trunk"]);
@@ -86,6 +91,7 @@ impl Repo {
             std::fs::create_dir(d.join(name)).unwrap();
             std::fs::write(d.join(name).join("main.ts"), name).unwrap();
         }
+        std::fs::write(d.join("plumb.toml"), config).unwrap();
         std::fs::write(d.join(".gitignore"), "/target\n").unwrap();
         git(d, &["add", "."]);
         git(d, &["commit", "-q", "-m", "base"]);
@@ -271,6 +277,43 @@ async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
     let after = r.unexercised().await;
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, found[1].id);
+}
+
+#[tokio::test]
+async fn the_session_suggested_is_the_one_likeliest_to_show_the_element() {
+    let r = Repo::with_config(
+        r#"
+[world.snapshots.full]
+setup = "shop/main.ts"
+[[world.overrides]]
+tests = "shop::a*"
+snapshot = "full"
+"#,
+    );
+    let press = &["press"][..];
+    let (old, new) = ([button(1, "Pay", press)], [button(2, "Coupon", press)]);
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    let next = |found: Vec<GapFinding>| {
+        let call = found[0].next[0].clone();
+        assert_eq!(call.method, Method::SessionNew);
+        let test = call.params.unwrap()["test"].as_str().unwrap().to_owned();
+        (test, call.why.unwrap())
+    };
+
+    // After an action, then from a snapshot, then as the app opens.
+    r.record("r2", "shop::pays", At::Now, &[&old, &new], &["Pay"]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::pays");
+    assert!(why.contains("after 1 action"), "{why}");
+    r.record("r3", "shop::adds", At::Now, &[&new], &[]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::adds");
+    assert!(why.contains("snapshot full"), "{why}");
+    r.record("r4", "shop::waits", At::Now, &[&new], &[]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::waits");
+    assert!(!why.contains("snapshot"), "{why}");
 }
 
 #[tokio::test]
