@@ -223,6 +223,13 @@ test("a span goes under the call with its method and host too", () => {
   assert.deepEqual(put({ "http.method": "PUT", "http.url": "http://a.test/cart?x=1" }), [0, 1, [2, [3]]]);
 });
 
+test("a call recorded with its trace alone takes its spans too", () => {
+  const first = call(0, "POST", "http://a.test/quote", "service:b");
+  const { span_id: _, ...origin } = first.origin!;
+  const events = [{ ...first, origin }, span(1, "x", "s0", { "http.method": "POST", "http.target": "/quote" })];
+  assert.deepEqual(shape(traceAt(events, 0)), [[0, [1]]]);
+});
+
 test("a span that names no call, or only one its own process sent, is under none", () => {
   const events = [call(0, "PUT", "http://a.test/cart"), call(1, "POST", "http://b.test/quote", "service:a")];
   assert.deepEqual(shape(traceAt([...events, span(2, "x", "s0")], 0)), [0, 1, 2]);
