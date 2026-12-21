@@ -142,7 +142,10 @@ the `// @live` header, elements by role and name only, no sleeps, and a
 comment that links the session's run. It needs `promote` and must come
 before `session.end`, which forgets the session. A session that used
 pass-through network cannot be promoted, since its test could not
-replay: it fails with `invalid_params`. A forked session's test starts
+replay: it fails with `invalid_params`. A promoted test runs on the daemon
+at `PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
+starts, and opens its session with `dep_hash` set from `PLUMB_DEP_HASH`,
+so its run records the inputs it checked. A forked session's test starts
 from the snapshot it was forked from, named in the result's `snapshot`
 for the test's `[world]` override, and replays the parent's actions after
 it.
