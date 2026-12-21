@@ -23,7 +23,7 @@ use plumb_protocol::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use causes::{Compared, Differing};
+use causes::{Compared, Found};
 
 /// One side of a comparison: a run's record and its events in `seq` order.
 #[derive(Debug, Clone, Copy)]
@@ -233,7 +233,11 @@ fn tree_json(root: &Node) -> Value {
 /// is not (no root yet, an op that does not apply), a diff compares by its
 /// ops alone. A body stored as a blob compares by its hash and leaves the
 /// tree as it was.
-fn trees(all: &[&Event]) -> Trees {
+///
+/// On a virtual clock (`group`), a service's event between two trees of the
+/// same moment and cause does not keep them apart: where it stands is the
+/// operating system's doing.
+fn trees(all: &[&Event], group: bool) -> Trees {
     let mut out = Trees::default();
     // Which events leave a known tree, first, so that the trees of skipped
     // events are never serialized.
@@ -242,9 +246,13 @@ fn trees(all: &[&Event]) -> Trees {
         .iter()
         .map(|e| e.stream == Stream::Tree && matches!(follow(&mut tree, e), Step::Known))
         .collect();
-    for (i, pair) in known.windows(2).enumerate() {
-        if pair == [true, true] && all[i].cause == all[i + 1].cause {
-            out.skip.insert(all[i].seq);
+    for (i, e) in all.iter().enumerate().filter(|(i, _)| known[*i]) {
+        let concurrent = |next: &Event| {
+            group && next.stream == Stream::Service && (next.t, &next.cause) == (e.t, &e.cause)
+        };
+        let next = (i + 1..all.len()).find(|&j| !concurrent(all[j]));
+        if next.is_some_and(|j| known[j] && all[j].cause == e.cause) {
+            out.skip.insert(e.seq);
         }
     }
     let mut tree = None;
@@ -328,17 +336,14 @@ fn units(events: &[&Event], group: bool) -> Vec<Unit> {
 
 /// Pairs the events of two units, each with an equal one, in `seq` order.
 /// Returns the unmatched positions on each side.
-fn pair_up<K: PartialEq>(a: &[K], b: &[K]) -> (Vec<usize>, Vec<usize>) {
-    let mut used = vec![false; b.len()];
-    let mut left = vec![];
-    for (i, x) in a.iter().enumerate() {
-        match (0..b.len()).find(|&j| !used[j] && b[j] == *x) {
-            Some(j) => used[j] = true,
-            None => left.push(i),
-        }
-    }
-    let right = (0..b.len()).filter(|&j| !used[j]).collect();
-    (left, right)
+fn pair_up(a: &[String], b: &[String]) -> (Vec<usize>, Vec<usize>) {
+    let (mut pairs_a, mut pairs_b) = (vec![None; a.len()], vec![None; b.len()]);
+    causes::pair_equal(a, b, &mut pairs_a, &mut pairs_b);
+    let left = |pairs: &[Option<usize>]| {
+        let alone = pairs.iter().enumerate().filter(|(_, p)| p.is_none());
+        alone.map(|(i, _)| i).collect()
+    };
+    (left(&pairs_a), left(&pairs_b))
 }
 
 /// `events` by reference, in `seq` order.
@@ -380,7 +385,8 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
     };
     let a: Vec<&Event> = part(&all_a).into_iter().map(|i| all_a[i]).collect();
     let b: Vec<&Event> = part(&all_b).into_iter().map(|i| all_b[i]).collect();
-    let (tra, trb) = (trees(&a), trees(&b));
+    let group = on_virtual_clock(&all_a) && on_virtual_clock(&all_b);
+    let (tra, trb) = (trees(&a, group), trees(&b, group));
     let (oa, ob) = (app_origin(&all_a), app_origin(&all_b));
     let keys = |side: &[&Event], tr: &Trees, origin: Option<&str>| -> Vec<Key> {
         side.iter()
@@ -391,7 +397,6 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
             .collect()
     };
     let (ka, kb) = (keys(&a, &tra, oa.as_deref()), keys(&b, &trb, ob.as_deref()));
-    let group = on_virtual_clock(&all_a) && on_virtual_clock(&all_b);
     // Skipped tree events stand alone, so dropping their units after
     // grouping leaves every other unit as it was.
     let skipped = |side: &[&Event], tr: &Trees, units: Vec<Unit>| -> Vec<Unit> {
@@ -468,9 +473,10 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
             .unwrap_or(DivergenceKind::Changed)
     };
     // The differing event in each run, as positions in `a` and `b`.
-    let (kind, at_a, at_b) = match unit_kind {
-        DivergenceKind::Extra => (unit_kind, Some(ua[n][0]), None),
-        DivergenceKind::Missing => (unit_kind, None, Some(ub[n][0])),
+    // With them, every event there without a match.
+    let (kind, at_a, at_b, alone_a, alone_b) = match unit_kind {
+        DivergenceKind::Extra => (unit_kind, Some(ua[n][0]), None, ua[n].clone(), vec![]),
+        DivergenceKind::Missing => (unit_kind, None, Some(ub[n][0]), vec![], ub[n].clone()),
         DivergenceKind::Changed => {
             let (ra, rb) = (&ua[n], &ub[n]);
             let pick = |u: &Unit, texts: &[String]| -> Vec<String> {
@@ -478,13 +484,15 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
             };
             let (left, right) = pair_up(&pick(ra, &ta), &pick(rb, &tb));
             result.aligned += (ra.len() - left.len()) as u64;
-            let (x, y) = (left.first().map(|&i| ra[i]), right.first().map(|&j| rb[j]));
+            let left: Unit = left.into_iter().map(|i| ra[i]).collect();
+            let right: Unit = right.into_iter().map(|j| rb[j]).collect();
+            let (x, y) = (left.first().copied(), right.first().copied());
             let kind = match (x, y) {
                 (Some(_), Some(_)) => DivergenceKind::Changed,
                 (Some(_), None) => DivergenceKind::Extra,
                 _ => DivergenceKind::Missing,
             };
-            (kind, x, y)
+            (kind, x, y, left, right)
         }
     };
     let outcomes_differ = matches!(
@@ -532,18 +540,27 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
             texts: &tb,
             skipped: &skip_b,
         },
-        Differing {
-            run: at_a,
-            baseline: at_b,
+        &Found {
+            kind: unit_kind,
+            run: &alone_a,
+            baseline: &alone_b,
+            grouped: group,
         },
     );
-    let (kind, at_a, at_b, behind) = match followed {
-        Some(f) => (f.lead.kind(), f.lead.run, f.lead.baseline, f.causes),
-        None => (kind, at_a, at_b, vec![]),
+    let (kind, at_a, at_b, place, behind, left_out) = match followed {
+        Some(f) => {
+            let (lead, kind) = (f.lead, f.lead.kind());
+            (kind, lead.run, lead.baseline, f.place, f.causes, f.left_out)
+        }
+        None => (kind, at_a, at_b, None, vec![], 0),
     };
     let event = at_a.map(|i| a[i].clone());
     let counterpart = at_b.map(|j| b[j].clone());
-    let (run_at, base_at) = (here(&a, &ua, at_a), here(&b, &ub, at_b));
+    let place = |side: &[&Event], units: &[Unit], own: Option<usize>| match (own, place) {
+        (None, Some(seq)) => seq,
+        _ => here(side, units, own),
+    };
+    let (run_at, base_at) = (place(&a, &ua, at_a), place(&b, &ub, at_b));
     let (before, after) = frames_around(&all_a, run_at);
     let (baseline_before, baseline_after) = frames_around(&all_b, base_at);
 
@@ -590,7 +607,7 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
     result.outcome = DivergeOutcome::Diverged;
     result.first = Some(Divergence {
         kind,
-        line: line::with_causes(line, &causes),
+        line: line::with_causes(line, &causes, left_out),
         process: origin
             .and_then(|e| e.origin.as_ref())
             .map(|o| o.process.clone()),

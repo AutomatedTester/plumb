@@ -2,7 +2,7 @@
 //! two runs, which of them the report starts from, and which are behind it
 //! (`spec/diverge.md`, "Following the cause").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use plumb_protocol::{
     protocol::DivergenceKind,
@@ -106,71 +106,132 @@ fn subject(key: &Key, closely: bool) -> String {
 /// The report's event and the ones behind it.
 pub(crate) struct Followed {
     pub lead: Differing,
+    /// Where a run that has no such event stands when the other has it: the
+    /// `seq` of the nearest earlier event with a pair.
+    pub place: Option<u64>,
     /// From the nearest cause to the deepest.
     pub causes: Vec<Differing>,
+    /// How many causes past [`MAX_CAUSES`] were left out.
+    pub left_out: usize,
 }
 
-/// Follows the trace of `found`, the first difference, when it happened in
-/// a service. `None` when there is no trace to follow, or nothing the test
-/// saw differs in it: the first difference is then reported itself.
-pub(crate) fn follow(a: &Compared, b: &Compared, found: Differing) -> Option<Followed> {
-    let (side, at) = match (found.run, found.baseline) {
-        (Some(i), _) => (a, i),
-        (None, Some(j)) => (b, j),
-        (None, None) => return None,
+/// What the walk found: the kind of its first difference, and the events
+/// there without a match in each run.
+pub(crate) struct Found<'a> {
+    pub kind: DivergenceKind,
+    pub run: &'a [usize],
+    pub baseline: &'a [usize],
+    /// Whether both runs are on a virtual clock, so events that share a
+    /// time and a cause are concurrent.
+    pub grouped: bool,
+}
+
+/// Pairs what is equal in `a` and `b`, in order, leaving alone what has a
+/// pair in `pairs_a` or `pairs_b` already.
+pub(crate) fn pair_equal(
+    a: &[String],
+    b: &[String],
+    pairs_a: &mut [Option<usize>],
+    pairs_b: &mut [Option<usize>],
+) {
+    let mut free: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (j, y) in b.iter().enumerate() {
+        if pairs_b[j].is_none() {
+            free.entry(y).or_default().push_back(j);
+        }
+    }
+    for (i, x) in a.iter().enumerate() {
+        if pairs_a[i].is_some() {
+            continue;
+        }
+        if let Some(j) = free.get_mut(x.as_str()).and_then(VecDeque::pop_front) {
+            pairs_a[i] = Some(j);
+            pairs_b[j] = Some(i);
+        }
+    }
+}
+
+/// Follows the trace of a first difference that happened in a service.
+/// `None` when no service's event with a trace is part of it, or nothing
+/// the test saw differs in its trace: the first difference is then reported
+/// itself.
+pub(crate) fn follow(a: &Compared, b: &Compared, found: &Found) -> Option<Followed> {
+    let of_service = |side: &Compared, at: &[usize]| {
+        let mut events = at.iter().map(|&i| side.events[i]);
+        let e = events.find(|e| service(e).is_some() && trace(e).is_some())?;
+        let id = trace(e)?;
+        side.traces().iter().position(|t| *t == id)
     };
-    let event = side.events[at];
-    service(event)?;
-    let id = trace(event)?;
     // All before the first difference matched, so the trace is at the same
     // place in both runs.
-    let place = side.traces().iter().position(|t| *t == id)?;
+    let place = of_service(a, found.run).or_else(|| of_service(b, found.baseline))?;
     let (ta, tb) = (
         a.of_trace(a.traces().get(place).copied()),
         b.of_trace(b.traces().get(place).copied()),
     );
 
+    // Unless it is an action only one run has.
+    if found.kind != DivergenceKind::Changed {
+        let action = |side: &Compared, t: &[usize]| {
+            let mut t = t.iter().copied();
+            t.find(|&i| side.events[i].stream == Stream::Action)
+        };
+        let (x, y) = (action(a, &ta), action(b, &tb));
+        let other_missing = ta.is_empty() || tb.is_empty();
+        let differ = matches!((x, y), (Some(x), Some(y)) if a.texts[x] != b.texts[y]);
+        if other_missing || differ {
+            let lead = match found.kind {
+                DivergenceKind::Extra => Differing {
+                    run: Some(x?),
+                    baseline: None,
+                },
+                _ => Differing {
+                    run: None,
+                    baseline: Some(y?),
+                },
+            };
+            return Some(Followed {
+                lead,
+                place: None,
+                causes: vec![],
+                left_out: 0,
+            });
+        }
+    }
+
     // Each event's pair in the other run, in three rounds.
     let mut pair_a: Vec<Option<usize>> = vec![None; ta.len()];
     let mut pair_b: Vec<Option<usize>> = vec![None; tb.len()];
-    let mut equal = vec![false; ta.len()];
-    let mut round = |pa: &[String], pb: &[String], same: bool| {
-        for i in 0..ta.len() {
-            if pair_a[i].is_some() {
-                continue;
-            }
-            if let Some(j) = (0..tb.len()).find(|&j| pair_b[j].is_none() && pa[i] == pb[j]) {
-                pair_a[i] = Some(j);
-                pair_b[j] = Some(i);
-                equal[i] = same;
-            }
-        }
+    let texts = |c: &Compared, t: &[usize]| -> Vec<String> {
+        t.iter().map(|&i| c.texts[i].clone()).collect()
     };
-    let texts = |c: &Compared, t: &[usize]| t.iter().map(|&i| c.texts[i].clone()).collect();
+    pair_equal(&texts(a, &ta), &texts(b, &tb), &mut pair_a, &mut pair_b);
+    let equal: Vec<bool> = pair_a.iter().map(Option::is_some).collect();
     let subjects = |c: &Compared, t: &[usize], closely| -> Vec<String> {
         t.iter().map(|&i| subject(&c.keys[i], closely)).collect()
     };
-    let (xa, xb): (Vec<String>, Vec<String>) = (texts(a, &ta), texts(b, &tb));
-    round(&xa, &xb, true);
     for closely in [true, false] {
-        round(
+        pair_equal(
             &subjects(a, &ta, closely),
             &subjects(b, &tb, closely),
-            false,
+            &mut pair_a,
+            &mut pair_b,
         );
     }
 
     // In this run's order; what only the baseline has comes just after the
     // nearest event before it that has a pair.
-    let mut differing: Vec<((usize, usize), Differing)> = vec![];
+    let mut differing: Vec<((usize, usize), Differing, Option<u64>)> = vec![];
+    let mut before = None;
     for (i, pair) in pair_a.iter().enumerate() {
         if !equal[i] {
             let d = Differing {
                 run: Some(ta[i]),
                 baseline: pair.map(|j| tb[j]),
             };
-            differing.push(((i + 1, 0), d));
+            differing.push(((i + 1, 0), d, before));
         }
+        before = pair.map(|j| b.events[tb[j]].seq).or(before);
     }
     let mut after = 0;
     for (j, pair) in pair_b.iter().enumerate() {
@@ -181,28 +242,46 @@ pub(crate) fn follow(a: &Compared, b: &Compared, found: Differing) -> Option<Fol
                     run: None,
                     baseline: Some(tb[j]),
                 };
-                differing.push(((after, j + 1), d));
+                let before = after.checked_sub(1).map(|i| a.events[ta[i]].seq);
+                differing.push(((after, j + 1), d, before));
             }
         }
     }
-    differing.sort_by_key(|(place, _)| *place);
-    let differing: Vec<Differing> = differing.into_iter().map(|(_, d)| d).collect();
+    differing.sort_by_key(|(place, ..)| *place);
 
     let event = |d: &Differing| match (d.run, d.baseline) {
         (Some(i), _) => a.events[i],
         (None, j) => b.events[j.unwrap_or_default()],
     };
-    let lead = differing
+    let at = differing
         .iter()
-        .position(|d| event(d).stream == Stream::Tree)
-        .or_else(|| differing.iter().position(|d| service(event(d)).is_none()))?;
-    let mut causes: Vec<Differing> = differing[..lead].iter().rev().copied().collect();
-    if causes.len() > MAX_CAUSES {
-        let half = MAX_CAUSES / 2;
-        causes.drain(half..causes.len() - half);
+        .position(|(_, d, _)| event(d).stream == Stream::Tree)
+        .or_else(|| {
+            let mut all = differing.iter();
+            all.position(|(_, d, _)| service(event(d)).is_none())
+        })?;
+    let (_, lead, place) = differing[at];
+    // A service's event that shares the lead's moment stands where the
+    // operating system put it, so one after the lead can be behind it.
+    let concurrent = |e: &Event| {
+        let lead = event(&lead);
+        found.grouped && service(e).is_some() && (e.t, &e.cause) == (lead.t, &lead.cause)
+    };
+    let nearer = differing[..at].iter().rev();
+    let later = differing[at + 1..].iter();
+    let mut causes: Vec<Differing> = nearer
+        .chain(later.filter(|(_, d, _)| concurrent(event(d))))
+        .map(|(_, d, _)| *d)
+        .collect();
+    let left_out = causes.len().saturating_sub(MAX_CAUSES);
+    let half = MAX_CAUSES / 2;
+    if left_out > 0 {
+        causes.drain(half..half + left_out);
     }
     Some(Followed {
-        lead: differing[lead],
+        lead,
+        place,
         causes,
+        left_out,
     })
 }

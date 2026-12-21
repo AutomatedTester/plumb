@@ -115,28 +115,47 @@ fn describe(e: &Event) -> String {
     what.unwrap_or_else(|| value(Some(b)))
 }
 
-/// The first place, in document order, where two values differ, as a path
-/// and the value on each side.
-fn first_difference<'a>(
+/// A path and the value on each side there.
+type Difference<'a> = (String, Option<&'a Value>, Option<&'a Value>);
+
+/// The first place where two compared bodies differ. In a tree, what a
+/// node is comes before where it is: a changed name usually moves its
+/// bounds too, and the name says more.
+fn first_difference<'a>(a: &'a Value, b: &'a Value) -> Option<Difference<'a>> {
+    let whole = |skip| differs(String::new(), Some(a), Some(b), skip);
+    if a.get("tree").is_some() {
+        return whole(Some("bounds")).or_else(|| whole(None));
+    }
+    whole(None)
+}
+
+/// The first place, in document order, where two values differ, leaving
+/// out fields named `skip`. A node's children come after its own fields.
+fn differs<'a>(
     path: String,
     a: Option<&'a Value>,
     b: Option<&'a Value>,
-) -> Option<(String, Option<&'a Value>, Option<&'a Value>)> {
+    skip: Option<&str>,
+) -> Option<Difference<'a>> {
     match (a, b) {
         (Some(Value::Object(x)), Some(Value::Object(y))) => {
             let mut keys: Vec<&String> = x.keys().collect();
             keys.extend(y.keys().filter(|k| !x.contains_key(*k)));
+            if skip.is_some() {
+                keys.retain(|k| skip != Some(k.as_str()));
+                keys.sort_by_key(|k| *k == "children");
+            }
             keys.into_iter().find_map(|k| {
                 let p = if path.is_empty() {
                     k.clone()
                 } else {
                     format!("{path}.{k}")
                 };
-                first_difference(p, x.get(k), y.get(k))
+                differs(p, x.get(k), y.get(k), skip)
             })
         }
         (Some(Value::Array(x)), Some(Value::Array(y))) => (0..x.len().max(y.len()))
-            .find_map(|i| first_difference(format!("{path}[{i}]"), x.get(i), y.get(i))),
+            .find_map(|i| differs(format!("{path}[{i}]"), x.get(i), y.get(i), skip)),
         _ if a == b => None,
         _ => Some((path, a, b)),
     }
@@ -160,7 +179,7 @@ pub(crate) fn cause(
     let line = match (event, counterpart) {
         (Some((e, x)), Some((_, y))) => {
             let lead = named(e, subject(e).unwrap_or_else(|| stream(e.stream).into()));
-            match first_difference(String::new(), Some(x), Some(y)) {
+            match first_difference(x, y) {
                 Some((path, x, y)) => {
                     let path = cut(&path, MAX_PART);
                     format!("{lead}: {path} is {}, was {}", value(x), value(y))
@@ -177,7 +196,8 @@ pub(crate) fn cause(
 
 /// The report followed by its causes, each after `because`: the deepest
 /// always, then as many of the nearest as fit.
-pub(crate) fn with_causes(line: String, causes: &[Cause]) -> String {
+/// `left_out` more were not listed at all.
+pub(crate) fn with_causes(line: String, causes: &[Cause], left_out: usize) -> String {
     let Some((deepest, nearer)) = causes.split_last() else {
         return line;
     };
@@ -186,7 +206,7 @@ pub(crate) fn with_causes(line: String, causes: &[Cause]) -> String {
     let last = words(deepest);
     // Room for the deepest and for saying how many were left out.
     let room = MAX_WITH_CAUSES - last.chars().count() - 24;
-    let mut left = nearer.len();
+    let mut left = nearer.len() + left_out;
     for c in nearer {
         let next = words(c);
         if out.chars().count() + next.chars().count() > room {
@@ -220,7 +240,7 @@ pub(crate) fn report(
                 compared_c.cloned().unwrap_or_default(),
             );
             let diff = (e.stream == c.stream)
-                .then(|| first_difference(String::new(), Some(&ea), Some(&ca)))
+                .then(|| first_difference(&ea, &ca))
                 .flatten()
                 .filter(|(path, _, _)| !path.is_empty());
             match diff {
