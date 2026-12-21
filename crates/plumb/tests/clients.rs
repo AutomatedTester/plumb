@@ -17,8 +17,8 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, ItemOutcome, RunItem,
-        TestRunParams, TimelineQueryParams,
+        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, GraphGapsParams,
+        GraphGapsResult, ItemOutcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Stream},
 };
@@ -136,6 +136,35 @@ impl Engine for Shared {
             }))
             .unwrap()
         })
+    }
+    async fn graph_gaps(&self, p: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("graph.gaps {}", serde_json::to_string(&p).unwrap()));
+        if p.base.as_deref() == Some("nope") {
+            return Err(Error::new(ErrorKind::NotFound, "no revision \"nope\""));
+        }
+        let finding = |id: &str, target: &str, line: &str, next: Value| json!({"id": id, "target": target, "line": line, "next": [next]});
+        Ok(serde_json::from_value(json!({
+            "base": "0123456789abcdef0123456789abcdef01234567",
+            "run": [],
+            "unexercised": [finding(
+                "g:1",
+                "button \"Empty cart\"",
+                "the new button \"Empty cart\" is on screen in 8 tests and no test acts on it",
+                json!({"method": "session.new", "params": {"test": "a b"}, "why": "it shows it"}),
+            )],
+            "blocked": [finding(
+                "g:2",
+                "py:pricing",
+                "pricing::quote failed, so not run: 9 tests of npm:shop",
+                json!({"method": "test.run", "params": {"selection": "affected"}}),
+            )],
+            "bytes": 0,
+            "handles": []
+        }))
+        .unwrap())
     }
 }
 
@@ -605,6 +634,47 @@ fn diverge_without_a_baseline_is_a_usage_error() {
     let (code, _, err) = run(&["diverge", "r1", "--daemon", &url]);
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("no baseline for run \"r1\""), "{err}");
+}
+
+// ------------------------------------------------------------------- gaps
+
+const GAPS: &str = r#"changes since 0123456789ab
+
+run: none
+
+unexercised: new elements no test acts on
+  the new button "Empty cart" is on screen in 8 tests and no test acts on it
+    plumb session new --test 'a b'  # it shows it
+
+unverified: not worked out
+
+blocked: tests an earlier failure kept from running
+  pricing::quote failed, so not run: 9 tests of npm:shop
+    plumb test run --selection affected
+"#;
+
+#[test]
+fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let (code, out, err) = run(&["gaps", "--base", "trunk", "--daemon", &url]);
+    assert_eq!(code, 0, "gaps are not a failure: {err}");
+    assert_eq!(out, GAPS);
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        ["graph.gaps {\"base\":\"trunk\"}"]
+    );
+    // The method's own command reads the same.
+    let (code, out, err) = run(&["graph", "gaps", "--daemon", &url]);
+    assert_eq!((code, out.as_str()), (0, GAPS), "{err}");
+}
+
+#[test]
+fn gaps_since_an_unknown_revision_is_a_usage_error() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, _, err) = run(&["gaps", "--base", "nope", "--daemon", &url]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("no revision \"nope\""), "{err}");
 }
 
 // ---------------------------------------------------------------- the daemon itself
