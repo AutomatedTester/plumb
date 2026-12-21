@@ -14,7 +14,7 @@ use std::{
 use plumb_browser::chromium::Chromium;
 use plumb_build::npm::Npm;
 use plumb_protocol::{
-    timeline::NetworkPhase,
+    timeline::{AnsweredBy, NetworkPhase},
     tool::{ToolError, ToolResult},
     world::{RequestMatch, Tape, World},
 };
@@ -102,6 +102,7 @@ impl SessionGate {
         Annotator {
             verdicts: self.interceptor.verdicts(),
             polls: self.polls.clone(),
+            passed_through: Default::default(),
         }
     }
 
@@ -205,9 +206,18 @@ fn tape_file(root: &Path, world: &World, test: &str, mode: Mode) -> ToolResult<O
 pub(crate) struct Annotator {
     verdicts: Verdicts,
     polls: Vec<RequestMatch>,
+    /// Whether a pass-through host has answered any request yet.
+    passed_through: std::sync::atomic::AtomicBool,
 }
 
 impl Annotator {
+    /// Whether a pass-through host has answered any of the session's
+    /// requests: its run used the real network, so no tape replays it.
+    pub(crate) fn passed_through(&self) -> bool {
+        self.passed_through
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Adds the gate's decision to a network event's body. Every step of
     /// a request that fits a declared poll is periodic; that is known from
     /// its method and URL, since the gate may not have decided yet when the
@@ -232,6 +242,10 @@ impl Annotator {
         };
         match (phase, &handled.verdict) {
             (NetworkPhase::Response, Verdict::Answered(Some(by))) => {
+                if matches!(by, AnsweredBy::PassThrough { .. }) {
+                    self.passed_through
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 if let Ok(by) = serde_json::to_value(by) {
                     body["answered_by"] = by;
                 }
