@@ -18,7 +18,7 @@ let mail: Server | undefined;
 /** What the mail provider was sent, in order, and how it answers next. */
 const sent: unknown[] = [];
 const mailStatus = { next: 202 };
-let delivered: (body: unknown) => void = () => undefined;
+let delivered: () => void = () => undefined;
 
 before(async () => {
   if (skip) return;
@@ -31,10 +31,9 @@ before(async () => {
     let body = "";
     req.on("data", (chunk: Buffer) => (body += chunk.toString()));
     req.on("end", () => {
-      const parsed: unknown = JSON.parse(body);
-      sent.push(parsed);
+      sent.push(JSON.parse(body));
       res.writeHead(mailStatus.next).end();
-      delivered(parsed);
+      delivered();
     });
   });
   await new Promise<void>((resolve) => mail!.listen(0, "127.0.0.1", resolve));
@@ -51,9 +50,14 @@ after(async () => {
   pg?.stop();
 });
 
-/** The next email the mail provider receives. */
-function nextEmail(): Promise<unknown> {
-  return new Promise((resolve) => (delivered = resolve));
+/** The receipt for an order, once the mail provider has received it. */
+async function receiptFor(number: number): Promise<unknown> {
+  const subject = `Order ${number} confirmed`;
+  for (;;) {
+    const found = sent.find((e) => (e as { subject: string }).subject === subject);
+    if (found) return found;
+    await new Promise<void>((resolve) => (delivered = resolve));
+  }
 }
 
 async function call(method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
@@ -156,7 +160,6 @@ test("paying places the order, closes the cart and emails a receipt", { skip }, 
   const id = await newCart();
   await call("PUT", `/api/carts/${id}/items/BEANS-250`, { quantity: 2 });
   await call("PUT", `/api/carts/${id}/code`, { code: "WELCOME10" });
-  const email = nextEmail();
   const r = await call("POST", `/api/carts/${id}/checkout`, { card: 1 });
   assert.equal(r.status, 201);
   const order = r.body.order;
@@ -164,7 +167,7 @@ test("paying places the order, closes the cart and emails a receipt", { skip }, 
   assert.equal(order.total_cents, 1836);
   assert.deepEqual(order.card, { brand: "Visa", last4: "4242" });
   assert.equal(order.email.to, "sam@example.com");
-  assert.deepEqual(await email, {
+  assert.deepEqual(await receiptFor(order.number), {
     to: "sam@example.com",
     subject: `Order ${order.number} confirmed`,
     text: `Thank you for your order. You paid £18.36 with your Visa ending 4242.`,
@@ -199,11 +202,35 @@ test("an order is placed even when the mail provider fails", { skip }, async () 
   const id = await newCart();
   await call("PUT", `/api/carts/${id}/items/FILTERS-100`, { quantity: 1 });
   mailStatus.next = 503;
-  const email = nextEmail();
   const r = await call("POST", `/api/carts/${id}/checkout`, { card: 1 });
   assert.equal(r.status, 201);
-  await email;
+  await receiptFor(r.body.order.number);
   mailStatus.next = 202;
+});
+
+test("paying for one cart several times at once places one order", { skip }, async () => {
+  const id = await newCart();
+  await call("PUT", `/api/carts/${id}/items/MUG`, { quantity: 1 });
+  const replies = await Promise.all([1, 2, 3, 4].map(() => call("POST", `/api/carts/${id}/checkout`, { card: 1 })));
+  const statuses = replies.map((r) => r.status).sort();
+  assert.deepEqual(statuses, [201, 409, 409, 409]);
+});
+
+test("a change racing a payment lands before the order or is refused", { skip }, async () => {
+  const id = await newCart();
+  await call("PUT", `/api/carts/${id}/items/MUG`, { quantity: 1 });
+  const [paid, changed] = await Promise.all([
+    call("POST", `/api/carts/${id}/checkout`, { card: 1 }),
+    call("PUT", `/api/carts/${id}/items/BEANS-250`, { quantity: 1 }),
+  ]);
+  assert.equal(paid.status, 201);
+  const skus = paid.body.order.lines.map((l: { sku: string }) => l.sku);
+  if (changed.status === 200) assert.deepEqual(skus, ["MUG", "BEANS-250"]);
+  else assert.deepEqual([changed.status, skus], [409, ["MUG"]]);
+});
+
+test("a path with a malformed escape is 404", { skip }, async () => {
+  assert.deepEqual(await call("GET", "/api/carts/%E0"), { status: 404, body: { error: "not_found" } });
 });
 
 test("an unknown route is 404", { skip }, async () => {
