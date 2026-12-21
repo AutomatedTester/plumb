@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import textwrap
-import unittest
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 
@@ -58,7 +57,7 @@ def run(*code, timeout=30):
     return out.stdout.strip()
 
 
-class ServerTest(unittest.TestCase):
+class TestServer:
     def test_a_request_is_work_in_its_trace_and_recorded_received_and_answered(self):
         out = run(
             """
@@ -95,23 +94,21 @@ class ServerTest(unittest.TestCase):
             """
         )
         lines = out.split("\n")
-        self.assertEqual(lines[0], "200 hello")
-        self.assertEqual(lines[1], "404")
-        self.assertEqual(
-            lines[2],
-            '[[{"kind": "request", "id": "GET /hello?x=1", "trace_id": "e57fce2c132181f13b920beb08962d01"}],'
-            ' "e57fce2c132181f13b920beb08962d01"]',
+        assert lines[0] == "200 hello"
+        assert lines[1] == "404"
+        assert (
+            lines[2] == '[[{"kind": "request", "id": "GET /hello?x=1", "trace_id": "e57fce2c132181f13b920beb08962d01"}],'
+            ' "e57fce2c132181f13b920beb08962d01"]'
         )
-        self.assertEqual(lines[3], "[]")
+        assert lines[3] == "[]"
         requests = [line for line in lines[4:] if '"request"' in line]
-        self.assertEqual(
-            requests,
-            [
+        assert (
+            requests == [
                 '[{"kind": "request", "method": "GET", "path": "/hello?x=1", "phase": "received"}, "e57fce2c132181f13b920beb08962d01"]',
                 '[{"kind": "request", "method": "GET", "path": "/hello?x=1", "phase": "answered", "status": 200}, "e57fce2c132181f13b920beb08962d01"]',
                 '[{"kind": "request", "method": "GET", "path": "/missing", "phase": "received"}, null]',
                 '[{"kind": "request", "method": "GET", "path": "/missing", "phase": "answered", "status": 404}, null]',
-            ],
+            ]
         )
 
     def test_aiohttp_imported_after_the_probe_installs_is_instrumented(self):
@@ -137,10 +134,10 @@ class ServerTest(unittest.TestCase):
             asyncio.run(main())
             """
         )
-        self.assertEqual(out.split("\n"), ["False", "1"])
+        assert out.split("\n") == ["False", "1"]
 
 
-class WebSocketTest(unittest.TestCase):
+class TestWebSocket:
     def test_an_open_websocket_is_answered_and_not_work(self):
         out = run(
             """
@@ -169,10 +166,10 @@ class WebSocketTest(unittest.TestCase):
             asyncio.run(main())
             """,
         )
-        self.assertEqual(out.split("\n"), ["work: 0", "101"])
+        assert out.split("\n") == ["work: 0", "101"]
 
 
-class ImportTest(unittest.TestCase):
+class TestImport:
     def test_looking_for_aiohttp_without_importing_it_leaves_the_hook(self):
         out = run(
             """
@@ -183,7 +180,7 @@ class ImportTest(unittest.TestCase):
             print(aiohttp.web_protocol.RequestHandler._handle_request.__qualname__)
             """
         )
-        self.assertNotIn("RequestHandler", out)
+        assert "RequestHandler" not in out
 
     def test_instrumenting_that_fails_never_breaks_the_import_even_when_warnings_are_errors(self):
         out = run(
@@ -197,10 +194,10 @@ class ImportTest(unittest.TestCase):
             print(csv.__name__)
             """
         )
-        self.assertEqual(out, "csv")
+        assert out == "csv"
 
 
-class ClientTest(unittest.TestCase):
+class TestClient:
     def test_headers_given_as_an_iterator_are_all_sent(self):
         out = run(
             """
@@ -233,7 +230,7 @@ class ClientTest(unittest.TestCase):
             asyncio.run(main())
             """,
         )
-        self.assertEqual(out, "k 00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01")
+        assert out == "k 00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
 
 
     def test_a_call_made_while_serving_carries_the_trace_and_is_message_work(self):
@@ -286,25 +283,25 @@ class ClientTest(unittest.TestCase):
             """
         )
         lines = out.split("\n")
-        self.assertEqual(lines[0], "echo")
+        assert lines[0] == "echo"
         echo_url = lines[1]
         own = "00-11111111111111111111111111111111-2222222222222222-01"
         header = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
         # The last call is the test's own, made outside the probe's trace.
-        self.assertEqual(lines[2], '["%s", "%s", null]' % (header, own))
+        assert lines[2] == '["%s", "%s", null]' % (header, own)
         trace_id = "e57fce2c132181f13b920beb08962d01"
         message = {"kind": "message", "id": "GET %s/echo" % echo_url}
         import json
 
         during = json.loads(lines[3])
-        self.assertEqual(during[0], [dict(message, trace_id=trace_id)])
-        self.assertEqual(during[1], [dict(message, trace_id=trace_id)])
+        assert during[0] == [dict(message, trace_id=trace_id)]
+        assert during[1] == [dict(message, trace_id=trace_id)]
         # The test's own call from outside any request is work with no trace.
-        self.assertEqual(during[2], [message])
-        self.assertEqual(lines[4], "[]")
+        assert during[2] == [message]
+        assert lines[4] == "[]"
 
 
-class ClockTest(unittest.TestCase):
+class TestClock:
     def test_aiohttp_own_timers_are_not_work_or_due_but_the_handler_timers_are(self):
         out = run(
             """
@@ -362,15 +359,12 @@ class ClockTest(unittest.TestCase):
             """
         )
         lines = out.split("\n")
-        self.assertEqual(lines[:2], ["hello", "later"])
+        assert lines[:2] == ["hello", "later"]
         import json
 
         states = json.loads(lines[2])
         start = 946684800000
-        self.assertEqual(states[0], {"now_ms": start, "fired": 0, "pending": 0, "next_due_ms": None})
-        self.assertEqual(states[1], {"now_ms": start, "fired": 0, "pending": 1, "next_due_ms": start + 1000})
-        self.assertEqual(states[2], {"now_ms": start + 1000, "fired": 0, "pending": 0, "next_due_ms": None})
+        assert states[0] == {"now_ms": start, "fired": 0, "pending": 0, "next_due_ms": None}
+        assert states[1] == {"now_ms": start, "fired": 0, "pending": 1, "next_due_ms": start + 1000}
+        assert states[2] == {"now_ms": start + 1000, "fired": 0, "pending": 0, "next_due_ms": None}
 
-
-if __name__ == "__main__":
-    unittest.main()

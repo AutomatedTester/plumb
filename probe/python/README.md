@@ -60,13 +60,13 @@ Not yet: ASGI servers, and database query and job records (`query` and
 
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
-library; the `test` extra adds the libraries it instruments (aiohttp),
-which its tests serve with:
+library; the `test` extra adds pytest and the libraries it instruments
+(aiohttp), which its tests serve with:
 
 ```sh
 python3 -m venv dist/venv
 dist/venv/bin/python -m pip install -e '.[test]'
-dist/venv/bin/python -m unittest discover -s test -t .
+dist/venv/bin/python -m pytest
 ```
 
 `package.json` holds nothing but those same commands, as the `build` and

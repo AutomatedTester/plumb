@@ -5,7 +5,7 @@
 #
 #   python3 -m venv dist/venv
 #   dist/venv/bin/python -m pip install -e '.[test]'
-#   dist/venv/bin/python -m unittest discover -s test -t .
+#   dist/venv/bin/python -m pytest
 
 [build-system]
 requires = ["hatchling"]
@@ -21,8 +21,13 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-# The libraries the probe instruments, which its tests serve with.
-test = ["aiohttp==3.14.5"]
+# pytest, and the libraries the probe instruments, which its tests serve with.
+test = ["pytest==9.2.0", "aiohttp==3.14.5"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/plumb_probe"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+# No .pytest_cache in the source tree, which the build graph hashes.
+addopts = "-p no:cacheprovider"

@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import textwrap
-import unittest
+import pytest
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 
@@ -41,7 +41,7 @@ def run(code, timeout=20):
     return out.stdout.strip()
 
 
-class InstallTest(unittest.TestCase):
+class TestInstall:
     def test_datetime_and_date_keep_their_types(self):
         out = run(
             """
@@ -56,7 +56,7 @@ class InstallTest(unittest.TestCase):
             print(json.dumps({"d": now.isoformat()}) != "")
             """
         )
-        self.assertEqual(out.split("\n"), ["True", "True True", "True True", "True", "True"])
+        assert out.split("\n") == ["True", "True True", "True True", "True", "True"]
 
     def test_time_struct_functions_read_the_clock(self):
         out = run(
@@ -67,7 +67,7 @@ class InstallTest(unittest.TestCase):
             print(time.ctime() == time.ctime(START / 1000), time.strftime("%Y") == "2000")
             """
         )
-        self.assertEqual(out.split("\n"), ["True True", "True True"])
+        assert out.split("\n") == ["True True", "True True"]
 
     def test_waits_on_a_deadline_in_the_standard_library_keep_real_time(self):
         out = run(
@@ -81,7 +81,7 @@ class InstallTest(unittest.TestCase):
             """,
             timeout=10,
         )
-        self.assertEqual(out, "empty")
+        assert out == "empty"
 
     def test_a_timer_cancelled_after_release_does_not_run(self):
         out = run(
@@ -99,7 +99,7 @@ class InstallTest(unittest.TestCase):
             print(asyncio.run(main()))
             """
         )
-        self.assertEqual(out, "[]")
+        assert out == "[]"
 
     def test_uvloop_is_reported_as_escaped(self):
         out = run(
@@ -112,9 +112,9 @@ class InstallTest(unittest.TestCase):
             print(escaped)
             """
         )
-        self.assertIn("uvloop", out)
+        assert "uvloop" in out
 
-    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
     def test_a_forked_child_draws_its_own_random_numbers(self):
         out = run(
             """
@@ -133,10 +133,10 @@ class InstallTest(unittest.TestCase):
             print(child != "%s %s" % (random.random(), uuid.uuid4()))
             """
         )
-        self.assertEqual(out, "True")
+        assert out == "True"
 
 
-class WsgirefTest(unittest.TestCase):
+class TestWsgiref:
     def test_a_wsgiref_request_is_answered_and_its_work_ends(self):
         out = run(
             """
@@ -167,8 +167,5 @@ class WsgirefTest(unittest.TestCase):
             print(records, p.work.items())
             """
         )
-        self.assertEqual(out, "[('received', None), ('answered', 201)] []")
+        assert out == "[('received', None), ('answered', 201)] []"
 
-
-if __name__ == "__main__":
-    unittest.main()

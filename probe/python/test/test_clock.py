@@ -7,7 +7,7 @@ import contextvars
 import os
 import sys
 import threading
-import unittest
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -64,52 +64,58 @@ class BusyHooks(Hooks):
         return self.is_busy
 
 
-class LibraryTimerTest(unittest.TestCase):
+class TestLibraryTimer:
     """Timers a library sets for itself (keep-alive, timeouts)."""
 
-    def setUp(self):
+    def setup_method(self):
         self.hooks = BusyHooks()
         self.clock = VirtualClock(START, 7, self.hooks)
         self.lt = LoopThread()
-        self.addCleanup(self.lt.close)
+
+    def teardown_method(self):
+        self.lt.close()
 
     def test_are_due_only_while_the_service_has_work(self):
         ran = []
         self.lt.call(lambda: self.clock.call_at(self.lt.loop, 2.0, lambda: ran.append(1), (), None, True))
-        self.assertEqual(self.clock.state(), {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": None})
-        self.assertIsNone(self.clock.next_due())
+        assert self.clock.state() == {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": None}
+        assert self.clock.next_due() is None
         # A held call's timeout is what ends it: advancing to the next due
         # timer must reach it.
         self.hooks.is_busy = True
-        self.assertEqual(self.clock.state(), {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": START + 2000})
-        self.assertEqual(self.clock.next_due(), START + 2000)
+        assert self.clock.state() == {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": START + 2000}
+        assert self.clock.next_due() == START + 2000
         self.clock.advance(START + 2000)
         self.lt.turn()
-        self.assertEqual(ran, [1])
-        self.assertEqual(self.hooks.work, [])
-        self.assertIsNone(self.clock.next_due())
+        assert ran == [1]
+        assert self.hooks.work == []
+        assert self.clock.next_due() is None
 
     def test_wait_for_their_loop_when_it_is_not_running(self):
         stopped = asyncio.new_event_loop()
-        self.addCleanup(stopped.close)
-        self.clock.call_at(stopped, 1.0, lambda: None, (), None, True)
-        self.clock.advance(START + 5000)
-        self.hooks.is_busy = True
-        self.assertEqual(self.clock.next_due(), START + 1000)
+        try:
+            self.clock.call_at(stopped, 1.0, lambda: None, (), None, True)
+            self.clock.advance(START + 5000)
+            self.hooks.is_busy = True
+            assert self.clock.next_due() == START + 1000
+        finally:
+            stopped.close()
 
     def test_cancelled_ones_do_not_pile_up(self):
         timers = [self.clock.call_at(self.lt.loop, 10.0 + i, lambda: None, (), None, True) for i in range(1000)]
         for timer in timers:
             timer.cancel()
-        self.assertLess(len(self.clock._pending) + len(getattr(self.clock, "_library", [])), 200)
+        assert len(self.clock._pending) + len(getattr(self.clock, "_library", [])) < 200
 
 
-class VirtualClockTest(unittest.TestCase):
-    def setUp(self):
+class TestVirtualClock:
+    def setup_method(self):
         self.hooks = Hooks()
         self.clock = VirtualClock(START, 7, self.hooks)
         self.lt = LoopThread()
-        self.addCleanup(self.lt.close)
+
+    def teardown_method(self):
+        self.lt.close()
 
     def at(self, ms, fn):
         """Sets a timer ``ms`` after the clock's start, on the loop."""
@@ -121,11 +127,11 @@ class VirtualClockTest(unittest.TestCase):
         self.at(100, lambda: ran.append(("a", self.clock.now)))
         self.at(200, lambda: ran.append(("c", self.clock.now)))
         self.lt.turn()
-        self.assertEqual(ran, [])
-        self.assertEqual(self.clock.next_due(), START + 100)
+        assert ran == []
+        assert self.clock.next_due() == START + 100
         state = self.clock.advance(START + 250)
-        self.assertEqual(ran, [("a", START + 100), ("b", START + 200), ("c", START + 200)])
-        self.assertEqual(state, {"now_ms": START + 250, "fired": 3, "pending": 0, "next_due_ms": None})
+        assert ran == [("a", START + 100), ("b", START + 200), ("c", START + 200)]
+        assert state == {"now_ms": START + 250, "fired": 3, "pending": 0, "next_due_ms": None}
 
     def test_due_now_runs_as_a_callback_and_is_work_until_it_has(self):
         ran = threading.Event()
@@ -136,30 +142,30 @@ class VirtualClockTest(unittest.TestCase):
             ran.set()
 
         self.at(0, callback)
-        self.assertEqual(self.hooks.work, ["call_at#0"], "work while it runs")
+        assert self.hooks.work == ["call_at#0"], "work while it runs"
         gate.set()
-        self.assertTrue(ran.wait(5))
+        assert ran.wait(5)
         self.lt.turn()
-        self.assertEqual(self.hooks.work, [])
-        self.assertEqual(self.clock.state()["pending"], 0)
+        assert self.hooks.work == []
+        assert self.clock.state()["pending"] == 0
 
     def test_a_cancelled_timer_neither_runs_nor_counts(self):
         ran = []
         t = self.at(100, lambda: ran.append(1))
         self.lt.call(t.cancel)
-        self.assertIsNone(self.clock.next_due())
-        self.assertEqual(self.clock.advance(START + 200)["fired"], 0)
-        self.assertEqual(ran, [])
+        assert self.clock.next_due() is None
+        assert self.clock.advance(START + 200)["fired"] == 0
+        assert ran == []
         # Set and cancelled before the loop turns, as a callback would.
         self.lt.call(
             lambda: self.clock.call_at(self.lt.loop, 0, lambda: ran.append(2), (), contextvars.copy_context()).cancel()
         )
         self.lt.turn()
-        self.assertEqual(ran, [])
-        self.assertEqual(self.hooks.work, [])
+        assert ran == []
+        assert self.hooks.work == []
 
     def test_advance_before_the_clock_s_position_is_an_error(self):
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             self.clock.advance(START - 1)
 
     def test_asyncio_sleep_follows_the_clock(self):
@@ -174,20 +180,17 @@ class VirtualClockTest(unittest.TestCase):
         loop.call_at = lambda when, cb, *args, context=None: self.clock.call_at(loop, when, cb, args, context)
         future = asyncio.run_coroutine_threadsafe(nap(), loop)
         self.lt.turn()
-        self.assertEqual(self.clock.next_due(), START + 1000)
+        assert self.clock.next_due() == START + 1000
         self.clock.advance(START + 1000)
-        self.assertEqual(future.result(5), START + 1000)
+        assert future.result(5) == START + 1000
 
     def test_released_the_clock_runs_on_and_waiting_timers_go_back_to_their_loop(self):
         ran = threading.Event()
         self.at(5, ran.set)
         self.clock.release()
-        self.assertTrue(self.clock.released)
-        self.assertTrue(ran.wait(5))
-        self.assertGreaterEqual(self.clock.now, START)
-        with self.assertRaises(ValueError):
+        assert self.clock.released
+        assert ran.wait(5)
+        assert self.clock.now >= START
+        with pytest.raises(ValueError):
             self.clock.advance(START + 10)
 
-
-if __name__ == "__main__":
-    unittest.main()
