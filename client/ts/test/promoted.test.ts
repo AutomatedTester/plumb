@@ -8,8 +8,10 @@ import { runPromoted, PlumbError, PlumbFailure, PlumbToolError, type Caller, typ
 
 class Fake implements Caller {
   readonly calls: { method: Method; params: unknown }[] = [];
+  constructor(readonly endFails = false) {}
   call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]> {
     this.calls.push({ method, params });
+    if (method === "session.end" && this.endFails) return Promise.reject(new PlumbToolError("daemon gone"));
     const result: unknown = method === "session.new" ? { session: "s1", run: "r1" } : {};
     return Promise.resolve(result as Methods[M]["result"]);
   }
@@ -65,3 +67,23 @@ for (const [what, error] of [
     assert.equal(caller.calls.at(-1)?.method, "session.end");
   });
 }
+
+test("an app failure is not hidden by a session that then fails to end", async () => {
+  const caller = new Fake(true);
+  const { t, todos } = context();
+  await assert.rejects(
+    runPromoted(t, caller, "pays", {}, async () => {
+      throw new PlumbFailure("Pay is disabled");
+    }),
+    PlumbFailure,
+  );
+  assert.deepEqual(todos, []);
+});
+
+test("a session that fails to end after a passing body is a TODO", async () => {
+  const caller = new Fake(true);
+  const { t, todos } = context();
+  await runPromoted(t, caller, "pays", {}, async () => {});
+  assert.equal(todos.length, 1);
+  assert.match(todos[0] ?? "", /daemon gone/);
+});

@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use plumb_daemon::{
-    engine::{Engine, EngineResult, PromoteTarget, Session},
+    engine::{Engine, EngineResult, PromoteTarget, Session, Written},
     Daemon, Dispatch,
 };
 use plumb_protocol::{
     protocol::{
-        ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, ClockAdvanceParams, ClockAdvanceResult, ClockState, Error,
-        ErrorKind, Method, Outcome, SessionPromoteParams, TreeDiff,
+        ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
+        AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, ClockAdvanceParams,
+        ClockAdvanceResult, ClockState, Error, ErrorKind, Method, Outcome, SessionPromoteParams,
+        SnapshotInfo, SnapshotRestoreParams, TreeDiff,
     },
     validate::{errors, Schema},
 };
@@ -49,9 +50,16 @@ impl Engine for App {
         })
     }
 
-    async fn assert_state(&self, _: &Session, _: AssertStateParams) -> EngineResult<AssertResult> {
+    async fn assert_state(&self, _: &Session, p: AssertStateParams) -> EngineResult<AssertResult> {
+        if p.locator.name.as_deref() == Some("Tool") {
+            return Err(plumb_protocol::tool::ToolError::Internal("probe gone".into()).into());
+        }
         Ok(AssertResult {
-            outcome: Outcome::Pass,
+            outcome: if p.locator.name.as_deref() == Some("Broken") {
+                Outcome::Fail
+            } else {
+                Outcome::Pass
+            },
             detail: "ok".into(),
             events: None,
         })
@@ -88,6 +96,28 @@ impl Engine for App {
         unreachable!()
     }
 
+    async fn app_lifecycle(
+        &self,
+        _: &Session,
+        _: AppLifecycleParams,
+    ) -> EngineResult<AppLifecycleResult> {
+        Ok(AppLifecycleResult { version: 4, seq: 9 })
+    }
+
+    async fn snapshot_restore(
+        &self,
+        _: &Session,
+        p: SnapshotRestoreParams,
+    ) -> EngineResult<SnapshotInfo> {
+        Ok(SnapshotInfo {
+            id: p.id,
+            name: "cart-with-3-items".into(),
+            blob: format!("sha256:{}", "b".repeat(64)),
+            bytes: 10,
+            databases: None,
+        })
+    }
+
     async fn promote_to(
         &self,
         _: &Session,
@@ -103,12 +133,15 @@ impl Engine for App {
         })
     }
 
-    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<()> {
+    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
         self.written
             .lock()
             .unwrap()
             .push((target.path.clone(), code.to_string()));
-        Ok(())
+        Ok(Written {
+            tape: Some("suite/pays by card.tape.json".into()),
+            snapshot: Some("cart-with-3-items".into()),
+        })
     }
 }
 
@@ -162,6 +195,10 @@ async fn checkout(daemon: &Daemon, s: &str) {
     for (method, params) in calls {
         call(daemon, method, params).await.unwrap();
     }
+    // A tool error leaves no step either.
+    call(daemon, Method::AssertState, json!({"session": s, "locator": {"role": "status", "name": "Tool"}, "expect": {"visible": true}}))
+        .await
+        .unwrap_err();
 }
 
 const GOLDEN: &str = concat!(
@@ -187,6 +224,14 @@ async fn a_session_s_passing_calls_become_a_client_ts_test() {
     assert_eq!(r["path"], "suite/pays by card.test.ts");
     assert_eq!(r["test"], "@app/suite::pays by card");
     assert_eq!(r["run"], run);
+    assert_eq!(
+        r["tape"], "suite/pays by card.tape.json",
+        "the engine's tape is named"
+    );
+    assert_eq!(
+        r["snapshot"], "cart-with-3-items",
+        "the engine's snapshot is named"
+    );
     let code = r["code"].as_str().unwrap();
     let written = engine.written.lock().unwrap().clone();
     assert_eq!(
@@ -299,4 +344,20 @@ async fn a_session_that_used_a_test_handle_cannot_be_promoted() {
         "{}",
         e.message
     );
+}
+
+#[tokio::test]
+async fn an_empty_session_promotes_to_a_test_with_no_steps() {
+    let daemon = Daemon::new(App::default());
+    let (s, _) = start(&daemon).await;
+    let r = call(
+        &daemon,
+        Method::SessionPromote,
+        json!({"session": s, "name": "nothing", "language": "typescript"}),
+    )
+    .await
+    .unwrap();
+    let code = r["code"].as_str().unwrap();
+    assert!(code.contains("import { promoted } from"), "{code}");
+    assert!(!code.contains("await "), "{code}");
 }
