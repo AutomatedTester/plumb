@@ -9,11 +9,13 @@
 //! `timeline.diverge` through plumb-diverge, and the virtual clock
 //! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
-//! browser state.
+//! browser state, and `component.mount`, which mounts a component from
+//! `plumb.toml`'s `[components]` alone in its harness page.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
+mod components;
 mod gate;
 mod snapshots;
 pub mod view;
@@ -35,9 +37,10 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, DivergeParams, DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall,
-        Node, Outcome, RunItem, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        ClockState, ComponentMountParams, ComponentMountResult, DivergeParams, DivergeResult,
+        Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem, SessionSnapshot,
+        SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -71,6 +74,8 @@ pub struct Wired {
     /// The inputs the tests that open sessions run on, when the build
     /// driver said (see [`Wired::with_dep_hash`]).
     dep_hash: Option<Hash>,
+    /// The harness pages `component.mount` has built.
+    pages: Arc<components::Pages>,
 }
 
 impl Wired {
@@ -161,9 +166,10 @@ impl Wired {
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, world.clone(), root),
+            browsers: browser::Browsers::new(None, world.clone(), root.clone()),
             world,
             dep_hash: None,
+            pages: Arc::new(components::Pages::new(&root)),
         })
     }
 
@@ -461,6 +467,20 @@ impl Engine for Wired {
 
     async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
         self.browsers.clock_now(session).await
+    }
+
+    async fn component_mount(
+        &self,
+        session: &Session,
+        params: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        let built = components::built(
+            self.pages.clone(),
+            self.driver.clone(),
+            params.component.clone(),
+        )
+        .await?;
+        self.browsers.component_mount(session, params, built).await
     }
 
     async fn snapshot_save(

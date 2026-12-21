@@ -111,6 +111,12 @@ impl SessionGate {
         self.interceptor.set_app_origin(url);
     }
 
+    /// Serves `fixtures` from now on, each replacing the fixture of its
+    /// name: Plumb's own pages, such as a component's harness page.
+    pub(crate) fn serve(&self, fixtures: Vec<(String, plumb_protocol::world::Fixture)>) {
+        self.interceptor.add_fixtures(fixtures);
+    }
+
     /// The requests refused so far, each named `METHOD url`.
     pub(crate) fn refused(&self) -> Vec<String> {
         self.interceptor
