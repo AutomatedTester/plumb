@@ -2,8 +2,10 @@
 // answered with a stub) is neither a pass nor a fail of the app under test.
 import { PlumbError, PlumbToolError, type ErrorKind, type Stream } from "../../client/ts/src/index.ts";
 
-/** Daemon error kinds that are Plumb's failures, not the app's. */
-const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle"]);
+/** Daemon error kinds that are not the app's failures: Plumb's own, and
+ * capability_denied, which means the session was set up without what the
+ * test needs (spec/agents.md). */
+const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle", "capability_denied"]);
 
 /** The detail of a tool error, or undefined if the error is the app's. */
 export function toolErrorOf(error: unknown): string | undefined {
