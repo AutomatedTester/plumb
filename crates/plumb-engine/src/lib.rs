@@ -184,7 +184,9 @@ impl Wired {
 
     /// `items` with each failing item's reason followed by the first
     /// divergence of its test's run among `runs` (the runs its test run
-    /// made) from that run's accepted baseline, or why there is none.
+    /// made) from that run's accepted baseline, or why there is none. A
+    /// passing item gains a reason only when its run's timeline differs
+    /// from its baseline's on the same inputs: undeclared nondeterminism.
     pub async fn first_divergences(&self, items: Vec<RunItem>, runs: &[String]) -> Vec<RunItem> {
         let (store, root, runs) = (self.store.clone(), self.root.clone(), runs.to_vec());
         let fallback = items.clone();
@@ -676,9 +678,23 @@ fn first_divergences(
         .iter()
         .filter_map(|id| store.run_info(id).ok())
         .collect();
+    // A suite that runs in stages reports a test once per stage; its
+    // timeline changed only once.
+    let mut told = std::collections::HashSet::new();
     items
         .into_iter()
         .map(|mut item| {
+            if item.outcome == ItemOutcome::Pass {
+                if told.contains(&item.name) {
+                    return item;
+                }
+                let before = item.reason.clone();
+                let item = changed_timeline(store, root, item, &infos, all);
+                if item.reason != before {
+                    told.insert(item.name.clone());
+                }
+                return item;
+            }
             if item.outcome != ItemOutcome::Fail {
                 return item;
             }
@@ -735,6 +751,70 @@ fn first_divergences(
             item
         })
         .collect()
+}
+
+/// `item`, a passing test, with a reason when its run's timeline differs
+/// from its accepted baseline's on the same inputs: undeclared
+/// nondeterminism that the outcome alone would hide. Left as it was when
+/// there is no run, no baseline, other inputs or no difference.
+fn changed_timeline(
+    store: &Store,
+    root: &Path,
+    mut item: RunItem,
+    infos: &[Run],
+    all: Option<&[Run]>,
+) -> RunItem {
+    let Some(run) = infos
+        .iter()
+        .rfind(|r| r.test.as_deref() == Some(&item.name) && r.outcome == RunOutcome::Pass)
+    else {
+        return item;
+    };
+    // Without a dependency hash no two runs have the same inputs.
+    if run.dep_hash.is_none() {
+        return item;
+    }
+    // The baseline is an earlier invocation's: a test that opens several
+    // sessions makes runs that differ from each other by design.
+    let read;
+    let all = match all {
+        Some(all) => all,
+        None => match store.runs() {
+            Ok(runs) => {
+                read = runs;
+                &read
+            }
+            Err(_) => return item,
+        },
+    };
+    let earlier: Vec<Run> = all
+        .iter()
+        .filter(|r| r.id == run.id || !infos.iter().any(|i| i.id == r.id))
+        .cloned()
+        .collect();
+    let all = Some(earlier.as_slice());
+    let params = DivergeParams {
+        run: run.id.clone(),
+        baseline: None,
+        max_bytes: None,
+    };
+    let Ok(result) = diverge_among(store, root, &params, all) else {
+        return item;
+    };
+    let (true, Some(first)) = (result.same_inputs, result.first) else {
+        return item;
+    };
+    let note = format!(
+        "undeclared nondeterminism: same inputs, another timeline; \
+         first divergence from {} in run {}: {}",
+        result.baseline, run.id, first.line
+    );
+    let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    item.reason = Some(match item.reason.take() {
+        Some(reason) => format!("{reason}; {note}"),
+        None => note,
+    });
+    item
 }
 
 /// The current UTC time as RFC 3339, to the second.
