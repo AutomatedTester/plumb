@@ -333,13 +333,21 @@ pub async fn command(method: Method, args: &[String]) -> u8 {
 }
 
 async fn call(method: Method, daemon: Option<String>, params: Value) -> Result<Value, Failure> {
-    let url = match daemon {
-        Some(url) => url,
-        None => crate::in_process()
-            .await
-            .map_err(|e| Failure::Transport(format!("cannot start a daemon: {e}")))?,
+    let (url, ours) = match daemon {
+        Some(url) => (url, None),
+        None => {
+            let (url, daemon) = crate::in_process()
+                .await
+                .map_err(|e| Failure::Transport(format!("cannot start a daemon: {e}")))?;
+            (url, Some(daemon))
+        }
     };
-    Client::connect(&url).await?.call(method, params).await
+    let result = async { Client::connect(&url).await?.call(method, params).await }.await;
+    // Before the process exits: the engine closes the browsers it kept warm.
+    if let Some(daemon) = ours {
+        daemon.shutdown().await;
+    }
+    result
 }
 
 /// 1 for a failed or diverged result, 3 for a tool error, else 0.

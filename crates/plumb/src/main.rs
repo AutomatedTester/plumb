@@ -362,17 +362,21 @@ async fn main() -> ExitCode {
             action: TapesCommand::Check { paths },
         } => tapes::check(&here_root(), paths).await,
         Command::Mcp { daemon } => {
-            let url = match daemon.daemon {
-                Some(url) => url,
+            let (url, ours) = match daemon.daemon {
+                Some(url) => (url, None),
                 None => match in_process().await {
-                    Ok(url) => url,
+                    Ok((url, daemon)) => (url, Some(daemon)),
                     Err(e) => {
                         eprintln!("plumb: cannot start a daemon: {e}");
                         return ExitCode::from(TOOL_ERROR);
                     }
                 },
             };
-            mcp::serve(url).await
+            let code = mcp::serve(url).await;
+            if let Some(daemon) = ours {
+                daemon.shutdown().await;
+            }
+            code
         }
         Command::MockServer { listen } => {
             serve(
@@ -499,10 +503,10 @@ where
     F: FnOnce(Client) -> Fut,
     Fut: std::future::Future<Output = Result<u8, Failure>>,
 {
-    let url = match daemon.daemon {
-        Some(url) => url,
+    let (url, ours) = match daemon.daemon {
+        Some(url) => (url, None),
         None => match in_process().await {
-            Ok(url) => url,
+            Ok((url, daemon)) => (url, Some(daemon)),
             Err(e) => {
                 eprintln!("plumb: cannot start a daemon: {e}");
                 return TOOL_ERROR;
@@ -513,6 +517,11 @@ where
         Ok(client) => body(client).await,
         Err(e) => Err(e),
     };
+    // Before the process exits: the engine closes the browsers it kept
+    // warm, which a process exiting would leave behind.
+    if let Some(daemon) = ours {
+        daemon.shutdown().await;
+    }
     result.unwrap_or_else(|failure| {
         eprintln!("{}", failure.report());
         failure.exit_code()
@@ -520,14 +529,16 @@ where
 }
 
 /// Starts a daemon on a free local port for the life of this process.
-async fn in_process() -> Result<String, String> {
+/// Gives its URL, and the daemon to shut down before the process exits.
+async fn in_process() -> Result<(String, Arc<Daemon>), String> {
     let engine = engine()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    tokio::spawn(plumb_daemon::serve(listener, Arc::new(Daemon::new(engine))));
-    Ok(format!("ws://{addr}"))
+    let daemon = Arc::new(Daemon::new(engine));
+    tokio::spawn(plumb_daemon::serve(listener, daemon.clone()));
+    Ok((format!("ws://{addr}"), daemon))
 }
 
 /// Calls a run method, prints each item and a summary, and returns the exit
