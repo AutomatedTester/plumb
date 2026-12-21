@@ -499,3 +499,32 @@ fetch("/api/data").then(r => r.json()).then(
         ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
     }
 }
+
+// ---------------------------------------------------------------- forks from elsewhere
+
+#[tokio::test]
+async fn what_forking_a_run_needs_is_kept_beside_it_in_the_store() {
+    use plumb_daemon::{engine::KeptRun, promote::Step};
+    let dir = repo(VIRTUAL);
+    let kept = KeptRun {
+        test: Some("@x/app::pays".into()),
+        start: None,
+        capabilities: vec![Capability::Fork, Capability::Promote],
+        steps: vec![Step {
+            method: Method::AppOpen,
+            params: json!({"url": "http://app.test/"}),
+            end: Some(0),
+        }],
+    };
+    engine(dir.path(), None)
+        .keep_run("r-1", &kept)
+        .await
+        .unwrap();
+    // Another engine on the same store, as a test script's daemon and an
+    // agent's share one.
+    let other = engine(dir.path(), None);
+    assert_eq!(other.kept_run("r-1").await.unwrap(), Some(kept));
+    assert_eq!(other.kept_run("r-2").await.unwrap(), None);
+    // A run id is never a path.
+    assert!(other.kept_run("../r-1").await.is_err());
+}
