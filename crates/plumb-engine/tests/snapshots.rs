@@ -318,6 +318,63 @@ async fn a_snapshot_saved_while_recording_tapes_is_not_restored_in_replay() {
         .await;
     assert_eq!(restored, saved);
     recording.end(&s).await;
+
+    // A recording's snapshot lasts only as long as the engine that saved
+    // it: the next recording sees the live network afresh.
+    let next = Client::recording(dir.path(), browser().unwrap());
+    let (s, _) = next.session().await;
+    let err = next
+        .call(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    next.end(&s).await;
+}
+
+/// The session that builds a test's snapshot records its own tape, named
+/// for the snapshot, so the test's tape holds only the test's requests.
+#[tokio::test]
+async fn the_session_that_builds_a_snapshot_records_the_snapshots_tape() {
+    let Some(options) = browser() else { return };
+    let dir = themed_repo();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["e2e"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("e2e")).unwrap();
+    std::fs::write(
+        dir.path().join("e2e/package.json"),
+        r#"{"name":"@plumb/e2e"}"#,
+    )
+    .unwrap();
+    let c = Client::recording(dir.path(), options);
+    let port = serve().await;
+
+    let first = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@plumb/e2e::themed page shows the theme"}),
+        )
+        .await;
+    assert_eq!(first["snapshot"]["restored"], false, "{first}");
+    let s = first["session"].as_str().unwrap();
+    c.open(s, &format!("http://127.0.0.1:{port}/?setup")).await;
+    let k = &first["snapshot"];
+    c.ok(
+        Method::SnapshotSave,
+        json!({"session": s, "name": k["name"], "setup": k["setup"], "inputs": k["inputs"]}),
+    )
+    .await;
+    c.end(s).await;
+
+    let tapes = dir.path().join("e2e/tapes");
+    // Its world passes the app's server through, so the tape is empty.
+    assert!(tapes.join("snapshot-dark-theme.json").exists());
+    assert!(!tapes.join("themed-page-shows-the-theme.json").exists());
 }
 
 #[tokio::test]
