@@ -6,7 +6,7 @@ import type { Stream } from "./vnode.ts";
 
 export type { Stream } from "./vnode.ts";
 
-export const STREAMS: readonly Stream[] = ["action", "tree", "network", "log", "clock", "frame"];
+export const STREAMS: readonly Stream[] = ["action", "tree", "network", "log", "clock", "frame", "service", "span"];
 
 export interface Run {
   id: string;
@@ -22,7 +22,24 @@ export interface TimelineEvent {
   stream: Stream;
   run: string;
   cause?: string;
+  origin?: Origin;
   body: Record<string, unknown>;
+}
+
+/** Where an event happened and which trace it belongs to (timeline Origin). */
+export interface Origin {
+  process: string;
+  trace_id?: string;
+  span_id?: string;
+  parent_span_id?: string;
+}
+
+/** An earlier event behind a divergence (protocol Cause). */
+export interface Cause {
+  process: string;
+  line: string;
+  seq?: number;
+  baseline_seq?: number;
 }
 
 /** A frame near a divergence (protocol FrameRef). */
@@ -46,6 +63,10 @@ export interface DivergeResult {
     event?: TimelineEvent;
     counterpart?: TimelineEvent;
     frames: { before?: FrameRef; after?: FrameRef; baseline_before?: FrameRef; baseline_after?: FrameRef };
+    /** The process the event happened in. */
+    process?: string;
+    /** The differing events behind it, from the nearest to the deepest. */
+    causes?: Cause[];
   };
   nondeterminism?: { escaped?: string };
   bytes: number;
@@ -162,6 +183,96 @@ export function frameAt(events: readonly TimelineEvent[], seq: number): Timeline
   return frame;
 }
 
+/** Processes that are not services: the client, and Plumb itself. */
+const CLIENT = new Set(["browser", "plumb"]);
+
+/** The process an event happened in. Events recorded before they had an
+ * origin are the browser's, but for the clock and frames, which are Plumb's
+ * own records. */
+export function processOf(event: TimelineEvent): string {
+  return event.origin?.process ?? (event.stream === "clock" || event.stream === "frame" ? "plumb" : "browser");
+}
+
+/** One process's events, in order. */
+export interface Lane {
+  process: string;
+  events: TimelineEvent[];
+}
+
+/** A lane per process, the browser's first and then in the order they first
+ * did something, with Plumb's own last; none for a run with no services,
+ * whose one client is all there is. */
+export function lanesOf(events: readonly TimelineEvent[]): Lane[] {
+  const lanes = new Map<string, Lane>();
+  for (const event of events) {
+    const process = processOf(event);
+    const lane = lanes.get(process);
+    if (lane) lane.events.push(event);
+    else lanes.set(process, { process, events: [event] });
+  }
+  if ([...lanes.keys()].every((p) => CLIENT.has(p))) return [];
+  const rank = (lane: Lane): number => (lane.process === "browser" ? 0 : lane.process === "plumb" ? 2 : 1);
+  return [...lanes.values()].sort((a, b) => rank(a) - rank(b));
+}
+
+/** An event of a trace and the spans under it. */
+export interface TraceStep {
+  event: TimelineEvent;
+  under: TraceStep[];
+}
+
+/** Whether a span describes this request, as far as its attributes say. */
+function describes(span: TimelineEvent, request: TimelineEvent): boolean {
+  const attributes = (span.body["attributes"] as Record<string, unknown> | undefined) ?? {};
+  const path = attributes["url.path"] ?? attributes["http.target"];
+  if (typeof path !== "string") return false;
+  const url = String(request.body["url"] ?? "");
+  const own = url.replace(/^[a-z]+:\/\/[^/?#]*/i, "").replace(/[?#].*$/, "") || "/";
+  return own === path.replace(/[?#].*$/, "");
+}
+
+/** Everything the selected event's action led to, in order: the events of
+ * its trace, with each span under its parent span, and a span with no parent
+ * here under the request that caused it. Spans can arrive in any order, and
+ * after the events they describe. Undefined when the event has no trace. */
+export function traceAt(events: readonly TimelineEvent[], seq: number): TraceStep[] | undefined {
+  const id = events.find((e) => e.seq === seq)?.origin?.trace_id;
+  if (id === undefined) return undefined;
+  const steps = events.filter((e) => e.origin?.trace_id === id).map((event): TraceStep => ({ event, under: [] }));
+  const spans = new Map<string, TraceStep>();
+  for (const s of steps) if (s.event.stream === "span" && s.event.origin?.span_id) spans.set(s.event.origin.span_id, s);
+  /** The request a root span answers: of those its parent span sent, the one
+   * the span's own attributes name, else the last sent. */
+  const requestOf = (span: TimelineEvent): TraceStep | undefined => {
+    const sent = steps.filter(
+      (s) => s.event.stream === "network" && s.event.body["phase"] === "request" && s.event.origin?.span_id === span.origin?.parent_span_id,
+    );
+    return sent.find((s) => describes(span, s.event)) ?? sent.at(-1);
+  };
+  const roots: TraceStep[] = [];
+  for (const step of steps) {
+    if (step.event.stream !== "span") {
+      roots.push(step);
+      continue;
+    }
+    const parent = spans.get(step.event.origin?.parent_span_id ?? "");
+    const under = parent && !leadsTo(step, parent, spans) ? parent : step.event.origin?.parent_span_id === undefined ? undefined : requestOf(step.event);
+    (under ? under.under : roots).push(step);
+  }
+  return roots;
+}
+
+/** Whether `from` is `to` or above it, so putting `from` under `to` would
+ * make a loop: exported spans are another program's data. */
+function leadsTo(from: TraceStep, to: TraceStep, spans: Map<string, TraceStep>): boolean {
+  const seen = new Set<TraceStep>();
+  for (let at: TraceStep | undefined = to; at && !seen.has(at); at = spans.get(at.event.origin?.parent_span_id ?? "")) {
+    if (at === from) return true;
+    seen.add(at);
+  }
+  return false;
+}
+
 interface LocatorLike {
   role?: string;
   name?: string;
@@ -255,6 +366,26 @@ export function summary(event: TimelineEvent): string {
       return `frame ${String(b["media_type"] ?? "")}`.trim();
     case "clock":
       return summarizeClock(b);
+    case "service":
+      return summarizeService(b);
+    case "span":
+      return `span ${String(b["name"])} (${spanMs(b)} ms)${(b["status"] as { code?: string } | undefined)?.code === "error" ? " failed" : ""}`;
+  }
+}
+
+/** A span's length by its service's own clock, in milliseconds. */
+function spanMs(b: Record<string, unknown>): number {
+  return Number(BigInt(String(b["end_unix_nano"])) - BigInt(String(b["start_unix_nano"]))) / 1_000_000;
+}
+
+function summarizeService(b: Record<string, unknown>): string {
+  switch (b["kind"]) {
+    case "query":
+      return `query ${String(b["statement"])}: ${String(b["rows"])} ${b["rows"] === 1 ? "row" : "rows"}`;
+    case "job":
+      return `job ${String(b["job"])} ${String(b["phase"])}${b["error"] === undefined ? "" : `: ${String(b["error"])}`}`;
+    default:
+      return `${String(b["method"])} ${String(b["path"])} ${String(b["phase"])}${b["status"] === undefined ? "" : ` ${String(b["status"])}`}`;
   }
 }
 
@@ -305,6 +436,8 @@ export interface Exchange {
   error?: string;
   answeredBy?: AnsweredBy;
   periodic: boolean;
+  /** The service that sent it; absent when the client did. */
+  sentBy?: string;
 }
 
 /** The requests seen up to and including the given event, in the order they
@@ -324,6 +457,7 @@ export function exchangesAt(events: readonly TimelineEvent[], seq: number): Exch
       phase: (b["phase"] as Exchange["phase"] | undefined) ?? "response",
       periodic: b["periodic"] === true || byId.get(id)?.periodic === true,
     };
+    if (event.origin && !CLIENT.has(event.origin.process)) step.sentBy = event.origin.process;
     if (typeof b["status"] === "number") step.status = b["status"];
     if (typeof b["duration_ms"] === "number") step.duration_ms = b["duration_ms"];
     if (typeof b["error"] === "string") step.error = b["error"];

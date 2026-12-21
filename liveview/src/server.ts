@@ -30,6 +30,16 @@ table { border-collapse: collapse; width: 100%; margin: 0.5rem 0; }
 th, td { text-align: left; padding: 0.2rem 0.5rem; border-bottom: 1px solid #8883; vertical-align: top; }
 tr.selected { background: #2563eb1a; }
 tr.failed { color: #dc2626; }
+.lane-scroll { overflow-x: auto; }
+.lanes h4 { margin: 0.4rem 0 0.1rem; position: sticky; left: 0; width: max-content; }
+.lanes ol { display: grid; list-style: none; margin: 0; padding: 2px; width: max-content; }
+.lanes li { padding: 0 1px; }
+.lanes button { width: 100%; padding: 0.15rem 0; border: 1px solid #8886; border-radius: 0.3em; background: #8882; color: inherit; font-size: 0.8em; }
+.lanes button.traced { background: #2563eb40; border-color: #2563eb; }
+.lanes button.span { border-style: dashed; }
+.lanes button.later { opacity: 0.45; }
+.trace ol, .trace ul { list-style: none; padding-left: 1rem; }
+.trace li.selected { background: #2563eb1a; }
 .tree, .tree ul { list-style: none; padding-left: 1rem; }
 .states { opacity: 0.7; }
 .frame { max-width: 480px; border: 1px solid #8886; }
