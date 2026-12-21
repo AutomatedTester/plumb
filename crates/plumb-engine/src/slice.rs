@@ -28,7 +28,8 @@ use plumb_protocol::{
     protocol::{
         AssertHistoryParams, AssertResult, Choice, ClockAdvanceParams, ClockAdvanceResult,
         ClockState, ClockTarget, Error, ErrorKind, HttpFailure, HttpOutcome, HttpSendParams,
-        HttpSendResult, Outcome, ProbeAccess, ProbeClockState, SessionClient, WorkKind,
+        HttpSendResult, Outcome, ProbeAccess, ProbeClockState, ServiceWork, SessionClient,
+        WorkKind,
     },
     timeline::{
         trace_context, AdvanceReason, AnsweredBy, ClockBody, ClockMode, HttpSentBody,
@@ -50,7 +51,8 @@ use plumb_timeline::{RunOptions, Store, TimelineWriter};
 use plumb_world::{
     gate::Mode,
     services::{
-        Answer, Failure, Observer, Options, Outgoing, SendError, Service, ServiceGate, Step, EDGE,
+        Answer, Failure, Observer, OpenCall, Options, Outgoing, SendError, Service, ServiceGate,
+        Step, EDGE,
     },
 };
 use serde_json::{json, Value};
@@ -71,6 +73,15 @@ const SETTLE_CEILING: Duration = Duration::from_secs(30);
 /// How long work that looks as if it waits for the clock must stay as it
 /// is before Plumb believes it.
 const STILL: Duration = Duration::from_millis(100);
+
+/// The same, when no timer was set since the request it waits on began: the
+/// request is more likely at work that no probe reports (a file, a child
+/// process, a long computation) than waiting for a timer set before it.
+/// Work of that kind that takes longer than this is taken for waiting.
+const STILL_UNSURE: Duration = Duration::from_secs(3);
+
+/// How long a request already answered has to say so.
+const ANSWER_CEILING: Duration = Duration::from_secs(5);
 
 /// How long a ready service's probe has to connect: it does so before the
 /// service binds its port, so only its hello can still be on its way.
@@ -133,6 +144,9 @@ struct Scribe {
     ready_paths: Mutex<BTreeMap<String, String>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
+    /// Set when the services are told to stop: what they do from then on
+    /// is no part of the run.
+    closed: AtomicBool,
     /// The first event that could not be written.
     lost: Mutex<Option<String>>,
     verdict: Verdict,
@@ -174,6 +188,9 @@ impl Scribe {
 
     /// One step of a call between services, or of one Plumb sent in.
     fn step(&self, step: Step) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
         }
@@ -215,6 +232,9 @@ impl Scribe {
 
     /// Something a probe reported.
     fn heard(&self, event: HubEvent) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         match event {
             HubEvent::Record {
                 service,
@@ -403,17 +423,52 @@ struct Live {
     /// How many refused calls a check has already failed for.
     refusals_told: AtomicUsize,
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// How many timers each process had set when the slice last settled
+    /// with nothing under way.
+    idle_timers: Mutex<BTreeMap<(String, u64), u64>>,
 }
 
 impl Live {
+    /// The work under way in the services and the calls open between them,
+    /// without the declared polls and the work each one is at both ends:
+    /// settling never waits for those.
+    fn under_way(&self) -> (Vec<(String, ServiceWork)>, Vec<OpenCall>) {
+        let mut busy = self.hub.busy(&self.session);
+        let (polls, calls): (Vec<_>, Vec<_>) =
+            self.gate.open_calls().into_iter().partition(|c| c.periodic);
+        for poll in &polls {
+            for (service, kind) in [
+                (&poll.from, WorkKind::Message),
+                (&poll.to, WorkKind::Request),
+            ] {
+                let its = |(s, w): &(String, ServiceWork)| s == service && w.kind == kind;
+                if let Some(at) = busy.iter().position(its) {
+                    busy.remove(at);
+                }
+            }
+        }
+        (busy, calls)
+    }
+
+    /// Whether every request under way that waits for no other service has
+    /// had a timer set in its service since it began.
+    fn timers_set(&self, states: &[(String, u64, ProbeClockState)]) -> bool {
+        let (busy, calls) = self.under_way();
+        let before = self.idle_timers.lock().expect("timers lock");
+        let set = |service: &str| {
+            states.iter().any(|(name, pid, state)| {
+                let had = before.get(&(name.clone(), *pid)).copied().unwrap_or(0);
+                name == service && state.pending > had
+            })
+        };
+        busy.iter()
+            .filter(|(_, w)| matches!(w.kind, WorkKind::Request | WorkKind::Job))
+            .filter(|(service, _)| !calls.iter().any(|c| c.from == *service))
+            .all(|(service, _)| set(service))
+    }
+
     fn standing(&self) -> Standing {
-        let busy = self.hub.busy(&self.session);
-        let calls: Vec<_> = self
-            .gate
-            .open_calls()
-            .into_iter()
-            .filter(|c| !c.periodic)
-            .collect();
+        let (busy, calls) = self.under_way();
         if busy.is_empty() && calls.is_empty() {
             return Standing::Idle;
         }
@@ -458,7 +513,7 @@ impl Live {
     }
 
     /// Waits until the slice is idle, or waits for nothing but the clock.
-    async fn settle(&self) -> EngineResult<bool> {
+    async fn settle(&self) -> EngineResult<()> {
         let deadline = tokio::time::Instant::now() + SETTLE_CEILING;
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
         loop {
@@ -486,16 +541,22 @@ impl Live {
             }
             // Every report a probe had on its way is here once it answers.
             let asked = tokio::time::timeout_at(deadline, self.hub.now(&self.session)).await;
-            asked.map_err(|_| internal("the services' probes stopped answering"))??;
+            let states =
+                asked.map_err(|_| internal("the services' probes stopped answering"))??;
             let still = match standing {
-                Standing::Waiting => STILL,
+                Standing::Waiting if self.timers_set(&states) => STILL,
+                Standing::Waiting => STILL_UNSURE,
                 _ => Duration::ZERO,
             };
             if tokio::time::timeout(still, changed).await.is_ok() {
                 continue;
             }
             self.reports.drain();
-            return Ok(standing == Standing::Idle);
+            if standing == Standing::Idle {
+                let timers = states.into_iter().map(|(s, pid, c)| ((s, pid), c.pending));
+                *self.idle_timers.lock().expect("timers lock") = timers.collect();
+            }
+            return Ok(());
         }
     }
 
@@ -667,19 +728,56 @@ impl Live {
             .spawn(async move {
                 let _ = done.send(gate.send(out).await);
             });
-        // It is under way from here on, so settling waits for it.
-        tokio::select! {
-            _ = opened.changed() => {}
-            early = &mut answer => return self.sent(early.ok(), seq, &trace.trace_id),
+        let open = || {
+            let mut calls = self.gate.open_calls().into_iter();
+            calls.any(|c| c.from == EDGE && c.trace_id.as_deref() == Some(&trace.trace_id))
+        };
+        // Once it is under way, settling waits for it.
+        let mut early = None;
+        while early.is_none() && !open() {
+            tokio::select! {
+                _ = opened.changed() => {}
+                answer = &mut answer => early = Some(answer.ok()),
+            }
         }
         self.settle().await?;
-        let waits = |c: &plumb_world::services::OpenCall| {
-            c.from == EDGE && c.trace_id.as_deref() == Some(&trace.trace_id)
+        let answer = match early {
+            Some(answer) => answer,
+            None if open() => return self.sent(None, seq, &trace.trace_id),
+            None => {
+                let answer = tokio::time::timeout(ANSWER_CEILING, answer).await;
+                answer
+                    .map_err(|_| internal("the request ended without an answer"))?
+                    .ok()
+            }
         };
-        if self.gate.open_calls().iter().any(waits) {
-            return self.sent(None, seq, &trace.trace_id);
+        let answer = answer.ok_or_else(|| internal("the request was dropped before its answer"))?;
+        self.sent(Some(answer), seq, &trace.trace_id)
+    }
+
+    /// Refuses a check on what a service did when it records nothing here:
+    /// its `never` would pass whatever it did.
+    fn records(&self, params: &AssertHistoryParams) -> EngineResult<()> {
+        let matchers = std::iter::once(&params.subject).chain(&params.other);
+        for matcher in matchers.filter(|m| m.stream == Stream::Service) {
+            let process = matcher.process.as_deref().unwrap_or_default();
+            let Some(name) = process.strip_prefix("service:") else {
+                continue;
+            };
+            if !self.services.iter().any(|s| s == name) {
+                return Err(invalid(format!(
+                    "the session's slice runs no service {name:?}: match its calls on the \
+                     network stream instead"
+                )));
+            }
+            if !self.probed.contains(name) {
+                return Err(invalid(format!(
+                    "service {name} runs without a probe, so nothing records what it does: match \
+                     its calls on the network stream instead"
+                )));
+            }
         }
-        self.sent(answer.await.ok(), seq, &trace.trace_id)
+        Ok(())
     }
 
     /// The headers and body to send, or why the request is refused.
@@ -812,10 +910,25 @@ impl Live {
     /// them, then its databases and its run.
     async fn finish(self) -> EngineResult<()> {
         self.reports.drain();
+        let mut running = self.running;
+        for service in &mut running {
+            // Nothing but the service itself ends it while the run goes on.
+            if let Some(status) = service.exited() {
+                let text = format!("the service exited while the test ran: {status}");
+                let body = json!({"level": "error", "text": text});
+                let origin = of(&service.name);
+                self.scribe.write(Stream::Log, None, &origin, body);
+                self.scribe.verdict.fail();
+            }
+        }
+        if !self.gate.refused().is_empty() {
+            self.scribe.verdict.fail();
+        }
         // What the services do as they stop is no part of the run.
+        self.scribe.closed.store(true, Ordering::SeqCst);
         self.hub.close(&self.session);
         let mut stopping = JoinSet::new();
-        for service in self.running {
+        for service in running {
             stopping.spawn(service.stop());
         }
         while let Some(stopped) = stopping.join_next().await {
@@ -827,11 +940,7 @@ impl Live {
         sending.shutdown().await;
         match Arc::try_unwrap(self.gate) {
             Ok(gate) => {
-                let report = gate.stop().await;
-                if !report.refused.is_empty() {
-                    self.scribe.verdict.fail();
-                }
-                for e in &report.tool_errors {
+                for e in &gate.stop().await.tool_errors {
                     self.scribe.tool_error(e);
                 }
             }
@@ -941,10 +1050,23 @@ impl Slices {
             let mut tests = self.tests.lock().expect("tests lock");
             tests.insert(session.run.clone(), test.to_owned());
         }
-        self.live
-            .lock()
-            .expect("slices lock")
-            .insert(session.id.clone(), Arc::new(live));
+        let live = Arc::new(live);
+        let late = {
+            let mut all = self.live.lock().expect("slices lock");
+            // Looked at again under the lock shutdown takes its slices
+            // under: one it did not see is ended here.
+            let late = self.stopping.load(Ordering::SeqCst);
+            if !late {
+                all.insert(session.id.clone(), live.clone());
+            }
+            late
+        };
+        if late {
+            let why = "the engine shut down as the session started";
+            live.scribe.tool_error(why);
+            let _ = end(live).await;
+            return Err(internal(why).into());
+        }
         Ok(())
     }
 
@@ -998,7 +1120,11 @@ impl Slices {
         // A service not in the slice is the caller's mistake, not the
         // app's; so is a request HTTP cannot carry.
         if !matches!(&result, Err(e) if e.data.kind == ErrorKind::NotFound) {
-            live.scribe.verdict.note(&result, |_| Outcome::Pass);
+            // A connection refused or reset is the service's failure.
+            live.scribe.verdict.note(&result, |r| match r.outcome {
+                HttpOutcome::Failed => Outcome::Fail,
+                HttpOutcome::Answered | HttpOutcome::Pending => Outcome::Pass,
+            });
         }
         result
     }
@@ -1011,7 +1137,9 @@ impl Slices {
     ) -> EngineResult<AssertResult> {
         let live = self.live_of(session)?;
         let _turn = live.turn.lock().await;
-        let mut result = plumb_act::assert_history(store, &session.run, &params);
+        let mut result = live
+            .records(&params)
+            .and_then(|()| plumb_act::assert_history(store, &session.run, &params));
         if let Ok(assert) = &mut result {
             let refused = live.gate.refused();
             let told = live.refusals_told.swap(refused.len(), Ordering::SeqCst);
@@ -1045,10 +1173,16 @@ impl Slices {
 /// Waits for the call in flight, if any, and finishes the slice.
 async fn end(live: Arc<Live>) -> EngineResult<()> {
     drop(live.turn.clone().lock_owned().await);
-    match Arc::try_unwrap(live) {
-        Ok(live) => live.finish().await,
-        Err(_) => Err(internal("the slice was still in use when its session ended").into()),
+    let mut live = live;
+    // That call gives up its turn just before the slice itself.
+    for _ in 0..100 {
+        match Arc::try_unwrap(live) {
+            Ok(live) => return live.finish().await,
+            Err(shared) => live = shared,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    Err(internal("the slice was still in use when its session ended").into())
 }
 
 /// Starts everything a slice needs and waits until its services are ready
@@ -1108,11 +1242,14 @@ async fn begin(
     let ready_paths = planned
         .iter()
         .filter_map(|p| Some((p.name.clone(), p.service.ready.clone()?)));
+    // Just before the run's own clock starts, so the two agree.
+    let started = Instant::now();
     let scribe = Arc::new(Scribe {
         writer: Box::new(store.create_run(&session.run, run)?),
         sent: Mutex::new(HashMap::new()),
         ready_paths: Mutex::new(ready_paths.collect()),
         passed_through: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
         lost: Mutex::new(None),
         verdict: Verdict::default(),
     });
@@ -1253,11 +1390,12 @@ async fn begin(
             postgres,
             clock,
             seed,
-            started: Instant::now(),
+            started,
             sending: Mutex::new(JoinSet::new()),
             sends: AtomicU64::new(0),
             refusals_told: AtomicUsize::new(0),
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            idle_timers: Mutex::new(BTreeMap::new()),
         };
         let ready = match failed {
             Some(e) => Err(e.into()),

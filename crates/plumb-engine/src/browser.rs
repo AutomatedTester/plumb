@@ -823,7 +823,15 @@ impl Browsers {
         params: AssertHistoryParams,
     ) -> EngineResult<AssertResult> {
         let live = self.get(session).await?;
-        let result = plumb_act::assert_history(store, &session.run, &params);
+        let mut matchers = std::iter::once(&params.subject).chain(&params.other);
+        let result = if matchers.any(|m| m.stream == Stream::Service) {
+            // Its `never` would pass whatever a service did.
+            let what = "checks on the service stream in a session with a browser, whose run \
+                        records no services";
+            Err(ToolError::NotImplemented(what).into())
+        } else {
+            plumb_act::assert_history(store, &session.run, &params)
+        };
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
         with_evidence(&live, result).await
