@@ -127,6 +127,12 @@ pub trait Engine: Send + Sync + 'static {
         ni("timeline.query")
     }
 
+    /// The bytes stored under `hash` in the blob store, such as a frame's
+    /// image: `not_found` when there are none.
+    async fn blob(&self, _hash: &str) -> EngineResult<Vec<u8>> {
+        ni("reading stored bytes")
+    }
+
     /// Builds under a run id the daemon allocated.
     async fn build(&self, _run: &str, _: BuildRunParams) -> EngineResult<Vec<RunItem>> {
         ni("build.run")

@@ -17,10 +17,10 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Bounds, BuildRunParams, Cause, ContractCheckParams,
         ContractCheckResult, ContractFinding, DivergeOutcome, DivergeParams, DivergeResult,
-        Divergence, DivergenceFrames, DivergenceKind, Error, ErrorKind, ExchangeSide, GapFinding,
-        GraphGapsParams, GraphGapsResult, HttpOutcome, HttpSendParams, HttpSendResult, ItemOutcome,
-        Method, NextCall, Node, Outcome, Response, RunItem, TestRunParams, TimelineQueryParams,
-        TreeDiff, TreeOp,
+        Divergence, DivergenceFrames, DivergenceKind, Error, ErrorKind, ExchangeSide, FrameRef,
+        GapFinding, GraphGapsParams, GraphGapsResult, HttpOutcome, HttpSendParams, HttpSendResult,
+        ItemOutcome, Method, NextCall, Node, Outcome, Response, RunItem, TestRunParams,
+        TimelineQueryParams, TreeDiff, TreeOp,
     },
     timeline::{Event, Stream},
 };
@@ -121,7 +121,19 @@ struct Big {
     many_ops: bool,
     /// Answer timeline.diverge with a divergence of 300 causes.
     many_causes: bool,
+    /// Answer timeline.diverge with a divergence whose frame after it is
+    /// run r-frames' frame event 7, holding [`png`].
+    framed: bool,
 }
+
+/// The image in r-frames' frame event 7: about 3 KB, not UTF-8.
+fn png() -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend((0..3000u32).map(|i| (i * 7 % 256) as u8));
+    bytes
+}
+
+const PNG_BLOB: &str = "sha256:7777777777777777777777777777777777777777777777777777777777777777";
 
 /// A JSON body of about 40 KB.
 fn big_body() -> Value {
@@ -217,6 +229,27 @@ impl Engine for Big {
     }
 
     async fn events(&self, q: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
+        if q.run == "r-frames" {
+            let frame = Event {
+                seq: 7,
+                t: 7,
+                stream: Stream::Frame,
+                run: "r-frames".into(),
+                cause: None,
+                origin: None,
+                body: json!({"blob": PNG_BLOB, "media_type": "image/png"}),
+            };
+            let from = q.from_seq.unwrap_or(0);
+            let to = q.to_seq.unwrap_or(u64::MAX);
+            let wanted = q
+                .streams
+                .as_ref()
+                .map_or(true, |s| s.contains(&Stream::Frame));
+            return Ok(((from..=to).contains(&7) && wanted)
+                .then_some(frame)
+                .into_iter()
+                .collect());
+        }
         if q.run != "r-big" {
             return Err(Error::new(ErrorKind::NotFound, "no such run"));
         }
@@ -270,20 +303,37 @@ impl Engine for Big {
         })
     }
 
+    async fn blob(&self, hash: &str) -> EngineResult<Vec<u8>> {
+        if hash == PNG_BLOB {
+            Ok(png())
+        } else {
+            Err(Error::new(ErrorKind::NotFound, "no such blob"))
+        }
+    }
+
     async fn diverge(&self, p: &DivergeParams) -> EngineResult<DivergeResult> {
         let filler = if self.oversized_diverge {
             "x".repeat(10_000)
         } else {
             String::new()
         };
-        let first = self.many_causes.then(|| Divergence {
+        let frames = DivergenceFrames {
+            after: self.framed.then(|| FrameRef {
+                run: "r-frames".into(),
+                seq: 7,
+                blob: PNG_BLOB.into(),
+                handle: None,
+            }),
+            ..DivergenceFrames::default()
+        };
+        let first = (self.many_causes || self.framed).then(|| Divergence {
             kind: DivergenceKind::Changed,
             line: "tree: the page says Declined where it said Paid".into(),
             event: Some(event(1)),
             counterpart: Some(event(1)),
             process: Some("browser".into()),
             causes: Some(
-                (0..300)
+                (0..if self.many_causes { 300 } else { 0 })
                     .map(|i| Cause {
                         process: "service:cart".into(),
                         line: format!("network: cause {i} answered 500 where it answered 200"),
@@ -292,7 +342,7 @@ impl Engine for Big {
                     })
                     .collect(),
             ),
-            frames: DivergenceFrames::default(),
+            frames,
         });
         let mut result = DivergeResult {
             run: format!("{}{filler}", p.run),
@@ -1030,4 +1080,41 @@ async fn a_text_handle_at_no_character_boundary_or_past_the_end_is_not_found() {
         assert_eq!(e.data.kind, ErrorKind::NotFound, "{offset}: {e:?}");
         assert!(e.data.next.is_empty());
     }
+}
+
+// ---------------------------------------------------------------- stored bytes
+
+#[tokio::test]
+async fn a_divergence_s_frames_are_read_by_handle_as_images() {
+    use base64::Engine as _;
+    let daemon = Daemon::new(Big {
+        framed: true,
+        ..Big::default()
+    });
+    let r = ok(rpc(&daemon, "timeline.diverge", json!({"run": "r-1"})).await);
+    let handle = r["first"]["frames"]["after"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle on the frame: {r}"))
+        .to_string();
+    let read = ok(rpc(&daemon, "handle.read", json!({"handle": handle})).await);
+    bounded("HandleReadResult", &read, 262_144);
+    assert_eq!(read["media_type"], "image/png", "{read}");
+    assert_eq!(read["handles"], json!([]), "{read}");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(read["value"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes, png());
+
+    // An image is never cut: a budget it does not fit names one it does.
+    let e = err(rpc(
+        &daemon,
+        "handle.read",
+        json!({"handle": handle, "max_bytes": 1000}),
+    )
+    .await);
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    let next = e.data.next[0].params.clone().unwrap();
+    let fits = next["max_bytes"].as_u64().unwrap();
+    let read = ok(rpc(&daemon, "handle.read", next).await);
+    bounded("HandleReadResult", &read, fits);
 }
