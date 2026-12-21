@@ -113,6 +113,8 @@ impl SessionGate {
             polls: self.polls.clone(),
             pass_through: self.pass_through.clone(),
             to_pass_through: Default::default(),
+            recording: self.mode == Mode::Record,
+            from_tape: Default::default(),
         }
     }
 
@@ -228,6 +230,11 @@ pub(crate) struct Annotator {
     /// redirect count: what a fixture did not answer reached the real
     /// network.
     to_pass_through: std::sync::Mutex<Vec<(String, u64)>>,
+    /// Whether the gate records the session's tape, from the real network.
+    recording: bool,
+    /// The tape entries that answered requests, by tape and index, as the
+    /// gate's decisions for responses and errors reach the run.
+    from_tape: std::sync::Mutex<Vec<(String, u64)>>,
 }
 
 impl Annotator {
@@ -251,6 +258,13 @@ impl Annotator {
     /// request's own step is written. A response says what answered it; a refused request's fetch
     /// error becomes its one `refused` step (`spec/world.md`). The gate
     /// decides before it tells the browser, so both are known by then.
+    /// The tape entries that answered the session's requests so far, each
+    /// once: `None` when the gate records, since then the real network
+    /// answered and the tape is written only when the session ends.
+    pub(crate) fn tape_entries(&self) -> Option<Vec<(String, u64)>> {
+        (!self.recording).then(|| self.from_tape.lock().expect("tape entries lock").clone())
+    }
+
     pub(crate) fn annotate(&self, body: &mut Value) {
         let Ok(phase) = serde_json::from_value::<NetworkPhase>(body["phase"].clone()) else {
             return;
@@ -276,6 +290,16 @@ impl Annotator {
         let Some(handled) = self.verdicts.of(&request, redirect_count) else {
             return;
         };
+        if let (
+            NetworkPhase::Response | NetworkPhase::Error,
+            Verdict::Answered(Some(AnsweredBy::Tape { tape, entry })),
+        ) = (phase, &handled.verdict)
+        {
+            let mut used = self.from_tape.lock().expect("tape entries lock");
+            if !used.contains(&(tape.clone(), *entry)) {
+                used.push((tape.clone(), *entry));
+            }
+        }
         match (phase, &handled.verdict) {
             (NetworkPhase::Response, Verdict::Answered(Some(by))) => {
                 if let Ok(by) = serde_json::to_value(by) {

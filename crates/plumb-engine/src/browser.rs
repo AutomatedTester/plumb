@@ -507,6 +507,19 @@ impl Browsers {
             .unwrap_or(false)
     }
 
+    /// The tape entries that answered the session's requests so far:
+    /// empty for a session with no browser or no gate, `None` when its
+    /// gate records.
+    pub(crate) fn tape_entries(&self, session: &Session) -> Option<Vec<(String, u64)>> {
+        match self
+            .live_of(&session.id)
+            .and_then(|live| live.writer.annotator.get().map(|a| a.tape_entries()))
+        {
+            Some(entries) => entries,
+            None => Some(Vec::new()),
+        }
+    }
+
     /// Starts the session's browser and run. `tape` names the test whose
     /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(

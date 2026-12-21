@@ -638,17 +638,17 @@ impl Engine for Wired {
         code: &str,
     ) -> EngineResult<Written> {
         // The entries the session's requests were answered from, which
-        // the promoted test replays under its own name. A run the store
-        // does not hold answered nothing from a tape.
-        let events = match self.store.run_info(&session.run) {
-            Ok(_) => {
-                let query = Query {
-                    streams: Some(vec![Stream::Network]),
-                    ..Query::default()
-                };
-                self.store.query(&session.run, &query)?.events
-            }
-            Err(_) => Vec::new(),
+        // the promoted test replays under its own name.
+        let Some(used) = self.browsers.tape_entries(session) else {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {:?} records its tape from the real network, and the tape is \
+                     written only when the session ends, so a promoted test would have none of \
+                     its requests: promote a session on a daemon that replays tapes",
+                    session.id
+                ),
+            ));
         };
         let (root, world, target, code) = (
             self.root.clone(),
@@ -657,22 +657,17 @@ impl Engine for Wired {
             code.to_owned(),
         );
         tokio::task::spawn_blocking(move || {
-            let tape = promote::tape(&root, world.as_ref(), &events, &target.test)?;
-            // Refuse before writing anything, so a refusal leaves no half.
-            if let Some(tape) = &tape {
-                if tape.path.exists() {
-                    return Err(Error::new(
-                        ErrorKind::InvalidParams,
-                        format!(
-                            "{} already exists: promote under another name or path",
-                            tape.name
-                        ),
-                    ));
-                }
-            }
-            promote::write(&root, &target, &code)?;
+            let tape = promote::tape(&root, world.as_ref(), &used, &target.test)?;
+            // The tape first, never over one already there: a refusal
+            // leaves nothing, and a test is never left without its tape.
             if let Some(tape) = &tape {
                 promote::write_tape(tape)?;
+            }
+            if let Err(e) = promote::write(&root, &target, &code) {
+                if let Some(tape) = &tape {
+                    let _ = std::fs::remove_file(&tape.path);
+                }
+                return Err(e);
             }
             Ok(Written {
                 tape: tape.map(|t| t.name),

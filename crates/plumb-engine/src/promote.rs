@@ -9,7 +9,6 @@ use plumb_build::npm::Npm;
 use plumb_daemon::engine::{EngineResult, PromoteTarget, Session};
 use plumb_protocol::{
     protocol::{Error, ErrorKind, Method, NextCall, SessionPromoteParams},
-    timeline::{AnsweredBy, Event},
     tool::ToolError,
     world::{Tape, World},
 };
@@ -277,9 +276,11 @@ fn slashed(path: &Path) -> String {
 }
 
 /// The tape a promoted test replays: the entries of the tapes that
-/// answered the session's requests (its run's `answered_by` network
-/// events), once each in the order first used, at the promoted test's
-/// tape path. `None` when no tape answered anything.
+/// answered the session's requests (`used`, by tape and index), once
+/// each, at the promoted test's tape path. Within a tape, entries keep
+/// their order, which is the order the gate handed them out: replay takes
+/// the first unused entry for a method and URL. `None` when no tape
+/// answered anything.
 pub(crate) struct PromotedTape {
     pub path: PathBuf,
     /// From the repository root, as events and results name it.
@@ -290,28 +291,35 @@ pub(crate) struct PromotedTape {
 pub(crate) fn tape(
     root: &Path,
     world: Option<&World>,
-    events: &[Event],
+    used: &[(String, u64)],
     test: &str,
 ) -> EngineResult<Option<PromotedTape>> {
-    let mut used: Vec<(String, u64)> = Vec::new();
-    for event in events {
-        let Ok(AnsweredBy::Tape { tape, entry }) =
-            serde_json::from_value::<AnsweredBy>(event.body["answered_by"].clone())
-        else {
-            continue;
-        };
-        if !used.contains(&(tape.clone(), entry)) {
-            used.push((tape, entry));
-        }
-    }
+    let mut used = used.to_vec();
+    used.dedup();
     if used.is_empty() {
         return Ok(None);
     }
+    // Tapes in the order first used; each tape's entries by index.
+    let mut tapes: Vec<&str> = Vec::new();
+    for (name, _) in &used {
+        if !tapes.contains(&name.as_str()) {
+            tapes.push(name);
+        }
+    }
+    let rank = |name: &str| tapes.iter().position(|t| *t == name);
+    let mut used: Vec<(String, u64)> = used.clone();
+    used.sort_by_key(|(name, index)| (rank(name), *index));
+    used.dedup();
     let mut sources: Vec<(String, Tape)> = Vec::new();
     let mut entries = Vec::new();
     for (name, index) in used {
         if !sources.iter().any(|(n, _)| *n == name) {
-            let path = root.join(inside(&name)?);
+            let path = root.join(inside(&name).map_err(|_| {
+                Error::from(ToolError::Internal(format!(
+                    "a network event names the tape {name:?}, which is not a path inside the \
+                     repository"
+                )))
+            })?);
             let read = tape::read(&path).map_err(|e| ToolError::Internal(e.to_string()))?;
             let Some(read) = read else {
                 return Err(ToolError::Internal(format!(
