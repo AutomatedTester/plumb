@@ -80,6 +80,18 @@ export function parseHash(hash: string): Selection {
   return out;
 }
 
+/** The localStorage key the view keeps the run chosen last under, so it
+ * reopens there. A snapshot of the browser keeps it too. */
+export const REMEMBERED_RUN = "plumb.view.selected";
+
+/** The run to open first: the deep link's, else the one chosen last
+ * (`remembered`) if it is still among `runs`, else none. */
+export function startingRun(link: Selection, remembered: string | null, runs: readonly Run[]): Selection {
+  if (link.run) return link;
+  if (remembered !== null && runs.some((r) => r.id === remembered)) return { run: remembered };
+  return {};
+}
+
 export function formatHash(state: State): string {
   if (!state.current) return "";
   const params = new URLSearchParams({ run: state.current.run.id });
