@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { natives, seededFloat, VirtualClock, virtualDate } from "../src/clock.ts";
+import { natives, seededFloat, VirtualClock, virtualDate, type VirtualTimer } from "../src/clock.ts";
 
 const START = 946684800000;
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -56,9 +56,9 @@ test("an interval runs at each period it passes, until it is cleared", async () 
 test("a timer due now runs as a task, and is work until it has run", async () => {
   const { c, work } = clock();
   let ran = false;
-  c.setTimeout(() => (ran = true), 0);
+  const timeout = c.setTimeout(() => (ran = true), 0) as VirtualTimer;
   const immediate = c.setImmediate(() => {});
-  assert.deepEqual(work, ["setTimeout#1", `setImmediate#${immediate.id}`]);
+  assert.deepEqual(work, [`setTimeout#${timeout.id}`, `setImmediate#${immediate.id}`]);
   assert.equal(c.state().pending, 2);
   await tick();
   assert.equal(ran, true);

@@ -11,7 +11,8 @@ import { syncBuiltinESMExports } from "node:module";
 import timers from "node:timers";
 import timersPromises from "node:timers/promises";
 import workerThreads from "node:worker_threads";
-import { installClock, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
+import nodeCrypto from "node:crypto";
+import { installClock, installRandom, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
 import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, type RequestBody, type Trace } from "./http.ts";
 import { connect as wsConnect, type Socket } from "./ws.ts";
 import { Work, type WorkItem } from "./work.ts";
@@ -77,6 +78,13 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
   const service = options.env.PLUMB_SERVICE;
   if (!url || !token || !service) return undefined;
   const own = options.natives ?? natives();
+  // Node.js loads fetch's HTTP client on first use; load it now, so the
+  // timers it keeps for itself are the runtime's, not the virtual clock's.
+  try {
+    await (await fetch("data:,")).arrayBuffer();
+  } catch {
+    // No fetch: nothing to load.
+  }
   let socket: Socket;
   let welcome: Welcome;
   try {
@@ -93,41 +101,64 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
   } catch {
     return undefined;
   }
-  return install(socket, welcome, service, own);
+  try {
+    return install(socket, welcome, service, own);
+  } catch (e) {
+    // The service runs on without the probe rather than fail to start.
+    socket.close();
+    process.emitWarning(`the Plumb service probe could not install: ${e instanceof Error ? e.message : String(e)}`);
+    return undefined;
+  }
 }
 
-/** Sends `hello` and waits for `welcome`. */
+/** Throws unless `m` is a `welcome` the probe can use. */
+function checkWelcome(m: Partial<Welcome> | undefined): asserts m is Welcome {
+  if (m?.type !== "welcome") throw new Error("expected welcome");
+  if (m.clock !== "virtual" && m.clock !== "real") throw new Error(`welcome has no clock mode: ${String(m.clock)}`);
+  if (typeof m.now_ms !== "number" || !Number.isFinite(m.now_ms)) throw new Error("welcome's now_ms is not a number");
+  if (!Number.isInteger(m.seed) || m.seed! < 0 || m.seed! > 0xffffffff) throw new Error("welcome's seed is not a u32");
+  if (!Array.isArray(m.periodic) || m.periodic.some((p) => typeof p?.name !== "string")) {
+    throw new Error("welcome's periodic is not a list of named work");
+  }
+}
+
+/**
+ * Sends `hello` and waits for `welcome`. Whatever the daemon sends after
+ * `welcome` waits on the socket for the probe's command handler.
+ */
 function handshake(socket: Socket, own: Natives, hello: object): Promise<Welcome> {
   return new Promise((resolve, reject) => {
+    let done = false;
     const timer = own.setTimeout(() => {
+      done = true;
       socket.close();
       reject(new Error("no welcome from the daemon"));
     }, CONNECT_TIMEOUT_MS);
-    socket.onClose = (reason) => {
+    socket.onClose((reason) => {
+      if (done) return;
+      done = true;
       own.clearTimeout(timer);
       reject(new Error(`the daemon closed the connection: ${reason}`));
-    };
-    socket.onMessage = (text) => {
+    });
+    socket.handle((text) => {
+      socket.handle(null);
+      done = true;
       own.clearTimeout(timer);
-      let message: Welcome | undefined;
       try {
-        message = JSON.parse(text) as Welcome;
-      } catch {
-        message = undefined;
-      }
-      if (message?.type !== "welcome") {
+        const message = JSON.parse(text) as Partial<Welcome>;
+        checkWelcome(message);
+        resolve(message);
+      } catch (e) {
         socket.close();
-        reject(new Error(`expected welcome, got ${text.slice(0, 200)}`));
-        return;
+        reject(e instanceof Error ? e : new Error(String(e)));
       }
-      resolve(message);
-    };
+    });
     socket.send(JSON.stringify(hello));
   });
 }
 
 function install(socket: Socket, welcome: Welcome, service: string, own: Natives): Probe {
-  let open = true;
+  let open = !socket.closed;
   const send = (message: object) => {
     if (open) socket.send(JSON.stringify(message));
   };
@@ -169,8 +200,9 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
         }),
     });
     installClock(clock, own.Date, timers as unknown as Record<string, unknown>);
+    installRandom(clock.next, globalThis.crypto, nodeCrypto as unknown as Record<string, unknown>);
     installTimerPromises(clock, escaped);
-    installWorkerEscape(escaped);
+    installEscapes(escaped);
     syncBuiltinESMExports();
   }
 
@@ -202,11 +234,12 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
         flush();
         send({ type: "reply", id, result });
       } catch (e) {
-        send({ type: "reply", id, error: e instanceof Error ? e.message : String(e) || "failed" });
+        const text = e instanceof Error ? e.message : String(e);
+        send({ type: "reply", id, error: text || "the command failed" });
       }
     });
   };
-  socket.onMessage = (text) => {
+  socket.handle((text) => {
     let command: { type?: unknown; id?: unknown; to_ms?: unknown };
     try {
       command = JSON.parse(text) as typeof command;
@@ -230,10 +263,13 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
           throw new Error(`the Node.js probe has no command ${String(command.type)}`);
         });
     }
-  };
-  socket.onClose = () => {
+  });
+  // Without the daemon nothing would move the clock: the service runs on
+  // in real time.
+  socket.onClose(() => {
     open = false;
-  };
+    clock?.release();
+  });
   // The connection does not keep the service running; a waiting virtual
   // timer refs it again.
   socket.ref(false);
@@ -249,32 +285,39 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
   return { api, welcome, clock, socket };
 }
 
-/** `timers/promises`'s `setTimeout` and `setImmediate` on the virtual clock. */
+type Options = { signal?: AbortSignal; ref?: boolean };
+
+/**
+ * `timers/promises`'s `setTimeout`, `setImmediate` and `scheduler.wait` on
+ * the virtual clock. Its `setInterval` reports itself as escaped.
+ */
 function installTimerPromises(clock: VirtualClock, escaped: (api: string, detail?: string) => void): void {
   const target = timersPromises as unknown as Record<string, unknown>;
-  const later =
-    (set: (cb: () => void) => { close(): unknown }) =>
-    <T>(value?: T, options?: { signal?: AbortSignal }) =>
-      new Promise<T | undefined>((resolve, reject) => {
-        const signal = options?.signal;
-        if (signal?.aborted) {
-          reject(signal.reason);
-          return;
-        }
-        const timer = set(() => {
-          signal?.removeEventListener("abort", abort);
-          resolve(value);
-        });
-        const abort = () => {
-          timer.close();
-          reject(signal?.reason);
-        };
-        signal?.addEventListener("abort", abort, { once: true });
+  const later = <T>(set: (cb: () => void) => { close(): unknown; unref(): unknown }, value: T, options?: Options) =>
+    new Promise<T>((resolve, reject) => {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const abort = () => {
+        timer.close();
+        reject(signal?.reason);
+      };
+      const timer = set(() => {
+        signal?.removeEventListener("abort", abort);
+        resolve(value);
       });
-  target.setTimeout = <T>(ms?: number, value?: T, options?: { signal?: AbortSignal }) =>
-    later((cb) => clock.setTimeout(cb, ms))(value, options);
-  target.setImmediate = <T>(value?: T, options?: { signal?: AbortSignal }) =>
-    later((cb) => clock.setImmediate(cb))(value, options);
+      if (options?.ref === false) timer.unref();
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  target.setTimeout = <T>(ms?: number, value?: T, options?: Options) =>
+    later((cb) => clock.setTimeout(cb, ms), value, options);
+  target.setImmediate = <T>(value?: T, options?: Options) => later((cb) => clock.setImmediate(cb), value, options);
+  const scheduler = target.scheduler as { wait?: unknown } | undefined;
+  if (scheduler) {
+    scheduler.wait = (ms: number, options?: Options) => later((cb) => clock.setTimeout(cb, ms), undefined, options);
+  }
   const interval = target.setInterval as (...args: unknown[]) => unknown;
   target.setInterval = (...args: unknown[]) => {
     escaped("timers/promises.setInterval", "runs on real time");
@@ -282,8 +325,8 @@ function installTimerPromises(clock: VirtualClock, escaped: (api: string, detail
   };
 }
 
-/** Worker threads keep their own, real, clock. */
-function installWorkerEscape(escaped: (api: string, detail?: string) => void): void {
+/** What keeps its own, real, clock: worker threads and `AbortSignal.timeout`. */
+function installEscapes(escaped: (api: string, detail?: string) => void): void {
   const target = workerThreads as unknown as Record<string, unknown>;
   const Worker = target.Worker as new (...args: unknown[]) => object;
   target.Worker = class extends Worker {
@@ -291,6 +334,11 @@ function installWorkerEscape(escaped: (api: string, detail?: string) => void): v
       escaped("worker_threads.Worker", "a worker's timers run on real time");
       super(...args);
     }
+  };
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  AbortSignal.timeout = (ms: number) => {
+    escaped("AbortSignal.timeout", "aborts on real time");
+    return timeout(ms);
   };
 }
 

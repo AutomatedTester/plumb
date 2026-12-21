@@ -20,10 +20,15 @@ is fixed by `spec/probe.md`, "Service probes"; `probe/conformance` checks it.
   `AsyncLocalStorage` while it is served and added to every call made
   meanwhile that has none of its own.
 - **The clock.** Under a virtual clock: `Date`, `performance.now`,
-  `process.hrtime`, `setTimeout`, `setInterval`, `setImmediate` (also in
-  `node:timers` and `timers/promises`) and `Math.random`, seeded with the
-  page's generator. A worker thread's clock and `timers/promises`'
-  `setInterval` are reported as `escaped`.
+  `process.hrtime`, `process.uptime`, `setTimeout`, `setInterval`,
+  `setImmediate` (also in `node:timers` and `timers/promises`), and
+  `Math.random`, `crypto.getRandomValues` and `crypto.randomUUID`, seeded
+  with the page's generator. Timers that Node.js's bundled libraries set
+  for themselves, such as fetch's, stay on real time. A worker thread's
+  clock, `AbortSignal.timeout` and `timers/promises`' `setInterval` are
+  reported as `escaped`. If the daemon goes away, the clock is handed to
+  real time: it runs on from where it was, and waiting timers run after
+  what is left of their delay.
 
 An application declares work the probe cannot see, such as a message it
 waits on, with `declare`:

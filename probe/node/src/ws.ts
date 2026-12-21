@@ -14,10 +14,14 @@ export interface Socket {
   close(): void;
   /** Lets the process exit while the connection is open, or not. */
   ref(on: boolean): void;
-  /** Called with each text message. */
-  onMessage: (text: string) => void;
-  /** Called once, when the connection closes. */
-  onClose: (reason: string) => void;
+  /**
+   * Takes each text message. Messages that arrive while there is no
+   * handler (`null`, as at first) wait, in order, for the next one.
+   */
+  handle(handler: ((text: string) => void) | null): void;
+  /** Called once, when the connection closes; at once if it already has. */
+  onClose(handler: (reason: string) => void): void;
+  readonly closed: boolean;
 }
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -55,6 +59,7 @@ export function connect(
     };
     const timer = setTimer(() => fail(new Error(`no answer from ${url} in ${timeoutMs} ms`)), timeoutMs);
     raw.on("error", fail);
+    raw.once("close", () => fail(new Error(`${url} closed the connection before the handshake`)));
     raw.once(secure ? "secureConnect" : "connect", () => {
       raw.write(
         `GET ${target.pathname}${target.search} HTTP/1.1\r\n` +
@@ -92,7 +97,17 @@ export function connect(
 function open(raw: net.Socket, rest: Buffer): Socket {
   let buffer = rest;
   let fragments: Buffer[] = [];
+  /** The opcode of the message being reassembled, from its first frame. */
+  let fragmented = 0;
   let closed = false;
+  let closeReason = "";
+  let handler: ((text: string) => void) | null = null;
+  const waiting: string[] = [];
+  const closeHandlers: Array<(reason: string) => void> = [];
+  const deliver = (text: string) => {
+    if (handler) handler(text);
+    else waiting.push(text);
+  };
   const socket: Socket = {
     send(text) {
       if (!closed) raw.write(frame(0x1, Buffer.from(text, "utf8")));
@@ -100,20 +115,31 @@ function open(raw: net.Socket, rest: Buffer): Socket {
     close() {
       if (closed) return;
       raw.end(frame(0x8, Buffer.alloc(0)));
-      finish("closed by the probe");
+      finish("closed by the probe", false);
     },
     ref(on) {
       if (on) raw.ref();
       else raw.unref();
     },
-    onMessage: () => {},
-    onClose: () => {},
+    handle(next) {
+      handler = next;
+      while (handler && waiting.length) handler(waiting.shift()!);
+    },
+    onClose(next) {
+      if (closed) next(closeReason);
+      else closeHandlers.push(next);
+    },
+    get closed() {
+      return closed;
+    },
   };
-  const finish = (reason: string) => {
+  /** `destroy` false lets a close frame just written reach the daemon. */
+  const finish = (reason: string, destroy = true) => {
     if (closed) return;
     closed = true;
-    raw.destroy();
-    socket.onClose(reason);
+    closeReason = reason;
+    if (destroy) raw.destroy();
+    for (const h of closeHandlers.splice(0)) h(reason);
   };
   const read = () => {
     for (;;) {
@@ -145,8 +171,8 @@ function open(raw: net.Socket, rest: Buffer): Socket {
       const opcode = b0 & 0x0f;
       if (opcode === 0x8) {
         const reason = payload.length > 2 ? payload.subarray(2).toString("utf8") : "closed by the daemon";
-        if (!closed) raw.write(frame(0x8, payload.subarray(0, 2)));
-        finish(reason);
+        if (!closed) raw.end(frame(0x8, payload.subarray(0, 2)));
+        finish(reason, false);
         return;
       }
       if (opcode === 0x9) {
@@ -154,13 +180,16 @@ function open(raw: net.Socket, rest: Buffer): Socket {
         continue;
       }
       if (opcode === 0xa) continue;
-      if (opcode === 0x1 || opcode === 0x0) {
-        fragments.push(payload);
-        if (fin) {
-          const text = Buffer.concat(fragments).toString("utf8");
-          fragments = [];
-          socket.onMessage(text);
-        }
+      if (opcode !== 0x0) {
+        fragmented = opcode;
+        fragments = [];
+      }
+      // Text only: the daemon sends no binary messages.
+      if (fragmented === 0x1) fragments.push(payload);
+      if (fin) {
+        if (fragmented === 0x1) deliver(Buffer.concat(fragments).toString("utf8"));
+        fragments = [];
+        fragmented = 0;
       }
     }
   };
@@ -170,7 +199,7 @@ function open(raw: net.Socket, rest: Buffer): Socket {
   });
   raw.on("error", (e) => finish(e.message));
   raw.on("close", () => finish("the connection closed"));
-  if (buffer.length) queueMicrotask(read);
+  read();
   return socket;
 }
 

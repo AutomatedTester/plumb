@@ -77,11 +77,27 @@ export function instrumentServer(Server: { prototype: { emit: Emit } }, probe: H
     probe.record({ kind: "request", phase: "received", method, path }, trace);
     res.once("finish", () => {
       const duration = Math.max(0, probe.now() - started);
-      probe.record({ kind: "request", phase: "answered", method, path, status: res.statusCode, duration_ms: duration }, trace);
+      // Node.js allows codes up to 999; the record's are HTTP's, 100 to 599.
+      const status = Math.min(599, Math.max(100, res.statusCode));
+      probe.record({ kind: "request", phase: "answered", method, path, status, duration_ms: duration }, trace);
     });
     res.once("close", end);
+    if (trace) {
+      // The body's `data` and `end`, and the response's events, come later
+      // from the socket: serve their listeners in the trace too.
+      inTrace(req, probe, trace);
+      inTrace(res, probe, trace);
+    }
     return probe.trace.run(trace, () => emit.call(this, event, ...args));
   };
+}
+
+/** Runs every listener of `emitter`'s events in `trace`. */
+function inTrace(emitter: { emit: Emit }, probe: HttpProbe, trace: Trace): void {
+  const emit = emitter.emit;
+  emitter.emit = function (this: unknown, ...args: Parameters<Emit>) {
+    return probe.trace.run(trace, () => emit.apply(this, args));
+  } as Emit;
 }
 
 type RequestFn = (...args: unknown[]) => ClientRequest;
@@ -102,7 +118,7 @@ export function instrumentClient(mod: { request: RequestFn; get: RequestFn }, sc
     }
     const item: Parameters<Work["add"]>[0] = {
       kind: "message",
-      id: `${req.method} ${scheme}://${req.host}${req.path}`,
+      id: `${req.method} ${scheme}://${String(req.getHeader("host") ?? req.host)}${req.path}`,
     };
     if (trace) item.trace_id = trace.trace_id;
     const end = probe.work.add(item);

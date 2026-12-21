@@ -32,6 +32,7 @@ export interface Natives {
   clearImmediate: typeof clearImmediate;
   setTimeout: typeof setTimeout;
   clearTimeout: typeof clearTimeout;
+  setInterval: typeof setInterval;
   clearInterval: typeof clearInterval;
   random: () => number;
 }
@@ -44,6 +45,7 @@ export function natives(): Natives {
     clearImmediate: globalThis.clearImmediate,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
     clearInterval: globalThis.clearInterval,
     random: Math.random,
   };
@@ -67,7 +69,6 @@ interface Timer {
   id: number;
   kind: Kind;
   due: number;
-  seq: number;
   /** For an interval, its period; for a timeout, its delay. */
   delay: number;
   callback: (...args: unknown[]) => unknown;
@@ -75,10 +76,20 @@ interface Timer {
   ref: boolean;
   /** Waiting for `clock.advance` (in `pending`), queued to run now, or done. */
   state: "pending" | "queued" | "done";
+  /** While queued: the runtime's immediate that runs it, and its work's end. */
+  immediate?: NodeJS.Immediate | undefined;
+  end?: (() => void) | undefined;
+  /** Once the clock is released: the runtime's timer that runs it. */
+  native?: NodeJS.Timeout | undefined;
   handle: VirtualTimer;
 }
 
 const MAX_DELAY_MS = 2 ** 31 - 1;
+/**
+ * Virtual timers' ids start here, far above the runtime's own (its async
+ * ids), so a number passed to `clearTimeout` names one or the other.
+ */
+const FIRST_ID = 2 ** 40;
 
 /**
  * What `setTimeout`, `setInterval` and `setImmediate` return under the
@@ -86,24 +97,24 @@ const MAX_DELAY_MS = 2 ** 31 - 1;
  */
 export class VirtualTimer {
   #clock: VirtualClock;
-  #timer: () => Timer;
-  constructor(clock: VirtualClock, timer: () => Timer) {
+  #timer: Timer;
+  constructor(clock: VirtualClock, timer: Timer) {
     this.#clock = clock;
     this.#timer = timer;
   }
   ref(): this {
-    this.#clock.setRef(this.#timer(), true);
+    this.#clock.setRef(this.#timer, true);
     return this;
   }
   unref(): this {
-    this.#clock.setRef(this.#timer(), false);
+    this.#clock.setRef(this.#timer, false);
     return this;
   }
   hasRef(): boolean {
-    return this.#timer().ref;
+    return this.#timer.ref;
   }
   refresh(): this {
-    this.#clock.refresh(this.#timer());
+    this.#clock.refresh(this.#timer);
     return this;
   }
   close(): this {
@@ -111,63 +122,92 @@ export class VirtualTimer {
     return this;
   }
   [Symbol.toPrimitive](): number {
-    return this.#timer().id;
-  }
-  [Symbol.dispose](): void {
-    this.#clock.clear(this);
+    return this.#timer.id;
   }
   /** Not Node.js's: the timer's id, for `clearTimeout` with a number. */
   get id(): number {
-    return this.#timer().id;
+    return this.#timer.id;
   }
+  /** Not Node.js's: the timer itself, for the clock. */
+  get timer(): Timer {
+    return this.#timer;
+  }
+}
+if (typeof Symbol.dispose === "symbol") {
+  Object.defineProperty(VirtualTimer.prototype, Symbol.dispose, {
+    configurable: true,
+    writable: true,
+    value(this: VirtualTimer) {
+      this.close();
+    },
+  });
 }
 
 export class VirtualClock {
-  /** The clock's position, a `Date.now` value. */
-  now: number;
   /** Where the clock started: `performance.now()` is `now - start`. */
   readonly start: number;
+  /** The seeded generator: `Math.random` and the `crypto` random numbers draw from it. */
+  readonly next: () => number;
   readonly random: () => number;
+  #now: number;
+  /** Once released: the runtime's `Date.now()` when it was. */
+  #releasedAt: number | undefined;
   #natives: Natives;
   #hooks: ClockHooks;
   #pending: Timer[] = [];
   #queued = 0;
   #byId = new Map<number, Timer>();
-  #nextId = 1;
-  #seq = 0;
+  #nextId = FIRST_ID;
   #refs = 0;
 
   constructor(nowMs: number, seed: number, natives: Natives, hooks: ClockHooks) {
-    this.now = nowMs;
+    this.#now = nowMs;
     this.start = nowMs;
-    this.random = seededFloat(seed);
+    this.next = seededRandom(seed);
+    this.random = floatFrom(this.next);
     this.#natives = natives;
     this.#hooks = hooks;
   }
 
-  setTimeout = (callback: unknown, ms?: unknown, ...args: unknown[]): VirtualTimer =>
-    this.#add("setTimeout", callback, clampDelay(ms, 0), args);
+  /**
+   * The clock's position, a `Date.now` value. Once released, it runs on
+   * from where it was at the runtime's own pace.
+   */
+  get now(): number {
+    if (this.#releasedAt === undefined) return this.#now;
+    return this.#now + Math.max(0, this.#natives.Date.now() - this.#releasedAt);
+  }
 
-  setInterval = (callback: unknown, ms?: unknown, ...args: unknown[]): VirtualTimer =>
-    this.#add("setInterval", callback, clampDelay(ms, 1), args);
+  /** Whether the clock has been released to real time. */
+  get released(): boolean {
+    return this.#releasedAt !== undefined;
+  }
+
+  setTimeout = (callback: unknown, ms?: unknown, ...args: unknown[]): VirtualTimer | NodeJS.Timeout =>
+    fromRuntime()
+      ? (this.#natives.setTimeout(callback as () => void, ms as number, ...args) as unknown as NodeJS.Timeout)
+      : this.#add("setTimeout", callback, clampDelay(ms, 0), args);
+
+  setInterval = (callback: unknown, ms?: unknown, ...args: unknown[]): VirtualTimer | NodeJS.Timeout =>
+    fromRuntime()
+      ? (this.#natives.setInterval(callback as () => void, ms as number, ...args) as unknown as NodeJS.Timeout)
+      : this.#add("setInterval", callback, clampDelay(ms, 1), args);
 
   setImmediate = (callback: unknown, ...args: unknown[]): VirtualTimer =>
     this.#add("setImmediate", callback, 0, args);
 
-  /** `clearTimeout`, `clearInterval` and `clearImmediate`, for any of them. */
+  /** `clearTimeout` and `clearInterval`, for virtual timers or the runtime's own. */
   clear = (handle: unknown): void => {
-    const timer =
-      handle instanceof VirtualTimer
-        ? this.#byId.get(handle.id)
-        : typeof handle === "number" || typeof handle === "string"
-          ? this.#byId.get(Number(handle))
-          : undefined;
-    if (!timer) {
-      // One the runtime set before the clock was installed.
-      if (handle != null) this.#natives.clearTimeout(handle as Parameters<typeof clearTimeout>[0]);
-      return;
-    }
-    this.#finish(timer);
+    const timer = this.#find(handle);
+    if (timer) this.#finish(timer);
+    else if (handle != null) this.#natives.clearTimeout(handle as Parameters<typeof clearTimeout>[0]);
+  };
+
+  /** `clearImmediate`, for virtual timers or the runtime's own. */
+  clearImmediate = (handle: unknown): void => {
+    const timer = this.#find(handle);
+    if (timer) this.#finish(timer);
+    else if (handle != null) this.#natives.clearImmediate(handle as NodeJS.Immediate);
   };
 
   /** When the earliest timer that is not due yet falls due, or `null`. */
@@ -185,71 +225,107 @@ export class VirtualClock {
    * clock at `to`. Throws when `to` is before the clock's position.
    */
   async advance(to: number): Promise<ClockState> {
+    if (this.released) throw new Error("the clock was released to real time");
     if (!Number.isFinite(to)) throw new Error(`clock.advance needs a finite to_ms, not ${to}`);
-    if (to < this.now) throw new Error(`clock.advance to ${to} is before the clock's position, ${this.now}`);
+    if (to < this.#now) throw new Error(`clock.advance to ${to} is before the clock's position, ${this.#now}`);
     let fired = 0;
     for (;;) {
       const timer = this.#pending[0];
       if (!timer || timer.due > to) break;
-      this.#pending.shift();
-      if (timer.due > this.now) this.now = timer.due;
+      // It stops keeping the process alive only after it has run, so an
+      // interval that sets itself again does not let go in between.
+      const held = timer.ref;
+      this.#remove(timer, false);
+      if (timer.due > this.#now) this.#now = timer.due;
       fired++;
       this.#run(timer);
+      if (held) this.#countRef(-1);
       this.#hooks.changed();
       // Let the event loop turn, so what the callback started (promises,
       // due-now timers, I/O already waiting) runs at this time too.
       await new Promise<void>((resolve) => this.#natives.setImmediate(resolve));
     }
-    this.now = to;
+    this.#now = to;
     this.#hooks.changed();
     return this.state(fired);
+  }
+
+  /**
+   * Hands the clock to real time, for when the daemon has gone: it runs on
+   * from its position, each waiting timer runs on the runtime's own timer
+   * after what was left of its delay, and new timers are the runtime's.
+   */
+  release(): void {
+    if (this.released) return;
+    this.#releasedAt = this.#natives.Date.now();
+    const waiting = this.#pending;
+    this.#pending = [];
+    for (const timer of waiting) {
+      if (timer.ref) this.#countRef(-1);
+      this.#arm(timer);
+    }
+    this.#hooks.changed();
   }
 
   setRef(timer: Timer, on: boolean): void {
     if (timer.ref === on) return;
     timer.ref = on;
     if (timer.state === "pending") this.#countRef(on ? 1 : -1);
+    const native = timer.native ?? timer.immediate;
+    if (native) {
+      if (on) native.ref();
+      else native.unref();
+    }
   }
 
   /** Node.js's `refresh()`: starts the delay again, even after it ran. */
   refresh(timer: Timer): void {
     if (timer.state === "queued") return;
     if (timer.state === "pending") this.#remove(timer);
+    if (timer.native) this.#natives.clearTimeout(timer.native);
     this.#byId.set(timer.id, timer);
     this.#schedule(timer, this.now + timer.delay);
+  }
+
+  #find(handle: unknown): Timer | undefined {
+    if (handle instanceof VirtualTimer) return handle.timer;
+    if (typeof handle === "number" || typeof handle === "string") return this.#byId.get(Number(handle));
+    return undefined;
   }
 
   #add(kind: Kind, callback: unknown, delay: number, args: unknown[]): VirtualTimer {
     if (typeof callback !== "function") {
       throw new TypeError(`The "callback" argument must be of type function. Received ${typeof callback}`);
     }
-    const id = this.#nextId++;
-    const timer: Timer = {
-      id,
+    const timer = {
+      id: this.#nextId++,
       kind,
       due: 0,
-      seq: 0,
       delay,
       callback: callback as Timer["callback"],
       args,
       ref: true,
       state: "done",
-      handle: undefined as unknown as VirtualTimer,
-    };
-    timer.handle = new VirtualTimer(this, () => timer);
-    this.#byId.set(id, timer);
+    } as Timer;
+    timer.handle = new VirtualTimer(this, timer);
+    this.#byId.set(timer.id, timer);
     this.#schedule(timer, this.now + delay);
     return timer.handle;
   }
 
   #schedule(timer: Timer, due: number): void {
     timer.due = due;
-    timer.seq = this.#seq++;
     if (due <= this.now) {
       this.#queue(timer);
       return;
     }
+    if (this.released) {
+      this.#arm(timer);
+      return;
+    }
     timer.state = "pending";
+    // After every timer due at the same time or earlier: ties run in the
+    // order they were set.
     const at = this.#pending.findIndex((t) => t.due > due);
     if (at < 0) this.#pending.push(timer);
     else this.#pending.splice(at, 0, timer);
@@ -257,37 +333,42 @@ export class VirtualClock {
     this.#hooks.changed();
   }
 
+  /** Once released: runs a waiting timer on the runtime's own timer. */
+  #arm(timer: Timer): void {
+    timer.state = "pending";
+    timer.native = this.#natives.setTimeout(() => {
+      timer.native = undefined;
+      if (timer.state !== "pending") return;
+      timer.state = "done";
+      this.#run(timer);
+    }, Math.max(0, timer.due - this.now));
+    if (!timer.ref) timer.native.unref();
+  }
+
   /** A timer due now runs as an ordinary task, and is work until it has. */
   #queue(timer: Timer): void {
     timer.state = "queued";
     this.#queued++;
-    const end = this.#hooks.due(`${timer.kind}#${timer.id}`);
-    const immediate = this.#natives.setImmediate(() => {
+    timer.end = this.#hooks.due(`${timer.kind}#${timer.id}`);
+    timer.immediate = this.#natives.setImmediate(() => {
       if (timer.state !== "queued") return;
       this.#queued--;
+      const end = timer.end;
+      timer.immediate = undefined;
+      timer.end = undefined;
       try {
         this.#run(timer);
       } finally {
-        end();
+        end?.();
       }
     });
-    if (!timer.ref) immediate.unref();
-    const finish = () => {
-      this.#natives.clearImmediate(immediate);
-      end();
-    };
-    queuedCancels.set(timer, finish);
+    if (!timer.ref) timer.immediate.unref();
   }
 
   #run(timer: Timer): void {
-    queuedCancels.delete(timer);
-    if (timer.kind === "setInterval") {
-      timer.state = "done";
-      this.#schedule(timer, timer.due + timer.delay);
-    } else {
-      timer.state = "done";
-      this.#byId.delete(timer.id);
-    }
+    timer.state = "done";
+    if (timer.kind === "setInterval") this.#schedule(timer, timer.due + timer.delay);
+    else this.#byId.delete(timer.id);
     try {
       timer.callback.apply(timer.handle, timer.args);
     } catch (e) {
@@ -296,22 +377,31 @@ export class VirtualClock {
   }
 
   #finish(timer: Timer): void {
-    if (timer.state === "pending") {
+    if (timer.native) {
+      this.#natives.clearTimeout(timer.native);
+      timer.native = undefined;
+    } else if (timer.state === "pending") {
       this.#remove(timer);
       this.#hooks.changed();
-    } else if (timer.state === "queued") {
+    }
+    if (timer.state === "queued") {
       this.#queued--;
-      queuedCancels.get(timer)?.();
-      queuedCancels.delete(timer);
+      if (timer.immediate) this.#natives.clearImmediate(timer.immediate);
+      timer.immediate = undefined;
+      timer.end?.();
+      timer.end = undefined;
     }
     timer.state = "done";
     this.#byId.delete(timer.id);
   }
 
-  #remove(timer: Timer): void {
+  /** Takes a waiting timer out of `pending`. */
+  #remove(timer: Timer, count = true): void {
     const at = this.#pending.indexOf(timer);
-    if (at >= 0) this.#pending.splice(at, 1);
-    if (timer.ref) this.#countRef(-1);
+    if (at >= 0) {
+      this.#pending.splice(at, 1);
+      if (count && timer.ref) this.#countRef(-1);
+    }
     timer.state = "done";
   }
 
@@ -323,7 +413,19 @@ export class VirtualClock {
   }
 }
 
-const queuedCancels = new WeakMap<Timer, () => void>();
+/**
+ * Whether the timer being set comes from a library bundled in Node.js
+ * itself, such as fetch's HTTP client (undici), which reads the global
+ * `setTimeout` when it runs. Those keep the runtime's own timers: they are
+ * the runtime's housekeeping, not the service's.
+ */
+function fromRuntime(): boolean {
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 4;
+  const stack = new Error().stack ?? "";
+  Error.stackTraceLimit = limit;
+  return stack.includes("node:internal/deps/");
+}
 
 /** Node.js's delays: whole milliseconds, out-of-range ones read as `min`. */
 function clampDelay(ms: unknown, min: number): number {
@@ -366,7 +468,10 @@ export function seededRandom(seed: number): () => number {
 
 /** `Math.random` from `seededRandom`, as the page's clock probe makes it. */
 export function seededFloat(seed: number): () => number {
-  const next = seededRandom(seed);
+  return floatFrom(seededRandom(seed));
+}
+
+function floatFrom(next: () => number): () => number {
   return () => ((next() >>> 5) * 67108864 + (next() >>> 6)) / 9007199254740992;
 }
 
@@ -407,6 +512,7 @@ export function installClock(clock: VirtualClock, RealDate: DateConstructor, tim
   }) as NodeJS.HRTime;
   hrtime.bigint = () => BigInt(Math.round((clock.now - clock.start) * 1e6));
   process.hrtime = hrtime;
+  process.uptime = () => (clock.now - clock.start) / 1000;
   Math.random = clock.random;
   for (const target of [g, timers]) {
     target.setTimeout = clock.setTimeout;
@@ -414,6 +520,51 @@ export function installClock(clock: VirtualClock, RealDate: DateConstructor, tim
     target.setImmediate = clock.setImmediate;
     target.clearTimeout = clock.clear;
     target.clearInterval = clock.clear;
-    target.clearImmediate = clock.clear;
+    target.clearImmediate = clock.clearImmediate;
+  }
+}
+
+/**
+ * `crypto.getRandomValues` and `crypto.randomUUID`, in the global `crypto`
+ * and in `node:crypto`, drawn from `next` as the page's are. The runtime's
+ * own checks on `getRandomValues` still apply. `randomBytes` stays real:
+ * the probe's own connection uses it.
+ */
+export function installRandom(next: () => number, webcrypto: Crypto, nodeCrypto: Record<string, unknown>): void {
+  const fill = (bytes: Uint8Array) => {
+    for (let i = 0; i < bytes.length; i += 4) {
+      const word = next();
+      for (let j = 0; j < 4 && i + j < bytes.length; j++) bytes[i + j] = (word >>> (8 * j)) & 0xff;
+    }
+  };
+  const getRandomValues = webcrypto.getRandomValues.bind(webcrypto);
+  const seededValues = <T extends ArrayBufferView | null>(array: T): T => {
+    getRandomValues(array as never);
+    if (array) fill(new Uint8Array(array.buffer, array.byteOffset, array.byteLength));
+    return array;
+  };
+  const randomUUID = (): `${string}-${string}-${string}-${string}-${string}` => {
+    const b = new Uint8Array(16);
+    fill(b);
+    b[6] = (b[6]! & 0x0f) | 0x40;
+    b[8] = (b[8]! & 0x3f) | 0x80;
+    const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
+  for (const [name, value] of [
+    ["getRandomValues", seededValues],
+    ["randomUUID", randomUUID],
+  ] as const) {
+    Object.defineProperty(webcrypto, name, { configurable: true, writable: true, value });
+  }
+  for (const [name, value] of [
+    ["getRandomValues", seededValues],
+    ["randomUUID", randomUUID],
+  ] as const) {
+    try {
+      Object.defineProperty(nodeCrypto, name, { configurable: true, enumerable: true, writable: true, value });
+    } catch {
+      // Not replaceable in this Node.js: it stays the runtime's.
+    }
   }
 }
