@@ -352,3 +352,41 @@ async fn pruning_keeps_a_saved_snapshot() {
     let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
     assert!(store.blobs().contains(&blob).unwrap(), "{saved}");
 }
+
+/// Under a gated `[world]`, restore still answers its own pages: the gate
+/// leaves them to restore's intercept and refuses nothing.
+#[tokio::test]
+async fn a_snapshot_is_restored_in_a_gated_world() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        "[world]\npass_through = [\"127.0.0.1:*\"]\n",
+    )
+    .unwrap();
+    let c = Client::new(dir.path(), options);
+    let port = serve().await;
+    save(&c, port).await;
+
+    let (s, run) = c.session().await;
+    c.ok(
+        Method::SnapshotRestore,
+        json!({"session": s, "id": key().id()}),
+    )
+    .await;
+    c.open(&s, &format!("http://127.0.0.1:{port}/")).await;
+    assert_eq!(c.stored(&s).await, ["Theme dark", "Cookie sid=abc"]);
+    c.end(&s).await;
+
+    let events = c.events(&run).await;
+    assert!(
+        !events.iter().any(|e| e.to_string().contains("refused")),
+        "{events:#?}"
+    );
+    let outcome = plumb_timeline::Store::open(dir.path().join("timelines"))
+        .unwrap()
+        .run_info(&run)
+        .unwrap()
+        .outcome;
+    assert_eq!(outcome, RunOutcome::Pass);
+}
