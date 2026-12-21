@@ -16,7 +16,8 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
         HandleReadParams, HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node,
         Outcome, RunItem, RunResult, SessionForkParams, SessionNewParams, SessionNewResult,
-        SessionRef, TimelineQueryParams, TreeGetParams, TreeOp,
+        SessionPromoteParams, SessionPromoteResult, SessionRef, TimelineQueryParams,
+        TreeGetParams, TreeOp,
     },
     timeline::Event,
 };
@@ -28,6 +29,7 @@ use crate::{
     capability_denied,
     engine::{Engine, EngineResult, Session},
     handle::{Handle, Part, Stash},
+    promote::{self, Header, Step},
     Dispatch,
 };
 
@@ -40,6 +42,8 @@ struct Entry {
     /// found this entry before `session.end` removed it sees this after
     /// taking its turn, and stops.
     ended: AtomicBool,
+    /// The calls a promoted test repeats, in order ([`promote::kept`]).
+    steps: Mutex<Vec<Step>>,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, Arc<Entry>>>>;
@@ -165,6 +169,7 @@ impl Daemon {
                 session,
                 turn: tokio::sync::Mutex::new(()),
                 ended: AtomicBool::new(false),
+                steps: Mutex::new(Vec::new()),
             });
             sessions
                 .lock()
@@ -698,6 +703,23 @@ impl Daemon {
         if entry.ended.load(Ordering::SeqCst) {
             return Err(unknown_session(&entry.session.id));
         }
+        let step = Step {
+            method,
+            params: params.clone(),
+        };
+        let result = self.dispatch_on(&entry, method, params).await?;
+        if promote::kept(method, &result) {
+            entry.steps.lock().expect("steps lock").push(step);
+        }
+        Ok(result)
+    }
+
+    async fn dispatch_on(
+        &self,
+        entry: &Entry,
+        method: Method,
+        params: Value,
+    ) -> EngineResult<Value> {
         let session = &entry.session;
         let engine = &self.engine;
         match method {
@@ -727,7 +749,27 @@ impl Daemon {
                         "session.promote writes test code",
                     ));
                 }
-                to_value(engine.session_promote(session, decode(params)?).await?)
+                let params: SessionPromoteParams = decode(params)?;
+                let steps = entry.steps.lock().expect("steps lock").clone();
+                let target = engine.promote_to(session, &params).await?;
+                let code = promote::typescript(
+                    &Header {
+                        name: &params.name,
+                        test: &target.test,
+                        run: &session.run,
+                        client: &target.client,
+                    },
+                    &steps,
+                )?;
+                let written = engine.write_test(&target, &code).await?;
+                to_value(SessionPromoteResult {
+                    path: target.path,
+                    test: target.test,
+                    run: session.run.clone(),
+                    code,
+                    tape: written.tape,
+                    snapshot: written.snapshot,
+                })
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
             Method::HttpSend => {

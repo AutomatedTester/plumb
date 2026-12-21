@@ -235,7 +235,7 @@ pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
 /// itself included, sorted, and the packages they import by name. Files
 /// outside the repository are left out, so no hash depends on where it is
 /// checked out.
-fn closure(root: &Path, entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
+pub(crate) fn closure(root: &Path, entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
     let mut seen = BTreeSet::new();
     let mut packages = BTreeSet::new();
     let mut todo = vec![normalize(entry)];
@@ -304,7 +304,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 
 /// Drops `.` and folds `..` without touching the file system, so a module
 /// reached two ways is one file.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
