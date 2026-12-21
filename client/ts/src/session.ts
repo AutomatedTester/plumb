@@ -2,7 +2,20 @@
 // history.once(el). Each method is exactly one protocol call. The client
 // resolves nothing, waits for nothing and retries nothing: the daemon does
 // all of that, so every language behaves the same.
-import type { AppLifecycleParams, AssertResult, EventMatcher, Locator, Method, Methods, Outcome, Platform, Stream } from "./protocol.ts";
+import type {
+  AppLifecycleParams,
+  AssertResult,
+  Capability,
+  EventMatcher,
+  Locator,
+  Method,
+  Methods,
+  Outcome,
+  Platform,
+  SessionForkParams,
+  SessionPromoteResult,
+  Stream,
+} from "./protocol.ts";
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
@@ -173,21 +186,47 @@ export class Session {
   readonly run: string | undefined;
   /** Where the app runs; web when the daemon does not say. */
   readonly platform: Platform;
+  /** What the daemon granted the session; undefined when it does not say. */
+  readonly capabilities: Capability[] | undefined;
+  /** The run and step a forked session started from. */
+  readonly from: { run: string; seq: number } | undefined;
   readonly app: Scope;
   readonly history: History;
 
-  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform) {
+  private constructor(
+    caller: Caller,
+    id: string,
+    run: string | undefined,
+    platform: Platform,
+    capabilities: Capability[] | undefined,
+    from: { run: string; seq: number } | undefined,
+  ) {
     this.caller = caller;
     this.id = id;
     this.run = run;
     this.platform = platform;
+    this.capabilities = capabilities;
+    this.from = from;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, platform } = await caller.call("session.new", options);
-    return new Session(caller, session, run, platform ?? { name: "web" });
+    const { session, run, platform, capabilities } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, capabilities, undefined);
+  }
+
+  /** A new session that replays a finished run up to one of its events,
+   * from the nearest snapshot before it. Needs the fork capability. */
+  static async fork(caller: Caller, params: SessionForkParams): Promise<Session> {
+    const { session, run, from, capabilities } = await caller.call("session.fork", params);
+    return new Session(caller, session, run, { name: "web" }, capabilities, from);
+  }
+
+  /** Writes the session's steps as a test, before the session ends.
+   * Needs the promote capability. */
+  promote(name: string, options: { path?: string } = {}): Promise<SessionPromoteResult> {
+    return this.caller.call("session.promote", { session: this.id, name, language: "typescript", ...options });
   }
 
   open(url: string): Promise<Methods["app.open"]["result"]> {

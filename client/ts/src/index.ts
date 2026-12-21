@@ -6,3 +6,6 @@ export { Session, Scope, Element, Expectation, History, expect, PlumbFailure, Pl
 export type { Caller, Subject } from "./session.ts";
 export { promoted, runPromoted, toolErrorOf } from "./promoted.ts";
 export type { PromotedOptions, Reporter } from "./promoted.ts";
+export { readAll } from "./handles.ts";
+export { closeFinding } from "./agent.ts";
+export type { Script, Closed } from "./agent.ts";
