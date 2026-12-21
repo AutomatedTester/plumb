@@ -126,7 +126,7 @@ fn environment() -> Environment {
 fn a_node_service_gets_its_variables_and_the_probe_through_node_options() {
     let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
     let cart = planned.iter().find(|p| p.name == "cart").unwrap();
-    let vars = environment().for_service(cart);
+    let vars = environment().for_service(cart).unwrap();
     let key = TokenKey::from_bytes([7; 32]);
     let expected: BTreeMap<String, String> = [
         ("LOG", "1".to_string()),
@@ -158,7 +158,7 @@ fn a_node_service_gets_its_variables_and_the_probe_through_node_options() {
 fn a_python_service_gets_the_probe_first_on_pythonpath() {
     let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
     let pricing = planned.iter().find(|p| p.name == "pricing").unwrap();
-    let vars = environment().for_service(pricing);
+    let vars = environment().for_service(pricing).unwrap();
     assert_eq!(
         vars["PYTHONPATH"],
         format!(
@@ -178,7 +178,7 @@ fn a_python_service_gets_the_probe_first_on_pythonpath() {
 fn a_service_without_a_probe_gets_no_probe_variables() {
     let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
     let legacy = planned.iter().find(|p| p.name == "legacy-billing").unwrap();
-    let vars = environment().for_service(legacy);
+    let vars = environment().for_service(legacy).unwrap();
     for name in [
         "PLUMB_PROBE_URL",
         "PLUMB_PROBE_TOKEN",
@@ -201,7 +201,7 @@ fn a_node_probe_path_with_spaces_is_quoted() {
         load.node = PathBuf::from("/my plumb/probe.js");
     }
     assert_eq!(
-        env.for_service(cart)["NODE_OPTIONS"],
+        env.for_service(cart).unwrap()["NODE_OPTIONS"],
         "--import=\"/my plumb/probe.js\""
     );
 }
@@ -229,7 +229,8 @@ fn a_token_keeps_the_session_and_service_apart() {
     assert_ne!(key.sign("s1", "cart"), key.sign("s1\ncart", ""));
 }
 
-/// A port nothing listens on, for the test service.
+/// A port nothing listens on, for the test service. Another process could
+/// take it before the service binds it; tests accept that small chance.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -271,13 +272,12 @@ fn python_service(
 async fn a_service_is_ready_when_its_ready_path_answers_2xx() {
     let port = free_port();
     let (_dir, planned) = python_service(port, Some("/healthz"), SERVER);
-    let vars = Environment::default().for_service(&planned);
+    let vars = Environment::default().for_service(&planned).unwrap();
     let running = start(&planned, &vars, Duration::from_secs(20))
         .await
         .unwrap();
     assert!(running.pid().is_some());
-    assert_eq!(running.output(), ["starting hi"]);
-    running.stop().await.unwrap();
+    assert_eq!(running.stop_and_output().await, ["starting hi"]);
     assert!(
         std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
         "stopped"
@@ -288,7 +288,7 @@ async fn a_service_is_ready_when_its_ready_path_answers_2xx() {
 async fn without_a_ready_path_a_service_is_ready_when_its_port_accepts() {
     let port = free_port();
     let (_dir, planned) = python_service(port, None, SERVER);
-    let vars = Environment::default().for_service(&planned);
+    let vars = Environment::default().for_service(&planned).unwrap();
     let running = start(&planned, &vars, Duration::from_secs(20))
         .await
         .unwrap();
@@ -302,7 +302,7 @@ async fn a_service_that_exits_before_it_is_ready_is_a_tool_error_with_its_output
         None,
         "import sys\nprint('no database', file=sys.stderr)\nsys.exit(3)\n",
     );
-    let vars = Environment::default().for_service(&planned);
+    let vars = Environment::default().for_service(&planned).unwrap();
     let e = start(&planned, &vars, Duration::from_secs(20))
         .await
         .unwrap_err();
@@ -317,7 +317,7 @@ async fn a_service_that_exits_before_it_is_ready_is_a_tool_error_with_its_output
 async fn a_service_not_ready_in_time_is_stopped_and_a_tool_error() {
     let port = free_port();
     let (_dir, planned) = python_service(port, Some("/missing"), SERVER);
-    let vars = Environment::default().for_service(&planned);
+    let vars = Environment::default().for_service(&planned).unwrap();
     let e = start(&planned, &vars, Duration::from_millis(1500))
         .await
         .unwrap_err();
@@ -334,4 +334,89 @@ async fn a_program_that_cannot_start_is_a_tool_error() {
         .await
         .unwrap_err();
     assert!(format!("{e:?}").contains("cannot start service x"), "{e:?}");
+}
+
+#[test]
+fn env_cannot_set_what_plumb_sets() {
+    for name in ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH", "PLUMB_PROBE_TOKEN"] {
+        let c = config(&format!(
+            r#"{{ "services": {{ "x": {{ "start": ["a"], "runtime": "other", "port": 1, "env": {{ "{name}": "v" }} }} }} }}"#
+        ));
+        let e = plan(&c, None, Path::new("/")).unwrap_err();
+        assert!(format!("{e:?}").contains(name), "{name}: {e:?}");
+    }
+}
+
+#[test]
+fn a_name_must_be_one_a_variable_can_carry() {
+    for name in ["Cart", "plumb", "browser", "9lives"] {
+        let c = config(&format!(r#"{{ "services": {{ "{name}": {{ "start": ["a"], "runtime": "other", "port": 1 }} }} }}"#));
+        assert!(plan(&c, None, Path::new("/")).is_err(), "{name}");
+    }
+    let c = config(r#"{ "services": { "x": { "start": ["a"], "runtime": "other", "port": 1, "ready": "/a b\r\n" } } }"#);
+    assert!(plan(&c, None, Path::new("/")).is_err(), "a ready path is one path");
+}
+
+#[test]
+fn a_database_without_a_url_is_a_tool_error() {
+    let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
+    let cart = planned.iter().find(|p| p.name == "cart").unwrap();
+    let mut env = environment();
+    env.database_urls.clear();
+    let e = env.for_service(cart).unwrap_err();
+    assert!(format!("{e:?}").contains("checkout"), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_port_already_taken_is_a_tool_error() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let (_dir, planned) = python_service(port, None, SERVER);
+    let vars = Environment::default().for_service(&planned).unwrap();
+    let e = start(&planned, &vars, Duration::from_secs(5)).await.unwrap_err();
+    assert!(format!("{e:?}").contains("already"), "{e:?}");
+}
+
+#[tokio::test]
+async fn output_that_is_not_utf8_is_kept_and_the_service_keeps_writing() {
+    let port = free_port();
+    let script = format!(
+        "import sys\nsys.stdout.buffer.write(b'bad \\xff byte\\n')\nsys.stdout.flush()\nprint('after', flush=True)\n{SERVER}"
+    );
+    let (_dir, planned) = python_service(port, Some("/healthz"), &script);
+    let vars = Environment::default().for_service(&planned).unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20)).await.unwrap();
+    let out = running.stop_and_output().await;
+    assert!(out.iter().any(|l| l == "after"), "{out:?}");
+    assert!(out.iter().any(|l| l.starts_with("bad ")), "{out:?}");
+}
+
+#[tokio::test]
+async fn plumb_s_own_variables_do_not_reach_a_service() {
+    let port = free_port();
+    let script = format!("import os\nprint('db', os.environ.get('DATABASE_URL'), os.environ.get('PLUMB_LEAK'), flush=True)\n{SERVER}");
+    let (_dir, planned) = python_service(port, Some("/healthz"), &script);
+    let vars = Environment::default().for_service(&planned).unwrap();
+    std::env::set_var("PLUMB_LEAK", "yes");
+    std::env::set_var("DATABASE_URL", "postgres://elsewhere");
+    let running = start(&planned, &vars, Duration::from_secs(20)).await.unwrap();
+    let out = running.stop_and_output().await;
+    assert!(out.iter().any(|l| l == "db None None"), "{out:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_service_stops_the_processes_it_started() {
+    let port = free_port();
+    // A wrapper, as npm start is: the server is its child.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.py"), SERVER).unwrap();
+    let c = config(&format!(
+        r#"{{ "services": {{ "svc": {{ "start": ["sh", "-c", "python3 server.py; echo done"], "runtime": "other", "port": {port} }} }} }}"#
+    ));
+    let planned = plan(&c, None, dir.path()).unwrap().remove(0);
+    let vars = Environment::default().for_service(&planned).unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20)).await.unwrap();
+    running.stop().await.unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the server stopped too");
 }
