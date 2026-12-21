@@ -52,7 +52,7 @@ export const python: ProbeUnderTest = {
  */
 const venvPython = fileURLToPath(new URL("../../python/.venv/bin/python", import.meta.url));
 if (!existsSync(venvPython)) {
-  throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in as probe/python/README.md says`);
+  throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in with \`plumb build py:plumb-probe\`, or as probe/python/README.md says`);
 }
 
 export const pythonAiohttp: ProbeUnderTest = {

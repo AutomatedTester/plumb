@@ -15,5 +15,6 @@ The aiohttp service runs in the Python probe's environment,
 
 ```sh
 npm run build -w probe/node
+plumb build py:plumb-probe
 npm test -w probe/conformance
 ```
