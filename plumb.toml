@@ -133,6 +133,18 @@ response = { file = "examples/checkout/dist/web/main.js", headers = { content-ty
 tests = "@plumb/checkout::a cart with three items opens as it was left"
 snapshot = "cart-with-3-items"
 
+# Tests that start from a snapshot. Each snapshot's setup function, in
+# e2e/snapshots, builds the browser state through the live view; the e2e
+# harness runs it and saves the snapshot the first time a test needs it,
+# and Plumb restores it for every test session after that, until its inputs
+# change.
+[world.snapshots.chose-checkout-fail]
+setup = "e2e/snapshots/runs.ts#choseCheckoutFail"
+
+[[world.overrides]]
+tests = "@plumb/e2e::the view reopens the run chosen last"
+snapshot = "chose-checkout-fail"
+
 # Other fields, for reference:
 #
 # [world]
