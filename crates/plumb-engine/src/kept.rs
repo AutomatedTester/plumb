@@ -3,22 +3,33 @@
 //! `<store>/forks/<run>.json`, so a daemon that did not run it can fork
 //! it: a test script's own daemon and an agent's share one store.
 
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use plumb_daemon::engine::{EngineResult, KeptRun};
-use plumb_protocol::tool::ToolError;
+use plumb_protocol::timeline::RunOutcome;
+use plumb_protocol::{
+    protocol::{Error, ErrorKind},
+    tool::ToolError,
+};
 use plumb_timeline::Store;
 
-fn path(store: &Store, run: &str) -> EngineResult<PathBuf> {
-    let ok = !run.is_empty()
+fn is_run_id(run: &str) -> bool {
+    !run.is_empty()
         && !run.starts_with('.')
         && run
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !ok {
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn dir(store: &Store) -> PathBuf {
+    store.root().join("forks")
+}
+
+fn path(store: &Store, run: &str) -> EngineResult<PathBuf> {
+    if !is_run_id(run) {
         return Err(ToolError::Internal(format!("run id {run:?} is not a run id")).into());
     }
-    Ok(store.root().join("forks").join(format!("{run}.json")))
+    Ok(dir(store).join(format!("{run}.json")))
 }
 
 pub(crate) fn keep(store: &Store, run: &str, kept: &KeptRun) -> EngineResult<()> {
@@ -33,15 +44,36 @@ pub(crate) fn keep(store: &Store, run: &str, kept: &KeptRun) -> EngineResult<()>
         .map_err(|e| ToolError::Internal(format!("cannot write what run {run} kept: {e}")))?;
     // Whole or not at all: a reader never sees half a file.
     let partial = path.with_extension("json.partial");
-    std::fs::write(&partial, json).map_err(internal)?;
-    std::fs::rename(&partial, &path).map_err(internal)
+    let written = std::fs::File::create(&partial)
+        .and_then(|mut f| f.write_all(&json).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&partial, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written.map_err(internal)
 }
 
+/// What `run` kept: none for an id no run can have, and `invalid_params`
+/// for a run whose session (on any daemon) has not ended.
 pub(crate) fn kept(store: &Store, run: &str) -> EngineResult<Option<KeptRun>> {
+    if !is_run_id(run) {
+        return Ok(None);
+    }
     let path = path(store, run)?;
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let live = store
+                .run_info(run)
+                .is_ok_and(|r| r.outcome == RunOutcome::Running);
+            if live {
+                return Err(Error::new(
+                    ErrorKind::InvalidParams,
+                    format!("run {run:?} is still running: fork it once its session ends"),
+                ));
+            }
+            return Ok(None);
+        }
         Err(e) => {
             return Err(ToolError::Internal(format!("cannot read {}: {e}", path.display())).into())
         }
@@ -51,11 +83,20 @@ pub(crate) fn kept(store: &Store, run: &str) -> EngineResult<Option<KeptRun>> {
     })
 }
 
-/// Forgets what the `runs` removed from the store kept.
-pub(crate) fn forget(store: &Store, runs: &[String]) {
-    for run in runs {
-        if let Ok(path) = path(store, run) {
-            let _ = std::fs::remove_file(path);
+/// Forgets what every run no longer in the store kept: those pruning just
+/// removed, and any a daemon kept but never got to forget.
+pub(crate) fn forget_gone(store: &Store) {
+    let Ok(entries) = std::fs::read_dir(dir(store)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(run) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        if is_run_id(run) && store.root().join("runs").join(run).exists() {
+            continue;
         }
+        let _ = std::fs::remove_file(entry.path());
     }
 }
