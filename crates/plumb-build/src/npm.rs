@@ -125,47 +125,20 @@ impl BuildAdapter for Npm {
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let packages = self.packages()?;
-        let mut items = Vec::new();
-        for t in targets {
-            let p = find(&packages, t)?;
-            if !p.manifest.scripts.contains_key("test") {
-                continue;
-            }
-            // Tests import the package's build output, so build it first.
-            if p.manifest.scripts.contains_key("build") {
-                let out = self.npm(&["run", "build"], p, None)?;
-                if !out.status.success() {
-                    let why = format!("build failed: {}", failure(&out));
-                    items.push(item(t, ItemOutcome::Fail, Some(why)));
-                    continue;
-                }
-            }
-            let reports = Reports::new()?;
-            let out = self.npm(&["test"], p, Some(&reports))?;
-            let mut found = Vec::new();
-            for xml in reports.read() {
-                found.extend(junit::parse_named(&xml, |case| {
-                    let mut parts = case.suites.to_vec();
-                    parts.push(case.name);
-                    format!("{}::{}", p.name, parts.join(" > "))
-                })?);
-            }
-            if found.is_empty() {
-                // No node:test report: the script's exit status is the result.
-                found.push(if out.status.success() {
-                    item(t, ItemOutcome::Pass, None)
-                } else {
-                    item(t, ItemOutcome::Fail, Some(failure(&out)))
-                });
-            } else if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail)
-            {
-                found.push(item(t, ItemOutcome::Fail, Some(failure(&out))));
-            }
-            found.sort_by(|a, b| a.name.cmp(&b.name));
-            items.extend(found);
-        }
-        Ok(items)
+        self.test_at(targets, None)
+    }
+
+    /// Each node's tests, with `PLUMB_DEP_HASH` set to its hash.
+    fn test_hashed_nodes(
+        &self,
+        nodes: &[&[String]],
+        hashes: &[&str],
+    ) -> Vec<ToolResult<Vec<RunItem>>> {
+        nodes
+            .iter()
+            .zip(hashes)
+            .map(|(targets, hash)| self.test_at(targets, Some(hash)))
+            .collect()
     }
 
     /// Each package's `typecheck` script, where it has one.
@@ -301,13 +274,26 @@ impl Npm {
             .collect()
     }
 
-    fn npm(&self, args: &[&str], p: &Package, reports: Option<&Reports>) -> ToolResult<Output> {
+    /// Runs `npm <args>` in `p`; with `test`, its node test runs report
+    /// JUnit into those reports and see the dependency hash, if any.
+    fn npm(
+        &self,
+        args: &[&str],
+        p: &Package,
+        test: Option<(&Reports, Option<&str>)>,
+    ) -> ToolResult<Output> {
         let mut cmd = Command::new(&self.npm);
         cmd.args(args)
             .arg(format!("--workspace={}", p.name))
             .current_dir(&self.root)
-            .stdin(Stdio::null());
-        if let Some(reports) = reports {
+            .stdin(Stdio::null())
+            // Only the node being tested names a hash; one Plumb inherited
+            // from a script that ran it would be another node's.
+            .env_remove("PLUMB_DEP_HASH");
+        if let Some((reports, dep_hash)) = test {
+            if let Some(hash) = dep_hash {
+                cmd.env("PLUMB_DEP_HASH", hash);
+            }
             let mut options = std::env::var_os("NODE_OPTIONS").unwrap_or_default();
             if !options.is_empty() {
                 options.push(" ");
@@ -318,6 +304,54 @@ impl Npm {
             cmd.env("NODE_OPTIONS", options);
         }
         crate::timing::output("npm", &mut cmd).map_err(|e| internal(format!("cannot run npm: {e}")))
+    }
+}
+
+impl Npm {
+    /// Runs the named targets' test scripts; with `dep_hash`, each script
+    /// sees it as `PLUMB_DEP_HASH`.
+    fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
+        let mut items = Vec::new();
+        for t in targets {
+            let p = find(&packages, t)?;
+            if !p.manifest.scripts.contains_key("test") {
+                continue;
+            }
+            // Tests import the package's build output, so build it first.
+            if p.manifest.scripts.contains_key("build") {
+                let out = self.npm(&["run", "build"], p, None)?;
+                if !out.status.success() {
+                    let why = format!("build failed: {}", failure(&out));
+                    items.push(item(t, ItemOutcome::Fail, Some(why)));
+                    continue;
+                }
+            }
+            let reports = Reports::new()?;
+            let out = self.npm(&["test"], p, Some((&reports, dep_hash)))?;
+            let mut found = Vec::new();
+            for xml in reports.read() {
+                found.extend(junit::parse_named(&xml, |case| {
+                    let mut parts = case.suites.to_vec();
+                    parts.push(case.name);
+                    format!("{}::{}", p.name, parts.join(" > "))
+                })?);
+            }
+            if found.is_empty() {
+                // No node:test report: the script's exit status is the result.
+                found.push(if out.status.success() {
+                    item(t, ItemOutcome::Pass, None)
+                } else {
+                    item(t, ItemOutcome::Fail, Some(failure(&out)))
+                });
+            } else if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail)
+            {
+                found.push(item(t, ItemOutcome::Fail, Some(failure(&out))));
+            }
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            items.extend(found);
+        }
+        Ok(items)
     }
 }
 
@@ -785,6 +819,30 @@ mod tests {
             "file:///tmp/p%20q%25r%23s/reporter.mjs"
         );
         std::mem::forget(reports);
+    }
+
+    #[test]
+    fn a_test_script_sees_its_node_dependency_hash() {
+        // A test script that starts a daemon hands the hash on, so the runs
+        // its tests record say which inputs they ran on.
+        let t = workspace();
+        write(
+            t.path(),
+            "packages/a/package.json",
+            r#"{"name":"@x/a","type":"module","scripts":{"test":"node -e \"require('fs').writeFileSync('hash.txt', process.env.PLUMB_DEP_HASH ?? 'none')\""}}"#,
+        );
+        let driver = crate::driver::Driver::new(t.path()).with_adapter(Npm::new(t.path()));
+        let params = plumb_protocol::protocol::TestRunParams {
+            selection: plumb_protocol::protocol::Selection::All,
+            filter: Some("npm:@x/a".into()),
+        };
+        // The script's own output is one of the package's inputs, so read
+        // the hash before it runs.
+        let graph = driver.graph().unwrap();
+        let node = graph.node_of("npm:@x/a").unwrap();
+        driver.test(&params).unwrap();
+        let seen = fs::read_to_string(t.path().join("packages/a/hash.txt")).unwrap();
+        assert_eq!(seen, node.hash);
     }
 
     #[test]
