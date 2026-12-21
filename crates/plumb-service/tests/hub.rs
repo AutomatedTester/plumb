@@ -18,7 +18,9 @@ const START: f64 = 946684800000.0;
 
 async fn hub() -> (Hub, tokio::sync::mpsc::UnboundedReceiver<HubEvent>, String) {
     let (hub, events) = Hub::new(TokenKey::from_bytes([9; 32]));
-    let url = hub.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let (url, listener) = hub.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    // The listener stops when its handle is dropped: keep it for the test.
+    std::mem::forget(listener);
     let services: BTreeMap<String, Vec<PeriodicWork>> = [
         (
             "cart".to_string(),
@@ -144,7 +146,59 @@ async fn a_protocol_the_hub_does_not_speak_is_refused() {
     let mut h = hello("cart", 1, &hub.key().sign("s1", "cart"));
     h["protocol"] = json!(2);
     send(&mut probe, h).await;
-    assert!(next(&mut probe).await.is_err());
+    assert!(next(&mut probe).await.unwrap_err().contains("protocol 2"));
+}
+
+#[tokio::test]
+async fn a_second_hello_is_refused_with_a_reason() {
+    let (hub, _events, url) = hub().await;
+    let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
+    send(&mut probe, hello("cart", 1, &hub.key().sign("s1", "cart"))).await;
+    assert!(next(&mut probe).await.unwrap_err().contains("hello"));
+}
+
+#[tokio::test]
+async fn a_process_is_busy_until_it_first_reports_its_work() {
+    let (hub, _events, url) = hub().await;
+    let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
+    assert!(!hub.idle("s1"));
+    assert_eq!(hub.busy("s1").len(), 1);
+    send(&mut probe, json!({ "type": "work", "items": [], "next_due_ms": null })).await;
+    until(&hub, || hub.idle("s1")).await;
+    assert!(hub.busy("s1").is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_advance_leaves_the_clock_where_it_was() {
+    let (hub, _events, url) = hub().await;
+    let (probe, _) = connect(&url, &hub, "cart", 1).await;
+    answer_advances(probe, |c| json!({ "type": "reply", "id": c["id"], "error": "no" }));
+    assert!(hub.advance("s1", START + 5.0).await.is_err());
+    let (_late, welcome) = connect(&url, &hub, "pricing", 2).await;
+    assert_eq!(welcome["now_ms"], json!(START));
+}
+
+#[tokio::test]
+async fn probes_that_do_not_answer_share_one_deadline() {
+    let (hub, _events, url) = hub().await;
+    hub.set_reply_timeout(std::time::Duration::from_millis(300));
+    let mut silent = Vec::new();
+    for pid in 1..=3 {
+        silent.push(connect(&url, &hub, "cart", pid).await.0);
+    }
+    let started = std::time::Instant::now();
+    let e = hub.advance("s1", START + 1.0).await.unwrap_err();
+    assert!(format!("{e:?}").contains("did not move its clock"), "{e:?}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(800), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn the_listener_stops_when_its_handle_is_dropped() {
+    let (hub, _events) = Hub::new(TokenKey::from_bytes([1; 32]));
+    let (url, listener) = hub.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    drop(listener);
+    tokio::task::yield_now().await;
+    assert!(tokio_tungstenite::connect_async(&url).await.is_err());
 }
 
 #[tokio::test]
@@ -245,7 +299,6 @@ async fn advance_moves_every_process_s_clock_together() {
                     "result": { "now_ms": c["to_ms"], "fired": 1, "pending": 0, "next_due_ms": null } })
         });
     }
-    until(&hub, || hub.connected("s1").len() == 2).await;
     let moved = hub.advance("s1", START + 1000.0).await.unwrap();
     assert_eq!(moved.len(), 3);
     assert!(moved
