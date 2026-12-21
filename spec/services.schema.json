@@ -15,9 +15,9 @@
       "additionalProperties": false
     },
     "Name": {
-      "description": "The name of a service, slice or database. It appears in environment variable names upper-cased, with - read as _, so two names that differ only there are a tool error.",
+      "description": "The name of a service, slice or database. It appears in environment variable names upper-cased, with - read as _, so two names that differ only there are a tool error. browser and plumb name Plumb's own processes and cannot name a service.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_-]*$"
+      "pattern": "^(?!(browser|plumb)$)[a-z][a-z0-9_-]*$"
     },
     "Services": {
       "description": "The [services] table: each service by name.",
