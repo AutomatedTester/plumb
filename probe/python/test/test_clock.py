@@ -53,6 +53,57 @@ class LoopThread:
         self.loop.close()
 
 
+class BusyHooks(Hooks):
+    """Hooks whose service says whether it has work of its own."""
+
+    def __init__(self):
+        super().__init__()
+        self.is_busy = False
+
+    def busy(self):
+        return self.is_busy
+
+
+class LibraryTimerTest(unittest.TestCase):
+    """Timers a library sets for itself (keep-alive, timeouts)."""
+
+    def setUp(self):
+        self.hooks = BusyHooks()
+        self.clock = VirtualClock(START, 7, self.hooks)
+        self.lt = LoopThread()
+        self.addCleanup(self.lt.close)
+
+    def test_are_due_only_while_the_service_has_work(self):
+        ran = []
+        self.lt.call(lambda: self.clock.call_at(self.lt.loop, 2.0, lambda: ran.append(1), (), None, True))
+        self.assertEqual(self.clock.state(), {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": None})
+        self.assertIsNone(self.clock.next_due())
+        # A held call's timeout is what ends it: advancing to the next due
+        # timer must reach it.
+        self.hooks.is_busy = True
+        self.assertEqual(self.clock.state(), {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": START + 2000})
+        self.assertEqual(self.clock.next_due(), START + 2000)
+        self.clock.advance(START + 2000)
+        self.lt.turn()
+        self.assertEqual(ran, [1])
+        self.assertEqual(self.hooks.work, [])
+        self.assertIsNone(self.clock.next_due())
+
+    def test_wait_for_their_loop_when_it_is_not_running(self):
+        stopped = asyncio.new_event_loop()
+        self.addCleanup(stopped.close)
+        self.clock.call_at(stopped, 1.0, lambda: None, (), None, True)
+        self.clock.advance(START + 5000)
+        self.hooks.is_busy = True
+        self.assertEqual(self.clock.next_due(), START + 1000)
+
+    def test_cancelled_ones_do_not_pile_up(self):
+        timers = [self.clock.call_at(self.lt.loop, 10.0 + i, lambda: None, (), None, True) for i in range(1000)]
+        for timer in timers:
+            timer.cancel()
+        self.assertLess(len(self.clock._pending) + len(getattr(self.clock, "_library", [])), 200)
+
+
 class VirtualClockTest(unittest.TestCase):
     def setUp(self):
         self.hooks = Hooks()

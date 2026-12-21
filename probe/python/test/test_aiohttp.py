@@ -141,7 +141,102 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(out.split("\n"), ["False", "1"])
 
 
+class WebSocketTest(unittest.TestCase):
+    def test_an_open_websocket_is_answered_and_not_work(self):
+        out = run(
+            """
+            _http.instrument_aiohttp(probe)
+            """,
+            SERVE,
+            """
+            async def ws(request):
+                socket = web.WebSocketResponse()
+                await socket.prepare(request)
+                async for message in socket:
+                    await socket.send_str("work: %d" % len([i for i in probe.work.items() if i["kind"] == "request"]))
+                return socket
+
+            async def main():
+                app = web.Application()
+                app.router.add_get("/ws", ws)
+                runner, url = await serve(app)
+                async with ClientSession() as s:
+                    async with s.ws_connect(url + "/ws") as socket:
+                        await socket.send_str("hi")
+                        print((await socket.receive()).data)
+                        print(json.dumps([b for b, _ in probe.records if b["phase"] == "answered"][0]["status"]))
+                await runner.cleanup()
+
+            asyncio.run(main())
+            """,
+        )
+        self.assertEqual(out.split("\n"), ["work: 0", "101"])
+
+
+class ImportTest(unittest.TestCase):
+    def test_looking_for_aiohttp_without_importing_it_leaves_the_hook(self):
+        out = run(
+            """
+            import importlib.util
+            _http.instrument_aiohttp(probe)
+            importlib.util.find_spec("aiohttp.web_protocol")
+            import aiohttp.web_protocol
+            print(aiohttp.web_protocol.RequestHandler._handle_request.__qualname__)
+            """
+        )
+        self.assertNotIn("RequestHandler", out)
+
+    def test_instrumenting_that_fails_never_breaks_the_import_even_when_warnings_are_errors(self):
+        out = run(
+            """
+            import warnings
+            warnings.simplefilter("error")
+            def boom(module):
+                raise RuntimeError("no")
+            _http.after_import("csv", boom)
+            import csv
+            print(csv.__name__)
+            """
+        )
+        self.assertEqual(out, "csv")
+
+
 class ClientTest(unittest.TestCase):
+    def test_headers_given_as_an_iterator_are_all_sent(self):
+        out = run(
+            """
+            _http.instrument_aiohttp(probe)
+            """,
+            SERVE,
+            """
+            async def echo(request):
+                return web.Response(text="%s %s" % (request.headers.get("x-key"), request.headers.get("traceparent")))
+
+            async def call(request):
+                async with ClientSession() as s:
+                    async with s.get(request.app["echo"] + "/echo", headers=(p for p in [("X-Key", "k")])) as r:
+                        return web.Response(text=await r.text())
+
+            async def main():
+                echo_app = web.Application()
+                echo_app.router.add_get("/echo", echo)
+                echo_runner, echo_url = await serve(echo_app)
+                app = web.Application()
+                app["echo"] = echo_url
+                app.router.add_get("/call", call)
+                runner, url = await serve(app)
+                async with ClientSession() as s:
+                    async with s.get(url + "/call", headers={"traceparent": HEADER}) as r:
+                        print(await r.text())
+                await runner.cleanup()
+                await echo_runner.cleanup()
+
+            asyncio.run(main())
+            """,
+        )
+        self.assertEqual(out, "k 00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01")
+
+
     def test_a_call_made_while_serving_carries_the_trace_and_is_message_work(self):
         out = run(
             """
