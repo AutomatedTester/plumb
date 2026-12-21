@@ -8,7 +8,7 @@
 //! with SIGTERM, then, after a grace period, SIGKILL.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +52,11 @@ impl Running {
     /// The process id, while it runs.
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    /// How the process Plumb started exited, or `None` while it runs.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     /// The last lines it wrote so far, stdout and stderr together.

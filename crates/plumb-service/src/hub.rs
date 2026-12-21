@@ -290,9 +290,8 @@ impl Hub {
     /// session's clock (which later processes start from) where it was.
     pub async fn advance(&self, session: &str, to_ms: f64) -> States {
         let states = self
-            .ask(session, "move", |id| ServiceProbeCommand::ClockAdvance {
-                id,
-                to_ms,
+            .ask(session, None, "move", |id| {
+                ServiceProbeCommand::ClockAdvance { id, to_ms }
             })
             .await?;
         if let Some(s) = self.lock().sessions.get_mut(session) {
@@ -306,16 +305,30 @@ impl Hub {
     /// work report sent before it is still on its way: settling asks this
     /// before it believes [`Hub::idle`].
     pub async fn now(&self, session: &str) -> States {
-        self.ask(session, "read", |id| ServiceProbeCommand::ClockNow { id })
-            .await
+        self.ask(session, None, "read", |id| ServiceProbeCommand::ClockNow {
+            id,
+        })
+        .await
     }
 
-    /// Sends every process in `session` one command and collects their
+    /// Waits until every report the processes of one service had on their
+    /// way has arrived, as [`Hub::now`] does for all of them.
+    pub async fn caught_up(&self, session: &str, service: &str) -> ToolResult<()> {
+        self.ask(session, Some(service), "read", |id| {
+            ServiceProbeCommand::ClockNow { id }
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Sends every process in `session`, or only those of `service`, one
+    /// command and collects their
     /// answers, all within one deadline. `verb` says in an error what a
     /// probe could not do to its clock.
     async fn ask(
         &self,
         session: &str,
+        service: Option<&str>,
         verb: &str,
         command: impl FnOnce(u64) -> ServiceProbeCommand,
     ) -> States {
@@ -328,7 +341,11 @@ impl Hub {
             })?;
             let command = serde_json::to_string(&command(id)).expect("a command");
             let mut waiting = Vec::new();
+            let asked = |name: &str| service.map_or(true, |only| only == name);
             for ((service, pid), process) in s.processes.iter_mut() {
+                if !asked(service) {
+                    continue;
+                }
                 let (tx, rx) = oneshot::channel();
                 process.replies.insert(id, tx);
                 let _ = process.commands.send(Message::Text(command.clone().into()));
