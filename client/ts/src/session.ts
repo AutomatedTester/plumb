@@ -217,7 +217,9 @@ export class Session {
   }
 
   /** A new session that replays a finished run up to one of its events,
-   * from the nearest snapshot before it. Needs the fork capability. */
+   * from the nearest snapshot before it. Needs the fork capability.
+   * SessionForkResult does not name a platform; the daemon forks only the
+   * web runs it recorded, so the session is web. */
   static async fork(caller: Caller, params: SessionForkParams): Promise<Session> {
     const { session, run, from, capabilities } = await caller.call("session.fork", params);
     return new Session(caller, session, run, { name: "web" }, capabilities, from);
@@ -225,8 +227,10 @@ export class Session {
 
   /** Writes the session's steps as a test, before the session ends.
    * Needs the promote capability. */
-  promote(name: string, options: { path?: string } = {}): Promise<SessionPromoteResult> {
-    return this.caller.call("session.promote", { session: this.id, name, language: "typescript", ...options });
+  promote(name: string, options: { path?: string | undefined } = {}): Promise<SessionPromoteResult> {
+    const params: Methods["session.promote"]["params"] = { session: this.id, name, language: "typescript" };
+    if (options.path !== undefined) params.path = options.path;
+    return this.caller.call("session.promote", params);
   }
 
   open(url: string): Promise<Methods["app.open"]["result"]> {

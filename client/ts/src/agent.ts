@@ -4,8 +4,8 @@
 // the app, promotes the session to a test, runs the affected tests and
 // asks for the gaps again.
 import { readAll } from "./handles.ts";
-import type { GapFinding, NextCall, RunResult, SessionForkParams, SessionPromoteResult } from "./protocol.ts";
-import { Session, type Caller } from "./session.ts";
+import type { Capability, GapFinding, NextCall, RunResult, SessionForkParams, SessionPromoteResult } from "./protocol.ts";
+import { PlumbToolError, Session, type Caller } from "./session.ts";
 
 export interface Script {
   /** The revision to compare against, as graph.gaps takes it. */
@@ -44,12 +44,22 @@ export async function closeFinding(caller: Caller, script: Script): Promise<Clos
   const session = await start(caller, finding.next, script.test);
   let promoted: SessionPromoteResult;
   try {
+    if (session.capabilities !== undefined && !session.capabilities.includes("promote")) {
+      throw new PlumbToolError(
+        `the session for ${finding.id} was granted ${session.capabilities.join(", ") || "nothing"}, not promote, ` +
+          "so its test could not be written: grant promote to the session that recorded the run",
+      );
+    }
     await script.exercise(session, finding);
-    const options = script.path === undefined ? {} : { path: script.path };
-    promoted = await session.promote(script.name(finding), options);
-  } finally {
-    await session.end();
+    promoted = await session.promote(script.name(finding), { path: script.path });
+  } catch (error) {
+    // The script's failure is the one to report; the session is ended
+    // either way.
+    await session.end().catch(() => {});
+    throw error;
   }
+  // The test is written: a failure to end the session does not undo it.
+  await session.end().catch(() => {});
 
   const run = await caller.call("test.run", { selection: "affected" });
   const items = [...run.items, ...(await readAll<RunResult["items"][number]>(caller, run.handles ?? []))];
@@ -64,14 +74,32 @@ export async function closeFinding(caller: Caller, script: Script): Promise<Clos
 async function unexercised(caller: Caller, base: string | undefined): Promise<{ base: string; findings: GapFinding[] }> {
   const params = base === undefined ? { lists: ["unexercised" as const] } : { base, lists: ["unexercised" as const] };
   const reply = await caller.call("graph.gaps", params);
-  const rest = await readAll<GapFinding>(caller, reply.handles);
-  return { base: reply.base, findings: [...(reply.unexercised ?? []), ...rest] };
+  // Only one list was asked for, so every handle continues it.
+  const rest = await readAll<unknown>(caller, reply.handles);
+  for (const item of rest) {
+    if (!isFinding(item)) throw new PlumbToolError(`graph.gaps left a handle to ${JSON.stringify(item)}, which is not a finding`);
+  }
+  return { base: reply.base, findings: [...(reply.unexercised ?? []), ...(rest as GapFinding[])] };
+}
+
+function isFinding(item: unknown): item is GapFinding {
+  if (typeof item !== "object" || item === null) return false;
+  const f = item as Record<string, unknown>;
+  return typeof f.id === "string" && f.id.startsWith("g:") && typeof f.line === "string" && Array.isArray(f.next);
 }
 
 /** A session from the finding's first session call, else a new one for `test`. */
 function start(caller: Caller, next: NextCall[], test: string | undefined): Promise<Session> {
   const call = next.find((c) => c.method === "session.fork" || c.method === "session.new");
-  if (call?.method === "session.fork") return Session.fork(caller, call.params as unknown as SessionForkParams);
+  if (call?.method === "session.fork") {
+    const { run, seq, capabilities } = call.params ?? {};
+    if (typeof run !== "string" || typeof seq !== "number" || !Number.isInteger(seq)) {
+      return Promise.reject(new PlumbToolError(`graph.gaps suggested a session.fork without a run and an event: ${JSON.stringify(call.params)}`));
+    }
+    const params: SessionForkParams = { run, seq };
+    if (Array.isArray(capabilities)) params.capabilities = capabilities as Capability[];
+    return Session.fork(caller, params);
+  }
   if (call?.method === "session.new") return Session.start(caller, call.params ?? {});
   return Session.start(caller, test === undefined ? {} : { test });
 }
