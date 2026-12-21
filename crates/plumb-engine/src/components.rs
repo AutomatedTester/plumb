@@ -79,6 +79,22 @@ impl Pages {
         }
     }
 
+    /// Takes the page on disk as component `name`'s, built at its node's
+    /// hash now, as after a build the driver just ran. Blocks.
+    pub(crate) fn adopt(&self, driver: &Driver, name: &str) {
+        let id = format!("{PREFIX}{name}");
+        let Ok(graph) = driver.graph() else { return };
+        let Some(node) = graph.node_of(&id) else {
+            return;
+        };
+        if Page::read(&page_dir(&self.root, name)).is_ok() {
+            self.built
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name.to_string(), node.hash.clone());
+        }
+    }
+
     /// Component `name`'s harness page, built now unless it already was
     /// at the node's current hash. Blocks: call it off the async threads.
     pub(crate) fn get(&self, driver: &Driver, name: &str) -> EngineResult<Built> {

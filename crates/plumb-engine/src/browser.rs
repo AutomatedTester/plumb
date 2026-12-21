@@ -178,6 +178,31 @@ struct Live {
     /// The component mounted in the page now; `None` once the page is
     /// anything else.
     mounted: tokio::sync::Mutex<Option<Mounted>>,
+    /// Whether the session's world is open, so nothing gates its network.
+    open_world: bool,
+    /// Held by each call on the session, so the engine's own work on it
+    /// waits for the call in flight.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A live session, held for one call.
+struct Held {
+    live: Arc<Live>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Held {
+    async fn take(live: Arc<Live>) -> Held {
+        let turn = live.turn.clone().lock_owned().await;
+        Held { live, _turn: turn }
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Live;
+    fn deref(&self) -> &Live {
+        &self.live
+    }
 }
 
 /// What a session's page shows when it holds a mounted component.
@@ -311,18 +336,21 @@ impl Browsers {
         Browsers { options, ..self }
     }
 
-    fn get(&self, session: &Session) -> EngineResult<Arc<Live>> {
-        self.live
-            .lock()
-            .expect("session map lock")
-            .get(&session.id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::ToolError,
-                    format!("the engine has no browser for session {}", session.id),
-                )
-            })
+    /// The session's browser, held for the call: the daemon already makes
+    /// a session's calls take turns, and this makes the engine's own work
+    /// on a session (a remount after a build) wait its turn too.
+    async fn get(&self, session: &Session) -> EngineResult<Held> {
+        let live = self.live_of(&session.id).ok_or_else(|| {
+            Error::new(
+                ErrorKind::ToolError,
+                format!("the engine has no browser for session {}", session.id),
+            )
+        })?;
+        Ok(Held::take(live).await)
+    }
+
+    fn live_of(&self, id: &str) -> Option<Arc<Live>> {
+        self.live.lock().expect("session map lock").get(id).cloned()
     }
 
     /// Starts the session's browser and run. `tape` names the test whose
@@ -342,6 +370,9 @@ impl Browsers {
             )
         })?;
         let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        let open_world = world
+            .as_ref()
+            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
         let session_clock = world::clock(world.as_ref())?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
@@ -447,6 +478,8 @@ impl Browsers {
             refusals_told: std::sync::atomic::AtomicUsize::new(0),
             app_url: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
+            open_world,
+            turn: Arc::new(tokio::sync::Mutex::new(())),
         });
         self.live
             .lock()
@@ -513,7 +546,7 @@ impl Browsers {
         session: &Session,
         params: AppOpenParams,
     ) -> EngineResult<AppOpenResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         live.opened.store(true, Ordering::SeqCst);
         if let Some(gate) = live.gate.lock().await.as_ref() {
             gate.opening_app(&params.url);
@@ -547,7 +580,7 @@ impl Browsers {
         session: &Session,
         params: ActPerformParams,
     ) -> EngineResult<ActPerformResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = {
             // Only borrowed while the holder is taken: the gate stays free
             // for the rest of the session while the action runs.
@@ -578,7 +611,7 @@ impl Browsers {
     }
 
     pub(crate) async fn tree(&self, session: &Session) -> EngineResult<(u64, Node)> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = live.tree.snapshot().await.map_err(Error::from);
         live.note(&result, |_| Outcome::Pass);
         result
@@ -589,7 +622,7 @@ impl Browsers {
         session: &Session,
         params: AssertStateParams,
     ) -> EngineResult<AssertResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = actor(&live).assert_state(&params).await;
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
@@ -602,7 +635,7 @@ impl Browsers {
         session: &Session,
         params: AssertHistoryParams,
     ) -> EngineResult<AssertResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = plumb_act::assert_history(store, &session.run, &params);
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
@@ -619,7 +652,7 @@ impl Browsers {
         session: &Session,
         params: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = async {
             let state =
                 plumb_world::snapshot::capture(live.tab.bidi(), live.tab.user_context()).await?;
@@ -651,7 +684,7 @@ impl Browsers {
         session: &Session,
         params: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         if live.opened.load(Ordering::SeqCst) {
             return Err(Error::new(
                 ErrorKind::InvalidParams,
@@ -719,7 +752,7 @@ impl Browsers {
         session: &Session,
         params: ClockAdvanceParams,
     ) -> EngineResult<ClockAdvanceResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let Some(clock) = &live.clock else {
             return Err(real_clock());
         };
@@ -759,7 +792,7 @@ impl Browsers {
     /// `clock.now`: a virtual clock as the page's probe reads it, or a
     /// real one from the system clock, with `t` since the session started.
     pub(crate) async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = match &live.clock {
             Some(clock) => clock.clock.now(live.tab.as_ref()).await,
             None => Ok(ClockState {
@@ -811,8 +844,24 @@ impl Browsers {
         params: ComponentMountParams,
         built: Built,
     ) -> EngineResult<ComponentMountResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         mount(&live, params.props.unwrap_or_default(), &built).await
+    }
+
+    /// Whether the session can have a component mounted: its world must
+    /// gate its network, since the world serves the harness page.
+    pub(crate) async fn mountable(&self, session: &Session) -> EngineResult<()> {
+        let live = self.get(session).await?;
+        let why = if live.open_world {
+            "the session's world is open (network = \"open\"), so nothing serves the harness page: \
+             component.mount needs the [world] to gate the network"
+        } else if live.gate.lock().await.is_none() {
+            "component.mount serves the harness page through the session's world, and this \
+             session has none: give plumb.toml a [world] table"
+        } else {
+            return Ok(());
+        };
+        Err(ToolError::Internal(why.into()).into())
     }
 
     /// The sessions whose page holds component `name` mounted from another
@@ -850,9 +899,10 @@ impl Browsers {
         props: serde_json::Map<String, Value>,
         built: &Built,
     ) -> EngineResult<()> {
-        let live = self.live.lock().expect("session map lock").get(id).cloned();
-        match live {
-            Some(live) => mount(&live, props, built).await.map(drop),
+        match self.live_of(id) {
+            Some(live) => mount(&*Held::take(live).await, props, built)
+                .await
+                .map(drop),
             None => Ok(()),
         }
     }
@@ -882,8 +932,8 @@ async fn mount(
                         .into(),
                 )
             })?;
+            // Not the app's origin: an app opened later keeps its own.
             gate.serve(built.fixtures());
-            gate.opening_app(&url);
         }
         live.opened.store(true, Ordering::SeqCst);
         let mut mounted = live.mounted.lock().await;

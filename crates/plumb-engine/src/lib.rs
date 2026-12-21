@@ -348,6 +348,10 @@ impl Wired {
             (i.outcome == ItemOutcome::Pass).then(|| name.to_owned())
         });
         for name in rebuilt {
+            // The build just wrote the page: take it as built at the
+            // node's hash rather than build it again.
+            let (pages, driver, adopted) = (self.pages.clone(), self.driver.clone(), name.clone());
+            let _ = tokio::task::spawn_blocking(move || pages.adopt(&driver, &adopted)).await;
             let built = match components::built(
                 self.pages.clone(),
                 self.driver.clone(),
@@ -500,6 +504,7 @@ impl Engine for Wired {
         session: &Session,
         params: ComponentMountParams,
     ) -> EngineResult<ComponentMountResult> {
+        self.browsers.mountable(session).await?;
         let built = components::built(
             self.pages.clone(),
             self.driver.clone(),
