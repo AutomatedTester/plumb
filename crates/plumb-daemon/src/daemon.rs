@@ -16,8 +16,8 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
         HandleReadParams, HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node,
         Outcome, RunItem, RunResult, SessionForkParams, SessionNewParams, SessionNewResult,
-        SessionPromoteParams, SessionPromoteResult, SessionRef, TimelineQueryParams,
-        TreeGetParams, TreeOp,
+        SessionPromoteParams, SessionPromoteResult, SessionRef, TimelineQueryParams, TreeGetParams,
+        TreeOp,
     },
     timeline::Event,
 };
