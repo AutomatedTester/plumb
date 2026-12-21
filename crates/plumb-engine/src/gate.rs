@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use plumb_browser::chromium::Chromium;
+use plumb_browser::browser::Browser;
 use plumb_build::npm::Npm;
 use plumb_protocol::{
     timeline::NetworkPhase,
@@ -60,7 +60,7 @@ impl SessionGate {
     /// tape; `started_at` is when the session started, for a recorded
     /// tape's `recorded_at`.
     pub(crate) async fn start(
-        browser: Arc<Chromium>,
+        browser: Arc<Browser>,
         world: &World,
         root: &Path,
         test: Option<&str>,
