@@ -90,14 +90,24 @@ def test_without_plumb_job_does_nothing():
         pass
 
 
-def test_a_job_queued_again_after_it_has_started_or_finished_here_is_recorded_but_is_not_work(probe):
+def test_a_job_queued_again_while_it_runs_here_is_recorded_but_is_not_work(probe):
     with _jobs.Job(probe, "jobs", "send-receipt", "7").run():
         _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
         during = len(probe.work.items())
-    _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
     assert during == 1
     assert probe.work.items() == []
-    assert [b["phase"] for b, _ in probe.records] == ["started", "queued", "finished", "queued"]
+    assert [b["phase"] for b, _ in probe.records] == ["started", "queued", "finished"]
+
+
+def test_a_job_queued_again_after_it_failed_to_be_retried_is_work_again(probe):
+    with pytest.raises(RuntimeError):
+        with _jobs.Job(probe, "jobs", "send-receipt", "7").run():
+            raise RuntimeError("boom")
+    _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
+    assert probe.work.items() == [{"kind": "job", "id": "jobs 7", "detail": "send-receipt"}]
+    with _jobs.Job(probe, "jobs", "send-receipt", "7").run():
+        pass
+    assert probe.work.items() == []
 
 
 def test_a_job_queued_twice_keeps_the_latest_trace(probe):

@@ -70,17 +70,29 @@ test("a job queued twice is one piece of work", () => {
   assert.equal(records.length, 2);
 });
 
-test("a job queued again after it has started or finished here is recorded but is not work", async () => {
+test("a job queued again while it runs here is recorded but is not work", async () => {
   const { records, work, job } = setup();
   let during: unknown;
   await job("jobs", "send-receipt", "7").run(() => {
     job("jobs", "send-receipt", "7").queued();
     during = work.items().length;
   });
-  job("jobs", "send-receipt", "7").queued();
   assert.equal(during, 1);
   assert.deepEqual(work.items(), []);
-  assert.deepEqual(records.map((r) => r.body.phase), ["started", "queued", "finished", "queued"]);
+  assert.deepEqual(records.map((r) => r.body.phase), ["started", "queued", "finished"]);
+});
+
+test("a job queued again after it failed, to be retried, is work again", async () => {
+  const { work, job } = setup();
+  await assert.rejects(
+    job("jobs", "send-receipt", "7").run(() => {
+      throw new Error("boom");
+    }),
+  );
+  job("jobs", "send-receipt", "7").queued();
+  assert.deepEqual(work.items(), [{ kind: "job", id: "jobs 7", detail: "send-receipt" }]);
+  await job("jobs", "send-receipt", "7").run(() => undefined);
+  assert.deepEqual(work.items(), []);
 });
 
 test("a job queued twice keeps the latest trace for its work, records and run", async () => {
