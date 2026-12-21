@@ -3,9 +3,9 @@
 // The probe tells the daemon when the page is busy and when it is idle, so
 // the daemon settles on a signal instead of a sleep. The page is idle when
 // nothing is pending: no fetch or XHR, no timer due, no frame requested, no
-// finite animation running, no registered one-off work. Declared periodic
-// work (setInterval, infinite animations, `register(work, true)`) never
-// keeps it busy.
+// finite animation running, no image loading (unless lazy), no registered
+// one-off work. Declared periodic work (setInterval, infinite animations,
+// `register(work, true)`) never keeps it busy.
 //
 // Every committing input (pointerdown, keydown, wheel) is marked at once
 // with a busy whose only reason is "input", before the page's own handlers
@@ -195,11 +195,38 @@ interface IdleWindow {
     body?: unknown;
     hidden?: boolean;
     readyState?: string;
+    images?: ArrayLike<{ complete: boolean; src: string; currentSrc?: string; loading?: string }>;
+    addEventListener?: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
     getAnimations?: () => Array<{
       playState: string;
       effect: { getComputedTiming?: () => { iterations?: number | null } } | null;
     }>;
   };
+}
+
+/**
+ * An image in the document that is still loading keeps the page busy, so
+ * a tree is never taken before its image has laid out. A lazy image is
+ * not waited for: one out of view may never load. An image's load and
+ * error do not reach the window, so the document listens for them.
+ */
+function trackImages(win: IdleWindow, tracker: IdleTracker): void {
+  const doc = win.document;
+  if (!doc?.images) return;
+  tracker.addCheck(() => {
+    const reasons: string[] = [];
+    const images = doc.images!;
+    for (let i = 0; i < images.length; i++) {
+      const image = images[i]!;
+      if (!image.complete && image.loading !== "lazy") {
+        reasons.push(`image ${image.currentSrc || image.src}`);
+      }
+    }
+    return reasons;
+  });
+  const settled = () => tracker.recheck();
+  doc.addEventListener?.("load", settled, { capture: true });
+  doc.addEventListener?.("error", settled, { capture: true });
 }
 
 /** Inputs that commit something, as opposed to a bare pointer move. */
@@ -414,6 +441,8 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   const later = (cb: () => void) =>
     isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
   if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+
+  trackImages(win, tracker);
 
   const getAnimations = win.document?.getAnimations;
   if (getAnimations) {
