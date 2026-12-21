@@ -139,7 +139,9 @@ the run; asking for more fails with `capability_denied`. It runs in the
 run's test's world, but its run is not a run of that test: it never
 becomes the test's baseline. Its network answers from the test's tape,
 on a recording daemon too, and a fork never writes it: a request the
-tape does not hold is refused, as in any replay.
+tape does not hold is refused, as in any replay. A fork cannot
+`snapshot.save` (`invalid_params`): its state is a replay's, and saved
+under its test's key it would replace the snapshot the test starts from.
 
 `session.promote` (`SessionPromoteParams`) writes a session's actions and
 assertions as a test against `client/ts`, as the `e2e` suite writes them:
