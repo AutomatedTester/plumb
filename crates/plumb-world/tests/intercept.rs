@@ -1146,7 +1146,7 @@ fn letters() -> World {
 /// read, as a page that only checks a status would.
 const FETCH_LETTERS: &str = "window.order = []; window.letters = Promise.all(['a', 'b', 'c'].map(\
      l => fetch('/' + l).then(r => { order.push(l); return l === 'b' ? r.status : r.text(); })))\
-     .then(() => order.join(''));";
+     .then(() => order.join('')); 0";
 
 /// While an action's input is dispatched no response is released; once
 /// release resumes, the responses reach the page one at a time in the
