@@ -18,7 +18,10 @@
 // --record-tapes and a local live view server answers.
 //
 // Each test gets its own session, named after the test, and opens the live
-// view at a deep link.
+// view at a deep link. A test whose world names a snapshot starts from it:
+// when nothing has saved it yet, its first session builds it with the
+// snapshot's setup function (in e2e/snapshots), saves it and ends, and the
+// test runs in a second session that Plumb restores from it.
 // Tests come from this module's test(): a tool error is reported as a TODO
 // naming the tool error, never as a pass or a fail of the live view.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -26,7 +29,8 @@ import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
-import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts";
+import { pathToFileURL } from "node:url";
+import { PlumbClient, PlumbToolError, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
@@ -108,6 +112,28 @@ async function startPlumb(path: string, command: "mock-server" | "up", children:
   return Promise.race([listening, exited]);
 }
 
+/** A snapshot's setup function: builds the state in `session`, with the
+ * live view at `base`. */
+type Setup = (session: Session, base: string) => Promise<void>;
+
+/** Builds and saves the snapshot `session` was started to build, then ends
+ * the session. */
+async function buildSnapshot(session: Session, base: string): Promise<void> {
+  const { name, setup } = session.snapshot!;
+  const [file, exported] = setup.split("#");
+  const module = (await import(pathToFileURL(join(repo, file!)).href)) as Record<string, unknown>;
+  const build = module[exported ?? ""];
+  if (typeof build !== "function") {
+    throw new PlumbToolError(`snapshot ${name}: ${file} exports no setup function ${exported}`);
+  }
+  try {
+    await (build as Setup)(session, base);
+    await session.saveSnapshot();
+  } finally {
+    await session.end();
+  }
+}
+
 export interface Opened {
   view: LiveView;
   session: Session;
@@ -155,9 +181,19 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   });
 
   return async (link = {}) => {
-    const session = await Session.start(caller!, sessionOptions());
+    const dir = target === "plumb" ? repo : undefined;
+    let session = await Session.start(caller!, sessionOptions());
+    if (session.snapshot?.restored === false) {
+      current = { session, dir };
+      await buildSnapshot(session, base);
+      session = await Session.start(caller!, sessionOptions());
+      if (session.snapshot?.restored !== true) {
+        await session.end();
+        throw new PlumbToolError(`snapshot ${session.snapshot?.name} was saved, but the test's session did not start from it`);
+      }
+    }
     sessions.push(session);
-    current = { session, dir: target === "plumb" ? repo : undefined };
+    current = { session, dir };
     const params = new URLSearchParams();
     if (link.run) params.set("run", link.run);
     if (link.event !== undefined) params.set("event", String(link.event));
