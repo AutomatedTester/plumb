@@ -74,7 +74,7 @@ globalThis.__plumbProbe = {
 ## Busy reasons
 
 A `busy` message lists why the page is not settled. Most reasons are free
-text for people to read, such as `fetch GET /api/cart`. Four have a fixed
+text for people to read, such as `fetch GET /api/cart`. Five have a fixed
 meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
 - `load`: the probe is fresh and its page has not fired `load`. The first
@@ -103,6 +103,14 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   then has pending, which reaches the daemon as a `frame …` reason. The
   daemon advances every frame before the top-level document, and settles
   after that.
+- `lifecycle`: the daemon has just sent the app a lifecycle event
+  (`app.lifecycle`, [platforms.md](platforms.md)). Each one produces
+  exactly one `busy` whose only reason is `lifecycle`, sent by the
+  top-level document's probe when it sees the event (`visibilitychange`,
+  `pageshow` after a reload, or the navigation a link starts), before
+  the page's own handlers run. The daemon settles on the idle after it,
+  as it does after an input's mark. A push runs in a service worker,
+  which has no probe; platforms.md says how Plumb settles after one.
 
 ## The clock probe
 

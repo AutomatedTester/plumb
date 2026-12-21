@@ -186,6 +186,8 @@ pub(crate) async fn perform(
         outcome: Outcome::Pass,
         received_by: aim.target,
         diff,
+        bytes: None,
+        handles: None,
     })
 }
 
@@ -540,6 +542,7 @@ pub(crate) fn look_at_tree(session: &str) -> Vec<NextCall> {
     vec![NextCall {
         method: Method::TreeGet,
         params: Some(json!({ "session": session })),
+        why: None,
     }]
 }
 
@@ -579,6 +582,7 @@ mod tests {
             intent,
             locator,
             text: None,
+            max_bytes: None,
         }
     }
 

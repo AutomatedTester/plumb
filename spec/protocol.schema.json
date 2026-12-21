@@ -55,8 +55,23 @@
         "clock.now",
         "snapshot.save",
         "snapshot.restore",
-        "timeline.diverge"
+        "timeline.diverge",
+        "contract.check",
+        "handle.read",
+        "session.fork",
+        "session.promote",
+        "graph.gaps",
+        "app.lifecycle"
       ]
+    },
+    "McpToolName": {
+      "description": "The MCP tool that serves a method: the method's name with each . replaced by _, such as session_new for session.new. Every method has exactly one tool and every tool is a method; see spec/agents.md.",
+      "type": "string",
+      "pattern": "^[a-z]+(_[a-z]+)+$"
+    },
+    "BoundedMethods": {
+      "description": "The methods whose replies can grow. Each takes max_bytes (262144 when absent) and its reply reports bytes and lists handles for the parts it cut, which handle.read returns. See spec/agents.md.",
+      "const": ["act.perform", "tree.get", "timeline.query", "timeline.diverge", "contract.check", "build.run", "test.run", "handle.read", "graph.gaps"]
     },
     "Error": {
       "description": "Every error is actionable: it says what kind of failure it is, lists candidates where a choice was ambiguous, and lists the valid next calls.",
@@ -71,6 +86,11 @@
           "properties": {
             "kind": { "$ref": "#/$defs/ErrorKind" },
             "candidates": { "type": "array", "items": { "$ref": "#/$defs/Candidate" } },
+            "choices": {
+              "description": "For a value that named nothing, such as a test, run or service: the values that would have, closest first. For capability_denied: the capabilities the call needed and the session was not granted.",
+              "type": "array",
+              "items": { "$ref": "#/$defs/Choice" }
+            },
             "next": { "type": "array", "items": { "$ref": "#/$defs/NextCall" } }
           },
           "additionalProperties": false
@@ -89,8 +109,16 @@
         "not_actionable",
         "not_idle",
         "not_implemented",
-        "tool_error"
+        "tool_error",
+        "capability_denied"
       ]
+    },
+    "Choice": {
+      "description": "A value that would have named something, with what it names.",
+      "type": "object",
+      "required": ["value"],
+      "properties": { "value": { "type": "string" }, "detail": { "type": "string" } },
+      "additionalProperties": false
     },
     "Candidate": {
       "type": "object",
@@ -106,7 +134,8 @@
       "required": ["method"],
       "properties": {
         "method": { "$ref": "#/$defs/Method" },
-        "params": { "type": "object" }
+        "params": { "type": "object" },
+        "why": { "description": "What the call would do about the error, in one line.", "type": "string" }
       },
       "additionalProperties": false
     },
@@ -153,10 +182,14 @@
         "states": { "type": "array", "items": { "type": "string" } },
         "actions": { "type": "array", "items": { "type": "string" } },
         "bounds": { "$ref": "#/$defs/Bounds" },
-        "owner": { "type": "string", "description": "Which process or engine supplied this subtree." },
+        "owner": { "$ref": "#/$defs/Owner" },
         "children": { "type": "array", "items": { "$ref": "#/$defs/Node" } }
       },
       "additionalProperties": false
+    },
+    "Owner": {
+      "description": "Which layer drew this subtree; absent means its parent's owner, and page at the root. page: a web page's DOM, in a browser. app: a native app's own views. web_view: a web page embedded in a native app, read through the page inside it. system: the operating system's UI over the app, such as a permission dialog, the keyboard or a notification. host: what surrounds the app and is not the app's, such as the browser's own dialogs. Locators match across owners: an element is found by role and name whoever drew it. See spec/platforms.md.",
+      "enum": ["page", "app", "web_view", "system", "host"]
     },
     "TreeDiff": {
       "type": "object",
@@ -284,8 +317,8 @@
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
-      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. See spec/probe.md.",
-      "enum": ["load", "input", "timer", "clock"]
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. lifecycle: the daemon has just sent app.lifecycle; each such event produces exactly one busy whose only reason is lifecycle, and the daemon settles on the idle after it. See spec/probe.md.",
+      "enum": ["load", "input", "timer", "clock", "lifecycle"]
     },
     "ProbeCommand": {
       "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register and mark.",
@@ -500,10 +533,19 @@
     "SessionNewParams": {
       "type": "object",
       "properties": {
-        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "capabilities": {
+          "description": "The capabilities to grant the session. Absent: all of them. Present: only these, and a call that needs another fails with capability_denied. The daemon enforces them, whichever client asked.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/Capability" },
+          "uniqueItems": true
+        },
         "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" }
       },
       "additionalProperties": false
+    },
+    "Capability": {
+      "description": "What a session may do beyond driving its app in its world. pass_through: requests may reach the real network through declared pass-through hosts. record: tapes may be recorded. real_clock: the session may run on a real clock. promote: session.promote may write test code. fork: session.fork may branch new sessions from its runs.",
+      "enum": ["pass_through", "record", "real_clock", "promote", "fork"]
     },
     "SessionNewResult": {
       "type": "object",
@@ -511,7 +553,61 @@
       "properties": {
         "session": { "type": "string" },
         "run": { "type": "string" },
+        "platform": { "$ref": "#/$defs/Platform" },
+        "capabilities": { "description": "The capabilities granted. A daemon that does not enforce capabilities yet leaves this out, and the session can do everything.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
         "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
+      },
+      "additionalProperties": false
+    },
+    "Platform": {
+      "description": "Where the session's app runs, as a fact for the client to read, not a setting. name: web (in a browser), android or ios (natively, on a device or emulator). browser: for web only, the browser (chrome, firefox). version: the browser's version for web, the operating system's for android and ios. form: the device's form; on web it follows the world's viewport width (phone below 600 CSS pixels, tablet below 1024, desktop otherwise). A daemon that predates platforms leaves platform out, which means web. See spec/platforms.md.",
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "enum": ["web", "android", "ios"] },
+        "browser": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+        "version": { "type": "string", "minLength": 1 },
+        "form": { "enum": ["desktop", "tablet", "phone"] }
+      },
+      "if": { "properties": { "name": { "not": { "const": "web" } } } },
+      "then": { "not": { "required": ["browser"] } },
+      "additionalProperties": false
+    },
+    "Lifecycle": {
+      "description": "Something the platform does to the app that the app does not do itself. background: the app leaves the screen. foreground: it comes back. terminate: the platform ends the app; the next foreground starts it again. open_link: the platform hands the app a link (url). push: a push message arrives (payload, delivered as its JSON text). install_over: the app is updated in place to the build under test, keeping its data. An event the platform has none of (install_over on web) fails with invalid_params, whose choices list the events it has; one the platform has but Plumb cannot send there yet fails with not_implemented. spec/platforms.md says how each is sent on each platform.",
+      "enum": ["background", "foreground", "terminate", "open_link", "push", "install_over"]
+    },
+    "AppLifecycleParams": {
+      "description": "Sends the session's app a lifecycle event, then answers once the app has settled after the event's lifecycle busy mark, as act.perform does after an input's. url is required for open_link and payload for push, and neither is allowed otherwise. Plumb records it on the action stream (timeline LifecycleBody).",
+      "type": "object",
+      "required": ["session", "event"],
+      "properties": {
+        "session": { "type": "string" },
+        "event": { "$ref": "#/$defs/Lifecycle" },
+        "url": { "type": "string", "minLength": 1 },
+        "payload": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "event": { "const": "open_link" } } },
+          "then": { "required": ["url"] },
+          "else": { "not": { "required": ["url"] } }
+        },
+        {
+          "if": { "properties": { "event": { "const": "push" } } },
+          "then": { "required": ["payload"] },
+          "else": { "not": { "required": ["payload"] } }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "AppLifecycleResult": {
+      "description": "The tree version once the app settled after the event (after terminate, the last version before it), and the seq of the event's record on the action stream.",
+      "type": "object",
+      "required": ["version", "seq"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
@@ -553,7 +649,8 @@
         "session": { "type": "string" },
         "intent": { "enum": ["tap", "type", "choose", "scroll", "hover"] },
         "locator": { "$ref": "#/$defs/Locator" },
-        "text": { "type": "string" }
+        "text": { "type": "string" },
+        "max_bytes": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false
     },
@@ -563,7 +660,9 @@
       "properties": {
         "outcome": { "$ref": "#/$defs/Outcome" },
         "received_by": { "type": "string" },
-        "diff": { "$ref": "#/$defs/TreeDiff" }
+        "diff": { "description": "Cut like tree.get when it would pass max_bytes: a replaced subtree keeps its smaller form and the rest is in handles.", "$ref": "#/$defs/TreeDiff" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "additionalProperties": false
     },
@@ -658,13 +757,14 @@
       "properties": {
         "events": { "type": "array", "items": { "$ref": "timeline.schema.json#/$defs/Event" } },
         "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } },
         "next_seq": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
     "BuildRunParams": {
       "type": "object",
-      "properties": { "targets": { "type": "array", "items": { "type": "string" } } },
+      "properties": { "targets": { "type": "array", "items": { "type": "string" } }, "max_bytes": { "type": "integer", "minimum": 1 } },
       "additionalProperties": false
     },
     "TestRunParams": {
@@ -672,7 +772,8 @@
       "required": ["selection"],
       "properties": {
         "selection": { "enum": ["all", "affected"] },
-        "filter": { "type": "string" }
+        "filter": { "type": "string" },
+        "max_bytes": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false
     },
@@ -694,7 +795,9 @@
             },
             "additionalProperties": false
           }
-        }
+        },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "description": "When items were cut to fit max_bytes: handles for the rest, for handle.read.", "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "additionalProperties": false
     },
@@ -745,14 +848,15 @@
       "additionalProperties": false
     },
     "SnapshotSaveParams": {
-      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id.",
+      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id. databases lists the databases to capture with it, each as a template database; inputs must then be the snapshot's inputs with theirs folded in (spec/world.md), or the call fails with invalid_params.",
       "type": "object",
       "required": ["session", "name", "setup", "inputs"],
       "properties": {
         "session": { "type": "string" },
         "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
         "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
-        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "databases": { "type": "array", "items": { "$ref": "#/$defs/DatabaseKey" }, "minItems": 1 }
       },
       "additionalProperties": false
     },
@@ -764,14 +868,76 @@
       "additionalProperties": false
     },
     "SnapshotInfo": {
-      "description": "A saved snapshot: its id, its name, and the blob holding its SnapshotState and that blob's size.",
+      "description": "A saved snapshot: its id, its name, the blob holding its SnapshotState and that blob's size, and the databases saved with it.",
       "type": "object",
       "required": ["id", "name", "blob", "bytes"],
       "properties": {
         "id": { "$ref": "timeline.schema.json#/$defs/Hash" },
         "name": { "type": "string" },
         "blob": { "$ref": "timeline.schema.json#/$defs/Hash" },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 },
+        "databases": { "type": "array", "items": { "$ref": "#/$defs/DatabaseSnapshot" } }
+      },
+      "additionalProperties": false
+    },
+    "DatabaseKey": {
+      "description": "A database to capture in a snapshot: its name in [databases] and its inputs, the hash of its migrations and seed function (spec/world.md).",
+      "type": "object",
+      "required": ["name", "inputs"],
+      "properties": {
+        "name": { "$ref": "services.schema.json#/$defs/Name" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    },
+    "DatabaseSnapshot": {
+      "description": "A database saved in a snapshot: its name, its inputs, and the template database restore clones it from (CREATE DATABASE ... TEMPLATE). template is plumb_, the first 16 hex digits of the snapshot's id, _ and the database's position among the snapshot's databases sorted by name, from 0, so each snapshot has its own templates whatever its databases are called.",
+      "type": "object",
+      "required": ["name", "inputs", "template"],
+      "properties": {
+        "name": { "$ref": "services.schema.json#/$defs/Name" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "template": { "type": "string", "pattern": "^plumb_[0-9a-f]{16}_[0-9]+$" }
+      },
+      "additionalProperties": false
+    },
+    "ContractCheckParams": {
+      "description": "Checks a service's contracts with the services around it, without running any client test. direction receiver: replays each recorded request the service answered (tape entries whose provenance names it) against the service as it is now, and compares each response with the recording. direction sender: reruns, in their slices, the tests whose tapes hold calls the service made, and compares each call it makes now with the recorded one. tapes narrows the tapes checked, by path from the repository root. max_bytes bounds the reply as in tree.get. spec/services.md gives the details.",
+      "type": "object",
+      "required": ["service", "direction"],
+      "properties": {
+        "service": { "$ref": "services.schema.json#/$defs/Name" },
+        "direction": { "enum": ["receiver", "sender"] },
+        "tapes": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "ContractCheckResult": {
+      "description": "outcome pass: every exchange kept its contract. fail: findings lists each that broke it. tool_error: Plumb could not run the check. checked counts the exchanges compared. spec/services.md says when an exchange keeps its contract.",
+      "type": "object",
+      "required": ["outcome", "run", "checked", "findings", "bytes"],
+      "properties": {
+        "outcome": { "$ref": "#/$defs/Outcome" },
+        "run": { "type": "string" },
+        "checked": { "type": "integer", "minimum": 0 },
+        "findings": { "type": "array", "items": { "$ref": "#/$defs/ContractFinding" } },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "additionalProperties": false
+    },
+    "ContractFinding": {
+      "description": "One exchange that broke its contract: the tape and entry it came from, which side changed (the receiver's response or the sender's request), a one-line report naming the first place the shapes differ, and the blobs holding the recorded and the new body, each absent when that body is empty.",
+      "type": "object",
+      "required": ["tape", "entry", "side", "line"],
+      "properties": {
+        "tape": { "type": "string", "minLength": 1 },
+        "entry": { "type": "integer", "minimum": 0 },
+        "side": { "enum": ["request", "response"] },
+        "line": { "type": "string", "minLength": 1 },
+        "recorded": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "actual": { "$ref": "timeline.schema.json#/$defs/Hash" }
       },
       "additionalProperties": false
     },
@@ -882,7 +1048,8 @@
         "same_inputs": { "type": "boolean" },
         "first": { "$ref": "#/$defs/Divergence" },
         "nondeterminism": { "type": "object", "properties": { "escaped": { "type": "string" } }, "additionalProperties": false },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "if": { "properties": { "outcome": { "const": "diverged" } } },
       "then": { "required": ["first"] },
@@ -939,6 +1106,122 @@
         "baseline_seq": { "type": "integer", "minimum": 0 }
       },
       "anyOf": [{ "required": ["seq"] }, { "required": ["baseline_seq"] }],
+      "additionalProperties": false
+    },
+    "HandleReadParams": {
+      "description": "Reads a part a bounded reply cut, by the handle it gave. A handle is opaque and names its own origin (run, session, tree version). It lasts as long as the run it came from; a tree.get handle lasts only while the tree keeps that version. An unknown or expired one fails with not_found and no next call.",
+      "type": "object",
+      "required": ["handle"],
+      "properties": { "handle": { "$ref": "#/$defs/Handle" }, "max_bytes": { "type": "integer", "minimum": 1 } },
+      "additionalProperties": false
+    },
+    "HandleReadResult": {
+      "description": "The part: value is what the cut reply left out at that place, in the shape it would have had there (a Node for a subtree, an array of events, of run items or of findings). Cut again to fit max_bytes, it lists handles of its own.",
+      "type": "object",
+      "required": ["value", "bytes", "handles"],
+      "properties": {
+        "value": {},
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "additionalProperties": false
+    },
+    "SessionForkParams": {
+      "description": "Branches a new session from a point in a run: the daemon restores the nearest snapshot at or before seq and replays the run's actions up to and including seq in the run's world, then hands the session over. capabilities are granted as on session.new, and never more than the forked run's session had. Needs the fork capability on the session that made the run.",
+      "type": "object",
+      "required": ["run", "seq"],
+      "properties": {
+        "run": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" }, "uniqueItems": true }
+      },
+      "additionalProperties": false
+    },
+    "SessionForkResult": {
+      "description": "The new session and its run, where it was forked from, the snapshot it was restored from (absent when it started empty), and how many actions were replayed to reach the point.",
+      "type": "object",
+      "required": ["session", "run", "from", "replayed", "capabilities"],
+      "properties": {
+        "session": { "type": "string" },
+        "run": { "type": "string" },
+        "from": {
+          "type": "object",
+          "required": ["run", "seq"],
+          "properties": { "run": { "type": "string" }, "seq": { "type": "integer", "minimum": 0 } },
+          "additionalProperties": false
+        },
+        "snapshot": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "replayed": { "type": "integer", "minimum": 0 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" } }
+      },
+      "additionalProperties": false
+    },
+    "SessionPromoteParams": {
+      "description": "Writes a session's actions and assertions so far as a test: name is the test's name, language the test code's (typescript, against client/ts), path the file to write relative to plumb.toml (the daemon picks one beside the package's other suites when absent). The code finds elements by role and name only, opens with a comment linking the session's run, and contains no sleeps. Needs the promote capability. Promote before session.end, which forgets the session. A session that used pass-through network cannot be promoted, since its test could not replay: it fails with invalid_params. A forked session's test starts from the snapshot it was forked from, restored by name, and replays the parent's actions after it.",
+      "type": "object",
+      "required": ["session", "name", "language"],
+      "properties": {
+        "session": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
+        "language": { "const": "typescript" },
+        "path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "SessionPromoteResult": {
+      "description": "Where the test was written, its name as RunItem.name will give it, the run it was promoted from, the code written, and the tape and snapshot it needs (written beside it when the session recorded any).",
+      "type": "object",
+      "required": ["path", "test", "run", "code"],
+      "properties": {
+        "path": { "type": "string" },
+        "test": { "type": "string" },
+        "run": { "type": "string" },
+        "code": { "type": "string" },
+        "tape": { "type": "string" },
+        "snapshot": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
+      },
+      "additionalProperties": false
+    },
+    "GraphGapsParams": {
+      "description": "Lists what a change leaves untested. base is the revision to compare the working tree with (a full or short hash, a branch or tag), which the reply gives back as a full hash (the nearest ancestor with an accepted baseline when absent). lists narrows the reply to some of the lists. max_bytes bounds it.",
+      "type": "object",
+      "properties": {
+        "base": { "type": "string", "minLength": 1 },
+        "lists": { "type": "array", "items": { "$ref": "#/$defs/GapList" }, "minItems": 1, "uniqueItems": true },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "GapList": {
+      "description": "run: tests the change reaches in the graph, cheapest first. unexercised: new elements or transitions on affected screens that no test drives. unverified: changed code whose output can be corrupted without any selected test failing. blocked: tests not run because an earlier contract or test they depend on failed.",
+      "enum": ["run", "unexercised", "unverified", "blocked"]
+    },
+    "GraphGapsResult": {
+      "description": "The resolved base commit and each list's findings: every list when lists was absent, otherwise the lists asked for. bytes and handles as in every bounded reply.",
+      "type": "object",
+      "required": ["base", "bytes", "handles"],
+      "properties": {
+        "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "run": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "unexercised": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "unverified": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "blocked": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "additionalProperties": false
+    },
+    "GapFinding": {
+      "description": "One finding: an id stable across runs for the same base and change, the graph node it is about (a test, a screen element, a service endpoint, a module), a one-line report, the tests involved, and the calls that would act on it, such as session.fork from the nearest snapshot for an unexercised element.",
+      "type": "object",
+      "required": ["id", "target", "line", "next"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^g:[A-Za-z0-9._-]+$" },
+        "target": { "type": "string", "minLength": 1 },
+        "line": { "type": "string", "minLength": 1 },
+        "tests": { "type": "array", "items": { "type": "string" } },
+        "next": { "type": "array", "items": { "$ref": "#/$defs/NextCall" } }
+      },
       "additionalProperties": false
     },
     "FrameRef": {

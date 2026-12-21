@@ -230,6 +230,7 @@ fn events_result(events: Vec<Event>, next_seq: Option<u64>) -> TimelineQueryResu
         events,
         bytes: 0,
         next_seq,
+        handles: None,
     };
     result.bytes = self_sized(|n| {
         let probe = TimelineQueryResult {
@@ -251,6 +252,7 @@ pub fn events(all: Vec<Event>, max_bytes: Option<u64>) -> TimelineQueryResult {
         events: vec![],
         bytes: u64::MAX,
         next_seq: Some(u64::MAX),
+        handles: None,
     })
     .map_or(0, |s| s.len() as u64);
     let mut used = frame;

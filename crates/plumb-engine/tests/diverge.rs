@@ -218,7 +218,10 @@ async fn build(engine: &Wired, run: &str) {
     let items = engine
         .build(
             run,
-            plumb_protocol::protocol::BuildRunParams { targets: None },
+            plumb_protocol::protocol::BuildRunParams {
+                targets: None,
+                max_bytes: None,
+            },
         )
         .await
         .unwrap();

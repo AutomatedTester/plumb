@@ -158,6 +158,7 @@ pub async fn handle(text: &str, dispatch: &dyn Dispatch) -> Response {
                 .map(|&method| NextCall {
                     method,
                     params: None,
+                    why: None,
                 })
                 .collect();
             let error = Error::new(

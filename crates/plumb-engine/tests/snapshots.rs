@@ -117,6 +117,17 @@ impl Client {
         }
     }
 
+    /// The same, recording each test's tape.
+    fn recording(dir: &Path, options: LaunchOptions) -> Client {
+        let engine = Wired::new(Driver::new(dir), dir.join("timelines"))
+            .unwrap()
+            .with_browser(Some(options))
+            .recording_tapes();
+        Client {
+            daemon: Daemon::new(engine),
+        }
+    }
+
     async fn call(
         &self,
         method: Method,
@@ -273,6 +284,97 @@ async fn a_snapshot_outlives_the_engine_that_saved_it() {
     c.open(&s, &format!("http://127.0.0.1:{port}/")).await;
     assert_eq!(c.stored(&s).await, ["Theme dark", "Cookie sid=abc"]);
     c.end(&s).await;
+}
+
+/// A snapshot built while recording tapes saw the live network, and one
+/// built in replay saw the tapes, so neither is restored in the other mode.
+#[tokio::test]
+async fn a_snapshot_saved_while_recording_tapes_is_not_restored_in_replay() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve().await;
+    let recording = Client::recording(dir.path(), options.clone());
+    let saved = save(&recording, port).await;
+
+    let replaying = Client::new(dir.path(), options);
+    let (s, _) = replaying.session().await;
+    let restore = json!({"session": s, "id": key().id()});
+    let err = replaying
+        .call(Method::SnapshotRestore, restore)
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    replaying.end(&s).await;
+
+    // Replay saves its own, and recording still restores the one it saved.
+    let replayed = save(&replaying, port).await;
+    assert_eq!(replayed["id"], saved["id"]);
+    let (s, _) = recording.session().await;
+    let restored = recording
+        .ok(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await;
+    assert_eq!(restored, saved);
+    recording.end(&s).await;
+
+    // A recording's snapshot lasts only as long as the engine that saved
+    // it: the next recording sees the live network afresh.
+    let next = Client::recording(dir.path(), browser().unwrap());
+    let (s, _) = next.session().await;
+    let err = next
+        .call(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    next.end(&s).await;
+}
+
+/// The session that builds a test's snapshot records its own tape, named
+/// for the snapshot, so the test's tape holds only the test's requests.
+#[tokio::test]
+async fn the_session_that_builds_a_snapshot_records_the_snapshots_tape() {
+    let Some(options) = browser() else { return };
+    let dir = themed_repo();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["e2e"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("e2e")).unwrap();
+    std::fs::write(
+        dir.path().join("e2e/package.json"),
+        r#"{"name":"@plumb/e2e"}"#,
+    )
+    .unwrap();
+    let c = Client::recording(dir.path(), options);
+    let port = serve().await;
+
+    let first = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@plumb/e2e::themed page shows the theme"}),
+        )
+        .await;
+    assert_eq!(first["snapshot"]["restored"], false, "{first}");
+    let s = first["session"].as_str().unwrap();
+    c.open(s, &format!("http://127.0.0.1:{port}/?setup")).await;
+    let k = &first["snapshot"];
+    c.ok(
+        Method::SnapshotSave,
+        json!({"session": s, "name": k["name"], "setup": k["setup"], "inputs": k["inputs"]}),
+    )
+    .await;
+    c.end(s).await;
+
+    let tapes = dir.path().join("e2e/tapes");
+    // Its world passes the app's server through, so the tape is empty.
+    assert!(tapes.join("snapshot-dark-theme.json").exists());
+    assert!(!tapes.join("themed-page-shows-the-theme.json").exists());
 }
 
 #[tokio::test]

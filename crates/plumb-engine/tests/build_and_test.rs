@@ -112,6 +112,7 @@ async fn a_test_run_is_recorded_item_by_item_with_its_outcome() {
             TestRunParams {
                 selection: Selection::All,
                 filter: None,
+                max_bytes: None,
             },
         )
         .await
@@ -194,6 +195,7 @@ async fn building_a_target_that_does_not_exist_is_a_bad_request_naming_the_real_
             "r-5",
             BuildRunParams {
                 targets: Some(vec!["fake:typo".into()]),
+                max_bytes: None,
             },
         )
         .await
@@ -211,6 +213,7 @@ async fn runs_on_one_engine_take_turns_on_the_driver() {
     let all = || TestRunParams {
         selection: Selection::All,
         filter: None,
+        max_bytes: None,
     };
     let (x, y) = tokio::join!(
         tokio::spawn(async move { a.test("r-6", all()).await }),
@@ -275,6 +278,7 @@ async fn a_session_starts_while_a_test_run_is_running() {
                 TestRunParams {
                     selection: Selection::All,
                     filter: None,
+                    max_bytes: None,
                 },
             )
             .await

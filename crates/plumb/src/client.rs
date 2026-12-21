@@ -29,7 +29,8 @@ impl Failure {
                 | ErrorKind::InvalidParams
                 | ErrorKind::NotFound
                 | ErrorKind::Ambiguous
-                | ErrorKind::NotActionable => 2,
+                | ErrorKind::NotActionable
+                | ErrorKind::CapabilityDenied => 2,
             },
         }
     }

@@ -1,0 +1,1 @@
+{"value":[{"name":"npm:checkout::adds an item","outcome":"pass"},{"name":"npm:checkout::removes an item","outcome":"pass"}],"bytes":118,"handles":["h:r21.items.4-212"]}

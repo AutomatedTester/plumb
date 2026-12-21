@@ -17,9 +17,49 @@ export const METHODS = [
   "snapshot.save",
   "snapshot.restore",
   "timeline.diverge",
+  "contract.check",
+  "handle.read",
+  "session.fork",
+  "session.promote",
+  "graph.gaps",
+  "app.lifecycle",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
+
+/** The MCP tool that serves a method: its name with each . read as _. See spec/agents.md. */
+export function mcpToolName(method: Method): string {
+  return method.replaceAll(".", "_");
+}
+
+/** The method an MCP tool serves, if any. */
+export function methodOfMcpTool(tool: string): Method | undefined {
+  return METHODS.find((m) => mcpToolName(m) === tool);
+}
+
+/** The CLI command for a method, after plumb: its name split at the dot. */
+export function cliCommand(method: Method): [string, string] {
+  const [noun, verb] = method.split(".") as [string, string];
+  return [noun, verb];
+}
+
+/** Methods whose replies can grow: they take max_bytes and report bytes and handles. */
+export const BOUNDED_METHODS = [
+  "act.perform",
+  "tree.get",
+  "timeline.query",
+  "timeline.diverge",
+  "contract.check",
+  "build.run",
+  "test.run",
+  "handle.read",
+  "graph.gaps",
+] as const satisfies readonly Method[];
+
+/** What a session may do beyond driving its app in its world. See spec/agents.md. */
+export const CAPABILITIES = ["pass_through", "record", "real_clock", "promote", "fork"] as const;
+
+export type Capability = (typeof CAPABILITIES)[number];
 
 export type Outcome = "pass" | "fail" | "tool_error";
 
@@ -33,7 +73,8 @@ export type ErrorKind =
   | "not_actionable"
   | "not_idle"
   | "not_implemented"
-  | "tool_error";
+  | "tool_error"
+  | "capability_denied";
 
 export interface Bounds {
   x: number;
@@ -55,8 +96,54 @@ export interface Node {
   states: string[];
   actions: string[];
   bounds: Bounds;
-  owner?: string;
+  /** Which layer drew this subtree; absent means its parent's. */
+  owner?: Owner;
   children: Node[];
+}
+
+/** Which layer drew a subtree. See spec/platforms.md. */
+export const OWNERS = ["page", "app", "web_view", "system", "host"] as const;
+
+export type Owner = (typeof OWNERS)[number];
+
+export const PLATFORM_NAMES = ["web", "android", "ios"] as const;
+
+export type PlatformName = (typeof PLATFORM_NAMES)[number];
+
+/** A device's form; on web it follows the viewport's width. */
+export const FORMS = ["desktop", "tablet", "phone"] as const;
+
+export type Form = (typeof FORMS)[number];
+
+/** Where a session's app runs, as a fact; absent means web. version is the
+ * browser's for web and the operating system's otherwise. See spec/platforms.md. */
+export type Platform =
+  | { name: "web"; browser?: string; version?: string; form?: Form }
+  | { name: "android" | "ios"; version?: string; form?: Form };
+
+/** Something the platform does to the app. See spec/platforms.md. */
+export const LIFECYCLE_EVENTS = ["background", "foreground", "terminate", "open_link", "push", "install_over"] as const;
+
+export type Lifecycle = (typeof LIFECYCLE_EVENTS)[number];
+
+/** app.lifecycle: url goes with open_link and payload with push, and only there. */
+export type AppLifecycleParams =
+  | { session: string; event: "open_link"; url: string }
+  | { session: string; event: "push"; payload: Record<string, unknown> }
+  | { session: string; event: Exclude<Lifecycle, "open_link" | "push"> };
+
+export interface AppLifecycleResult {
+  version: number;
+  seq: number;
+}
+
+/** Plumb's record, on the action stream, of a lifecycle event it sent the app. */
+export interface LifecycleBody {
+  source: "plumb";
+  event: "lifecycle";
+  kind: Lifecycle;
+  url?: string;
+  payload?: Record<string, unknown>;
 }
 
 export type TreeOp =
@@ -83,7 +170,7 @@ export const PROBE_GLOBAL = "__plumbProbe";
  * unhandled input, a timer due at or before the clock's position, and the
  * virtual clock's move (one per `clock.advance`).
  */
-export const BUSY_REASONS = ["load", "input", "timer", "clock"] as const;
+export const BUSY_REASONS = ["load", "input", "timer", "clock", "lifecycle"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
@@ -260,6 +347,14 @@ export type ServiceProbeCommand =
   | { type: "clock.advance"; id: number; to_ms: number }
   | { type: "clock.now"; id: number };
 
+export type FaultKind = "latency" | "drop" | "reorder" | "partition";
+
+/** A declared fault, by its kind and its index in the test's faults list. */
+export interface FaultRef {
+  kind: FaultKind;
+  index: number;
+}
+
 /** What answered a request in a gated world. */
 export type AnsweredBy =
   | { kind: "fixture"; name: string }
@@ -284,6 +379,8 @@ export interface NetworkBody {
   /** Never on a refused request. */
   answered_by?: AnsweredBy;
   periodic?: boolean;
+  /** The declared faults the world applied, in list order. */
+  faults?: FaultRef[];
   request_body?: string;
   response_body?: string;
 }
@@ -304,6 +401,8 @@ export interface SnapshotRestoredBody {
   id: string;
   state: string;
   bytes: number;
+  /** The databases restored with it. */
+  databases?: DatabaseSnapshot[];
 }
 
 /** A run's record. test and commit let divergence find the accepted baseline. */
@@ -317,6 +416,8 @@ export interface Run {
   test?: string;
   /** The full git commit the run was built from. */
   commit?: string;
+  /** Where the run's app ran; absent means web. */
+  platform?: Platform;
 }
 
 /** A frame event of a run, fetchable from the blob store by its hash. */
@@ -358,6 +459,7 @@ export type DivergeResult = {
   aligned: number;
   same_inputs: boolean;
   bytes: number;
+  handles?: string[];
 } & (
   | { outcome: "same"; first?: never; nondeterminism?: never }
   | { outcome: "diverged"; first: Divergence; nondeterminism?: { escaped?: string } }
@@ -378,18 +480,70 @@ export interface Candidate {
 export interface NextCall {
   method: Method;
   params?: Record<string, unknown>;
+  /** What the call would do about the error, in one line. */
+  why?: string;
+}
+
+/** A value that would have named something, with what it names. */
+export interface Choice {
+  value: string;
+  detail?: string;
 }
 
 export interface ProtocolError {
   code: number;
   message: string;
-  data: { kind: ErrorKind; candidates: Candidate[]; next: NextCall[] };
+  /** choices: for a value that named nothing, the values that would have, closest first. */
+  data: { kind: ErrorKind; candidates: Candidate[]; choices?: Choice[]; next: NextCall[] };
 }
 
 export interface RunResult {
   outcome: Outcome;
   run: string;
   items: { name: string; outcome: Outcome | "skipped"; reason?: string }[];
+  bytes?: number;
+  /** When items were cut to fit max_bytes: handles for the rest. */
+  handles?: string[];
+}
+
+export type GapList = "run" | "unexercised" | "unverified" | "blocked";
+
+/** One finding of graph.gaps: what it is about, a one-line report, the tests involved and the calls that act on it. */
+export interface GapFinding {
+  id: string;
+  target: string;
+  line: string;
+  tests?: string[];
+  next: NextCall[];
+}
+
+export interface GraphGapsResult {
+  base: string;
+  run?: GapFinding[];
+  unexercised?: GapFinding[];
+  unverified?: GapFinding[];
+  blocked?: GapFinding[];
+  bytes: number;
+  handles: string[];
+}
+
+export interface SessionForkResult {
+  session: string;
+  run: string;
+  from: { run: string; seq: number };
+  /** The snapshot it was restored from; absent when it started empty. */
+  snapshot?: string;
+  replayed: number;
+  capabilities: Capability[];
+}
+
+export interface SessionPromoteResult {
+  path: string;
+  test: string;
+  run: string;
+  code: string;
+  tape?: string;
+  snapshot?: string;
 }
 
 /** The session's clock. t and next_due are nanoseconds on the run clock; wall_ms is Date.now's value. */
@@ -439,12 +593,51 @@ export async function snapshotId(key: SnapshotKey): Promise<string> {
   return `sha256:${hex}`;
 }
 
-/** A saved snapshot and the blob holding its SnapshotState. */
+/** A database to capture in a snapshot: its name in [databases] and its inputs (databaseInputs). */
+export interface DatabaseKey {
+  name: string;
+  inputs: string;
+}
+
+/** A database saved in a snapshot, and the template database a restore clones it from. */
+export interface DatabaseSnapshot extends DatabaseKey {
+  template: string;
+}
+
+/** A saved snapshot, the blob holding its SnapshotState, and the databases saved with it. */
 export interface SnapshotInfo {
   id: string;
   name: string;
   blob: string;
   bytes: number;
+  databases?: DatabaseSnapshot[];
+}
+
+/** One exchange that broke its contract: recorded and actual are blob hashes of the bodies. */
+export interface ContractFinding {
+  tape: string;
+  entry: number;
+  side: "request" | "response";
+  line: string;
+  recorded?: string;
+  actual?: string;
+}
+
+export interface ContractCheckParams {
+  service: string;
+  direction: "receiver" | "sender";
+  /** Narrows the tapes checked, by path from the repository root. */
+  tapes?: string[];
+  max_bytes?: number;
+}
+
+export interface ContractCheckResult {
+  outcome: Outcome;
+  run: string;
+  checked: number;
+  findings: ContractFinding[];
+  bytes: number;
+  handles?: string[];
 }
 
 /** An IndexedDB key path: one path, several, or null for out-of-line keys. */
@@ -496,8 +689,9 @@ export interface AssertResult {
 /** Params and result for each method. */
 export interface Methods {
   "session.new": {
-    params: { capabilities?: string[]; test?: string };
-    result: { session: string; run?: string; snapshot?: SessionSnapshot };
+    /** capabilities: those to grant; all of them when absent. */
+    params: { capabilities?: Capability[]; test?: string };
+    result: { session: string; run?: string; platform?: Platform; capabilities?: Capability[]; snapshot?: SessionSnapshot };
   };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };
@@ -507,8 +701,9 @@ export interface Methods {
       intent: "tap" | "type" | "choose" | "scroll" | "hover";
       locator: Locator;
       text?: string;
+      max_bytes?: number;
     };
-    result: { outcome: Outcome; received_by: string; diff: TreeDiff };
+    result: ActPerformResult;
   };
   "tree.get": {
     params: { session: string; handle?: string; depth?: number; max_bytes?: number };
@@ -533,19 +728,71 @@ export interface Methods {
   };
   "timeline.query": {
     params: { run: string; streams?: Stream[]; from_seq?: number; to_seq?: number; max_bytes?: number };
-    result: { events: Event[]; bytes: number; next_seq?: number };
+    result: { events: Event[]; bytes: number; next_seq?: number; handles?: string[] };
   };
-  "build.run": { params: { targets?: string[] }; result: RunResult };
-  "test.run": { params: { selection: "all" | "affected"; filter?: string }; result: RunResult };
+  "build.run": { params: { targets?: string[]; max_bytes?: number }; result: RunResult };
+  "test.run": { params: { selection: "all" | "affected"; filter?: string; max_bytes?: number }; result: RunResult };
   "clock.advance": {
     /** Exactly one of ms and to. */
     params: { session: string; ms: number; to?: never } | { session: string; to: "next_timer"; ms?: never };
     result: ClockAdvanceResult;
   };
   "clock.now": { params: { session: string }; result: ClockState };
-  "snapshot.save": { params: SnapshotKey & { session: string }; result: SnapshotInfo };
+  /** databases, when given, is not empty. */
+  "snapshot.save": { params: SnapshotKey & { session: string; databases?: DatabaseKey[] }; result: SnapshotInfo };
   "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
   "timeline.diverge": { params: { run: string; baseline?: string; max_bytes?: number }; result: DivergeResult };
+  "contract.check": {
+    params: ContractCheckParams;
+    result: ContractCheckResult;
+  };
+  "handle.read": { params: HandleReadParams; result: HandleReadResult };
+  "session.fork": { params: SessionForkParams; result: SessionForkResult };
+  "session.promote": { params: SessionPromoteParams; result: SessionPromoteResult };
+  "graph.gaps": { params: GraphGapsParams; result: GraphGapsResult };
+  "app.lifecycle": { params: AppLifecycleParams; result: AppLifecycleResult };
+}
+
+export interface ActPerformResult {
+  outcome: Outcome;
+  received_by: string;
+  /** Cut like tree.get when it would pass max_bytes. */
+  diff: TreeDiff;
+  bytes?: number;
+  /** When the diff was cut to fit max_bytes: handles for the rest. */
+  handles?: string[];
+}
+
+export interface HandleReadParams {
+  handle: string;
+  max_bytes?: number;
+}
+
+/** The part a bounded reply cut, in the shape it would have had in place. */
+export interface HandleReadResult {
+  value: unknown;
+  bytes: number;
+  handles: string[];
+}
+
+export interface SessionForkParams {
+  run: string;
+  seq: number;
+  capabilities?: Capability[];
+}
+
+export interface SessionPromoteParams {
+  session: string;
+  name: string;
+  language: "typescript";
+  path?: string;
+}
+
+export interface GraphGapsParams {
+  /** A full or short hash, a branch or a tag; the reply gives the full hash. */
+  base?: string;
+  lists?: GapList[];
+  max_bytes?: number;
 }
 
 export interface Request<M extends Method = Method> {

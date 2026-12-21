@@ -154,6 +154,7 @@ fn not_idle(ceiling: Duration, pending: &[String]) -> Error {
     .with_next(vec![NextCall {
         method: Method::TreeGet,
         params: None,
+        why: None,
     }])
 }
 

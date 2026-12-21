@@ -33,6 +33,15 @@ pub struct World {
     /// The snapshot each test starts from: a key of `snapshots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    /// The slice whose services run for real: a key of `[slices]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
+    /// Faults the world injects, in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faults: Option<Vec<Fault>>,
+    /// What is never written. Holds for the whole repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact: Option<Redact>,
     /// Applied in order: a later override wins field by field, and
     /// fixtures merge by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,7 +69,74 @@ pub struct WorldOverride {
     pub device: Option<Device>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
+    /// Replaces the table's list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faults: Option<Vec<Fault>>,
 }
+
+/// Which calls a fault touches: a method and URL glob, narrowed to calls
+/// made by `browser` or one service when `from` is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultMatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// One declared fault. See `spec/world.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Fault {
+    /// Each matching call is answered `ms` later on the world's clock.
+    Latency {
+        #[serde(rename = "match")]
+        matches: FaultMatch,
+        ms: u64,
+    },
+    /// The first `times` matching calls (all without it) fail as a reset
+    /// connection.
+    Drop {
+        #[serde(rename = "match")]
+        matches: FaultMatch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        times: Option<u64>,
+    },
+    /// Up to `window` matching calls in flight together are answered in an
+    /// order drawn from the seed.
+    Reorder {
+        #[serde(rename = "match")]
+        matches: FaultMatch,
+        window: u64,
+    },
+    /// The two sides (`browser` or service names) cannot reach each other.
+    Partition { between: [String; 2] },
+}
+
+/// Values Plumb replaces with [`REDACTED`] at capture: header values by
+/// name, URL query parameters by name, and JSON and form body fields (a
+/// name anywhere, or a dotted path from the root). See `spec/world.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<Vec<String>>,
+    /// For a redacted request header, the environment variable whose
+    /// value `contract.check` sends in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+}
+
+/// What a redacted header value or field holds.
+pub const REDACTED: &str = "plumb:redacted";
 
 /// Whether the network is gated (the default) or open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +234,9 @@ pub struct Viewport {
 pub struct SnapshotDecl {
     /// A module path relative to `plumb.toml`, optionally `#export`.
     pub setup: String,
+    /// Keys of `[databases]` the snapshot captures with the browser state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<String>>,
 }
 
 /// One test's recorded traffic.
@@ -171,9 +250,34 @@ pub struct Tape {
     pub entries: Vec<TapeEntry>,
 }
 
+/// The service that answered a tape entry, the dependency hash of the code
+/// of the slice it was recorded in, and whether a person has accepted it.
+/// The schema requires `accepted_by` exactly when the status is accepted;
+/// that is not checked here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TapeProvenance {
+    pub service: String,
+    pub code: String,
+    pub status: TapeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapeStatus {
+    /// Re-recorded since its code changed, and not yet accepted.
+    Provisional,
+    Accepted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TapeEntry {
+    /// For an entry a service answered: where it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TapeProvenance>,
     pub request: TapeRequest,
     pub response: TapeResponse,
 }
@@ -268,4 +372,42 @@ pub fn snapshot_inputs(
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("sha256:{hex}")
+}
+
+fn sha256_of(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// A database's inputs: `sha256:<hex>` of `plumb.database-inputs.v1`,
+/// `migrations=<hash>` and `seed=<hash, or empty>`, joined by newlines.
+/// See `spec/world.md`.
+pub fn database_inputs(migrations_hash: &str, seed_hash: Option<&str>) -> String {
+    sha256_of(&format!(
+        "plumb.database-inputs.v1\nmigrations={migrations_hash}\nseed={}",
+        seed_hash.unwrap_or_default()
+    ))
+}
+
+/// A snapshot's inputs with the databases it captures folded in:
+/// `sha256:<hex>` of `plumb.snapshot-databases.v1`, `inputs=<inputs>`, then
+/// `<name>=<database inputs>` for each database by name, joined by
+/// newlines. Names must be distinct. See `spec/world.md`.
+pub fn fold_databases(inputs: &str, databases: &[(&str, &str)]) -> String {
+    let mut databases = databases.to_vec();
+    databases.sort();
+    let mut lines = vec![
+        "plumb.snapshot-databases.v1".to_string(),
+        format!("inputs={inputs}"),
+    ];
+    lines.extend(
+        databases
+            .iter()
+            .map(|(name, hash)| format!("{name}={hash}")),
+    );
+    sha256_of(&lines.join("\n"))
 }

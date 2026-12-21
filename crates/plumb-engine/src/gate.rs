@@ -8,6 +8,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use plumb_browser::chromium::Chromium;
@@ -19,7 +20,7 @@ use plumb_protocol::{
 };
 use plumb_world::{
     gate::{fits, Mode},
-    network::{Interceptor, Options, Verdict, Verdicts},
+    network::{Holder, Interceptor, Options, Verdict, Verdicts},
     tape,
 };
 use serde_json::{json, Value};
@@ -243,5 +244,265 @@ impl Annotator {
             }
             _ => {}
         }
+    }
+}
+
+/// Holds the gate's responses while input is dispatched (spec/world.md,
+/// "Holding responses").
+#[async_trait::async_trait]
+pub(crate) trait Holds: Send + Sync {
+    async fn hold_responses(&self, hold: bool);
+    /// `hold_responses(false)` without awaiting, for a drop guard.
+    fn resume_responses(&self);
+}
+
+#[async_trait::async_trait]
+impl Holds for Holder {
+    async fn hold_responses(&self, hold: bool) {
+        Holder::hold_responses(self, hold).await;
+    }
+    fn resume_responses(&self) {
+        Holder::resume_responses(self);
+    }
+}
+
+impl SessionGate {
+    /// Holds and resumes this gate's responses without borrowing it.
+    pub(crate) fn holder(&self) -> Holder {
+        self.interceptor.holder()
+    }
+}
+
+/// How long an input may run with responses held. A page that waits for a
+/// response while it handles input (a synchronous request, say) would
+/// otherwise wait for ever: after this the gate releases again while the
+/// input goes on.
+pub(crate) const INPUT_HOLD: Duration = Duration::from_secs(1);
+
+/// Resumes the gate's responses when dropped: an input that fails or is
+/// cancelled does not leave them held.
+struct Resume<'a>(&'a dyn Holds);
+
+impl Drop for Resume<'_> {
+    fn drop(&mut self) {
+        self.0.resume_responses();
+    }
+}
+
+/// A session's browser whose input is dispatched with the gate's
+/// responses held: none lands between an input's events.
+pub(crate) struct HeldInput<'a> {
+    pub(crate) browser: &'a dyn plumb_browser::BrowserSession,
+    pub(crate) gate: Option<&'a dyn Holds>,
+}
+
+#[async_trait::async_trait]
+impl plumb_browser::BrowserSession for HeldInput<'_> {
+    async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.browser.navigate(url).await
+    }
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+        self.browser.add_preload_script(source).await
+    }
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        self.browser.probe_call(command).await
+    }
+    async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+        self.browser.remove_preload_script(id).await
+    }
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.browser.probe_call_documents(command).await
+    }
+    async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.browser.probe_call_frames(command).await
+    }
+    async fn next_probe_message(&self) -> ToolResult<plumb_protocol::protocol::ProbeMessage> {
+        self.browser.next_probe_message().await
+    }
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        let Some(gate) = self.gate else {
+            return self.browser.perform_input(actions).await;
+        };
+        // Before holding: a cancel while holding waits must resume too.
+        let _resume = Resume(gate);
+        gate.hold_responses(true).await;
+        let input = self.browser.perform_input(actions);
+        tokio::pin!(input);
+        tokio::select! {
+            result = &mut input => result,
+            () = tokio::time::sleep(INPUT_HOLD) => {
+                gate.resume_responses();
+                input.await
+            }
+        }
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        self.browser.capture_frame().await
+    }
+}
+
+#[cfg(test)]
+mod held_input_tests {
+    use std::sync::Mutex;
+
+    use plumb_browser::BrowserSession;
+    use plumb_protocol::protocol::ProbeMessage;
+
+    use super::*;
+
+    /// Records the order of holds and inputs.
+    #[derive(Default)]
+    struct Calls {
+        log: Mutex<Vec<String>>,
+        /// The input fails.
+        fail: bool,
+        /// The input waits for a held response: it ends once released.
+        waits: bool,
+        /// Holding waits for ever (a response still on its way).
+        slow_hold: bool,
+        resumed: tokio::sync::Notify,
+    }
+
+    impl Calls {
+        fn push(&self, what: &str) {
+            self.log.lock().unwrap().push(what.into());
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Holds for Calls {
+        async fn hold_responses(&self, hold: bool) {
+            if hold {
+                self.push("hold true");
+                if self.slow_hold {
+                    std::future::pending::<()>().await;
+                }
+            } else {
+                self.resume_responses();
+            }
+        }
+        fn resume_responses(&self) {
+            self.push("hold false");
+            self.resumed.notify_one();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BrowserSession for Calls {
+        async fn navigate(&self, _: &str) -> ToolResult<()> {
+            self.push("navigate");
+            Ok(())
+        }
+        async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
+            Ok(String::new())
+        }
+        async fn probe_call(&self, _: Value) -> ToolResult<Value> {
+            Ok(Value::Null)
+        }
+        async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+            std::future::pending().await
+        }
+        async fn perform_input(&self, _: Value) -> ToolResult<()> {
+            self.push("input");
+            if self.waits {
+                self.resumed.notified().await;
+                self.push("input done");
+            }
+            if self.fail {
+                return Err(ToolError::Internal("input failed".into()));
+            }
+            Ok(())
+        }
+        async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn input_is_dispatched_with_responses_held_and_navigation_is_not() {
+        let calls = Calls::default();
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        held.perform_input(json!([])).await.unwrap();
+        held.navigate("http://app.test/").await.unwrap();
+        assert_eq!(
+            calls.log(),
+            ["hold true", "input", "hold false", "navigate"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_input_still_resumes_responses() {
+        let calls = Calls {
+            fail: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        held.perform_input(json!([])).await.unwrap_err();
+        assert_eq!(calls.log(), ["hold true", "input", "hold false"]);
+    }
+
+    /// A page that waits for a response in its input handler (a
+    /// synchronous request, say) gets it after a while: the hold is bounded.
+    #[tokio::test]
+    async fn an_input_that_waits_for_a_held_response_gets_it() {
+        let calls = Calls {
+            waits: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        let started = tokio::time::Instant::now();
+        held.perform_input(json!([])).await.unwrap();
+        assert!(started.elapsed() >= INPUT_HOLD);
+        assert_eq!(calls.log()[..3], ["hold true", "input", "hold false"]);
+        assert_eq!(calls.log()[3], "input done");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_input_resumes_responses() {
+        let calls = Calls {
+            waits: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        let input = held.perform_input(json!([]));
+        tokio::select! {
+            _ = input => unreachable!("the input waits"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(calls.log(), ["hold true", "input", "hold false"]);
+    }
+
+    /// Cancelled while it waits to hold: release is not left paused.
+    #[tokio::test]
+    async fn an_input_cancelled_before_dispatch_resumes_responses() {
+        let calls = Calls {
+            slow_hold: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        let input = held.perform_input(json!([]));
+        tokio::select! {
+            _ = input => unreachable!("holding waits"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(calls.log(), ["hold true", "hold false"]);
     }
 }

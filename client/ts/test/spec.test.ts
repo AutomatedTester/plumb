@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
+import { BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, FORMS, LIFECYCLE_EVENTS, OWNERS, PLATFORM_NAMES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
@@ -306,4 +306,73 @@ test("the services types describe schema-valid tables, probe messages and events
     },
   };
   assert.ok(validate("protocol", "DivergeResult", diverged));
+});
+
+test("database inputs fold into a snapshot's inputs, as in Rust", async () => {
+  const migrations = `sha256:${"ab".repeat(32)}`;
+  const checkout = await databaseInputs(migrations, `sha256:${"cd".repeat(32)}`);
+  assert.equal(checkout, "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414");
+  const audit = await databaseInputs(migrations);
+  assert.equal(audit, "sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03");
+  const inputs = "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28";
+  assert.equal(await foldDatabases(inputs, { checkout }), "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39");
+  assert.equal(await foldDatabases(inputs, { checkout, audit }), "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60");
+});
+
+test("contract.check and the world for services are schema-valid", () => {
+  const check = request(12, "contract.check", { service: "pricing", direction: "receiver" });
+  assert.ok(validate("protocol", "Request", check));
+  assert.ok(validate("protocol", "ContractCheckParams", check.params));
+  const world: World = {
+    slice: "checkout",
+    faults: [
+      { kind: "latency", match: { url: "http://pricing/*", from: "cart" }, ms: 10 },
+      { kind: "partition", between: ["browser", "cart"] },
+    ],
+    redact: { headers: ["authorization"], query: ["token"], fields: ["card.number"], fill: { authorization: "TOKEN" } },
+    snapshots: { cart: { setup: "s.ts", databases: ["checkout"] } },
+  };
+  assert.ok(validate("world", "World", world));
+});
+
+test("every method has one MCP tool and one CLI command, as in Rust", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as {
+    $defs: { BoundedMethods: { const: string[] }; Capability: { enum: string[] } };
+  };
+  const tools = new Set<string>();
+  const commands = new Set<string>();
+  for (const m of METHODS) {
+    const tool = mcpToolName(m);
+    assert.ok(validate("protocol", "McpToolName", tool), tool);
+    assert.equal(methodOfMcpTool(tool), m);
+    tools.add(tool);
+    commands.add(cliCommand(m).join(" "));
+  }
+  assert.equal(tools.size, METHODS.length);
+  assert.equal(commands.size, METHODS.length);
+  assert.deepEqual(cliCommand("session.new"), ["session", "new"]);
+  assert.equal(methodOfMcpTool("no_such_tool"), undefined);
+  assert.deepEqual([...BOUNDED_METHODS], schema.$defs.BoundedMethods.const);
+  assert.deepEqual([...CAPABILITIES], schema.$defs.Capability.enum);
+});
+
+test("agent methods are schema-valid", () => {
+  const fork = request(13, "session.fork", { run: "r20", seq: 41, capabilities: ["promote"] });
+  assert.ok(validate("protocol", "Request", fork));
+  assert.ok(validate("protocol", "SessionForkParams", fork.params));
+  assert.ok(validate("protocol", "SessionPromoteParams", request(14, "session.promote", { session: "s5", name: "t", language: "typescript" }).params));
+  assert.ok(validate("protocol", "HandleReadParams", request(15, "handle.read", { handle: "h:r1.items" }).params));
+  assert.ok(validate("protocol", "GraphGapsParams", request(16, "graph.gaps", { lists: ["unexercised"] }).params));
+  assert.ok(validate("protocol", "SessionNewParams", request(17, "session.new", { capabilities: ["fork"] }).params));
+});
+
+test("platform, owner and lifecycle names match the schema", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as { $defs: Record<string, any> };
+  assert.deepEqual([...OWNERS], schema.$defs.Owner.enum);
+  assert.deepEqual([...LIFECYCLE_EVENTS], schema.$defs.Lifecycle.enum);
+  assert.deepEqual([...PLATFORM_NAMES], schema.$defs.Platform.properties.name.enum);
+  assert.deepEqual([...FORMS], schema.$defs.Platform.properties.form.enum);
+  const open = request(18, "app.lifecycle", { session: "s2", event: "open_link", url: "checkout://cart" });
+  assert.ok(validate("protocol", "Request", open));
+  assert.ok(validate("protocol", "AppLifecycleParams", open.params));
 });
