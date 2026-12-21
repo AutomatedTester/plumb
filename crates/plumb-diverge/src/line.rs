@@ -119,12 +119,6 @@ fn first_difference<'a>(
     }
 }
 
-/// What the comparison compares, so the line names the field that broke
-/// the match.
-fn comparable(e: &Event) -> Value {
-    super::key(e).1
-}
-
 fn one_line(s: String) -> String {
     cut(&s.replace(['\n', '\r'], " "), MAX_LINE)
 }
@@ -133,13 +127,20 @@ pub(crate) fn report(
     kind: DivergenceKind,
     run: &str,
     baseline: &str,
-    event: Option<&Event>,
-    counterpart: Option<&Event>,
+    event: Option<(&Event, &Value)>,
+    counterpart: Option<(&Event, &Value)>,
 ) -> String {
+    // Each event with what the comparison compared of it, so the line names
+    // the field that broke the match.
+    let (event, compared_e) = (event.map(|(e, _)| e), event.map(|(_, v)| v));
+    let (counterpart, compared_c) = (counterpart.map(|(c, _)| c), counterpart.map(|(_, v)| v));
     let line = match (kind, event, counterpart) {
         (DivergenceKind::Changed, Some(e), Some(c)) => {
             let at = format!("event {} ({})", e.seq, stream(e.stream));
-            let (ea, ca) = (comparable(e), comparable(c));
+            let (ea, ca) = (
+                compared_e.cloned().unwrap_or_default(),
+                compared_c.cloned().unwrap_or_default(),
+            );
             let diff = (e.stream == c.stream)
                 .then(|| first_difference(String::new(), Some(&ea), Some(&ca)))
                 .flatten()
