@@ -66,9 +66,10 @@ server, and each test's session writes its tape when it ends. Review the
 tape changes with the change that needed them.
 
 Suite files take `test` from `src/harness.ts`, not `node:test`. A tool error
-(`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented` or
-`not_idle`) is neither a pass nor a fail, so the harness reports it as a TODO
-naming the tool error. Locator errors (`not_found`, `ambiguous`) are the live
+(`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented`,
+`not_idle` or `capability_denied`) is neither a pass nor a fail, so the harness
+reports it as a TODO naming the tool error. A `capability_denied` error means
+the session was set up without what the test needs, not that the app failed. Locator errors (`not_found`, `ambiguous`) are the live
 view's, and fail the test.
 
 The no-sleep lint covers the suite and the helpers every suite file imports

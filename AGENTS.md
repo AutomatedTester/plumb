@@ -80,7 +80,8 @@ See [e2e/README.md](e2e/README.md) for how to run it.
   The lint checks for it.
 - Suite files take `test` from `e2e/src/harness.ts`, not `node:test`.
 - A tool error (`PlumbToolError`, or a daemon error of kind `tool_error`,
-  `not_implemented` or `not_idle`) is never a pass or a fail. The harness
+  `not_implemented`, `not_idle` or `capability_denied`) is never a pass or
+  a fail. The harness
   reports it as a TODO. Every other error is the app's and fails the test:
   locator errors (`not_found`, `ambiguous`), `not_actionable`, and failed
   actions or assertions (`PlumbFailure`).
