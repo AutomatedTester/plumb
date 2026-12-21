@@ -33,8 +33,7 @@ use plumb_protocol::{
     },
     timeline::{
         trace_context, AdvanceReason, AnsweredBy, ClockBody, ClockMode, HttpSentBody,
-        HttpSentEvent, NetworkBody, NetworkPhase, Origin, PlumbSource, RequestPhase, RunOutcome,
-        ServiceBody, Stream,
+        HttpSentEvent, NetworkBody, NetworkPhase, Origin, PlumbSource, RunOutcome, Stream,
     },
     tool::{ToolError, ToolResult},
     world::{NetworkMode, World},
@@ -43,7 +42,7 @@ use plumb_service::{
     env::{Environment, ProbeLoad},
     hub::{Hub, HubEvent, Listener, SessionClock as HubClock},
     plan::{plan, Planned},
-    run::{start, Running, READY_TIMEOUT},
+    run::{start, Running, READY_TIMEOUT, READY_TRACE_ID},
     token::TokenKey,
     Postgres,
 };
@@ -139,9 +138,6 @@ struct Scribe {
     writer: Box<dyn TimelineWriter>,
     /// Each request sent in, by its trace.
     sent: Mutex<HashMap<String, Sent>>,
-    /// While the services start, the paths Plumb polls until they are
-    /// ready: those requests are no part of the run.
-    ready_paths: Mutex<BTreeMap<String, String>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
@@ -188,7 +184,7 @@ impl Scribe {
 
     /// One step of a call between services, or of one Plumb sent in.
     fn step(&self, step: Step) {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || polls_ready(&step.origin) {
             return;
         }
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
@@ -236,16 +232,12 @@ impl Scribe {
             return;
         }
         match event {
-            HubEvent::Record {
-                service,
-                origin,
-                body,
-                ..
-            } => {
-                if !self.is_ready_poll(&service, &origin, &body) {
-                    let cause = self.cause(&origin);
-                    self.write(Stream::Service, cause.as_deref(), &origin, json!(body));
+            HubEvent::Record { origin, body, .. } => {
+                if polls_ready(&origin) {
+                    return;
                 }
+                let cause = self.cause(&origin);
+                self.write(Stream::Service, cause.as_deref(), &origin, json!(body));
             }
             HubEvent::Escaped {
                 service,
@@ -273,26 +265,18 @@ impl Scribe {
         }
     }
 
-    fn is_ready_poll(&self, service: &str, origin: &Origin, body: &ServiceBody) -> bool {
-        let ServiceBody::Request {
-            phase: RequestPhase::Received | RequestPhase::Answered,
-            method,
-            path,
-            ..
-        } = body
-        else {
-            return false;
-        };
-        let paths = self.ready_paths.lock().expect("ready paths lock");
-        origin.trace_id.is_none() && method == "GET" && paths.get(service) == Some(path)
-    }
-
     fn tool_error(&self, why: &str) {
         self.verdict.tool_error();
         let _ = self
             .writer
             .append(Stream::Log, None, json!({"tool_error": why}));
     }
+}
+
+/// Whether something is there only because Plumb asked if a service was
+/// ready: no part of the run.
+fn polls_ready(origin: &Origin) -> bool {
+    origin.trace_id.as_deref() == Some(READY_TRACE_ID)
 }
 
 fn of(service: &str) -> Origin {
@@ -1239,15 +1223,11 @@ async fn begin(
     };
     let seed = world.seed.unwrap_or(0);
     run.client = Some(SessionClient::None);
-    let ready_paths = planned
-        .iter()
-        .filter_map(|p| Some((p.name.clone(), p.service.ready.clone()?)));
     // Just before the run's own clock starts, so the two agree.
     let started = Instant::now();
     let scribe = Arc::new(Scribe {
         writer: Box::new(store.create_run(&session.run, run)?),
         sent: Mutex::new(HashMap::new()),
-        ready_paths: Mutex::new(ready_paths.collect()),
         passed_through: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         lost: Mutex::new(None),
@@ -1440,13 +1420,7 @@ impl Live {
             ))
             .into());
         }
-        self.settle().await?;
-        self.scribe
-            .ready_paths
-            .lock()
-            .expect("ready paths lock")
-            .clear();
-        Ok(())
+        self.settle().await
     }
 }
 
