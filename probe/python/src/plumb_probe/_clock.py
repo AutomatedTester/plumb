@@ -16,9 +16,9 @@ moves only when the daemon sends ``clock.advance``. See spec/probe.md,
 - A timer a library sets for itself (aiohttp's keep-alive and timeouts,
   say: see ``LIBRARIES``) is on the virtual clock too, and runs when the
   clock passes it, but is never work or ``pending``. It counts in
-  ``next_due_ms`` only while the service has work (``hooks.busy()``), when
-  it may be the timeout that ends that work; an idle service is not
-  waiting on its keep-alive.
+  ``next_due_ms`` only while a call the service made is out
+  (``hooks.busy()``), when it may be the timeout that ends it; otherwise
+  the service is not waiting on the library's keep-alive.
 - ``time.sleep`` and ``threading.Timer`` keep real time, and are reported
   as escaped.
 """

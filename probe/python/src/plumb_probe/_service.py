@@ -61,10 +61,11 @@ class Work:
             item["periodic"] = True
         return self.add(item)
 
-    def busy(self):
-        """Whether there is work other than periodic work."""
+    def waiting_on_calls(self):
+        """Whether a call the service made is still out: what a library's
+        own timer (a client's timeout) may be what ends."""
         with self._lock:
-            return any(not item.get("periodic") for item in self._items.values())
+            return any(item["kind"] == "message" for item in self._items.values())
 
     def items(self):
         with self._lock:
@@ -283,7 +284,7 @@ class _ClockHooks:
         return current.work.add({"kind": "timer", "id": id}) if current else (lambda: None)
 
     def busy(self):
-        return current is not None and current.work.busy()
+        return current is not None and current.work.waiting_on_calls()
 
     def changed(self):
         if current is not None:
