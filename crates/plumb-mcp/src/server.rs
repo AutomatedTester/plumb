@@ -1,14 +1,43 @@
 //! The stdio transport and the MCP methods.
+//!
+//! Messages are JSON-RPC 2.0, one per line. Each request runs on its own
+//! task, so a long `test_run` does not hold up a `tree_get`; replies go out
+//! in the order they finish. `notifications/cancelled` stops a call, and
+//! the end of the input stops every call still running.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use async_trait::async_trait;
 use plumb_protocol::protocol::{Error, Method};
-use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncWrite};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+    task::{AbortHandle, JoinSet},
+};
+
+use crate::schema;
 
 /// Where the URI of a handle's resource starts: `plumb://handle/<handle>`.
 pub const HANDLE_URI: &str = "plumb://handle/";
+
+/// MCP protocol versions this server speaks, newest first. A client asking
+/// for another gets the newest.
+const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+const INSTRUCTIONS: &str = "Each tool is one Plumb protocol method (spec/agents.md). \
+Start with session_new, drive the app with app_open, tree_get and act_perform, check with \
+assert_state, and end with session_end. A failed call returns Plumb's error: its kind, and the \
+next calls that would work, each with why. A reply cut to fit max_bytes lists handles; read \
+each as the resource plumb://handle/<handle>, or with handle_read.";
 
 /// Answers protocol calls, normally by forwarding them to a daemon.
 #[async_trait]
@@ -16,11 +45,246 @@ pub trait Backend: Send + Sync + 'static {
     async fn call(&self, method: Method, params: Value) -> Result<Value, Error>;
 }
 
-/// Serves MCP on `input` and `output` until `input` ends.
-pub async fn serve<R, W>(_input: R, _output: W, _backend: Arc<dyn Backend>) -> std::io::Result<()>
+/// A JSON-RPC error of the MCP layer (not one of Plumb's protocol errors,
+/// which are tool results).
+struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl RpcError {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+type Running = Arc<Mutex<HashMap<String, AbortHandle>>>;
+
+/// Serves MCP on `input` and `output` until `input` ends. Calls still
+/// running then are stopped: nobody is left to read their replies.
+pub async fn serve<R, W>(input: R, output: W, backend: Arc<dyn Backend>) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    Ok(())
+    let (replies, mut outbox) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut output = output;
+        while let Some(mut line) = outbox.recv().await {
+            line.push('\n');
+            output.write_all(line.as_bytes()).await?;
+            output.flush().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+
+    let running: Running = Arc::default();
+    let mut calls = JoinSet::new();
+    let mut lines = input.lines();
+    let read = loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line,
+            Some(_) = calls.join_next(), if !calls.is_empty() => continue,
+        };
+        let line = match line {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let error = RpcError::new(PARSE_ERROR, format!("not JSON: {e}"));
+                let _ = replies.send(error_reply(Value::Null, error));
+                continue;
+            }
+        };
+        let method = message.get("method").and_then(Value::as_str);
+        let id = message.get("id").cloned();
+        match (method, id) {
+            (Some(method), None) => notification(method, &message, &running),
+            (Some(method), Some(id)) => {
+                let key = id.to_string();
+                let method = method.to_string();
+                let params = message.get("params").cloned().unwrap_or(json!({}));
+                let backend = backend.clone();
+                let replies = replies.clone();
+                let done = running.clone();
+                let done_key = key.clone();
+                // Held until the call is listed, so a call that finishes at
+                // once still finds itself there to remove.
+                let mut listed = running.lock().expect("running calls lock");
+                let handle = calls.spawn(async move {
+                    let reply = match request(&method, params, backend.as_ref()).await {
+                        Ok(result) => {
+                            json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+                        }
+                        Err(error) => error_reply(id, error),
+                    };
+                    // A call cancelled after it finished still answers once.
+                    done.lock().expect("running calls lock").remove(&done_key);
+                    let _ = replies.send(reply);
+                });
+                listed.insert(key, handle);
+            }
+            // A reply to a request this server never sends.
+            (None, Some(_)) if message.get("method").is_none() => {}
+            _ => {
+                let error = RpcError::new(INVALID_REQUEST, "not a JSON-RPC request");
+                let _ = replies.send(error_reply(Value::Null, error));
+            }
+        }
+    };
+    calls.shutdown().await;
+    drop(replies);
+    let written = writer.await.unwrap_or(Ok(()));
+    read.and(written)
+}
+
+fn notification(method: &str, message: &Value, running: &Running) {
+    if method == "notifications/cancelled" {
+        if let Some(id) = message.pointer("/params/requestId") {
+            if let Some(call) = running
+                .lock()
+                .expect("running calls lock")
+                .remove(&id.to_string())
+            {
+                call.abort();
+            }
+        }
+    }
+    // Every other notification (initialized, progress, roots) needs nothing.
+}
+
+fn error_reply(id: Value, error: RpcError) -> String {
+    let mut body = json!({"code": error.code, "message": error.message});
+    if let Some(data) = error.data {
+        body["data"] = data;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": body}).to_string()
+}
+
+async fn request(method: &str, params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
+    match method {
+        "initialize" => Ok(initialize(&params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": schema::tools()})),
+        "tools/call" => tools_call(params, backend).await,
+        "resources/list" => Ok(json!({"resources": []})),
+        "resources/templates/list" => Ok(json!({"resourceTemplates": [{
+            "uriTemplate": format!("{HANDLE_URI}{{handle}}"),
+            "name": "handle",
+            "title": "A part a bounded reply cut",
+            "description": "What a reply cut to fit max_bytes left out, by the handle it listed \
+                            (read through handle.read). It lasts as long as its run; a tree's \
+                            only while the tree keeps that version.",
+            "mimeType": "application/json",
+        }]})),
+        "resources/read" => resources_read(params, backend).await,
+        other => Err(RpcError::new(
+            METHOD_NOT_FOUND,
+            format!("no MCP method named {other:?}"),
+        )),
+    }
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params.get("protocolVersion").and_then(Value::as_str);
+    let version = VERSIONS
+        .into_iter()
+        .find(|v| Some(*v) == asked)
+        .unwrap_or(VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {"listChanged": false}, "resources": {}},
+        "serverInfo": {"name": "plumb", "title": "Plumb", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+async fn tools_call(params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "tools/call needs a tool name"))?;
+    let method = Method::from_mcp_tool(name).ok_or_else(|| {
+        RpcError::new(INVALID_PARAMS, format!("no tool named {name:?}")).with_data(json!({
+            "tools": Method::ALL.iter().map(|m| m.mcp_tool()).collect::<Vec<_>>()
+        }))
+    })?;
+    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+    Ok(match backend.call(method, arguments).await {
+        Ok(result) => {
+            let mut content = vec![json!({"type": "text", "text": result.to_string()})];
+            content.extend(handle_links(&result));
+            json!({"content": content, "structuredContent": result, "isError": false})
+        }
+        Err(error) => {
+            let text = serde_json::to_string(&error).expect("errors always serialize");
+            json!({"content": [{"type": "text", "text": text}], "isError": true})
+        }
+    })
+}
+
+/// A resource link for each handle a cut reply lists.
+fn handle_links(result: &Value) -> Vec<Value> {
+    result
+        .get("handles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|handle| {
+            json!({
+                "type": "resource_link",
+                "uri": format!("{HANDLE_URI}{handle}"),
+                "name": handle,
+                "description": "A part this reply cut to fit max_bytes.",
+                "mimeType": "application/json",
+            })
+        })
+        .collect()
+}
+
+async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "resources/read needs a uri"))?;
+    let handle = uri.strip_prefix(HANDLE_URI).ok_or_else(|| {
+        RpcError::new(
+            INVALID_PARAMS,
+            format!("{uri:?} is not a Plumb resource; resources are {HANDLE_URI}<handle>"),
+        )
+    })?;
+    match backend
+        .call(Method::HandleRead, json!({"handle": handle}))
+        .await
+    {
+        Ok(part) => Ok(json!({"contents": [{
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": part.to_string(),
+        }]})),
+        Err(error) => Err(RpcError {
+            code: error.code,
+            message: error.message,
+            data: Some(serde_json::to_value(&error.data).expect("errors always serialize")),
+        }),
+    }
+}
+
+impl RpcError {
+    fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
 }

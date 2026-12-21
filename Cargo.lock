@@ -779,6 +779,7 @@ dependencies = [
  "plumb-build",
  "plumb-daemon",
  "plumb-engine",
+ "plumb-mcp",
  "plumb-protocol",
  "plumb-world",
  "serde_json",

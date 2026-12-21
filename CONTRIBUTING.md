@@ -100,6 +100,18 @@ A test that failed reruns on every change until it passes. A build that
 fails, or that Plumb could not run (a tool error), skips the tests until the
 next edit. Stop watch with Ctrl-C.
 
+### Plumb for agents: `plumb mcp`
+
+`plumb mcp` serves MCP on stdin and stdout, for an agent host to start as a
+stdio server (command `plumb`, args `["mcp"]`). It has one tool per protocol
+method, named as spec/agents.md says (`session.new` is `session_new`), with
+input and output schemas generated from `spec/protocol.schema.json`, so a
+new method needs no change in `crates/plumb-mcp`. Each call is forwarded to
+the daemon `--daemon` names (without it, one it starts for itself), which
+checks params and capabilities and cuts replies to `max_bytes`; an error
+comes back whole as a tool error, with its next calls. What a reply cut is
+the resource `plumb://handle/<handle>`, read through `handle.read`.
+
 ### Browser tests
 
 The browser tests drive a real headless browser over WebDriver BiDi:
