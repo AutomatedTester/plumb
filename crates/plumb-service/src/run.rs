@@ -21,6 +21,11 @@ use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::plan::Planned;
 
+/// The trace of the requests that ask whether a service is ready. How many
+/// there are depends on how fast it starts, so what carries this trace is no
+/// part of what the service did.
+pub const READY_TRACE_ID: &str = "706c756d6220726561647920706f6c6c";
+
 /// How long a service has to become ready.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a service has to exit after SIGTERM before it is killed.
@@ -285,8 +290,10 @@ async fn is_ready(port: u16, ready: Option<&str>) -> bool {
         return false;
     };
     let Some(path) = ready else { return true };
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\
+         traceparent: 00-{READY_TRACE_ID}-706c756d62000001-01\r\nConnection: close\r\n\r\n"
+    );
     if stream.write_all(request.as_bytes()).await.is_err() {
         return false;
     }
