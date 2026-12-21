@@ -107,7 +107,7 @@ async fn gate(
     let options = options(world, mode, tape, pricing);
     let gate = ServiceGate::start(
         options,
-        Arc::new(move |step| sink.lock().unwrap().push(step)),
+        Arc::new(move |step: Step| sink.lock().unwrap().push(step)),
     )
     .await
     .unwrap();
@@ -551,7 +551,47 @@ async fn a_world_with_faults_is_not_run_without_them() {
         port: 1,
         in_slice: false,
     };
-    let started =
-        ServiceGate::start(options(world, Mode::Replay, None, away), Arc::new(|_| {})).await;
+    let started = ServiceGate::start(
+        options(world, Mode::Replay, None, away),
+        Arc::new(|_: Step| {}),
+    )
+    .await;
     assert!(matches!(started, Err(ToolError::NotImplemented(_))));
+}
+
+/// Hears what each service did only once the gate says to wait for it.
+#[derive(Default)]
+struct Waits(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl plumb_world::services::Observer for Waits {
+    fn step(&self, step: Step) {
+        self.0.lock().unwrap().push(format!("{:?}", step.phase));
+    }
+    async fn calling(&self, service: &str) {
+        tokio::task::yield_now().await;
+        self.0.lock().unwrap().push(format!("{service} calls"));
+    }
+    async fn answering(&self, service: &str, open: usize) {
+        tokio::task::yield_now().await;
+        let told = format!("{service} answers {open}");
+        self.0.lock().unwrap().push(told);
+    }
+}
+
+#[tokio::test]
+async fn the_observer_can_hear_what_a_service_did_before_each_step() {
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let waits = Arc::new(Waits::default());
+    let options = options(World::default(), Mode::Replay, None, live);
+    let gate = ServiceGate::start(options, waits.clone()).await.unwrap();
+    call(&gate.url(CART, PRICING).unwrap(), "GET", "/quote", "", "").await;
+    assert_eq!(
+        *waits.0.lock().unwrap(),
+        ["cart calls", "Request", "pricing answers 1", "Response"]
+    );
 }
