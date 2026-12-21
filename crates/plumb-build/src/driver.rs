@@ -196,8 +196,9 @@ impl Driver {
     /// Tests run in two waves, cheapest evidence first: those that need no
     /// world, then those that run in the `[world]`, which drive an app end
     /// to end. Under `affected`, a node of the second wave is not run when
-    /// tests of something it depends on just failed: its items are skipped
-    /// with the failure as the reason, so one cause reads as one failure.
+    /// it depends on a node whose tests failed in the first: its items are
+    /// skipped with the failure as the reason, so one cause reads as one
+    /// failure. A tool error blocks nothing, as it says nothing of the code.
     /// `all`, the check before a merge, runs everything whatever fails.
     pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
         let (graph, owner) = self.plan()?;
@@ -256,7 +257,7 @@ impl Driver {
                         let Some(by) = blocked.get(node.id.as_str()) else {
                             return true;
                         };
-                        slots[*slot] = Some(results.block(node, by, &failed[*by]));
+                        slots[*slot] = Some(results.block(node, by, &failed));
                         false
                     });
                 }
@@ -453,17 +454,26 @@ impl Driver {
 /// report.
 type Wave<'a> = BTreeMap<usize, Vec<(usize, &'a crate::graph::Node)>>;
 
-/// The nodes that depend on one of `failed`, each with the first such, in
-/// dependency order.
-fn below<'a>(graph: &'a Graph, failed: &'a BTreeMap<String, String>) -> BTreeMap<&'a str, &'a str> {
-    let mut out: BTreeMap<&str, &str> = BTreeMap::new();
+/// The nodes that depend on some of `failed`, each with those of them that
+/// nothing else in `failed` explains: what failed below a failure is not a
+/// cause of its own.
+fn below<'a>(
+    graph: &'a Graph,
+    failed: &'a BTreeMap<String, String>,
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut out: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for node in graph.nodes() {
-        let by = node.deps.iter().find_map(|d| {
-            // What failed first explains what failed after it.
-            let further = out.get(d.as_str()).copied();
-            further.or_else(|| failed.get_key_value(d).map(|(id, _)| id.as_str()))
-        });
-        if let Some(by) = by {
+        let mut by = BTreeSet::new();
+        for dep in &node.deps {
+            match (out.get(dep.as_str()), failed.get_key_value(dep)) {
+                (Some(further), _) => by.extend(further),
+                (None, Some((id, _))) => {
+                    by.insert(id.as_str());
+                }
+                (None, None) => {}
+            }
+        }
+        if !by.is_empty() {
             out.insert(&node.id, by);
         }
     }
@@ -671,46 +681,60 @@ impl Config {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Results {
     pub(crate) nodes: BTreeMap<String, NodeResult>,
-    /// The nodes not run because something they depend on failed first.
+    /// The nodes not run because a node they depend on failed first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) blocked: BTreeMap<String, Blocked>,
 }
 
-/// Why a node's tests were not run.
+/// Which failures kept a node's tests from running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Blocked {
-    /// The node's hash when they were not.
-    pub hash: String,
-    /// The node it depends on whose tests failed.
-    pub by: String,
-    /// The first of those tests that did.
-    pub test: String,
+pub(crate) struct Blocked {
+    /// The node's hash when they did.
+    pub(crate) hash: String,
+    /// The nodes it depends on whose tests had failed.
+    pub(crate) by: Vec<String>,
 }
 
 impl Results {
-    /// Remembers that `node` was not run because `test` of the node `by`
-    /// failed, and gives its items: each test it is known to have, else
-    /// the node, skipped.
-    fn block(&mut self, node: &crate::graph::Node, by: &str, test: &str) -> Vec<RunItem> {
-        let blocked = Blocked {
-            hash: node.hash.clone(),
-            by: by.to_string(),
-            test: test.to_string(),
-        };
-        self.blocked.insert(node.id.clone(), blocked);
-        let mut names: Vec<String> = match self.nodes.get(&node.id) {
-            Some(last) => last.items.iter().map(|i| i.name.clone()).collect(),
-            None => Vec::new(),
-        };
+    /// Remembers that `node` was not run because tests of the nodes `by`
+    /// failed, and gives its items: each test it is known to have, else the
+    /// node, skipped. `failed` has the first test that failed in each.
+    fn block(
+        &mut self,
+        node: &crate::graph::Node,
+        by: &BTreeSet<&str>,
+        failed: &BTreeMap<String, String>,
+    ) -> Vec<RunItem> {
+        let causes: Vec<String> = by
+            .iter()
+            .map(|b| format!("{b} failed first, at {}", failed[*b]))
+            .collect();
+        let mut reason = format!("blocked: {}", causes.join("; "));
+        let last = self.nodes.get(&node.id);
+        if last.is_some_and(|l| l.hash == node.hash && !l.passed()) {
+            reason += "; it failed when last run on this code";
+        }
+        let mut names: Vec<String> = last
+            .iter()
+            .flat_map(|l| &l.items)
+            .map(|i| i.name.clone())
+            .collect();
         if names.is_empty() {
             names.push(node.id.clone());
         }
+        self.blocked.insert(
+            node.id.clone(),
+            Blocked {
+                hash: node.hash.clone(),
+                by: by.iter().map(|b| b.to_string()).collect(),
+            },
+        );
         names
             .into_iter()
             .map(|name| RunItem {
                 name,
                 outcome: ItemOutcome::Skipped,
-                reason: Some(format!("blocked: {by} failed first, at {test}")),
+                reason: Some(reason.clone()),
             })
             .collect()
     }
