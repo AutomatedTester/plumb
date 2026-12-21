@@ -304,3 +304,69 @@ test("the view opens the deep link's run, else the run chosen last if it is stil
   assert.deepEqual(startingRun({}, "a run since removed", runs), {});
   assert.deepEqual(startingRun({}, null, runs), {});
 });
+
+const QUERY = "query SELECT percent FROM discount_tiers WHERE code = $1 AND min_cents <= $2: 2 rows";
+
+test("each process has a lane, the client's first and Plumb's own last", () => {
+  const ax = view(open("discount-fail", 8));
+  const processes = one(ax, { role: "region", name: "Processes" });
+  const lanes = find(processes, { role: "list" }).map((l) => l.name);
+  assert.deepEqual(lanes, ["Lane of browser", "Lane of service:cart", "Lane of service:pricing", "Lane of plumb"]);
+  const { events } = fixture("discount-fail");
+  assert.equal(find(processes, { role: "button" }).length, events.length, "every event is in one lane");
+  const pricing = one(processes, { role: "list", name: "Lane of service:pricing" });
+  assert.deepEqual(one(pricing, { role: "button", name: `8: ${QUERY}` }).states, ["current"]);
+});
+
+test("the lanes move together: each says what its process had last done by the chosen event", () => {
+  const notes = (seq: number) => find(one(view(open("discount-fail", seq)), { role: "region", name: "Processes" }), { role: "note" }).map((n) => n.name);
+  const at8 = notes(8);
+  assert.ok(at8.includes("service:cart, by event 8: POST http://pricing.plumb.test/quote sent (event 6)"), at8.join("\n"));
+  assert.ok(at8.includes(`service:pricing, by event 8: ${QUERY} (event 8)`));
+  assert.ok(notes(3).includes("service:pricing had done nothing by event 3"));
+});
+
+test("choosing an event in a lane selects it", () => {
+  const state = open("discount-fail", 3);
+  const button = one(view(state), { role: "button", name: `8: ${QUERY}` }).el!;
+  assert.deepEqual(button.onClick, { type: "event", seq: 8 });
+  one(view(update(state, button.onClick!)), { role: "region", name: "Event 8" });
+});
+
+test("a run with one client has no lanes and no trace", () => {
+  for (const id of ["checkout-pass", "runs-gated"]) {
+    const ax = view(open(id));
+    assert.equal(find(ax, { role: "region", name: "Processes" }).length, 0);
+    assert.equal(find(ax, { role: "list", name: "Trace" }).length, 0);
+  }
+});
+
+test("the trace of an event shows spans under the call that caused them", () => {
+  const ax = view(open("discount-fail", 14));
+  const trace = one(one(ax, { role: "region", name: "Trace of event 14" }), { role: "list", name: "Trace" });
+  one(trace, { role: "listitem", name: 'browser: tap button "Apply": pass' });
+  const call = { role: "listitem", name: "service:cart: POST http://pricing.plumb.test/quote sent" };
+  const served = { role: "listitem", name: "service:pricing: span POST /quote (1.1 ms)", within: call };
+  one(trace, served);
+  one(trace, { role: "listitem", name: "service:pricing: span SELECT discount_tiers (0.5 ms)", within: served });
+  // Nothing from before the action.
+  assert.equal(find(trace, { role: "listitem", name: "browser: open http://checkout.test/: pass" }).length, 0);
+  one(view(open("discount-fail", 0)), { role: "note", name: "Event 0 belongs to no action." });
+});
+
+test("the divergence lists the causes behind it, each a way to its event", () => {
+  const ax = view(open("discount-fail"));
+  const because = one(one(ax, { role: "region", name: "First divergence from discount-pass" }), { role: "list", name: "Because" });
+  const query = {
+    role: "listitem",
+    name: "service:pricing's query SELECT percent FROM discount_tiers WHERE code = $1 AND min_cents <= $2: rows is 2, was 1",
+  };
+  assert.deepEqual(one(because, { role: "button", name: "Show event 8", within: query }).el!.onClick, { type: "event", seq: 8 });
+  assert.equal(find(because, { role: "listitem" }).length, 3);
+});
+
+test("the network log says which service sent a call", () => {
+  const log = one(view(open("discount-fail")), { role: "table", name: "Network log" });
+  one(log, { role: "row", name: "Event 6 POST http://pricing.plumb.test/quote from service:cart 200 0 ms, answered by the network" });
+  one(log, { role: "row", name: "Event 4 PUT http://checkout.test/api/carts/1/code 200 0 ms, answered by the network" });
+});

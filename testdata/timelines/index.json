@@ -5,6 +5,8 @@
     "login-tool-error",
     "search-running",
     "runs-gated",
-    "runs-from-snapshot"
+    "runs-from-snapshot",
+    "discount-pass",
+    "discount-fail"
   ]
 }

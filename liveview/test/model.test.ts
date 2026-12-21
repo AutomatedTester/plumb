@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, parseEvents, summary, treeAt, type SemanticNode } from "../src/model.ts";
+import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, parseEvents, summary, traceAt, treeAt, type SemanticNode, type TimelineEvent, type TraceStep } from "../src/model.ts";
 import { fixture } from "./helpers.ts";
 
 const names = (node: SemanticNode): string[] => [`${node.role} ${node.name}`, ...node.children.flatMap(names)];
@@ -180,4 +180,33 @@ test("summary describes Plumb's own records on the action stream", () => {
   const { events } = fixture("runs-from-snapshot");
   assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (152 bytes)");
   assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "session.reaped", idle_ms: 5000 } }), "plumb: session.reaped");
+});
+
+const span = (seq: number, id: string, parent?: string, attributes?: Record<string, unknown>): TimelineEvent => ({
+  seq,
+  t: 0,
+  stream: "span",
+  run: "r",
+  origin: { process: "service:a", trace_id: "t1", span_id: id, ...(parent === undefined ? {} : { parent_span_id: parent }) },
+  body: { name: id, kind: "server", start_unix_nano: "1", end_unix_nano: "2", ...(attributes ? { attributes } : {}) },
+});
+const sent = (seq: number, url: string): TimelineEvent => ({
+  seq,
+  t: 0,
+  stream: "network",
+  run: "r",
+  origin: { process: "browser", trace_id: "t1", span_id: "s0" },
+  body: { phase: "request", request: String(seq), method: "GET", url },
+});
+const shape = (steps: TraceStep[] | undefined): unknown => steps?.map((s) => (s.under.length ? [s.event.seq, shape(s.under)] : s.event.seq));
+
+test("a span goes under its parent whichever arrives first, and a root one under the request it names", () => {
+  const events = [sent(0, "http://a.test/one?x=1"), sent(1, "http://a.test/two"), span(2, "child", "root"), span(3, "root", "s0", { "url.path": "/one" })];
+  assert.deepEqual(shape(traceAt(events, 0)), [[0, [[3, [2]]]], 1]);
+});
+
+test("a span whose parent never arrived, or that is its own, still shows", () => {
+  assert.deepEqual(shape(traceAt([sent(0, "http://a.test/"), span(1, "x", "gone"), span(2, "y")], 0)), [0, 1, 2]);
+  assert.deepEqual(shape(traceAt([span(0, "a", "b"), span(1, "b", "a"), span(2, "c", "c")], 0)), [0, 1, 2]);
+  assert.equal(traceAt([{ ...sent(0, "/"), origin: { process: "browser" } }], 0), undefined);
 });
