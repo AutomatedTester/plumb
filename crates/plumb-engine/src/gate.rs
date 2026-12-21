@@ -20,6 +20,7 @@ use plumb_protocol::{
 };
 use plumb_world::{
     gate::{fits, Mode},
+    host::HostPattern,
     network::{Holder, Interceptor, Options, Verdict, Verdicts},
     tape,
 };
@@ -43,6 +44,8 @@ pub(crate) struct SessionGate {
     polls: Vec<RequestMatch>,
     /// The session's test, when it named one.
     test: Option<String>,
+    /// The world's pass-through hosts.
+    pass_through: Vec<HostPattern>,
 }
 
 /// What a session's gate left when it stopped.
@@ -94,6 +97,12 @@ impl SessionGate {
             recorded_at: started_at.to_owned(),
             polls: world.polls.clone().unwrap_or_default(),
             test: test.map(str::to_owned),
+            pass_through: world
+                .pass_through
+                .iter()
+                .flatten()
+                .filter_map(|h| HostPattern::parse(h).ok())
+                .collect(),
         })
     }
 
@@ -102,7 +111,8 @@ impl SessionGate {
         Annotator {
             verdicts: self.interceptor.verdicts(),
             polls: self.polls.clone(),
-            passed_through: Default::default(),
+            pass_through: self.pass_through.clone(),
+            to_pass_through: Default::default(),
         }
     }
 
@@ -206,16 +216,27 @@ fn tape_file(root: &Path, world: &World, test: &str, mode: Mode) -> ToolResult<O
 pub(crate) struct Annotator {
     verdicts: Verdicts,
     polls: Vec<RequestMatch>,
-    /// Whether a pass-through host has answered any request yet.
-    passed_through: std::sync::atomic::AtomicBool,
+    /// The world's pass-through hosts.
+    pass_through: Vec<HostPattern>,
+    /// The requests seen to a pass-through host, by request id and
+    /// redirect count: what a fixture did not answer reached the real
+    /// network.
+    to_pass_through: std::sync::Mutex<Vec<(String, u64)>>,
 }
 
 impl Annotator {
-    /// Whether a pass-through host has answered any of the session's
-    /// requests: its run used the real network, so no tape replays it.
+    /// Whether any of the session's requests went to a pass-through host
+    /// so far: its run used the real network, so no tape replays it. A
+    /// request the gate has not decided yet counts.
     pub(crate) fn passed_through(&self) -> bool {
-        self.passed_through
-            .load(std::sync::atomic::Ordering::SeqCst)
+        let seen = self.to_pass_through.lock().expect("pass-through lock");
+        seen.iter().any(|(request, redirects)| {
+            match self.verdicts.of(request, *redirects).map(|h| h.verdict) {
+                None => true,
+                Some(Verdict::Answered(Some(AnsweredBy::PassThrough { .. }))) => true,
+                Some(_) => false,
+            }
+        })
     }
 
     /// Adds the gate's decision to a network event's body. Every step of
@@ -237,15 +258,20 @@ impl Annotator {
             return;
         };
         let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
+        if phase == NetworkPhase::Request {
+            let url = body["url"].as_str().unwrap_or_default();
+            if self.pass_through.iter().any(|h| h.matches(url)) {
+                self.to_pass_through
+                    .lock()
+                    .expect("pass-through lock")
+                    .push((request.clone(), redirect_count));
+            }
+        }
         let Some(handled) = self.verdicts.of(&request, redirect_count) else {
             return;
         };
         match (phase, &handled.verdict) {
             (NetworkPhase::Response, Verdict::Answered(Some(by))) => {
-                if matches!(by, AnsweredBy::PassThrough { .. }) {
-                    self.passed_through
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                }
                 if let Ok(by) = serde_json::to_value(by) {
                     body["answered_by"] = by;
                 }

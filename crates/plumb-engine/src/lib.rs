@@ -538,14 +538,19 @@ impl Engine for Wired {
             )
             .with_next(vec![NextCall {
                 method: Method::SessionNew,
-                params: Some(json!({
-                    "test": session.test,
-                    "capabilities": session
-                        .capabilities
-                        .iter()
-                        .filter(|c| **c != Capability::PassThrough)
-                        .collect::<Vec<_>>(),
-                })),
+                params: Some({
+                    let mut params = json!({
+                        "capabilities": session
+                            .capabilities
+                            .iter()
+                            .filter(|c| **c != Capability::PassThrough)
+                            .collect::<Vec<_>>(),
+                    });
+                    if let Some(test) = &session.test {
+                        params["test"] = json!(test);
+                    }
+                    params
+                }),
                 why: Some("a session whose requests are all fixtures or tape".into()),
             }]));
         }

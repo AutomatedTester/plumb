@@ -342,7 +342,9 @@ impl Browsers {
                 why,
             ));
         }
-        if self.tapes == plumb_world::gate::Mode::Record && !granted(Capability::Record) {
+        // Without a world nothing is gated, so nothing is recorded.
+        let recording = self.tapes == plumb_world::gate::Mode::Record && world.is_some();
+        if recording && !granted(Capability::Record) {
             return Err(capability_denied(
                 &[Capability::Record],
                 &session.capabilities,
@@ -406,9 +408,10 @@ impl Browsers {
                         "level": "info",
                         "source": "plumb",
                         "text": format!(
-                            "pass-through hosts {} are closed: the session was not granted \
-                             the pass_through capability",
-                            closed.join(", ")
+                            "pass-through hosts {} are closed, so their requests are {}: the \
+                             session was not granted the pass_through capability",
+                            closed.join(", "),
+                            if recording { "recorded to the tape" } else { "refused by name" },
                         ),
                     }),
                 )?;
