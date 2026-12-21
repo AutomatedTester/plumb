@@ -264,6 +264,27 @@ impl Store {
         Ok(replay.tree)
     }
 
+    /// [`Store::tree_at`] for several events, given in order, reading the
+    /// run once.
+    pub fn trees_at(&self, run: &str, seqs: &[u64]) -> ToolResult<Vec<Option<Tree>>> {
+        let events = self.read_log(run)?;
+        let mut replay = Replay::default();
+        let mut fed = 0;
+        let mut out = Vec::with_capacity(seqs.len());
+        for &seq in seqs {
+            let until = upto(&events, run, seq)?;
+            let more = until.get(fed..).ok_or_else(|| {
+                ToolError::Internal(format!("trees are read forwards: {seqs:?} is not in order"))
+            })?;
+            for e in more {
+                replay.feed(e, &|h| self.blobs.get(h))?;
+            }
+            fed = until.len();
+            out.push(replay.tree.clone());
+        }
+        Ok(out)
+    }
+
     /// What changed in the tree from event `from_seq` to event `to_seq`.
     pub fn tree_changes(&self, run: &str, from_seq: u64, to_seq: u64) -> ToolResult<TreeChanges> {
         if from_seq > to_seq {

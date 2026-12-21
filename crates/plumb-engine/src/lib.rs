@@ -10,13 +10,16 @@
 //! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
 //! browser state, and `component.mount`, which mounts a component from
-//! `plumb.toml`'s `[components]` alone in its harness page.
+//! `plumb.toml`'s `[components]` alone in its harness page, and
+//! `graph.gaps`, what a change leaves untested.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
 mod components;
+mod gaps;
 mod gate;
+mod git;
 mod promote;
 mod snapshots;
 pub mod view;
@@ -39,9 +42,9 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
         ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
-        DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
-        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        DivergeResult, Error, ErrorKind, GraphGapsParams, GraphGapsResult, ItemOutcome, Method,
+        NextCall, Node, Outcome, RunItem, SessionPromoteParams, SessionSnapshot, SnapshotInfo,
+        SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -629,6 +632,15 @@ impl Engine for Wired {
             }]));
         }
         promote::target(&self.root, session, params)
+    }
+
+    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
+        tokio::task::spawn_blocking(move || gaps::gaps(&driver, &store, &root, &params))
+            .await
+            .unwrap_or_else(
+                |e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()),
+            )
     }
 
     async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
