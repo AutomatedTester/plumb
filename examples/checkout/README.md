@@ -117,20 +117,20 @@ POST /quote     {lines: [{sku, quantity}], code?}
 
 It reads `PORT` (`0` picks a free one) and `DATABASE_URL`, as Plumb sets
 them (`spec/services.md`), and prints `pricing listening on <url>` once it
-accepts connections. In `plumb.toml` it is declared with the environment's
-interpreter, which holds its dependencies, and with Python's bytecode kept
-out of the source tree (the build graph hashes every file under the
-package except `dist/`):
+accepts connections. It is a Python project of its own,
+`pricing/pyproject.toml`, which Plumb builds and tests as one
+(`py:checkout-pricing`): its environment is `pricing/.venv`, holding its
+dependencies and the test extra's, and its unit tests run with pytest. In
+`plumb.toml` it is declared with that environment's interpreter:
 
 ```toml
 [services.pricing]
-start = ["../dist/pricing-venv/bin/python", "-m", "pricing"]
+start = [".venv/bin/python", "-m", "pricing"]
 dir = "examples/checkout/pricing"
 runtime = "python"
 port = 4002
 database = "pricing"
 ready = "/healthz"
-env = { PYTHONPYCACHEPREFIX = "../dist/pycache" }
 
 [databases.pricing]
 engine = "postgres"
@@ -143,14 +143,19 @@ Each service has its own database, so migrations live under
 ## Building and testing
 
 ```sh
-npm run build -w @plumb/checkout   # dist/pricing-venv for the pricing service, dist/web for the web client
-npm test -w @plumb/checkout        # the lint, the Python unit tests (pytest), both services against a real Postgres, then the suite
+plumb build py:checkout-pricing npm:@plumb/checkout   # pricing/.venv for the pricing service, dist/web for the web client
+plumb test --filter checkout-pricing                  # the pricing service's unit tests, with pytest
+npm test -w @plumb/checkout                           # the lint, both services against a real Postgres, then the suite
 ```
 
-The build needs `python3` (or `PLUMB_PYTHON`). Only the dependencies in
-`pricing/pyproject.toml` are installed; the service runs from its source
-directory. The environment and Python's bytecode cache live in `dist/`, so
-running the service never changes what the build graph hashes.
+The pricing service is its own target, `py:checkout-pricing`, which
+`npm:@plumb/checkout` depends on; `plumb build` with no targets and
+`plumb ci` build both. Plumb's Python adapter makes `pricing/.venv` with
+`python3` (or `PLUMB_PYTHON`; the service needs 3.11 or later) and, since
+the project has no build system, installs only what
+`pricing/pyproject.toml` lists: the service runs from its source
+directory. Without that environment the checkout's own tests stop at once
+and say to run `plumb build py:checkout-pricing`.
 
 The tests against Postgres start a throwaway server of their own (see
 `scripts/postgres.ts`): Postgres from `PLUMB_POSTGRES_BIN`, `pg_config` or
