@@ -1,0 +1,299 @@
+//! The gated network through the wired engine: `plumb.toml`'s `[world]`
+//! decides what answers each request of a session's test, a refused
+//! request fails the test by name, and record mode writes the test's tape.
+//! Real Chrome, over WebDriver BiDi only, through Plumb's own driver.
+//!
+//! These need chromedriver and a Chrome of the same major version
+//! (`PLUMB_CHROMEDRIVER`, `PLUMB_CHROME`, `PLUMB_CHROME_ARGS`). Without them
+//! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as in CI.
+
+use std::{path::Path, time::Duration};
+
+use plumb_browser::chromium::LaunchOptions;
+use plumb_build::driver::Driver;
+use plumb_daemon::{Daemon, Dispatch};
+use plumb_engine::Wired;
+use plumb_protocol::{protocol::Method, timeline::RunOutcome, world::Tape};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+/// The app's page: it fetches `path` and shows what came back, or that
+/// the fetch failed.
+fn page(path: &str) -> String {
+    format!(
+        r#"<p id="out">waiting</p><script>
+fetch({path:?}).then(r => r.json()).then(
+  j => {{ document.getElementById('out').textContent = 'Got ' + j.value; }},
+  () => {{ document.getElementById('out').textContent = 'Failed'; }});
+</script>"#
+    )
+}
+
+/// A workspace with one npm package, `@x/app` in `app/`, and `world` as
+/// its `[world]` table.
+fn repo(world: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["app"]}"#,
+    );
+    write("app/package.json", r#"{"name":"@x/app"}"#);
+    write(
+        "plumb.toml",
+        &format!("[world]\nclock = {{ mode = \"real\" }}\n{world}"),
+    );
+    dir
+}
+
+/// A `[world]` fixture that serves `html` at `url`.
+fn page_fixture(name: &str, url: &str, html: &str) -> String {
+    format!(
+        "[world.fixtures.{name}]\nmatch = {{ url = {url:?} }}\n\
+         response = {{ headers = {{ content-type = \"text/html\" }}, body = {html:?} }}\n"
+    )
+}
+
+fn browser() -> Option<LaunchOptions> {
+    let options = LaunchOptions::from_env();
+    if options.is_none() {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
+    }
+    options
+}
+
+struct Client {
+    daemon: Daemon,
+    timelines: std::path::PathBuf,
+}
+
+impl Client {
+    fn new(repo: &Path, options: LaunchOptions, record: bool) -> Client {
+        let timelines = repo.join("timelines");
+        let mut engine = Wired::new(Driver::new(repo), &timelines)
+            .unwrap()
+            .with_browser(Some(options));
+        if record {
+            engine = engine.recording_tapes();
+        }
+        Client {
+            daemon: Daemon::new(engine),
+            timelines,
+        }
+    }
+
+    async fn ok(&self, method: Method, params: Value) -> Value {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.daemon.call(method, params.clone()),
+        )
+        .await
+        .expect("timed out")
+        .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
+    }
+
+    /// Starts a session for `test` and opens `url` in it. Returns the
+    /// session and its run.
+    async fn open(&self, test: &str, url: &str) -> (String, String) {
+        let new = self.ok(Method::SessionNew, json!({"test": test})).await;
+        let s = new["session"].as_str().unwrap().to_owned();
+        let run = new["run"].as_str().unwrap().to_owned();
+        self.ok(Method::AppOpen, json!({"session": s, "url": url}))
+            .await;
+        (s, run)
+    }
+
+    /// Asserts the page says `text`, and returns the result.
+    async fn says(&self, session: &str, text: &str) -> Value {
+        self.ok(
+            Method::AssertState,
+            json!({"session": session, "locator": {"role": "text", "name": text}, "expect": {"visible": true}}),
+        )
+        .await
+    }
+
+    async fn network(&self, run: &str) -> Vec<Value> {
+        self.ok(
+            Method::TimelineQuery,
+            json!({"run": run, "streams": ["network"]}),
+        )
+        .await["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["body"].clone())
+            .collect()
+    }
+
+    fn outcome(&self, run: &str) -> RunOutcome {
+        plumb_timeline::Store::open(&self.timelines)
+            .unwrap()
+            .run_info(run)
+            .unwrap()
+            .outcome
+    }
+}
+
+/// The network events for `url` in the `phase` given.
+fn steps<'a>(events: &'a [Value], phase: &str, url: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| e["phase"] == phase && e["url"] == url)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_tests_tape_and_the_worlds_fixtures_answer_its_requests() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("/api/data"),
+    ));
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    std::fs::write(
+        dir.path().join("app/tapes/shows-data.json"),
+        serde_json::to_string(&json!({
+            "version": 1,
+            "test": "@x/app::shows data",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "entries": [{
+                "request": {"method": "GET", "url": "http://app.test/api/data"},
+                "response": {"status": 200, "headers": {"content-type": "application/json"},
+                             "body": "{\"value\":42}"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::shows data", "http://app.test/").await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = c.network(&run).await;
+    let page = steps(&events, "response", "http://app.test/");
+    assert_eq!(
+        page.first().map(|e| &e["answered_by"]),
+        Some(&json!({"kind": "fixture", "name": "page"})),
+        "{events:#?}"
+    );
+    let data = steps(&events, "response", "http://app.test/api/data");
+    assert_eq!(
+        data.first().map(|e| &e["answered_by"]),
+        Some(&json!({"kind": "tape", "tape": "app/tapes/shows-data.json", "entry": 0})),
+        "{events:#?}"
+    );
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn an_undeclared_request_fails_the_test_by_name() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("/api/missing"),
+    ));
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::asks for more", "http://app.test/").await;
+    // The page hears its fetch fail, and no wait hangs on it.
+    let failed = c.says(&s, "Failed").await;
+    // The check itself held, but the test fails, naming the request.
+    assert_eq!(failed["outcome"], "fail", "{failed}");
+    let detail = failed["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("GET http://app.test/api/missing"),
+        "{detail}"
+    );
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = c.network(&run).await;
+    let url = "http://app.test/api/missing";
+    assert_eq!(steps(&events, "refused", url).len(), 1, "{events:#?}");
+    assert!(steps(&events, "error", url).is_empty(), "{events:#?}");
+    assert_eq!(c.outcome(&run), RunOutcome::Fail);
+}
+
+/// Serves `html` at `/` and `{"value": 7}` at `/api/data` on a local port.
+async fn serve(html: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let html = html.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf[read..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read += n,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..read]);
+                let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+                let (kind, body) = if path == "/api/data" {
+                    ("application/json", r#"{"value":7}"#.to_owned())
+                } else {
+                    ("text/html", html)
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn record_mode_writes_the_tests_tape() {
+    let Some(options) = browser() else { return };
+    let origin = serve(page("/api/data")).await;
+    let dir = repo("");
+    let c = Client::new(dir.path(), options, true);
+    let (s, run) = c.open("@x/app::shows data", &format!("{origin}/")).await;
+    let seen = c.says(&s, "Got 7").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+
+    let path = dir.path().join("app/tapes/shows-data.json");
+    let tape: Tape = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(tape.test, "@x/app::shows data");
+    let urls: Vec<_> = tape
+        .entries
+        .iter()
+        .map(|e| (e.request.url.clone(), e.response.body.clone()))
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            (format!("{origin}/"), Some(page("/api/data"))),
+            (
+                format!("{origin}/api/data"),
+                Some(r#"{"value":7}"#.to_owned())
+            ),
+        ]
+    );
+}
