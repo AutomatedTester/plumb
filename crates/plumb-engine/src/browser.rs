@@ -303,6 +303,9 @@ pub(crate) struct Browsers {
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
+    /// The browser every session opens its tab in, launched by the first
+    /// session and kept warm for the next; launched again once it is gone.
+    warm: tokio::sync::Mutex<Option<Arc<Browser>>>,
     launches: Launches,
 }
 
@@ -333,8 +336,34 @@ impl Browsers {
             root,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
+            warm: tokio::sync::Mutex::new(None),
             launches: Launches::default(),
         }
+    }
+
+    /// A tab in a user context of its own, in the warm browser. A browser
+    /// whose connection has closed (it crashed, or was closed) is launched
+    /// again, and so is one that can no longer open a tab.
+    async fn tab(&self, options: &LaunchOptions) -> ToolResult<Tab> {
+        let mut warm = self.warm.lock().await;
+        if let Some(browser) = warm.as_ref() {
+            // A timeout polls its future first: a closed connection is
+            // seen at once, an open one costs no wait.
+            let gone = tokio::time::timeout(Duration::ZERO, browser.bidi().closed())
+                .await
+                .is_ok();
+            if !gone {
+                if let Ok(tab) = browser.isolated().await {
+                    return Ok(tab);
+                }
+            }
+            *warm = None;
+        }
+        let browser = Arc::new(Browser::launch(options).await?);
+        self.launches.add();
+        let tab = browser.isolated().await?;
+        *warm = Some(browser);
+        Ok(tab)
     }
 
     /// How many browsers these sessions have launched.
@@ -398,9 +427,8 @@ impl Browsers {
         let session_clock = world::clock(world.as_ref())?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
-        let browser = Arc::new(Browser::launch(options).await?);
-        self.launches.add();
-        let tab = Arc::new(browser.isolated().await?);
+        let tab = Arc::new(self.tab(options).await?);
+        let browser = tab.browser().clone();
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await?;
         }
@@ -427,21 +455,19 @@ impl Browsers {
             annotator: std::sync::OnceLock::new(),
             quiet: std::sync::atomic::AtomicBool::new(false),
         });
-        let recorder = Recorder::start(browser.bidi().events(), writer.clone());
+        // Only this tab's events: other sessions' tabs share the browser.
+        let recorder = Recorder::start_queue(
+            tab.events_where(|e| record::EVENTS.contains(&e.method.as_str())),
+            writer.clone(),
+        );
         let probes = async {
             record::subscribe(tab.bidi(), tab.context()).await?;
             // Before any page loads: every request of the test is gated.
             let gate = match &world {
                 Some(world) => {
-                    let gate = SessionGate::start(
-                        browser.clone(),
-                        world,
-                        &self.root,
-                        tape,
-                        self.tapes,
-                        &started_at,
-                    )
-                    .await?;
+                    let gate =
+                        SessionGate::start(&tab, world, &self.root, tape, self.tapes, &started_at)
+                            .await?;
                     let _ = writer.annotator.set(gate.annotator());
                     Some(gate)
                 }
@@ -547,17 +573,14 @@ impl Browsers {
         };
         let finished = live.writer.finish(outcome);
         // The tree source holds the tab too; once it is gone this is the
-        // last handle, so the tab's user context can be removed and the
-        // browser closed cleanly. Otherwise it is killed when the last
+        // last handle, so the tab's user context can be removed, with its
+        // cookies and storage, and the warm browser stays for the next
+        // session. Otherwise the user context is removed when the last
         // handle drops.
         if let Ok(Live { tab, tree, .. }) = Arc::try_unwrap(live) {
             drop(tree);
             if let Ok(tab) = Arc::try_unwrap(tab) {
-                let browser = tab.browser().clone();
                 let _ = tab.close().await;
-                if let Ok(browser) = Arc::try_unwrap(browser) {
-                    let _ = browser.close().await;
-                }
             }
         }
         finished?;

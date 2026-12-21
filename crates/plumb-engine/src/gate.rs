@@ -7,11 +7,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
-use plumb_browser::browser::Browser;
+use plumb_browser::browser::Tab;
 use plumb_build::npm::Npm;
 use plumb_protocol::{
     timeline::NetworkPhase,
@@ -55,12 +54,12 @@ pub(crate) struct Finished {
 }
 
 impl SessionGate {
-    /// Starts gating `browser` with `world`, the session's world after its
+    /// Starts gating `tab`, alone of its browser's tabs, with `world`, the session's world after its
     /// test's overrides. `test` is the session's test, which finds its
     /// tape; `started_at` is when the session started, for a recorded
     /// tape's `recorded_at`.
     pub(crate) async fn start(
-        browser: Arc<Browser>,
+        tab: &Tab,
         world: &World,
         root: &Path,
         test: Option<&str>,
@@ -76,15 +75,15 @@ impl SessionGate {
             _ => None,
         };
         let interceptor = Interceptor::start(
-            browser,
+            tab.browser().clone(),
             Options {
                 world: world.clone(),
                 mode,
                 tape: replayed,
                 tape_path: tape.as_ref().map(|t| t.name.clone()),
                 root: root.to_path_buf(),
-                contexts: None,
-                frames: None,
+                contexts: Some(vec![tab.context().to_owned()]),
+                frames: Some(tab.frames().clone()),
             },
         )
         .await?;
