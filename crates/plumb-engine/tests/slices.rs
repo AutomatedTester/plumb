@@ -2,7 +2,11 @@
 //! tests"): the daemon's methods over a slice of real services, in the
 //! world, with the Python probe in those that carry one.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU16, Ordering},
+    time::Duration,
+};
 
 use plumb_build::driver::Driver;
 use plumb_daemon::{Daemon, Dispatch};
@@ -18,7 +22,7 @@ use serde_json::{json, Value};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
-import asyncio, http.server, json, os, sys, threading, time, urllib.request
+import asyncio, http.server, json, os, signal, sys, threading, time, urllib.request
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -46,6 +50,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, b"\xff\x00\xfe", "application/octet-stream")
         if self.path == "/crash":
             os._exit(3)
+        if self.path == "/doom":
+            loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
+            return self.answer(200, {})
+        if self.path == "/remind":
+            loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
+            return self.answer(200, {})
+        if self.path == "/work":
+            os.system("sleep 0.6")
+            return self.answer(200, {"done": True})
+        if self.path == "/poll":
+            threading.Thread(target=self.pricing, args=["/slow"], daemon=True).start()
+            return self.answer(200, {})
         if self.path == "/ask":
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
@@ -58,12 +74,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.answer(502, {"error": type(e).__name__})
         self.answer(200, {"total": 40})
 
+def stopping(*args):
+    try:
+        urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + "/goodbye")
+    finally:
+        os._exit(0)
+
+if "SAYS_GOODBYE" in os.environ:
+    signal.signal(signal.SIGTERM, stopping)
+
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 "#;
 
+/// A port nothing listens on, from below the range the system hands out,
+/// so no other test's connection takes it before the service does.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = (std::process::id() % 1000) as u16 * 20;
+    loop {
+        let port = 10_000 + (base + NEXT.fetch_add(1, Ordering::Relaxed)) % 20_000;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// A repository with a shop and a pricing service, whose `[world]` table
@@ -93,6 +126,9 @@ services = ["shop", "pricing"]
 
 [slices.shop]
 services = ["shop"]
+
+[slices.pricing]
+services = ["pricing"]
 
 [world]
 {world}
@@ -341,7 +377,7 @@ async fn a_service_without_a_probe_runs_and_is_declared() {
 }
 
 #[tokio::test]
-async fn a_service_that_dies_fails_the_request_and_not_plumb() {
+async fn a_service_that_dies_fails_the_request_and_the_test_and_not_plumb() {
     let dir = repo(BOTH, "");
     let api = start(dir.path()).await.unwrap();
     let reply = api.send("pricing", "GET", "/crash").await;
@@ -353,7 +389,7 @@ async fn a_service_that_dies_fails_the_request_and_not_plumb() {
     assert_eq!(reply["failure"], "refused");
     let reply = api.send("shop", "POST", "/orders").await;
     assert_eq!(reply["status"], 502);
-    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
 }
 
 #[tokio::test]
@@ -450,4 +486,65 @@ async fn two_runs_on_the_same_inputs_record_the_same_timeline() {
     };
     let result = plumb_diverge::compare(side(0), side(1));
     assert!(result.first.is_none(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_how() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    assert_eq!(
+        api.send("pricing", "GET", "/doom").await["outcome"],
+        "answered"
+    );
+    let params = json!({"ms": 5000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+    let said = api.events(Stream::Log).pop().unwrap();
+    assert_eq!(said.origin.unwrap().process, "service:pricing");
+    let text = said.body["text"].as_str().unwrap();
+    assert!(text.contains("exited") && text.contains('3'), "{text}");
+}
+
+#[tokio::test]
+async fn a_request_doing_real_work_is_waited_for_whatever_timers_are_set() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    // A timer of nobody's, as a service's own interval is.
+    api.send("pricing", "GET", "/remind").await;
+    let reply = api.send("pricing", "GET", "/work").await;
+    assert_eq!(reply["body"], json!({"done": true}), "{reply:#}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_declared_poll_waiting_on_the_clock_is_not_waited_for() {
+    let world = format!("{BOTH}\npolls = [{{ method = \"GET\", url = \"http://pricing/slow\" }}]");
+    let dir = repo(&world, "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/poll").await;
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["body"], json!({"total": 40}), "{reply:#}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn what_a_service_does_as_it_is_stopped_is_no_part_of_the_run() {
+    let dir = repo("slice = \"pricing\"", "env = { SAYS_GOODBYE = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    api.send("pricing", "GET", "/healthz").await;
+    // The shop is outside the slice and nothing answers for it.
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    let calls = api.events(Stream::Network);
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+}
+
+#[tokio::test]
+async fn on_real_time_the_clock_reads_what_events_are_stamped_with() {
+    let dir = repo(&format!("{BOTH}\nclock = {{ mode = \"real\" }}"), "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let last = api.events(Stream::Network).pop().unwrap().t;
+    let now = api.call(Method::ClockNow, json!({})).await.unwrap();
+    assert!(now["t"].as_u64().unwrap() >= last, "{now} after {last}");
+    api.end().await;
 }
