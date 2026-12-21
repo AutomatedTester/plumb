@@ -13,8 +13,9 @@
 //!   tests find it, so two of one name on different screens count as one. A
 //!   transition is recorded only when a test drives it, so an undriven one
 //!   shows as the element nothing acts on.
-//! - `blocked` is empty: `test.run` runs every test it selects, whatever
-//!   failed before it.
+//! - `blocked` has one finding for each failure that kept tests from
+//!   running: `test.run` of the affected tests does not run those that
+//!   drive an app over code whose own tests just failed.
 //! - `unverified` is not worked out yet: asked for by name it is
 //!   `not_implemented`, and otherwise the reply leaves the list out, which
 //!   is not the same as finding nothing.
@@ -82,7 +83,7 @@ pub(crate) fn gaps(
         unexercised: asked(GapList::Unexercised)
             .then(|| unexercised.into_iter().map(|(_, f)| f).collect()),
         unverified: None,
-        blocked: asked(GapList::Blocked).then(Vec::new),
+        blocked: asked(GapList::Blocked).then(|| blocked(&reached, &base)),
         base,
         // The daemon measures and cuts the reply.
         bytes: 0,
@@ -141,6 +142,44 @@ fn id(base: &str, about: &[&str]) -> String {
     format!("g:{}", &hex[..16])
 }
 
+/// One finding for each failure that kept some of `reached` from running,
+/// about the node that failed, with every test it kept.
+fn blocked(reached: &[Reached], base: &str) -> Vec<GapFinding> {
+    let mut by_cause: BTreeMap<(&str, &str), Vec<&Reached>> = BTreeMap::new();
+    for node in reached {
+        if let Some(b) = &node.blocked {
+            by_cause.entry((&b.by, &b.test)).or_default().push(node);
+        }
+    }
+    let finding = |((by, test), kept): ((&str, &str), Vec<&Reached>)| {
+        let tests: Vec<String> = kept
+            .iter()
+            .filter_map(|n| n.tests.as_ref())
+            .flatten()
+            .cloned()
+            .collect();
+        let nodes: Vec<&str> = kept.iter().map(|n| n.node.as_str()).collect();
+        let what = match tests.len() {
+            0 => format!("the tests of {}", nodes.join(" and ")),
+            n => format!("{} of {}", count(n, "test"), nodes.join(" and ")),
+        };
+        GapFinding {
+            id: id(base, &["blocked", by]),
+            target: by.to_owned(),
+            line: format!("{test} failed, so {what} did not run"),
+            tests: (!tests.is_empty()).then_some(tests),
+            next: vec![NextCall {
+                method: Method::TestRun,
+                params: Some(json!({"selection": "affected"})),
+                why: Some(format!(
+                    "once {by} is fixed, run it and what it kept from running"
+                )),
+            }],
+        }
+    };
+    by_cause.into_iter().map(finding).collect()
+}
+
 /// `test.run` of `node`'s tests that have not passed as things are.
 fn run_node(node: &Reached, why: &str) -> NextCall {
     NextCall {
@@ -164,6 +203,10 @@ fn to_run(node: &Reached, base: &str) -> GapFinding {
             said
         }
     };
+    let kept = match &node.blocked {
+        Some(b) => format!("; not run, as {} failed", b.by),
+        None => String::new(),
+    };
     let changed = match node.changes.as_slice() {
         [one] => format!("{one} changed"),
         [first, rest @ ..] => format!("{first} and {} more changed", rest.len()),
@@ -172,7 +215,7 @@ fn to_run(node: &Reached, base: &str) -> GapFinding {
     GapFinding {
         id: id(base, &["run", &node.node]),
         target: node.node.clone(),
-        line: format!("{}: {tests}; {changed}", node.node),
+        line: format!("{}: {tests}; {changed}{kept}", node.node),
         tests: node.tests.clone().filter(|t| !t.is_empty()),
         next: vec![run_node(node, "run them, skipping what already passed")],
     }
