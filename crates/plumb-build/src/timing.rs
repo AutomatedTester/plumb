@@ -32,9 +32,39 @@ pub(crate) fn line<'a>(
     line
 }
 
+/// Writes `out` to a new file in `dir`, named after the command.
+pub(crate) fn keep<'a>(
+    _dir: &std::path::Path,
+    _tool: &str,
+    _args: impl IntoIterator<Item = &'a OsStr>,
+    _out: &Output,
+) -> io::Result<std::path::PathBuf> {
+    Err(io::Error::other("not kept"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_log_holds_the_command_and_both_streams_under_a_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Output {
+            status: Command::new("true").status().unwrap(),
+            stdout: b"ok 1 - a test\n".to_vec(),
+            stderr: b"plumb daemon listening\n".to_vec(),
+        };
+        let args = ["test", "--workspace=@plumb/e2e"].map(OsStr::new);
+        let first = keep(dir.path(), "npm", args, &out).unwrap();
+        let second = keep(dir.path(), "npm", args, &out).unwrap();
+        assert_ne!(first, second, "a rerun keeps its own log");
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("npm-test---workspace--plumb-e2e.log"), "{name}");
+        let text = std::fs::read_to_string(&first).unwrap();
+        assert!(text.starts_with("$ npm test --workspace=@plumb/e2e\n"), "{text}");
+        assert!(text.contains("ok 1 - a test"), "{text}");
+        assert!(text.contains("plumb daemon listening"), "{text}");
+    }
 
     #[test]
     fn a_line_names_the_command_and_its_time_in_seconds() {
