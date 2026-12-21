@@ -84,10 +84,12 @@ ones, since the view runs at another origin. The simulated daemon reads the
 same tables from `plumb.toml` and keeps each session's storage itself.
 
 Suite files take `test` from `src/harness.ts`, not `node:test`. A tool error
-(`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented` or
-`not_idle`) is neither a pass nor a fail, so the harness reports it as a TODO
-naming the tool error. Locator errors (`not_found`, `ambiguous`) are the live
-view's, and fail the test.
+(`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented`,
+`not_idle` or `capability_denied`) is neither a pass nor a fail, so the harness
+reports it as a TODO naming the tool error. A `capability_denied` error means
+the session was set up without what the test needs, not that the app failed.
+Locator errors (`not_found`, `ambiguous`) are the live view's, and fail the
+test.
 
 The no-sleep lint covers the suite, the setup functions in `snapshots/` and
 the helpers every suite file imports (`src/liveview.ts`, `src/harness.ts`).
