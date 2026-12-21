@@ -144,7 +144,7 @@ Each service has its own database, so migrations live under
 
 ```sh
 npm run build -w @plumb/checkout   # dist/pricing-venv for the pricing service, dist/web for the web client
-npm test -w @plumb/checkout        # the lint, the Python unit tests, both services against a real Postgres, then the suite
+npm test -w @plumb/checkout        # the lint, the Python unit tests (pytest), both services against a real Postgres, then the suite
 ```
 
 The build needs `python3` (or `PLUMB_PYTHON`). Only the dependencies in
