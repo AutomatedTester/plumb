@@ -176,6 +176,9 @@ struct State {
     /// The app's origin, from the session's first `app.open`: tapes write
     /// it as `{app}`.
     app_origin: Option<String>,
+    /// The `traceparent` of the action under way, for the requests that go
+    /// to the network.
+    traceparent: Option<String>,
     /// Fixtures added while gating, for the task to hand its gate before
     /// it decides the next request.
     added: Vec<(String, Fixture)>,
@@ -211,6 +214,21 @@ struct State {
 /// browser's network events: see [`Interceptor::verdicts`].
 #[derive(Clone)]
 pub struct Verdicts(Arc<Mutex<State>>);
+
+/// Says which trace the browser's requests belong to: see
+/// [`Interceptor::tracer`].
+#[derive(Clone)]
+pub struct Tracer(Arc<Mutex<State>>);
+
+impl Tracer {
+    /// Sends `traceparent` (a W3C Trace Context header's value) with each
+    /// request the gate lets through to the network from now on, or none.
+    /// A request answered from a fixture or a tape goes nowhere, and a tape
+    /// never records the header.
+    pub fn set(&self, traceparent: Option<String>) {
+        lock(&self.0).traceparent = traceparent;
+    }
+}
 
 impl Verdicts {
     /// The gate's decision for a request, by its id and redirect count.
@@ -445,6 +463,12 @@ impl Interceptor {
     /// Resumes releasing held responses: see [`Holder::resume_responses`].
     pub fn resume_responses(&self) {
         self.holder().resume_responses();
+    }
+
+    /// A handle that sets the trace of the browser's requests, as each
+    /// action starts and ends.
+    pub fn tracer(&self) -> Tracer {
+        Tracer(self.state.clone())
     }
 
     /// A handle that holds and resumes this gate's responses, usable
@@ -750,6 +774,25 @@ impl Fixtures {
         };
         Ok(provide(request, r.status.unwrap_or(200), &headers, body))
     }
+}
+
+/// The parameters that let `request` go on to the network, in the trace
+/// `traceparent` names. Headers given to `network.continueRequest` replace
+/// all of the request's, so its own go along.
+fn continue_with(request: &str, headers: &Value, traceparent: Option<&str>) -> Value {
+    let (Some(traceparent), Some(headers)) = (traceparent, headers.as_array()) else {
+        return json!({"request": request});
+    };
+    let own = headers.iter().filter(|h| {
+        let name = h["name"].as_str().unwrap_or_default();
+        !name.eq_ignore_ascii_case("traceparent")
+    });
+    let mut headers: Vec<Value> = own.cloned().collect();
+    headers.push(json!({
+        "name": "traceparent",
+        "value": {"type": "string", "value": traceparent},
+    }));
+    json!({"request": request, "headers": headers})
 }
 
 /// Whether a `network.beforeRequestSent` is the browser's own favicon
@@ -1187,10 +1230,12 @@ impl Task {
         let url = request["url"].as_str().unwrap_or_default().to_owned();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let periodic = self.gate.is_poll(&method, &url);
-        let (app, added) = {
+        let (app, added, traceparent) = {
             let mut state = lock(&self.state);
-            (state.app_origin.clone(), std::mem::take(&mut state.added))
+            let added = std::mem::take(&mut state.added);
+            (state.app_origin.clone(), added, state.traceparent.clone())
         };
+        let onwards = || continue_with(&id, &request["headers"], traceparent.as_deref());
         if let (Some(app), None) = (&app, self.gate.app_origin()) {
             self.gate.set_app_origin(app);
         }
@@ -1234,12 +1279,12 @@ impl Task {
             Ok(Decision::PassThrough { host }) => (
                 Verdict::Answered(Some(AnsweredBy::PassThrough { host })),
                 "network.continueRequest",
-                json!({"request": id}),
+                onwards(),
             ),
             Ok(Decision::Open) => (
                 Verdict::Answered(None),
                 "network.continueRequest",
-                json!({"request": id}),
+                onwards(),
             ),
             Ok(Decision::Record) => {
                 let mut state = lock(&self.state);
@@ -1262,7 +1307,7 @@ impl Task {
                 (
                     Verdict::Answered(None),
                     "network.continueRequest",
-                    json!({"request": id}),
+                    onwards(),
                 )
             }
             Ok(Decision::Refused) => (
