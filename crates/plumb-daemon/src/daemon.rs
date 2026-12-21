@@ -12,14 +12,15 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_protocol::protocol::{
-    DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult,
-    SessionNewParams, SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams,
+    Capability, DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem,
+    RunResult, SessionForkParams, SessionNewParams, SessionNewResult, SessionRef,
+    TimelineQueryParams, TreeGetParams,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    bound,
+    bound, capability_denied,
     engine::{Engine, EngineResult, Session},
     Dispatch,
 };
@@ -46,6 +47,23 @@ pub struct Daemon {
     /// one timeline store, as the e2e suite's do).
     epoch: String,
     counter: AtomicU64,
+    /// The most any session may be granted (`plumb up --capabilities`).
+    ceiling: Vec<Capability>,
+    /// What the session that made each run was granted, kept after the
+    /// session ends so its run can still be forked.
+    runs: Mutex<HashMap<String, Vec<Capability>>>,
+}
+
+/// `wanted` (all when absent) under `ceiling`, in [`Capability::ALL`]'s order.
+fn grant(wanted: Option<&[Capability]>, ceiling: &[Capability]) -> Vec<Capability> {
+    Capability::ALL
+        .into_iter()
+        .filter(|c| ceiling.contains(c))
+        .filter(|c| match wanted {
+            Some(w) => w.contains(c),
+            None => true,
+        })
+        .collect()
 }
 
 impl Daemon {
@@ -58,7 +76,15 @@ impl Daemon {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             epoch: format!("{millis:x}p{:x}", std::process::id()),
             counter: AtomicU64::new(0),
+            ceiling: Capability::ALL.to_vec(),
+            runs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Grants no session more than `ceiling`, whatever it asks for.
+    pub fn with_ceiling(mut self, ceiling: Vec<Capability>) -> Self {
+        self.ceiling = ceiling;
+        self
     }
 
     fn next_id(&self, kind: &str) -> String {
@@ -79,16 +105,22 @@ impl Daemon {
     /// disconnects halfway cannot leave the engine holding a session the
     /// daemon has forgotten.
     async fn session_new(&self, params: SessionNewParams) -> EngineResult<Value> {
+        let capabilities = grant(params.capabilities.as_deref(), &self.ceiling);
         let session = Session {
             id: self.next_id("s"),
             run: self.next_id("r"),
             test: params.test,
+            capabilities: capabilities.clone(),
         };
+        self.runs
+            .lock()
+            .expect("run map lock")
+            .insert(session.run.clone(), capabilities.clone());
         let mut result = SessionNewResult {
             session: session.id.clone(),
             run: Some(session.run.clone()),
             snapshot: None,
-            capabilities: None,
+            capabilities: Some(capabilities),
             platform: None,
         };
         let engine = self.engine.clone();
@@ -157,6 +189,50 @@ impl Daemon {
         ))
     }
 
+    /// A fork may do no more than the session that made its run, which
+    /// must have been granted `fork`. A run this daemon did not start (a
+    /// test run, or an earlier daemon's) is held to the ceiling.
+    async fn session_fork(&self, mut params: SessionForkParams) -> EngineResult<Value> {
+        let parent = self
+            .runs
+            .lock()
+            .expect("run map lock")
+            .get(&params.run)
+            .cloned()
+            .unwrap_or_else(|| self.ceiling.clone());
+        if !parent.contains(&Capability::Fork) {
+            return Err(capability_denied(
+                &[Capability::Fork],
+                &parent,
+                &format!("session.fork branches from run {:?}", params.run),
+            ));
+        }
+        let wanted = params.capabilities.as_deref().unwrap_or(&parent);
+        let beyond: Vec<Capability> = Capability::ALL
+            .into_iter()
+            .filter(|c| wanted.contains(c) && !parent.contains(c))
+            .collect();
+        if !beyond.is_empty() {
+            return Err(capability_denied(
+                &beyond,
+                &parent,
+                &format!(
+                    "a fork of run {:?} is granted no more than the session that made it",
+                    params.run
+                ),
+            ));
+        }
+        let granted = grant(Some(wanted), &parent);
+        params.capabilities = Some(granted.clone());
+        let mut result = self.engine.session_fork(params).await?;
+        result.capabilities = granted.clone();
+        self.runs
+            .lock()
+            .expect("run map lock")
+            .insert(result.run.clone(), granted);
+        to_value(result)
+    }
+
     async fn timeline_query(&self, params: TimelineQueryParams) -> EngineResult<Value> {
         let all = self.engine.events(&params).await?;
         to_value(bound::events(all, params.max_bytes))
@@ -199,6 +275,13 @@ impl Daemon {
                 to_value(engine.snapshot_restore(session, decode(params)?).await?)
             }
             Method::SessionPromote => {
+                if !session.capabilities.contains(&Capability::Promote) {
+                    return Err(capability_denied(
+                        &[Capability::Promote],
+                        &session.capabilities,
+                        "session.promote writes test code",
+                    ));
+                }
                 to_value(engine.session_promote(session, decode(params)?).await?)
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
@@ -241,7 +324,7 @@ impl Dispatch for Daemon {
             }
             Method::ContractCheck => to_value(self.engine.contract_check(decode(params)?).await?),
             Method::HandleRead => to_value(self.engine.handle_read(decode(params)?).await?),
-            Method::SessionFork => to_value(self.engine.session_fork(decode(params)?).await?),
+            Method::SessionFork => self.session_fork(decode(params)?).await,
             Method::GraphGaps => to_value(self.engine.graph_gaps(decode(params)?).await?),
         }
     }
