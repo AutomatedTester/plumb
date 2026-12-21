@@ -338,6 +338,32 @@ impl Wired {
         }
     }
 
+    /// Remounts each component a build rebuilt in the sessions whose page
+    /// holds it from an older build, with the props it was mounted with,
+    /// so a save under `plumb watch` shows there at once. Best effort: a
+    /// remount that fails is its session's, and says so in its run.
+    async fn remount_built(&self, items: &[RunItem]) {
+        let rebuilt = items.iter().filter_map(|i| {
+            let name = i.name.strip_prefix(plumb_build::components::PREFIX)?;
+            (i.outcome == ItemOutcome::Pass).then(|| name.to_owned())
+        });
+        for name in rebuilt {
+            let built = match components::built(
+                self.pages.clone(),
+                self.driver.clone(),
+                name.clone(),
+            )
+            .await
+            {
+                Ok(built) => built,
+                Err(_) => continue,
+            };
+            for (session, props) in self.browsers.stale_mounts(&name, &built.hash).await {
+                let _ = self.browsers.remount(&session, props, &built).await;
+            }
+        }
+    }
+
     /// Refuses a build of targets the repository does not have, naming the
     /// ones it does: that is the caller's mistake, not the tool's.
     async fn check_targets(&self, params: &BuildRunParams) -> EngineResult<()> {
@@ -533,7 +559,9 @@ impl Engine for Wired {
 
     async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {
         self.check_targets(&params).await?;
-        self.recorded(run, false, move |d| d.build(&params)).await
+        let items = self.recorded(run, false, move |d| d.build(&params)).await?;
+        self.remount_built(&items).await;
+        Ok(items)
     }
 
     async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {

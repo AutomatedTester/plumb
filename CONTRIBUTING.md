@@ -96,6 +96,11 @@ itself, copy the binary again and restart the daemon, then watch: when its
 daemon goes away, watch stops with exit code 3. Without `--daemon`, `plumb watch` runs its own daemon
 for as long as it runs. Runs are kept under `target/plumb/timelines`.
 
+A component's tests (`[components]` in `plumb.toml`, see
+`spec/components.md`) rerun when the component, its harness or its tests
+change, and a component mounted in a session still open on the daemon is
+remounted there with its props as soon as its harness page rebuilds.
+
 A test that failed reruns on every change until it passes. A build that
 fails, or that Plumb could not run (a tool error), skips the tests until the
 next edit. Stop watch with Ctrl-C.

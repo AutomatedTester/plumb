@@ -175,9 +175,18 @@ struct Live {
     /// The URL the session last opened its app at, whose origin a
     /// component's harness page opens on.
     app_url: Mutex<Option<String>>,
-    /// The component mounted in the page now, and the hash of the harness
-    /// page it was mounted from; `None` once the page is anything else.
-    mounted: tokio::sync::Mutex<Option<(String, String)>>,
+    /// The component mounted in the page now; `None` once the page is
+    /// anything else.
+    mounted: tokio::sync::Mutex<Option<Mounted>>,
+}
+
+/// What a session's page shows when it holds a mounted component.
+#[derive(Clone, PartialEq)]
+struct Mounted {
+    component: String,
+    /// The hash of the harness page it was mounted from.
+    hash: String,
+    props: serde_json::Map<String, Value>,
 }
 
 /// A session's virtual clock and the preload script that starts each new
@@ -803,119 +812,178 @@ impl Browsers {
         built: Built,
     ) -> EngineResult<ComponentMountResult> {
         let live = self.get(session)?;
-        let origin = live
-            .app_url
+        mount(&live, params.props.unwrap_or_default(), &built).await
+    }
+
+    /// The sessions whose page holds component `name` mounted from another
+    /// build than `hash`, with the props it was mounted with.
+    pub(crate) async fn stale_mounts(
+        &self,
+        name: &str,
+        hash: &str,
+    ) -> Vec<(String, serde_json::Map<String, Value>)> {
+        let live: Vec<(String, Arc<Live>)> = self
+            .live
             .lock()
-            .expect("app url lock")
-            .as_deref()
-            .and_then(origin_of)
-            .unwrap_or_else(|| COMPONENT_ORIGIN.to_owned());
-        let url = format!("{origin}{}", page_url(&built.name));
-        let props = params.props.clone().unwrap_or_default();
-        let result = async {
-            {
-                let gate = live.gate.lock().await;
-                let gate = gate.as_ref().ok_or_else(|| {
-                    ToolError::Internal(
-                        "component.mount serves the harness page through the session's world, \
-                         and this session has none: give plumb.toml a [world] table"
-                            .into(),
-                    )
-                })?;
-                gate.serve(built.fixtures());
-                gate.opening_app(&url);
+            .expect("session map lock")
+            .iter()
+            .map(|(id, l)| (id.clone(), l.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for (id, l) in live {
+            if let Some(m) = l.mounted.lock().await.as_ref() {
+                if m.component == name && m.hash != hash {
+                    out.push((id, m.props.clone()));
+                }
             }
-            live.opened.store(true, Ordering::SeqCst);
-            let mut mounted = live.mounted.lock().await;
-            let body = ComponentMountedBody {
-                source: PlumbSource::Plumb,
-                event: ComponentMountedEvent::ComponentMounted,
-                component: built.name.clone(),
-                props: props.clone(),
-            };
-            let seq = live.writer.append(Stream::Action, None, to_body(&body)?)?;
-            let cause = seq.to_string();
-            let here = Some((built.name.clone(), built.hash.clone()));
-            if *mounted != here {
-                *mounted = None;
-                live.tab.navigate(&url).await?;
-                settle_recording(
-                    live.tab.as_ref(),
-                    SettleFrom::Load,
-                    LOAD_CEILING,
-                    live.writer.as_ref(),
+        }
+        out
+    }
+
+    /// Mounts `built` again in session `id`'s page with `props`, as a
+    /// `component.mount` the session made: after a rebuild, the page is
+    /// opened afresh and shows the new code. A session that has ended
+    /// since is left alone.
+    pub(crate) async fn remount(
+        &self,
+        id: &str,
+        props: serde_json::Map<String, Value>,
+        built: &Built,
+    ) -> EngineResult<()> {
+        let live = self.live.lock().expect("session map lock").get(id).cloned();
+        match live {
+            Some(live) => mount(&live, props, built).await.map(drop),
+            None => Ok(()),
+        }
+    }
+}
+
+/// See [`Browsers::component_mount`].
+async fn mount(
+    live: &Live,
+    props: serde_json::Map<String, Value>,
+    built: &Built,
+) -> EngineResult<ComponentMountResult> {
+    let origin = live
+        .app_url
+        .lock()
+        .expect("app url lock")
+        .as_deref()
+        .and_then(origin_of)
+        .unwrap_or_else(|| COMPONENT_ORIGIN.to_owned());
+    let url = format!("{origin}{}", page_url(&built.name));
+    let result = async {
+        {
+            let gate = live.gate.lock().await;
+            let gate = gate.as_ref().ok_or_else(|| {
+                ToolError::Internal(
+                    "component.mount serves the harness page through the session's world, \
+                     and this session has none: give plumb.toml a [world] table"
+                        .into(),
                 )
-                .await?;
-                *mounted = here;
-            }
-            let reply = live
-                .tab
-                .bidi()
-                .command(
-                    "script.callFunction",
-                    json!({
-                        "functionDeclaration": MOUNT,
-                        "arguments": [{"type": "string", "value": Value::Object(props).to_string()}],
-                        "target": {"context": live.tab.context()},
-                        "awaitPromise": true,
-                    }),
-                )
-                .await
-                .map_err(ToolError::from)?;
-            let text = reply["result"]["value"].as_str().ok_or_else(|| {
-                ToolError::Internal(format!("mounting the component answered {reply}"))
             })?;
-            let answer: Value = serde_json::from_str(text)
-                .map_err(|e| ToolError::Internal(format!("mounting the component: {e}")))?;
-            if let Some(missing) = answer["missing"].as_str() {
-                *mounted = None;
-                return Err(ToolError::Internal(format!("{missing} ({url})")).into());
-            }
-            if let Some(error) = answer["error"].as_str() {
-                let text = format!("the harness could not mount component {}: {error}", built.name);
-                live.writer.append(
-                    Stream::Log,
-                    Some(&cause),
-                    json!({"level": "error", "text": text, "source": "plumb"}),
-                )?;
-                return Err(Error::new(ErrorKind::NotActionable, text));
-            }
+            gate.serve(built.fixtures());
+            gate.opening_app(&url);
+        }
+        live.opened.store(true, Ordering::SeqCst);
+        let mut mounted = live.mounted.lock().await;
+        let body = ComponentMountedBody {
+            source: PlumbSource::Plumb,
+            event: ComponentMountedEvent::ComponentMounted,
+            component: built.name.clone(),
+            props: props.clone(),
+        };
+        let seq = live.writer.append(Stream::Action, None, to_body(&body)?)?;
+        let cause = seq.to_string();
+        let here = Mounted {
+            component: built.name.clone(),
+            hash: built.hash.clone(),
+            props: props.clone(),
+        };
+        let same_page = mounted
+            .as_ref()
+            .is_some_and(|m| m.component == here.component && m.hash == here.hash);
+        if !same_page {
+            *mounted = None;
+            live.tab.navigate(&url).await?;
             settle_recording(
                 live.tab.as_ref(),
-                SettleFrom::Input { inputs: 1 },
+                SettleFrom::Load,
                 LOAD_CEILING,
                 live.writer.as_ref(),
             )
             .await?;
-            let (version, root) = live.tree.snapshot().await?;
+        }
+        // The page holds it whether or not the harness takes the props,
+        // so a later mount remounts in place.
+        *mounted = Some(here);
+        let reply = live
+            .tab
+            .bidi()
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": MOUNT,
+                    "arguments": [{"type": "string", "value": Value::Object(props.clone()).to_string()}],
+                    "target": {"context": live.tab.context()},
+                    "awaitPromise": true,
+                }),
+            )
+            .await
+            .map_err(ToolError::from)?;
+        let text = reply["result"]["value"].as_str().ok_or_else(|| {
+            ToolError::Internal(format!("mounting the component answered {reply}"))
+        })?;
+        let answer: Value = serde_json::from_str(text)
+            .map_err(|e| ToolError::Internal(format!("mounting the component: {e}")))?;
+        if let Some(missing) = answer["missing"].as_str() {
+            *mounted = None;
+            return Err(ToolError::Internal(format!("{missing} ({url})")).into());
+        }
+        if let Some(error) = answer["error"].as_str() {
+            let text = format!("the harness could not mount component {}: {error}", built.name);
             live.writer.append(
-                Stream::Tree,
+                Stream::Log,
                 Some(&cause),
-                json!({"root": root, "version": version}),
+                json!({"level": "error", "text": text, "source": "plumb"}),
             )?;
-            Ok(ComponentMountResult {
-                version,
-                url: url.clone(),
-                seq,
-            })
+            return Err(Error::new(ErrorKind::NotActionable, text));
         }
-        .await;
-        live.note(&result, |_| Outcome::Pass);
-        let cause = live
-            .writer
-            .last_action
-            .lock()
-            .expect("last action lock")
-            .take()
-            .map(|seq| seq.to_string());
-        // Evidence is best effort: the mount's own result stands either way.
-        if Live::fails(&result, |_| Outcome::Pass) {
-            let _ = live.evidence(cause.as_deref()).await;
-        } else if result.is_ok() {
-            let _ = live.frame(cause.as_deref()).await;
-        }
-        result
+        settle_recording(
+            live.tab.as_ref(),
+            SettleFrom::Input { inputs: 1 },
+            LOAD_CEILING,
+            live.writer.as_ref(),
+        )
+        .await?;
+        let (version, root) = live.tree.snapshot().await?;
+        live.writer.append(
+            Stream::Tree,
+            Some(&cause),
+            json!({"root": root, "version": version}),
+        )?;
+        Ok(ComponentMountResult {
+            version,
+            url: url.clone(),
+            seq,
+        })
     }
+    .await;
+    live.note(&result, |_| Outcome::Pass);
+    let cause = live
+        .writer
+        .last_action
+        .lock()
+        .expect("last action lock")
+        .take()
+        .map(|seq| seq.to_string());
+    // Evidence is best effort: the mount's own result stands either way.
+    if Live::fails(&result, |_| Outcome::Pass) {
+        let _ = live.evidence(cause.as_deref()).await;
+    } else if result.is_ok() {
+        let _ = live.frame(cause.as_deref()).await;
+    }
+    result
 }
 
 /// The origin of `url` (`scheme://host[:port]`), when it has a network one.
