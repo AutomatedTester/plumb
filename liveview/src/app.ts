@@ -2,7 +2,7 @@
 // the page and keeps the view, the state and the location hash in step.
 import { mount } from "./dom.ts";
 import { HttpSource } from "./source.ts";
-import { formatHash, initial, loaded, parseHash, render, update, type State } from "./view.ts";
+import { REMEMBERED_RUN, formatHash, initial, loaded, parseHash, render, startingRun, update, type State } from "./view.ts";
 import type { Msg } from "./vnode.ts";
 
 const root = document.getElementById("app")!;
@@ -40,9 +40,40 @@ async function openRun(id: string, seq?: number): Promise<void> {
     let next = loaded(state, run, events, divergence);
     if (seq !== undefined) next = update(next, { type: "event", seq });
     show(next);
+    // Only a run the view could show is worth reopening.
+    if (state.current?.run.id === id) remember(id);
+    else forget(id);
   } catch (e) {
     if (load !== loads) return;
+    forget(id);
     show({ ...state, error: `Could not load run ${id}: ${(e as Error).message}` });
+  }
+}
+
+/** Storage may be unavailable (a sandboxed page, storage turned off): the
+ * view then simply does not remember. */
+function remembered(): string | null {
+  try {
+    return localStorage.getItem(REMEMBERED_RUN);
+  } catch {
+    return null;
+  }
+}
+
+function remember(id: string): void {
+  try {
+    localStorage.setItem(REMEMBERED_RUN, id);
+  } catch {
+    // Not remembered; nothing else changes.
+  }
+}
+
+/** Stops reopening `id`, a run that could not be loaded or shown. */
+function forget(id: string): void {
+  try {
+    if (localStorage.getItem(REMEMBERED_RUN) === id) localStorage.removeItem(REMEMBERED_RUN);
+  } catch {
+    // Nothing was remembered.
   }
 }
 
@@ -53,13 +84,15 @@ function dispatch(msg: Msg): void {
 
 async function start(): Promise<void> {
   // Read the deep link before the first render rewrites the hash.
-  const { run, event } = parseHash(location.hash);
+  const link = parseHash(location.hash);
   show(state);
   try {
     show({ ...state, runs: await source.runs() });
   } catch (e) {
     return show({ ...state, error: `Could not load runs: ${(e as Error).message}` });
   }
+  // With no deep link, reopen the run chosen last.
+  const { run, event } = startingRun(link, remembered(), state.runs);
   if (run) await openRun(run, event);
   addEventListener("hashchange", () => {
     if (location.hash === formatHash(state)) return;

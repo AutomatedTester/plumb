@@ -46,6 +46,8 @@ pub struct Gate {
     polls: Vec<RequestMatch>,
     tape: Vec<(String, String)>,
     used: Vec<bool>,
+    /// The app's origin, once the session has opened it.
+    app: Option<String>,
 }
 
 impl Gate {
@@ -79,7 +81,19 @@ impl Gate {
             polls: world.polls.clone().unwrap_or_default(),
             used: vec![false; tape.len()],
             tape,
+            app: None,
         })
+    }
+
+    /// Sets the app's origin, from the URL the session opens the app at:
+    /// tape entries under `{app}` answer requests to it.
+    pub fn set_app_origin(&mut self, origin: &str) {
+        self.app = Some(origin.to_owned());
+    }
+
+    /// The app's origin, once set.
+    pub fn app_origin(&self) -> Option<&str> {
+        self.app.as_deref()
     }
 
     /// Decides what answers a request, and in replay marks the tape entry
@@ -130,10 +144,12 @@ impl Gate {
             return Ok(Decision::Record);
         }
         // 3. The first unused tape entry with the same method and URL.
-        let found =
-            self.tape.iter().enumerate().position(|(i, (m, u))| {
-                !self.used[i] && m.eq_ignore_ascii_case(method) && u == url
-            });
+        // An entry names the app as `{app}`; one taped before the app
+        // was opened, or before tapes wrote `{app}`, names it as it was.
+        let taped = crate::tape::to_taped(url, self.app.as_deref());
+        let found = self.tape.iter().enumerate().position(|(i, (m, u))| {
+            !self.used[i] && m.eq_ignore_ascii_case(method) && (*u == taped || u == url)
+        });
         Ok(match found {
             Some(entry) => {
                 self.used[entry] = true;
@@ -305,6 +321,37 @@ mod tests {
         assert_eq!(next("GET"), Decision::Refused);
         assert_eq!(next("post"), Decision::Tape { entry: 1 });
         assert_eq!(next("POST"), Decision::Refused);
+    }
+
+    #[test]
+    fn the_tape_answers_the_apps_origin_whatever_its_port() {
+        let t = tape(vec![
+            entry("GET", "{app}/api"),
+            entry("GET", "https://api.test/runs"),
+        ]);
+        let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
+        // Before the app is opened, `{app}` stands for nothing.
+        assert_eq!(
+            gate.decide("GET", "http://app.test:5/api"),
+            Ok(Decision::Refused)
+        );
+        gate.set_app_origin("http://app.test:5");
+        assert_eq!(
+            gate.decide("GET", "http://app.test:5/api"),
+            Ok(Decision::Tape { entry: 0 })
+        );
+        assert_eq!(
+            gate.decide("GET", "https://api.test/runs"),
+            Ok(Decision::Tape { entry: 1 })
+        );
+        // An entry taped with the app's URL as it was still answers it.
+        let t = tape(vec![entry("GET", "http://app.test:5/old")]);
+        let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
+        gate.set_app_origin("http://app.test:5");
+        assert_eq!(
+            gate.decide("GET", "http://app.test:5/old"),
+            Ok(Decision::Tape { entry: 0 })
+        );
     }
 
     #[test]
