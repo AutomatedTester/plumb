@@ -17,9 +17,9 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Bounds, BuildRunParams, ContractCheckParams,
         ContractCheckResult, ContractFinding, DivergeOutcome, DivergeParams, DivergeResult, Error,
-        ErrorKind, ExchangeSide, GapFinding, GraphGapsParams, GraphGapsResult, ItemOutcome, Method,
-        NextCall, Node, Outcome, Response, RunItem, TestRunParams, TimelineQueryParams, TreeDiff,
-        TreeOp,
+        ErrorKind, ExchangeSide, GapFinding, GraphGapsParams, GraphGapsResult, HttpOutcome,
+        HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node, Outcome, Response,
+        RunItem, TestRunParams, TimelineQueryParams, TreeDiff, TreeOp,
     },
     timeline::{Event, Stream},
 };
@@ -120,8 +120,32 @@ struct Big {
     many_ops: bool,
 }
 
+/// A JSON body of about 40 KB.
+fn big_body() -> Value {
+    json!({"rows": (0..800).map(|i| format!("row {i}: ünïcödé {}", "x".repeat(30))).collect::<Vec<_>>()})
+}
+
 #[async_trait]
 impl Engine for Big {
+    async fn http_send(&self, _: &Session, p: HttpSendParams) -> EngineResult<HttpSendResult> {
+        let small = p.path == "/small";
+        Ok(HttpSendResult {
+            outcome: HttpOutcome::Answered,
+            status: Some(200),
+            headers: Some([("content-type".to_string(), "application/json".to_string())].into()),
+            body: Some(if small {
+                json!({"ok": true})
+            } else {
+                big_body()
+            }),
+            text: None,
+            failure: None,
+            seq: 3,
+            bytes: 0,
+            handles: vec![],
+        })
+    }
+
     async fn tree(&self, _: &Session) -> EngineResult<(u64, Node)> {
         Ok((self.version.load(Ordering::SeqCst), page()))
     }
@@ -402,6 +426,11 @@ async fn no_bounded_reply_exceeds_its_budget() {
                 "RunResult",
             ),
             ("graph.gaps", json!({"max_bytes": b}), "GraphGapsResult"),
+            (
+                "http.send",
+                json!({"session": s, "service": "cart", "method": "GET", "path": "/orders", "max_bytes": b}),
+                "HttpSendResult",
+            ),
         ];
         for (method, params, def) in calls {
             let r = ok(rpc(&daemon, method, params).await);
@@ -684,6 +713,7 @@ fn methods_listed_as_bounded_are_the_ones_tested_here() {
             "contract.check",
             "graph.gaps",
             "handle.read",
+            "http.send",
             "test.run",
             "timeline.diverge",
             "timeline.query",
@@ -791,4 +821,63 @@ async fn tree_get_takes_only_handles_that_name_their_session_and_version() {
     .await);
     assert_eq!(e.data.kind, ErrorKind::NotFound);
     assert_eq!(e.data.next[0].method, Method::TreeGet);
+}
+
+// ---------------------------------------------------------------- http.send
+
+#[tokio::test]
+async fn a_response_body_that_fits_stays_whole_as_json() {
+    let daemon = Daemon::new(Big::default());
+    let s = session(&daemon).await;
+    let r = ok(rpc(
+        &daemon,
+        "http.send",
+        json!({"session": s, "service": "cart", "method": "GET", "path": "/small"}),
+    )
+    .await);
+    bounded("HttpSendResult", &r, plumb_daemon::bound::DEFAULT_MAX_BYTES);
+    assert_eq!(r["body"], json!({"ok": true}));
+    assert!(handles(&r).is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_response_body_keeps_its_first_part_as_text_and_its_handles_read_the_rest() {
+    let daemon = Daemon::new(Big::default());
+    let s = session(&daemon).await;
+    let budget = 4096;
+    let r = ok(rpc(
+        &daemon,
+        "http.send",
+        json!({"session": s, "service": "cart", "method": "GET", "path": "/orders", "max_bytes": budget}),
+    )
+    .await);
+    bounded("HttpSendResult", &r, budget);
+    assert!(
+        r.get("body").is_none(),
+        "a cut JSON body is given as text: {r}"
+    );
+    assert_eq!(r["status"], 200);
+    let mut text = r["text"]
+        .as_str()
+        .expect("the first part, as text")
+        .to_string();
+    assert!(!text.is_empty());
+    let mut pending = handles(&r);
+    assert_eq!(pending.len(), 1, "{r}");
+    while let Some(h) = pending.pop() {
+        let read = ok(rpc(
+            &daemon,
+            "handle.read",
+            json!({"handle": h, "max_bytes": budget}),
+        )
+        .await);
+        bounded("HandleReadResult", &read, budget);
+        text.push_str(
+            read["value"]
+                .as_str()
+                .expect("the rest of a body reads back as text"),
+        );
+        pending = handles(&read);
+    }
+    assert_eq!(text, serde_json::to_string(&big_body()).unwrap());
 }
