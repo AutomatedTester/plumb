@@ -92,6 +92,9 @@ jobs:
           PLUMB_REQUIRE_BROWSER: "1"
           # Log how long each cargo and npm command takes.
           PLUMB_TIMINGS: "1"
+          # Keep what each command printed, such as a hung test's node
+          # output and the daemon's stderr, for the artifact below.
+          PLUMB_LOG_DIR: ${{ github.workspace }}/target/plumb/logs
           PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
           PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
           PLUMB_CHROME_ARGS: --no-sandbox
@@ -104,6 +107,14 @@ jobs:
           name: plumb-timelines-${{ matrix.browser }}
           path: target/plumb/timelines
           retention-days: 7
+      - name: Keep what each command printed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plumb-logs-${{ matrix.browser }}
+          path: target/plumb/logs
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Typing selects a field's text with Command+A on a Mac and Control+A
   # everywhere else. The Linux legs only prove the Control path, so this job

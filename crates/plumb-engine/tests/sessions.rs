@@ -52,18 +52,32 @@ fn browser() -> Option<LaunchOptions> {
 
 struct Client {
     daemon: Daemon,
+    launches: plumb_engine::Launches,
     engine_timelines: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
 impl Client {
     fn new(options: Option<LaunchOptions>) -> Client {
+        Client::with(options, false)
+    }
+
+    /// A client whose engine keeps browsers warm between sessions.
+    fn warm(options: Option<LaunchOptions>) -> Client {
+        Client::with(options, true)
+    }
+
+    fn with(options: Option<LaunchOptions>, warm: bool) -> Client {
         let dir = tempfile::tempdir().unwrap();
         let timelines = dir.path().join("timelines");
-        let engine = Wired::new(Driver::new(dir.path()), &timelines)
+        let mut engine = Wired::new(Driver::new(dir.path()), &timelines)
             .unwrap()
             .with_browser(options);
+        if warm {
+            engine = engine.keeping_browsers_warm();
+        }
         Client {
+            launches: engine.launches(),
             daemon: Daemon::new(engine),
             engine_timelines: timelines,
             _dir: dir,
@@ -454,4 +468,70 @@ fn a_dependency_hash_that_is_not_one_is_refused() {
         panic!("an engine took \"nope\" for a dependency hash");
     };
     assert!(e.to_string().contains("nope"), "{e}");
+}
+
+#[tokio::test]
+async fn an_ended_sessions_browser_is_kept_warm_for_the_next_one() {
+    let Some(options) = browser() else { return };
+    let c = Client::warm(Some(options));
+    let start = || async {
+        let new = c.ok(Method::SessionNew, json!({})).await;
+        let s = new["session"].as_str().unwrap().to_owned();
+        c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+            .await;
+        s
+    };
+    let c = &c;
+    let end = |s: String| async move {
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    };
+
+    let first = start().await;
+    end(first).await;
+    // The next session takes the first one's browser, warm.
+    let second = start().await;
+    assert_eq!(c.launches.count(), 1);
+    // A session never shares a browser with one still running.
+    let third = start().await;
+    assert_eq!(c.launches.count(), 2);
+    end(second).await;
+    end(third).await;
+    let fourth = start().await;
+    end(fourth).await;
+    assert_eq!(c.launches.count(), 2);
+
+    // Shut down, the engine closes the browsers it kept warm, and starts
+    // no more sessions.
+    c.daemon.shutdown().await;
+    let after = c.call(Method::SessionNew, json!({})).await.unwrap_err();
+    assert_eq!(after.data.kind, ErrorKind::ToolError, "{after:?}");
+    assert!(after.message.contains("shutting down"), "{after:?}");
+    assert_eq!(c.launches.count(), 2);
+}
+
+#[tokio::test]
+async fn a_session_still_running_at_shutdown_ends_as_a_tool_error() {
+    let Some(options) = browser() else { return };
+    let c = Client::warm(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let run = new["run"].as_str().unwrap().to_owned();
+    c.ok(
+        Method::AppOpen,
+        json!({"session": new["session"], "url": url(PAGE)}),
+    )
+    .await;
+    c.daemon.shutdown().await;
+    assert_eq!(c.run(&run).outcome, RunOutcome::ToolError);
+}
+
+#[tokio::test]
+async fn unless_asked_to_keep_browsers_warm_each_session_closes_its_own() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    for _ in 0..2 {
+        let new = c.ok(Method::SessionNew, json!({})).await;
+        c.ok(Method::SessionEnd, json!({"session": new["session"]}))
+            .await;
+    }
+    assert_eq!(c.launches.count(), 2);
 }

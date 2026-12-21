@@ -7,7 +7,10 @@
 // view's real behaviour.
 //
 // It is a test double, not a second implementation: no settling, no frames,
-// no timeline.
+// no timeline. Each session has its own browser storage, which only the
+// view's remembered run uses, and the snapshots the root plumb.toml's
+// [world] names for each test are saved and restored as that storage.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -20,12 +23,54 @@ import {
   type Locator,
   type Method,
   type Methods,
+  type SessionSnapshot,
+  type SnapshotKey,
 } from "../../client/ts/src/index.ts";
 import { find, outline, type AxNode } from "../../liveview/src/outline.ts";
-import { initial, loaded, parseHash, render, update, type State } from "../../liveview/src/view.ts";
+import { REMEMBERED_RUN, initial, loaded, parseHash, render, startingRun, update, type State } from "../../liveview/src/view.ts";
 import { parseEvents, type DivergeResult, type Run } from "../../liveview/src/model.ts";
 
 export const TIMELINES = join(import.meta.dirname, "../../testdata/timelines");
+const PLUMB_TOML = join(import.meta.dirname, "../../plumb.toml");
+
+/** Which snapshot each test starts from, read from a plumb.toml's [world]:
+ * only `[world.snapshots.<name>]` with its `setup`, and `snapshot` in
+ * `[world]` and its `[[world.overrides]]`, are read. Later overrides win. */
+export function snapshotsOf(toml: string): (test: string) => Omit<SnapshotKey, "inputs"> | undefined {
+  const setups = new Map<string, string>();
+  const rules: { tests: RegExp; name: string }[] = [];
+  let table = "";
+  let tests: RegExp | undefined;
+  for (const line of toml.split("\n").map((l) => l.trim())) {
+    const header = /^\[\[?([^\]]+)\]\]?$/.exec(line);
+    if (header) {
+      table = header[1]!;
+      if (line.startsWith("[[world.overrides]]")) tests = undefined;
+      continue;
+    }
+    const pair = /^(\w+)\s*=\s*"([^"]*)"$/.exec(line);
+    if (!pair) continue;
+    const [, key, value] = pair as unknown as [string, string, string];
+    const named = /^world\.snapshots\.([\w-]+)$/.exec(table);
+    if (named && key === "setup") setups.set(named[1]!, value);
+    if (table === "world" && key === "snapshot") rules.push({ tests: /^/, name: value });
+    if (table === "world.overrides" && key === "tests") tests = glob(value);
+    if (table === "world.overrides" && key === "snapshot" && tests) rules.push({ tests, name: value });
+  }
+  return (test) => {
+    const name = rules.filter((r) => r.tests.test(test)).at(-1)?.name;
+    const setup = name === undefined ? undefined : setups.get(name);
+    return name === undefined || setup === undefined ? undefined : { name, setup };
+  };
+}
+
+/** A `tests` pattern: `*` matches any run of characters. */
+function glob(pattern: string): RegExp {
+  const parts = pattern.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${parts.join(".*")}$`);
+}
+
+const sha256 = (text: string): string => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 
 const CODES: Record<ErrorKind, number> = {
   parse_error: -32700,
@@ -60,9 +105,16 @@ export class SimDaemon implements Caller {
   /** Sessions that have ended. */
   #ended = new Set<string>();
   readonly #actions: Locator[] = [];
+  readonly #snapshotOf: (test: string) => Omit<SnapshotKey, "inputs"> | undefined;
+  /** The session's browser storage. */
+  #storage = new Map<string, string>();
+  #snapshot: SessionSnapshot | undefined;
+  /** Saved snapshots' storage, by id. */
+  readonly #saved = new Map<string, Map<string, string>>();
 
-  constructor(timelines: string = TIMELINES) {
+  constructor(timelines: string = TIMELINES, world: string = readFileSync(PLUMB_TOML, "utf8")) {
     this.#timelines = timelines;
+    this.#snapshotOf = snapshotsOf(world);
   }
 
   #read(path: string): string {
@@ -83,6 +135,8 @@ export class SimDaemon implements Caller {
     const diverge = join(this.#timelines, id, "diverge.json");
     const divergence = existsSync(diverge) ? (JSON.parse(this.#read(join(id, "diverge.json"))) as DivergeResult) : undefined;
     this.#state = loaded(this.#state, run, parseEvents(this.#read(join(id, "events.jsonl"))), divergence);
+    // As the view does: a run it could show is the one to reopen.
+    this.#storage.set(REMEMBERED_RUN, id);
   }
 
   #tree(): AxNode {
@@ -117,10 +171,9 @@ export class SimDaemon implements Caller {
     }
     switch (method) {
       case "session.new":
-        this.#session++;
-        // One session at a time: a new session starts with no history.
-        this.#actions.length = 0;
-        return { session: `sim-session-${this.#session}`, run: `sim-run-${this.#session}` };
+        return this.#start(params as Methods["session.new"]["params"]);
+      case "snapshot.save":
+        return this.#save(params as Methods["snapshot.save"]["params"]);
       case "session.end":
         this.#ended.add(session as string);
         return {};
@@ -137,9 +190,34 @@ export class SimDaemon implements Caller {
     }
   }
 
+  /** One session at a time: a new session starts with no history, and
+   * with empty storage unless its test's snapshot has been saved. */
+  #start({ test }: Methods["session.new"]["params"]): Methods["session.new"]["result"] {
+    this.#session++;
+    this.#actions.length = 0;
+    const named = test === undefined ? undefined : this.#snapshotOf(test);
+    // No build graph here: every setup's inputs are the same.
+    const key = named && { ...named, inputs: sha256("sim") };
+    const id = key && sha256(["plumb.snapshot.v1", key.name, key.setup, key.inputs].join("\n"));
+    const saved = id === undefined ? undefined : this.#saved.get(id);
+    this.#storage = new Map(saved);
+    this.#snapshot = key && { ...key, id: id!, restored: saved !== undefined };
+    const result: Methods["session.new"]["result"] = { session: `sim-session-${this.#session}`, run: `sim-run-${this.#session}` };
+    if (this.#snapshot) result.snapshot = this.#snapshot;
+    return result;
+  }
+
+  #save({ name, setup, inputs }: Methods["snapshot.save"]["params"]): Methods["snapshot.save"]["result"] {
+    const id = sha256(["plumb.snapshot.v1", name, setup, inputs].join("\n"));
+    const state = JSON.stringify([...this.#storage]);
+    this.#saved.set(id, new Map(this.#storage));
+    return { id, name, blob: sha256(state), bytes: state.length };
+  }
+
   #open(url: string): Methods["app.open"]["result"] {
     this.#state = { ...initial(), runs: this.#runs() };
-    const { run, event } = parseHash(new URL(url).hash);
+    const remembered = this.#storage.get(REMEMBERED_RUN) ?? null;
+    const { run, event } = startingRun(parseHash(new URL(url).hash), remembered, this.#state.runs);
     if (run) this.#load(run);
     if (event !== undefined) this.#state = update(this.#state, { type: "event", seq: event });
     this.#version++;
