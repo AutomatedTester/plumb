@@ -16,7 +16,8 @@ view already shows a controlled world: `suite/world.e2e.ts` checks it on the
 rung1/*.rung1.ts   rung 1: a stock WebdriverIO BiDi suite of the live view
 suite/*.e2e.ts     rung 2: runs, events, tree and frame, network log, the world (what answered each request, the clock)
 src/liveview.ts    the live view described by meaning (roles and names)
-src/harness.ts     starts the daemon the suite talks to; one session per test
+src/harness.ts     starts the daemon the suite talks to; one session per test, built from its snapshot when it names one
+snapshots/*.ts     setup functions that build the browser state a test starts from
 src/sim.ts         a simulated daemon over testdata/timelines, the suite's default target
 src/lint.ts        the no-sleep lint; also requires each suite file's `// @live` header
 src/outcome.ts     tells tool errors apart from the app's failures
@@ -65,11 +66,27 @@ changes, re-record: `PLUMB_E2E_RECORD=1` runs the daemon with
 server, and each test's session writes its tape when it ends. Review the
 tape changes with the change that needed them.
 
+### Snapshots
+
+A test can start from a snapshot of browser state instead of an empty
+browser: the root `plumb.toml` names the snapshot and its setup function in
+`[world.snapshots.<name>]`, and gives a test it with `snapshot = "<name>"`
+in a `[[world.overrides]]` entry. The setup function, in `snapshots/`, takes
+the session and the live view's URL and builds the state through the view,
+as a person would. The first time a test needs a snapshot nothing has saved,
+the harness runs the setup function in that session, saves the snapshot and
+ends the session; the test then runs in a new session that Plumb restores
+from it before the view opens. Later runs restore it straight away, until
+the setup module, what it imports, or the world's device, clock or seed
+changes. Snapshots built while recording tapes are kept apart from replayed
+ones, since the view runs at another origin. The simulated daemon reads the
+same tables from `plumb.toml` and keeps each session's storage itself.
+
 Suite files take `test` from `src/harness.ts`, not `node:test`. A tool error
 (`PlumbToolError`, or a daemon error of kind `tool_error`, `not_implemented` or
 `not_idle`) is neither a pass nor a fail, so the harness reports it as a TODO
 naming the tool error. Locator errors (`not_found`, `ambiguous`) are the live
 view's, and fail the test.
 
-The no-sleep lint covers the suite and the helpers every suite file imports
-(`src/liveview.ts`, `src/harness.ts`).
+The no-sleep lint covers the suite, the setup functions in `snapshots/` and
+the helpers every suite file imports (`src/liveview.ts`, `src/harness.ts`).
