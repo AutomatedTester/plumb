@@ -80,9 +80,26 @@ A test's tape is `<package>/<tapes.dir>/<suite>/<test>.json`, where
 `e2e`), `<suite>` is the suite file's path within the package without its
 extension (so `suite/runs.test.ts` gives `suite/runs.test`), and `<test>`
 is the test's name with each character outside `A-Za-z0-9._-` replaced by
-`-`. Two tests of one suite that map to the same tape path are a tool error
-when recording. The build graph hashes tapes as their package's inputs, so
+`-`. When a test's name does not say which suite file it is in (the names
+`node:test` reports, such as `@plumb/e2e::runs > lists them`, do not), the
+tape is `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of
+the name after `::`. Two tests that map to the same tape path are a tool
+error when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
+
+The app's origin is the origin of the session's first `app.open` to a
+network URL (not `about:blank`): the app
+under test, which a suite often serves on a port chosen per run. A tape
+writes that origin as `{app}`, so `http://127.0.0.1:41733/runs` is taped
+as `{app}/runs`, and in replay `{app}` stands for the current session's app
+origin. A tape therefore replays whatever port the app is served on, and
+in replay the app need not be served at all: the session opens any origin
+nothing else uses, and the tape answers it before the browser connects.
+Requests made before the first `app.open`, and requests to any other
+origin, are taped as they are, and an entry that names the app's URL as it
+was still answers that URL. Divergence compares URLs the same way. The
+drift job skips `{app}` entries: the app is the code under test, not a
+source that drifts.
 
 A tape (`Tape`) lists its exchanges in the order they were recorded. A body
 is UTF-8 text unless `encoding` is `base64`. A header sent more than once,
