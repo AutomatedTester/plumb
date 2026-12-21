@@ -105,6 +105,23 @@ async fn a_virtual_clock_needs_no_capability() {
 }
 
 #[tokio::test]
+async fn an_open_network_needs_pass_through() {
+    // Every request of an open world goes to the real network.
+    let dir = repo("[world]\nnetwork = \"open\"\n");
+    let daemon = Daemon::new(engine(dir.path(), None));
+    let e = new_session(&daemon, json!({"capabilities": ["real_clock", "record"]}))
+        .await
+        .unwrap_err();
+    denied(&e, "pass_through");
+    assert!(e.message.contains("open"), "{}", e.message);
+    // Granted, it gets past the check to the browser it lacks.
+    let e = new_session(&daemon, json!({"capabilities": ["pass_through"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+}
+
+#[tokio::test]
 async fn recording_without_a_world_needs_no_record() {
     // Nothing is gated, so nothing is recorded: past the check, the
     // session needs a browser this engine was not given.
