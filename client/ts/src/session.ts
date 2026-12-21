@@ -5,6 +5,7 @@
 import type {
   AppLifecycleParams,
   AssertResult,
+  Capability,
   EventMatcher,
   HttpSendParams,
   Locator,
@@ -13,6 +14,8 @@ import type {
   Outcome,
   Platform,
   SessionClient,
+  SessionForkParams,
+  SessionPromoteResult,
   SessionSnapshot,
   SnapshotInfo,
   Stream,
@@ -189,6 +192,10 @@ export class Session {
   readonly platform: Platform;
   /** What drives the app: none for a browserless session. */
   readonly client: SessionClient;
+  /** What the daemon granted the session; undefined when it does not say. */
+  readonly capabilities: Capability[] | undefined;
+  /** The run and step a forked session started from. */
+  readonly from: { run: string; seq: number } | undefined;
   /** The snapshot the session's test starts from, when its world names
    * one. Not restored means this session only builds it: see saveSnapshot. */
   readonly snapshot: SessionSnapshot | undefined;
@@ -201,6 +208,8 @@ export class Session {
     run: string | undefined,
     platform: Platform,
     client: SessionClient,
+    capabilities: Capability[] | undefined,
+    from: { run: string; seq: number } | undefined,
     snapshot: SessionSnapshot | undefined,
   ) {
     this.caller = caller;
@@ -208,14 +217,33 @@ export class Session {
     this.run = run;
     this.platform = platform;
     this.client = client;
+    this.capabilities = capabilities;
+    this.from = from;
     this.snapshot = snapshot;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, platform, client, snapshot } = await caller.call("session.new", options);
-    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser", snapshot);
+    const { session, run, platform, client, capabilities, snapshot } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser", capabilities, undefined, snapshot);
+  }
+
+  /** A new session that replays a finished run up to one of its events,
+   * from the nearest snapshot before it. Needs the fork capability.
+   * SessionForkResult names neither platform nor client; the daemon forks
+   * only the browser runs it recorded, so the session is web, in a browser. */
+  static async fork(caller: Caller, params: SessionForkParams): Promise<Session> {
+    const { session, run, from, capabilities } = await caller.call("session.fork", params);
+    return new Session(caller, session, run, { name: "web" }, "browser", capabilities, from, undefined);
+  }
+
+  /** Writes the session's steps as a test, before the session ends.
+   * Needs the promote capability. */
+  promote(name: string, options: { path?: string | undefined } = {}): Promise<SessionPromoteResult> {
+    const params: Methods["session.promote"]["params"] = { session: this.id, name, language: "typescript" };
+    if (options.path !== undefined) params.path = options.path;
+    return this.caller.call("session.promote", params);
   }
 
   /** Saves the browser's state as the snapshot this session's test starts
