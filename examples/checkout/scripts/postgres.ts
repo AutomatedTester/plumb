@@ -62,9 +62,16 @@ export async function startPostgres(bin: string): Promise<Postgres> {
   const dir = mkdtempSync(join(tmpdir(), "checkout-pg-"));
   const data = join(dir, "data");
   const port = await freePort();
-  run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
-  const options = `-p ${port} -k ${dir} -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
-  run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
+  try {
+    run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
+    const options = `-p ${port} -k '${dir}' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
+    run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
+  } catch (error) {
+    // A server that started but did not answer in time is stopped too.
+    spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   const url = (database: string) => `postgres://postgres@127.0.0.1:${port}/${database}`;
   const psql = (database: string, args: string[]) =>
     run(join(bin, "psql"), ["--no-psqlrc", "--quiet", "--set", "ON_ERROR_STOP=1", "--dbname", url(database), ...args]);

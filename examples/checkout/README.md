@@ -19,12 +19,34 @@ GET  /healthz   200 once its database answers
 GET  /products  {products: [{sku, name, unit_cents}]}, in display order
 POST /quote     {lines: [{sku, quantity}], code?}
                 -> {lines, subtotal_cents, discount, tax_cents, total_cents, currency}
-                -> 422 {error, ...}: unknown_sku, unknown_code, code_needs_more, bad_lines
+                -> 422 {error, ...}: unknown_sku, unknown_code, code_needs_more, bad_lines, bad_code
+                -> 400 {error: "bad_json"}: the body is not a JSON object
 ```
 
 It reads `PORT` (`0` picks a free one) and `DATABASE_URL`, as Plumb sets
 them (`spec/services.md`), and prints `pricing listening on <url>` once it
-accepts connections.
+accepts connections. In `plumb.toml` it is declared with the environment's
+interpreter, which holds its dependencies, and with Python's bytecode kept
+out of the source tree (the build graph hashes every file under the
+package except `dist/`):
+
+```toml
+[services.pricing]
+start = ["../dist/pricing-venv/bin/python", "-m", "pricing"]
+dir = "examples/checkout/pricing"
+runtime = "python"
+port = 4002
+database = "pricing"
+ready = "/healthz"
+env = { PYTHONPYCACHEPREFIX = "../dist/pycache" }
+
+[databases.pricing]
+engine = "postgres"
+migrations = "examples/checkout/db/pricing/migrations"
+```
+
+Each service has its own database, so migrations live under
+`db/<database>/migrations`.
 
 ## Building and testing
 

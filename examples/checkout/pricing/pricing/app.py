@@ -3,10 +3,9 @@
     GET  /healthz   200 once the database answers
     GET  /products  the catalogue, in display order
     POST /quote     {lines: [{sku, quantity}], code?} -> the priced quote,
-                    or 422 with {error, ...} saying why it was refused
+                    or 422 with {error, ...} saying why it was refused;
+                    400 bad_json for a body that is not a JSON object
 """
-
-import json
 
 from aiohttp import web
 
@@ -30,7 +29,7 @@ async def products(request):
 async def quote_handler(request):
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except ValueError:  # not JSON, or not UTF-8
         return web.json_response({"error": "bad_json"}, status=400)
     if not isinstance(body, dict):
         return web.json_response({"error": "bad_json"}, status=400)

@@ -4,7 +4,8 @@
 //                                 dependencies pricing/pyproject.toml lists
 //   node scripts/python.ts test   then runs the service's unit tests
 //
-// The environment is rebuilt only when pyproject.toml changes. PLUMB_PYTHON
+// The environment is rebuilt only when pyproject.toml or the interpreter
+// changes. PLUMB_PYTHON
 // names the interpreter that makes it (python3 on PATH by default). It and
 // Python's bytecode cache live in dist/, which the build graph does not hash,
 // so running the service never changes the package's inputs.
@@ -28,12 +29,17 @@ function run(program: string, args: string[], cwd = PRICING): void {
 
 /** Makes the environment unless it already matches pyproject.toml. */
 export function ensureVenv(): void {
+  const python = process.env["PLUMB_PYTHON"] ?? "python3";
+  const version = spawnSync(python, ["-c", "import sys; print(sys.version_info >= (3, 11), sys.version.split()[0])"], { encoding: "utf8" });
+  if (version.status !== 0) throw new Error(`cannot run ${python}: set PLUMB_PYTHON to a Python 3.11 or later`);
+  const [recent, number] = version.stdout.trim().split(" ");
+  if (recent !== "True") throw new Error(`${python} is Python ${number}; the pricing service needs 3.11 or later`);
   const pyproject = readFileSync(join(PRICING, "pyproject.toml"));
   const stamp = join(VENV, "plumb-pyproject.sha256");
-  const hash = createHash("sha256").update(pyproject).digest("hex");
+  const hash = createHash("sha256").update(pyproject).update(`\n${python}\n${number}`).digest("hex");
   if (existsSync(stamp) && readFileSync(stamp, "utf8") === hash && existsSync(VENV_PYTHON)) return;
   rmSync(VENV, { recursive: true, force: true });
-  run(process.env["PLUMB_PYTHON"] ?? "python3", ["-m", "venv", VENV]);
+  run(python, ["-m", "venv", VENV]);
   // The dependencies only: the service runs from its source directory.
   const listed = spawnSync(
     VENV_PYTHON,

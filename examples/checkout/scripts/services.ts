@@ -35,11 +35,11 @@ export async function startService(
   const listening = (async () => {
     const lines = createInterface({ input: child.stdout! });
     for await (const line of lines) {
-      const match = new RegExp(`^${name} listening on (http://\\S+)`).exec(line);
-      if (match) {
+      const prefix = `${name} listening on `;
+      if (line.startsWith(prefix)) {
         lines.close();
         child.stdout!.resume();
-        return match[1]!;
+        return line.slice(prefix.length).trim();
       }
       process.stdout.write(`${line}\n`);
     }
