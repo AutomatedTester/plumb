@@ -178,7 +178,10 @@ async fn a_promoted_test_goes_where_it_was_asked_and_is_named_by_its_package() {
     assert_eq!(target.path, "app/suite/pays.test.ts");
     assert_eq!(target.test, "@x/app::pays");
     assert_eq!(target.client, "@plumb/client");
-    engine.write_test(&target, "// code\n").await.unwrap();
+    engine
+        .write_test(&session(None), &target, "// code\n")
+        .await
+        .unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("app/suite/pays.test.ts")).unwrap(),
         "// code\n"
@@ -303,7 +306,10 @@ async fn a_promoted_test_never_replaces_a_file() {
         .await
         .unwrap();
     std::fs::write(dir.path().join("app/new.test.ts"), "// mine\n").unwrap();
-    let e = engine.write_test(&target, "// code\n").await.unwrap_err();
+    let e = engine
+        .write_test(&session(None), &target, "// code\n")
+        .await
+        .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::InvalidParams);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("app/new.test.ts")).unwrap(),
@@ -325,7 +331,10 @@ async fn a_symbolic_link_cannot_carry_a_promoted_test_out_of_the_repository() {
         )
         .await
         .unwrap();
-    let e = engine.write_test(&target, "// code\n").await.unwrap_err();
+    let e = engine
+        .write_test(&session(None), &target, "// code\n")
+        .await
+        .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::InvalidParams);
     assert!(!outside.path().join("pays.test.ts").exists());
 }
@@ -498,4 +507,72 @@ fetch("/api/data").then(r => r.json()).then(
         }
         ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
     }
+}
+
+#[tokio::test]
+async fn a_promoted_test_gets_the_tape_entries_its_session_replayed() {
+    let Some(options) = browser() else { return };
+    let page = r#"<p id="out">waiting</p><script>
+fetch("/api/data").then(r => r.json()).then(
+  j => { document.getElementById('out').textContent = 'Got ' + j.value; },
+  () => { document.getElementById('out').textContent = 'Failed'; });
+</script>"#;
+    let dir = repo(&format!(
+        "[world]\n[world.fixtures.page]\nmatch = {{ url = \"http://app.test/\" }}\n\
+         response = {{ headers = {{ content-type = \"text/html\" }}, body = {page:?} }}\n"
+    ));
+    let entry = json!({
+        "request": {"method": "GET", "url": "{app}/api/data"},
+        "response": {"status": 200, "headers": {"content-type": "application/json"},
+                     "body": "{\"value\":7}"}
+    });
+    let unused = json!({
+        "request": {"method": "GET", "url": "{app}/api/other"},
+        "response": {"status": 200, "body": "no"}
+    });
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    std::fs::write(
+        dir.path().join("app/tapes/pays.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1, "test": "@x/app::pays", "recorded_at": "2026-12-21T00:00:00Z",
+            "entries": [unused, entry]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let daemon = Daemon::new(engine(dir.path(), Some(options)));
+    let new = ok(&daemon, Method::SessionNew, json!({"test": "@x/app::pays"})).await;
+    let s = new["session"].as_str().unwrap();
+    ok(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://app.test/"}),
+    )
+    .await;
+    let seen = ok(
+        &daemon,
+        Method::AssertState,
+        json!({"session": s, "locator": {"role": "text", "name": "Got 7"}, "expect": {"visible": true}}),
+    )
+    .await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    let promoted = ok(
+        &daemon,
+        Method::SessionPromote,
+        json!({"session": s, "name": "replays", "language": "typescript"}),
+    )
+    .await;
+    assert_eq!(promoted["test"], "@x/app::replays", "{promoted}");
+    assert_eq!(promoted["tape"], "app/tapes/replays.json", "{promoted}");
+    let tape: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("app/tapes/replays.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tape["test"], "@x/app::replays");
+    assert_eq!(
+        tape["entries"],
+        json!([entry]),
+        "only what the session used"
+    );
+    ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
 }

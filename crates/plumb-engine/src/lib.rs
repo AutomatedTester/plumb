@@ -631,7 +631,12 @@ impl Engine for Wired {
         promote::target(&self.root, session, params)
     }
 
-    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
+    async fn write_test(
+        &self,
+        _session: &Session,
+        target: &PromoteTarget,
+        code: &str,
+    ) -> EngineResult<Written> {
         let (root, target, code) = (self.root.clone(), target.clone(), code.to_owned());
         tokio::task::spawn_blocking(move || promote::write(&root, &target, &code))
             .await
