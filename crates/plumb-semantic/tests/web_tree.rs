@@ -684,7 +684,7 @@ async fn the_root_is_the_document_covering_the_viewport() {
     assert_eq!(root.id, "n0");
     assert_eq!(root.role, "document");
     assert_eq!(root.name, "Checkout");
-    assert_eq!(root.owner.as_deref(), Some("page"));
+    assert_eq!(root.owner, Some(plumb_protocol::protocol::Owner::Page));
     assert_eq!(
         (
             root.bounds.x,

@@ -336,6 +336,28 @@ pub struct SnapshotRestoredBody {
     pub databases: Option<Vec<crate::protocol::DatabaseSnapshot>>,
 }
 
+/// Plumb's record, on the action stream, of a lifecycle event it sent the
+/// app (`world.lifecycle`). Serialized with `source: "plumb"` and
+/// `event: "lifecycle"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleBody {
+    pub source: PlumbSource,
+    pub event: LifecycleEvent,
+    pub kind: crate::protocol::Lifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// The `event` of a [`LifecycleBody`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleEvent {
+    Lifecycle,
+}
+
 /// The `source` of a record Plumb writes itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

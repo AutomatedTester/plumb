@@ -527,14 +527,29 @@ fn platform_owner_and_lifecycle_names_match_the_schema() {
     let names = |all: Vec<Value>| Value::Array(all);
     assert_eq!(
         schema["$defs"]["Owner"]["enum"],
-        names(Owner::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect())
+        names(
+            Owner::ALL
+                .iter()
+                .map(|o| serde_json::to_value(o).unwrap())
+                .collect()
+        )
     );
     assert_eq!(
         schema["$defs"]["Lifecycle"]["enum"],
-        names(Lifecycle::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect())
+        names(
+            Lifecycle::ALL
+                .iter()
+                .map(|o| serde_json::to_value(o).unwrap())
+                .collect()
+        )
     );
     assert_eq!(
         schema["$defs"]["Platform"]["properties"]["name"]["enum"],
-        names(PlatformName::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect())
+        names(
+            PlatformName::ALL
+                .iter()
+                .map(|o| serde_json::to_value(o).unwrap())
+                .collect()
+        )
     );
 }

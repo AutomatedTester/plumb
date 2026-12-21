@@ -41,6 +41,13 @@
             "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "snapshot.restored" } } } }
           },
           "then": { "properties": { "body": { "$ref": "#/$defs/SnapshotRestoredBody" } } }
+        },
+        {
+          "if": {
+            "required": ["stream", "body"],
+            "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "lifecycle" } } } }
+          },
+          "then": { "properties": { "body": { "$ref": "#/$defs/LifecycleBody" } } }
         }
       ]
     },
@@ -243,6 +250,19 @@
           "additionalProperties": false
         }
       ]
+    },
+    "LifecycleBody": {
+      "description": "Plumb's record, on the action stream, of a lifecycle event it sent the app (protocol world.lifecycle): kind is the event, url and payload as it was sent. Written when the event is sent, before the app reacts, so what the app does follows it.",
+      "type": "object",
+      "required": ["source", "event", "kind"],
+      "properties": {
+        "source": { "const": "plumb" },
+        "event": { "const": "lifecycle" },
+        "kind": { "$ref": "protocol.schema.json#/$defs/Lifecycle" },
+        "url": { "type": "string", "minLength": 1 },
+        "payload": { "type": "object" }
+      },
+      "additionalProperties": false
     },
     "SnapshotRestoredBody": {
       "description": "Plumb's record, on the action stream, that a run's browser state was restored from a snapshot (snapshot.restore), written when the restore finishes and before the app opens, so the run started from it. name and id are the snapshot's (protocol SnapshotInfo), state is the blob holding its SnapshotState and bytes that blob's size. The blob is named state, not blob, because a body with a blob field is a BlobRef.",

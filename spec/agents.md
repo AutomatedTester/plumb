@@ -121,7 +121,7 @@ starts its sessions under the ceiling of the daemon it talks to.
 `session.fork` (`SessionForkParams`) branches a new session from a point in
 a finished run (a `seq`): the daemon restores the nearest snapshot at or
 before it and replays the run's actions (`app.open`, `act.perform`,
-`clock.advance`, `snapshot.restore`) up to the last one that ends at or
+`clock.advance`, `snapshot.restore`, `world.lifecycle`) up to the last one that ends at or
 before `seq`, in the run's world and against the code as it is now, then
 hands the session over. Forking a live run fails with `invalid_params`.
 If the replay cannot find an element it acted on, the fork fails with

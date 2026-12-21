@@ -15,7 +15,7 @@ use plumb_protocol::{
         GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult, Node, RunItem,
         SessionForkParams, SessionForkResult, SessionPromoteParams, SessionPromoteResult,
         SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        TimelineQueryParams, WorldLifecycleParams, WorldLifecycleResult,
     },
     timeline::Event,
     tool::ToolError,
@@ -125,6 +125,15 @@ pub trait Engine: Send + Sync + 'static {
         _: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
         ni("snapshot.restore")
+    }
+
+    /// Sends the app a lifecycle event and answers once it settles.
+    async fn world_lifecycle(
+        &self,
+        _: &Session,
+        _: WorldLifecycleParams,
+    ) -> EngineResult<WorldLifecycleResult> {
+        ni("world.lifecycle")
     }
 
     /// Checks a service's contracts with the services around it.

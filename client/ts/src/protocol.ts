@@ -22,6 +22,7 @@ export const METHODS = [
   "session.fork",
   "session.promote",
   "graph.gaps",
+  "world.lifecycle",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -95,8 +96,51 @@ export interface Node {
   states: string[];
   actions: string[];
   bounds: Bounds;
-  owner?: string;
+  /** Which layer drew this subtree; absent means its parent's. */
+  owner?: Owner;
   children: Node[];
+}
+
+/** Which layer drew a subtree. See spec/platforms.md. */
+export const OWNERS = ["page", "app", "web_view", "system", "host"] as const;
+
+export type Owner = (typeof OWNERS)[number];
+
+export const PLATFORM_NAMES = ["web", "android", "ios"] as const;
+
+/** Where a session's app runs, as a fact; absent means web. See spec/platforms.md. */
+export interface Platform {
+  name: (typeof PLATFORM_NAMES)[number];
+  /** For web only: the browser. */
+  browser?: string;
+  /** The browser's version for web, the operating system's otherwise. */
+  version?: string;
+  form?: "desktop" | "tablet" | "phone";
+}
+
+/** Something the platform does to the app. See spec/platforms.md. */
+export const LIFECYCLE_EVENTS = ["background", "foreground", "terminate", "open_link", "push", "install_over"] as const;
+
+export type Lifecycle = (typeof LIFECYCLE_EVENTS)[number];
+
+/** world.lifecycle: url goes with open_link and payload with push, and only there. */
+export type WorldLifecycleParams =
+  | { session: string; event: "open_link"; url: string }
+  | { session: string; event: "push"; payload: Record<string, unknown> }
+  | { session: string; event: Exclude<Lifecycle, "open_link" | "push"> };
+
+export interface WorldLifecycleResult {
+  version: number;
+  seq: number;
+}
+
+/** Plumb's record, on the action stream, of a lifecycle event it sent the app. */
+export interface LifecycleBody {
+  source: "plumb";
+  event: "lifecycle";
+  kind: Lifecycle;
+  url?: string;
+  payload?: Record<string, unknown>;
 }
 
 export type TreeOp =
@@ -642,7 +686,7 @@ export interface Methods {
   "session.new": {
     /** capabilities: those to grant; all of them when absent. */
     params: { capabilities?: Capability[]; test?: string };
-    result: { session: string; run?: string; capabilities?: Capability[]; snapshot?: SessionSnapshot };
+    result: { session: string; run?: string; platform?: Platform; capabilities?: Capability[]; snapshot?: SessionSnapshot };
   };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };
@@ -701,6 +745,7 @@ export interface Methods {
   "session.fork": { params: SessionForkParams; result: SessionForkResult };
   "session.promote": { params: SessionPromoteParams; result: SessionPromoteResult };
   "graph.gaps": { params: GraphGapsParams; result: GraphGapsResult };
+  "world.lifecycle": { params: WorldLifecycleParams; result: WorldLifecycleResult };
 }
 
 export interface ActPerformResult {
