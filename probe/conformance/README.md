@@ -1,0 +1,16 @@
+# The service probe conformance suite
+
+One suite checks every service probe against `spec/probe.md`, "Service
+probes". A fake daemon (`src/daemon.ts`) welcomes the probe inside a small
+fixture service written in the probe's language (`fixtures/`), the test
+drives the service over HTTP, and every message the probe sends must
+match `spec/protocol.schema.json`.
+
+`src/probes.ts` lists the probes and how each is loaded, as Plumb loads it.
+A new probe adds an entry there and a fixture that answers the paths in
+`fixtures/README.md`.
+
+```sh
+npm run build -w probe/node
+npm test -w probe/conformance
+```
