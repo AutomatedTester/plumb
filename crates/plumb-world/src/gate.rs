@@ -91,6 +91,16 @@ impl Gate {
         self.app = Some(origin.to_owned());
     }
 
+    /// Adds a fixture, or replaces the one of the same name: it answers
+    /// the requests decided after this, as any of the world's fixtures
+    /// does.
+    pub fn add_fixture(&mut self, name: String, fixture: Fixture) {
+        match self.fixtures.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = fixture,
+            None => self.fixtures.push((name, fixture)),
+        }
+    }
+
     /// The app's origin, once set.
     pub fn app_origin(&self) -> Option<&str> {
         self.app.as_deref()
