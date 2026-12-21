@@ -435,4 +435,11 @@ async fn a_passing_test_whose_timeline_changed_on_the_same_inputs_says_so() {
     );
     assert_eq!(items[2].reason, None, "the same timeline");
     assert_eq!(items[3].reason, None, "no baseline");
+
+    // A suite that runs its tests in several stages reports each name
+    // once per stage: only the first says so.
+    let items = ["t", "t"].map(passed).to_vec();
+    let items = r.engine.first_divergences(items, &runs).await;
+    assert!(items[0].reason.is_some());
+    assert_eq!(items[1].reason, None, "said once");
 }
