@@ -513,8 +513,9 @@ fetch("/api/data").then(r => r.json()).then(
 async fn a_promoted_test_gets_the_tape_entries_its_session_replayed() {
     let Some(options) = browser() else { return };
     let page = r#"<p id="out">waiting</p><script>
-fetch("/api/data").then(r => r.json()).then(
-  j => { document.getElementById('out').textContent = 'Got ' + j.value; },
+fetch("/api/data").then(r => r.json()).then(a =>
+  fetch("/api/data").then(r => r.json()).then(b => {
+    document.getElementById('out').textContent = 'Got ' + a.value + b.value; }),
   () => { document.getElementById('out').textContent = 'Failed'; });
 </script>"#;
     let dir = repo(&format!(
@@ -526,6 +527,11 @@ fetch("/api/data").then(r => r.json()).then(
         "response": {"status": 200, "headers": {"content-type": "application/json"},
                      "body": "{\"value\":7}"}
     });
+    let second = json!({
+        "request": {"method": "GET", "url": "{app}/api/data"},
+        "response": {"status": 200, "headers": {"content-type": "application/json"},
+                     "body": "{\"value\":8}"}
+    });
     let unused = json!({
         "request": {"method": "GET", "url": "{app}/api/other"},
         "response": {"status": 200, "body": "no"}
@@ -535,7 +541,7 @@ fetch("/api/data").then(r => r.json()).then(
         dir.path().join("app/tapes/pays.json"),
         serde_json::to_string_pretty(&json!({
             "version": 1, "test": "@x/app::pays", "recorded_at": "2026-12-21T00:00:00Z",
-            "entries": [unused, entry]
+            "entries": [unused, entry, second]
         }))
         .unwrap(),
     )
@@ -552,7 +558,7 @@ fetch("/api/data").then(r => r.json()).then(
     let seen = ok(
         &daemon,
         Method::AssertState,
-        json!({"session": s, "locator": {"role": "text", "name": "Got 7"}, "expect": {"visible": true}}),
+        json!({"session": s, "locator": {"role": "text", "name": "Got 78"}, "expect": {"visible": true}}),
     )
     .await;
     assert_eq!(seen["outcome"], "pass", "{seen}");
@@ -571,8 +577,39 @@ fetch("/api/data").then(r => r.json()).then(
     assert_eq!(tape["test"], "@x/app::replays");
     assert_eq!(
         tape["entries"],
-        json!([entry]),
-        "only what the session used"
+        json!([entry, second]),
+        "only what the session used, in the order it used them"
     );
+    ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn a_recording_session_cannot_be_promoted() {
+    // Its requests went to the real network, and its tape is written only
+    // when it ends: a promoted test would have none of them.
+    let Some(options) = browser() else { return };
+    let dir = repo(
+        "[world]\n[world.fixtures.page]\nmatch = { url = \"http://app.test/\" }\n\
+         response = { headers = { content-type = \"text/html\" }, body = \"<p>Hi</p>\" }\n",
+    );
+    let daemon = Daemon::new(engine(dir.path(), Some(options)).recording_tapes());
+    let new = ok(&daemon, Method::SessionNew, json!({"test": "@x/app::pays"})).await;
+    let s = new["session"].as_str().unwrap();
+    ok(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://app.test/"}),
+    )
+    .await;
+    let e = daemon
+        .call(
+            Method::SessionPromote,
+            json!({"session": s, "name": "records", "language": "typescript"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("record"), "{}", e.message);
+    assert!(!dir.path().join("app/promoted").exists());
     ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
 }
