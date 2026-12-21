@@ -14,8 +14,9 @@ use plumb_protocol::{
         Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
         ComponentMountResult, ContractCheckParams, ContractCheckResult, DivergeParams,
         DivergeResult, Error, GraphGapsParams, GraphGapsResult, HttpSendParams, HttpSendResult,
-        Node, RunItem, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        Node, ProbeAccess, RunItem, SessionClient, SessionPromoteParams, SessionSnapshot,
+        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -34,6 +35,9 @@ pub struct Session {
     /// The test this session checks, as `RunItem::name` gives it, if the
     /// client said (`session.new`'s `test`).
     pub test: Option<String>,
+    /// What drives the session's app. A browserless one always has a test
+    /// or a fork, whose run's test names its slice.
+    pub client: SessionClient,
     /// What the session was granted (`session.new`'s `capabilities`, under
     /// the daemon's ceiling), in [`Capability::ALL`]'s order. An engine
     /// refuses a world that needs one it lacks with
@@ -84,6 +88,12 @@ pub trait Engine: Send + Sync + 'static {
     /// and say which snapshot the session's test starts from, if any.
     async fn session_started(&self, _session: &Session) -> EngineResult<Option<SessionSnapshot>> {
         Ok(None)
+    }
+
+    /// For a browserless session that has started: where a test runner's
+    /// own process loads the service probe.
+    fn probe(&self, _session: &Session) -> Option<ProbeAccess> {
+        None
     }
 
     /// A session was ended. Engines release what they opened.

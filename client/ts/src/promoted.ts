@@ -4,7 +4,7 @@
 // TODO, never a pass or a fail of the app.
 import { test as nodeTest } from "node:test";
 import { PlumbClient, PlumbError } from "./client.ts";
-import type { ErrorKind } from "./protocol.ts";
+import type { ErrorKind, SessionClient } from "./protocol.ts";
 import { PlumbToolError, Session, type Caller } from "./session.ts";
 
 /** Daemon error kinds that are not the app's failure. */
@@ -26,6 +26,8 @@ export interface Reporter {
 export interface PromotedOptions {
   /** The test's name as Plumb records its result (RunItem.name). */
   test?: string;
+  /** What drives the test's app; a browser when absent. */
+  client?: SessionClient;
 }
 
 /** Runs one promoted test's body in its own session on `caller`. */
@@ -37,7 +39,7 @@ export async function runPromoted(
   body: (session: Session) => Promise<void>,
 ): Promise<void> {
   try {
-    const session = await Session.start(caller, options.test === undefined ? {} : { test: options.test });
+    const session = await Session.start(caller, options);
     let failed: { error: unknown } | undefined;
     try {
       await body(session);
