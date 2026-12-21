@@ -42,6 +42,11 @@ env = [
   "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
 ]
 
+# The service probe conformance suite runs its aiohttp service in the
+# Python probe's environment (probe/python/.venv).
+[build.targets."npm:@plumb/probe-conformance"]
+deps = ["py:plumb-probe"]
+
 # The browser tests drive whichever browser PLUMB_BROWSER names, so a
 # result on one browser says nothing about the other, or about another
 # Firefox.

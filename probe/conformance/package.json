@@ -12,7 +12,6 @@
   },
   "devDependencies": {
     "@plumb/probe-node": "0.1.0",
-    "@plumb/probe-python": "0.1.0",
     "@types/ws": "^8.18.2",
     "ws": "^8.21.0"
   }

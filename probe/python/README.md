@@ -64,17 +64,15 @@ library; the `test` extra adds pytest and the libraries it instruments
 (aiohttp), which its tests serve with:
 
 ```sh
-python3 -m venv dist/venv
-dist/venv/bin/python -m pip install -e '.[test]'
-dist/venv/bin/python -m pytest
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest
 ```
 
-`package.json` holds nothing but those same commands, as the `build` and
-`test` scripts, because `plumb ci` finds what to build and test through
-the npm workspaces until the build graph reads `pyproject.toml` itself.
-The conformance suite, which checks this probe and the Node.js one
-against the same fake daemon (and serves its aiohttp service from
-`dist/venv`), is TypeScript:
+`plumb ci` builds and tests it the same way, as the Python project
+`py:plumb-probe`. The conformance suite, which checks this probe and the
+Node.js one against the same fake daemon (and serves its aiohttp service
+from `.venv`), is TypeScript:
 
 ```sh
 npm test -w probe/conformance
