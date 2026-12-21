@@ -11,8 +11,9 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, DivergeParams, DivergeResult, Error, Node, RunItem, SnapshotInfo,
-        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        ClockState, DivergeParams, DivergeResult, Error, Node, RunItem, SessionSnapshot,
+        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -39,9 +40,10 @@ fn ni<T>(what: &'static str) -> EngineResult<T> {
 
 #[async_trait]
 pub trait Engine: Send + Sync + 'static {
-    /// A session was created. Engines open browsers and timelines here.
-    async fn session_started(&self, _session: &Session) -> EngineResult<()> {
-        Ok(())
+    /// A session was created. Engines open browsers and timelines here,
+    /// and say which snapshot the session's test starts from, if any.
+    async fn session_started(&self, _session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        Ok(None)
     }
 
     /// A session was ended. Engines release what they opened.

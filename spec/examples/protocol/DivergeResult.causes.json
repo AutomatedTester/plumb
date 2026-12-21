@@ -1,0 +1,28 @@
+{
+  "run": "r9",
+  "baseline": "r7",
+  "outcome": "diverged",
+  "aligned": 11,
+  "same_inputs": false,
+  "bytes": 1210,
+  "first": {
+    "kind": "changed",
+    "line": "event 12 (tree): the total read 42.00 where the baseline read 40.00",
+    "process": "browser",
+    "event": {
+      "seq": 12, "t": 4000000, "stream": "tree", "run": "r9", "cause": "a1",
+      "origin": { "process": "browser", "trace_id": "e57fce2c132181f13b920beb08962d01" },
+      "body": { "blob": "sha256:abababababababababababababababababababababababababababababababab" }
+    },
+    "counterpart": {
+      "seq": 12, "t": 4000000, "stream": "tree", "run": "r7", "cause": "a1",
+      "origin": { "process": "browser", "trace_id": "e57fce2c132181f13b920beb08962d01" },
+      "body": { "blob": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" }
+    },
+    "causes": [
+      { "process": "service:cart", "line": "POST /quote to pricing answered a body with total 42.00 where it answered 40.00", "seq": 9, "baseline_seq": 9 },
+      { "process": "service:pricing", "line": "SELECT percent FROM discounts WHERE code = $1 returned 2 rows where it returned 1", "seq": 7, "baseline_seq": 7 }
+    ],
+    "frames": {}
+  }
+}

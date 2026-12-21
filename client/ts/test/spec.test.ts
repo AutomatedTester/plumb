@@ -6,11 +6,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId, snapshotInputs } from "../src/index.ts";
+import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
+import type { Event, ServiceBody, ServiceProbeCommand, ServiceProbeMessage, ServicesConfig } from "../src/index.ts";
 
 const spec = join(import.meta.dirname, "../../../spec");
 const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
@@ -21,6 +22,7 @@ addFormats(ajv);
 ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
 ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
 ajv.addSchema(read(join(spec, "world.schema.json")) as object);
+ajv.addSchema(read(join(spec, "services.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
   const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
@@ -28,7 +30,7 @@ function validate(schema: string, def: string, value: unknown): boolean {
   return fn(value) as boolean;
 }
 
-for (const schema of ["protocol", "timeline", "world"]) {
+for (const schema of ["protocol", "timeline", "world", "services"]) {
   for (const file of readdirSync(join(spec, "examples", schema)).filter((f) => f.endsWith(".json"))) {
     test(`${schema}/${file} is valid`, () => {
       const def = file.split(".")[0]!;
@@ -243,4 +245,65 @@ test("snapshot inputs fold in the device, clock and seed, as in Rust", async () 
     }),
     "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac",
   );
+});
+
+test("trace ids derive from the seed and the cause, as in Rust", async () => {
+  const a1 = await traceContext(0, "a1");
+  assert.deepEqual(a1, { trace_id: "e57fce2c132181f13b920beb08962d01", span_id: "4c379aa17da9771c" });
+  assert.deepEqual(await traceContext(1234, "a7"), { trace_id: "733fd853e598177dc98905af8c095bdc", span_id: "5d0e85c9f2bae11e" });
+});
+
+test("the service probe variables match the schema", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as { $defs: { ServiceProbeEnv: { const: string[] } } };
+  assert.deepEqual([...SERVICE_PROBE_ENV], schema.$defs.ServiceProbeEnv.const);
+});
+
+test("the services types describe schema-valid tables, probe messages and events", () => {
+  const config: ServicesConfig = {
+    services: {
+      cart: { start: ["node", "src/server.js"], runtime: "node", port: 4001, database: "checkout", periodic: [{ name: "retry", every_ms: 1000 }] },
+      inventory: { start: ["./bin/inventory"], runtime: "other", port: 4003, ready: "/status" },
+    },
+    slices: { checkout: { services: ["cart", "inventory"] } },
+    databases: { checkout: { engine: "postgres", migrations: "db/migrations" } },
+  };
+  assert.ok(validate("services", "ServicesConfig", config));
+  const trace_id = "e57fce2c132181f13b920beb08962d01";
+  const messages: ServiceProbeMessage[] = [
+    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "plumb-probe-node 0.1.0" },
+    { type: "work", items: [{ kind: "request", id: "POST /cart", trace_id }], next_due_ms: null },
+    { type: "escaped", api: "worker_threads" },
+    { type: "log", level: "info", text: "up" },
+    { type: "record", origin: { process: "service:cart", trace_id }, body: { kind: "job", phase: "queued", queue: "emails", job: "send", id: "1" } },
+    { type: "reply", id: 1, result: { now_ms: 0, fired: 0, pending: 0, next_due_ms: null } },
+    { type: "reply", id: 2, error: "no" },
+  ];
+  for (const m of messages) assert.ok(validate("protocol", "ServiceProbeMessage", m), JSON.stringify(m));
+  const commands: ServiceProbeCommand[] = [
+    { type: "welcome", session: "s1", clock: "virtual", now_ms: 0, seed: 0, periodic: [] },
+    { type: "clock.advance", id: 1, to_ms: 10 },
+    { type: "clock.now", id: 2 },
+  ];
+  for (const c of commands) assert.ok(validate("protocol", "ServiceProbeCommand", c), JSON.stringify(c));
+  const body: ServiceBody = { kind: "request", phase: "answered", method: "GET", path: "/cart", status: 200 };
+  const event: Event = { seq: 0, t: 0, stream: "service", run: "r1", cause: "a1", origin: { process: "service:cart", trace_id }, body };
+  assert.ok(validate("timeline", "Event", event));
+  const diverged: DivergeResult = {
+    run: "r9",
+    baseline: "r7",
+    outcome: "diverged",
+    aligned: 3,
+    same_inputs: false,
+    bytes: 400,
+    first: {
+      kind: "changed",
+      line: "the total differed",
+      process: "browser",
+      event,
+      counterpart: { ...event, run: "r7" },
+      causes: [{ process: "service:pricing", line: "a query returned 2 rows where it returned 1", seq: 2, baseline_seq: 2 }],
+      frames: {},
+    },
+  };
+  assert.ok(validate("protocol", "DivergeResult", diverged));
 });
