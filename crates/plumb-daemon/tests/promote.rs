@@ -163,6 +163,30 @@ async fn checkout(daemon: &Daemon, s: &str) {
         json!({"role": "button", "name": "Pay", "within": {"role": "dialog", "name": "Payment"}});
     let calls = [
         (
+            Method::SnapshotRestore,
+            json!({"session": s, "id": format!("sha256:{}", "a".repeat(64))}),
+        ),
+        (
+            Method::ActPerform,
+            json!({"session": s, "intent": "choose", "locator": {"role": "combobox", "name": "Saved card"}, "text": "Visa \\ 4242"}),
+        ),
+        (
+            Method::AppLifecycle,
+            json!({"session": s, "event": "push", "payload": {"title": "Paid", "a-b": [1, null], "__proto__": {"x": true}}}),
+        ),
+        (
+            Method::AppLifecycle,
+            json!({"session": s, "event": "background"}),
+        ),
+        (
+            Method::ClockAdvance,
+            json!({"session": s, "to": "next_timer"}),
+        ),
+        (
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "status", "name": "Broken"}, "expect": {"visible": true}}),
+        ),
+        (
             Method::AppOpen,
             json!({"session": s, "url": "http://localhost:8080/checkout"}),
         ),

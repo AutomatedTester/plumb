@@ -5,6 +5,11 @@ import { expect, promoted } from "../src/index.ts";
 promoted(
   "pays by card",
   async (session) => {
+    await session.caller.call("snapshot.restore", { session: session.id, id: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
+    await session.app.role("combobox", "Saved card").choose("Visa \\ 4242");
+    await session.lifecycle({ event: "push", payload: { ["__proto__"]: { x: true }, "a-b": [1, null], title: "Paid" } });
+    await session.lifecycle({ event: "background" });
+    await session.caller.call("clock.advance", { session: session.id, to: "next_timer" });
     await session.open("http://localhost:8080/checkout");
     await session.app.role("textbox", "Card \"number\"").type("4242 4242");
     await session.app.role("dialog", "Payment").role("button", "Pay").tap();
