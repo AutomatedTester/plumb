@@ -193,14 +193,21 @@ impl Handle {
 /// parts are dropped and their handles name nothing.
 pub const STASH_BYTES: usize = 64 * 1024 * 1024;
 
+/// What a stash handle reads: the rest of a cut list, or of a cut text
+/// (such as a response body), from the handle's offset on.
+pub enum Part {
+    List(Vec<Value>),
+    Text(String),
+}
+
 #[derive(Default)]
 struct Kept {
-    parts: HashMap<u64, Arc<Vec<Value>>>,
+    parts: HashMap<u64, Arc<Part>>,
     order: VecDeque<(u64, usize)>,
     bytes: usize,
 }
 
-/// The rest of each cut list, until it is read or pushed out.
+/// The rest of each cut list or text, until it is pushed out.
 pub struct Stash {
     daemon: String,
     next: AtomicU64,
@@ -235,13 +242,25 @@ impl Stash {
 
     /// Keeps `items` and returns the handle that reads them.
     pub fn keep(&self, items: Vec<Value>) -> String {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
         let size: usize = items
             .iter()
             .map(|v| serde_json::to_string(v).map_or(0, |s| s.len()))
             .sum();
+        let n = self.put(Part::List(items), size);
+        self.handle(n, 0)
+    }
+
+    /// Keeps `text` and returns its number: `handle(n, offset)` reads it
+    /// from the byte `offset` on.
+    pub fn keep_text(&self, text: String) -> u64 {
+        let size = text.len();
+        self.put(Part::Text(text), size)
+    }
+
+    fn put(&self, part: Part, size: usize) -> u64 {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
         let mut kept = self.kept.lock().expect("stash lock");
-        kept.parts.insert(n, Arc::new(items));
+        kept.parts.insert(n, Arc::new(part));
         kept.order.push_back((n, size));
         kept.bytes += size;
         while kept.bytes > STASH_BYTES && kept.order.len() > 1 {
@@ -251,11 +270,11 @@ impl Stash {
             kept.parts.remove(&old);
             kept.bytes -= size;
         }
-        self.handle(n, 0)
+        n
     }
 
-    /// The items a stash handle names, if this stash still has them.
-    pub fn get(&self, daemon: &str, n: u64) -> Option<Arc<Vec<Value>>> {
+    /// The part a stash handle names, if this stash still has it.
+    pub fn get(&self, daemon: &str, n: u64) -> Option<Arc<Part>> {
         if daemon != self.daemon {
             return None;
         }

@@ -14,9 +14,9 @@ use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
-        HandleReadParams, ItemOutcome, Method, NextCall, Node, Outcome, RunItem, RunResult,
-        SessionForkParams, SessionNewParams, SessionNewResult, SessionRef, TimelineQueryParams,
-        TreeGetParams, TreeOp,
+        HandleReadParams, HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node,
+        Outcome, RunItem, RunResult, SessionForkParams, SessionNewParams, SessionNewResult,
+        SessionRef, TimelineQueryParams, TreeGetParams, TreeOp,
     },
     timeline::Event,
 };
@@ -27,7 +27,7 @@ use crate::{
     bound::{self, DEFAULT_MAX_BYTES},
     capability_denied,
     engine::{Engine, EngineResult, Session},
-    handle::{Handle, Stash},
+    handle::{Handle, Part, Stash},
     Dispatch,
 };
 
@@ -562,7 +562,18 @@ impl Daemon {
                 Ok(events_reply(all, &query, budget, true))
             }
             Handle::Stash { daemon, n, offset } => {
-                let items = self.stash.get(&daemon, n).ok_or_else(gone)?;
+                let part = self.stash.get(&daemon, n).ok_or_else(gone)?;
+                let items = match &*part {
+                    Part::List(items) => items,
+                    Part::Text(text) => {
+                        let rest = text
+                            .get(offset..)
+                            .filter(|r| !r.is_empty())
+                            .ok_or_else(gone)?;
+                        let frame = json!({"value": "", "bytes": 0, "handles": []});
+                        return Ok(self.text_cut(frame, "value", n, offset, rest, budget));
+                    }
+                };
                 let rest = items
                     .get(offset..)
                     .filter(|r| !r.is_empty())
@@ -588,6 +599,77 @@ impl Daemon {
                 Ok(reply)
             }
         }
+    }
+
+    /// An `http.send` reply within `budget`. A response body that does not
+    /// fit keeps its first part in `text`, JSON given as text, and a handle
+    /// reads the rest (spec/protocol.schema.json, `HttpSendResult`).
+    fn http_reply(&self, result: HttpSendResult, budget: u64) -> EngineResult<Value> {
+        let mut reply = to_value(result)?;
+        reply["bytes"] = json!(0);
+        reply["handles"] = json!([]);
+        bound::sized(&mut reply);
+        if reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+            return Ok(reply);
+        }
+        let body = reply.as_object_mut().and_then(|r| r.remove("body"));
+        let text = match body {
+            Some(body) => body.to_string(),
+            None => reply["text"].as_str().unwrap_or_default().to_owned(),
+        };
+        reply["text"] = json!("");
+        if text.is_empty() || bound::len(&reply) + self.stash.longest_handle() as u64 + 8 > budget {
+            return Err(plumb_protocol::tool::ToolError::Internal(format!(
+                "the http.send reply does not fit max_bytes {budget} even without its body"
+            ))
+            .into());
+        }
+        let n = self.stash.keep_text(text.clone());
+        Ok(self.text_cut(reply, "text", n, 0, &text, budget))
+    }
+
+    /// `frame` with `rest`, the text of stash part `n` from byte `offset`
+    /// on, at `key`: whole when it fits `budget`, else its longest leading
+    /// part that fits beside a handle for what follows. At least one
+    /// character is kept, so following handles always makes progress.
+    fn text_cut(
+        &self,
+        frame: Value,
+        key: &str,
+        n: u64,
+        offset: usize,
+        rest: &str,
+        budget: u64,
+    ) -> Value {
+        let with = |end: usize| {
+            let mut reply = frame.clone();
+            reply[key] = json!(&rest[..end]);
+            reply["handles"] = if end < rest.len() {
+                json!([self.stash.handle(n, offset + end)])
+            } else {
+                json!([])
+            };
+            bound::sized(&mut reply);
+            reply
+        };
+        let fits = |r: &Value| r["bytes"].as_u64().unwrap_or(u64::MAX) <= budget;
+        let whole = with(rest.len());
+        if fits(&whole) {
+            return whole;
+        }
+        let ends: Vec<usize> = rest.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+        // The longest leading part that fits: escaping makes the reply
+        // grow with the part, never shrink.
+        let (mut lo, mut hi) = (0usize, ends.len() - 1);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(&with(ends[mid])) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        with(ends[lo])
     }
 
     /// Calls that name a session wait their turn on it.
@@ -642,7 +724,12 @@ impl Daemon {
                 to_value(engine.session_promote(session, decode(params)?).await?)
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
-            Method::HttpSend => to_value(engine.http_send(session, decode(params)?).await?),
+            Method::HttpSend => {
+                let params: HttpSendParams = decode(params)?;
+                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+                let result = engine.http_send(session, params).await?;
+                self.http_reply(result, budget)
+            }
             Method::ComponentMount => {
                 to_value(engine.component_mount(session, decode(params)?).await?)
             }
