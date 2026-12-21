@@ -71,6 +71,42 @@ pub fn file_name(test: &str) -> String {
         .collect()
 }
 
+/// How a tape writes the app's origin (spec/world.md, "Tapes").
+pub const APP: &str = "{app}";
+
+/// The origin of the URL an app is opened at, as the browser writes it:
+/// `None` for a URL with no network origin, such as `about:blank`.
+pub fn app_origin(url: &str) -> Option<String> {
+    if !(url.contains("://")) {
+        return None;
+    }
+    crate::drift::origin(url)
+}
+
+/// `url` as a tape writes it: the app's origin becomes [`APP`].
+pub fn to_taped(url: &str, app: Option<&str>) -> String {
+    match app.and_then(|app| url.strip_prefix(app)) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '?', '#']) => {
+            format!("{APP}{rest}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// A taped URL as the current session sends it: [`APP`] becomes the
+/// app's origin, once the app is open.
+pub fn from_taped(url: &str, app: Option<&str>) -> String {
+    match (url.strip_prefix(APP), app) {
+        (Some(rest), Some(app)) => format!("{app}{rest}"),
+        _ => url.to_owned(),
+    }
+}
+
+/// Whether a taped URL is the app's own.
+pub fn is_app_url(url: &str) -> bool {
+    url.starts_with(APP)
+}
+
 /// Checks that no two tests of a suite record to the same tape. `tests`
 /// are the suite's test names; the error names the first clash.
 pub fn check_unique<'a>(tests: impl IntoIterator<Item = &'a str>) -> Result<(), WorldError> {
@@ -162,6 +198,49 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn the_apps_origin_is_taped_as_a_placeholder() {
+        let app = Some("http://127.0.0.1:41733");
+        assert_eq!(
+            to_taped("http://127.0.0.1:41733/runs?x=1", app),
+            "{app}/runs?x=1"
+        );
+        assert_eq!(to_taped("http://127.0.0.1:41733", app), "{app}");
+        // Another port, another origin, or no app yet: as it is.
+        assert_eq!(
+            to_taped("http://127.0.0.1:417331/runs", app),
+            "http://127.0.0.1:417331/runs"
+        );
+        assert_eq!(
+            to_taped("https://api.test/runs", app),
+            "https://api.test/runs"
+        );
+        assert_eq!(
+            to_taped("http://127.0.0.1:41733/runs", None),
+            "http://127.0.0.1:41733/runs"
+        );
+        assert_eq!(
+            from_taped("{app}/runs", Some("http://127.0.0.1:5")),
+            "http://127.0.0.1:5/runs"
+        );
+        assert_eq!(from_taped("{app}/runs", None), "{app}/runs");
+        assert!(is_app_url("{app}/runs"));
+        assert!(!is_app_url("https://api.test/{app}"));
+    }
+
+    #[test]
+    fn an_apps_origin_comes_from_the_url_it_opens() {
+        assert_eq!(
+            app_origin("http://127.0.0.1:41733/#/runs").as_deref(),
+            Some("http://127.0.0.1:41733")
+        );
+        assert_eq!(
+            app_origin("HTTPS://App.Test:443/x?y").as_deref(),
+            Some("https://app.test")
+        );
+        assert_eq!(app_origin("about:blank"), None);
     }
 
     #[test]
