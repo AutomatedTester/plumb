@@ -1,0 +1,13 @@
+{
+  "name": "@plumb/checkout",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A small checkout built to be tested: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/python.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node scripts/python.ts test && node --test --test-force-exit \"test/**/*.test.ts\""
+  }
+}

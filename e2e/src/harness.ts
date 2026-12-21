@@ -18,7 +18,8 @@
 // --record-tapes and a local live view server answers.
 //
 // Each test gets its own session, named after the test, and opens the live
-// view at a deep link.
+// view at a deep link. The session ends when the test does, so its browser
+// is gone before the next test starts one.
 // Tests come from this module's test(): a tool error is reported as a TODO
 // naming the tool error, never as a pass or a fail of the live view.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -46,31 +47,49 @@ const skip =
 export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
   nodeTest(name, { skip }, async (t) => {
     current = undefined;
+    const mine: Session[] = [];
     try {
-      await running.run(name, () => fn(t));
+      await running.run({ title: name, sessions: mine }, () => fn(t));
     } catch (error) {
       const detail = toolErrorOf(error);
       if (detail === undefined) {
         // The app's failure: say where its frame and tree are.
-        const opened = openedNow();
-        const evidence = opened && (await evidenceOf(opened.session).catch(() => undefined));
-        if (evidence) t.diagnostic(evidenceNote(evidence, opened?.dir));
+        const last = openedNow();
+        const evidence = last && (await evidenceOf(last.session).catch(() => undefined));
+        if (evidence) t.diagnostic(evidenceNote(evidence, last?.dir));
         throw error;
       }
       t.diagnostic(`tool_error: ${detail}`);
       t.todo(`tool_error: ${detail}`);
+    } finally {
+      // After the evidence is read: ending the session finishes its run.
+      await endSessions(mine);
     }
   });
 }
 
-/** The title of the suite test whose code is running. */
-const running = new AsyncLocalStorage<string>();
+/** Every session opened and not yet ended, whichever test opened it. */
+const live = new Set<Session>();
+
+/** Ends those of `sessions` not yet ended. The run records how it ended;
+ * the test's result is its checks'. */
+async function endSessions(sessions: Iterable<Session>): Promise<void> {
+  for (const session of [...sessions]) {
+    if (!live.delete(session)) continue;
+    await session.end().catch(() => undefined);
+  }
+}
+
+/** The suite test whose code is running: its title, and the sessions it
+ * opened, which end when it does. A test that timed out ends its own when
+ * its code settles, never another test's. */
+const running = new AsyncLocalStorage<{ title: string; sessions: Session[] }>();
 
 /** What session.new is told about the running test: its name as Plumb
  * records the test's result (`@plumb/e2e::<title>`), so the session's run
  * is the run of that test. Outside a suite test, nothing. */
 export function sessionOptions(): { test?: string } {
-  const title = running.getStore();
+  const title = running.getStore()?.title;
   return title === undefined ? {} : { test: `@plumb/e2e::${title}` };
 }
 
@@ -116,7 +135,6 @@ export interface Opened {
 /** Registers the suite's setup and teardown, and returns how to open the view. */
 export function liveViewSuite(): (link?: { run?: string; event?: number }) => Promise<Opened> {
   const children: ChildProcess[] = [];
-  const sessions: Session[] = [];
   let caller: Caller | undefined;
   let client: PlumbClient | undefined;
   let server: RunningServer | undefined;
@@ -146,7 +164,8 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
 
   after(async () => {
     try {
-      for (const session of sessions) await session.end().catch(() => undefined);
+      // Sessions opened outside a test, or by a test that never settled.
+      await endSessions(live);
       client?.close();
       await server?.close();
     } finally {
@@ -156,7 +175,8 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
 
   return async (link = {}) => {
     const session = await Session.start(caller!, sessionOptions());
-    sessions.push(session);
+    live.add(session);
+    running.getStore()?.sessions.push(session);
     current = { session, dir: target === "plumb" ? repo : undefined };
     const params = new URLSearchParams();
     if (link.run) params.set("run", link.run);

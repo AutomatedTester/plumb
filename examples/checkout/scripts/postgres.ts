@@ -1,0 +1,98 @@
+// A throwaway Postgres server for the checkout's tests and for running the
+// app by hand: a fresh cluster in a temporary directory, on a free port,
+// with each database built from its migrations.
+//
+// Postgres is found through PLUMB_POSTGRES_BIN (its bin directory), then
+// `pg_config --bindir`, then /usr/lib/postgresql/<version>/bin. It will not
+// run as root.
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const DB = join(import.meta.dirname, "../db");
+
+/** The bin directory of a usable Postgres, or why there is none. */
+export function findPostgres(): { bin: string } | { missing: string } {
+  if (process.getuid?.() === 0) return { missing: "Postgres will not run as root" };
+  const candidates: string[] = [];
+  const given = process.env["PLUMB_POSTGRES_BIN"];
+  if (given) candidates.push(given);
+  const config = spawnSync("pg_config", ["--bindir"], { encoding: "utf8" });
+  if (config.status === 0) candidates.push(config.stdout.trim());
+  const lib = "/usr/lib/postgresql";
+  if (existsSync(lib)) {
+    const versions = readdirSync(lib).filter((v) => /^\d+$/.test(v)).sort((a, b) => Number(b) - Number(a));
+    candidates.push(...versions.map((v) => join(lib, v, "bin")));
+  }
+  const bin = candidates.find((dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")));
+  return bin ? { bin } : { missing: "no Postgres found: set PLUMB_POSTGRES_BIN to its bin directory" };
+}
+
+/** A port nothing listens on right now. */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() => (typeof address === "object" && address ? resolve(address.port) : reject(new Error("no port"))));
+    });
+  });
+}
+
+export interface Postgres {
+  /** The URL of a database on this server. */
+  url(database: string): string;
+  /** Creates a database and applies db/<name>/migrations in name order. */
+  createDatabase(name: string): void;
+  stop(): void;
+}
+
+function run(program: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
+  const result = spawnSync(program, args, { encoding: "utf8", env });
+  if (result.error) throw new Error(`cannot run ${program}: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}: ${result.stderr}`);
+  return result.stdout;
+}
+
+/** Starts a fresh server. Stop it when done; it is deleted with its data. */
+export async function startPostgres(bin: string): Promise<Postgres> {
+  const dir = mkdtempSync(join(tmpdir(), "checkout-pg-"));
+  const data = join(dir, "data");
+  const port = await freePort();
+  try {
+    run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
+    const options = `-p ${port} -k '${dir}' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
+    run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
+  } catch (error) {
+    // A server that started but did not answer in time is stopped too.
+    spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  const url = (database: string) => `postgres://postgres@127.0.0.1:${port}/${database}`;
+  const psql = (database: string, args: string[]) =>
+    run(join(bin, "psql"), ["--no-psqlrc", "--quiet", "--set", "ON_ERROR_STOP=1", "--dbname", url(database), ...args]);
+  let stopped = false;
+  return {
+    url,
+    createDatabase(name) {
+      psql("postgres", ["--command", `CREATE DATABASE "${name}"`]);
+      const migrations = join(DB, name, "migrations");
+      for (const file of readdirSync(migrations).filter((f) => f.endsWith(".sql")).sort()) {
+        psql(name, ["--single-transaction", "--file", join(migrations, file)]);
+      }
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      try {
+        run(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  };
+}

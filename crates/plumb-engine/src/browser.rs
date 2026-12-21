@@ -24,12 +24,15 @@ use plumb_browser::{
     BrowserSession,
 };
 use plumb_build::components::page_url;
-use plumb_daemon::engine::{EngineResult, Session};
+use plumb_daemon::{
+    capability_denied,
+    engine::{EngineResult, Session},
+};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
-        ComponentMountParams, ComponentMountResult, Error, ErrorKind, Node, Outcome,
+        AssertResult, AssertStateParams, Capability, ClockAdvanceParams, ClockAdvanceResult,
+        ClockState, ComponentMountParams, ComponentMountResult, Error, ErrorKind, Node, Outcome,
         ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
     },
     timeline::{
@@ -496,6 +499,14 @@ impl Browsers {
         self.live.lock().expect("session map lock").get(id).cloned()
     }
 
+    /// Whether a pass-through host answered any of the session's requests
+    /// so far; `false` for a session with no browser.
+    pub(crate) fn passed_through(&self, session: &Session) -> bool {
+        self.live_of(&session.id)
+            .and_then(|live| live.writer.annotator.get().map(|a| a.passed_through()))
+            .unwrap_or(false)
+    }
+
     /// Starts the session's browser and run. `tape` names the test whose
     /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
@@ -505,6 +516,51 @@ impl Browsers {
         run: RunOptions,
         tape: Option<&str>,
     ) -> EngineResult<()> {
+        // What the session was granted, before anything starts: a denial
+        // is the caller's to fix, not Plumb's failure.
+        let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        let session_clock = world::clock(world.as_ref())?;
+        let granted = |c: Capability| session.capabilities.contains(&c);
+        if !matches!(session_clock, SessionClock::Virtual(_)) && !granted(Capability::RealClock) {
+            let why = match &world {
+                None => "the repository's plumb.toml has no [world], so the session runs on a real clock",
+                Some(_) => "the session's world runs on a real clock",
+            };
+            return Err(capability_denied(
+                &[Capability::RealClock],
+                &session.capabilities,
+                why,
+            ));
+        }
+        // Without a world nothing is gated, so nothing is recorded.
+        let recording = self.tapes == plumb_world::gate::Mode::Record && world.is_some();
+        if recording && !granted(Capability::Record) {
+            return Err(capability_denied(
+                &[Capability::Record],
+                &session.capabilities,
+                "this daemon records tapes from the real network",
+            ));
+        }
+        let open = world
+            .as_ref()
+            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
+        if open && !granted(Capability::PassThrough) {
+            return Err(capability_denied(
+                &[Capability::PassThrough],
+                &session.capabilities,
+                "the session's world is open (network = \"open\"), so every request goes to the \
+                 real network",
+            ));
+        }
+        // Without pass_through, the world's pass-through hosts are closed:
+        // their requests are refused by name, like any undeclared request.
+        let mut closed = Vec::new();
+        let world = world.map(|mut w| {
+            if !granted(Capability::PassThrough) {
+                closed = w.pass_through.take().unwrap_or_default();
+            }
+            w
+        });
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
                 "no browser: set PLUMB_CHROMEDRIVER to a chromedriver matching your Chrome \
@@ -512,11 +568,7 @@ impl Browsers {
                     .into(),
             )
         })?;
-        let world = world::for_session(self.world.as_ref(), session.test.as_deref());
-        let open_world = world
-            .as_ref()
-            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
-        let session_clock = world::clock(world.as_ref())?;
+        let open_world = open;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         if self.stopping.load(Ordering::SeqCst) {
@@ -563,6 +615,22 @@ impl Browsers {
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
             record::subscribe(tab.bidi(), tab.context()).await?;
+            if !closed.is_empty() {
+                writer.append(
+                    Stream::Log,
+                    None,
+                    json!({
+                        "level": "info",
+                        "source": "plumb",
+                        "text": format!(
+                            "pass-through hosts {} are closed, so their requests are {}: the \
+                             session was not granted the pass_through capability",
+                            closed.join(", "),
+                            if recording { "recorded to the tape" } else { "refused by name" },
+                        ),
+                    }),
+                )?;
+            }
             // Before any page loads: every request of the test is gated.
             let gate = match &world {
                 Some(world) => {

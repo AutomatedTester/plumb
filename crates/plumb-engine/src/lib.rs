@@ -17,6 +17,7 @@
 mod browser;
 mod components;
 mod gate;
+mod promote;
 mod snapshots;
 pub mod view;
 pub mod world;
@@ -32,15 +33,15 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
-use plumb_daemon::engine::{Engine, EngineResult, Session};
+use plumb_daemon::engine::{Engine, EngineResult, PromoteTarget, Session, Written};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, ComponentMountParams, ComponentMountResult, DivergeParams, DivergeResult,
-        Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem, SessionSnapshot,
-        SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
+        ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
+        DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
+        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -593,6 +594,51 @@ impl Engine for Wired {
 
     async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {
         self.recorded(run, true, move |d| d.test(&params)).await
+    }
+
+    /// A session whose app reached a pass-through host cannot be promoted:
+    /// its test would need the real network, which no tape replays.
+    async fn promote_to(
+        &self,
+        session: &Session,
+        params: &SessionPromoteParams,
+    ) -> EngineResult<PromoteTarget> {
+        if self.browsers.passed_through(session) {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                "the session's app reached a pass-through host, so a test made from it would \
+                 need the real network: start a session without the pass_through capability \
+                 and repeat its steps",
+            )
+            .with_next(vec![NextCall {
+                method: Method::SessionNew,
+                params: Some({
+                    let mut params = json!({
+                        "capabilities": session
+                            .capabilities
+                            .iter()
+                            .filter(|c| **c != Capability::PassThrough)
+                            .collect::<Vec<_>>(),
+                    });
+                    if let Some(test) = &session.test {
+                        params["test"] = json!(test);
+                    }
+                    params
+                }),
+                why: Some("a session whose requests are all fixtures or tape".into()),
+            }]));
+        }
+        promote::target(&self.root, session, params)
+    }
+
+    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
+        let (root, target, code) = (self.root.clone(), target.clone(), code.to_owned());
+        tokio::task::spawn_blocking(move || promote::write(&root, &target, &code))
+            .await
+            .unwrap_or_else(|e| {
+                Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
+            })?;
+        Ok(Written::default())
     }
 }
 
