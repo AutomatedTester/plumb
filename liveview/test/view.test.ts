@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { find, outline, type AxNode } from "../src/outline.ts";
 import type { Locator } from "../src/outline.ts";
-import { formatHash, initial, loaded, parseHash, render, update, type State } from "../src/view.ts";
+import { REMEMBERED_RUN, formatHash, initial, loaded, parseHash, render, startingRun, update, type State } from "../src/view.ts";
 import type { DivergeResult } from "../src/model.ts";
 import { fixture, fixtureIds } from "./helpers.ts";
 
@@ -294,4 +294,13 @@ test("a divergence that could not be read says so and still shows the run", () =
   const region = one(ax, { role: "region", name: "First divergence" });
   one(region, { role: "note", name: "The divergence could not be read: diverge.json: 500 Internal Server Error" });
   one(ax, { role: "table", name: "Events" });
+});
+
+test("the view opens the deep link's run, else the run chosen last if it is still there", () => {
+  const runs = withRuns().runs;
+  assert.equal(REMEMBERED_RUN, "plumb.view.selected");
+  assert.deepEqual(startingRun({ run: "checkout-fail", event: 3 }, "checkout-pass", runs), { run: "checkout-fail", event: 3 });
+  assert.deepEqual(startingRun({}, "checkout-pass", runs), { run: "checkout-pass" });
+  assert.deepEqual(startingRun({}, "a run since removed", runs), {});
+  assert.deepEqual(startingRun({}, null, runs), {});
 });

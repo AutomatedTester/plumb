@@ -1,0 +1,11 @@
+{
+  "session": "s-1",
+  "run": "r-1",
+  "snapshot": {
+    "name": "two-runs-one-failed",
+    "setup": "e2e/snapshots/runs.ts#twoRunsOneFailed",
+    "inputs": "sha256:abababababababababababababababababababababababababababababababab",
+    "id": "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa",
+    "restored": true
+  }
+}
