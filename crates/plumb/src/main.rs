@@ -191,9 +191,83 @@ fn parse_stream(s: &str) -> Result<Stream, String> {
 /// The engine behind `plumb up` and the built-in daemon, for the repository
 /// the command runs in: the nearest directory up from here holding a
 /// `plumb.toml`, or else the current directory.
+/// The engine for this repo. It keeps browsers warm between sessions, so
+/// whoever starts it shuts it down before exiting (see [`stopped`]).
 fn engine() -> Result<Wired, String> {
     let root = this_repo()?;
-    Wired::for_repo(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))
+    Wired::for_repo(&root)
+        .map(Wired::keeping_browsers_warm)
+        .map_err(|e| format!("cannot open {}: {e}", root.display()))
+}
+
+/// Resolves when the process is asked to stop, by SIGTERM or SIGINT
+/// (Ctrl-C), with the exit code shells give a process that signal ended
+/// (143 or 130). The caller then shuts its daemon down, closing the
+/// browsers it keeps warm, which a process killed outright leaves behind.
+/// A second signal while that runs exits at once.
+///
+/// The handlers are in place when this returns, before the future is
+/// first polled: a signal that comes as soon as the daemon says it is
+/// listening still stops it cleanly.
+fn stopped() -> impl std::future::Future<Output = u8> {
+    let mut signals = Signals::new();
+    async move {
+        let code = signals.next().await;
+        tokio::spawn(async move {
+            let again = signals.next().await;
+            std::process::exit(i32::from(again));
+        });
+        code
+    }
+}
+
+/// The signals that stop Plumb, listened for from when it is made.
+struct Signals {
+    #[cfg(unix)]
+    both: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let both = match (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                (Ok(term), Ok(int)) => Some((term, int)),
+                _ => None,
+            };
+            Self { both }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// The next signal's exit code.
+    async fn next(&mut self) -> u8 {
+        #[cfg(unix)]
+        {
+            match &mut self.both {
+                Some((term, int)) => {
+                    tokio::select! {
+                        _ = term.recv() => 143,
+                        _ = int.recv() => 130,
+                    }
+                }
+                // Without signal handlers, only an outright kill stops it.
+                None => std::future::pending().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            130
+        }
+    }
 }
 
 /// The repository the command runs in (see [`repo_root`]).
@@ -337,11 +411,17 @@ async fn main() -> ExitCode {
                     }
                 }
                 let daemon = Daemon::new(engine);
-                let daemon = match capabilities {
+                let daemon = Arc::new(match capabilities {
                     Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
                     None => daemon,
+                });
+                // A signal is how a daemon is stopped: a clean stop, 0.
+                let code = tokio::select! {
+                    code = serve(listen, "plumb daemon", daemon.clone()) => code,
+                    _ = stopped() => 0,
                 };
-                serve(listen, "plumb daemon", Arc::new(daemon)).await
+                daemon.shutdown().await;
+                code
             }
             Err(e) => {
                 eprintln!("plumb: {e}");
@@ -372,7 +452,10 @@ async fn main() -> ExitCode {
                     }
                 },
             };
-            let code = mcp::serve(url).await;
+            let code = tokio::select! {
+                code = mcp::serve(url) => code,
+                code = stopped() => code,
+            };
             if let Some(daemon) = ours {
                 daemon.shutdown().await;
             }
@@ -513,9 +596,20 @@ where
             }
         },
     };
-    let result = match Client::connect(&url).await {
-        Ok(client) => body(client).await,
-        Err(e) => Err(e),
+    let work = async {
+        match Client::connect(&url).await {
+            Ok(client) => body(client).await,
+            Err(e) => Err(e),
+        }
+    };
+    // A daemon of its own stops with the command, even one stopped by a
+    // signal (plumb watch runs until Ctrl-C).
+    let result = match &ours {
+        Some(_) => tokio::select! {
+            result = work => result,
+            code = stopped() => Ok(code),
+        },
+        None => work.await,
     };
     // Before the process exits: the engine closes the browsers it kept
     // warm, which a process exiting would leave behind.

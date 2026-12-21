@@ -211,6 +211,36 @@ async fn up_reports_its_address_and_answers_the_protocol() {
     assert_eq!(reply["error"]["data"]["kind"], "not_found", "{reply}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
+    // Shutting down closes the browsers the daemon keeps warm, which a
+    // process killed outright leaves running, with their profiles.
+    for signal in ["TERM", "INT"] {
+        let repo = tempfile::tempdir().unwrap();
+        let mut child = plumb()
+            .current_dir(repo.path())
+            .args(["up", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("plumb daemon listening on "), "{line:?}");
+        let sent = std::process::Command::new("kill")
+            .args([format!("-{signal}"), child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "SIG{signal}: {status:?}");
+    }
+}
+
 /// Starts `plumb up` with `args` in a repo of its own and returns it with
 /// the URL it listens on.
 fn up(args: &[&str]) -> (KillOnDrop, tempfile::TempDir, String) {
