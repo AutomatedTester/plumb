@@ -1,0 +1,23 @@
+# The conformance fixtures
+
+One small HTTP service per probe language (and per server library where a
+probe instruments more than one: `python` serves with `http.server`,
+`python-aiohttp` with aiohttp), each answering the same `GET`
+paths the same way, so the suite in `test/` checks every probe with the
+same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
+`0`) and prints `listening <port>` on its own line once it does.
+
+| Path | Answer |
+| --- | --- |
+| `/hello` | 200 `hello` |
+| `/status?code=N` | status `N` |
+| `/later?ms=N` | 200 `later N`, after a timer of `N` ms on the runtime's clock |
+| `/now` | JSON `{"now": <the runtime's wall clock in ms>, "monotonic": <its monotonic clock in ms>}` |
+| `/random` | JSON `{"random": <the runtime's random float>}` |
+| `/call?url=U` | 200 with the body of `GET U`, made with the runtime's usual HTTP client (`fetch` in Node.js, `urllib.request` in Python, `ClientSession` on aiohttp); `via=http` uses the lower-level one (`http.get`, `http.client`) |
+| `POST /call` | the same, with `U` as the request's body, read in full before the call |
+| `/declare?id=X` | declares work `X` through the probe's API, 200 |
+| `/end?id=X` | ends the work declared as `X`, 200 |
+
+A fixture uses the probe's API only where the probe is loaded, and runs
+unchanged without it.

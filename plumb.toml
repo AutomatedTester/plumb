@@ -5,6 +5,10 @@
 [build.targets."cargo:plumb-protocol"]
 inputs = ["spec"]
 
+# The MCP server's tests check its tools against the spec's examples.
+[build.targets."cargo:plumb-mcp"]
+inputs = ["spec"]
+
 # The client's tests read spec/ and drive the plumb binary's mock server.
 [build.targets."npm:@plumb/client"]
 inputs = ["spec"]
@@ -43,6 +47,26 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 [build.targets."cargo:plumb-engine"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
+# The [components] table names the components a test can mount alone in a
+# real browser, with props (spec/components.md). Each is a node of the build
+# graph, component:<name>, over its module, harness and tests and what they
+# import: it builds the component's harness page and runs its tests, which
+# reach a daemon through PLUMB_BIN, as the e2e suite's do.
+[components.outcome-badge]
+module = "liveview/src/badge.ts"
+export = "OutcomeBadge"
+harness = "liveview/test/harness.ts"
+tests = ["liveview/test/badge.component.ts"]
+
+[build.targets."component:outcome-badge"]
+deps = ["cargo:plumb"]
+world = true
+env = [
+  "PLUMB_BIN", "PLUMB_BROWSER",
+  "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS",
+  "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS",
+]
+
 # The [world] table declares the world each test runs in: fixtures, tapes,
 # pass-through hosts, periodic polls, the clock, the random seed, device
 # settings and snapshots, with per-test overrides. spec/world.md says what
@@ -76,6 +100,10 @@ response = { file = "liveview/dist/index.html", headers = { content-type = "text
 match = { method = "GET", url = "http://*/app.js" }
 response = { file = "liveview/dist/app.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
+[world.overrides.fixtures.liveview-badge]
+match = { method = "GET", url = "http://*/badge.js" }
+response = { file = "liveview/dist/badge.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
 [world.overrides.fixtures.liveview-dom]
 match = { method = "GET", url = "http://*/dom.js" }
 response = { file = "liveview/dist/dom.js", headers = { content-type = "text/javascript; charset=utf-8" } }
@@ -95,18 +123,6 @@ response = { file = "liveview/dist/view.js", headers = { content-type = "text/ja
 [world.overrides.fixtures.liveview-vnode]
 match = { method = "GET", url = "http://*/vnode.js" }
 response = { file = "liveview/dist/vnode.js", headers = { content-type = "text/javascript; charset=utf-8" } }
-
-# Tests that start from a snapshot. Each snapshot's setup function, in
-# e2e/snapshots, builds the browser state through the live view; the e2e
-# harness runs it and saves the snapshot the first time a test needs it,
-# and Plumb restores it for every test session after that, until its inputs
-# change.
-[world.snapshots.chose-checkout-fail]
-setup = "e2e/snapshots/runs.ts#choseCheckoutFail"
-
-[[world.overrides]]
-tests = "@plumb/e2e::the view reopens the run chosen last"
-snapshot = "chose-checkout-fail"
 
 # Other fields, for reference:
 #

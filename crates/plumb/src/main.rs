@@ -2,22 +2,25 @@
 //! protocol; this binary also contains the daemon itself.
 //!
 //! Exit codes: 0 pass, 1 fail, 2 the request was wrong (bad arguments, an
-//! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
+//! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail;
+//! a session denied a capability exits 3 too, spec/agents.md).
 
 mod client;
+mod mcp;
+mod methods;
 mod tapes;
 mod watch;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use client::{Client, Failure};
 use plumb_daemon::Daemon;
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
-        DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome, RunResult,
-        TimelineQueryResult,
+        Capability, DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome,
+        RunResult, TimelineQueryResult,
     },
     timeline::Stream,
 };
@@ -28,12 +31,7 @@ const BAD_REQUEST: u8 = 2;
 const TOOL_ERROR: u8 = 3;
 
 #[derive(Parser)]
-#[command(
-    name = "plumb",
-    version,
-    about = "Build and test web and mobile apps",
-    after_help = "Exit codes: 0 pass, 1 fail, 2 bad request, 3 tool error (Plumb itself failed)."
-)]
+#[command(name = "plumb", version, about = "Build and test web and mobile apps")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -54,6 +52,12 @@ enum Command {
         /// test's tape when its session ends (spec/world.md, "Tapes").
         #[arg(long)]
         record_tapes: bool,
+        /// The most any session may be granted, comma-separated
+        /// (pass_through, record, real_clock, promote, fork), or `none`.
+        /// Default: all. `session.new` and `session.fork` grant no more
+        /// than this (spec/agents.md, "Capabilities").
+        #[arg(long, value_name = "LIST", value_parser = parse_ceiling)]
+        capabilities: Option<Ceiling>,
     },
     /// Serve the live view of this repo's runs, including runs still going.
     View {
@@ -133,6 +137,12 @@ enum Command {
         /// Byte budget for the reply.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Serve MCP on stdin and stdout: one tool per protocol method, each
+    /// call forwarded to the daemon (spec/agents.md). For agents.
+    Mcp {
         #[command(flatten)]
         daemon: DaemonArg,
     },
@@ -255,13 +265,59 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
         .unwrap_or(here)
 }
 
+/// `plumb up --capabilities`: the most any session may be granted.
+#[derive(Clone, Debug)]
+struct Ceiling(Vec<Capability>);
+
+/// Capabilities by their protocol names, comma-separated, such as
+/// `pass_through,record`; `none` or nothing grants none.
+fn parse_ceiling(list: &str) -> Result<Ceiling, String> {
+    if list.trim().is_empty() || list.trim() == "none" {
+        return Ok(Ceiling(Vec::new()));
+    }
+    list.split(',')
+        .map(|name| {
+            let name = name.trim();
+            serde_json::from_value(serde_json::Value::from(name)).map_err(|_| {
+                format!(
+                    "{name:?} is not a capability: pass_through, record, real_clock, promote, fork or none"
+                )
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Ceiling)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let code = match Cli::parse().command {
+    // `plumb <noun> <verb>` calls a protocol method (spec/agents.md); the
+    // short commands (`plumb test`, `plumb build`) keep their meaning when
+    // no verb follows.
+    // Arguments that are not UTF-8 go to clap, which takes them as paths.
+    let args: Option<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().ok())
+        .collect();
+    if let Some(args) = args {
+        if let Some(method) = methods::method_of(&args) {
+            return ExitCode::from(methods::command(method, &args[2..]).await);
+        }
+    }
+    let help = format!(
+        "{}\nExit codes: 0 pass, 1 fail, 2 bad request, 3 tool error (Plumb itself failed).",
+        methods::listing()
+    );
+    let matches = Cli::command().after_help(help).get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
+    let code = match cli.command {
         Command::Up {
             listen,
             view,
             record_tapes,
+            capabilities,
         } => match engine() {
             Ok(engine) => {
                 let engine = if record_tapes {
@@ -280,7 +336,12 @@ async fn main() -> ExitCode {
                         Err(code) => return ExitCode::from(code),
                     }
                 }
-                serve(listen, "plumb daemon", Arc::new(Daemon::new(engine))).await
+                let daemon = Daemon::new(engine);
+                let daemon = match capabilities {
+                    Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
+                    None => daemon,
+                };
+                serve(listen, "plumb daemon", Arc::new(daemon)).await
             }
             Err(e) => {
                 eprintln!("plumb: {e}");
@@ -300,6 +361,19 @@ async fn main() -> ExitCode {
         Command::Tapes {
             action: TapesCommand::Check { paths },
         } => tapes::check(&here_root(), paths).await,
+        Command::Mcp { daemon } => {
+            let url = match daemon.daemon {
+                Some(url) => url,
+                None => match in_process().await {
+                    Ok(url) => url,
+                    Err(e) => {
+                        eprintln!("plumb: cannot start a daemon: {e}");
+                        return ExitCode::from(TOOL_ERROR);
+                    }
+                },
+            };
+            mcp::serve(url).await
+        }
         Command::MockServer { listen } => {
             serve(
                 listen,
@@ -468,7 +542,12 @@ async fn run(
     let result: RunResult = serde_json::from_value(value).map_err(|e| {
         Failure::Transport(format!("daemon sent an unreadable {label} result: {e}"))
     })?;
+    Ok(print_run(label, &result))
+}
 
+/// Prints each item of a run and a summary, and returns the exit code for
+/// the run's outcome.
+fn print_run(label: &str, result: &RunResult) -> u8 {
     let mut counts = [0usize; 4];
     for item in &result.items {
         let (index, word) = match item.outcome {
@@ -500,7 +579,7 @@ async fn run(
         Outcome::ToolError => ("tool_error", TOOL_ERROR),
     };
     println!("{label} {}: {word} ({detail})", result.run);
-    Ok(code)
+    code
 }
 
 /// Prints the first divergence of a run from its baseline.
@@ -509,6 +588,11 @@ async fn diverge(client: &mut Client, params: DivergeParams) -> Result<u8, Failu
     let value = client.call(Method::TimelineDiverge, params).await?;
     let result: DivergeResult = serde_json::from_value(value)
         .map_err(|e| Failure::Transport(format!("daemon sent an unreadable divergence: {e}")))?;
+    print_diverge(result)
+}
+
+/// Prints a divergence in one line; 0 when the runs match, 1 when not.
+fn print_diverge(result: DivergeResult) -> Result<u8, Failure> {
     let first = match (result.outcome, result.first) {
         (DivergeOutcome::Same, _) => {
             println!(

@@ -11,9 +11,10 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
-        ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
-        ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
-        HandleReadParams, HandleReadResult, Node, RunItem, SessionForkParams, SessionForkResult,
+        Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
+        ComponentMountResult, ContractCheckParams, ContractCheckResult, DivergeParams,
+        DivergeResult, Error, GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult,
+        HttpSendParams, HttpSendResult, Node, RunItem, SessionForkParams, SessionForkResult,
         SessionPromoteParams, SessionPromoteResult, SessionSnapshot, SnapshotInfo,
         SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
@@ -34,6 +35,11 @@ pub struct Session {
     /// The test this session checks, as `RunItem::name` gives it, if the
     /// client said (`session.new`'s `test`).
     pub test: Option<String>,
+    /// What the session was granted (`session.new`'s `capabilities`, under
+    /// the daemon's ceiling), in [`Capability::ALL`]'s order. An engine
+    /// refuses a world that needs one it lacks with
+    /// [`crate::capability_denied`].
+    pub capabilities: Vec<Capability>,
 }
 
 fn ni<T>(what: &'static str) -> EngineResult<T> {
@@ -135,6 +141,20 @@ pub trait Engine: Send + Sync + 'static {
         _: AppLifecycleParams,
     ) -> EngineResult<AppLifecycleResult> {
         ni("app.lifecycle")
+    }
+
+    /// Sends one request in at the edge of the session's slice.
+    async fn http_send(&self, _: &Session, _: HttpSendParams) -> EngineResult<HttpSendResult> {
+        ni("http.send")
+    }
+
+    /// Mounts one component alone in its harness page.
+    async fn component_mount(
+        &self,
+        _: &Session,
+        _: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        ni("component.mount")
     }
 
     /// Checks a service's contracts with the services around it.

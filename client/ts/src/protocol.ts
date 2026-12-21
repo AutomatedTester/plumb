@@ -23,6 +23,8 @@ export const METHODS = [
   "session.promote",
   "graph.gaps",
   "app.lifecycle",
+  "http.send",
+  "component.mount",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -46,6 +48,7 @@ export function cliCommand(method: Method): [string, string] {
 /** Methods whose replies can grow: they take max_bytes and report bytes and handles. */
 export const BOUNDED_METHODS = [
   "act.perform",
+  "http.send",
   "tree.get",
   "timeline.query",
   "timeline.diverge",
@@ -244,7 +247,7 @@ export interface ProbeHook {
   version?: number;
 }
 
-export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame" | "service";
+export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame" | "service" | "span";
 
 /**
  * Where an event happened and which trace it belongs to: browser, plumb or
@@ -416,6 +419,8 @@ export interface Run {
   test?: string;
   /** The full git commit the run was built from. */
   commit?: string;
+  /** What drove the run's app; absent means browser. */
+  client?: SessionClient;
   /** Where the run's app ran; absent means web. */
   platform?: Platform;
 }
@@ -465,11 +470,85 @@ export type DivergeResult = {
   | { outcome: "diverged"; first: Divergence; nondeterminism?: { escaped?: string } }
 );
 
+/** Which events a history assertion counts: those on stream matching every
+ * field given. url and path take * as a wildcard. */
 export interface EventMatcher {
   stream: Stream;
   locator?: Locator;
   method?: string;
   url?: string;
+  /** The event's origin process, such as service:pricing. */
+  process?: string;
+  kind?: "request" | "query" | "job";
+  phase?: "received" | "answered" | "queued" | "started" | "finished" | "failed";
+  path?: string;
+  job?: string;
+  database?: string;
+}
+
+/** What drives a session's app: a browser, or none for a browserless session. */
+export type SessionClient = "browser" | "none";
+
+/** http.send: one request in at the edge of the session's slice; at most one of body and text. */
+export type HttpSendParams = {
+  session: string;
+  service: string;
+  method: string;
+  /** The path and query, from /. */
+  path: string;
+  headers?: Record<string, string>;
+  max_bytes?: number;
+} & ({ body?: unknown; text?: never } | { text?: string; body?: never });
+
+/** How an http.send request ended, once the slice settled. pending: the
+ * service waits on the virtual clock; failed: the connection was refused or reset. */
+export type HttpSendResult = { seq: number; bytes: number; handles: string[] } & (
+  | { outcome: "answered"; status: number; headers: Record<string, string>; body?: unknown; text?: string }
+  | { outcome: "pending" }
+  | { outcome: "failed"; failure: "refused" | "reset" }
+);
+
+export interface ComponentMountParams {
+  session: string;
+  /** A key of the [components] table. */
+  component: string;
+  props?: Record<string, unknown>;
+}
+
+export interface ComponentMountResult {
+  version: number;
+  url: string;
+  seq: number;
+}
+
+/** An OpenTelemetry span a service exported over OTLP: shown, never compared. */
+export interface SpanBody {
+  name: string;
+  kind: "internal" | "server" | "client" | "producer" | "consumer";
+  start_unix_nano: string;
+  end_unix_nano: string;
+  status?: { code: "unset" | "ok" | "error"; message?: string };
+  attributes?: Record<string, string | number | boolean>;
+}
+
+/** Plumb's record of a request it sent in at a slice's edge. */
+export interface HttpSentBody {
+  source: "plumb";
+  event: "http.sent";
+  service: string;
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  text?: string;
+}
+
+/** Plumb's record of a component it mounted. */
+export interface ComponentMountedBody {
+  source: "plumb";
+  event: "component.mounted";
+  component: string;
+  props: Record<string, unknown>;
 }
 
 export interface Candidate {
@@ -690,8 +769,17 @@ export interface AssertResult {
 export interface Methods {
   "session.new": {
     /** capabilities: those to grant; all of them when absent. */
-    params: { capabilities?: Capability[]; test?: string };
-    result: { session: string; run?: string; platform?: Platform; capabilities?: Capability[]; snapshot?: SessionSnapshot };
+    params: { capabilities?: Capability[]; test?: string; client?: SessionClient };
+    result: {
+      session: string;
+      run?: string;
+      platform?: Platform;
+      client?: SessionClient;
+      /** For a browserless session: where a test runner's process loads the service probe. */
+      probe?: { url: string; token: string };
+      capabilities?: Capability[];
+      snapshot?: SessionSnapshot;
+    };
   };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };
@@ -751,6 +839,8 @@ export interface Methods {
   "session.promote": { params: SessionPromoteParams; result: SessionPromoteResult };
   "graph.gaps": { params: GraphGapsParams; result: GraphGapsResult };
   "app.lifecycle": { params: AppLifecycleParams; result: AppLifecycleResult };
+  "http.send": { params: HttpSendParams; result: HttpSendResult };
+  "component.mount": { params: ComponentMountParams; result: ComponentMountResult };
 }
 
 export interface ActPerformResult {

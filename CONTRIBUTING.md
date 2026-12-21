@@ -96,9 +96,41 @@ itself, copy the binary again and restart the daemon, then watch: when its
 daemon goes away, watch stops with exit code 3. Without `--daemon`, `plumb watch` runs its own daemon
 for as long as it runs. Runs are kept under `target/plumb/timelines`.
 
+A component's tests (`[components]` in `plumb.toml`, see
+`spec/components.md`) rerun when the component, its harness or its tests
+change, and a component mounted in a session still open on the daemon is
+remounted there with its props as soon as its harness page rebuilds.
+
 A test that failed reruns on every change until it passes. A build that
 fails, or that Plumb could not run (a tool error), skips the tests until the
 next edit. Stop watch with Ctrl-C.
+
+### Every method from the command line
+
+`plumb <noun> <verb>` calls any protocol method: `plumb session new`,
+`plumb tree get --session s-1 --max-bytes 4096`, `plumb timeline diverge
+--run r-1`. Each top-level param is an option with `_` read as `-`; text
+params take the text, numbers and objects or arrays take JSON
+(`--capabilities '["fork"]'`). `--json` prints the result, or the
+protocol's error, as JSON on stdout, for agents and scripts; `--help`
+lists a method's options from the schema. An error report lists the
+values that would have worked (`choices`), the elements a locator matched
+(`candidate`) and each next call as a command to run, with why. The short
+commands (`plumb test`, `plumb build`, `plumb diverge`) keep their meaning
+when no verb follows, so `plumb build run` is `build.run`, not a build of a
+target named `run`.
+
+### Plumb for agents: `plumb mcp`
+
+`plumb mcp` serves MCP on stdin and stdout, for an agent host to start as a
+stdio server (command `plumb`, args `["mcp"]`). It has one tool per protocol
+method, named as spec/agents.md says (`session.new` is `session_new`), with
+input and output schemas generated from `spec/protocol.schema.json`, so a
+new method needs no change in `crates/plumb-mcp`. Each call is forwarded to
+the daemon `--daemon` names (without it, one it starts for itself), which
+checks params and capabilities and cuts replies to `max_bytes`; an error
+comes back whole as a tool error, with its next calls. What a reply cut is
+the resource `plumb://handle/<handle>`, read through `handle.read`.
 
 ### Browser tests
 
@@ -135,7 +167,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `crates/plumb-diverge` | First divergence |
 | `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
-| `probe/node`, `probe/python` | Service probes for Node.js and Python, and their shared conformance suite |
+| `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
 

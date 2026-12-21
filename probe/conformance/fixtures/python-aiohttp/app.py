@@ -1,0 +1,109 @@
+"""The conformance suite's service in Python on aiohttp: the same paths as
+every fixture (see fixtures/README.md), served by ``aiohttp.web``, with
+calls made by ``aiohttp.ClientSession`` and, for ``via=http``, by
+``http.client`` on a worker thread (``asyncio.to_thread``, which keeps the
+request's context). It knows nothing of Plumb beyond the optional
+``plumb_probe`` module.
+"""
+
+import asyncio
+import http.client
+import json
+import os
+import random
+import time
+from urllib.parse import urlsplit
+
+from aiohttp import ClientSession, web
+
+try:
+    from plumb_probe import declare
+except ImportError:
+
+    def declare(id, detail=None):
+        return lambda: None
+
+
+declared = {}
+
+
+def low_level_get(target):
+    parts = urlsplit(target)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port)
+    conn.request("GET", parts.path or "/")
+    body = conn.getresponse().read()
+    conn.close()
+    return body
+
+
+async def call(target, via):
+    if via == "http":
+        return await asyncio.to_thread(low_level_get, target)
+    async with ClientSession() as session:
+        async with session.get(target) as res:
+            return await res.read()
+
+
+async def hello(request):
+    return web.Response(text="hello")
+
+
+async def status(request):
+    return web.Response(status=int(request.query["code"]), text="status")
+
+
+async def later(request):
+    ms = request.query.get("ms", "0")
+    await asyncio.sleep(int(ms) / 1000)
+    return web.Response(text="later %s" % ms)
+
+
+async def now(request):
+    return web.json_response({"now": time.time() * 1000, "monotonic": time.monotonic() * 1000})
+
+
+async def rand(request):
+    return web.json_response({"random": random.random()})
+
+
+async def get_call(request):
+    return web.Response(body=await call(request.query.get("url", ""), request.query.get("via")))
+
+
+async def post_call(request):
+    # The URL comes in the body, so the call starts after the body is read.
+    target = await request.text()
+    return web.Response(body=await call(target, request.query.get("via")))
+
+
+async def declare_work(request):
+    id = request.query["id"]
+    declared[id] = declare(id)
+    return web.Response(text="declared")
+
+
+async def end_work(request):
+    declared.pop(request.query["id"], lambda: None)()
+    return web.Response(text="ended")
+
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/hello", hello)
+    app.router.add_get("/status", status)
+    app.router.add_get("/later", later)
+    app.router.add_get("/now", now)
+    app.router.add_get("/random", rand)
+    app.router.add_get("/call", get_call)
+    app.router.add_post("/call", post_call)
+    app.router.add_get("/declare", declare_work)
+    app.router.add_get("/end", end_work)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", int(os.environ.get("PORT", "0")))
+    await site.start()
+    print("listening %d" % runner.addresses[0][1], flush=True)
+    await asyncio.Event().wait()
+
+
+asyncio.run(main())
