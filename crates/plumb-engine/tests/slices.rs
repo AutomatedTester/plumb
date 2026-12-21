@@ -42,6 +42,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return json.loads(answer.read())
     def do_GET(self):
         if self.path == "/healthz":
+            if "NEEDS_SHOP" in os.environ:
+                urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + "/up").close()
+            return self.answer(200, {})
+        if self.path == "/up":
             return self.answer(200, {})
         if self.path == "/slow":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
@@ -561,5 +565,21 @@ async fn a_check_on_a_service_that_records_nothing_is_refused_not_passed() {
         assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
         assert!(error.message.contains(why), "{}", error.message);
     }
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn what_plumb_s_ready_polls_cause_is_no_part_of_the_run() {
+    let dir = repo(BOTH, "env = { NEEDS_SHOP = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    // How often it asks depends on how fast the services start.
+    assert!(
+        service_events(&api).is_empty(),
+        "{:?}",
+        service_events(&api)
+    );
+    assert!(api.events(Stream::Network).is_empty());
+    api.send("pricing", "GET", "/healthz").await;
+    assert_eq!(service_events(&api).len(), 4, "only a test's own request");
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
