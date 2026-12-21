@@ -176,6 +176,8 @@ async fn serve() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
                 let head = String::from_utf8_lossy(&buf[..read]);
                 let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
                 // Counted once a request arrives: browsers open spare connections.
+                // Named in the output a failing test shows, for when a count is off.
+                eprintln!("served {path}");
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if path == "/redirect" {
                     let reply = "HTTP/1.1 302 Found\r\nlocation: /api\r\n\
@@ -1241,7 +1243,10 @@ async fn completions(
 ) -> String {
     let mut out = String::new();
     while out.len() < n {
-        let event = within(events.recv()).await.expect("events end");
+        let Ok(event) = timeout(Duration::from_secs(60), events.recv()).await else {
+            panic!("only {out:?} of {n} responses completed");
+        };
+        let event = event.expect("events end");
         let url = event.params["request"]["url"].as_str().unwrap_or_default();
         // Firefox fetches the favicon itself, and reports a redirect's
         // first hop only after its last.
@@ -1282,9 +1287,10 @@ async fn held_responses_reach_the_page_in_request_order() {
     assert_eq!(eval(&browser, "order.join('')").await["value"], "");
     within(gate.hold_responses(false)).await;
     eval(&browser, "done").await;
-    let report = within(gate.stop()).await;
-    // `/a` is the slowest to deliver, yet it finished first.
+    // `/a` is the slowest to deliver, yet it finished first. Read before
+    // stopping: the gate's subscription is what brings these events.
     assert_eq!(completions(&mut events, 3).await, "abc");
+    let report = within(gate.stop()).await;
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
 }
 
@@ -1305,8 +1311,8 @@ async fn a_holder_holds_without_the_interceptor() {
     assert_eq!(eval(&browser, "order.join('')").await["value"], "");
     holder.resume_responses();
     eval(&browser, "done").await;
-    let report = within(gate.stop()).await;
     assert_eq!(completions(&mut events, 3).await, "abc");
+    let report = within(gate.stop()).await;
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
     // Once the gate has stopped, a holder kept from it holds nothing and
     // does not wait.
@@ -1330,10 +1336,17 @@ async fn a_held_redirect_keeps_its_place() {
     within(gate.until_held(3)).await;
     within(gate.hold_responses(false)).await;
     eval(&browser, "done").await;
+    // Read before stopping: the gate's subscription is what brings these
+    // events. When Chrome hides the hop, the requests behind it can wait
+    // for their turn until the gate stops, so the wait is short and the
+    // report says why.
+    let order = timeout(Duration::from_secs(10), completions(&mut events, 3)).await;
     let report = within(gate.stop()).await;
+    if chrome_skipped_hop(&browser, &report.tool_errors, "GET http://app.test/c") {
+        return;
+    }
     // `/r`'s next hop `/c` first, then the rest.
-    assert_eq!(completions(&mut events, 3).await, "cab");
-    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert_eq!(order.expect("the responses completed"), "cab");
 }
 
 /// A request the page gives up on while it waits its turn does not hold

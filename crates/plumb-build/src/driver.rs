@@ -16,6 +16,7 @@ use plumb_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::cargo::Cargo;
+use crate::components::Components;
 use crate::graph::Graph;
 use crate::npm::Npm;
 use crate::python::Python;
@@ -73,7 +74,8 @@ impl Driver {
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
     /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
-    /// for any `pyproject.toml` project under the root.
+    /// for any `pyproject.toml` project under the root, and components for
+    /// a `plumb.toml` with a `[components]` table.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
         let root = driver.root.clone();
@@ -90,6 +92,9 @@ impl Driver {
         let python = Python::new(&root);
         if python.has_projects() {
             driver = driver.with_adapter(python);
+        }
+        if Components::declared_in(&root) {
+            driver = driver.with_adapter(Components::new(&root));
         }
         driver
     }
@@ -1500,7 +1505,8 @@ mod tests {
                 root.canonicalize().unwrap(),
                 crate::cargo::TestRunner::Libtest,
             ))
-            .with_adapter(Npm::new(root.canonicalize().unwrap()));
+            .with_adapter(Npm::new(root.canonicalize().unwrap()))
+            .with_adapter(Components::new(root.canonicalize().unwrap()));
         let g = d.graph().unwrap();
         let client = g.node("npm:@plumb/client").unwrap();
         assert!(

@@ -371,7 +371,7 @@ fn find<'a>(packages: &'a [Package], target: &str) -> ToolResult<&'a Package> {
 /// sees the same NODE_OPTIONS, so a shared destination file would keep only
 /// the last run. Instead each run's reporter writes its own file into this
 /// directory, and all of them are read.
-struct Reports {
+pub(crate) struct Reports {
     dir: PathBuf,
 }
 
@@ -390,7 +390,7 @@ export default async function* plumbJunit(source) {
 "#;
 
 impl Reports {
-    fn new() -> ToolResult<Self> {
+    pub(crate) fn new() -> ToolResult<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("plumb-junit-{}-{n}", std::process::id()));
@@ -415,7 +415,7 @@ impl Reports {
 
     /// The reporter module, as a percent-encoded file URL node accepts on
     /// any platform.
-    fn reporter_url(&self) -> String {
+    pub(crate) fn reporter_url(&self) -> String {
         let path = self.dir.join("reporter.mjs");
         let path = path.to_string_lossy().replace('\\', "/");
         let mut url = String::from(if path.starts_with('/') {
@@ -434,7 +434,7 @@ impl Reports {
     }
 
     /// Every non-empty report the script's runs wrote, oldest first.
-    fn read(&self) -> Vec<String> {
+    pub(crate) fn read(&self) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };

@@ -4,5 +4,6 @@
 export { TITLE, initial, loaded, update, render, parseHash, formatHash, type State } from "./view.ts";
 export * from "./model.ts";
 export { h, type VNode, type Msg } from "./vnode.ts";
+export { OutcomeBadge, type OutcomeBadgeProps } from "./badge.ts";
 export { outline, find, type AxNode, type Locator } from "./outline.ts";
 export { HttpSource, type TimelineSource } from "./source.ts";
