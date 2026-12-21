@@ -53,9 +53,12 @@ const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The engine `plumb up` and the built-in daemon run.
 pub struct Wired {
+    /// The build driver. Reading its graph needs no turn, so a session can
+    /// work out its snapshot while a run is going.
+    driver: Arc<Driver>,
     /// The driver keeps state on disk (test results, nextest reports), so
-    /// runs take turns on it.
-    driver: Arc<Mutex<Driver>>,
+    /// runs take turns: each holds this for its whole length.
+    turn: Arc<Mutex<()>>,
     store: Store,
     browsers: browser::Browsers,
     /// The repository: its git history gives each run's commit and the
@@ -130,7 +133,8 @@ impl Wired {
         world::check(world.as_ref())?;
         Ok(Wired {
             root,
-            driver: Arc::new(Mutex::new(driver)),
+            driver: Arc::new(driver),
+            turn: Arc::new(Mutex::new(())),
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None, world.clone()),
             world,
@@ -172,9 +176,6 @@ impl Wired {
         };
         let driver = self.driver.clone();
         let key = tokio::task::spawn_blocking(move || {
-            let driver = driver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             driver.snapshot_key(
                 &name,
                 world.device.as_ref(),
@@ -210,12 +211,10 @@ impl Wired {
     where
         F: FnOnce(&Driver) -> ToolResult<Report> + Send + 'static,
     {
-        let driver = self.driver.clone();
+        let (driver, turn) = (self.driver.clone(), self.turn.clone());
         let writer = self.store.create_run(run, self.run_options().await)?;
         let report = tokio::task::spawn_blocking(move || {
-            let driver = driver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _turn = turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             work(&driver)
         })
         .await
@@ -254,9 +253,6 @@ impl Wired {
         };
         let driver = self.driver.clone();
         let known: Vec<String> = tokio::task::spawn_blocking(move || {
-            let driver = driver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             driver
                 .graph()
                 .map(|g| g.nodes().flat_map(|n| n.members.clone()).collect())
