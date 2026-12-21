@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_daemon::{
-    engine::{Engine, EngineResult, ForkPoint, PromoteTarget, Session, Written},
+    engine::{Engine, EngineResult, ForkPoint, KeptRun, PromoteTarget, Session, Written},
     Daemon, Dispatch,
 };
 use plumb_protocol::{
@@ -31,6 +31,8 @@ struct App {
     events: Arc<Mutex<HashMap<String, Vec<String>>>>,
     started: Arc<Mutex<Vec<Session>>>,
     ended: Arc<Mutex<Vec<String>>>,
+    /// Beside the runs, as an engine's store keeps it.
+    kept: Arc<Mutex<HashMap<String, KeptRun>>>,
 }
 
 impl App {
@@ -66,6 +68,15 @@ impl Engine for App {
     async fn session_ended(&self, s: &Session) -> EngineResult<()> {
         self.ended.lock().unwrap().push(s.id.clone());
         Ok(())
+    }
+
+    async fn keep_run(&self, run: &str, kept: &KeptRun) -> EngineResult<()> {
+        self.kept.lock().unwrap().insert(run.into(), kept.clone());
+        Ok(())
+    }
+
+    async fn kept_run(&self, run: &str) -> EngineResult<Option<KeptRun>> {
+        Ok(self.kept.lock().unwrap().get(run).cloned())
     }
 
     async fn app_open(&self, s: &Session, p: AppOpenParams) -> EngineResult<AppOpenResult> {
@@ -677,4 +688,54 @@ async fn a_fork_starts_from_the_snapshot_its_run_s_test_started_from() {
             "open http://shop.test/".into()
         ]
     );
+}
+
+#[tokio::test]
+async fn another_daemon_on_the_same_store_can_fork_a_finished_run() {
+    // A test script's own daemon ran the session; the agent's daemon,
+    // sharing its store, forks it.
+    let engine = App::default();
+    let ran_it = Daemon::new(engine.clone());
+    let run = finished_run(&ran_it).await;
+    let agents = Daemon::new(engine.clone());
+    let r = call(&agents, Method::SessionFork, json!({"run": run, "seq": 3}))
+        .await
+        .unwrap();
+    assert_eq!(r["replayed"], 3, "{r}");
+    assert_eq!(r["snapshot"], snapshot_id());
+    let forked_run = r["run"].as_str().unwrap();
+    assert_eq!(
+        engine.events.lock().unwrap()[forked_run],
+        [
+            format!("restore {}", snapshot_id()),
+            "open http://shop.test/".to_string(),
+            "tap Cart".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn another_daemon_grants_a_fork_no_more_than_the_run_s_session_had() {
+    let engine = App::default();
+    let ran_it = Daemon::new(engine.clone());
+    let r = call(
+        &ran_it,
+        Method::SessionNew,
+        json!({"capabilities": ["promote"]}),
+    )
+    .await
+    .unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(&ran_it, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let agents = Daemon::new(engine.clone());
+    let e = call(
+        &agents,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::CapabilityDenied, "{e:?}");
 }
