@@ -432,6 +432,12 @@ mod tests {
             locator: None,
             method: None,
             url: None,
+            process: None,
+            kind: None,
+            phase: None,
+            path: None,
+            job: None,
+            database: None,
         }
     }
 
