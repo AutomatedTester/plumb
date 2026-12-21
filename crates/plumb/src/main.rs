@@ -29,9 +29,6 @@ use serde_json::{json, Value};
 const FAIL: u8 = 1;
 const BAD_REQUEST: u8 = 2;
 const TOOL_ERROR: u8 = 3;
-/// Stopped by SIGINT or SIGTERM before it finished, as shells report a
-/// process ended by SIGINT.
-const INTERRUPTED: u8 = 130;
 
 #[derive(Parser)]
 #[command(name = "plumb", version, about = "Build and test web and mobile apps")]
@@ -203,10 +200,21 @@ fn engine() -> Result<Wired, String> {
         .map_err(|e| format!("cannot open {}: {e}", root.display()))
 }
 
-/// Resolves when the process is asked to stop: SIGTERM or SIGINT (Ctrl-C).
-/// A daemon then shuts its engine down, closing the browsers it keeps
-/// warm, which a process killed outright leaves behind.
-async fn stopped() {
+/// Resolves when the process is asked to stop, by SIGTERM or SIGINT
+/// (Ctrl-C), with the exit code shells give a process that signal ended
+/// (143 or 130). The caller then shuts its daemon down, closing the
+/// browsers it keeps warm, which a process killed outright leaves behind.
+/// A second signal while that runs exits at once.
+async fn stopped() -> u8 {
+    let code = first_signal().await;
+    tokio::spawn(async {
+        let again = first_signal().await;
+        std::process::exit(i32::from(again));
+    });
+    code
+}
+
+async fn first_signal() -> u8 {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -216,8 +224,8 @@ async fn stopped() {
         ) {
             (Ok(mut term), Ok(mut int)) => {
                 tokio::select! {
-                    _ = term.recv() => {}
-                    _ = int.recv() => {}
+                    _ = term.recv() => 143,
+                    _ = int.recv() => 130,
                 }
             }
             // Without signal handlers, only an outright kill stops it.
@@ -229,6 +237,7 @@ async fn stopped() {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;
         }
+        130
     }
 }
 
@@ -377,9 +386,10 @@ async fn main() -> ExitCode {
                     Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
                     None => daemon,
                 });
+                // A signal is how a daemon is stopped: a clean stop, 0.
                 let code = tokio::select! {
                     code = serve(listen, "plumb daemon", daemon.clone()) => code,
-                    () = stopped() => 0,
+                    _ = stopped() => 0,
                 };
                 daemon.shutdown().await;
                 code
@@ -415,7 +425,7 @@ async fn main() -> ExitCode {
             };
             let code = tokio::select! {
                 code = mcp::serve(url) => code,
-                () = stopped() => INTERRUPTED,
+                code = stopped() => code,
             };
             if let Some(daemon) = ours {
                 daemon.shutdown().await;
@@ -568,7 +578,7 @@ where
     let result = match &ours {
         Some(_) => tokio::select! {
             result = work => result,
-            () = stopped() => Ok(INTERRUPTED),
+            code = stopped() => Ok(code),
         },
         None => work.await,
     };
