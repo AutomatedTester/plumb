@@ -1256,6 +1256,12 @@ async fn a_holder_holds_without_the_interceptor() {
     let report = within(gate.stop()).await;
     assert_eq!(completions(&mut events, 3).await, "abc");
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    // Once the gate has stopped, a holder kept from it holds nothing and
+    // does not wait.
+    let started = std::time::Instant::now();
+    holder.hold_responses(true).await;
+    holder.resume_responses();
+    assert!(started.elapsed() < Duration::from_millis(500));
 }
 
 /// A redirect keeps its request's place: its next hop goes before the
