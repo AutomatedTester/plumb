@@ -346,3 +346,31 @@ async fn closing_a_session_disconnects_its_probes() {
         .contains("session ended"));
     assert!(hub.advance("s1", START).await.is_err());
 }
+
+#[tokio::test]
+async fn now_answers_after_every_work_report_sent_before_it() {
+    let (hub, _events, url) = hub().await;
+    let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
+    tokio::spawn(async move {
+        let ask = next(&mut probe).await.unwrap();
+        assert_eq!(ask["type"], "clock.now");
+        // The probe flushes its work before it replies.
+        send(
+            &mut probe,
+            json!({"type": "work", "items": [{"kind": "job", "id": "7"}], "next_due_ms": null}),
+        )
+        .await;
+        let state = json!({"now_ms": START, "fired": 0, "pending": 2, "next_due_ms": START + 5.0});
+        send(
+            &mut probe,
+            json!({"type": "reply", "id": ask["id"], "result": state}),
+        )
+        .await;
+        std::future::pending::<()>().await;
+    });
+    let states = hub.now("s1").await.unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!((states[0].0.as_str(), states[0].1), ("cart", 1));
+    assert_eq!(states[0].2.pending, 2);
+    assert_eq!(hub.busy("s1")[0].1.id, "7");
+}
