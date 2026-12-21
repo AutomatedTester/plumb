@@ -920,12 +920,14 @@ dependencies = [
 name = "plumb-service"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "getrandom",
  "plumb-protocol",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

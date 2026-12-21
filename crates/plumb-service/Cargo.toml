@@ -11,11 +11,16 @@ license.workspace = true
 plumb-protocol.workspace = true
 sha2.workspace = true
 getrandom = "0.4"
+futures-util.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-multi-thread"] }
 
 [lints]

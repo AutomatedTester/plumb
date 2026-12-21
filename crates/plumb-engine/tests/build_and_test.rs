@@ -295,6 +295,7 @@ async fn a_session_starts_while_a_test_run_is_running() {
         id: "s-1".into(),
         run: "r-1".into(),
         test: Some("fake:lib-tests".into()),
+        fork: None,
     };
     // No browser is configured, so the session fails, but only after its
     // snapshot's key is known; it must not wait for the run to finish.
