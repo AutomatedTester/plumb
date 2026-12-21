@@ -151,6 +151,7 @@ mod tests {
             name: "n".into(),
             blob: blob.0,
             bytes: 2,
+            databases: None,
         };
         put(&store, &info).unwrap();
         assert_eq!(get(&store, &id()).unwrap(), (info, b"{}".to_vec()));
@@ -167,6 +168,7 @@ mod tests {
             name: "n".into(),
             blob: format!("sha256:{}", "cd".repeat(32)),
             bytes: 2,
+            databases: None,
         };
         put(&store, &info).unwrap();
         let err = get(&store, &id()).unwrap_err();

@@ -65,6 +65,7 @@ fn valid_params(method: Method) -> Value {
             "inputs": format!("sha256:{}", "ab".repeat(32))
         }),
         Method::TimelineDiverge => json!({"run": "r1"}),
+        Method::ContractCheck => json!({"service": "pricing", "direction": "receiver"}),
         Method::SnapshotRestore => {
             json!({"session": "s1", "id": format!("sha256:{}", "cd".repeat(32))})
         }

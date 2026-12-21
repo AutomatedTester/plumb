@@ -228,8 +228,16 @@ impl Dispatch for Daemon {
                 let items = self.engine.test(&run, decode(params)?).await?;
                 to_value(run_result(run, items))
             }
+            // Stubs until the crates that own them fill them in.
+            Method::ContractCheck => Err(not_implemented(method)),
         }
     }
+}
+
+/// A method the contract defines and no crate answers yet: a tool error of
+/// kind `not_implemented`, never a pass or a fail.
+fn not_implemented(method: Method) -> Error {
+    plumb_protocol::tool::ToolError::NotImplemented(method.as_str()).into()
 }
 
 /// A run fails if any item failed. Otherwise a tool error in any item makes

@@ -24,6 +24,8 @@ const ajv = new Ajv2020({ strict: false, allErrors: true });
 addFormats(ajv);
 ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
 ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
+ajv.addSchema(read(join(spec, "world.schema.json")) as object);
+ajv.addSchema(read(join(spec, "services.schema.json")) as object);
 
 const paramsDef: Record<Method, string> = {
   "session.new": "SessionNewParams",
@@ -41,6 +43,7 @@ const paramsDef: Record<Method, string> = {
   "snapshot.save": "SnapshotSaveParams",
   "snapshot.restore": "SnapshotRestoreParams",
   "timeline.diverge": "DivergeParams",
+  "contract.check": "ContractCheckParams",
 };
 
 interface Call {

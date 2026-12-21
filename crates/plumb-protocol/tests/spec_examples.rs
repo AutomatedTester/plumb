@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
     protocol::{
-        ActPerformResult, AssertHistoryParams, ContractCheckParams, ContractCheckResult, ClockAdvanceParams, ClockAdvanceResult, ClockState,
-        DivergeParams, DivergeResult, Locator, Node, ProbeClockConfig, ProbeClockState,
-        ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request, Response, RunResult,
-        ServiceProbeCommand, ServiceProbeMessage, SessionNewParams, SessionNewResult, SnapshotInfo,
-        SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState, TreeDiff,
-        TreeGetResult,
+        ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Locator, Node,
+        ProbeClockConfig, ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot,
+        Request, Response, RunResult, ServiceProbeCommand, ServiceProbeMessage, SessionNewParams,
+        SessionNewResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
+        SnapshotState, TreeDiff, TreeGetResult,
     },
     services::{Service, ServicesConfig},
     timeline::{ClockBody, Event, NetworkBody, Origin, Run, ServiceBody, SnapshotRestoredBody},
@@ -396,7 +396,10 @@ fn database_inputs_fold_into_a_snapshots_inputs() {
         "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39"
     );
     assert_eq!(
-        fold_databases(inputs, &[("checkout", checkout.as_str()), ("audit", audit.as_str())]),
+        fold_databases(
+            inputs,
+            &[("checkout", checkout.as_str()), ("audit", audit.as_str())]
+        ),
         "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60",
         "databases fold in by name, whatever order they are given in"
     );

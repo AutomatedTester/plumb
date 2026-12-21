@@ -197,6 +197,7 @@ mod tests {
                     encoding: None,
                 },
             }],
+            provenance: None,
         }
     }
 

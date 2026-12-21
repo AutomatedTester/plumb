@@ -640,6 +640,7 @@ mod tests {
                 entry("https://a.test/status", json(r#"{"a":1}"#)),
                 entry("https://a.test/down", json(r#"{"a":1}"#)),
             ],
+            provenance: None,
         };
         let drifted = check(&tape, |i| match i {
             0 => Ok(json(r#"{"a":2}"#)),
@@ -685,6 +686,7 @@ mod tests {
             test: "t".into(),
             recorded_at: "2026-12-20T15:00:00Z".into(),
             entries: vec![entry("{app}/index.json"), entry("https://a.test/down")],
+            provenance: None,
         };
         let mut asked = Vec::new();
         let drifted = check(&tape, |i| {

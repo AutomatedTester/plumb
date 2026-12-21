@@ -36,6 +36,8 @@ export interface Slice {
 export interface Database {
   engine: "postgres";
   migrations: string;
+  /** The function that fills it after the migrations: a module path relative to plumb.toml, optionally #name. */
+  seed?: string;
 }
 
 /** The three tables, as they sit side by side in plumb.toml. */

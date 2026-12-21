@@ -235,6 +235,7 @@ mod tests {
             test: "t".into(),
             recorded_at: "2026-12-20T15:00:00Z".into(),
             entries,
+            provenance: None,
         }
     }
 

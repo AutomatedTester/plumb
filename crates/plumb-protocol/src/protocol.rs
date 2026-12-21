@@ -62,10 +62,12 @@ pub enum Method {
     SnapshotRestore,
     #[serde(rename = "timeline.diverge")]
     TimelineDiverge,
+    #[serde(rename = "contract.check")]
+    ContractCheck,
 }
 
 impl Method {
-    pub const ALL: [Method; 15] = [
+    pub const ALL: [Method; 16] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -81,6 +83,7 @@ impl Method {
         Method::SnapshotSave,
         Method::SnapshotRestore,
         Method::TimelineDiverge,
+        Method::ContractCheck,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -102,6 +105,7 @@ impl Method {
             Method::SnapshotSave => Some("SnapshotSaveParams"),
             Method::SnapshotRestore => Some("SnapshotRestoreParams"),
             Method::TimelineDiverge => Some("DivergeParams"),
+            Method::ContractCheck => Some("ContractCheckParams"),
         }
     }
 
@@ -121,6 +125,7 @@ impl Method {
             Method::ClockNow => Some("ClockState"),
             Method::SnapshotSave | Method::SnapshotRestore => Some("SnapshotInfo"),
             Method::TimelineDiverge => Some("DivergeResult"),
+            Method::ContractCheck => Some("ContractCheckResult"),
         }
     }
 
@@ -142,6 +147,7 @@ impl Method {
             Method::SnapshotSave => "snapshot.save",
             Method::SnapshotRestore => "snapshot.restore",
             Method::TimelineDiverge => "timeline.diverge",
+            Method::ContractCheck => "contract.check",
         }
     }
 }
@@ -955,6 +961,86 @@ pub struct SnapshotSaveParams {
     pub name: String,
     pub setup: String,
     pub inputs: String,
+    /// The databases to capture with the browser state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<DatabaseKey>>,
+}
+
+/// A database to capture in a snapshot: its name in `[databases]` and its
+/// inputs (`world::database_inputs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseKey {
+    pub name: String,
+    pub inputs: String,
+}
+
+/// A database saved in a snapshot, and the template database a restore
+/// clones it from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseSnapshot {
+    pub name: String,
+    pub inputs: String,
+    pub template: String,
+}
+
+/// Which way `contract.check` checks a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractDirection {
+    /// Replay recorded requests to the service against it as it is now.
+    Receiver,
+    /// Feed the service's calls as it makes them now to each receiver.
+    Sender,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractCheckParams {
+    pub service: String,
+    pub direction: ContractDirection,
+    /// Narrows the tapes checked, by path from the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tapes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractCheckResult {
+    pub outcome: Outcome,
+    pub run: String,
+    /// Exchanges compared.
+    pub checked: u64,
+    pub findings: Vec<ContractFinding>,
+    pub bytes: u64,
+}
+
+/// Which side of an exchange broke its contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeSide {
+    Request,
+    Response,
+}
+
+/// One exchange that broke its contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractFinding {
+    pub tape: String,
+    pub entry: u64,
+    pub side: ExchangeSide,
+    /// The first place the shapes differ, in one line.
+    pub line: String,
+    /// The blob holding the recorded body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
+    /// The blob holding the new body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
 }
 
 impl SnapshotSaveParams {
@@ -983,6 +1069,9 @@ pub struct SnapshotInfo {
     pub name: String,
     pub blob: String,
     pub bytes: u64,
+    /// The databases saved with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<DatabaseSnapshot>>,
 }
 
 /// The browser state a snapshot holds.
