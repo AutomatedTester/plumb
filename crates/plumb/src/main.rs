@@ -5,6 +5,7 @@
 //! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
 
 mod client;
+mod mcp;
 mod tapes;
 mod watch;
 
@@ -139,6 +140,12 @@ enum Command {
         /// Byte budget for the reply.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Serve MCP on stdin and stdout: one tool per protocol method, each
+    /// call forwarded to the daemon (spec/agents.md). For agents.
+    Mcp {
         #[command(flatten)]
         daemon: DaemonArg,
     },
@@ -335,6 +342,19 @@ async fn main() -> ExitCode {
         Command::Tapes {
             action: TapesCommand::Check { paths },
         } => tapes::check(&here_root(), paths).await,
+        Command::Mcp { daemon } => {
+            let url = match daemon.daemon {
+                Some(url) => url,
+                None => match in_process().await {
+                    Ok(url) => url,
+                    Err(e) => {
+                        eprintln!("plumb: cannot start a daemon: {e}");
+                        return ExitCode::from(TOOL_ERROR);
+                    }
+                },
+            };
+            mcp::serve(url).await
+        }
         Command::MockServer { listen } => {
             serve(
                 listen,

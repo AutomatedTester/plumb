@@ -49,7 +49,9 @@ order:
    that are not `*` wins; a tie is a tool error.
 2. A `pass_through` host: the request goes to the real network, and the run
    declares it as nondeterminism. Pass-through requests are never written
-   to a tape nor answered from one.
+   to a tape nor answered from one. In a session without the
+   `pass_through` capability ([agents.md](agents.md)) these hosts are
+   closed: the request is refused as in step 4, in record mode too.
 3. The test's tape, in replay: the first entry not yet used with the same
    method and URL.
 4. Otherwise the request is refused. It is recorded as one `refused`

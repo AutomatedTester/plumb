@@ -1,0 +1,1 @@
+{"id":"r3","started_at":"2026-12-21T12:00:00Z","outcome":"pass","nondeterminism":[],"test":"npm:checkout::an order queues its email","client":"none"}
