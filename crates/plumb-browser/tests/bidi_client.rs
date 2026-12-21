@@ -253,3 +253,57 @@ async fn bidi_errors_become_tool_errors_not_verdicts() {
         plumb_protocol::tool::ToolError::Internal("the BiDi connection closed".into())
     );
 }
+
+#[tokio::test]
+async fn a_command_the_remote_end_never_answers_fails_naming_it() {
+    let fake = fake(|mut p| async move {
+        let stuck = p.recv().await;
+        assert_eq!(stuck["method"], "script.callFunction");
+        // The answer comes too late, and the connection still works.
+        let next = p.recv().await;
+        p.send(json!({"type": "success", "id": stuck["id"], "result": {"late": true}}))
+            .await;
+        p.send(json!({"type": "success", "id": next["id"], "result": {"ok": true}}))
+            .await;
+        p.closed().await;
+    })
+    .await;
+    let client = BidiClient::connect(&fake.url)
+        .await
+        .unwrap()
+        .with_command_ceiling(Duration::from_millis(200));
+    let err = within(client.command("script.callFunction", json!({}))).await;
+    assert_eq!(
+        err,
+        Err(BidiError::Unanswered {
+            method: "script.callFunction".into(),
+            after_ms: 200,
+        })
+    );
+    let msg = plumb_protocol::tool::ToolError::from(err.unwrap_err()).to_string();
+    assert!(msg.contains("script.callFunction"), "{msg}");
+    let ok = within(client.command("session.status", json!({}))).await;
+    assert_eq!(ok, Ok(json!({"ok": true})));
+    drop(client);
+    fake.done().await;
+}
+
+#[tokio::test]
+async fn a_forwarded_command_waits_as_long_as_its_client_does() {
+    let fake = fake(|mut p| async move {
+        let cmd = p.recv().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        p.send(json!({"type": "success", "id": cmd["id"], "result": {"done": true}}))
+            .await;
+        p.closed().await;
+    })
+    .await;
+    let client = BidiClient::connect(&fake.url)
+        .await
+        .unwrap()
+        .with_command_ceiling(Duration::from_millis(100));
+    let result = within(client.command_unbounded("script.evaluate", json!({}))).await;
+    assert_eq!(result, Ok(json!({"done": true})));
+    drop(client);
+    fake.done().await;
+}
