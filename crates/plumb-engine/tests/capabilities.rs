@@ -152,6 +152,7 @@ fn session(test: Option<&str>) -> Session {
         test: test.map(str::to_string),
         capabilities: Capability::ALL.to_vec(),
         fork: None,
+        dep_hash: None,
     }
 }
 
@@ -498,4 +499,19 @@ fetch("/api/data").then(r => r.json()).then(
         }
         ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
     }
+}
+
+#[tokio::test]
+async fn a_session_s_run_records_the_dep_hash_it_was_given() {
+    let Some(options) = browser() else { return };
+    let dir = repo(VIRTUAL);
+    let wired = engine(dir.path(), Some(options));
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let session = Session {
+        dep_hash: Some(hash.clone()),
+        ..session(Some("@x/app::pays"))
+    };
+    wired.session_started(&session).await.unwrap();
+    wired.session_ended(&session).await.unwrap();
+    assert_eq!(wired.run_info("r-1").unwrap().dep_hash, Some(hash));
 }

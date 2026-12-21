@@ -183,6 +183,7 @@ impl Daemon {
             test,
             capabilities,
             fork,
+            dep_hash: None,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
