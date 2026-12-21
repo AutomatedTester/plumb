@@ -45,7 +45,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::gate::{Decision, Gate, Mode};
+use crate::{
+    gate::{Decision, Gate, Mode},
+    tape,
+};
 
 /// Response headers a tape leaves out: record mode tapes the decoded body,
 /// so the wire's encoding and length no longer describe it, and the rest
@@ -165,6 +168,9 @@ pub struct Report {
 #[derive(Debug, Default)]
 struct State {
     handled: Vec<Handled>,
+    /// The app's origin, from the session's first `app.open`: tapes write
+    /// it as `{app}`.
+    app_origin: Option<String>,
     /// Record mode: one slot per request sent, filled when it completes.
     slots: Vec<Option<TapeEntry>>,
     waiting: HashMap<(String, u64), (usize, TapeRequest)>,
@@ -176,6 +182,26 @@ struct State {
     /// have arrived (`network.responseStarted`).
     started: HashMap<(String, u64), Value>,
     tool_errors: Vec<String>,
+}
+
+/// What the gate decided for each request, for a recorder that writes the
+/// browser's network events: see [`Interceptor::verdicts`].
+#[derive(Clone)]
+pub struct Verdicts(Arc<Mutex<State>>);
+
+impl Verdicts {
+    /// The gate's decision for a request, by its id and redirect count.
+    /// A decision is in place before the browser is told it, so once the
+    /// browser sends a response or an error for a request it holds, its
+    /// verdict is here. `None` for a request the gate never held.
+    pub fn of(&self, request: &str, redirect_count: u64) -> Option<Handled> {
+        lock(&self.0)
+            .handled
+            .iter()
+            .rev()
+            .find(|h| h.request == request && h.redirect_count == redirect_count)
+            .cloned()
+    }
 }
 
 /// Gates one test's network until [`Interceptor::stop`].
@@ -304,6 +330,17 @@ impl Interceptor {
         Ok(me)
     }
 
+    /// Sets the app's origin from `url`, the URL the session opens the app
+    /// at (spec/world.md, "Tapes"). Call it before navigating there. The
+    /// first URL with a network origin sets it, and later calls change
+    /// nothing; one with none, such as `about:blank`, sets nothing.
+    pub fn set_app_origin(&self, url: &str) {
+        let mut state = lock(&self.state);
+        if state.app_origin.is_none() {
+            state.app_origin = tape::app_origin(url);
+        }
+    }
+
     /// The requests refused so far, by method and URL: each fails the test.
     pub fn refused(&self) -> Vec<(String, String)> {
         lock(&self.state)
@@ -317,6 +354,12 @@ impl Interceptor {
     /// Every request handled so far.
     pub fn handled(&self) -> Vec<Handled> {
         lock(&self.state).handled.clone()
+    }
+
+    /// A handle that looks up what the gate decided for a request, and
+    /// outlives [`Interceptor::stop`].
+    pub fn verdicts(&self) -> Verdicts {
+        Verdicts(self.state.clone())
     }
 
     /// Stops gating and reports what happened. Every request blocked
@@ -365,7 +408,8 @@ impl Interceptor {
             .collect();
         tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
         Report {
-            handled: std::mem::take(&mut state.handled),
+            // Kept, not taken: `Verdicts` still answers after stop.
+            handled: state.handled.clone(),
             recorded: state.slots.drain(..).flatten().collect(),
             incomplete,
             tool_errors,
@@ -861,6 +905,10 @@ impl Task {
         let url = request["url"].as_str().unwrap_or_default().to_owned();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let periodic = self.gate.is_poll(&method, &url);
+        let app = lock(&self.state).app_origin.clone();
+        if let (Some(app), None) = (&app, self.gate.app_origin()) {
+            self.gate.set_app_origin(app);
+        }
         let decision = self.gate.decide(&method, &url);
         let favicon = is_browser_favicon(params)
             && matches!(decision, Ok(Decision::Refused | Decision::Record));
@@ -916,7 +964,7 @@ impl Task {
                         slot,
                         TapeRequest {
                             method: method.clone(),
-                            url: url.clone(),
+                            url: tape::to_taped(&url, app.as_deref()),
                             headers,
                             body: None,
                             encoding: None,
@@ -941,7 +989,7 @@ impl Task {
             ),
         };
         let what = format!("{method} {url}");
-        let mut handled = Handled {
+        let handled = Handled {
             request: id.clone(),
             redirect_count,
             method,
@@ -949,9 +997,16 @@ impl Task {
             verdict,
             periodic,
         };
-        if let Verdict::ToolError(e) = &handled.verdict {
-            lock(&self.state).tool_errors.push(format!("{what}: {e}"));
-        }
+        // In place before the browser hears it, so a recorder that sees the
+        // request's response or error finds it (see `Verdicts::of`).
+        let index = {
+            let mut state = lock(&self.state);
+            if let Verdict::ToolError(e) = &handled.verdict {
+                state.tool_errors.push(format!("{what}: {e}"));
+            }
+            state.handled.push(handled);
+            state.handled.len() - 1
+        };
         let bidi = self.owner.bidi();
         match bidi.command(command, args).await {
             Ok(_) => {}
@@ -966,13 +1021,12 @@ impl Task {
                 let e = format!("{what}: the browser refused {command}: {e}");
                 let mut state = lock(&self.state);
                 state.tool_errors.push(e.clone());
-                handled.verdict = Verdict::ToolError(e);
+                state.handled[index].verdict = Verdict::ToolError(e);
                 if let Some((slot, _)) = state.waiting.remove(&(id, redirect_count)) {
                     state.slots[slot] = None;
                 }
             }
         }
-        lock(&self.state).handled.push(handled);
         Ok(())
     }
 
@@ -1166,6 +1220,7 @@ impl Task {
             return None;
         }
         let mut state = lock(&self.state);
+        let taped_url = tape::to_taped(&url, state.app_origin.as_deref());
         // A copy, so asking uses up no tape entry.
         match self.gate.clone().decide(&method, &url) {
             // The gate would have sent it to the network as well.
@@ -1177,7 +1232,7 @@ impl Task {
                     slot,
                     TapeRequest {
                         method,
-                        url,
+                        url: taped_url,
                         headers: recorded_request_headers(&request["headers"]),
                         body: None,
                         encoding: None,
