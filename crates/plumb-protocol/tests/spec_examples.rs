@@ -9,10 +9,12 @@ use plumb_protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
         DivergeParams, DivergeResult, Locator, Node, ProbeClockConfig, ProbeClockState,
         ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request, Response, RunResult,
-        SessionNewParams, SessionNewResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, SnapshotState, TreeDiff, TreeGetResult,
+        ServiceProbeCommand, ServiceProbeMessage, SessionNewParams, SessionNewResult,
+        SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
+        TreeDiff, TreeGetResult,
     },
-    timeline::{ClockBody, Event, NetworkBody, Run, SnapshotRestoredBody},
+    services::{Service, ServicesConfig},
+    timeline::{ClockBody, Event, NetworkBody, Origin, Run, ServiceBody, SnapshotRestoredBody},
     world::{Tape, World},
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -27,7 +29,7 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Serves the two spec files from disk so cross-file `$ref`s resolve offline.
+/// Serves the spec files from disk so cross-file `$ref`s resolve offline.
 struct SpecFiles;
 
 impl jsonschema::Retrieve for SpecFiles {
@@ -92,6 +94,12 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "NetworkBody" => roundtrip_as::<NetworkBody>(value),
         "ClockBody" => roundtrip_as::<ClockBody>(value),
         "SnapshotRestoredBody" => roundtrip_as::<SnapshotRestoredBody>(value),
+        "Origin" => roundtrip_as::<Origin>(value),
+        "ServiceBody" => roundtrip_as::<ServiceBody>(value),
+        "ServiceProbeMessage" => roundtrip_as::<ServiceProbeMessage>(value),
+        "ServiceProbeCommand" => roundtrip_as::<ServiceProbeCommand>(value),
+        "ServicesConfig" => roundtrip_as::<ServicesConfig>(value),
+        "Service" => roundtrip_as::<Service>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
@@ -154,6 +162,54 @@ fn timeline_examples_are_valid_and_round_trip() {
 #[test]
 fn world_examples_are_valid_and_round_trip() {
     check_valid("world");
+}
+
+#[test]
+fn services_examples_are_valid_and_round_trip() {
+    check_valid("services");
+}
+
+/// The `[services]`, `[slices]` and `[databases]` tables are written in
+/// TOML. Their TOML twin must parse to the same value as the JSON example,
+/// and into the Rust types.
+#[test]
+fn the_services_tables_in_toml_match_their_json_example() {
+    let dir = spec_dir().join("examples/services");
+    let text = std::fs::read_to_string(dir.join("ServicesConfig.checkout.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("ServicesConfig.checkout.toml parses");
+    let from_toml = serde_json::to_value(&doc).unwrap();
+    assert_eq!(
+        from_toml,
+        read_json(&dir.join("ServicesConfig.checkout.json"))
+    );
+    let typed: ServicesConfig = doc.try_into().expect("the tables fit ServicesConfig");
+    assert_eq!(serde_json::to_value(typed).unwrap(), from_toml);
+}
+
+/// Each action's trace ids are derived from the seed and its cause, the
+/// same in every language. The vectors are also in spec/services.md.
+#[test]
+fn trace_ids_derive_from_the_seed_and_the_cause() {
+    use plumb_protocol::timeline::trace_context;
+    let a1 = trace_context(0, "a1");
+    assert_eq!(a1.trace_id, "e57fce2c132181f13b920beb08962d01");
+    assert_eq!(a1.span_id, "4c379aa17da9771c");
+    assert_eq!(
+        a1.traceparent(),
+        "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+    );
+    let a7 = trace_context(1234, "a7");
+    assert_eq!(a7.trace_id, "733fd853e598177dc98905af8c095bdc");
+    assert_eq!(a7.span_id, "5d0e85c9f2bae11e");
+}
+
+#[test]
+fn the_service_probe_variables_match_the_schema() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    assert_eq!(
+        schema["$defs"]["ServiceProbeEnv"]["const"],
+        serde_json::json!(plumb_protocol::protocol::SERVICE_PROBE_ENV)
+    );
 }
 
 /// The `[world]` table is written in TOML. Its TOML twin must parse to the

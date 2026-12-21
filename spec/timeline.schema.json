@@ -4,7 +4,7 @@
   "title": "Plumb timeline",
   "description": "One append-only log per run, ordered by the run clock. Without a world, the clock is wall time and the run declares its nondeterminism; under a virtual clock, t is virtual time, with no format change.",
   "$defs": {
-    "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame"] },
+    "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame", "service"] },
     "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "Event": {
       "type": "object",
@@ -15,8 +15,9 @@
         "stream": { "$ref": "#/$defs/Stream" },
         "run": { "type": "string" },
         "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
+        "origin": { "$ref": "#/$defs/Origin" },
         "body": {
-          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, and on the clock stream a ClockBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody.",
+          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, and on the service stream a ServiceBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody.",
           "oneOf": [{ "type": "object", "not": { "required": ["blob"] } }, { "$ref": "#/$defs/BlobRef" }]
         }
       },
@@ -31,6 +32,10 @@
           "then": { "properties": { "body": { "oneOf": [{ "$ref": "#/$defs/ClockBody" }, { "$ref": "#/$defs/BlobRef" }] } } }
         },
         {
+          "if": { "required": ["stream"], "properties": { "stream": { "const": "service" } } },
+          "then": { "properties": { "body": { "oneOf": [{ "$ref": "#/$defs/ServiceBody" }, { "$ref": "#/$defs/BlobRef" }] } } }
+        },
+        {
           "if": {
             "required": ["stream", "body"],
             "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "snapshot.restored" } } } }
@@ -38,6 +43,34 @@
           "then": { "properties": { "body": { "$ref": "#/$defs/SnapshotRestoredBody" } } }
         }
       ]
+    },
+    "Origin": {
+      "description": "Where an event happened and which trace it belongs to. process names the process. trace_id is the W3C Trace Context trace id of the user action the event descends from (TraceId); span_id is the span the event belongs to and parent_span_id the span that caused it, as the process's own trace context gives them. Divergence compares process and leaves the ids out (spec/diverge.md).",
+      "type": "object",
+      "required": ["process"],
+      "properties": {
+        "process": { "$ref": "#/$defs/Process" },
+        "trace_id": { "$ref": "#/$defs/TraceId" },
+        "span_id": { "$ref": "#/$defs/SpanId" },
+        "parent_span_id": { "$ref": "#/$defs/SpanId" }
+      },
+      "dependentRequired": { "span_id": ["trace_id"], "parent_span_id": ["span_id"] },
+      "additionalProperties": false
+    },
+    "Process": {
+      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, and service:<name> is a service in [services] (spec/services.md).",
+      "type": "string",
+      "pattern": "^[a-z]+(:[a-z][a-z0-9_-]*)?$"
+    },
+    "TraceId": {
+      "description": "A W3C Trace Context trace id: 32 lowercase hex digits, not all zero. Plumb derives each user action's trace id from the run's seed and the action's cause, so a replay carries the same ids. spec/services.md gives the rule and a test vector.",
+      "type": "string",
+      "pattern": "^(?!0{32})[0-9a-f]{32}$"
+    },
+    "SpanId": {
+      "description": "A W3C Trace Context parent id (a span id): 16 lowercase hex digits, not all zero.",
+      "type": "string",
+      "pattern": "^(?!0{16})[0-9a-f]{16}$"
     },
     "Run": {
       "type": "object",
@@ -149,6 +182,56 @@
           "type": "object",
           "required": ["kind", "api"],
           "properties": { "kind": { "const": "escaped" }, "api": { "type": "string", "minLength": 1 }, "detail": { "type": "string" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ServiceBody": {
+      "description": "One thing a service did, on the service stream, as its probe records it. request: the service received a request (phase received) or answered it (phase answered, with its status). query: it ran a database query; statement is the query's text with each literal value replaced by $1, $2 and so on, and rows counts the rows it returned or changed. job: a job on a queue was queued, started, finished or failed. A call from one service to another is on the network stream, where the world sees it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "phase", "method", "path"],
+          "properties": {
+            "kind": { "const": "request" },
+            "phase": { "enum": ["received", "answered"] },
+            "method": { "type": "string", "minLength": 1 },
+            "path": { "type": "string", "pattern": "^/" },
+            "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+            "duration_ms": { "type": "number", "minimum": 0 }
+          },
+          "if": { "properties": { "phase": { "const": "answered" } } },
+          "then": { "required": ["status"] },
+          "else": { "not": { "required": ["status"] } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "database", "statement", "rows"],
+          "properties": {
+            "kind": { "const": "query" },
+            "database": { "type": "string", "minLength": 1 },
+            "statement": { "type": "string", "minLength": 1 },
+            "rows": { "type": "integer", "minimum": 0 },
+            "result": { "description": "The blob holding the rows the query returned, as a JSON array of objects, when the probe keeps them.", "$ref": "#/$defs/Hash" },
+            "duration_ms": { "type": "number", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "phase", "queue", "job", "id"],
+          "properties": {
+            "kind": { "const": "job" },
+            "phase": { "enum": ["queued", "started", "finished", "failed"] },
+            "queue": { "type": "string", "minLength": 1 },
+            "job": { "description": "The job's kind, such as send-order-email.", "type": "string", "minLength": 1 },
+            "id": { "description": "This job's id in its queue.", "type": "string", "minLength": 1 },
+            "error": { "description": "Why it failed, for phase failed.", "type": "string" }
+          },
+          "if": { "properties": { "phase": { "const": "failed" } } },
+          "then": { "required": ["error"] },
+          "else": { "not": { "required": ["error"] } },
           "additionalProperties": false
         }
       ]

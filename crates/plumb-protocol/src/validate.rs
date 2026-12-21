@@ -8,6 +8,7 @@ use serde_json::Value;
 pub const PROTOCOL_SCHEMA: &str = include_str!("../../../spec/protocol.schema.json");
 pub const TIMELINE_SCHEMA: &str = include_str!("../../../spec/timeline.schema.json");
 pub const WORLD_SCHEMA: &str = include_str!("../../../spec/world.schema.json");
+pub const SERVICES_SCHEMA: &str = include_str!("../../../spec/services.schema.json");
 
 const BASE: &str = "https://plumb.dev/spec/";
 
@@ -17,6 +18,7 @@ pub enum Schema {
     Protocol,
     Timeline,
     World,
+    Services,
 }
 
 impl Schema {
@@ -25,6 +27,7 @@ impl Schema {
             Schema::Protocol => "protocol.schema.json",
             Schema::Timeline => "timeline.schema.json",
             Schema::World => "world.schema.json",
+            Schema::Services => "services.schema.json",
         }
     }
 
@@ -33,6 +36,7 @@ impl Schema {
             Schema::Protocol => PROTOCOL_SCHEMA,
             Schema::Timeline => TIMELINE_SCHEMA,
             Schema::World => WORLD_SCHEMA,
+            Schema::Services => SERVICES_SCHEMA,
         }
     }
 
@@ -41,6 +45,7 @@ impl Schema {
             "protocol" => Some(Schema::Protocol),
             "timeline" => Some(Schema::Timeline),
             "world" => Some(Schema::World),
+            "services" => Some(Schema::Services),
             _ => None,
         }
     }
@@ -57,6 +62,7 @@ impl jsonschema::Retrieve for Embedded {
             Some("protocol.schema.json") => Schema::Protocol,
             Some("timeline.schema.json") => Schema::Timeline,
             Some("world.schema.json") => Schema::World,
+            Some("services.schema.json") => Schema::Services,
             _ => return Err(format!("unknown schema {}", uri.as_str()).into()),
         };
         Ok(serde_json::from_str(schema.source())?)
@@ -102,6 +108,15 @@ mod tests {
         assert!(errors(Schema::World, "World", &ok).is_empty());
         assert!(!errors(Schema::World, "World", &bad).is_empty());
         assert_eq!(Schema::parse("world"), Some(Schema::World));
+    }
+
+    #[test]
+    fn the_services_schema_is_embedded() {
+        let ok = serde_json::json!({"start": ["node", "s.js"], "runtime": "node", "port": 4001});
+        let bad = serde_json::json!({"start": "node s.js", "runtime": "node", "port": 4001});
+        assert!(errors(Schema::Services, "Service", &ok).is_empty());
+        assert!(!errors(Schema::Services, "Service", &bad).is_empty());
+        assert_eq!(Schema::parse("services"), Some(Schema::Services));
     }
 
     #[test]

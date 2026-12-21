@@ -145,9 +145,75 @@ the animations the page drives, `Math.random` and
   `{"type": "clock.escaped", "api": ..., "detail": ...}`, and the daemon
   records it on the clock stream and declares it as nondeterminism.
 
+## Service probes
+
+A service probe runs inside a service (see [`services.md`](services.md)),
+loaded at start-up with no change to the application: Node.js through
+`--import`, Python through a `.pth` hook. Probes for different languages
+follow this one contract, and one conformance suite checks each. The
+messages are `ServiceProbeMessage` (probe to daemon) and
+`ServiceProbeCommand` (daemon to probe).
+
+### Connecting
+
+The probe connects outward and never opens a port. Plumb starts the
+service with three variables (`ServiceProbeEnv`):
+
+- `PLUMB_PROBE_URL`: the daemon's WebSocket URL for service probes;
+- `PLUMB_PROBE_TOKEN`: a token the daemon signed for this session and this
+  service, which admits the probe once;
+- `PLUMB_SERVICE`: the service's name in `[services]`.
+
+Each message is one JSON text frame. The probe's first message is `hello`,
+with the token, the service's name, its runtime, its process id and the
+probe's own name and version. The daemon answers `welcome` with the
+session, the world's clock (`virtual` or `real`), the clock's position as
+a `Date.now` value and the seed, or closes the connection when the token
+is wrong, used already or for another service. A probe that cannot
+connect, or whose variables are missing, leaves the service running
+unchanged and reports nothing: the daemon then treats the service as one
+without a probe.
+
+### What the probe reports
+
+- `work`: the service's pending work (`ServiceWork`), sent whenever it
+  changes, and once at once after `welcome`. Each item is a request it is
+  handling, a job queued or running, a timer due at or before the clock's
+  position that has not finished, a message sent and not yet acknowledged,
+  or work the application declared. The service is idle when `items` is
+  empty; declared periodic work is marked `periodic` and never keeps it
+  busy. `next_due_ms` is when the earliest timer not yet due falls due.
+  The daemon settles an action when the client and every service in the
+  slice are idle, and cross-checks each probe's claim against its own count
+  of the service's traffic still open in the world.
+- `record`: something the service did, for the service stream: a request
+  received or answered, a query, a job's step (`ServiceBody`), with its
+  origin. The probe takes the trace from the `traceparent` header of the
+  request it serves.
+- `escaped`: a time source, thread or native extension the probe could not
+  take over, once per kind. The daemon records it on the clock stream and
+  declares it as nondeterminism.
+- `log`: as in the page.
+
+### What the daemon asks
+
+- `clock.advance` with `to_ms` runs every timer due at or before `to_ms`
+  in due order, then leaves the clock there, as in the page; `clock.now`
+  reads the clock. Both are answered by a `reply` with the same `id` and a
+  `ProbeClockState`. The daemon moves every service's clock and the
+  page's to the same position, the services first, and settles after.
+- Under a virtual clock the probe takes over the runtime's clock and
+  timers (in Node.js `Date`, timers and `performance.now`; in Python
+  `time` and the asyncio loop's clock and timers) and seeds its random
+  numbers with `seed`, as the page's clock probe does. Under a real clock
+  it takes nothing over and only reports.
+- A `reply` with `error` instead of `result` is a tool error, never a pass
+  or a fail.
+
 ## Changing it
 
-The channel name and the global's name are fixed. Adding a command means
-adding a `ProbeCommand` variant and its reply shape here and in the schema,
+The channel name and the global's name are fixed, as are the service
+probe's variables. Adding a command means adding a `ProbeCommand` or
+`ServiceProbeCommand` variant and its reply shape here and in the schema,
 in a contract pull request. Command types are names like `hitTest` or, for a
 family of commands, dotted names like `clock.advance`.

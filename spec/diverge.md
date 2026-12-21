@@ -23,7 +23,9 @@ take part:
 Two events match when their `stream` is the same and their bodies are equal
 after leaving out the fields that differ between any two runs:
 
-- on every event: `seq`, `t`, `run` and `cause`;
+- on every event: `seq`, `t`, `run` and `cause`, and in `origin` the
+  trace ids (`trace_id`, `span_id`, `parent_span_id`); `origin.process`
+  is compared;
 - on the network stream: `request` (the browser's id), `duration_ms` and
   `from_cache`.
 - on the network stream, each run's own app origin in `url`: the origin
@@ -69,6 +71,18 @@ own run, paired with the baseline's first unmatched event when both runs
 have one. `aligned` counts the events matched before it, including those
 matched in its group. When the run without an event is inside a group,
 its frames are those around the end of its group.
+
+## Following the cause
+
+When the first differing event has an `origin`, the reply names its
+`process`, and `causes` walks back through its trace: among the events
+before it with the same `trace_id` in each run, it lists those that differ
+too, in the same way as above, each as its process, a one-line report and
+its `seq` in each run. The list runs from the nearest cause to the deepest,
+so a changed total on screen reads as the pricing service's response that
+changed and then the query behind it that returned another row. Each
+`Cause` names an event that exists in at least one run. An event with no
+origin has no `causes`.
 
 ## The reply
 

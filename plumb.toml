@@ -72,3 +72,33 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 # [[world.overrides]]
 # tests = "npm:@plumb/e2e::network log*"
 # device = { viewport = { width = 390, height = 844 } }
+
+# The [services], [slices] and [databases] tables declare the services
+# behind a client, in any language: how Plumb starts each one, what it runs
+# on, its port, its database, its declared periodic work and whether it
+# carries a probe, and named slices of them for a test to run against.
+# spec/services.md says what each field means and what Plumb sets in each
+# service; spec/services.schema.json fixes their shape. They stay commented
+# out until the engine reads them.
+#
+# [services.cart]
+# start = ["node", "src/server.js"]     # a program and its arguments, no shell
+# dir = "examples/checkout/cart"
+# runtime = "node"                      # node, python or other (no probe)
+# port = 4001
+# database = "checkout"
+# periodic = [{ name = "order-email-retry", every_ms = 600000 }]
+#
+# [services.pricing]
+# start = ["python", "-m", "pricing"]
+# dir = "examples/checkout/pricing"
+# runtime = "python"
+# port = 4002
+# ready = "/healthz"                    # polled until 2xx when there is no probe
+#
+# [slices.checkout]
+# services = ["cart", "pricing"]        # calls to any other service are taped
+#
+# [databases.checkout]
+# engine = "postgres"
+# migrations = "examples/checkout/db/migrations"
