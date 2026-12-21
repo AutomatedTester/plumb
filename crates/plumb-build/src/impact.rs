@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use plumb_protocol::{protocol::ItemOutcome, tool::ToolResult};
 
-use crate::driver::{Config, Driver};
+use crate::driver::{Blocked, Config, Driver};
 use crate::graph::Graph;
 use crate::{cargo, components, npm, world, Target};
 
@@ -47,6 +47,9 @@ pub struct Reached {
     pub ran: bool,
     /// Whether every one of them passed, or was skipped, when they did.
     pub passed: bool,
+    /// Why they were not run on the working tree as it is, when something
+    /// they depend on failed first.
+    pub blocked: Option<Blocked>,
 }
 
 impl Driver {
@@ -109,6 +112,11 @@ impl Driver {
                                 && r.items.iter().any(|i| i.outcome == ItemOutcome::Pass)
                                 && r.passed()
                         }),
+                        blocked: results
+                            .blocked
+                            .get(&node.id)
+                            .filter(|b| b.hash == node.hash)
+                            .cloned(),
                     },
                 ));
             }

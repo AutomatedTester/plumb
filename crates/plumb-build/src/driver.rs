@@ -192,14 +192,22 @@ impl Driver {
     /// Runs tests. `all` runs every test; `affected` skips each node whose
     /// hash is unchanged since a run where all its tests passed. `filter`
     /// keeps the targets whose id contains it.
+    ///
+    /// Tests run in two waves, cheapest evidence first: those that need no
+    /// world, then those that run in the `[world]`, which drive an app end
+    /// to end. Under `affected`, a node of the second wave is not run when
+    /// tests of something it depends on just failed: its items are skipped
+    /// with the failure as the reason, so one cause reads as one failure.
+    /// `all`, the check before a merge, runs everything whatever fails.
     pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
         // What each node reports, in dependency order: its remembered
         // items when it is skipped, else the slot its run fills in.
         let mut slots: Vec<Option<Vec<RunItem>>> = Vec::new();
-        // The nodes to run, by adapter, each with the slot it fills.
-        let mut runs: BTreeMap<usize, Vec<(usize, &crate::graph::Node)>> = BTreeMap::new();
+        // The nodes to run, by wave and adapter, each with the slot it
+        // fills.
+        let mut waves: [Wave; 2] = Default::default();
         for node in graph.nodes() {
             // A world node has no tests; it reruns its dependents' instead.
             let Some(adapter) = node.members.iter().find_map(|m| owner.get(m)).copied() else {
@@ -230,81 +238,109 @@ impl Driver {
                     continue;
                 }
             }
-            runs.entry(adapter).or_default().push((slots.len(), node));
+            let wave = usize::from(node.deps.iter().any(|d| d == world::TABLE));
+            waves[wave]
+                .entry(adapter)
+                .or_default()
+                .push((slots.len(), node));
             slots.push(None);
         }
-        // Each adapter gets all its nodes at once, so a tool that can
-        // share one build and one pool of workers across them does, and
-        // the adapters run side by side: Rust tests and npm tests do not
-        // wait on each other.
-        let ran: Vec<_> = std::thread::scope(|scope| {
-            let running: Vec<_> = runs
-                .into_iter()
-                .map(|(index, nodes)| {
-                    let adapter = &*self.adapters[index];
-                    // A world node can share a cycle with a target; only
-                    // the adapter's own targets go to it.
-                    let owned: Vec<Vec<String>> = nodes
-                        .iter()
-                        .map(|(_, n)| {
-                            n.members
-                                .iter()
-                                .filter(|m| owner.get(m.as_str()) == Some(&index))
-                                .cloned()
-                                .collect()
-                        })
-                        .collect();
-                    let hashes: Vec<String> = nodes.iter().map(|(_, n)| n.hash.clone()).collect();
-                    let handle = scope.spawn(move || {
-                        let members: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
-                        let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
-                        adapter.test_timed_nodes(&members, &hashes)
-                    });
-                    (adapter, nodes, handle)
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|(adapter, nodes, handle)| {
-                    let found = handle.join().unwrap_or_else(|_| {
-                        nodes
-                            .iter()
-                            .map(|_| {
-                                let why = format!("the {} adapter panicked", adapter.name());
-                                (Err(ToolError::Internal(why)), None)
-                            })
-                            .collect()
-                    });
-                    (adapter, nodes, found)
-                })
-                .collect()
-        });
         let mut tested = Vec::new();
-        for (adapter, nodes, found) in ran {
-            let mut found = found.into_iter();
-            for (slot, node) in nodes {
-                let (found, took) = found.next().unwrap_or_else(|| {
-                    let why = format!("{} gave no result for {}", adapter.name(), node.id);
-                    (Err(ToolError::Internal(why)), None)
-                });
-                slots[slot] = Some(match found {
-                    Ok(found) => {
-                        results.nodes.insert(
-                            node.id.clone(),
-                            NodeResult {
-                                hash: node.hash.clone(),
-                                items: found.clone(),
-                                millis: took.map(|t| t.as_millis() as u64),
-                            },
-                        );
-                        found
+        // The nodes whose tests failed in this run, with the first that did.
+        let mut failed: BTreeMap<String, String> = BTreeMap::new();
+        for mut runs in waves {
+            if params.selection == Selection::Affected {
+                let blocked = below(&graph, &failed);
+                for nodes in runs.values_mut() {
+                    nodes.retain(|(slot, node)| {
+                        let Some(by) = blocked.get(node.id.as_str()) else {
+                            return true;
+                        };
+                        slots[*slot] = Some(results.block(node, by, &failed[*by]));
+                        false
+                    });
+                }
+                runs.retain(|_, nodes| !nodes.is_empty());
+            }
+            // Each adapter gets all its nodes at once, so a tool that can
+            // share one build and one pool of workers across them does, and
+            // the adapters run side by side: Rust tests and npm tests do not
+            // wait on each other.
+            let ran: Vec<_> = std::thread::scope(|scope| {
+                let running: Vec<_> = runs
+                    .into_iter()
+                    .map(|(index, nodes)| {
+                        let adapter = &*self.adapters[index];
+                        // A world node can share a cycle with a target; only
+                        // the adapter's own targets go to it.
+                        let owned: Vec<Vec<String>> = nodes
+                            .iter()
+                            .map(|(_, n)| {
+                                n.members
+                                    .iter()
+                                    .filter(|m| owner.get(m.as_str()) == Some(&index))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .collect();
+                        let hashes: Vec<String> =
+                            nodes.iter().map(|(_, n)| n.hash.clone()).collect();
+                        let handle = scope.spawn(move || {
+                            let members: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
+                            let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+                            adapter.test_timed_nodes(&members, &hashes)
+                        });
+                        (adapter, nodes, handle)
+                    })
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|(adapter, nodes, handle)| {
+                        let found = handle.join().unwrap_or_else(|_| {
+                            nodes
+                                .iter()
+                                .map(|_| {
+                                    let why = format!("the {} adapter panicked", adapter.name());
+                                    (Err(ToolError::Internal(why)), None)
+                                })
+                                .collect()
+                        });
+                        (adapter, nodes, found)
+                    })
+                    .collect()
+            });
+            for (adapter, nodes, found) in ran {
+                let mut found = found.into_iter();
+                for (slot, node) in nodes {
+                    let (found, took) = found.next().unwrap_or_else(|| {
+                        let why = format!("{} gave no result for {}", adapter.name(), node.id);
+                        (Err(ToolError::Internal(why)), None)
+                    });
+                    if let Ok(found) = &found {
+                        if let Some(i) = found.iter().find(|i| i.outcome == ItemOutcome::Fail) {
+                            failed.insert(node.id.clone(), i.name.clone());
+                        }
                     }
-                    Err(e) => {
-                        results.nodes.remove(&node.id);
-                        vec![tool_error(&node.id, &e)]
-                    }
-                });
-                tested.push((node.id.clone(), node.hash.clone()));
+                    results.blocked.remove(&node.id);
+                    slots[slot] = Some(match found {
+                        Ok(found) => {
+                            results.nodes.insert(
+                                node.id.clone(),
+                                NodeResult {
+                                    hash: node.hash.clone(),
+                                    items: found.clone(),
+                                    millis: took.map(|t| t.as_millis() as u64),
+                                },
+                            );
+                            found
+                        }
+                        Err(e) => {
+                            results.nodes.remove(&node.id);
+                            vec![tool_error(&node.id, &e)]
+                        }
+                    });
+                    tested.push((node.id.clone(), node.hash.clone()));
+                }
             }
         }
         let mut items: Vec<RunItem> = slots.into_iter().flatten().flatten().collect();
@@ -411,6 +447,27 @@ impl Driver {
         std::fs::write(&tmp, json).map_err(io)?;
         std::fs::rename(&tmp, self.results_path()).map_err(io)
     }
+}
+
+/// The nodes of one wave to run, by adapter, each with its slot in the
+/// report.
+type Wave<'a> = BTreeMap<usize, Vec<(usize, &'a crate::graph::Node)>>;
+
+/// The nodes that depend on one of `failed`, each with the first such, in
+/// dependency order.
+fn below<'a>(graph: &'a Graph, failed: &'a BTreeMap<String, String>) -> BTreeMap<&'a str, &'a str> {
+    let mut out: BTreeMap<&str, &str> = BTreeMap::new();
+    for node in graph.nodes() {
+        let by = node.deps.iter().find_map(|d| {
+            // What failed first explains what failed after it.
+            let further = out.get(d.as_str()).copied();
+            further.or_else(|| failed.get_key_value(d).map(|(id, _)| id.as_str()))
+        });
+        if let Some(by) = by {
+            out.insert(&node.id, by);
+        }
+    }
+    out
 }
 
 /// What one watch step saw and did.
@@ -614,6 +671,49 @@ impl Config {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Results {
     pub(crate) nodes: BTreeMap<String, NodeResult>,
+    /// The nodes not run because something they depend on failed first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) blocked: BTreeMap<String, Blocked>,
+}
+
+/// Why a node's tests were not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocked {
+    /// The node's hash when they were not.
+    pub hash: String,
+    /// The node it depends on whose tests failed.
+    pub by: String,
+    /// The first of those tests that did.
+    pub test: String,
+}
+
+impl Results {
+    /// Remembers that `node` was not run because `test` of the node `by`
+    /// failed, and gives its items: each test it is known to have, else
+    /// the node, skipped.
+    fn block(&mut self, node: &crate::graph::Node, by: &str, test: &str) -> Vec<RunItem> {
+        let blocked = Blocked {
+            hash: node.hash.clone(),
+            by: by.to_string(),
+            test: test.to_string(),
+        };
+        self.blocked.insert(node.id.clone(), blocked);
+        let mut names: Vec<String> = match self.nodes.get(&node.id) {
+            Some(last) => last.items.iter().map(|i| i.name.clone()).collect(),
+            None => Vec::new(),
+        };
+        if names.is_empty() {
+            names.push(node.id.clone());
+        }
+        names
+            .into_iter()
+            .map(|name| RunItem {
+                name,
+                outcome: ItemOutcome::Skipped,
+                reason: Some(format!("blocked: {by} failed first, at {test}")),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
