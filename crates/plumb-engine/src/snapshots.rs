@@ -3,6 +3,11 @@
 //! store's root, named by the hex of its id, so a snapshot outlives the
 //! engine that saved it.
 //!
+//! A snapshot saved while recording tapes is kept apart, under
+//! `snapshots/recording/`: its setup ran against the live network, and a
+//! replayed one against the tapes, often at another origin, so neither is
+//! the state the other mode's tests expect.
+//!
 //! Pruning removes blobs no run names, once they are old; [`keep`] makes
 //! every saved snapshot's blob new again first, so a snapshot stays until
 //! it is saved over. A snapshot whose blob is gone anyway is not found, so
@@ -21,10 +26,20 @@ use plumb_protocol::{
     tool::ToolError,
 };
 use plumb_timeline::{Hash, Store};
+use plumb_world::gate::Mode;
 
-/// Where `id`'s record is kept. An id that is not `sha256:` and 64
-/// lowercase hex digits is the caller's mistake.
-fn path(store: &Store, id: &str) -> EngineResult<PathBuf> {
+/// The directory of the snapshots saved in `mode`.
+fn dir(store: &Store, mode: Mode) -> PathBuf {
+    let dir = store.root().join("snapshots");
+    match mode {
+        Mode::Replay => dir,
+        Mode::Record => dir.join("recording"),
+    }
+}
+
+/// Where `id`'s record is kept in `mode`. An id that is not `sha256:` and
+/// 64 lowercase hex digits is the caller's mistake.
+fn path(store: &Store, mode: Mode, id: &str) -> EngineResult<PathBuf> {
     let hex = id
         .strip_prefix("sha256:")
         .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -34,12 +49,13 @@ fn path(store: &Store, id: &str) -> EngineResult<PathBuf> {
                 format!("{id:?} is not a snapshot id (sha256: and 64 lowercase hex digits)"),
             )
         })?;
-    Ok(store.root().join("snapshots").join(format!("{hex}.json")))
+    Ok(dir(store, mode).join(format!("{hex}.json")))
 }
 
-/// Records `info`, replacing any earlier snapshot with its id.
-pub(crate) fn put(store: &Store, info: &SnapshotInfo) -> EngineResult<()> {
-    let path = path(store, &info.id)?;
+/// Records `info` as saved in `mode`, replacing any earlier snapshot with
+/// its id there.
+pub(crate) fn put(store: &Store, mode: Mode, info: &SnapshotInfo) -> EngineResult<()> {
+    let path = path(store, mode, &info.id)?;
     let dir = path.parent().expect("a snapshot path has a directory");
     let failed =
         |e: std::io::Error| ToolError::Internal(format!("cannot save snapshot {}: {e}", info.id));
@@ -67,10 +83,11 @@ pub(crate) fn put(store: &Store, info: &SnapshotInfo) -> EngineResult<()> {
     Ok(())
 }
 
-/// The snapshot saved as `id` and its state, or `not_found` (next:
-/// `snapshot.save`) when nothing has saved it or its blob is gone.
-pub(crate) fn get(store: &Store, id: &str) -> EngineResult<(SnapshotInfo, Vec<u8>)> {
-    let path = path(store, id)?;
+/// The snapshot saved as `id` in `mode` and its state, or `not_found`
+/// (next: `snapshot.save`) when nothing has saved it in that mode or its
+/// blob is gone.
+pub(crate) fn get(store: &Store, mode: Mode, id: &str) -> EngineResult<(SnapshotInfo, Vec<u8>)> {
+    let path = path(store, mode, id)?;
     let unsaved = |why: &str| {
         Error::new(ErrorKind::NotFound, format!("no snapshot {id:?}: {why}")).with_next(vec![
             NextCall {
@@ -103,10 +120,11 @@ pub(crate) fn get(store: &Store, id: &str) -> EngineResult<(SnapshotInfo, Vec<u8
 /// removes only old blobs no run names, keeps them. Best effort: a record
 /// or blob that cannot be read or touched is left for pruning.
 pub(crate) fn keep(store: &Store) {
-    let Ok(entries) = std::fs::read_dir(store.root().join("snapshots")) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    let entries = [Mode::Replay, Mode::Record]
+        .into_iter()
+        .filter_map(|mode| std::fs::read_dir(dir(store, mode)).ok())
+        .flat_map(|entries| entries.flatten());
+    for entry in entries {
         let path = entry.path();
         if path.extension() != Some("json".as_ref()) {
             continue;
@@ -152,14 +170,17 @@ mod tests {
             blob: blob.0,
             bytes: 2,
         };
-        put(&store, &info).unwrap();
-        assert_eq!(get(&store, &id()).unwrap(), (info, b"{}".to_vec()));
+        put(&store, Mode::Replay, &info).unwrap();
+        assert_eq!(
+            get(&store, Mode::Replay, &id()).unwrap(),
+            (info, b"{}".to_vec())
+        );
     }
 
     #[test]
     fn an_unsaved_or_pruned_snapshot_is_not_found() {
         let (_dir, store) = store();
-        let err = get(&store, &id()).unwrap_err();
+        let err = get(&store, Mode::Replay, &id()).unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotFound);
         assert_eq!(err.data.next[0].method, Method::SnapshotSave);
         let info = SnapshotInfo {
@@ -168,8 +189,8 @@ mod tests {
             blob: format!("sha256:{}", "cd".repeat(32)),
             bytes: 2,
         };
-        put(&store, &info).unwrap();
-        let err = get(&store, &id()).unwrap_err();
+        put(&store, Mode::Replay, &info).unwrap();
+        let err = get(&store, Mode::Replay, &id()).unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
         assert!(err.message.contains("pruned"), "{err:?}");
     }
@@ -184,8 +205,37 @@ mod tests {
             "md5:ab",
             &format!("sha256:{}", "AB".repeat(32)),
         ] {
-            let err = get(&store, id).unwrap_err();
+            let err = get(&store, Mode::Replay, id).unwrap_err();
             assert_eq!(err.data.kind, ErrorKind::InvalidParams, "{id}");
         }
+    }
+
+    #[test]
+    fn each_tape_mode_keeps_its_own_snapshots() {
+        let (_dir, store) = store();
+        let blob = store.blobs().put(b"{}").unwrap();
+        let info = SnapshotInfo {
+            id: id(),
+            name: "n".into(),
+            blob: blob.0.clone(),
+            bytes: 2,
+        };
+        put(&store, Mode::Record, &info).unwrap();
+        assert!(get(&store, Mode::Record, &id()).is_ok());
+        let err = get(&store, Mode::Replay, &id()).unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+
+        // Pruning keeps a recording's snapshot too.
+        let path = store
+            .blobs()
+            .root()
+            .join("sha256")
+            .join(blob.hex().unwrap());
+        let old = SystemTime::now() - std::time::Duration::from_secs(86_400);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        keep(&store);
+        let touched = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(touched > old + std::time::Duration::from_secs(3600));
     }
 }

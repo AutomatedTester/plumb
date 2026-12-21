@@ -275,6 +275,11 @@ impl Browsers {
         }
     }
 
+    /// Whether tapes are replayed or recorded.
+    pub(crate) fn tapes(&self) -> plumb_world::gate::Mode {
+        self.tapes
+    }
+
     pub(crate) fn recording_tapes(self) -> Self {
         Browsers {
             tapes: plumb_world::gate::Mode::Record,
@@ -589,7 +594,7 @@ impl Browsers {
                 blob: store.blobs().put(&bytes)?.0,
                 bytes: bytes.len() as u64,
             };
-            crate::snapshots::put(store, &info)?;
+            crate::snapshots::put(store, self.tapes, &info)?;
             Ok(info)
         }
         .await;
@@ -614,7 +619,7 @@ impl Browsers {
                 "snapshot.restore comes before app.open: this session has opened the app",
             ));
         }
-        let (info, bytes) = match crate::snapshots::get(store, &params.id) {
+        let (info, bytes) = match crate::snapshots::get(store, self.tapes, &params.id) {
             Ok(found) => found,
             // An unsaved snapshot says nothing about the app; one Plumb
             // cannot read is the tool's.
