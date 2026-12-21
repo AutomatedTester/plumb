@@ -1545,5 +1545,18 @@ mod tests {
         assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo"]);
         fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
         assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+        // A pyproject.toml that only configures tools is no project.
+        fs::create_dir_all(t.path().join("svc")).unwrap();
+        fs::write(t.path().join("svc/pyproject.toml"), "[tool.x]\n").unwrap();
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+        fs::write(
+            t.path().join("svc/pyproject.toml"),
+            "[project]\nname = \"svc\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "python"]
+        );
     }
 }
