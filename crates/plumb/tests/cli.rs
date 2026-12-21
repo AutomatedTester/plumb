@@ -96,3 +96,173 @@ fn tapes_check_reports_every_bad_tape_not_just_the_first() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("a.json") && err.contains("b.json"), "{err}");
 }
+
+/// Stops a child process even when the test panics.
+struct Stop(std::process::Child);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The mock server on a free port, and its URL.
+fn mock_daemon() -> (Stop, String) {
+    let mut server = Stop(
+        plumb()
+            .args(["mock-server", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line.trim().rsplit(' ').next().unwrap().to_string();
+    (server, url)
+}
+
+fn json_of(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes)
+        .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(bytes)))
+}
+
+#[test]
+fn a_method_command_prints_its_result_as_json() {
+    let (_server, url) = mock_daemon();
+    let out = plumb()
+        .args(["session", "new", "--json", "--daemon", &url])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        json_of(&out.stdout),
+        serde_json::json!({"session": "mock-session-1", "run": "mock-run-1"})
+    );
+}
+
+#[test]
+fn options_are_params_with_dashes_and_numbers_and_json_are_parsed() {
+    // The daemon checks params against the schema, so a number sent as a
+    // string or an array sent as text would come back invalid_params.
+    let (_server, url) = mock_daemon();
+    let out = plumb()
+        .args([
+            "tree",
+            "get",
+            "--session",
+            "s1",
+            "--max-bytes",
+            "4096",
+            "--depth",
+            "2",
+        ])
+        .args(["--json", "--daemon", &url])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(json_of(&out.stdout)["version"], 1);
+
+    let out = plumb()
+        .args(["session", "new", "--capabilities", r#"["fork","promote"]"#])
+        .args(["--test=checkout pays", "--json", "--daemon", &url])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[test]
+fn a_protocol_error_prints_as_the_protocols_error_with_json() {
+    let (_server, url) = mock_daemon();
+    let out = plumb()
+        .args(["session", "new", "--capabilities", r#"["nope"]"#])
+        .args(["--json", "--daemon", &url])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let error = json_of(&out.stdout);
+    assert_eq!(error["data"]["kind"], "invalid_params", "{error}");
+    assert_eq!(error["code"], -32602);
+}
+
+#[test]
+fn an_unknown_option_is_a_bad_request_that_lists_the_options() {
+    let out = plumb()
+        .args([
+            "session",
+            "new",
+            "--bogus",
+            "1",
+            "--daemon",
+            "ws://127.0.0.1:9",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("--bogus"), "{said}");
+    assert!(
+        said.contains("--capabilities") && said.contains("--test"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_method_command_has_help_from_the_schema() {
+    let out = plumb()
+        .args(["clock", "advance", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains("plumb clock advance"), "{said}");
+    assert!(
+        said.contains("--session") && said.contains("--ms") && said.contains("--to"),
+        "{said}"
+    );
+    assert!(said.contains("--json"), "{said}");
+}
+
+#[test]
+fn the_top_level_help_lists_every_method_command() {
+    let out = plumb().arg("--help").output().unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    for command in [
+        "session new",
+        "timeline diverge",
+        "app lifecycle",
+        "graph gaps",
+    ] {
+        assert!(said.contains(command), "{command}: {said}");
+    }
+}
+
+#[test]
+fn test_run_without_json_prints_the_run_summary() {
+    let (_server, url) = mock_daemon();
+    let out = plumb()
+        .args(["test", "run", "--selection", "all", "--daemon", &url])
+        .output()
+        .unwrap();
+    // The mock's run has no items, so it passes with nothing to list.
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "test mock-run-1: pass (no items)\n"
+    );
+}
+
+#[test]
+fn the_short_commands_keep_their_meaning() {
+    let (_server, url) = mock_daemon();
+    let out = plumb()
+        .args(["diverge", "mock-run-1", "--daemon", &url])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("matches r0"));
+}

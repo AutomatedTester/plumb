@@ -98,3 +98,82 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumb_protocol::protocol::{Candidate, Choice, Locator, NextCall};
+
+    #[test]
+    fn a_report_says_why_each_next_call_helps_as_a_command_to_run() {
+        let mut error =
+            Error::new(ErrorKind::NotFound, "no test named \"chekout\"").with_next(vec![
+                NextCall {
+                    method: Method::TestRun,
+                    params: Some(json!({"selection": "all", "filter": "checkout pays"})),
+                    why: Some("runs the closest test".into()),
+                },
+                NextCall {
+                    method: Method::SessionNew,
+                    params: None,
+                    why: None,
+                },
+            ]);
+        error.data.choices = Some(vec![
+            Choice {
+                value: "checkout pays".into(),
+                detail: Some("e2e".into()),
+            },
+            Choice {
+                value: "checkout fails".into(),
+                detail: None,
+            },
+        ]);
+        assert_eq!(
+            Failure::Rpc(error).report(),
+            "plumb: no test named \"chekout\"\n  \
+             choices: checkout pays (e2e), checkout fails\n  \
+             next: plumb test run --filter 'checkout pays' --selection all  # runs the closest test\n  \
+             next: plumb session new"
+        );
+    }
+
+    #[test]
+    fn a_report_lists_the_candidates_of_an_ambiguous_locator() {
+        let pay = Locator {
+            role: Some("button".into()),
+            name: Some("Pay".into()),
+            ..Locator::default()
+        };
+        let error = Error::new(ErrorKind::Ambiguous, "2 elements match").with_candidates(vec![
+            Candidate {
+                node: "n2".into(),
+                locator: pay.clone(),
+            },
+            Candidate {
+                node: "n3".into(),
+                locator: pay,
+            },
+        ]);
+        assert_eq!(
+            Failure::Rpc(error).report(),
+            "plumb: 2 elements match\n  \
+             candidate: n2 {\"role\":\"button\",\"name\":\"Pay\"}\n  \
+             candidate: n3 {\"role\":\"button\",\"name\":\"Pay\"}"
+        );
+    }
+
+    #[test]
+    fn an_object_param_in_a_next_call_is_quoted_json() {
+        let error =
+            Error::new(ErrorKind::CapabilityDenied, "not granted fork").with_next(vec![NextCall {
+                method: Method::SessionNew,
+                params: Some(json!({"capabilities": ["fork"]})),
+                why: None,
+            }]);
+        assert_eq!(
+            Failure::Rpc(error).report(),
+            "plumb: not granted fork\n  next: plumb session new --capabilities '[\"fork\"]'"
+        );
+    }
+}
