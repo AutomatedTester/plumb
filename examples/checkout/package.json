@@ -9,5 +9,11 @@
     "build": "node scripts/python.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node scripts/python.ts test && node --test --test-force-exit \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
   }
 }
