@@ -375,11 +375,11 @@ impl Interceptor {
     /// is being sent, and the last one released has been delivered (or
     /// [`RESPONSE_GRACE`] has passed).
     pub async fn hold_responses(&self, hold: bool) {
-        lock(&self.state).holding = hold;
         if !hold {
-            self.resume.notify_one();
+            self.resume_responses();
             return;
         }
+        lock(&self.state).holding = true;
         let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
         loop {
             let progress = self.progress.notified();
@@ -397,6 +397,13 @@ impl Interceptor {
                 return;
             }
         }
+    }
+
+    /// Resumes releasing held responses: `hold_responses(false)`, callable
+    /// where nothing can be awaited (a drop guard, say).
+    pub fn resume_responses(&self) {
+        lock(&self.state).holding = false;
+        self.resume.notify_one();
     }
 
     /// Waits until at least `n` responses are held, waiting their turn.
