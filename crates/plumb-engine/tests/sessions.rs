@@ -500,12 +500,28 @@ async fn an_ended_sessions_browser_is_kept_warm_for_the_next_one() {
     end(fourth).await;
     assert_eq!(c.launches.count(), 2);
 
-    // Shut down, the engine closes the browsers it kept warm.
+    // Shut down, the engine closes the browsers it kept warm, and starts
+    // no more sessions.
     c.daemon.shutdown().await;
-    let fifth = start().await;
-    end(fifth).await;
-    assert_eq!(c.launches.count(), 3);
+    let after = c.call(Method::SessionNew, json!({})).await.unwrap_err();
+    assert_eq!(after.data.kind, ErrorKind::ToolError, "{after:?}");
+    assert!(after.message.contains("shutting down"), "{after:?}");
+    assert_eq!(c.launches.count(), 2);
+}
+
+#[tokio::test]
+async fn a_session_still_running_at_shutdown_ends_as_a_tool_error() {
+    let Some(options) = browser() else { return };
+    let c = Client::warm(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let run = new["run"].as_str().unwrap().to_owned();
+    c.ok(
+        Method::AppOpen,
+        json!({"session": new["session"], "url": url(PAGE)}),
+    )
+    .await;
     c.daemon.shutdown().await;
+    assert_eq!(c.run(&run).outcome, RunOutcome::ToolError);
 }
 
 #[tokio::test]
