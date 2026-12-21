@@ -19,7 +19,7 @@ use plumb_protocol::{
 };
 use serde_json::{json, Value};
 
-/// Answers every request; one to `/later` is pending, one to `/down`
+/// Answers every request, one to `/long` with long headers; one to `/later` is pending, one to `/down`
 /// fails, and in a fork one to `/gone` does.
 #[derive(Default, Clone)]
 struct Slice {
@@ -49,11 +49,12 @@ impl Engine for Slice {
             "/gone" if s.fork.is_some() => HttpOutcome::Failed,
             _ => HttpOutcome::Answered,
         };
+        let headers = p.path == "/long";
         sent.push((s.run.clone(), p));
         Ok(HttpSendResult {
             outcome,
             status: (outcome == HttpOutcome::Answered).then_some(200),
-            headers: None,
+            headers: headers.then(|| [("x-long".to_owned(), "x".repeat(400))].into()),
             body: None,
             text: None,
             failure: (outcome == HttpOutcome::Failed)
@@ -266,4 +267,24 @@ async fn a_promoted_test_sends_its_requests_from_a_browserless_session() {
         code.contains(r#"{ test: "@acme/shop::prices a cart", client: "none" }"#),
         "{code}"
     );
+}
+
+#[tokio::test]
+async fn a_request_whose_reply_did_not_fit_was_still_sent_and_is_sent_again() {
+    let (daemon, engine, session, run) = browserless().await;
+    let params = json!({
+        "session": session, "service": "shop", "method": "GET", "path": "/long", "max_bytes": 100
+    });
+    let error = call(&daemon, Method::HttpSend, params).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    call(&daemon, Method::SessionEnd, json!({"session": session}))
+        .await
+        .unwrap();
+    // How little of the reply the first session read is no reason to fail.
+    let fork = json!({"run": run, "seq": 0});
+    let fork = call(&daemon, Method::SessionFork, fork).await.unwrap();
+    assert_eq!(fork["replayed"], 1);
+    let sent = engine.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].1.path, "/long");
 }
