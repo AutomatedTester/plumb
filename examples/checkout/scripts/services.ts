@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
-import { PRICING, VENV_PYTHON } from "./python.ts";
+import { PRICING, PYCACHE, VENV_PYTHON } from "./python.ts";
 
 export interface Running {
   name: string;
@@ -51,7 +51,7 @@ export async function startService(
 
 /** The Python pricing service, on its own database. */
 export function startPricing(databaseUrl: string): Promise<Running> {
-  return startService("pricing", VENV_PYTHON, ["-m", "pricing"], PRICING, { DATABASE_URL: databaseUrl });
+  return startService("pricing", VENV_PYTHON, ["-m", "pricing"], PRICING, { DATABASE_URL: databaseUrl, PYTHONPYCACHEPREFIX: PYCACHE });
 }
 
 export const CHECKOUT = join(import.meta.dirname, "..");

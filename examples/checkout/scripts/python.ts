@@ -1,23 +1,27 @@
 // Builds and tests the pricing service, which is Python.
 //
-//   node scripts/python.ts        makes pricing/.venv and installs the
+//   node scripts/python.ts        makes dist/pricing-venv and installs the
 //                                 dependencies pricing/pyproject.toml lists
 //   node scripts/python.ts test   then runs the service's unit tests
 //
 // The environment is rebuilt only when pyproject.toml changes. PLUMB_PYTHON
-// names the interpreter that makes it (python3 on PATH by default).
+// names the interpreter that makes it (python3 on PATH by default). It and
+// Python's bytecode cache live in dist/, which the build graph does not hash,
+// so running the service never changes the package's inputs.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const PRICING = join(import.meta.dirname, "../pricing");
-export const VENV = join(PRICING, ".venv");
+export const VENV = join(import.meta.dirname, "../dist/pricing-venv");
+/** Where Python writes bytecode instead of __pycache__ beside the source. */
+export const PYCACHE = join(import.meta.dirname, "../dist/pycache");
 /** The interpreter inside the environment. */
 export const VENV_PYTHON = join(VENV, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 
 function run(program: string, args: string[], cwd = PRICING): void {
-  const result = spawnSync(program, args, { cwd, stdio: "inherit" });
+  const result = spawnSync(program, args, { cwd, stdio: "inherit", env: { ...process.env, PYTHONPYCACHEPREFIX: PYCACHE } });
   if (result.error) throw new Error(`cannot run ${program}: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}`);
 }
