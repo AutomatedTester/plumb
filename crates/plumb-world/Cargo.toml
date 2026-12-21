@@ -8,6 +8,7 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 plumb-browser.workspace = true
 plumb-protocol.workspace = true
 serde.workspace = true
