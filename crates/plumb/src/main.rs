@@ -143,8 +143,9 @@ enum Command {
     },
     /// Print what the change since a base commit leaves untested: the tests
     /// it reaches, new elements no test acts on, changed code no test
-    /// checks, and tests a failure kept from running, each with the commands
-    /// that act on it. Runs no tests, and exits 0 whatever it finds.
+    /// would notice breaking, and tests a failure kept from running, each
+    /// with the commands that act on it. It says so when a list is not
+    /// worked out. Runs no tests, and exits 0 whatever it finds.
     Gaps {
         /// The commit to compare with: a hash, branch or tag. Default: the
         /// nearest commit whose passing runs are the baseline.
@@ -580,10 +581,10 @@ async fn main() -> ExitCode {
                 lists: None,
                 max_bytes,
             };
-            client_run(
-                daemon,
-                |mut c| async move { gaps::gaps(&mut c, params).await },
-            )
+            let url = daemon.daemon.clone();
+            client_run(daemon, |mut c| async move {
+                gaps::gaps(&mut c, params, url.as_deref()).await
+            })
             .await
         }
     };
