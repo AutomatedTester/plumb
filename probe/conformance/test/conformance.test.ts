@@ -182,7 +182,12 @@ for (const probe of probes) {
       test("a request is work, in its trace, until it is answered", async (t) => {
         const { conn, service } = await launch(t, probe);
         const answer = service.get("/later?ms=1000", { traceparent: TRACEPARENT });
-        const busy = await conn.waitForWork((w) => w.items.some((i) => i.kind === "request"), "the request as work");
+        // Waits for the handler's timer too: the request is work as soon as
+        // it arrives, before the handler has set the timer it waits on.
+        const busy = await conn.waitForWork(
+          (w) => w.items.some((i) => i.kind === "request") && w.next_due_ms === START + 1000,
+          "the request as work, waiting on its timer",
+        );
         const item = busy.items.find((i) => i.kind === "request")!;
         assert.equal(item.trace_id, TRACE_ID);
         assert.match(item.id, /^GET \/later/);
