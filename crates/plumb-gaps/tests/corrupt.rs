@@ -6,12 +6,15 @@ use plumb_gaps::corrupt::{functions, Function, Language};
 
 /// Every function a change to all of `source` corrupts.
 fn all(language: Language, source: &str) -> Vec<Function> {
-    functions(language, source, &[(1, usize::MAX)]).expect("it parses")
+    functions(language, source, &[(1, usize::MAX)])
+        .expect("it parses")
+        .functions
 }
 
 fn names(language: Language, source: &str, lines: &[(usize, usize)]) -> Vec<String> {
     functions(language, source, lines)
         .expect("it parses")
+        .functions
         .into_iter()
         .map(|f| f.name)
         .collect()
@@ -43,6 +46,8 @@ fn what_a_python_function_returns_is_wrong_but_of_the_same_shape() {
         ("1", "2"),
         ("True", "False"),
         ("'a'", "a~"),
+        ("1e300", "0"),
+        ("float('nan')", "0"),
         ("None", "~"),
         ("[1, 'a']", "[2, 'a~']"),
         ("(1, 2)", "(2, 3)"),
@@ -90,6 +95,8 @@ fn what_a_javascript_function_returns_is_wrong_but_of_the_same_shape() {
         ("[1, 'a']", "[2,\"a~\"]"),
         ("{ a: { b: 1 } }", "{\"a\":{\"b\":2}}"),
         ("[]", "[\"~\"]"),
+        ("1e300", "0"),
+        ("NaN", "0"),
         ("new Map()", "null"),
     ] {
         assert_eq!(node(id, &format!("f({value})")), wrong, "{value}");
@@ -104,14 +111,14 @@ fn what_a_javascript_function_returns_is_wrong_but_of_the_same_shape() {
 
 #[test]
 fn a_corrupted_typescript_function_still_has_its_types() {
-    // Node strips types without checking them; `as never` is what lets a
+    // Node strips types without checking them; `as any` is what lets a
     // checker accept any return type.
     let source = "export function f(a: number): { a: number } { return { a }; }";
     let [f] = &all(Language::TypeScript, source)[..] else {
         panic!()
     };
     assert!(
-        f.corrupted.contains(")(({ a })) as never)"),
+        f.corrupted.contains(")(({ a })) as any)"),
         "{}",
         f.corrupted
     );
@@ -165,4 +172,42 @@ fn a_function_is_found_by_the_line_it_starts_on() {
 #[test]
 fn a_file_that_does_not_parse_has_no_functions_to_corrupt() {
     assert_eq!(functions(Language::Python, "def f(:\n", &[(1, 1)]), None);
+}
+
+#[test]
+fn a_function_that_does_nothing_already_is_left_alone() {
+    let python = "def a():\n    pass\ndef b(): ...\ndef c():\n    \"\"\"Later.\"\"\"\n    return\n";
+    assert_eq!(all(Language::Python, python), []);
+    let script = "const a = () => {};\nfunction b() { /* later */ }\nfunction c() { return; }\n";
+    assert_eq!(all(Language::JavaScript, script), []);
+}
+
+#[test]
+fn a_function_is_named_by_what_it_is_given_to() {
+    let source = "\
+exports.a = function () { return 1; };
+const B = memo(() => { return 1; });
+export default () => 1;
+";
+    let found = names(Language::JavaScript, source, &[(1, 3)]);
+    assert_eq!(found, ["exports.a", "B", "default"]);
+}
+
+#[test]
+fn code_that_runs_outside_functions_is_told_from_what_only_declares() {
+    let outside = |language, source: &str| {
+        let found = functions(language, source, &[(1, usize::MAX)]).unwrap();
+        found.outside
+    };
+    let declares = "import { a } from \"./a\";\ninterface B {\n  c: number;\n}\ntype D = string;\nexport function f() {\n  a();\n}\n";
+    assert_eq!(outside(Language::TypeScript, declares), None);
+    assert_eq!(
+        outside(Language::TypeScript, "import \"a\";\nconst LIMIT = 5;\n"),
+        Some(2)
+    );
+    let class = "class A {\n  constructor() {\n    this.n = 0;\n  }\n}\n";
+    assert_eq!(outside(Language::JavaScript, class), Some(2));
+    assert_eq!(outside(Language::Python, "import a\nLIMIT = 5\n"), Some(2));
+    let python = "from a import b\ndef f():\n    b()\n";
+    assert_eq!(outside(Language::Python, python), None);
 }

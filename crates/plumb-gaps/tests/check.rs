@@ -53,7 +53,7 @@ impl BuildAdapter for Scripts {
             _ => "slow.py",
         };
         let out = Command::new("python3")
-            .args(["-B", script])
+            .arg(script)
             .current_dir(&self.0)
             .output()
             .unwrap();
@@ -116,8 +116,159 @@ impl Repo {
             budget,
             &Repo::driver,
         )
-        .unwrap()
     }
+}
+
+/// Real projects, checked by the adapters real projects use.
+struct Project(tempfile::TempDir);
+
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let at = dir.path().join(path);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+        }
+        Project(dir)
+    }
+    /// Tests it, then says what its tests make of `path` going wrong.
+    fn check(&self, path: &str) -> Vec<(String, Verdict)> {
+        let root = self.0.path();
+        let driver = Driver::for_repo(root);
+        let params = TestRunParams {
+            selection: Selection::All,
+            filter: None,
+            max_bytes: None,
+        };
+        let report = driver.test(&params).unwrap();
+        let passed = |i: &&RunItem| i.outcome == ItemOutcome::Pass;
+        assert!(report.items.iter().any(|i| passed(&i)), "{report:?}");
+        let edits = Edits {
+            files: vec![path.into()],
+            config: None,
+        };
+        let reached = driver.reached(&edits).unwrap();
+        let changed = [Changed {
+            path: path.into(),
+            lines: vec![(1, usize::MAX)],
+        }];
+        let open = |root: &Path| Driver::for_repo(root);
+        verdicts(check(root, &changed, &reached, LONG, &open))
+    }
+}
+
+/// An npm package's test script over one test that runs `code`.
+fn npm_test(import: &str, code: &str) -> String {
+    format!(
+        "import {{ test }} from \"node:test\";\nimport assert from \"node:assert\";\n\
+         {import}\ntest(\"works\", () => {{ {code} }});\n"
+    )
+}
+
+#[test]
+fn a_dependents_tests_see_a_corrupted_build_and_never_an_old_one() {
+    let build = "node -e \"fs.cpSync('main.js','dist/main.js')\"";
+    let lib = format!(
+        r#"{{"name": "lib", "type": "module", "main": "dist/main.js", "scripts": {{"build": {build:?}}}}}"#
+    );
+    let source = "export function f() { return 1; }\nexport function g() { return 1; }\n\
+                  export function h() { return 1; }\n";
+    let app = npm_test(
+        "import { f, g, h } from \"lib\";",
+        "assert.equal(f(), 1); g(); assert.equal(h(), 1);",
+    );
+    let project = Project::new(&[
+        ("package.json", r#"{"workspaces": ["lib", "app", "app2"]}"#),
+        ("lib/package.json", &lib),
+        ("lib/main.js", source),
+        ("lib/dist/main.js", source),
+        (
+            "app/package.json",
+            r#"{"name": "app", "type": "module", "dependencies": {"lib": "*"}, "scripts": {"test": "node --test"}}"#,
+        ),
+        ("app/main.test.js", &app),
+        // Another package whose name only starts the same.
+        (
+            "app2/package.json",
+            r#"{"name": "app2", "type": "module", "scripts": {"test": "node --test"}}"#,
+        ),
+        ("node_modules/.cache/x", ""),
+    ]);
+    std::os::unix::fs::symlink("../lib", project.0.path().join("node_modules/lib")).unwrap();
+    let found = project.check("lib/main.js");
+    assert_eq!(found[0], ("f".into(), Verdict::Noticed));
+    let Verdict::Unnoticed { passed, .. } = &found[1].1 else {
+        panic!("{found:?}")
+    };
+    assert_eq!(passed, &["app::works"]);
+    assert_eq!(found[2], ("h".into(), Verdict::Noticed));
+    let built = fs::read_to_string(project.0.path().join("lib/dist/main.js")).unwrap();
+    assert_eq!(built, source, "the original's build is not touched");
+}
+
+#[test]
+fn a_function_that_never_ends_when_wrong_is_noticed() {
+    let source = "export function next(i) { return i + 1; }\n";
+    let test = npm_test(
+        "import { next } from \"./main.js\";",
+        "let i = 0; while (i !== 3) i = next(i);",
+    );
+    let project = Project::new(&[
+        ("package.json", r#"{"workspaces": ["app"]}"#),
+        (
+            "app/package.json",
+            r#"{"name": "app", "type": "module", "scripts": {"test": "node --test"}}"#,
+        ),
+        ("app/main.js", source),
+        ("app/main.test.js", &test),
+    ]);
+    let found = project.check("app/main.js");
+    assert_eq!(found, [("next".into(), Verdict::Noticed)]);
+}
+
+/// A copied environment leads to the copy: what an editable install names
+/// is the original's place.
+#[cfg(unix)]
+#[test]
+fn a_copied_python_environment_imports_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let out = Command::new("python3")
+        .args(["-m", "venv", "--without-pip", ".venv"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/app.py"), "HERE = 'original'\n").unwrap();
+    let lib = fs::read_dir(root.join(".venv/lib"))
+        .unwrap()
+        .next()
+        .unwrap();
+    let packages = lib.unwrap().path().join("site-packages");
+    let editable = format!("{}\n", root.join("src").display());
+    fs::write(packages.join("__editable__.app-1.pth"), &editable).unwrap();
+    let script = format!("#!{}\n", root.join(".venv/bin/python").display());
+    fs::write(root.join(".venv/bin/app"), script).unwrap();
+
+    let copy = Copy::of(&root).unwrap();
+    copy.write("src/app.py", "HERE = 'copy'\n").unwrap();
+    let out = Command::new(copy.root().join(".venv/bin/python"))
+        .args(["-c", "import app; print(app.HERE)"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "copy",
+        "{out:?}"
+    );
+    let script = fs::read_to_string(copy.root().join(".venv/bin/app")).unwrap();
+    assert!(script.contains(&*copy.root().to_string_lossy()), "{script}");
+    assert_eq!(
+        fs::read_to_string(packages.join("__editable__.app-1.pth")).unwrap(),
+        editable
+    );
 }
 
 const LONG: Duration = Duration::from_secs(600);
@@ -145,10 +296,51 @@ fn a_function_no_test_checks_is_told_from_one_a_test_does() {
             ("checked".into(), Verdict::Noticed),
             ("unchecked".into(), unnoticed.clone()),
             ("logs".into(), unnoticed),
+            (
+                "the other code that changed".into(),
+                Verdict::Unknown {
+                    node: "py:app".into(),
+                    why: "only functions are checked this way, and not constructors".into(),
+                }
+            ),
         ]
     );
     let after = fs::read_to_string(repo.0.path().join("app.py")).unwrap();
     assert_eq!(before, after, "the working tree is never touched");
+}
+
+#[test]
+fn functions_corrupted_within_one_second_are_not_mistaken_for_each_other() {
+    // Python tells a changed file by its size and the second it changed.
+    let mut app = String::new();
+    let mut check = String::from("import app\n");
+    for i in 0..8 {
+        app += &format!("def f{i}():\n    return {i}\n");
+        check += &match i % 2 {
+            0 => format!("app.f{i}()\n"),
+            _ => format!("assert app.f{i}() == {i}\n"),
+        };
+    }
+    let repo = Repo::new(&check, "");
+    fs::write(repo.0.path().join("app.py"), app).unwrap();
+    repo.test();
+    let changed = [Changed {
+        path: "app.py".into(),
+        lines: vec![(1, 16)],
+    }];
+    let root = repo.0.path();
+    let found = verdicts(plumb_gaps::check(
+        root,
+        &changed,
+        &repo.reached(),
+        LONG,
+        &Repo::driver,
+    ));
+    let noticed: Vec<bool> = found.iter().map(|(_, v)| *v == Verdict::Noticed).collect();
+    assert_eq!(
+        noticed,
+        [false, true, false, true, false, true, false, true]
+    );
 }
 
 #[test]
@@ -196,11 +388,14 @@ fn a_copy_keeps_workspace_links_inside_it_and_leaves_out_the_cargo_target() {
     fs::write(at("lib/main.js"), "here").unwrap();
     fs::write(at("node_modules/dep/index.js"), "dep").unwrap();
     std::os::unix::fs::symlink("../../lib", at("node_modules/@own/lib")).unwrap();
+    std::os::unix::fs::symlink(at("lib"), at("absolute")).unwrap();
     let copy = Copy::of(dir.path()).unwrap();
     copy.write("lib/main.js", "wrong").unwrap();
     let read = |p: &str| fs::read_to_string(copy.root().join(p)).unwrap();
     assert_eq!(read("node_modules/@own/lib/main.js"), "wrong");
+    assert_eq!(read("absolute/main.js"), "wrong");
     assert_eq!(read("node_modules/dep/index.js"), "dep");
+    assert!(!copy.root().join("node_modules/.cache").exists());
     assert_eq!(fs::read_to_string(at("lib/main.js")).unwrap(), "here");
     assert!(!copy.root().join("target").exists() && !copy.root().join(".git").exists());
 }
