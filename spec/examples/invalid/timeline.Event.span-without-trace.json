@@ -1,0 +1,1 @@
+{"seq":19,"t":1200,"stream":"span","run":"r3","origin":{"process":"service:pricing"},"body":{"name":"SELECT discounts","kind":"client","start_unix_nano":"1","end_unix_nano":"2"}}
