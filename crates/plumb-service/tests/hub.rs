@@ -374,3 +374,32 @@ async fn now_answers_after_every_work_report_sent_before_it() {
     assert_eq!(states[0].2.pending, 2);
     assert_eq!(hub.busy("s1")[0].1.id, "7");
 }
+
+#[tokio::test]
+async fn caught_up_waits_for_the_processes_of_that_service_alone() {
+    let (hub, _events, url) = hub().await;
+    let (mut cart, _) = connect(&url, &hub, "cart", 1).await;
+    // Never answers, so waiting for it would take the hub's whole deadline.
+    let (_pricing, _) = connect(&url, &hub, "pricing", 2).await;
+    tokio::spawn(async move {
+        let ask = next(&mut cart).await.unwrap();
+        assert_eq!(ask["type"], "clock.now");
+        send(
+            &mut cart,
+            json!({"type": "work", "items": [{"kind": "job", "id": "7"}], "next_due_ms": null}),
+        )
+        .await;
+        let state = json!({"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": null});
+        send(
+            &mut cart,
+            json!({"type": "reply", "id": ask["id"], "result": state}),
+        )
+        .await;
+        std::future::pending::<()>().await;
+    });
+    hub.caught_up("s1", "cart").await.unwrap();
+    let busy = hub.busy("s1");
+    let cart: Vec<_> = busy.iter().filter(|(s, _)| s == "cart").collect();
+    assert_eq!(cart.len(), 1);
+    assert_eq!(cart[0].1.id, "7");
+}
