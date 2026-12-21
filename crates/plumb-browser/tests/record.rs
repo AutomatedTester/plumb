@@ -258,3 +258,23 @@ async fn a_frame_comes_after_the_events_received_before_it() {
     assert_eq!(seq, 10);
     assert_eq!(timeline.events().last().unwrap().stream, Stream::Frame);
 }
+
+#[tokio::test]
+async fn a_recorder_reads_a_queue_of_one_tabs_events_and_misses_none() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let timeline = Arc::new(FakeTimeline::default());
+    let recorder = Recorder::start_queue(rx, timeline.clone());
+    // More than any broadcast buffer holds, sent before the recorder reads.
+    for i in 0..5000 {
+        tx.send(event(
+            "log.entryAdded",
+            json!({"type": "console", "method": "log", "level": "info", "text": format!("{i}"),
+                   "source": {"realm": "r"}, "args": [], "timestamp": i}),
+        ))
+        .unwrap();
+    }
+    within(recorder.stop()).await.unwrap();
+    let logs = timeline.events();
+    assert_eq!(logs.len(), 5000);
+    assert_eq!(logs[4999].body["text"], "4999");
+}
