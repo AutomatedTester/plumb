@@ -414,6 +414,7 @@ fn entry(url: &str, kind: &str, body: &str) -> TapeEntry {
             body: Some(body.into()),
             encoding: None,
         },
+        provenance: None,
     }
 }
 

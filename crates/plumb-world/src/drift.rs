@@ -630,6 +630,7 @@ mod tests {
                 encoding: None,
             },
             response: r,
+            provenance: None,
         };
         let tape = Tape {
             version: 1,
@@ -679,6 +680,7 @@ mod tests {
                 encoding: None,
             },
             response: json(r#"{"a":1}"#),
+            provenance: None,
         };
         let tape = Tape {
             version: 1,

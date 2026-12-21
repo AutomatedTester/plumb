@@ -241,9 +241,11 @@ impl Driver {
                                 .collect()
                         })
                         .collect();
+                    let hashes: Vec<String> = nodes.iter().map(|(_, n)| n.hash.clone()).collect();
                     let handle = scope.spawn(move || {
                         let members: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
-                        adapter.test_nodes(&members)
+                        let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+                        adapter.test_hashed_nodes(&members, &hashes)
                     });
                     (adapter, nodes, handle)
                 })

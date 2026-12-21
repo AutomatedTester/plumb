@@ -1,0 +1,1 @@
+{"type":"welcome","session":"s1","clock":"virtual","now_ms":946684800000,"seed":0,"periodic":[{"name":"order-email-retry","every_ms":600000}]}

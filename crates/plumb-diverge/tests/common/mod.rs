@@ -41,6 +41,7 @@ impl Log {
             stream,
             run: self.run.clone(),
             cause: Some(format!("{}-a{seq}", self.run)),
+            origin: None,
             body,
         });
         self

@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plumb.dev/spec/services.schema.json",
+  "title": "Plumb services",
+  "description": "The [services], [slices] and [databases] tables of plumb.toml: the services behind a client, in any language, and the named sets of them a test runs against. See spec/services.md. Unstable draft.",
+  "$defs": {
+    "ServicesConfig": {
+      "description": "The three tables this schema covers, as they sit side by side in plumb.toml. Every table is optional.",
+      "type": "object",
+      "properties": {
+        "services": { "$ref": "#/$defs/Services" },
+        "slices": { "$ref": "#/$defs/Slices" },
+        "databases": { "$ref": "#/$defs/Databases" }
+      },
+      "additionalProperties": false
+    },
+    "Name": {
+      "description": "The name of a service, slice or database. It appears in environment variable names upper-cased, with - read as _, so two names that differ only there are a tool error. browser and plumb name Plumb's own processes and cannot name a service.",
+      "type": "string",
+      "pattern": "^(?!(browser|plumb)$)[a-z][a-z0-9_-]*$"
+    },
+    "Services": {
+      "description": "The [services] table: each service by name.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/Name" },
+      "additionalProperties": { "$ref": "#/$defs/Service" }
+    },
+    "Service": {
+      "description": "One service: how Plumb starts it, what it runs on and what it needs. A service with probe false (the default for runtime other) still runs, with its traffic through the world, and every run that starts it declares it as nondeterminism.",
+      "type": "object",
+      "required": ["start", "runtime", "port"],
+      "properties": {
+        "start": {
+          "description": "The command that starts the service, as a program and its arguments. It runs without a shell, in dir.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "dir": { "description": "The working directory, relative to plumb.toml. Defaults to the directory of plumb.toml.", "type": "string", "minLength": 1 },
+        "runtime": { "$ref": "#/$defs/Runtime" },
+        "port": { "description": "The port the service listens on. Plumb also passes it as PORT.", "type": "integer", "minimum": 1, "maximum": 65535 },
+        "ready": {
+          "description": "A path Plumb sends GET to until it answers 2xx, to know the service has started. Without it, the service is ready once its port accepts connections. A probe's hello does not make a service ready: the probe loads before the application binds its port.",
+          "type": "string",
+          "pattern": "^/"
+        },
+        "env": {
+          "description": "Extra environment variables. Plumb's own (PORT, DATABASE_URL, NODE_OPTIONS, PYTHONPATH and every PLUMB_ name; spec/services.md) cannot be set here.",
+          "type": "object",
+          "propertyNames": { "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH"] }, { "pattern": "^PLUMB_" }] } },
+          "additionalProperties": { "type": "string" }
+        },
+        "database": { "description": "The database the service uses: a key of [databases]. Plumb passes its URL as DATABASE_URL.", "$ref": "#/$defs/Name" },
+        "probe": {
+          "description": "Whether Plumb loads its service probe into the service. Defaults to true for a runtime with a probe (node, python) and false for other, which has none.",
+          "type": "boolean"
+        },
+        "periodic": {
+          "description": "Work the service does on a schedule, such as a retry sweep. Settling never waits for it, and divergence does not count it.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/PeriodicWork" }
+        }
+      },
+      "if": { "required": ["runtime"], "properties": { "runtime": { "const": "other" } } },
+      "then": { "not": { "required": ["probe"], "properties": { "probe": { "const": true } } } },
+      "additionalProperties": false
+    },
+    "Runtime": {
+      "description": "What the service runs on, which says which service probe Plumb loads: node (Node.js, through --import) or python (through a .pth hook). other has no probe yet.",
+      "enum": ["node", "python", "other"]
+    },
+    "PeriodicWork": {
+      "type": "object",
+      "required": ["name", "every_ms"],
+      "properties": {
+        "name": { "description": "The name the probe reports the work under (ServiceWork.id).", "type": "string", "minLength": 1 },
+        "every_ms": { "description": "How often it runs, on the world's clock.", "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "Slices": {
+      "description": "The [slices] table: named sets of services a test runs against.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/Name" },
+      "additionalProperties": { "$ref": "#/$defs/Slice" }
+    },
+    "Slice": {
+      "description": "Services that run for real in a test. Calls to a service outside the slice are answered by the world, from fixtures and tapes, as a client's are.",
+      "type": "object",
+      "required": ["services"],
+      "properties": {
+        "services": { "type": "array", "items": { "$ref": "#/$defs/Name" }, "minItems": 1, "uniqueItems": true }
+      },
+      "additionalProperties": false
+    },
+    "Databases": {
+      "description": "The [databases] table: each database a service can name, by name.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/Name" },
+      "additionalProperties": { "$ref": "#/$defs/Database" }
+    },
+    "Database": {
+      "description": "A database Plumb runs for the services that name it. migrations is a directory, relative to plumb.toml, of files applied in name order. seed names the function that fills it after the migrations, as a module path relative to plumb.toml and optionally # and a function name, in the language of the module. The build graph hashes both: they are the database's inputs (spec/world.md).",
+      "type": "object",
+      "required": ["engine", "migrations"],
+      "properties": {
+        "engine": { "const": "postgres" },
+        "migrations": { "type": "string", "minLength": 1 },
+        "seed": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -55,7 +55,8 @@
         "clock.now",
         "snapshot.save",
         "snapshot.restore",
-        "timeline.diverge"
+        "timeline.diverge",
+        "contract.check"
       ]
     },
     "Error": {
@@ -369,6 +370,134 @@
       "properties": { "now_ms": { "type": "number" }, "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 } },
       "additionalProperties": false
     },
+    "ServiceProbeEnv": {
+      "description": "The environment variables Plumb sets in a service that carries a probe, in this order: the daemon's WebSocket URL for service probes, the token that admits this one, and the service's name. See spec/probe.md.",
+      "const": ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"]
+    },
+    "ServiceProbeMessage": {
+      "description": "Sent by a service probe to the daemon, one per WebSocket text frame. The first is hello; the daemon answers welcome or closes the connection. See spec/probe.md.",
+      "oneOf": [
+        {
+          "description": "Opens the connection. token is PLUMB_PROBE_TOKEN as the probe received it; service is PLUMB_SERVICE; runtime_version names the runtime and its version (such as python 3.12.4); probe names the probe and its version. A protocol the daemon does not speak closes the connection with a reason.",
+          "type": "object",
+          "required": ["type", "protocol", "service", "runtime_version", "pid", "token", "probe"],
+          "properties": {
+            "type": { "const": "hello" },
+            "protocol": { "const": 1 },
+            "service": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+            "runtime_version": { "type": "string", "minLength": 1 },
+            "pid": { "type": "integer", "minimum": 1 },
+            "token": { "type": "string", "minLength": 1 },
+            "probe": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The service process's pending work, sent whenever it changes: everything in flight, queued or due. The process is idle when items has nothing but periodic work. next_due_ms is when its earliest timer that is not due yet and not periodic falls due, as a Date.now value, or null.",
+          "type": "object",
+          "required": ["type", "items", "next_due_ms"],
+          "properties": {
+            "type": { "const": "work" },
+            "items": { "type": "array", "items": { "$ref": "#/$defs/ServiceWork" } },
+            "next_due_ms": { "type": ["number", "null"] }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A time source, thread or native extension the probe could not take over. It runs on real time; the daemon records it as an escaped clock event and declares it as nondeterminism.",
+          "type": "object",
+          "required": ["type", "api"],
+          "properties": {
+            "type": { "const": "escaped" },
+            "api": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "level", "text"],
+          "properties": {
+            "type": { "const": "log" },
+            "level": { "enum": ["debug", "info", "warn", "error"] },
+            "text": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Something the service did, for the timeline's service stream. origin's process is service:<name> for the service in hello; the daemon drops a record for any other, and fills in seq, t and run.",
+          "type": "object",
+          "required": ["type", "origin", "body"],
+          "properties": {
+            "type": { "const": "record" },
+            "origin": {
+              "allOf": [{ "$ref": "timeline.schema.json#/$defs/Origin" }],
+              "properties": { "process": { "pattern": "^service:[a-z][a-z0-9_-]*$" } }
+            },
+            "body": { "$ref": "timeline.schema.json#/$defs/ServiceBody" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The answer to the ServiceProbeCommand with the same id: exactly one of result (as spec/probe.md gives it for that command) and error (why the probe could not do it, a tool error).",
+          "type": "object",
+          "required": ["type", "id"],
+          "properties": {
+            "type": { "const": "reply" },
+            "id": { "type": "integer", "minimum": 0 },
+            "result": {},
+            "error": { "type": "string", "minLength": 1 }
+          },
+          "oneOf": [{ "required": ["result"] }, { "required": ["error"] }],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ServiceWork": {
+      "description": "One piece of a service's pending work. request: a request it is handling. job: a job queued or running. timer: a timer due at or before the clock's position that has not finished. message: a message it has sent and not yet seen acknowledged. other: work an application declared. id names it in the service (a periodic work's name, a job id, a request's method and path); trace_id ties it to the action it serves, when known.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "enum": ["request", "job", "timer", "message", "other"] },
+        "id": { "type": "string", "minLength": 1 },
+        "detail": { "type": "string" },
+        "periodic": { "description": "True for declared periodic work, which settling never waits for.", "type": "boolean" },
+        "trace_id": { "$ref": "timeline.schema.json#/$defs/TraceId" }
+      },
+      "additionalProperties": false
+    },
+    "ServiceProbeCommand": {
+      "description": "Sent by the daemon to a service probe. welcome answers hello and is not answered. Every other command carries an id and is answered by a reply with that id: clock.advance and clock.now with a ProbeClockState, as in the page.",
+      "oneOf": [
+        {
+          "description": "Admits the probe and tells it the world's clock (its mode, its position as a Date.now value), the random seed, and the service's declared periodic work, so the probe can mark work declared under those names as periodic. Under a real clock the probe takes nothing over and only reports work.",
+          "type": "object",
+          "required": ["type", "session", "clock", "now_ms", "seed", "periodic"],
+          "properties": {
+            "type": { "const": "welcome" },
+            "session": { "type": "string", "minLength": 1 },
+            "clock": { "enum": ["virtual", "real"] },
+            "now_ms": { "type": "number" },
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "periodic": { "type": "array", "items": { "$ref": "services.schema.json#/$defs/PeriodicWork" } }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Moves the service's virtual clock to to_ms, running each timer due on the way in due order, as the page's clock.advance does.",
+          "type": "object",
+          "required": ["type", "id", "to_ms"],
+          "properties": { "type": { "const": "clock.advance" }, "id": { "type": "integer", "minimum": 0 }, "to_ms": { "type": "number" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "id"],
+          "properties": { "type": { "const": "clock.now" }, "id": { "type": "integer", "minimum": 0 } },
+          "additionalProperties": false
+        }
+      ]
+    },
     "SessionNewParams": {
       "type": "object",
       "properties": {
@@ -617,14 +746,15 @@
       "additionalProperties": false
     },
     "SnapshotSaveParams": {
-      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id.",
+      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id. databases lists the databases to capture with it, each as a template database; inputs must then be the snapshot's inputs with theirs folded in (spec/world.md), or the call fails with invalid_params.",
       "type": "object",
       "required": ["session", "name", "setup", "inputs"],
       "properties": {
         "session": { "type": "string" },
         "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
         "setup": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" },
-        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "databases": { "type": "array", "items": { "$ref": "#/$defs/DatabaseKey" }, "minItems": 1 }
       },
       "additionalProperties": false
     },
@@ -636,14 +766,75 @@
       "additionalProperties": false
     },
     "SnapshotInfo": {
-      "description": "A saved snapshot: its id, its name, and the blob holding its SnapshotState and that blob's size.",
+      "description": "A saved snapshot: its id, its name, the blob holding its SnapshotState and that blob's size, and the databases saved with it.",
       "type": "object",
       "required": ["id", "name", "blob", "bytes"],
       "properties": {
         "id": { "$ref": "timeline.schema.json#/$defs/Hash" },
         "name": { "type": "string" },
         "blob": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "databases": { "type": "array", "items": { "$ref": "#/$defs/DatabaseSnapshot" } }
+      },
+      "additionalProperties": false
+    },
+    "DatabaseKey": {
+      "description": "A database to capture in a snapshot: its name in [databases] and its inputs, the hash of its migrations and seed function (spec/world.md).",
+      "type": "object",
+      "required": ["name", "inputs"],
+      "properties": {
+        "name": { "$ref": "services.schema.json#/$defs/Name" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    },
+    "DatabaseSnapshot": {
+      "description": "A database saved in a snapshot: its name, its inputs, and the template database restore clones it from (CREATE DATABASE ... TEMPLATE). template is plumb_, the first 16 hex digits of the snapshot's id, _ and the database's position among the snapshot's databases sorted by name, from 0, so each snapshot has its own templates whatever its databases are called.",
+      "type": "object",
+      "required": ["name", "inputs", "template"],
+      "properties": {
+        "name": { "$ref": "services.schema.json#/$defs/Name" },
+        "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "template": { "type": "string", "pattern": "^plumb_[0-9a-f]{16}_[0-9]+$" }
+      },
+      "additionalProperties": false
+    },
+    "ContractCheckParams": {
+      "description": "Checks a service's contracts with the services around it, without running any client test. direction receiver: replays each recorded request the service answered (tape entries whose provenance names it) against the service as it is now, and compares each response with the recording. direction sender: reruns, in their slices, the tests whose tapes hold calls the service made, and compares each call it makes now with the recorded one. tapes narrows the tapes checked, by path from the repository root. max_bytes bounds the reply as in tree.get. spec/services.md gives the details.",
+      "type": "object",
+      "required": ["service", "direction"],
+      "properties": {
+        "service": { "$ref": "services.schema.json#/$defs/Name" },
+        "direction": { "enum": ["receiver", "sender"] },
+        "tapes": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "ContractCheckResult": {
+      "description": "outcome pass: every exchange kept its contract. fail: findings lists each that broke it. tool_error: Plumb could not run the check. checked counts the exchanges compared. spec/services.md says when an exchange keeps its contract.",
+      "type": "object",
+      "required": ["outcome", "run", "checked", "findings", "bytes"],
+      "properties": {
+        "outcome": { "$ref": "#/$defs/Outcome" },
+        "run": { "type": "string" },
+        "checked": { "type": "integer", "minimum": 0 },
+        "findings": { "type": "array", "items": { "$ref": "#/$defs/ContractFinding" } },
         "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "ContractFinding": {
+      "description": "One exchange that broke its contract: the tape and entry it came from, which side changed (the receiver's response or the sender's request), a one-line report naming the first place the shapes differ, and the blobs holding the recorded and the new body, each absent when that body is empty.",
+      "type": "object",
+      "required": ["tape", "entry", "side", "line"],
+      "properties": {
+        "tape": { "type": "string", "minLength": 1 },
+        "entry": { "type": "integer", "minimum": 0 },
+        "side": { "enum": ["request", "response"] },
+        "line": { "type": "string", "minLength": 1 },
+        "recorded": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "actual": { "$ref": "timeline.schema.json#/$defs/Hash" }
       },
       "additionalProperties": false
     },
@@ -770,6 +961,12 @@
         "line": { "type": "string", "minLength": 1 },
         "event": { "$ref": "timeline.schema.json#/$defs/Event" },
         "counterpart": { "$ref": "timeline.schema.json#/$defs/Event" },
+        "process": { "description": "The process the differing event happened in (its origin's process), when it has an origin.", "$ref": "timeline.schema.json#/$defs/Process" },
+        "causes": {
+          "description": "The chain of causes behind the difference, from the event that differed down to the deepest earlier event in the same trace that differs too, such as the service call and then the query behind a changed screen. Empty or absent when nothing earlier in its trace differs.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/Cause" }
+        },
         "frames": {
           "type": "object",
           "properties": {
@@ -792,6 +989,19 @@
           "then": { "required": ["event"], "not": { "required": ["counterpart"] } }
         }
       ],
+      "additionalProperties": false
+    },
+    "Cause": {
+      "description": "One link in a divergence's chain of causes: an earlier event in the same trace that differs between the runs. seq is the run's event and baseline_seq the baseline's, each absent when that run has none there. line says how it differs, in one line.",
+      "type": "object",
+      "required": ["process", "line"],
+      "properties": {
+        "process": { "$ref": "timeline.schema.json#/$defs/Process" },
+        "line": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "baseline_seq": { "type": "integer", "minimum": 0 }
+      },
+      "anyOf": [{ "required": ["seq"] }, { "required": ["baseline_seq"] }],
       "additionalProperties": false
     },
     "FrameRef": {

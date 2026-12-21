@@ -17,6 +17,7 @@ export const METHODS = [
   "snapshot.save",
   "snapshot.restore",
   "timeline.diverge",
+  "contract.check",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -157,7 +158,21 @@ export interface ProbeHook {
   version?: number;
 }
 
-export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame";
+export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame" | "service";
+
+/**
+ * Where an event happened and which trace it belongs to: browser, plumb or
+ * service:<name>, and W3C Trace Context ids in lowercase hex. Divergence
+ * compares process and leaves the ids out.
+ */
+export interface Origin {
+  process: string;
+  trace_id?: string;
+  /** Requires trace_id. */
+  span_id?: string;
+  /** Requires span_id. */
+  parent_span_id?: string;
+}
 
 export interface Event {
   seq: number;
@@ -165,7 +180,93 @@ export interface Event {
   stream: Stream;
   run: string;
   cause?: string;
+  origin?: Origin;
   body: Record<string, unknown>;
+}
+
+/** The trace ids of one user action. */
+export interface TraceContext {
+  trace_id: string;
+  span_id: string;
+}
+
+/**
+ * The trace ids of the action cause in a world seeded with seed: the first
+ * 32 and 16 hex digits of the SHA-256 of plumb.trace.v1, the seed and the
+ * cause, and of plumb.span.v1, the seed and the cause, joined by newlines.
+ * See spec/services.md.
+ */
+export async function traceContext(seed: number, cause: string): Promise<TraceContext> {
+  const hex = async (tag: string, length: number): Promise<string> => {
+    const text = [tag, String(seed), cause].join("\n");
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, length);
+  };
+  return { trace_id: await hex("plumb.trace.v1", 32), span_id: await hex("plumb.span.v1", 16) };
+}
+
+/** The traceparent header the world adds to an action's requests. */
+export function traceparent(context: TraceContext): string {
+  return `00-${context.trace_id}-${context.span_id}-01`;
+}
+
+/**
+ * The body of an event on the service stream: one thing a service did, as
+ * its probe records it. status is present exactly when a request was
+ * answered, error exactly when a job failed.
+ */
+export type ServiceBody =
+  | { kind: "request"; phase: "received"; method: string; path: string; status?: never; duration_ms?: number }
+  | { kind: "request"; phase: "answered"; method: string; path: string; status: number; duration_ms?: number }
+  | { kind: "query"; database: string; statement: string; rows: number; result?: string; duration_ms?: number }
+  | { kind: "job"; phase: "queued" | "started" | "finished"; queue: string; job: string; id: string; error?: never }
+  | { kind: "job"; phase: "failed"; queue: string; job: string; id: string; error: string };
+
+/**
+ * The variables Plumb sets in a service that carries a probe: the daemon's
+ * WebSocket URL for service probes, the token that admits this one, and the
+ * service's name. See spec/probe.md.
+ */
+export const SERVICE_PROBE_ENV = ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"] as const;
+
+/** One piece of a service's pending work. */
+export interface ServiceWork {
+  kind: "request" | "job" | "timer" | "message" | "other";
+  id: string;
+  detail?: string;
+  /** Declared periodic work, which settling never waits for. */
+  periodic?: boolean;
+  trace_id?: string;
+}
+
+/** Sent by a service probe to the daemon, one per WebSocket text frame. The first is hello. */
+export type ServiceProbeMessage =
+  | { type: "hello"; protocol: 1; service: string; runtime_version: string; pid: number; token: string; probe: string }
+  /** Idle when items has nothing but periodic work. */
+  | { type: "work"; items: ServiceWork[]; next_due_ms: number | null }
+  | { type: "escaped"; api: string; detail?: string }
+  | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
+  | { type: "record"; origin: Origin; body: ServiceBody }
+  /** The answer to the command with the same id. */
+  | { type: "reply"; id: number; result: unknown; error?: never }
+  | { type: "reply"; id: number; error: string; result?: never };
+
+/**
+ * Sent by the daemon to a service probe. welcome answers hello; the others
+ * are answered by a reply with their id (a ProbeClockState for both clock
+ * commands).
+ */
+export type ServiceProbeCommand =
+  | { type: "welcome"; session: string; clock: "virtual" | "real"; now_ms: number; seed: number; periodic: { name: string; every_ms: number }[] }
+  | { type: "clock.advance"; id: number; to_ms: number }
+  | { type: "clock.now"; id: number };
+
+export type FaultKind = "latency" | "drop" | "reorder" | "partition";
+
+/** A declared fault, by its kind and its index in the test's faults list. */
+export interface FaultRef {
+  kind: FaultKind;
+  index: number;
 }
 
 /** What answered a request in a gated world. */
@@ -192,6 +293,8 @@ export interface NetworkBody {
   /** Never on a refused request. */
   answered_by?: AnsweredBy;
   periodic?: boolean;
+  /** The declared faults the world applied, in list order. */
+  faults?: FaultRef[];
   request_body?: string;
   response_body?: string;
 }
@@ -212,6 +315,8 @@ export interface SnapshotRestoredBody {
   id: string;
   state: string;
   bytes: number;
+  /** The databases restored with it. */
+  databases?: DatabaseSnapshot[];
 }
 
 /** A run's record. test and commit let divergence find the accepted baseline. */
@@ -234,9 +339,24 @@ export interface FrameRef {
   blob: string;
 }
 
-/** The first difference: event is this run's, counterpart the baseline's. */
+/**
+ * One link in a divergence's chain of causes: an earlier event in the same
+ * trace that differs. At least one of seq (this run's) and baseline_seq.
+ */
+export type Cause = { process: string; line: string } & (
+  | { seq: number; baseline_seq?: number }
+  | { seq?: number; baseline_seq: number }
+);
+
+/**
+ * The first difference: event is this run's, counterpart the baseline's.
+ * process is where it happened, causes the earlier differing events in its
+ * trace, nearest first.
+ */
 export type Divergence = {
   line: string;
+  process?: string;
+  causes?: Cause[];
   frames: { before?: FrameRef; after?: FrameRef; baseline_before?: FrameRef; baseline_after?: FrameRef };
 } & (
   | { kind: "changed"; event: Event; counterpart: Event }
@@ -332,11 +452,49 @@ export async function snapshotId(key: SnapshotKey): Promise<string> {
   return `sha256:${hex}`;
 }
 
-/** A saved snapshot and the blob holding its SnapshotState. */
+/** A database to capture in a snapshot: its name in [databases] and its inputs (databaseInputs). */
+export interface DatabaseKey {
+  name: string;
+  inputs: string;
+}
+
+/** A database saved in a snapshot, and the template database a restore clones it from. */
+export interface DatabaseSnapshot extends DatabaseKey {
+  template: string;
+}
+
+/** A saved snapshot, the blob holding its SnapshotState, and the databases saved with it. */
 export interface SnapshotInfo {
   id: string;
   name: string;
   blob: string;
+  bytes: number;
+  databases?: DatabaseSnapshot[];
+}
+
+/** One exchange that broke its contract: recorded and actual are blob hashes of the bodies. */
+export interface ContractFinding {
+  tape: string;
+  entry: number;
+  side: "request" | "response";
+  line: string;
+  recorded?: string;
+  actual?: string;
+}
+
+export interface ContractCheckParams {
+  service: string;
+  direction: "receiver" | "sender";
+  /** Narrows the tapes checked, by path from the repository root. */
+  tapes?: string[];
+  max_bytes?: number;
+}
+
+export interface ContractCheckResult {
+  outcome: Outcome;
+  run: string;
+  checked: number;
+  findings: ContractFinding[];
   bytes: number;
 }
 
@@ -436,9 +594,14 @@ export interface Methods {
     result: ClockAdvanceResult;
   };
   "clock.now": { params: { session: string }; result: ClockState };
-  "snapshot.save": { params: SnapshotKey & { session: string }; result: SnapshotInfo };
+  /** databases, when given, is not empty. */
+  "snapshot.save": { params: SnapshotKey & { session: string; databases?: DatabaseKey[] }; result: SnapshotInfo };
   "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
   "timeline.diverge": { params: { run: string; baseline?: string; max_bytes?: number }; result: DivergeResult };
+  "contract.check": {
+    params: ContractCheckParams;
+    result: ContractCheckResult;
+  };
 }
 
 export interface Request<M extends Method = Method> {

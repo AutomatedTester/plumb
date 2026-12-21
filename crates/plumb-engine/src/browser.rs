@@ -599,6 +599,7 @@ impl Browsers {
                 name: params.name.clone(),
                 blob: store.blobs().put(&bytes)?.0,
                 bytes: bytes.len() as u64,
+                databases: None,
             };
             crate::snapshots::put(store, &info)?;
             Ok(info)

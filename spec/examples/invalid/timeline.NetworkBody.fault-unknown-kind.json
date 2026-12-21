@@ -1,0 +1,1 @@
+{"phase":"error","request":"w7","method":"POST","url":"http://emails/send","error":"x","faults":[{"kind":"flood","index":0}]}

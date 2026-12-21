@@ -130,6 +130,7 @@ fn entry(method: &str, url: String, body: Option<&str>, response: &str) -> TapeE
             body: Some(response.into()),
             encoding: None,
         },
+        provenance: None,
     }
 }
 

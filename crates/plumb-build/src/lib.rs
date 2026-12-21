@@ -66,6 +66,19 @@ pub trait BuildAdapter: Send + Sync {
     fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
         nodes.iter().map(|targets| self.test(targets)).collect()
     }
+    /// [`test_nodes`](Self::test_nodes), given each node's dependency hash
+    /// as well (`hashes[i]` is `nodes[i]`'s). An adapter whose tests start
+    /// processes that record runs, such as a daemon, hands each node's hash
+    /// on to them (npm's sets `PLUMB_DEP_HASH`), so those runs say which
+    /// inputs they ran on. By default the hashes go unused.
+    fn test_hashed_nodes(
+        &self,
+        nodes: &[&[String]],
+        hashes: &[&str],
+    ) -> Vec<ToolResult<Vec<RunItem>>> {
+        let _ = hashes;
+        self.test_nodes(nodes)
+    }
     /// Runs the project's static checks (formatting, lints, type checks)
     /// over the whole project, one item per check. None by default.
     fn check(&self) -> ToolResult<Vec<RunItem>> {

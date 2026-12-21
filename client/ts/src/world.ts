@@ -45,7 +45,39 @@ export interface Device {
 export interface SnapshotDecl {
   /** A module path relative to plumb.toml, optionally #export. */
   setup: string;
+  /** Keys of [databases] the snapshot captures with the browser state. */
+  databases?: string[];
 }
+
+/** Which calls a fault touches; from narrows it to calls made by browser or one service. */
+export interface FaultMatch {
+  method?: string;
+  url: string;
+  from?: string;
+}
+
+/** One declared fault. See spec/world.md. */
+export type Fault =
+  | { kind: "latency"; match: FaultMatch; ms: number }
+  | { kind: "drop"; match: FaultMatch; times?: number }
+  | { kind: "reorder"; match: FaultMatch; window: number }
+  | { kind: "partition"; between: [string, string] };
+
+/**
+ * Values replaced with REDACTED at capture: header values and URL query
+ * parameters by name, and JSON and form body fields (a name anywhere, or a
+ * dotted path from the root). fill maps a redacted request header to the
+ * environment variable contract.check sends in its place. See spec/world.md.
+ */
+export interface Redact {
+  headers?: string[];
+  query?: string[];
+  fill?: Record<string, string>;
+  fields?: string[];
+}
+
+/** What a redacted header value or field holds. */
+export const REDACTED = "plumb:redacted";
 
 /** The fields a per-test override may change. */
 export interface WorldSettings {
@@ -59,6 +91,10 @@ export interface WorldSettings {
   device?: Device;
   /** The snapshot each test starts from: a key of World.snapshots. */
   snapshot?: string;
+  /** The slice whose services run for real: a key of [slices]. */
+  slice?: string;
+  /** Faults the world injects, in order. An override replaces the list. */
+  faults?: Fault[];
 }
 
 /** Changes for the tests whose names match the glob in tests. */
@@ -71,6 +107,8 @@ export interface World extends WorldSettings {
   /** "gated" by default. */
   network?: "gated" | "open";
   snapshots?: Record<string, SnapshotDecl>;
+  /** Holds for the whole repository. */
+  redact?: Redact;
   /** Applied in order; a later override wins field by field, fixtures merge by name. */
   overrides?: WorldOverride[];
 }
@@ -81,6 +119,8 @@ export type BodyEncoding = "utf8" | "base64";
 export type TapeHeaders = Record<string, string | string[]>;
 
 export interface TapeEntry {
+  /** For an entry a service answered: where it came from. */
+  provenance?: TapeProvenance;
   request: { method: string; url: string; headers?: TapeHeaders; body?: string; encoding?: BodyEncoding };
   response: { status: number; headers?: TapeHeaders; body?: string; encoding?: BodyEncoding };
 }
@@ -92,6 +132,12 @@ export interface Tape {
   recorded_at: string;
   entries: TapeEntry[];
 }
+
+/** The service that answered a tape entry, the dependency hash of its slice's code when recorded, and whether a person accepted it. */
+export type TapeProvenance = { service: string; code: string } & (
+  | { status: "provisional"; accepted_by?: never }
+  | { status: "accepted"; accepted_by: string }
+);
 
 /** The wall time a virtual clock starts at when [world] gives none. */
 export const DEFAULT_CLOCK_START = "2000-01-01T00:00:00Z";
@@ -117,6 +163,23 @@ export async function snapshotInputs(
     `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}`,
     `seed=${world.seed ?? 0}`,
   ].join("\n");
+  return sha256(text);
+}
+
+async function sha256(text: string): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return `sha256:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** A database's inputs: its migrations' and seed's dependency hashes. The same as Rust's database_inputs; see spec/world.md. */
+export function databaseInputs(migrationsHash: string, seedHash?: string): Promise<string> {
+  return sha256(["plumb.database-inputs.v1", `migrations=${migrationsHash}`, `seed=${seedHash ?? ""}`].join("\n"));
+}
+
+/** A snapshot's inputs with its databases' inputs folded in, by name. The same as Rust's fold_databases. */
+export function foldDatabases(inputs: string, databases: Record<string, string>): Promise<string> {
+  const lines = Object.keys(databases)
+    .sort()
+    .map((name) => `${name}=${databases[name]}`);
+  return sha256(["plumb.snapshot-databases.v1", `inputs=${inputs}`, ...lines].join("\n"));
 }

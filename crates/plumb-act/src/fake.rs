@@ -483,6 +483,7 @@ impl TimelineWriter for FakeTimeline {
             stream,
             run: "r1".into(),
             cause: cause.map(str::to_owned),
+            origin: None,
             body,
         });
         Ok(seq)
