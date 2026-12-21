@@ -171,6 +171,23 @@ async fn a_fork_on_a_recording_daemon_replays_and_needs_no_record() {
     assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
 
+#[tokio::test]
+async fn a_fork_cannot_save_over_its_test_s_snapshot() {
+    let dir = repo(VIRTUAL);
+    let wired = engine(dir.path(), None);
+    let e = wired
+        .snapshot_save(
+            &fork("@x/app::pays", &Capability::ALL),
+            serde_json::from_value(json!({"session": "s-fork", "name": "cart",
+                "setup": "setup", "inputs": format!("sha256:{}", "c".repeat(64))}))
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("fork"), "{}", e.message);
+}
+
 // ---------------------------------------------------------------- promotion
 
 fn session(test: Option<&str>) -> Session {
