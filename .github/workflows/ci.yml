@@ -68,12 +68,24 @@ jobs:
       - run: npm ci --prefix crates/plumb-browser/tests/wdio
       - name: "Stage 0: build plumb with cargo"
         run: cargo build --release -p plumb
+      # The Rust cache restores target/, which holds Plumb's own state;
+      # start clean so this run tests everything.
+      - name: Forget the Rust cache's Plumb state
+        run: rm -rf target/plumb
+      # Earlier runs' timelines are the baselines a failing test is compared
+      # with: the last passing run of each test at the nearest ancestor
+      # commit. Each browser keeps its own, since their timelines differ.
+      # A pull request reads its base branch's; plumb prunes what no
+      # baseline needs.
+      - name: Restore earlier runs' timelines
+        uses: actions/cache@v4
+        with:
+          path: target/plumb/timelines
+          key: plumb-timelines-${{ matrix.browser }}-${{ github.sha }}
+          restore-keys: plumb-timelines-${{ matrix.browser }}-
       - name: "Stage 1: plumb builds and tests everything"
-        # The cache restores target/, which holds Plumb's own state; start
-        # clean so this run tests everything and records only itself.
-        run: |
-          rm -rf target/plumb
-          ./target/release/plumb ci
+        # A failing test's line names its first divergence from its baseline.
+        run: ./target/release/plumb ci
         env:
           PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
           PLUMB_BROWSER: ${{ matrix.browser }}
@@ -85,16 +97,12 @@ jobs:
           PLUMB_CHROME_ARGS: --no-sandbox
           CHROMEDRIVER_PATH: ${{ steps.chrome.outputs.chromedriver-path }}
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
-          # The e2e suite's own daemons record its sessions here.
-          PLUMB_E2E_KEEP: ${{ github.workspace }}/target/plumb/e2e-daemons
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: plumb-timelines-${{ matrix.browser }}
-          path: |
-            target/plumb/timelines
-            target/plumb/e2e-daemons
+          path: target/plumb/timelines
           retention-days: 7
 
   # Typing selects a field's text with Command+A on a Mac and Control+A

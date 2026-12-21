@@ -47,15 +47,16 @@ async function readFrom(session: Recorded, evidence: Evidence, from: number): Pr
   return next !== undefined && next > from ? readFrom(session, evidence, next) : evidence;
 }
 
-/** One line for the test report. `dir` is the kept daemon's directory. */
+/** One line for the test report. `dir` is the repository whose daemon
+ * recorded the run, when the suite started that daemon itself. */
 export function evidenceNote(evidence: Evidence, dir?: string): string {
   const { run, frame, tree } = evidence;
-  if (frame === undefined) return `evidence: run ${run} (no frame recorded); set PLUMB_E2E_KEEP to keep its timeline`;
+  if (frame === undefined) return `evidence: run ${run} (no frame recorded)`;
   const events = `frame event ${frame}${tree === undefined ? "" : `, tree event ${tree}`}`;
   // The live view shows the latest frame at or before an event, so the
   // tree's event shows both.
   const link = `#run=${run}&event=${tree ?? frame}`;
   return dir === undefined
-    ? `evidence: run ${run}, ${events}; set PLUMB_E2E_KEEP to keep its timeline, then open ${link}`
+    ? `evidence: run ${run}, ${events}; open it in the daemon's live view at ${link}`
     : `evidence: run ${run}, ${events}; open it with \`plumb view\` in ${dir} at ${link}`;
 }
