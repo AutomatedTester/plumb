@@ -82,15 +82,15 @@ impl Daemon {
             run: self.next_id("r"),
             test: params.test,
         };
-        let result = SessionNewResult {
+        let mut result = SessionNewResult {
             session: session.id.clone(),
             run: Some(session.run.clone()),
             snapshot: None,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
-        detached(async move {
-            engine.session_started(&session).await?;
+        result.snapshot = detached(async move {
+            let snapshot = engine.session_started(&session).await?;
             let entry = Arc::new(Entry {
                 session,
                 turn: tokio::sync::Mutex::new(()),
@@ -100,7 +100,7 @@ impl Daemon {
                 .lock()
                 .expect("session map lock")
                 .insert(entry.session.id.clone(), entry);
-            Ok(())
+            Ok(snapshot)
         })
         .await?;
         to_value(result)
@@ -272,9 +272,10 @@ fn decode<T: DeserializeOwned>(params: Value) -> EngineResult<T> {
 
 /// Runs `work` on its own task, so it finishes even if the caller is
 /// cancelled. A panic in it is a tool error.
-async fn detached<F>(work: F) -> EngineResult<()>
+async fn detached<F, T>(work: F) -> EngineResult<T>
 where
-    F: std::future::Future<Output = EngineResult<()>> + Send + 'static,
+    F: std::future::Future<Output = EngineResult<T>> + Send + 'static,
+    T: Send + 'static,
 {
     tokio::spawn(work).await.unwrap_or_else(|e| {
         Err(Error::new(

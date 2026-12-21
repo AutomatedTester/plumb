@@ -34,8 +34,8 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
         ClockState, DivergeParams, DivergeResult, Error, ErrorKind, Method, NextCall, Node,
-        Outcome, RunItem, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        Outcome, RunItem, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -161,6 +161,32 @@ impl Wired {
         self.store.run_info(run)
     }
 
+    /// The key of the snapshot `session`'s test starts from, if its world
+    /// names one: the build graph gives the setup function's hash.
+    async fn snapshot_key(&self, session: &Session) -> EngineResult<Option<SnapshotKey>> {
+        let Some(world) = world::for_session(self.world.as_ref(), session.test.as_deref()) else {
+            return Ok(None);
+        };
+        let Some(name) = world.snapshot.clone() else {
+            return Ok(None);
+        };
+        let driver = self.driver.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            let driver = driver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            driver.snapshot_key(
+                &name,
+                world.device.as_ref(),
+                world.clock.as_ref(),
+                world.seed,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}"))))?;
+        Ok(Some(key))
+    }
+
     /// How every run starts: now, at the commit checked out when no tracked
     /// file has changed (otherwise the run is of no commit's code).
     pub(crate) async fn run_options(&self) -> RunOptions {
@@ -249,12 +275,42 @@ impl Wired {
 
 #[async_trait]
 impl Engine for Wired {
-    async fn session_started(&self, session: &Session) -> EngineResult<()> {
+    /// Opens the session's browser. When the test's world names a
+    /// snapshot, restores it if it has been saved; if not, the session only
+    /// builds it, so its run is not recorded as a run of the test.
+    async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        let key = self.snapshot_key(session).await?;
+        let saved = match &key {
+            None => false,
+            Some(key) => match snapshots::get(&self.store, &key.id()) {
+                Ok(_) => true,
+                Err(e) if e.data.kind == ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            },
+        };
+        let building = key.is_some() && !saved;
         let run = RunOptions {
-            test: session.test.clone(),
+            test: if building { None } else { session.test.clone() },
             ..self.run_options().await
         };
-        self.browsers.start(&self.store, session, run).await
+        self.browsers.start(&self.store, session, run).await?;
+        let Some(key) = key else { return Ok(None) };
+        if saved {
+            let params = SnapshotRestoreParams {
+                session: session.id.clone(),
+                id: key.id(),
+            };
+            if let Err(e) = self
+                .browsers
+                .snapshot_restore(&self.store, session, params)
+                .await
+            {
+                // The caller never learns this session: close it.
+                let _ = self.browsers.end(session).await;
+                return Err(e);
+            }
+        }
+        Ok(Some(SessionSnapshot::new(&key, saved)))
     }
 
     async fn session_ended(&self, session: &Session) -> EngineResult<()> {
