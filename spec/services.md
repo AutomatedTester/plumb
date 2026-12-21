@@ -170,7 +170,8 @@ call to the pricing service and then the query behind it. See
 A service that already uses OpenTelemetry joins with no code change: it is
 the first rung for a service, before its probe. Plumb points its SDK at an
 OTLP receiver for the run (`OTEL_EXPORTER_OTLP_ENDPOINT` is
-`http://127.0.0.1:<port>/otlp/<run>`, so the run is in the path, and
+`http://127.0.0.1:<port>/otlp/<run>/<service>`, so the run and the service
+are in the path, whatever name the service's SDK reports, and
 `OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf`; the receiver takes
 `http/json` too). It also sets `OTEL_TRACES_EXPORTER=otlp`,
 `OTEL_TRACES_SAMPLER=parentbased_always_on`, so the sampled flag in the
