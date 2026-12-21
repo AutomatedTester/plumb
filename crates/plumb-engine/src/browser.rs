@@ -29,12 +29,13 @@ use plumb_protocol::{
     },
     timeline::{ClockBody, ClockMode, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
+    world::World,
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use serde_json::{json, Value};
 
-use crate::world::SessionClock;
+use crate::world::{self, SessionClock};
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
 pub const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
@@ -215,16 +216,16 @@ impl Live {
 /// The sessions an engine has open.
 pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
-    /// The clock each session runs on.
-    clock: SessionClock,
+    /// `plumb.toml`'s `[world]`, which each session's test runs in.
+    world: Option<World>,
     live: Mutex<HashMap<String, Arc<Live>>>,
 }
 
 impl Browsers {
-    pub(crate) fn new(options: Option<LaunchOptions>, clock: SessionClock) -> Self {
+    pub(crate) fn new(options: Option<LaunchOptions>, world: Option<World>) -> Self {
         Browsers {
             options,
-            clock,
+            world,
             live: Mutex::new(HashMap::new()),
         }
     }
@@ -260,6 +261,8 @@ impl Browsers {
                     .into(),
             )
         })?;
+        let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        let session_clock = world::clock(world.as_ref())?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Chromium::launch(options).await?);
@@ -267,7 +270,7 @@ impl Browsers {
         // event's t is where the clock stood), so the run is not
         // nondeterministic for its wall clock.
         let mut run = run;
-        let clock = match &self.clock {
+        let clock = match &session_clock {
             SessionClock::Virtual(config) => {
                 let clock = Arc::new(VirtualClock::new(config.start_ms, config.seed));
                 run.clock = Some(Box::new(RunClock {
@@ -289,7 +292,7 @@ impl Browsers {
             record::subscribe(browser.bidi(), browser.context()).await?;
             let tree = WebTree::install(browser.clone()).await?;
             browser.add_preload_script(&idle_preload_script()).await?;
-            let clock = match (clock, &self.clock) {
+            let clock = match (clock, &session_clock) {
                 (Some(clock), SessionClock::Virtual(config)) => {
                     let id = browser
                         .add_preload_script(&clock_preload_script(&clock.probe_config()))

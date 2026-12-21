@@ -332,8 +332,21 @@ async fn an_undeclared_request_is_refused_by_name() {
             "http://app.test/undeclared?x=1".to_owned()
         )]
     );
+    // A recorder looks each request's verdict up by id and redirect count,
+    // and it is there once the browser has sent the request's last event.
+    let verdicts = gate.verdicts();
+    for h in gate.handled() {
+        assert_eq!(verdicts.of(&h.request, h.redirect_count), Some(h));
+    }
+    assert_eq!(verdicts.of("no such request", 0), None);
     let report = within(gate.stop()).await;
     assert_eq!(report.handled.last().unwrap().verdict, Verdict::Refused);
+    let last = report.handled.last().unwrap();
+    assert_eq!(
+        verdicts.of(&last.request, last.redirect_count).as_ref(),
+        Some(last),
+        "verdicts outlive stop"
+    );
     assert!(report
         .handled
         .iter()
@@ -437,6 +450,74 @@ async fn a_tape_answers_in_replay() {
     assert_eq!(
         verdicts,
         vec![tape_entry(0), tape_entry(1), Verdict::Refused]
+    );
+}
+
+/// The app is served on a port chosen per run: its origin is taped as
+/// `{app}`, and the tape replays on another origin with no server at all.
+#[tokio::test]
+async fn a_tape_replays_the_app_on_any_origin() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    gate.set_app_origin(&format!("{origin}/"));
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let urls: Vec<_> = report
+        .recorded
+        .iter()
+        .map(|e| e.request.url.clone())
+        .collect();
+    assert_eq!(urls, vec!["{app}/", "{app}/api"]);
+
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: report.recorded,
+    };
+    // A host nothing serves: only the tape can answer.
+    let elsewhere = "http://replayed.test:8123";
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, Some(tape)),
+    ))
+    .await
+    .unwrap();
+    gate.set_app_origin(&format!("{elsewhere}/"));
+    within(browser.navigate(&format!("{elsewhere}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+    assert_eq!(
+        fetch(&browser, &format!("{elsewhere}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(
+        report
+            .handled
+            .iter()
+            // Firefox also asks for the favicon itself.
+            .filter(|h| h.verdict != Verdict::BrowserFavicon)
+            .all(|h| matches!(h.verdict, Verdict::Answered(Some(AnsweredBy::Tape { .. })))),
+        "{:?}",
+        report.handled
     );
 }
 
