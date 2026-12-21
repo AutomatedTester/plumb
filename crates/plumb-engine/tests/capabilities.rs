@@ -60,6 +60,10 @@ async fn new_session(daemon: &Daemon, params: Value) -> Result<Value, Error> {
 
 #[track_caller]
 fn denied(e: &Error, needed: &str) {
+    denied_all(e, &[needed]);
+}
+
+fn denied_all(e: &Error, needed: &[&str]) {
     assert_eq!(e.data.kind, ErrorKind::CapabilityDenied, "{e:?}");
     let choices: Vec<&str> = e
         .data
@@ -68,7 +72,7 @@ fn denied(e: &Error, needed: &str) {
         .flatten()
         .map(|c| c.value.as_str())
         .collect();
-    assert_eq!(choices, [needed], "{e:?}");
+    assert_eq!(choices, needed, "{e:?}");
 }
 
 #[tokio::test]
@@ -83,13 +87,29 @@ async fn a_world_on_a_real_clock_needs_real_clock() {
 }
 
 #[tokio::test]
-async fn no_world_at_all_runs_on_a_real_clock() {
+async fn no_world_at_all_runs_on_a_real_clock_and_the_real_network() {
     let dir = repo("");
     let daemon = Daemon::new(engine(dir.path(), None));
     let e = new_session(&daemon, json!({"capabilities": []}))
         .await
         .unwrap_err();
-    denied(&e, "real_clock");
+    denied_all(&e, &["pass_through", "real_clock"]);
+    assert!(e.message.contains("no [world]"), "{}", e.message);
+    // The real clock alone is not enough: every request still goes to the
+    // real network.
+    let e = new_session(&daemon, json!({"capabilities": ["real_clock"]}))
+        .await
+        .unwrap_err();
+    denied(&e, "pass_through");
+    assert!(e.message.contains("no [world]"), "{}", e.message);
+    // Granted both, it gets past the check to the browser it lacks.
+    let e = new_session(
+        &daemon,
+        json!({"capabilities": ["pass_through", "real_clock"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
 
 #[tokio::test]
@@ -127,9 +147,12 @@ async fn recording_without_a_world_needs_no_record() {
     // session needs a browser this engine was not given.
     let dir = repo("");
     let daemon = Daemon::new(engine(dir.path(), None).recording_tapes());
-    let e = new_session(&daemon, json!({"capabilities": ["real_clock"]}))
-        .await
-        .unwrap_err();
+    let e = new_session(
+        &daemon,
+        json!({"capabilities": ["pass_through", "real_clock"]}),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
 
