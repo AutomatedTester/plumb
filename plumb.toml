@@ -96,6 +96,10 @@ response = { file = "liveview/dist/index.html", headers = { content-type = "text
 match = { method = "GET", url = "http://*/app.js" }
 response = { file = "liveview/dist/app.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
+[world.overrides.fixtures.liveview-badge]
+match = { method = "GET", url = "http://*/badge.js" }
+response = { file = "liveview/dist/badge.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
 [world.overrides.fixtures.liveview-dom]
 match = { method = "GET", url = "http://*/dom.js" }
 response = { file = "liveview/dist/dom.js", headers = { content-type = "text/javascript; charset=utf-8" } }
