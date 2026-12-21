@@ -9,7 +9,7 @@
       "type": "object",
       "properties": {
         "network": {
-          "description": "gated (the default): every request must be answered by a fixture, a tape or a declared pass-through, and any other request is refused and fails the test by name. open: requests reach the network uncontrolled, and the run declares network nondeterminism.",
+          "description": "gated (the default): every request must be answered by a fixture, a tape or a declared pass-through, and any other request is refused and fails the test by name. open: requests reach the network uncontrolled, and the run declares network nondeterminism; a session needs the pass_through capability to start in an open world.",
           "enum": ["gated", "open"]
         },
         "fixtures": { "$ref": "#/$defs/Fixtures" },

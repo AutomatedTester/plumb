@@ -95,7 +95,7 @@ reply.
 
 | Capability | Lets the session |
 | --- | --- |
-| `pass_through` | reach the real network through declared pass-through hosts |
+| `pass_through` | reach the real network, through declared pass-through hosts or an open network |
 | `record` | record tapes |
 | `real_clock` | run on a real clock |
 | `promote` | write test code with `session.promote` |
@@ -103,9 +103,12 @@ reply.
 
 The daemon checks them at these points:
 
-- `session.new`: when the resolved world needs a real clock without
-  `real_clock`, or record mode without `record`, it fails with
-  `capability_denied` before the session starts.
+- `session.new`: it fails with `capability_denied` before the session
+  starts when the resolved world needs a real clock without `real_clock`,
+  record mode without `record`, or an uncontrolled network without
+  `pass_through`. A repository with no `[world]` table runs on a real
+  clock and an uncontrolled network, so it needs both `real_clock` and
+  `pass_through`; a world with `network = "open"` needs `pass_through`.
 - During a run: a world with pass-through hosts still starts in a session
   without `pass_through`, but those hosts are closed to it. A request to
   one is refused, in record mode too: it is a `refused` network event and
