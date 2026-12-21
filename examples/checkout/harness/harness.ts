@@ -1,0 +1,155 @@
+// Runs the checkout's suite through a real Plumb daemon, `$PLUMB_BIN up`,
+// started at the repository's root, so the root plumb.toml's [world]
+// applies: the network is gated, the web client's page and script come
+// from fixtures over dist/web, and everything it asks the cart service
+// for comes from the test's tape in tapes/. No service runs.
+//
+// PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
+// fresh Postgres, the pricing and cart services, and the daemon runs with
+// --record-tapes, so each test's session writes its tape when it ends.
+//
+// Without PLUMB_BIN the suite is skipped. A tool error is reported as a
+// TODO naming it, never as a pass or a fail of the checkout.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { after, before, test as nodeTest, type TestContext } from "node:test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createInterface } from "node:readline";
+import { resolve } from "node:path";
+import { PlumbClient, Session, type Caller, type SessionSnapshot } from "../../../client/ts/src/index.ts";
+import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
+import { Checkout } from "./checkout.ts";
+import { startApp, type App } from "./app.ts";
+
+const bin = process.env["PLUMB_BIN"];
+const recording = process.env["PLUMB_CHECKOUT_RECORD"] === "1";
+/** Where the client opens when tapes answer it: an origin nothing serves. */
+const TAPED = "http://checkout.test/";
+/** The repository whose plumb.toml declares the world. */
+const repo = resolve(import.meta.dirname, "../../..");
+const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
+
+const running = new AsyncLocalStorage<string>();
+let opened: Session | undefined;
+
+/** A suite test. A tool error marks it TODO with the tool error's detail. */
+export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
+  nodeTest(name, { skip }, async (t) => {
+    opened = undefined;
+    try {
+      await running.run(name, () => fn(t));
+    } catch (error) {
+      const detail = toolErrorOf(error);
+      if (detail === undefined) {
+        const evidence = opened && (await evidenceOf(opened).catch(() => undefined));
+        if (evidence) t.diagnostic(evidenceNote(evidence, repo));
+        throw error;
+      }
+      t.diagnostic(`tool_error: ${detail}`);
+      t.todo(`tool_error: ${detail}`);
+    }
+  });
+}
+
+async function startDaemon(path: string, children: ChildProcess[]): Promise<string> {
+  const args = ["up", "--listen", "127.0.0.1:0", ...(recording ? ["--record-tapes"] : [])];
+  const child = spawn(path, args, { cwd: repo, stdio: ["ignore", "pipe", "inherit"] });
+  children.push(child);
+  const exited = new Promise<never>((_, reject) => {
+    child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
+    child.once("exit", (code) => reject(new Error(`plumb up exited with ${code} before listening`)));
+  });
+  const listening = (async () => {
+    const lines = createInterface({ input: child.stdout! });
+    for await (const line of lines) {
+      const match = /listening on (ws:\/\/\S+)/.exec(line);
+      if (match) {
+        lines.close();
+        child.stdout!.resume();
+        return match[1]!;
+      }
+    }
+    throw new Error("plumb up closed its output before listening");
+  })();
+  return Promise.race([listening, exited]);
+}
+
+/** A caller that remembers the snapshot each new session reports. */
+class Watching implements Caller {
+  readonly #inner: Caller;
+  snapshot: SessionSnapshot | undefined;
+  constructor(inner: Caller) {
+    this.#inner = inner;
+  }
+  async call(method: string, params: unknown): Promise<any> {
+    const result = await (this.#inner.call as (m: string, p: unknown) => Promise<any>)(method, params);
+    if (method === "session.new") this.snapshot = result.snapshot;
+    return result;
+  }
+}
+
+/** A snapshot's setup function: builds its browser state in `session`,
+ * with the checkout at `base`. */
+export type Setup = (checkout: Checkout, base: string) => Promise<void>;
+
+/** Registers the suite's setup and teardown, and returns how to open the
+ * checkout for the running test. */
+export function checkoutSuite(): () => Promise<Checkout> {
+  const children: ChildProcess[] = [];
+  const sessions: Session[] = [];
+  const apps: App[] = [];
+  let client: PlumbClient | undefined;
+  let caller: Watching | undefined;
+
+  before(async () => {
+    if (skip) return;
+    client = await PlumbClient.connect(await startDaemon(bin!, children));
+    caller = new Watching(client);
+  });
+
+  after(async () => {
+    try {
+      for (const session of sessions) await session.end().catch(() => undefined);
+      client?.close();
+      for (const app of apps) await app.stop();
+    } finally {
+      for (const child of children) child.kill();
+    }
+  });
+
+  return async () => {
+    const title = running.getStore();
+    if (title === undefined) throw new Error("open the checkout inside a suite test");
+    const options = { test: `@plumb/checkout::${title}` };
+    let base = TAPED;
+    if (recording) {
+      const app = await startApp();
+      apps.push(app);
+      base = app.url;
+    }
+    let session = await Session.start(caller!, options);
+    sessions.push(session);
+    const snapshot = caller!.snapshot;
+    if (snapshot && !snapshot.restored) {
+      // This session only builds the snapshot the test starts from: build
+      // it, save it, and start the test's own session restored from it.
+      await (await setupOf(snapshot.setup))(new Checkout(session), base);
+      await caller!.call("snapshot.save", { session: session.id, name: snapshot.name, setup: snapshot.setup, inputs: snapshot.inputs });
+      await session.end();
+      session = await Session.start(caller!, options);
+      sessions.push(session);
+    }
+    opened = session;
+    await session.open(base);
+    return new Checkout(session);
+  };
+}
+
+/** The setup function a snapshot names: a module relative to the
+ * repository's plumb.toml, then `#` and its export. */
+async function setupOf(setup: string): Promise<Setup> {
+  const [path, name = "default"] = setup.split("#") as [string, string?];
+  const module = (await import(resolve(repo, path))) as Record<string, unknown>;
+  const fn = module[name];
+  if (typeof fn !== "function") throw new Error(`${setup} is not a setup function`);
+  return fn as Setup;
+}
