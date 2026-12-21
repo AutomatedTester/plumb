@@ -835,6 +835,7 @@ mod tests {
         let params = plumb_protocol::protocol::TestRunParams {
             selection: plumb_protocol::protocol::Selection::All,
             filter: Some("npm:@x/a".into()),
+            max_bytes: None,
         };
         // The script's own output is one of the package's inputs, so read
         // the hash before it runs.
