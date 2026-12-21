@@ -474,10 +474,17 @@ async fn one_failure_is_one_blocked_finding_however_many_tests_it_kept() {
     let run = lines(found.run.as_deref().unwrap());
     let kept = |line: &&&str| line.ends_with("not run, as npm:lib failed");
     assert_eq!(run.iter().filter(kept).count(), 2, "{run:?}");
+    // Run alone, they would run over the failure.
+    for finding in &found.run.as_deref().unwrap()[1..] {
+        assert_eq!(
+            finding.next[0].params,
+            Some(json!({"selection": "affected"}))
+        );
+    }
     let blocked = found.blocked.unwrap();
     assert_eq!(
         lines(&blocked),
-        ["lib::pays failed, so 2 tests of npm:shop and npm:tool did not run"]
+        ["lib::pays failed, so not run: 1 test of npm:shop, 1 test of npm:tool"]
     );
     assert_eq!(blocked[0].target, "npm:lib");
     assert_eq!(

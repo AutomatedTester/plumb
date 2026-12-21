@@ -58,6 +58,9 @@ impl BuildAdapter for Fake {
             reason: None,
         };
         match fs::read_to_string(file).unwrap().as_str() {
+            "fail unless again" if !self.root.join("again").exists() => {
+                Ok(vec![item("one", ItemOutcome::Fail)])
+            }
             "crash" => Err(ToolError::Internal("runner crashed".into())),
             "fail" => Ok(vec![
                 item("one", ItemOutcome::Pass),
@@ -101,9 +104,12 @@ impl Repo {
     }
     /// Runs the tests, and says which nodes ran, in order.
     fn test(&self, selection: Selection) -> (Report, Vec<String>) {
+        self.test_only(selection, None)
+    }
+    fn test_only(&self, selection: Selection, filter: Option<&str>) -> (Report, Vec<String>) {
         let params = TestRunParams {
             selection,
-            filter: None,
+            filter: filter.map(str::to_string),
             max_bytes: None,
         };
         let report = self.driver().test(&params).unwrap();
@@ -117,7 +123,11 @@ impl Repo {
         let reached = self.driver().reached(&edits).unwrap();
         reached
             .into_iter()
-            .filter_map(|r| r.blocked.map(|b| (r.node, b.by, b.test)))
+            .flat_map(|r| {
+                r.blocked
+                    .into_iter()
+                    .map(move |b| (r.node.clone(), b.node, b.test))
+            })
             .collect()
     }
 }
@@ -173,6 +183,54 @@ fn a_failure_blocks_the_app_tests_above_it_until_it_is_fixed() {
     assert_eq!(report.outcome, Outcome::Pass);
     assert_eq!(ran, ["x:lib", "x:mid", "x:suite"]);
     assert_eq!(repo.blocked(), []);
+}
+
+#[test]
+fn a_block_goes_once_what_failed_passes_on_the_same_code() {
+    let repo = Repo::new();
+    repo.write("lib", "fail unless again");
+    repo.test(Selection::Affected);
+    assert_eq!(repo.blocked().len(), 1);
+    repo.write("again", "");
+    let (_, ran) = repo.test_only(Selection::Affected, Some("x:lib"));
+    assert_eq!(ran, ["x:lib"]);
+    assert_eq!(repo.blocked(), []);
+}
+
+#[test]
+fn a_suite_that_ran_on_this_code_is_not_said_to_be_kept_from_it() {
+    let repo = Repo::new();
+    repo.write("lib", "fail");
+    repo.write("suite", "fail");
+    repo.test(Selection::All);
+    let (report, ran) = repo.test(Selection::Affected);
+    assert!(!ran.contains(&"x:suite".to_string()), "{ran:?}");
+    let why = "blocked: x:lib failed first, at x:lib::two; it failed when last run on this code";
+    assert_eq!(
+        skipped(&report)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("x:suite"))
+            .collect::<Vec<_>>(),
+        [("x:suite::one", why), ("x:suite::two", why)]
+    );
+    assert_eq!(repo.blocked(), []);
+}
+
+#[test]
+fn each_failure_of_its_own_is_a_cause_and_one_below_another_is_not() {
+    let repo = Repo::new();
+    let toml = fs::read_to_string(repo.root().join("plumb.toml")).unwrap();
+    let both = toml.replacen("world = true", "world = true\ndeps = [\"x:other\"]", 1);
+    repo.write("plumb.toml", &both);
+    for name in ["lib", "mid", "other"] {
+        repo.write(name, "fail");
+    }
+    repo.test(Selection::Affected);
+    let suite = repo.blocked().into_iter().filter(|(n, ..)| n == "x:suite");
+    assert_eq!(
+        suite.map(|(_, by, _)| by).collect::<Vec<_>>(),
+        ["x:lib", "x:other"]
+    );
 }
 
 #[test]
