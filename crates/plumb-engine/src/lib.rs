@@ -102,7 +102,7 @@ impl Wired {
                 }
             });
         let wired = Wired::new(Driver::for_repo(root), timelines)?
-            .with_browser(plumb_browser::chromium::LaunchOptions::from_env())
+            .with_browser(plumb_browser::browser::LaunchOptions::from_env())
             .with_dep_hash(dep_hash)?;
         wired.prune_now_and_then();
         Ok(wired)
@@ -171,7 +171,7 @@ impl Wired {
 
     /// Opens browser sessions with `options`; `None` makes every session a
     /// tool error that says how to configure one.
-    pub fn with_browser(self, options: Option<plumb_browser::chromium::LaunchOptions>) -> Wired {
+    pub fn with_browser(self, options: Option<plumb_browser::browser::LaunchOptions>) -> Wired {
         Wired {
             browsers: self.browsers.with_options(options),
             ..self

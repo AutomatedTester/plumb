@@ -18,7 +18,7 @@ use std::{
 use plumb_act::{settle_recording, Actor, SettleFrom, VirtualClock};
 use plumb_browser::{
     browser::Tab,
-    chromium::{Chromium, LaunchOptions},
+    browser::{Browser, LaunchOptions},
     record::{self, Recorder},
     BrowserSession,
 };
@@ -369,7 +369,7 @@ impl Browsers {
         })?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
-        let browser = Arc::new(Chromium::launch(options).await?);
+        let browser = Arc::new(Browser::launch(options).await?);
         let tab = Arc::new(browser.isolated().await?);
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await?;
