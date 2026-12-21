@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "test": "@plumb/checkout::a cart with three items opens as it was left",
+  "recorded_at": "2026-12-21T12:14:20Z",
+  "entries": [
+    {
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/products",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:21 GMT"
+        },
+        "body": "{\"products\":[{\"sku\":\"BEANS-250\",\"name\":\"House blend beans, 250 g\",\"unit_cents\":850},{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"unit_cents\":1200},{\"sku\":\"FILTERS-100\",\"name\":\"Paper filters, pack of 100\",\"unit_cents\":450},{\"sku\":\"GRINDER\",\"name\":\"Hand grinder\",\"unit_cents\":3995}]}"
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/cards",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:21 GMT"
+        },
+        "body": "{\"cards\":[{\"id\":1,\"brand\":\"Visa\",\"last4\":\"4242\",\"expiry\":\"12/2030\",\"expired\":false},{\"id\":2,\"brand\":\"Mastercard\",\"last4\":\"4444\",\"expiry\":\"08/2028\",\"expired\":false},{\"id\":3,\"brand\":\"Visa\",\"last4\":\"0005\",\"expiry\":\"11/2025\",\"expired\":true}]}"
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/carts/1",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:21 GMT"
+        },
+        "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[{\"sku\":\"BEANS-250\",\"name\":\"House blend beans, 250 g\",\"quantity\":1,\"unit_cents\":850,\"line_cents\":850},{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"quantity\":1,\"unit_cents\":1200,\"line_cents\":1200},{\"sku\":\"FILTERS-100\",\"name\":\"Paper filters, pack of 100\",\"quantity\":1,\"unit_cents\":450,\"line_cents\":450}],\"subtotal_cents\":2500,\"discount\":null,\"tax_cents\":500,\"total_cents\":3000,\"currency\":\"GBP\"},\"code_refused\":null}}"
+      }
+    }
+  ]
+}

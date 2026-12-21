@@ -10,11 +10,14 @@
 //   GET    /api/cards                the customer's saved cards
 //   POST   /api/carts/:id/checkout   {card}: 201 {order}, and the receipt is queued
 //   GET    /api/orders/:number       {order}
+//   GET    /, /<file>.js             the web client, from Deps.web (dist/web)
 //
 // A cart is {id, code, code_refused, quote}. When the cart's code no longer
 // applies (the subtotal fell below its tier), the quote leaves it out and
 // code_refused says why.
+import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
 import type pg from "pg";
 import { pounds } from "./money.ts";
 import { Pricing, PricingUnavailable, type Line, type Quote, type Refusal } from "./pricing.ts";
@@ -27,6 +30,8 @@ const MAX_BODY = 64 * 1024;
 const CUSTOMER = 1;
 
 export interface Deps {
+  /** The built web client's directory. */
+  web: string;
   pool: pg.Pool;
   pricing: Pricing;
   queue: Queue;
@@ -36,9 +41,25 @@ export interface Deps {
 class Reply {
   readonly status: number;
   readonly body: unknown;
-  constructor(status: number, body: unknown) {
+  /** A file's bytes and type, sent as they are instead of JSON. */
+  readonly file: { bytes: Buffer; type: string } | undefined;
+  constructor(status: number, body: unknown, file?: { bytes: Buffer; type: string }) {
     this.status = status;
     this.body = body;
+    this.file = file;
+  }
+}
+
+const TYPES: Record<string, string> = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8" };
+
+/** A file of the web client: only plain names directly in its directory. */
+async function webFile(deps: Deps, name: string): Promise<Reply> {
+  const match = /^[A-Za-z0-9_-]+\.(html|js)$/.exec(name);
+  if (!match) return json(404, { error: "not_found" });
+  try {
+    return new Reply(200, undefined, { bytes: await readFile(join(deps.web, name)), type: TYPES[match[1]!]! });
+  } catch {
+    return json(404, { error: "not_found" });
   }
 }
 
@@ -303,6 +324,8 @@ async function route(deps: Deps, req: IncomingMessage): Promise<Reply> {
   if (is("POST", "api", "carts", null, "checkout")) return checkout(deps, parts[2]!, await readJson(req));
   if (is("GET", "api", "cards")) return cards(deps);
   if (is("GET", "api", "orders", null)) return order(deps, parts[2]!);
+  if (is("GET")) return webFile(deps, "index.html");
+  if (method === "GET" && parts.length === 1 && parts[0] !== "api") return webFile(deps, parts[0]!);
   return json(404, { error: "not_found" });
 }
 
@@ -317,6 +340,11 @@ export function handler(deps: Deps) {
         return json(500, { error: "internal" });
       })
       .then((reply) => {
+        if (reply.file) {
+          res.writeHead(reply.status, { "content-type": reply.file.type });
+          res.end(reply.file.bytes);
+          return;
+        }
         res.writeHead(reply.status, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(reply.body));
       });

@@ -25,6 +25,19 @@ env = [
   "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
 ]
 
+# The checkout reference app's suite drives its web client through the
+# plumb binary's daemon, in the world below, with the services answered
+# from tapes in examples/checkout/tapes. Its Postgres tests start their
+# own server (PLUMB_POSTGRES_BIN, or one found on the machine).
+[build.targets."npm:@plumb/checkout"]
+deps = ["cargo:plumb"]
+world = true
+env = [
+  "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES", "PLUMB_PYTHON",
+  "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
+]
+
 # The browser tests drive whichever browser PLUMB_BROWSER names, so a
 # result on one browser says nothing about the other, or about another
 # Firefox.
@@ -95,6 +108,27 @@ response = { file = "liveview/dist/view.js", headers = { content-type = "text/ja
 [world.overrides.fixtures.liveview-vnode]
 match = { method = "GET", url = "http://*/vnode.js" }
 response = { file = "liveview/dist/vnode.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+# The checkout's web client, served from its built dist/web, at whatever
+# origin its suite opens it (http://checkout.test/ when tapes answer). Its
+# calls to /api come from each test's tape in examples/checkout/tapes.
+[[world.overrides]]
+tests = "@plumb/checkout::*"
+
+[world.overrides.fixtures.checkout-page]
+match = { method = "GET", url = "http://*/" }
+response = { file = "examples/checkout/dist/web/index.html", headers = { content-type = "text/html; charset=utf-8" } }
+
+[world.overrides.fixtures.checkout-script]
+match = { method = "GET", url = "http://*/main.js" }
+response = { file = "examples/checkout/dist/web/main.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.snapshots.cart-with-3-items]
+setup = "examples/checkout/snapshots/carts.ts#cartWith3Items"
+
+[[world.overrides]]
+tests = "@plumb/checkout::a cart with three items opens as it was left"
+snapshot = "cart-with-3-items"
 
 # Other fields, for reference:
 #
