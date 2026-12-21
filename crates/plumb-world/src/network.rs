@@ -331,7 +331,25 @@ impl Interceptor {
         }
         let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
         let bidi = owner.bidi();
-        let events = bidi.events_where(is_network_event);
+        // With other tabs in the browser, only this tab's events, and any
+        // request the gate's own intercept holds: a worker's request may
+        // name no browsing context.
+        let mine: Arc<std::sync::OnceLock<String>> = Arc::default();
+        let events = match options.frames.clone() {
+            None => bidi.events_where(is_network_event),
+            Some(frames) => {
+                let mine = mine.clone();
+                bidi.events_where(move |e| {
+                    is_network_event(e)
+                        && (frames.has(e)
+                            || mine.get().is_some_and(|id| {
+                                e.params["intercepts"]
+                                    .as_array()
+                                    .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(id)))
+                            }))
+                })
+            }
+        };
         let scope = |mut params: Value| {
             if let Some(contexts) = &options.contexts {
                 params["contexts"] = json!(contexts);
@@ -388,6 +406,9 @@ impl Interceptor {
                 .ok_or_else(|| ToolError::Internal(format!("addIntercept answered {intercept}")))?
                 .to_owned(),
         );
+        if let Some(id) = &me.intercept {
+            let _ = mine.set(id.clone());
+        }
         let task = Task {
             owner,
             state,
