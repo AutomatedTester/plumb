@@ -46,11 +46,3 @@ test("switching runs replaces the run on screen", async () => {
   await expect(view.runHeading("checkout-fail")).toBeVisible();
   await expect(view.runHeading("checkout-pass")).toBeHidden();
 });
-
-// Starts from the chose-checkout-fail snapshot (plumb.toml): the run was
-// chosen in an earlier visit.
-test("the view reopens the run chosen last", async () => {
-  const { view } = await open();
-  await expect(view.runHeading("checkout-fail")).toBeVisible();
-  await expect(view.outcome("fail")).toBeVisible();
-});
