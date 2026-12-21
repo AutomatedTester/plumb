@@ -204,13 +204,19 @@ interface IdleWindow {
   };
 }
 
+/** How much of an image's URL its busy reason keeps (a `data:` URL can be huge). */
+const IMAGE_REASON_URL = 120;
+
 /**
  * An image in the document that is still loading keeps the page busy, so
  * a tree is never taken before its image has laid out. A lazy image is
- * not waited for: one out of view may never load. An image's load and
- * error do not reach the window, so the document listens for them.
+ * not waited for: one out of view may never load. An image whose response
+ * never ends holds the page until the daemon's ceiling, as a fetch does.
+ * Its load or error does not reach the window, so the document listens;
+ * an image can also stop loading unheard (removed, or its src dropped),
+ * so while any is pending the check looks again each frame, untracked.
  */
-function trackImages(win: IdleWindow, tracker: IdleTracker): void {
+function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => void) => void): void {
   const doc = win.document;
   if (!doc?.images) return;
   tracker.addCheck(() => {
@@ -219,9 +225,13 @@ function trackImages(win: IdleWindow, tracker: IdleTracker): void {
     for (let i = 0; i < images.length; i++) {
       const image = images[i]!;
       if (!image.complete && image.loading !== "lazy") {
-        reasons.push(`image ${image.currentSrc || image.src}`);
+        const url = image.currentSrc || image.src;
+        reasons.push(
+          `image ${url.length > IMAGE_REASON_URL ? `${url.slice(0, IMAGE_REASON_URL)}…` : url}`,
+        );
       }
     }
+    if (reasons.length > 0) later(() => tracker.recheck());
     return reasons;
   });
   const settled = () => tracker.recheck();
@@ -442,7 +452,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
   if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
 
-  trackImages(win, tracker);
+  trackImages(win, tracker, later);
 
   const getAnimations = win.document?.getAnimations;
   if (getAnimations) {
