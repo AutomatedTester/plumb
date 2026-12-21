@@ -625,11 +625,22 @@ fn first_divergences(
         .iter()
         .filter_map(|id| store.run_info(id).ok())
         .collect();
+    // A suite that runs in stages reports a test once per stage; its
+    // timeline changed only once.
+    let mut told = std::collections::HashSet::new();
     items
         .into_iter()
         .map(|mut item| {
             if item.outcome == ItemOutcome::Pass {
-                return changed_timeline(store, root, item, &infos, all);
+                if told.contains(&item.name) {
+                    return item;
+                }
+                let before = item.reason.clone();
+                let item = changed_timeline(store, root, item, &infos, all);
+                if item.reason != before {
+                    told.insert(item.name.clone());
+                }
+                return item;
             }
             if item.outcome != ItemOutcome::Fail {
                 return item;
