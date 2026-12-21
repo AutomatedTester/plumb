@@ -5,6 +5,10 @@
 [build.targets."cargo:plumb-protocol"]
 inputs = ["spec"]
 
+# The MCP server's tests check its tools against the spec's examples.
+[build.targets."cargo:plumb-mcp"]
+inputs = ["spec"]
+
 # The client's tests read spec/ and drive the plumb binary's mock server.
 [build.targets."npm:@plumb/client"]
 inputs = ["spec"]
