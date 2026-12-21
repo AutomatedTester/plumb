@@ -58,13 +58,25 @@ done()
 Not yet: ASGI servers, and database query and job records (`query` and
 `job` in `ServiceBody`).
 
-The tests run in an environment in `dist/venv` that holds the libraries
-the probe instruments (`test/requirements.txt`); `npm run build` makes it
-with `python3` (which needs its `venv` module, `python3-venv` on Debian
-and Ubuntu, and access to PyPI), and the conformance suite serves with it
-too.
+The tests are plain `unittest`, run with Python. Some of them serve with
+aiohttp, so they run in an environment in `dist/venv` that holds the
+libraries the probe instruments (`test/requirements.txt`).
+`scripts/environment.py` makes it with the `python3` that runs it (which
+needs its `venv` module, `python3-venv` on Debian and Ubuntu, and access
+to PyPI) and, given `test`, runs the tests in it:
 
 ```sh
-npm test -w probe/python        # unit tests (python3 -m unittest, in dist/venv)
-npm test -w probe/conformance   # the shared contract suite
+python3 scripts/environment.py test
+# or, once it is made:
+dist/venv/bin/python -m unittest discover -s test -t .
+```
+
+`package.json` only names those same commands as the `build` and `test`
+scripts, because `plumb ci` finds what to build and test through the npm
+workspaces. The conformance suite, which checks this probe and the Node.js
+one against the same fake daemon (and serves its aiohttp service from
+`dist/venv`), is TypeScript:
+
+```sh
+npm test -w probe/conformance
 ```
