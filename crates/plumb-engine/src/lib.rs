@@ -556,6 +556,18 @@ impl Engine for Wired {
         session: &Session,
         params: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
+        // A fork's state is a replay's: saved under its test's key, it
+        // would replace the snapshot the test's own runs start from.
+        if let Some(point) = &session.fork {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {:?} is a fork of run {:?}, so it cannot save snapshot {:?}: \
+                     save snapshots from a session.new",
+                    session.id, point.run, params.name
+                ),
+            ));
+        }
         self.browsers
             .snapshot_save(&self.store, session, params)
             .await
