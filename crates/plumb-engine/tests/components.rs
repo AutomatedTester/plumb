@@ -373,3 +373,86 @@ async fn building_something_else_leaves_a_mounted_component_alone() {
         .count();
     assert_eq!(mounts, 1);
 }
+
+#[tokio::test]
+async fn mounting_before_the_app_opens_leaves_the_app_its_origin() {
+    let Some(options) = browser() else { return };
+    let dir = repo(
+        "[world.fixtures.app]\nmatch = { url = \"http://app.test/\" }\n\
+         response = { headers = { content-type = \"text/html\" }, body = \"<p id=out>waiting</p><script>fetch('/api/data').then(r => r.json()).then(j => { out.textContent = 'Got ' + j.value; }, () => { out.textContent = 'Failed'; });</script>\" }\n",
+    );
+    let r = dir.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["web"]}"#,
+    );
+    write(r, "web/package.json", r#"{"name":"@x/web"}"#);
+    // The tape names the app's origin as {app}: it answers only once the
+    // app's own origin, not the harness page's, is the app's.
+    write(
+        r,
+        "web/tapes/late.json",
+        &serde_json::to_string(&json!({
+            "version": 1,
+            "test": "@x/web::late",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "entries": [{
+                "request": {"method": "GET", "url": "{app}/api/data"},
+                "response": {"status": 200, "headers": {"content-type": "application/json"},
+                             "body": "{\"value\":42}"}
+            }]
+        }))
+        .unwrap(),
+    );
+    let c = Client::new(r, options);
+    let (s, _) = c.session("@x/web::late").await;
+    c.mount(&s, json!({"outcome": "pass"})).await.unwrap();
+    c.ok(
+        Method::AppOpen,
+        json!({"session": s, "url": "http://app.test/"}),
+    )
+    .await;
+    assert!(c.shows(&s, "text", "Got 42").await);
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+#[tokio::test]
+async fn a_module_that_throws_as_it_loads_fails_the_mount_naming_it() {
+    let Some(options) = browser() else { return };
+    let dir = repo("");
+    write(
+        dir.path(),
+        "web/count.ts",
+        "throw new Error(\"count is broken\");\nexport const count = (): number => 1;\n",
+    );
+    let c = Client::new(dir.path(), options);
+    let (s, _) = c.session("@x/web::broken").await;
+    let e = c.mount(&s, json!({"outcome": "pass"})).await.unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::NotActionable, "{e:?}");
+    assert!(e.message.contains("count is broken"), "{e:?}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+}
+
+/// `component.mount` serves the page through the session's gated world;
+/// a session with none, or an open one, is told so before anything builds.
+#[tokio::test]
+async fn without_a_gated_world_a_mount_is_a_tool_error_that_builds_nothing() {
+    let Some(options) = browser() else { return };
+    for world in ["", "[world]\nnetwork = \"open\"\n"] {
+        let dir = repo("");
+        let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+        let toml = toml.replace("[world]\nclock = { mode = \"real\" }\n", world);
+        write(dir.path(), "plumb.toml", &toml);
+        let c = Client::new(dir.path(), options.clone());
+        let (s, _) = c.session("@x/web::ungated").await;
+        let e = c.mount(&s, json!({})).await.unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::ToolError, "{world}: {e:?}");
+        assert!(e.message.contains("[world]"), "{world}: {e:?}");
+        assert!(
+            !plumb_build::components::page_dir(dir.path(), "badge").exists(),
+            "{world}: nothing was built"
+        );
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    }
+}
