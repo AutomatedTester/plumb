@@ -5,10 +5,11 @@
 //! so is `snapshot`: a client restores the snapshot a test starts from
 //! with `snapshot.restore`.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use plumb_act::wall_ms;
 use plumb_protocol::{
+    services::Service,
     timeline::ClockMode,
     tool::{ToolError, ToolResult},
     world::{World, DEFAULT_CLOCK_START},
@@ -54,6 +55,25 @@ pub fn load(root: &Path) -> ToolResult<Option<World>> {
         .try_into()
         .map_err(|e| ToolError::Internal(format!("bad plumb.toml: [world]: {e}")))?;
     Ok(config.world)
+}
+
+/// Each service's declared periodic work, by name, from the `[services]`
+/// table of the repository at `root`. Best effort: a table that cannot be
+/// read declares none here, and is reported where its services start.
+pub(crate) fn periodic_work(root: &Path) -> BTreeMap<String, Vec<String>> {
+    #[derive(Deserialize)]
+    struct Declared {
+        #[serde(default)]
+        services: BTreeMap<String, Service>,
+    }
+    let declared = std::fs::read_to_string(root.join("plumb.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Declared>(&text).ok());
+    let services = declared.map(|d| d.services).unwrap_or_default();
+    services
+        .into_iter()
+        .filter_map(|(name, s)| Some((name, s.periodic?.into_iter().map(|p| p.name).collect())))
+        .collect()
 }
 
 /// Whether TOML text that did not parse has a line that opens `[world]` or

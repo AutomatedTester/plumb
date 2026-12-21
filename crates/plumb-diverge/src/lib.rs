@@ -32,6 +32,9 @@ pub struct Side<'a> {
     pub events: &'a [Event],
 }
 
+/// Reads a stored blob by its hash.
+pub type ReadBlob<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
+
 /// What a comparison needs besides the two timelines. Everything is
 /// optional.
 #[derive(Default, Clone, Copy)]
@@ -40,7 +43,7 @@ pub struct Options<'a> {
     pub periodic: Option<&'a BTreeMap<String, Vec<String>>>,
     /// Reads a stored blob by its hash, so the report can name where two
     /// JSON bodies differ.
-    pub blob: Option<&'a dyn Fn(&str) -> Option<Vec<u8>>>,
+    pub blob: Option<&'a ReadBlob<'a>>,
 }
 
 /// Fields of a network body that differ between any two runs.
@@ -609,7 +612,7 @@ const STORED: [&str; 3] = ["request_body", "response_body", "result"];
 
 /// Puts the stored bodies two events name in place of their hashes, where
 /// the hashes differ and both bodies are JSON.
-fn open_bodies(x: &mut Value, y: &mut Value, blob: &dyn Fn(&str) -> Option<Vec<u8>>) {
+fn open_bodies(x: &mut Value, y: &mut Value, blob: &ReadBlob) {
     let read = |body: &Value, field: &str| -> Option<Value> {
         serde_json::from_slice(&blob(body.get(field)?.as_str()?)?).ok()
     };
