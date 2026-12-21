@@ -1,6 +1,8 @@
 //! State assertions read the settled tree once; history assertions ask the
 //! timeline. Neither retries.
 
+use std::cell::Cell;
+
 use plumb_protocol::{
     protocol::{
         AssertHistoryParams, AssertResult, AssertStateParams, Error, ErrorKind, EventMatcher,
@@ -136,14 +138,28 @@ pub fn assert_history(
         (HistoryPredicate::Before, Some(o)) => Some(o),
         _ => None,
     };
-    let subject = |e: &Event| matches(&params.subject, e);
-    let other_fn = other.map(|o| move |e: &Event| matches(o, e));
+    // Set by an event that would match, were it known whose it is.
+    let unknown = Cell::new(false);
+    let test = |m: &EventMatcher, e: &Event| {
+        let agrees = matches(m, e);
+        unknown.set(unknown.get() || agrees && m.process.is_some() && e.origin.is_none());
+        agrees && from_process(m, e)
+    };
+    let subject = |e: &Event| test(&params.subject, e);
+    let other_fn = other.map(|o| move |e: &Event| test(o, e));
     let (held, events) = timeline.history(
         run,
         params.predicate,
         &subject,
         other_fn.as_ref().map(|f| f as &dyn Fn(&Event) -> bool),
     )?;
+    if unknown.get() {
+        return Err(Error::new(
+            ErrorKind::NotImplemented,
+            "an event that agrees with the rest of the matcher does not say which process it \
+             came from, so process cannot be checked on it",
+        ));
+    }
     let seqs = events
         .iter()
         .map(u64::to_string)
@@ -186,10 +202,26 @@ fn check_matcher(m: &EventMatcher) -> ActResult<()> {
     fields.extend(m.job.as_ref().map(|_| ("job", Job)));
     fields.extend(m.database.as_ref().map(|_| ("database", Query)));
     if m.stream != Stream::Service {
-        return match fields.first() {
-            Some((field, _)) => refuse(format!("{field} is only supported on service matchers")),
-            None => Ok(()),
-        };
+        if let Some((field, _)) = fields.first() {
+            return refuse(format!("{field} is only supported on service matchers"));
+        }
+        let requests = matches!(m.stream, Stream::Network | Stream::Action);
+        for (field, set) in [("method", m.method.is_some()), ("url", m.url.is_some())] {
+            if set && !requests {
+                return refuse(format!(
+                    "{field} is not supported on {:?} matchers: no event there has one",
+                    m.stream
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(process) = m.process.as_deref() {
+        if process != "test" && !process.starts_with("service:") {
+            return refuse(format!(
+                "service events come from service:<name> or test, never from {process}"
+            ));
+        }
     }
     fields.extend(m.method.as_ref().map(|_| ("method", Request)));
     for (field, set) in [("locator", m.locator.is_some()), ("url", m.url.is_some())] {
@@ -210,7 +242,7 @@ fn check_matcher(m: &EventMatcher) -> ActResult<()> {
 }
 
 /// Whether an event matches: same stream, and every field the matcher
-/// sets agrees with the event's body, or with its origin for `process`.
+/// sets agrees with the event's body. [`from_process`] checks `process`.
 fn matches(m: &EventMatcher, e: &Event) -> bool {
     let field = |want: &Option<String>, key: &str| agrees(want, e.body.get(key));
     e.stream == m.stream
@@ -224,10 +256,15 @@ fn matches(m: &EventMatcher, e: &Event) -> bool {
             let path = e.body.get("path").and_then(Value::as_str);
             path.is_some_and(|p| plumb_world::glob::matches(glob, p))
         })
-        && m.process.as_deref().map_or(true, |want| {
-            e.origin.as_ref().is_some_and(|o| o.process == want)
-        })
         && m.locator.as_ref().map_or(true, |l| mentions(&e.body, l))
+}
+
+/// Whether an event came from the process the matcher names, if it does.
+fn from_process(m: &EventMatcher, e: &Event) -> bool {
+    let process = e.origin.as_ref().map(|o| o.process.as_str());
+    m.process
+        .as_deref()
+        .map_or(true, |want| process == Some(want))
 }
 
 /// An unset expectation agrees with anything; a set one needs an equal value.
@@ -872,6 +909,57 @@ mod tests {
     }
 
     /// `never` would pass for a matcher that nothing can match.
+    #[test]
+    fn a_process_the_run_did_not_record_is_not_implemented_never_a_verdict() {
+        // Written by a stream that does not say which process it is from.
+        let run = checkout_run();
+        let from = |process: &str, method: &str| EventMatcher {
+            process: Some(process.into()),
+            method: Some(method.into()),
+            ..on(Stream::Network)
+        };
+        for predicate in [HistoryPredicate::Never, HistoryPredicate::Once] {
+            let params = history(predicate, from("browser", "POST"), None);
+            let error = assert_history(&run, "r1", &params).unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::NotImplemented);
+        }
+        // No event agrees with the rest, so whose they are does not matter.
+        let params = history(HistoryPredicate::Never, from("browser", "PATCH"), None);
+        let result = assert_history(&run, "r1", &params).unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn a_field_or_process_its_stream_never_has_is_invalid_params() {
+        let run = services_run();
+        let bad = [
+            EventMatcher {
+                process: Some("browser".into()),
+                ..service()
+            },
+            EventMatcher {
+                url: Some("http://pricing/quote".into()),
+                ..on(Stream::Log)
+            },
+            EventMatcher {
+                method: Some("GET".into()),
+                ..on(Stream::Tree)
+            },
+        ];
+        for matcher in bad {
+            let params = history(HistoryPredicate::Never, matcher.clone(), None);
+            let error = assert_history(&run, "r1", &params).unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{matcher:?}");
+        }
+        let runner = EventMatcher {
+            process: Some("test".into()),
+            ..service()
+        };
+        let params = history(HistoryPredicate::Never, runner, None);
+        let result = assert_history(&run, "r1", &params).unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+    }
+
     #[test]
     fn a_matcher_nothing_can_match_is_invalid_params() {
         let kind = |kind, m| EventMatcher {
