@@ -211,6 +211,79 @@ async fn up_reports_its_address_and_answers_the_protocol() {
     assert_eq!(reply["error"]["data"]["kind"], "not_found", "{reply}");
 }
 
+/// Starts `plumb up` with `args` in a repo of its own and returns it with
+/// the URL it listens on.
+fn up(args: &[&str]) -> (KillOnDrop, tempfile::TempDir, String) {
+    let repo = tempfile::tempdir().unwrap();
+    let mut child = KillOnDrop(
+        plumb()
+            .current_dir(repo.path())
+            .args(["up", "--listen", "127.0.0.1:0"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line
+        .trim()
+        .strip_prefix("plumb daemon listening on ")
+        .unwrap_or_else(|| panic!("got {line:?}"))
+        .to_string();
+    (child, repo, url)
+}
+
+#[tokio::test]
+async fn up_grants_no_session_more_than_its_capabilities() {
+    // A run this daemon did not start is held to the ceiling, which here
+    // has no fork, so forking it is denied without starting a browser.
+    let (child, _repo, url) = up(&["--capabilities", "record,promote"]);
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "session.fork", "params": {"run": "r-none", "seq": 0}});
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    let reply = loop {
+        if let Message::Text(t) = socket.next().await.unwrap().unwrap() {
+            break serde_json::from_str::<Value>(&t).unwrap();
+        }
+    };
+    drop(child);
+    assert_eq!(
+        reply["error"]["data"]["kind"], "capability_denied",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["choices"],
+        json!([{"value": "fork"}]),
+        "{reply}"
+    );
+}
+
+#[test]
+fn up_refuses_a_capability_it_does_not_know() {
+    let out = plumb()
+        .args([
+            "up",
+            "--listen",
+            "127.0.0.1:0",
+            "--capabilities",
+            "record,teleport",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("\"teleport\" is not a capability"),
+        "{stderr}"
+    );
+}
+
 /// Stops a child process even when the test fails first.
 struct KillOnDrop(std::process::Child);
 
