@@ -395,7 +395,7 @@ impl Python {
                 return Err(format!("cannot create {VENV}: {}", failure(&out)));
             }
         }
-        let (args, manifests) = install_args(projects, p);
+        let (args, manifests) = install_args(projects, p)?;
         let mut stamp = Sha256::new();
         stamp.update(self.version().map_err(|e| e.to_string())?);
         for a in &args {
@@ -533,7 +533,10 @@ impl Drop for Scratch {
 }
 
 /// What pip installs for `p`'s tests, and the manifests that decide it.
-fn install_args(projects: &[Project], p: &Project) -> (Vec<OsString>, Vec<PathBuf>) {
+fn install_args(
+    projects: &[Project],
+    p: &Project,
+) -> Result<(Vec<OsString>, Vec<PathBuf>), String> {
     let by_name: BTreeMap<&str, &Project> = projects.iter().map(|q| (q.name.as_str(), q)).collect();
     let mut args = Vec::new();
     let mut manifests = vec![p.dir.join("pyproject.toml")];
@@ -595,7 +598,7 @@ fn install_args(projects: &[Project], p: &Project) -> (Vec<OsString>, Vec<PathBu
     );
     manifests.sort();
     manifests.dedup();
-    (args, manifests)
+    Ok((args, manifests))
 }
 
 /// The directories under `dir` holding a `pyproject.toml`.
@@ -893,7 +896,7 @@ mod tests {
         let py = Python::new(t.path());
         let projects = py.projects().unwrap();
         let web = find(&projects, "py:web-app").unwrap();
-        let (args, manifests) = install_args(&projects, web);
+        let (args, manifests) = install_args(&projects, web).unwrap();
         let args: Vec<_> = args
             .iter()
             .map(|a| {
@@ -906,7 +909,7 @@ mod tests {
         assert_eq!(args, ["-e", "R/libs/core", "aiohttp>=3", "pytest"]);
         assert_eq!(manifests.len(), 3);
         let core = find(&projects, "py:core").unwrap();
-        let (args, _) = install_args(&projects, core);
+        let (args, _) = install_args(&projects, core).unwrap();
         assert_eq!(args, ["-e", ".", "pytest"]);
     }
 
@@ -921,7 +924,7 @@ mod tests {
         );
         let py = Python::new(t.path());
         let projects = py.projects().unwrap();
-        let (args, _) = install_args(&projects, &projects[0]);
+        let (args, _) = install_args(&projects, &projects[0]).unwrap();
         assert_eq!(args, ["-e", ".[test]"]);
     }
 
@@ -1081,5 +1084,134 @@ mod tests {
         let py = Python::new(t.path());
         assert!(py.test(&["py:ghost".into()]).is_err());
         assert!(py.build(&["npm:core".into()]).is_err());
+    }
+
+    #[test]
+    fn a_projects_tests_leave_out_nested_projects() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        write(r, "pyproject.toml", "[project]\nname = \"outer\"\n");
+        write(r, "test_outer.py", "def test_outer():\n    pass\n");
+        write(r, "inner/pyproject.toml", "[project]\nname = \"inner\"\n");
+        write(r, "inner/test_inner.py", "def test_inner():\n    pass\n");
+        let items = Python::new(r).test(&["py:outer".into()]).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["outer::test_outer.test_outer"]);
+    }
+
+    #[test]
+    fn a_folder_that_only_configures_tools_stays_an_input() {
+        let t = repo();
+        write(t.path(), "libs/core/docs/pyproject.toml", "[tool.x]\n");
+        write(t.path(), "libs/core/docs/conf.py", "");
+        let core = sorted_targets(t.path()).remove(0);
+        let inputs: Vec<_> = core.inputs.iter().map(|p| rel(t.path(), p)).collect();
+        assert!(
+            inputs.contains(&"libs/core/docs/conf.py".to_string()),
+            "{inputs:?}"
+        );
+        assert!(
+            !inputs.iter().any(|i| i.starts_with("libs/core/nested")),
+            "{inputs:?}"
+        );
+    }
+
+    #[test]
+    fn checks_leave_out_environments_by_any_name() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "pyproject.toml", "[project]\nname = \"a\"\n");
+        write(t.path(), "ok.py", "x = 1\n");
+        write(t.path(), "env/pyvenv.cfg", "");
+        write(t.path(), "env/lib/broken.py", "def (\n");
+        let items = Python::new(t.path()).check().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].outcome, ItemOutcome::Pass, "{items:?}");
+    }
+
+    #[test]
+    fn a_broken_pyproject_is_reported_not_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "a/pyproject.toml", "[project\nname = \"a\"\n");
+        assert!(Python::new(t.path()).has_projects());
+        assert!(Python::new(t.path()).targets().is_err());
+    }
+
+    #[test]
+    fn a_local_requirement_keeps_its_extras() {
+        let t = tempfile::tempdir().unwrap();
+        let hatch =
+            "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n";
+        write(
+            t.path(),
+            "lib/pyproject.toml",
+            &format!("{hatch}[project]\nname = \"lib\"\n"),
+        );
+        write(
+            t.path(),
+            "app/pyproject.toml",
+            "[project]\nname = \"app\"\ndependencies = [\"lib[fast]>=1\"]\n",
+        );
+        let py = Python::new(t.path());
+        let projects = py.projects().unwrap();
+        let app = find(&projects, "py:app").unwrap();
+        let (args, _) = install_args(&projects, app).unwrap();
+        let args: Vec<_> = args
+            .iter()
+            .map(|a| {
+                a.to_string_lossy()
+                    .replace(&*t.path().to_string_lossy(), "R")
+            })
+            .collect();
+        assert_eq!(args, ["-e", "R/lib[fast]", "pytest"]);
+    }
+
+    #[test]
+    fn a_package_cannot_require_a_local_application() {
+        let t = tempfile::tempdir().unwrap();
+        let hatch =
+            "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n";
+        write(
+            t.path(),
+            "tool/pyproject.toml",
+            "[project]\nname = \"tool\"\n",
+        );
+        write(
+            t.path(),
+            "lib/pyproject.toml",
+            &format!("{hatch}[project]\nname = \"lib\"\ndependencies = [\"tool\"]\n"),
+        );
+        let py = Python::new(t.path());
+        let built = py.build(&["py:lib".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::Fail);
+        let why = built[0].reason.as_deref().unwrap();
+        assert!(
+            why.contains("tool") && why.contains("[build-system]"),
+            "{why:?}"
+        );
+    }
+
+    #[test]
+    fn an_environment_from_another_interpreter_is_made_again() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "pyproject.toml", "[project]\nname = \"a\"\n");
+        let py = Python::new(t.path());
+        py.build(&["py:a".into()]).unwrap();
+        let cfg = t.path().join(".venv/pyvenv.cfg");
+        let text = fs::read_to_string(&cfg).unwrap();
+        let old: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("version") {
+                    "version = 0.0.1"
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&cfg, old).unwrap();
+        let built = py.build(&["py:a".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::Pass, "{built:?}");
+        assert!(!fs::read_to_string(&cfg).unwrap().contains("0.0.1"));
     }
 }
