@@ -315,19 +315,43 @@ mod held_input_tests {
 
     /// Records the order of holds and inputs.
     #[derive(Default)]
-    struct Calls(Mutex<Vec<String>>);
+    struct Calls {
+        log: Mutex<Vec<String>>,
+        /// The input fails.
+        fail: bool,
+        /// The input waits for a held response: it ends once released.
+        waits: bool,
+        resumed: tokio::sync::Notify,
+    }
+
+    impl Calls {
+        fn push(&self, what: &str) {
+            self.log.lock().unwrap().push(what.into());
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
 
     #[async_trait::async_trait]
     impl Holds for Calls {
         async fn hold_responses(&self, hold: bool) {
-            self.0.lock().unwrap().push(format!("hold {hold}"));
+            if hold {
+                self.push("hold true");
+            } else {
+                self.resume_responses();
+            }
+        }
+        fn resume_responses(&self) {
+            self.push("hold false");
+            self.resumed.notify_one();
         }
     }
 
     #[async_trait::async_trait]
     impl BrowserSession for Calls {
         async fn navigate(&self, _: &str) -> ToolResult<()> {
-            self.0.lock().unwrap().push("navigate".into());
+            self.push("navigate");
             Ok(())
         }
         async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
@@ -340,7 +364,14 @@ mod held_input_tests {
             std::future::pending().await
         }
         async fn perform_input(&self, _: Value) -> ToolResult<()> {
-            self.0.lock().unwrap().push("input".into());
+            self.push("input");
+            if self.waits {
+                self.resumed.notified().await;
+                self.push("input done");
+            }
+            if self.fail {
+                return Err(ToolError::Internal("input failed".into()));
+            }
             Ok(())
         }
         async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
@@ -357,9 +388,57 @@ mod held_input_tests {
         };
         held.perform_input(json!([])).await.unwrap();
         held.navigate("http://app.test/").await.unwrap();
-        assert_eq!(
-            *calls.0.lock().unwrap(),
-            ["hold true", "input", "hold false", "navigate"]
-        );
+        assert_eq!(calls.log(), ["hold true", "input", "hold false", "navigate"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_input_still_resumes_responses() {
+        let calls = Calls {
+            fail: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        held.perform_input(json!([])).await.unwrap_err();
+        assert_eq!(calls.log(), ["hold true", "input", "hold false"]);
+    }
+
+    /// A page that waits for a response in its input handler (a
+    /// synchronous request, say) gets it after a while: the hold is bounded.
+    #[tokio::test]
+    async fn an_input_that_waits_for_a_held_response_gets_it() {
+        let calls = Calls {
+            waits: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        let started = tokio::time::Instant::now();
+        held.perform_input(json!([])).await.unwrap();
+        assert!(started.elapsed() >= INPUT_HOLD);
+        assert_eq!(calls.log()[..3], ["hold true", "input", "hold false"]);
+        assert_eq!(calls.log()[3], "input done");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_input_resumes_responses() {
+        let calls = Calls {
+            waits: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        let input = held.perform_input(json!([]));
+        tokio::select! {
+            _ = input => unreachable!("the input waits"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(calls.log(), ["hold true", "input", "hold false"]);
     }
 }
