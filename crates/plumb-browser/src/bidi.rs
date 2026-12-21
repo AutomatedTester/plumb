@@ -92,9 +92,10 @@ impl Pending {
 
 /// One BiDi connection. Dropping it sends a Close frame and stops reading.
 ///
-/// Commands wait as long as the remote end takes to answer. Wrap a call in
-/// `tokio::time::timeout` to bound it; a cancelled call cleans up after
-/// itself.
+/// [`BidiClient::command`] waits at most the client's ceiling
+/// ([`COMMAND_CEILING`] unless changed) for an answer;
+/// [`BidiClient::command_unbounded`] waits as long as the remote end takes.
+/// A call cancelled either way cleans up after itself.
 #[derive(Debug)]
 pub struct BidiClient {
     next_id: AtomicU64,

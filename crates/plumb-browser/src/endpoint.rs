@@ -535,7 +535,7 @@ impl Session {
         recorder
             .action(json!({"source": "bidi", "command": new.method, "id": new.id, "params": new.params}))
             .await?;
-        let result = timeout(SESSION_START, bidi.command("session.new", params))
+        let result = timeout(SESSION_START, bidi.command_unbounded("session.new", params))
             .await
             .unwrap_or_else(|_| {
                 Err(BidiError::Transport(format!(
