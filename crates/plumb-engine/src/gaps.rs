@@ -38,6 +38,7 @@ use plumb_protocol::{
     },
     timeline::{Run, RunOutcome, Stream},
     tool::ToolResult,
+    world::World,
 };
 use plumb_timeline::{Hash, Query, Store};
 use serde_json::{json, Value};
@@ -45,6 +46,7 @@ use serde_json::{json, Value};
 use crate::{
     components::closest,
     git::{self, History},
+    world,
 };
 
 /// `graph.gaps`. Blocks: call it off the async threads.
@@ -52,6 +54,7 @@ pub(crate) fn gaps(
     driver: &Driver,
     store: &Store,
     root: &Path,
+    world: Option<&World>,
     params: &GraphGapsParams,
 ) -> EngineResult<GraphGapsResult> {
     let asked = |list| params.lists.as_ref().map_or(true, |l| l.contains(&list));
@@ -76,7 +79,7 @@ pub(crate) fn gaps(
     let mut unexercised = Vec::new();
     if asked(GapList::Unexercised) {
         for node in &reached {
-            unexercised.extend(unexercised_in(node, store, &runs, &history, &base)?);
+            unexercised.extend(unexercised_in(node, store, world, &runs, &history, &base)?);
         }
         // What cannot be told yet goes after what can.
         unexercised.sort_by_key(|(told, _)| !told);
@@ -268,6 +271,7 @@ struct Shown<'a> {
 fn unexercised_in(
     node: &Reached,
     store: &Store,
+    world: Option<&World>,
     runs: &[Run],
     history: &History,
     base: &str,
@@ -451,7 +455,7 @@ fn unexercised_in(
             };
             (
                 true,
-                unexercised(node, base, &element, new, &shows, &missing),
+                unexercised(node, world, base, &element, new, &shows, &missing),
             )
         })
         .collect())
@@ -472,6 +476,7 @@ enum New<'a> {
 
 fn unexercised(
     node: &Reached,
+    world: Option<&World>,
     base: &str,
     (role, name): &Element,
     new: New,
@@ -511,13 +516,7 @@ fn unexercised(
     // The new session first: a fork needs the daemon that ran the test,
     // and a suite run by `test.run` starts its own.
     let mut next = Vec::new();
-    if let Some(test) = &first.run.test {
-        next.push(NextCall {
-            method: Method::SessionNew,
-            params: Some(json!({ "test": test })),
-            why: Some("start in the world of a test that shows it".into()),
-        });
-    }
+    next.extend(start(world, shows));
     next.push(NextCall {
         method: Method::SessionFork,
         params: Some(json!({"run": first.run.id, "seq": first.seq})),
@@ -533,6 +532,38 @@ fn unexercised(
         tests: Some(tests),
         next,
     }
+}
+
+/// `session.new` in the world of the test of `shows` that best brings the
+/// element back: one that has it on screen as the app opens, and does not
+/// start from a snapshot, which this daemon may not have saved.
+fn start(world: Option<&World>, shows: &[Shown]) -> Option<NextCall> {
+    let starts = shows.iter().filter_map(|s| {
+        let test = s.run.test.as_deref()?;
+        let snapshot = world::for_session(world, Some(test)).and_then(|w| w.snapshot);
+        Some((test, s.order.0, snapshot))
+    });
+    // The first of equals, as `shows` has them.
+    let (test, steps, snapshot) =
+        starts.min_by_key(|(_, steps, snapshot)| (*steps, snapshot.is_some()))?;
+    let mut why = match steps {
+        0 => "start in the world of a test that shows it as the app opens".to_owned(),
+        n => format!(
+            "start in the world of a test that shows it after {}, and take them first",
+            count(n, "action")
+        ),
+    };
+    if let Some(name) = snapshot {
+        why += &format!(
+            "; that test starts from snapshot {name}, so when the reply says it was not \
+             restored, set the app up first"
+        );
+    }
+    Some(NextCall {
+        method: Method::SessionNew,
+        params: Some(json!({ "test": test })),
+        why: Some(why),
+    })
 }
 
 /// `button "Pay"`.

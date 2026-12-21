@@ -636,11 +636,12 @@ impl Engine for Wired {
 
     async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        tokio::task::spawn_blocking(move || gaps::gaps(&driver, &store, &root, &params))
-            .await
-            .unwrap_or_else(
-                |e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()),
-            )
+        let world = self.world.clone();
+        tokio::task::spawn_blocking(move || {
+            gaps::gaps(&driver, &store, &root, world.as_ref(), &params)
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))
     }
 
     async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
