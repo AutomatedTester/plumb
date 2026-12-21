@@ -165,7 +165,7 @@ impl BuildAdapter for Cargo {
     /// Nextest's report says what each test took; a node's time is their
     /// sum, so it does not shrink when nodes run side by side.
     fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
-        if self.runner != TestRunner::Nextest || nodes.len() < 2 {
+        if self.runner != TestRunner::Nextest {
             return one_by_one(nodes, hashes, |targets, _| self.test(targets));
         }
         let ran = self.test_nodes(nodes);
@@ -340,7 +340,7 @@ pub fn nextest_args(packages: &[&str], config: &Path) -> Vec<OsString> {
     args
 }
 
-const PREFIX: &str = "cargo:";
+pub(crate) const PREFIX: &str = "cargo:";
 const NEXTEST_PROFILE: &str = "plumb";
 const NEXTEST_CONFIG: &str =
     "[profile.plumb]\nfail-fast = false\n\n[profile.plumb.junit]\npath = \"junit.xml\"\n";
