@@ -1,10 +1,8 @@
 //! Byte budgets: every reply that can grow is cut to fit, and says where to
 //! drill in for the rest.
 
-use plumb_protocol::{
-    protocol::{Node, TimelineQueryResult, TreeGetResult},
-    timeline::Event,
-};
+use plumb_protocol::protocol::{Node, TreeGetResult};
+use serde_json::Value;
 
 /// The budget for a reply whose call gave no `max_bytes`.
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024;
@@ -24,7 +22,7 @@ fn plain(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn encode(id: &str) -> String {
+pub(crate) fn encode(id: &str) -> String {
     if plain(id) {
         id.to_string()
     } else {
@@ -33,7 +31,7 @@ fn encode(id: &str) -> String {
     }
 }
 
-fn decode(part: &str) -> Option<String> {
+pub(crate) fn decode(part: &str) -> Option<String> {
     let Some(hex) = part.strip_prefix(HEX) else {
         return plain(part).then(|| part.to_string());
     };
@@ -92,7 +90,7 @@ pub fn find<'a>(root: &'a Node, id: &str) -> Option<&'a Node> {
 
 /// The length of a reply that reports its own length: `render(n)` is the
 /// reply with `bytes` set to `n`.
-fn self_sized(render: impl Fn(u64) -> usize) -> u64 {
+pub(crate) fn self_sized(render: impl Fn(u64) -> usize) -> u64 {
     let mut n = render(0) as u64;
     loop {
         let len = render(n) as u64;
@@ -103,7 +101,10 @@ fn self_sized(render: impl Fn(u64) -> usize) -> u64 {
     }
 }
 
-fn height(node: &Node) -> u64 {
+/// Makes the handle for a node's children from an offset on.
+pub type Mk<'a> = dyn Fn(&str, usize) -> String + 'a;
+
+pub(crate) fn height(node: &Node) -> u64 {
     node.children
         .iter()
         .map(|c| 1 + height(c))
@@ -113,20 +114,20 @@ fn height(node: &Node) -> u64 {
 
 /// Copies `node` down to `depth` levels, recording a handle for every node
 /// whose children were dropped.
-fn cut(node: &Node, depth: u64, handles: &mut Vec<String>) -> Node {
+pub(crate) fn cut(node: &Node, depth: u64, handles: &mut Vec<String>, mk: &Mk) -> Node {
     let mut copy = Node {
         children: Vec::new(),
         ..node.clone()
     };
     if depth == 0 {
         if !node.children.is_empty() {
-            handles.push(handle_for(&node.id));
+            handles.push(mk(&node.id, 0));
         }
     } else {
         copy.children = node
             .children
             .iter()
-            .map(|c| cut(c, depth - 1, handles))
+            .map(|c| cut(c, depth - 1, handles, mk))
             .collect();
     }
     copy
@@ -163,6 +164,18 @@ pub fn tree(
     depth: Option<u64>,
     max_bytes: Option<u64>,
 ) -> TreeGetResult {
+    tree_with(version, start, offset, depth, max_bytes, &handle_at)
+}
+
+/// [`tree`], with handles made by `mk`.
+pub fn tree_with(
+    version: u64,
+    start: &Node,
+    offset: usize,
+    depth: Option<u64>,
+    max_bytes: Option<u64>,
+    mk: &Mk,
+) -> TreeGetResult {
     let budget = max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
     let node = Node {
         children: start.children.iter().skip(offset).cloned().collect(),
@@ -171,11 +184,11 @@ pub fn tree(
     let mut depth = depth.unwrap_or(u64::MAX).min(height(&node));
     loop {
         let mut handles = Vec::new();
-        let root = cut(&node, depth, &mut handles);
+        let root = cut(&node, depth, &mut handles, mk);
         if depth == 0 && offset > 0 {
             // The root's own handle must keep the offset it was asked at.
             for h in handles.iter_mut() {
-                *h = handle_at(&start.id, offset);
+                *h = mk(&start.id, offset);
             }
         }
         let result = tree_result(version, root, handles);
@@ -183,7 +196,7 @@ pub fn tree(
             return result;
         }
         if depth == 1 {
-            return page_children(version, &node, start, offset, budget);
+            return page_children(version, &node, start, offset, budget, mk);
         }
         depth -= 1;
     }
@@ -197,16 +210,17 @@ fn page_children(
     start: &Node,
     offset: usize,
     budget: u64,
+    mk: &Mk,
 ) -> TreeGetResult {
     let total = node.children.len();
     let build = |count: usize| {
         let mut handles = Vec::new();
         let children = node.children[..count]
             .iter()
-            .map(|c| cut(c, 0, &mut handles))
+            .map(|c| cut(c, 0, &mut handles, mk))
             .collect();
         if count < total {
-            handles.push(handle_at(&start.id, offset + count));
+            handles.push(mk(&start.id, offset + count));
         }
         let root = Node {
             children,
@@ -225,50 +239,48 @@ fn page_children(
     best
 }
 
-fn events_result(events: Vec<Event>, next_seq: Option<u64>) -> TimelineQueryResult {
-    let mut result = TimelineQueryResult {
-        events,
-        bytes: 0,
-        next_seq,
-        handles: None,
-    };
-    result.bytes = self_sized(|n| {
-        let probe = TimelineQueryResult {
-            bytes: n,
-            ..result.clone()
-        };
-        serde_json::to_string(&probe).map_or(0, |s| s.len())
-    });
-    result
+/// The length of `value` as JSON.
+pub fn len(value: &impl serde::Serialize) -> u64 {
+    serde_json::to_string(value).map_or(0, |s| s.len() as u64)
 }
 
-/// A `timeline.query` reply holding as many events as fit in `max_bytes`,
-/// counting the whole reply, with the seq to continue from if any were left
-/// out. At least one event is always sent, so paging always makes progress.
-pub fn events(all: Vec<Event>, max_bytes: Option<u64>) -> TimelineQueryResult {
-    let budget = max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-    // An upper bound on everything but the events themselves.
-    let frame = serde_json::to_string(&TimelineQueryResult {
-        events: vec![],
-        bytes: u64::MAX,
-        next_seq: Some(u64::MAX),
-        handles: None,
-    })
-    .map_or(0, |s| s.len() as u64);
-    let mut used = frame;
-    let mut kept = Vec::new();
-    let mut next = None;
-    for event in all {
-        let len = serde_json::to_string(&event).map_or(0, |s| s.len() as u64);
-        let add = len + u64::from(!kept.is_empty()); // the comma
-        if !kept.is_empty() && used + add > budget {
-            next = Some(event.seq);
-            break;
+/// How many leading items of each list fit in `budget`, in order: once a
+/// list is cut, the lists after it keep nothing. `frame` is the reply's
+/// length with every list empty and every other field at its longest, and
+/// each list with items is allowed one handle of up to `handle` bytes. At
+/// least one item is kept, so following handles always makes progress.
+pub fn plan(frame: u64, lists: &[&[Value]], handle: u64, budget: u64) -> Vec<usize> {
+    let cuts = lists.iter().filter(|l| !l.is_empty()).count() as u64;
+    // Each handle is quoted and, past the first, follows a comma.
+    let mut used = frame + cuts * (handle + 3);
+    let mut kept = vec![0; lists.len()];
+    'lists: for (i, list) in lists.iter().enumerate() {
+        for item in list.iter() {
+            let add = len(item) + u64::from(kept[i] > 0);
+            if used + add > budget {
+                break 'lists;
+            }
+            used += add;
+            kept[i] += 1;
         }
-        used += add;
-        kept.push(event);
     }
-    events_result(kept, next)
+    if kept.iter().all(|&k| k == 0) {
+        if let Some(i) = lists.iter().position(|l| !l.is_empty()) {
+            kept[i] = 1;
+        }
+    }
+    kept
+}
+
+/// Sets `reply`'s `bytes` to the length of the whole reply, `bytes`
+/// included.
+pub fn sized(reply: &mut Value) {
+    let n = self_sized(|n| {
+        let mut probe = reply.clone();
+        probe["bytes"] = Value::from(n);
+        probe.to_string().len()
+    });
+    reply["bytes"] = Value::from(n);
 }
 
 #[cfg(test)]

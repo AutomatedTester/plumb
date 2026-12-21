@@ -11,16 +11,21 @@ use std::{
 };
 
 use async_trait::async_trait;
-use plumb_protocol::protocol::{
-    DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem, RunResult,
-    SessionNewParams, SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams,
+use plumb_protocol::{
+    protocol::{
+        ActPerformParams, ActPerformResult, DivergeParams, Error, ErrorKind, HandleReadParams,
+        ItemOutcome, Method, NextCall, Node, Outcome, RunItem, RunResult, SessionNewParams,
+        SessionNewResult, SessionRef, TimelineQueryParams, TreeGetParams, TreeOp,
+    },
+    timeline::Event,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    bound,
+    bound::{self, DEFAULT_MAX_BYTES},
     engine::{Engine, EngineResult, Session},
+    handle::{Handle, Stash},
     Dispatch,
 };
 
@@ -46,6 +51,8 @@ pub struct Daemon {
     /// one timeline store, as the e2e suite's do).
     epoch: String,
     counter: AtomicU64,
+    /// The rest of every list a reply cut, for `handle.read`.
+    stash: Stash,
 }
 
 impl Daemon {
@@ -53,10 +60,12 @@ impl Daemon {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
+        let epoch = format!("{millis:x}p{:x}", std::process::id());
         Daemon {
             engine: Arc::new(engine),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            epoch: format!("{millis:x}p{:x}", std::process::id()),
+            stash: Stash::new(&epoch),
+            epoch,
             counter: AtomicU64::new(0),
         }
     }
@@ -131,35 +140,232 @@ impl Daemon {
         let (version, whole) = self.engine.tree(session).await?;
         let (start, offset) = match &params.handle {
             None => (&whole, 0),
-            Some(handle) => bound::parse_handle(handle)
-                .and_then(|(id, offset)| {
-                    let node = bound::find(&whole, &id)?;
-                    (offset < node.children.len().max(1)).then_some((node, offset))
-                })
-                .ok_or_else(|| {
+            Some(handle) => {
+                let stale = || {
                     Error::new(
                         ErrorKind::NotFound,
-                        format!("handle {handle:?} is not in tree version {version}"),
+                        format!(
+                            "handle {handle:?} is not in this session's tree version {version}"
+                        ),
                     )
                     .with_next(vec![NextCall {
                         method: Method::TreeGet,
                         params: Some(json!({"session": session.id})),
-                        why: None,
+                        why: Some("read the tree as it is now".into()),
                     }])
-                })?,
+                };
+                let (node, offset) = match Handle::parse(handle) {
+                    Some(Handle::Tree {
+                        session: of,
+                        version: at,
+                        node,
+                        offset,
+                    }) if of == session.id && at == version => (node, offset),
+                    Some(_) => return Err(stale()),
+                    // A bare node handle, as daemons before handles named
+                    // their origin gave.
+                    None => bound::parse_handle(handle).ok_or_else(stale)?,
+                };
+                (subtree(&whole, &node, offset).ok_or_else(stale)?, offset)
+            }
         };
-        to_value(bound::tree(
+        let mk = tree_handles(&session.id, version);
+        to_value(bound::tree_with(
             version,
             start,
             offset,
             params.depth,
             params.max_bytes,
+            &mk,
         ))
     }
 
     async fn timeline_query(&self, params: TimelineQueryParams) -> EngineResult<Value> {
         let all = self.engine.events(&params).await?;
-        to_value(bound::events(all, params.max_bytes))
+        Ok(events_reply(
+            all,
+            &params,
+            params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+            false,
+        ))
+    }
+
+    /// Cuts the lists at `lists` (JSON pointers into `reply`) so the whole
+    /// reply fits `budget`, keeps the rest in the stash, and lists a handle
+    /// for each after `handles`.
+    fn cut_lists(&self, reply: &mut Value, lists: &[&str], mut handles: Vec<String>, budget: u64) {
+        let mut taken: Vec<(&str, Vec<Value>)> = Vec::new();
+        for &at in lists {
+            if let Some(Value::Array(items)) = reply.pointer_mut(at) {
+                taken.push((at, std::mem::take(items)));
+            }
+        }
+        let mut frame = reply.clone();
+        frame["bytes"] = Value::from(u64::MAX);
+        frame["handles"] = json!(handles);
+        let slices: Vec<&[Value]> = taken.iter().map(|(_, l)| l.as_slice()).collect();
+        let kept = bound::plan(
+            bound::len(&frame),
+            &slices,
+            self.stash.longest_handle() as u64,
+            budget,
+        );
+        for ((at, mut items), k) in taken.into_iter().zip(kept) {
+            let rest = items.split_off(k);
+            if let Some(list) = reply.pointer_mut(at) {
+                *list = Value::Array(items);
+            }
+            if !rest.is_empty() {
+                handles.push(self.stash.keep(rest));
+            }
+        }
+        reply["handles"] = json!(handles);
+        bound::sized(reply);
+    }
+
+    /// A reply whose lists are cut to fit `budget`.
+    fn bounded(
+        &self,
+        result: impl Serialize,
+        lists: &[&str],
+        budget: Option<u64>,
+    ) -> EngineResult<Value> {
+        let mut reply = to_value(result)?;
+        self.cut_lists(
+            &mut reply,
+            lists,
+            Vec::new(),
+            budget.unwrap_or(DEFAULT_MAX_BYTES),
+        );
+        Ok(reply)
+    }
+
+    /// An `act.perform` reply within budget: subtrees the diff added are
+    /// cut, shallowest form last, with handles into the tree at the diff's
+    /// new version; if even that is too long, the ops are cut too.
+    fn act_reply(
+        &self,
+        session: &Session,
+        result: ActPerformResult,
+        budget: Option<u64>,
+    ) -> EngineResult<Value> {
+        let budget = budget.unwrap_or(DEFAULT_MAX_BYTES);
+        let whole = |result: &ActPerformResult, handles: Option<Vec<String>>| {
+            let mut reply = to_value(ActPerformResult {
+                bytes: Some(0),
+                handles,
+                ..result.clone()
+            })?;
+            bound::sized(&mut reply);
+            EngineResult::Ok(reply)
+        };
+        let reply = whole(&result, None)?;
+        if reply["bytes"].as_u64().unwrap_or(0) <= budget {
+            return Ok(reply);
+        }
+        let mk = tree_handles(&session.id, result.diff.to_version);
+        let deepest = result
+            .diff
+            .ops
+            .iter()
+            .filter_map(op_node)
+            .map(bound::height)
+            .max()
+            .unwrap_or(0);
+        let mut depth = deepest;
+        loop {
+            let mut cut = result.clone();
+            let mut handles = Vec::new();
+            for op in cut.diff.ops.iter_mut() {
+                if let TreeOp::Add { node, .. } | TreeOp::Root { node } = op {
+                    *node = bound::cut(node, depth, &mut handles, &mk);
+                }
+            }
+            let mut reply = whole(&cut, Some(handles.clone()))?;
+            if reply["bytes"].as_u64().unwrap_or(0) <= budget {
+                return Ok(reply);
+            }
+            if depth == 0 {
+                self.cut_lists(&mut reply, &["/diff/ops"], handles, budget);
+                return Ok(reply);
+            }
+            depth -= 1;
+        }
+    }
+
+    /// `handle.read`: the part a handle names, cut to fit like any reply.
+    async fn handle_read(&self, params: HandleReadParams) -> EngineResult<Value> {
+        let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        let gone = || {
+            Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "handle {:?} names nothing: it is not one of this daemon's, or what it named has gone",
+                    params.handle
+                ),
+            )
+        };
+        match Handle::parse(&params.handle).ok_or_else(gone)? {
+            Handle::Tree {
+                session,
+                version,
+                node,
+                offset,
+            } => {
+                let entry = self.entry(&session).map_err(|_| gone())?;
+                let _turn = entry.turn.lock().await;
+                if entry.ended.load(Ordering::SeqCst) {
+                    return Err(gone());
+                }
+                let (now, whole) = self.engine.tree(&entry.session).await?;
+                if now != version {
+                    return Err(gone());
+                }
+                let start = subtree(&whole, &node, offset).ok_or_else(gone)?;
+                let mk = tree_handles(&session, version);
+                // Cut as tree.get would, then shrink its budget by however
+                // much this reply's frame differs from tree.get's.
+                let mut fit = budget;
+                loop {
+                    let t = bound::tree_with(version, start, offset, None, Some(fit), &mk);
+                    let mut reply = json!({"value": t.root, "bytes": 0, "handles": t.handles});
+                    bound::sized(&mut reply);
+                    let n = reply["bytes"].as_u64().unwrap_or(0);
+                    if n <= budget || fit <= 1 {
+                        return Ok(reply);
+                    }
+                    fit = fit.saturating_sub(n - budget).max(1);
+                }
+            }
+            Handle::Events {
+                run,
+                from,
+                to,
+                streams,
+            } => {
+                let query = TimelineQueryParams {
+                    run,
+                    streams,
+                    from_seq: Some(from),
+                    to_seq: to,
+                    max_bytes: None,
+                };
+                let all = self.engine.events(&query).await.map_err(|e| {
+                    if e.data.kind == ErrorKind::NotFound {
+                        gone()
+                    } else {
+                        e
+                    }
+                })?;
+                Ok(events_reply(all, &query, budget, true))
+            }
+            Handle::Stash { daemon, n } => {
+                let items = self.stash.get(&daemon, n).ok_or_else(gone)?;
+                let mut reply = json!({"value": items.as_ref(), "bytes": 0, "handles": []});
+                self.cut_lists(&mut reply, &["/value"], Vec::new(), budget);
+                Ok(reply)
+            }
+        }
     }
 
     /// Calls that name a session wait their turn on it.
@@ -186,7 +392,12 @@ impl Daemon {
         let engine = &self.engine;
         match method {
             Method::AppOpen => to_value(engine.app_open(session, decode(params)?).await?),
-            Method::ActPerform => to_value(engine.act(session, decode(params)?).await?),
+            Method::ActPerform => {
+                let params: ActPerformParams = decode(params)?;
+                let budget = params.max_bytes;
+                let result = engine.act(session, params).await?;
+                self.act_reply(session, result, budget)
+            }
             Method::TreeGet => self.tree_get(session, decode(params)?).await,
             Method::AssertState => to_value(engine.assert_state(session, decode(params)?).await?),
             Method::AssertHistory => {
@@ -227,22 +438,50 @@ impl Dispatch for Daemon {
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;
-                to_value(self.engine.diverge(&params).await?)
+                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+                let mut reply = to_value(self.engine.diverge(&params).await?)?;
+                bound::sized(&mut reply);
+                let n = reply["bytes"].as_u64().unwrap_or(0);
+                if n > budget {
+                    return Err(Error::new(
+                        ErrorKind::ToolError,
+                        format!("the engine's timeline.diverge reply is {n} bytes, over max_bytes {budget}"),
+                    ));
+                }
+                Ok(reply)
             }
             Method::BuildRun => {
+                let params: plumb_protocol::protocol::BuildRunParams = decode(params)?;
+                let budget = params.max_bytes;
                 let run = self.next_id("r");
-                let items = self.engine.build(&run, decode(params)?).await?;
-                to_value(run_result(run, items))
+                let items = self.engine.build(&run, params).await?;
+                self.bounded(run_result(run, items), &["/items"], budget)
             }
             Method::TestRun => {
+                let params: plumb_protocol::protocol::TestRunParams = decode(params)?;
+                let budget = params.max_bytes;
                 let run = self.next_id("r");
-                let items = self.engine.test(&run, decode(params)?).await?;
-                to_value(run_result(run, items))
+                let items = self.engine.test(&run, params).await?;
+                self.bounded(run_result(run, items), &["/items"], budget)
             }
-            Method::ContractCheck => to_value(self.engine.contract_check(decode(params)?).await?),
-            Method::HandleRead => to_value(self.engine.handle_read(decode(params)?).await?),
+            Method::ContractCheck => {
+                let params: plumb_protocol::protocol::ContractCheckParams = decode(params)?;
+                let budget = params.max_bytes;
+                let result = self.engine.contract_check(params).await?;
+                self.bounded(result, &["/findings"], budget)
+            }
+            Method::HandleRead => self.handle_read(decode(params)?).await,
             Method::SessionFork => to_value(self.engine.session_fork(decode(params)?).await?),
-            Method::GraphGaps => to_value(self.engine.graph_gaps(decode(params)?).await?),
+            Method::GraphGaps => {
+                let params: plumb_protocol::protocol::GraphGapsParams = decode(params)?;
+                let budget = params.max_bytes;
+                let result = self.engine.graph_gaps(params).await?;
+                self.bounded(
+                    result,
+                    &["/run", "/unexercised", "/unverified", "/blocked"],
+                    budget,
+                )
+            }
         }
     }
 }
@@ -267,6 +506,78 @@ fn run_result(run: String, items: Vec<RunItem>) -> RunResult {
         bytes: None,
         handles: None,
     }
+}
+
+/// The node `id` in `whole`, if its children reach `offset`.
+fn subtree<'a>(whole: &'a Node, id: &str, offset: usize) -> Option<&'a Node> {
+    bound::find(whole, id).filter(|node| offset < node.children.len().max(1))
+}
+
+/// Makes handles into `session`'s tree at `version`.
+fn tree_handles(session: &str, version: u64) -> impl Fn(&str, usize) -> String + '_ {
+    move |node, offset| {
+        Handle::Tree {
+            session: session.to_string(),
+            version,
+            node: node.to_string(),
+            offset,
+        }
+        .render()
+    }
+}
+
+fn op_node(op: &TreeOp) -> Option<&Node> {
+    match op {
+        TreeOp::Add { node, .. } | TreeOp::Root { node } => Some(node),
+        _ => None,
+    }
+}
+
+/// Events within `budget`, with a handle for the rest that keeps the
+/// query's streams and range. `timeline.query` (`read` false) also gives
+/// `next_seq` and lists handles only when it cut; `handle.read` (`read`
+/// true) holds them in `value`.
+fn events_reply(all: Vec<Event>, query: &TimelineQueryParams, budget: u64, read: bool) -> Value {
+    let field = if read { "value" } else { "events" };
+    let items: Vec<Value> = all
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+        .collect();
+    let rest_from = |from: u64| {
+        Handle::Events {
+            run: query.run.clone(),
+            from,
+            to: query.to_seq,
+            streams: query.streams.clone(),
+        }
+        .render()
+    };
+    let mut frame = json!({field: [], "bytes": u64::MAX, "handles": []});
+    if !read {
+        frame["next_seq"] = Value::from(u64::MAX);
+    }
+    let kept = bound::plan(
+        bound::len(&frame),
+        &[&items],
+        rest_from(u64::MAX).len() as u64,
+        budget,
+    )[0];
+    let next = all.get(kept).map(|e| e.seq);
+    let mut items = items;
+    items.truncate(kept);
+    let mut reply = json!({field: items, "bytes": 0});
+    match next {
+        Some(seq) => {
+            reply["handles"] = json!([rest_from(seq)]);
+            if !read {
+                reply["next_seq"] = Value::from(seq);
+            }
+        }
+        None if read => reply["handles"] = json!([]),
+        None => {}
+    }
+    bound::sized(&mut reply);
+    reply
 }
 
 fn unknown_session(id: &str) -> Error {

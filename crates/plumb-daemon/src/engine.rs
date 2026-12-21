@@ -1,8 +1,8 @@
 //! What the daemon delegates to: the browser, semantic model, actions,
 //! timeline and build driver, behind one trait.
 //!
-//! The daemon itself owns sessions, run ids, params decoding, byte budgets
-//! and error shaping. An [`Engine`] only does the work. Every method has a
+//! The daemon itself owns sessions, run ids, params decoding, byte budgets,
+//! handles and `handle.read`, and error shaping. An [`Engine`] only does the work. Every method has a
 //! default that answers `not_implemented`, so an engine can be wired up one
 //! method at a time and [`Unwired`] is a valid engine on its own.
 
@@ -13,9 +13,9 @@ use plumb_protocol::{
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
         ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
         ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
-        HandleReadParams, HandleReadResult, Node, RunItem, SessionForkParams, SessionForkResult,
-        SessionPromoteParams, SessionPromoteResult, SessionSnapshot, SnapshotInfo,
-        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        Node, RunItem, SessionForkParams, SessionForkResult, SessionPromoteParams,
+        SessionPromoteResult, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -140,11 +140,6 @@ pub trait Engine: Send + Sync + 'static {
     /// Checks a service's contracts with the services around it.
     async fn contract_check(&self, _: ContractCheckParams) -> EngineResult<ContractCheckResult> {
         ni("contract.check")
-    }
-
-    /// A part a bounded reply cut, by its handle.
-    async fn handle_read(&self, _: HandleReadParams) -> EngineResult<HandleReadResult> {
-        ni("handle.read")
     }
 
     /// A new session branched from a point in a run.
