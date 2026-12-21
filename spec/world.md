@@ -83,22 +83,29 @@ responses at the same points:
    releases them one at a time, in the order the browser sent their
    requests. It releases the next one only once the browser has finished
    delivering the one before: its response completed, or its request
-   failed or was cancelled. Concurrent fetches therefore resolve in the
-   order the page started them.
+   failed or was cancelled. A redirect the browser follows is finished
+   when its next hop arrives, and that hop keeps the request's place in
+   line. Concurrent fetches therefore resolve in the order the page
+   started them. A browser does not always report a response finished
+   (Firefox says nothing for a request the page aborted while it waited),
+   so the next one goes anyway after one second.
 2. **Not during an action's input.** While the daemon dispatches an
    action's input (`input.performActions` for a click, a key or a scroll),
-   no held response is released. Release resumes once the dispatch
-   returns, so a response can never land between an input's events, and
-   the page handles the input before any response that was waiting.
-   Navigation (`app.open`) and `clock.advance` do not hold: the requests
-   they cause are what the page is waiting for.
+   no held response is released, and the dispatch starts only once the
+   response released last has been delivered (or that second has passed).
+   Release resumes once the dispatch returns, so a response never lands
+   between an input's events, and the page handles the input before any
+   response that was waiting. Navigation (`app.open`) and
+   `clock.advance` do not hold: the requests they cause are what the page
+   is waiting for.
 
-Responses from the real network (pass-through, and every request in
-record mode) are not held: their timing is already declared
-nondeterminism. A held response whose turn never comes, because the one
-before it is still open when the test ends (a stream, a long poll), is not
-an error: it is released when the session ends, like any other request
-the gate still holds.
+A document's own response (a navigation's) is never held: the new page
+replaces the one the waiting responses were for. Responses from the real
+network (pass-through, and every request in record mode) are not held:
+their timing is already declared nondeterminism. Nor is the empty `404`
+for a browser's own favicon request. A response still held when the test
+ends is released then, all at once, like any other request the gate
+still holds.
 
 ### Tapes
 
