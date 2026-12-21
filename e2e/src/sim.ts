@@ -57,6 +57,8 @@ export class SimDaemon implements Caller {
   #state: State = initial();
   #version = 1;
   #session = 0;
+  /** Sessions that have ended. */
+  #ended = new Set<string>();
   readonly #actions: Locator[] = [];
 
   constructor(timelines: string = TIMELINES) {
@@ -108,6 +110,11 @@ export class SimDaemon implements Caller {
   }
 
   #dispatch(method: Method, params: unknown): unknown {
+    // Like the daemon, a session that has ended is unknown.
+    const session = (params as { session?: unknown } | undefined)?.session;
+    if (typeof session === "string" && this.#ended.has(session)) {
+      fail("not_found", `no session ${JSON.stringify(session)}`);
+    }
     switch (method) {
       case "session.new":
         this.#session++;
@@ -115,6 +122,7 @@ export class SimDaemon implements Caller {
         this.#actions.length = 0;
         return { session: `sim-session-${this.#session}`, run: `sim-run-${this.#session}` };
       case "session.end":
+        this.#ended.add(session as string);
         return {};
       case "app.open":
         return this.#open((params as Methods["app.open"]["params"]).url);

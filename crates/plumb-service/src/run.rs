@@ -1,0 +1,296 @@
+//! Starting a service and waiting until it is ready, then stopping it. A
+//! service is ready when its `ready` path answers `GET` with 2xx or,
+//! without one, when its port accepts connections (`spec/services.md`).
+//! Its output is kept, so a service that fails to start says why.
+//!
+//! A service starts in a process group of its own (on Unix), so stopping
+//! it stops what it started too, as a server under `npm start` is: first
+//! with SIGTERM, then, after a grace period, SIGKILL.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use plumb_protocol::tool::{ToolError, ToolResult};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout, timeout_at, Instant};
+
+use crate::plan::Planned;
+
+/// How long a service has to become ready.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a service has to exit after SIGTERM before it is killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How many of its last output lines a service keeps.
+const KEEP_LINES: usize = 100;
+/// The longest output line kept; longer lines are cut.
+const LINE_BYTES: usize = 4096;
+/// How often readiness is checked while a service starts.
+const READY_EVERY: Duration = Duration::from_millis(25);
+/// How long the output readers have to catch up once the service exits.
+const DRAIN: Duration = Duration::from_millis(500);
+
+type Output = Arc<Mutex<VecDeque<String>>>;
+
+/// A started service.
+#[derive(Debug)]
+pub struct Running {
+    pub name: String,
+    pub port: u16,
+    child: Child,
+    /// Its process group, on Unix: the leader's pid.
+    group: Option<u32>,
+    output: Output,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    /// The process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// The last lines it wrote so far, stdout and stderr together.
+    pub fn output(&self) -> Vec<String> {
+        lines(&self.output)
+    }
+
+    /// Stops the service and everything it started, and waits until they
+    /// have gone.
+    pub async fn stop(mut self) -> ToolResult<()> {
+        self.halt().await
+    }
+
+    /// Stops the service, and returns all it wrote.
+    pub async fn stop_and_output(mut self) -> Vec<String> {
+        let _ = self.halt().await;
+        self.drain().await;
+        self.output()
+    }
+
+    async fn halt(&mut self) -> ToolResult<()> {
+        // The group's id is the leader's pid, whether or not it still runs.
+        let group = self.group;
+        if let Some(group) = group {
+            if signal_group(group, "TERM").await {
+                let deadline = Instant::now() + STOP_GRACE;
+                while self.alive(group).await && Instant::now() < deadline {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                signal_group(group, "KILL").await;
+                while self.alive(group).await && Instant::now() < deadline + STOP_GRACE {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        if self.child.try_wait().ok().flatten().is_some() {
+            return Ok(());
+        }
+        self.child
+            .kill()
+            .await
+            .map_err(|e| ToolError::Internal(format!("cannot stop service {}: {e}", self.name)))
+    }
+
+    /// Whether the group has a process left. Reaps the leader first: an
+    /// exited leader that is not waited for stays in the group as a zombie.
+    async fn alive(&mut self, group: u32) -> bool {
+        let _ = self.child.try_wait();
+        signal_group(group, "0").await
+    }
+
+    /// Lets the output readers finish what the service wrote.
+    async fn drain(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = timeout(DRAIN, reader).await;
+        }
+    }
+}
+
+/// Sends a signal to a process group, on Unix, with the system's `kill`
+/// (the workspace allows no `unsafe`). `0` sends none and only asks whether
+/// the group has a process left. Whether it reached one.
+async fn signal_group(group: u32, signal: &str) -> bool {
+    Command::new("kill")
+        .args([&format!("-{signal}"), "--", &format!("-{group}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+fn lines(output: &Output) -> Vec<String> {
+    output
+        .lock()
+        .expect("output lock")
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// Starts `planned` with `vars` added to Plumb's own environment, less
+/// `PORT`, `DATABASE_URL` and every `PLUMB_` variable Plumb itself has, and
+/// waits up to `limit` for it to be ready. A port already taken, a service
+/// that exits first or one not ready in time (which is stopped) is a tool
+/// error that quotes its output.
+pub async fn start(
+    planned: &Planned,
+    vars: &BTreeMap<String, String>,
+    limit: Duration,
+) -> ToolResult<Running> {
+    let service = &planned.service;
+    let (program, args) = service.start.split_first().ok_or_else(|| {
+        ToolError::Internal(format!("service {} has no start command", planned.name))
+    })?;
+    if accepts(service.port, Duration::from_millis(500))
+        .await
+        .is_some()
+    {
+        return Err(ToolError::Internal(format!(
+            "service {}: port {} is already taken by another process",
+            planned.name, service.port
+        )));
+    }
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(&planned.dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name == "PORT" || name == "DATABASE_URL" || name.starts_with("PLUMB_") {
+            command.env_remove(name.as_ref());
+        }
+    }
+    command.envs(vars);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|e| {
+        ToolError::Internal(format!(
+            "cannot start service {} ({program} in {}): {e}",
+            planned.name,
+            planned.dir.display()
+        ))
+    })?;
+    let output: Output = Arc::new(Mutex::new(VecDeque::new()));
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        readers.push(keep(out, output.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(keep(err, output.clone()));
+    }
+    let group = if cfg!(unix) { child.id() } else { None };
+    let mut running = Running {
+        name: planned.name.clone(),
+        port: service.port,
+        child,
+        group,
+        output,
+        readers,
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = running.child.try_wait().ok().flatten() {
+            running.drain().await;
+            return Err(failed(
+                &running,
+                &format!("exited ({status}) before it was ready"),
+            ));
+        }
+        let ready = timeout_at(deadline, is_ready(service.port, service.ready.as_deref())).await;
+        if ready == Ok(true) {
+            return Ok(running);
+        }
+        if Instant::now() >= deadline {
+            let _ = running.halt().await;
+            running.drain().await;
+            return Err(failed(
+                &running,
+                &format!("was not ready within {} s", limit.as_secs_f32()),
+            ));
+        }
+        sleep(READY_EVERY).await;
+    }
+}
+
+fn failed(running: &Running, what: &str) -> ToolError {
+    let lines = running.output();
+    let tail = if lines.is_empty() {
+        "(no output)".to_string()
+    } else {
+        lines.join("\n")
+    };
+    ToolError::Internal(format!(
+        "service {} {what}; its output:\n{tail}",
+        running.name
+    ))
+}
+
+/// Reads a stream to its end, keeping its last lines, whatever bytes they
+/// hold: a reader that stopped would leave the service writing to a closed
+/// pipe.
+fn keep(stream: impl AsyncRead + Unpin + Send + 'static, output: Output) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                line.pop();
+            }
+            line.truncate(LINE_BYTES);
+            let text = String::from_utf8_lossy(&line).into_owned();
+            let mut kept = output.lock().expect("output lock");
+            if kept.len() == KEEP_LINES {
+                kept.pop_front();
+            }
+            kept.push_back(text);
+        }
+    })
+}
+
+/// A connection to `port` on the loopback, IPv4 or IPv6, if it accepts one
+/// within `limit`.
+async fn accepts(port: u16, limit: Duration) -> Option<TcpStream> {
+    for host in ["127.0.0.1", "::1"] {
+        if let Ok(Ok(stream)) = timeout(limit, TcpStream::connect((host, port))).await {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+/// Whether the service on `port` is ready: its `ready` path answers 2xx,
+/// or, without one, its port accepts a connection.
+async fn is_ready(port: u16, ready: Option<&str>) -> bool {
+    let Some(mut stream) = accepts(port, Duration::from_secs(1)).await else {
+        return false;
+    };
+    let Some(path) = ready else { return true };
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    match timeout(Duration::from_secs(5), stream.read_exact(&mut head)).await {
+        Ok(Ok(_)) => {
+            let status = String::from_utf8_lossy(&head);
+            status.starts_with("HTTP/1.") && status.as_bytes().get(9) == Some(&b'2')
+        }
+        _ => false,
+    }
+}
