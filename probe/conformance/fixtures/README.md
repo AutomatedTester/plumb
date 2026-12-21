@@ -18,6 +18,11 @@ same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
 | `POST /call` | the same, with `U` as the request's body, read in full before the call |
 | `/declare?id=X` | declares work `X` through the probe's API, 200 |
 | `/end?id=X` | ends the work declared as `X`, 200 |
+| `/query` | with the database at `DATABASE_URL`, runs `SELECT id, name FROM items WHERE id > $1` with 1, then `UPDATE items SET name = name WHERE id <= $1` with 2, both written over several lines, through the runtime's usual Postgres driver's pool (`pg` in Node.js, `asyncpg` on aiohttp), and answers JSON `{"selected": <rows>, "updated": <rows>}` |
+
+The `http.server` fixture has no Postgres driver (it uses the standard
+library only), so it does not answer `/query` and the suite skips the
+query checks for it.
 
 A fixture uses the probe's API only where the probe is loaded, and runs
 unchanged without it.

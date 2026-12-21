@@ -2,8 +2,8 @@
 every fixture (see fixtures/README.md), served by ``aiohttp.web``, with
 calls made by ``aiohttp.ClientSession`` and, for ``via=http``, by
 ``http.client`` on a worker thread (``asyncio.to_thread``, which keeps the
-request's context). It knows nothing of Plumb beyond the optional
-``plumb_probe`` module.
+request's context), and queries made by ``asyncpg``. It knows nothing of
+Plumb beyond the optional ``plumb_probe`` module.
 """
 
 import asyncio
@@ -14,6 +14,7 @@ import random
 import time
 from urllib.parse import urlsplit
 
+import asyncpg
 from aiohttp import ClientSession, web
 
 try:
@@ -25,6 +26,7 @@ except ImportError:
 
 
 declared = {}
+pool = None
 
 
 def low_level_get(target):
@@ -87,6 +89,25 @@ async def end_work(request):
     return web.Response(text="ended")
 
 
+async def query(request):
+    global pool
+    if pool is None:
+        pool = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+    selected = await pool.fetch(
+        """SELECT id, name
+             FROM items
+            WHERE id > $1""",
+        1,
+    )
+    status = await pool.execute(
+        """UPDATE items
+              SET name = name
+            WHERE id <= $1""",
+        2,
+    )
+    return web.json_response({"selected": len(selected), "updated": int(status.split()[-1])})
+
+
 async def main():
     app = web.Application()
     app.router.add_get("/hello", hello)
@@ -98,6 +119,7 @@ async def main():
     app.router.add_post("/call", post_call)
     app.router.add_get("/declare", declare_work)
     app.router.add_get("/end", end_work)
+    app.router.add_get("/query", query)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", int(os.environ.get("PORT", "0")))
