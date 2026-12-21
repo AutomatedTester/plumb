@@ -2,21 +2,7 @@
 // history.once(el). Each method is exactly one protocol call. The client
 // resolves nothing, waits for nothing and retries nothing: the daemon does
 // all of that, so every language behaves the same.
-import type {
-  AppLifecycleParams,
-  AssertResult,
-  EventMatcher,
-  HttpSendParams,
-  Locator,
-  Method,
-  Methods,
-  Outcome,
-  Platform,
-  SessionClient,
-  SessionSnapshot,
-  SnapshotInfo,
-  Stream,
-} from "./protocol.ts";
+import type { AppLifecycleParams, AssertResult, EventMatcher, HttpSendParams, Locator, Method, Methods, Outcome, Platform, SessionClient, Stream } from "./protocol.ts";
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
@@ -189,43 +175,22 @@ export class Session {
   readonly platform: Platform;
   /** What drives the app: none for a browserless session. */
   readonly client: SessionClient;
-  /** The snapshot the session's test starts from, when its world names
-   * one. Not restored means this session only builds it: see saveSnapshot. */
-  readonly snapshot: SessionSnapshot | undefined;
   readonly app: Scope;
   readonly history: History;
 
-  private constructor(
-    caller: Caller,
-    id: string,
-    run: string | undefined,
-    platform: Platform,
-    client: SessionClient,
-    snapshot: SessionSnapshot | undefined,
-  ) {
+  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform, client: SessionClient) {
     this.caller = caller;
     this.id = id;
     this.run = run;
     this.platform = platform;
     this.client = client;
-    this.snapshot = snapshot;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, platform, client, snapshot } = await caller.call("session.new", options);
-    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser", snapshot);
-  }
-
-  /** Saves the browser's state as the snapshot this session's test starts
-   * from, under the key session.new gave. */
-  saveSnapshot(): Promise<SnapshotInfo> {
-    if (this.snapshot === undefined) {
-      return Promise.reject(new Error("this session's test names no snapshot to save"));
-    }
-    const { name, setup, inputs } = this.snapshot;
-    return this.caller.call("snapshot.save", { session: this.id, name, setup, inputs });
+    const { session, run, platform, client } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser");
   }
 
   open(url: string): Promise<Methods["app.open"]["result"]> {
