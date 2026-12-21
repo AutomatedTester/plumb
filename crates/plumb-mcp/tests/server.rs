@@ -34,7 +34,11 @@ impl Backend for Fake {
                     json!({"outcome": "pass", "run": "r2", "items": [], "bytes": 40, "handles": ["h:items.r2.1"]}),
                 )
             }
+            Method::HandleRead if params["handle"] == "h:gone" => {
+                Err(Error::new(ErrorKind::NotFound, "no handle h:gone"))
+            }
             Method::HandleRead => Ok(json!({"value": [], "bytes": 2, "handles": []})),
+            Method::ClockNow => panic!("the backend failed"),
             Method::SessionFork => Err(Error::new(
                 ErrorKind::CapabilityDenied,
                 "session s1 was not granted fork",
@@ -72,7 +76,14 @@ impl Peer {
     }
 
     async fn reply(&mut self) -> Value {
-        let line = self.output.next_line().await.unwrap().expect("a reply");
+        // A bound on a hung server, so a missing reply fails the test
+        // rather than stalling the suite.
+        let line =
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.output.next_line())
+                .await
+                .expect("a reply within 10s")
+                .unwrap()
+                .expect("a reply");
         serde_json::from_str(&line).unwrap()
     }
 
@@ -322,4 +333,91 @@ async fn a_line_that_is_not_json_is_a_parse_error() {
     let reply = peer.reply().await;
     assert_eq!(reply["error"]["code"], -32700);
     assert_eq!(reply["id"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_older_protocol_version_gets_only_what_it_knows() {
+    let mut peer = Peer::start(Arc::default());
+    peer.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}}),
+    )
+    .await;
+    let listed = peer.request(2, "tools/list", json!({})).await;
+    let tool = &listed["result"]["tools"][0];
+    assert!(tool.get("outputSchema").is_none(), "{tool}");
+    assert!(tool.get("title").is_none(), "{tool}");
+
+    let reply = peer
+        .request(
+            3,
+            "tools/call",
+            json!({"name": "test_run", "arguments": {"selection": "all"}}),
+        )
+        .await;
+    let result = &reply["result"];
+    assert!(result.get("structuredContent").is_none(), "{result}");
+    let content = result["content"].as_array().unwrap();
+    assert!(content.iter().all(|c| c["type"] == "text"), "{result}");
+    let said: String = content
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        said.contains(&format!("{HANDLE_URI}h:items.r2.1")),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_handle_is_a_resource_not_found() {
+    let mut peer = Peer::start(Arc::default());
+    let uri = format!("{HANDLE_URI}h:gone");
+    let reply = peer.request(1, "resources/read", json!({"uri": uri})).await;
+    assert_eq!(reply["error"]["code"], -32002, "{reply}");
+    assert_eq!(reply["error"]["data"]["kind"], "not_found");
+}
+
+#[tokio::test]
+async fn a_backend_that_fails_still_answers_the_call() {
+    let mut peer = Peer::start(Arc::default());
+    let reply = peer
+        .request(
+            1,
+            "tools/call",
+            json!({"name": "clock_now", "arguments": {"session": "s1"}}),
+        )
+        .await;
+    assert_eq!(reply["error"]["code"], -32603, "{reply}");
+}
+
+#[tokio::test]
+async fn an_id_already_in_flight_is_refused_and_the_first_call_still_answers() {
+    let hold = Arc::new(Notify::new());
+    let backend = Arc::new(Fake {
+        hold: Some(hold.clone()),
+        ..Fake::default()
+    });
+    let mut peer = Peer::start(backend);
+    let long = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "test_run", "arguments": {"selection": "all"}}});
+    peer.send(long.clone()).await;
+    peer.send(long).await;
+    let refused = peer.reply().await;
+    assert_eq!(refused["id"], 1);
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    hold.notify_one();
+    let answered = peer.reply().await;
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+}
+
+#[tokio::test]
+async fn a_request_with_a_bad_method_is_answered_under_its_id() {
+    let mut peer = Peer::start(Arc::default());
+    peer.send(json!({"jsonrpc": "2.0", "id": 9, "method": 4}))
+        .await;
+    let reply = peer.reply().await;
+    assert_eq!(reply["id"], 9);
+    assert_eq!(reply["error"]["code"], -32600);
 }

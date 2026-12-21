@@ -67,10 +67,13 @@ fn every_method_has_one_tool_named_for_it() {
 }
 
 #[test]
-fn every_schema_is_an_object_with_no_combinator_at_the_top() {
+fn every_schema_is_an_object_and_no_input_has_a_combinator_at_the_top() {
     for method in Method::ALL {
         for schema in [input_schema(method), output_schema(method)] {
             assert_eq!(schema["type"], "object", "{}: {schema:#}", method.as_str());
+        }
+        let schema = input_schema(method);
+        {
             for word in COMBINATORS {
                 assert!(
                     schema.get(word).is_none(),
@@ -179,4 +182,15 @@ fn a_method_with_an_empty_result_outputs_an_empty_object() {
     let schema = output_schema(Method::SessionEnd);
     let v = compile(&schema);
     assert!(v.is_valid(&json!({})));
+}
+
+#[test]
+fn an_output_schema_keeps_its_conditions() {
+    // Only input schemas are flattened for hosts; outputs say exactly what
+    // the daemon returns.
+    let schema = output_schema(Method::TimelineDiverge);
+    assert!(
+        schema.get("if").is_some() || schema.get("allOf").is_some(),
+        "{schema:#}"
+    );
 }
