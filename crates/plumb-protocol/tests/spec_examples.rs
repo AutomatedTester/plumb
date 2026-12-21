@@ -123,9 +123,7 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ComponentMountResult" => {
             roundtrip_as::<plumb_protocol::protocol::ComponentMountResult>(value)
         }
-        "ComponentsConfig" => {
-            roundtrip_as::<plumb_protocol::components::ComponentsConfig>(value)
-        }
+        "ComponentsConfig" => roundtrip_as::<plumb_protocol::components::ComponentsConfig>(value),
         "AppLifecycleParams" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleParams>(value),
         "AppLifecycleResult" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleResult>(value),
         "LifecycleBody" => roundtrip_as::<plumb_protocol::timeline::LifecycleBody>(value),

@@ -14,6 +14,9 @@ pub enum Stream {
     Frame,
     /// What a service did, as its probe records it: [`ServiceBody`].
     Service,
+    /// Spans a service exported over OTLP: [`SpanBody`]. Shown, never
+    /// compared.
+    Span,
 }
 
 /// One thing that happened during a run. Large bodies are stored once in
@@ -359,6 +362,85 @@ pub struct LifecycleBody {
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleEvent {
     Lifecycle,
+}
+
+/// An OpenTelemetry span a service exported over OTLP, imported as detail.
+/// Divergence skips it and nothing settles on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanBody {
+    pub name: String,
+    pub kind: SpanKind,
+    /// Real-time bounds, as OTLP's fixed64 in decimal.
+    pub start_unix_nano: String,
+    pub end_unix_nano: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<SpanStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanKind {
+    Internal,
+    Server,
+    Client,
+    Producer,
+    Consumer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanStatus {
+    pub code: SpanStatusCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanStatusCode {
+    Unset,
+    Ok,
+    Error,
+}
+
+/// Plumb's record, on the action stream, of a request it sent in at a
+/// slice's edge (`http.send`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSentBody {
+    pub source: PlumbSource,
+    pub event: HttpSentEvent,
+    pub service: String,
+    pub method: String,
+    pub path: String,
+}
+
+/// The `event` of an [`HttpSentBody`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpSentEvent {
+    #[serde(rename = "http.sent")]
+    HttpSent,
+}
+
+/// Plumb's record, on the action stream, of a component it mounted
+/// (`component.mount`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentMountedBody {
+    pub source: PlumbSource,
+    pub event: ComponentMountedEvent,
+    pub component: String,
+    pub props: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The `event` of a [`ComponentMountedBody`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComponentMountedEvent {
+    #[serde(rename = "component.mounted")]
+    ComponentMounted,
 }
 
 /// The `source` of a record Plumb writes itself.

@@ -45,9 +45,9 @@
           "pattern": "^/"
         },
         "env": {
-          "description": "Extra environment variables. Plumb's own (PORT, DATABASE_URL, NODE_OPTIONS, PYTHONPATH and every PLUMB_ name; spec/services.md) cannot be set here.",
+          "description": "Extra environment variables. Plumb's own (PORT, DATABASE_URL, NODE_OPTIONS, PYTHONPATH, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_PROTOCOL and every PLUMB_ name; spec/services.md) cannot be set here.",
           "type": "object",
-          "propertyNames": { "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH"] }, { "pattern": "^PLUMB_" }] } },
+          "propertyNames": { "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL"] }, { "pattern": "^PLUMB_" }] } },
           "additionalProperties": { "type": "string" }
         },
         "database": { "description": "The database the service uses: a key of [databases]. Plumb passes its URL as DATABASE_URL.", "$ref": "#/$defs/Name" },

@@ -61,7 +61,9 @@
         "session.fork",
         "session.promote",
         "graph.gaps",
-        "app.lifecycle"
+        "app.lifecycle",
+        "http.send",
+        "component.mount"
       ]
     },
     "McpToolName": {
@@ -71,7 +73,7 @@
     },
     "BoundedMethods": {
       "description": "The methods whose replies can grow. Each takes max_bytes (262144 when absent) and its reply reports bytes and lists handles for the parts it cut, which handle.read returns. See spec/agents.md.",
-      "const": ["act.perform", "tree.get", "timeline.query", "timeline.diverge", "contract.check", "build.run", "test.run", "handle.read", "graph.gaps"]
+      "const": ["act.perform", "http.send", "tree.get", "timeline.query", "timeline.diverge", "contract.check", "build.run", "test.run", "handle.read", "graph.gaps"]
     },
     "Error": {
       "description": "Every error is actionable: it says what kind of failure it is, lists candidates where a choice was ambiguous, and lists the valid next calls.",
@@ -539,9 +541,14 @@
           "items": { "$ref": "#/$defs/Capability" },
           "uniqueItems": true
         },
-        "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" }
+        "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" },
+        "client": { "$ref": "#/$defs/Client" }
       },
       "additionalProperties": false
+    },
+    "Client": {
+      "description": "What drives the app. browser (the default): a browser, as every session before had. none: a browserless session, for API tests and unit tests that run in a world: no browser starts, the test's slice runs, and http.send sends requests in at its edge. A browserless session has no tree: app.open, act.perform, tree.get, assert.state, app.lifecycle and component.mount fail with invalid_params. See spec/services.md.",
+      "enum": ["browser", "none"]
     },
     "Capability": {
       "description": "What a session may do beyond driving its app in its world. pass_through: requests may reach the real network through declared pass-through hosts. record: tapes may be recorded. real_clock: the session may run on a real clock. promote: session.promote may write test code. fork: session.fork may branch new sessions from its runs.",
@@ -554,6 +561,7 @@
         "session": { "type": "string" },
         "run": { "type": "string" },
         "platform": { "$ref": "#/$defs/Platform" },
+        "client": { "description": "What drives the app; absent means browser.", "$ref": "#/$defs/Client" },
         "capabilities": { "description": "The capabilities granted. A daemon that does not enforce capabilities yet leaves this out, and the session can do everything.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
         "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
       },
@@ -599,6 +607,61 @@
           "else": { "not": { "required": ["payload"] } }
         }
       ],
+      "additionalProperties": false
+    },
+    "HttpSendParams": {
+      "description": "Sends one HTTP request in at the edge of the session's slice, to service, through the world: it is held, taped, faulted and traced like any request between services, with the next action id as its cause. body is sent as JSON (content-type application/json unless headers say otherwise) and text as it is; at most one of them. The call answers once the whole slice has settled after the response, as act.perform does after an input, so jobs the request queued have run or are waiting on the clock. max_bytes bounds the reply. Works in a browser session too.",
+      "type": "object",
+      "required": ["session", "service", "method", "path"],
+      "properties": {
+        "session": { "type": "string" },
+        "service": { "$ref": "services.schema.json#/$defs/Name" },
+        "method": { "type": "string", "pattern": "^[A-Z]+$" },
+        "path": { "description": "The path and query, from /.", "type": "string", "pattern": "^/" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": {},
+        "text": { "type": "string" },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "not": { "required": ["body", "text"] },
+      "additionalProperties": false
+    },
+    "HttpSendResult": {
+      "description": "The response: status, headers, and its body as JSON (body) when the content type is JSON, otherwise as text (text); absent when empty. seq is the request's record on the action stream (timeline HttpSentBody). A body cut to fit max_bytes is left out and named in handles.",
+      "type": "object",
+      "required": ["status", "headers", "seq", "bytes", "handles"],
+      "properties": {
+        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": {},
+        "text": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "not": { "required": ["body", "text"] },
+      "additionalProperties": false
+    },
+    "ComponentMountParams": {
+      "description": "Mounts one component from the [components] table (components.schema.json) alone, with props, in its harness page, and answers once the page has settled. The first mount in a session opens the harness page; a later one unmounts what is there and mounts again, which is how plumb watch remounts a changed component. props must survive JSON. Needs a browser session. See spec/components.md.",
+      "type": "object",
+      "required": ["session", "component"],
+      "properties": {
+        "session": { "type": "string" },
+        "component": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+        "props": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "ComponentMountResult": {
+      "description": "The tree version once the mounted component settled, the harness page's URL, and the seq of the mount's record on the action stream (timeline ComponentMountedBody).",
+      "type": "object",
+      "required": ["version", "url", "seq"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "url": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 }
+      },
       "additionalProperties": false
     },
     "AppLifecycleResult": {
@@ -719,13 +782,20 @@
       "additionalProperties": false
     },
     "EventMatcher": {
+      "description": "Which events a history assertion counts: those on stream that match every field given. locator matches an action's element. method and url match a network request, method and path a service request; url and path take * as a wildcard. process matches the event's origin (timeline Process), such as service:pricing. kind and phase match a service event's ServiceBody, job a job's kind and database a query's database.",
       "type": "object",
       "required": ["stream"],
       "properties": {
         "stream": { "$ref": "timeline.schema.json#/$defs/Stream" },
         "locator": { "$ref": "#/$defs/Locator" },
         "method": { "type": "string" },
-        "url": { "type": "string" }
+        "url": { "type": "string" },
+        "process": { "$ref": "timeline.schema.json#/$defs/Process" },
+        "kind": { "enum": ["request", "query", "job"] },
+        "phase": { "enum": ["received", "answered", "queued", "started", "finished", "failed"] },
+        "path": { "type": "string", "pattern": "^/" },
+        "job": { "type": "string", "minLength": 1 },
+        "database": { "type": "string", "minLength": 1 }
       },
       "additionalProperties": false
     },

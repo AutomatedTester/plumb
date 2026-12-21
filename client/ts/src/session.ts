@@ -2,7 +2,7 @@
 // history.once(el). Each method is exactly one protocol call. The client
 // resolves nothing, waits for nothing and retries nothing: the daemon does
 // all of that, so every language behaves the same.
-import type { AppLifecycleParams, AssertResult, EventMatcher, Locator, Method, Methods, Outcome, Platform, Stream } from "./protocol.ts";
+import type { AppLifecycleParams, AssertResult, Client, HttpSendParams, EventMatcher, Locator, Method, Methods, Outcome, Platform, Stream } from "./protocol.ts";
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
@@ -173,25 +173,40 @@ export class Session {
   readonly run: string | undefined;
   /** Where the app runs; web when the daemon does not say. */
   readonly platform: Platform;
+  /** What drives the app: none for a browserless session. */
+  readonly client: Client;
   readonly app: Scope;
   readonly history: History;
 
-  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform) {
+  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform, client: Client) {
     this.caller = caller;
     this.id = id;
     this.run = run;
     this.platform = platform;
+    this.client = client;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, platform } = await caller.call("session.new", options);
-    return new Session(caller, session, run, platform ?? { name: "web" });
+    const { session, run, platform, client } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser");
   }
 
   open(url: string): Promise<Methods["app.open"]["result"]> {
     return this.caller.call("app.open", { session: this.id, url });
+  }
+
+  /** Sends one request in at the edge of the session's slice, through the
+   * world, and resolves once the whole slice has settled. See spec/services.md. */
+  send(service: string, request: DistributiveOmit<HttpSendParams, "session" | "service">): Promise<Methods["http.send"]["result"]> {
+    return this.caller.call("http.send", { session: this.id, service, ...request } as HttpSendParams);
+  }
+
+  /** Mounts one component from the [components] table alone, with props,
+   * and resolves once it has settled. See spec/components.md. */
+  mount(component: string, props?: Record<string, unknown>): Promise<Methods["component.mount"]["result"]> {
+    return this.caller.call("component.mount", props === undefined ? { session: this.id, component } : { session: this.id, component, props });
   }
 
   /** Sends the app a lifecycle event (backgrounding, a deep link, a push)
