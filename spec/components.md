@@ -42,11 +42,12 @@ export function unmount(root: HTMLElement): void | Promise<void>; // optional
 
 The build graph gains a node for each component, `component:<name>`,
 which builds its harness page and runs its `tests`. Plumb's
-build driver bundles the component's module and the harness into one
-browser ES module with the package's own dependencies: TypeScript and JSX
-are compiled as the package's `tsconfig.json` says, bare imports (`react`)
-resolve from the package's `node_modules`, and a CSS import becomes a
-stylesheet on the page, after the `css` files. The node's hash covers the
+build driver compiles the component's module, the harness and everything
+they import for the browser, as ES modules: TypeScript as the package's
+`tsconfig.json` says, with bare imports (`react`), JSX and CSS imports
+where the build supports them, and the `css` files loaded first. An import
+the build cannot serve fails the build, naming it, and the mount fails
+with `tool_error`. The node's hash covers the
 module, the harness, the css, the tests and everything they import, so an
 unchanged component skips its tests, as any unchanged node does, and a
 change reruns only the tests of the components it reaches.
