@@ -9,6 +9,7 @@ pub const PROTOCOL_SCHEMA: &str = include_str!("../../../spec/protocol.schema.js
 pub const TIMELINE_SCHEMA: &str = include_str!("../../../spec/timeline.schema.json");
 pub const WORLD_SCHEMA: &str = include_str!("../../../spec/world.schema.json");
 pub const SERVICES_SCHEMA: &str = include_str!("../../../spec/services.schema.json");
+pub const COMPONENTS_SCHEMA: &str = include_str!("../../../spec/components.schema.json");
 
 const BASE: &str = "https://plumb.dev/spec/";
 
@@ -19,6 +20,7 @@ pub enum Schema {
     Timeline,
     World,
     Services,
+    Components,
 }
 
 impl Schema {
@@ -28,6 +30,7 @@ impl Schema {
             Schema::Timeline => "timeline.schema.json",
             Schema::World => "world.schema.json",
             Schema::Services => "services.schema.json",
+            Schema::Components => "components.schema.json",
         }
     }
 
@@ -37,6 +40,7 @@ impl Schema {
             Schema::Timeline => TIMELINE_SCHEMA,
             Schema::World => WORLD_SCHEMA,
             Schema::Services => SERVICES_SCHEMA,
+            Schema::Components => COMPONENTS_SCHEMA,
         }
     }
 
@@ -46,6 +50,7 @@ impl Schema {
             "timeline" => Some(Schema::Timeline),
             "world" => Some(Schema::World),
             "services" => Some(Schema::Services),
+            "components" => Some(Schema::Components),
             _ => None,
         }
     }
@@ -63,6 +68,7 @@ impl jsonschema::Retrieve for Embedded {
             Some("timeline.schema.json") => Schema::Timeline,
             Some("world.schema.json") => Schema::World,
             Some("services.schema.json") => Schema::Services,
+            Some("components.schema.json") => Schema::Components,
             _ => return Err(format!("unknown schema {}", uri.as_str()).into()),
         };
         Ok(serde_json::from_str(schema.source())?)

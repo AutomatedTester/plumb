@@ -23,6 +23,7 @@ ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
 ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
 ajv.addSchema(read(join(spec, "world.schema.json")) as object);
 ajv.addSchema(read(join(spec, "services.schema.json")) as object);
+ajv.addSchema(read(join(spec, "components.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
   const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
@@ -30,7 +31,7 @@ function validate(schema: string, def: string, value: unknown): boolean {
   return fn(value) as boolean;
 }
 
-for (const schema of ["protocol", "timeline", "world", "services"]) {
+for (const schema of ["protocol", "timeline", "world", "services", "components"]) {
   for (const file of readdirSync(join(spec, "examples", schema)).filter((f) => f.endsWith(".json"))) {
     test(`${schema}/${file} is valid`, () => {
       const def = file.split(".")[0]!;
