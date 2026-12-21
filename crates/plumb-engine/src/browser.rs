@@ -1,5 +1,6 @@
-//! Browser sessions: one browser per session, driven over WebDriver BiDi
-//! by `plumb-browser` in a tab of its own user context, on the device the
+//! Browser sessions: one browser per running session, kept warm for the
+//! next session once it ends, driven over WebDriver BiDi by
+//! `plumb-browser` in a tab of its own user context, on the device the
 //! session's test's world declares, with the tree probe and the idle probe
 //! in every page, actions through `plumb-act`, and everything recorded in the
 //! session's run. Under a virtual clock (`[world]` in `plumb.toml`) the
@@ -183,6 +184,8 @@ struct Live {
     /// Held by each call on the session, so the engine's own work on it
     /// waits for the call in flight.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// How many sessions the tab's browser has served, this one included.
+    served: usize,
 }
 
 /// A live session, held for one call.
@@ -303,7 +306,49 @@ pub(crate) struct Browsers {
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
+    /// Browsers kept warm for the next session: each runs no session now,
+    /// and its last session's user context is gone. A session never shares
+    /// a browser with another one still running, so everything a browser
+    /// does is its one session's, popups and workers included.
+    idle: Mutex<Vec<Warm>>,
+    /// Whether an ended session's browser is kept warm at all: only for an
+    /// owner that shuts the engine down (see [`Browsers::shutdown`]), since
+    /// a browser still running when its process exits leaves its profile
+    /// behind.
+    keep_warm: bool,
     launches: Launches,
+}
+
+/// A browser kept warm, and how many sessions it has served.
+struct Warm {
+    browser: Arc<Browser>,
+    served: usize,
+}
+
+/// How many sessions one browser serves before it is closed for a fresh
+/// one: what each session leaves in it (subscriptions and preload scripts
+/// for user contexts long gone) stays small.
+const RETIRE_AFTER: usize = 50;
+
+/// How long a warm browser may take to open a tab before it is given up
+/// for a fresh one: a browser that hangs must not hold up the session.
+const REUSE_CEILING: Duration = Duration::from_secs(5);
+
+/// Whether the browser's connection has closed: it crashed, or was closed.
+async fn gone(browser: &Browser) -> bool {
+    // A timeout polls its future first: a closed connection is seen at
+    // once, and an open one costs no wait.
+    tokio::time::timeout(Duration::ZERO, browser.bidi().closed())
+        .await
+        .is_ok()
+}
+
+/// Closes `browser` cleanly if nothing else holds it; otherwise it is
+/// stopped when the last holder lets go.
+async fn close(browser: Arc<Browser>) {
+    if let Ok(browser) = Arc::try_unwrap(browser) {
+        let _ = browser.close().await;
+    }
 }
 
 /// How many browsers an engine has launched.
@@ -333,7 +378,41 @@ impl Browsers {
             root,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
+            idle: Mutex::new(Vec::new()),
+            keep_warm: false,
             launches: Launches::default(),
+        }
+    }
+
+    /// A tab in a user context of its own, in a warm browser when one is
+    /// idle and still answers, or else in a browser launched for it. Gives
+    /// the tab and how many sessions its browser has served, its own
+    /// included.
+    async fn tab(&self, options: &LaunchOptions) -> ToolResult<(Tab, usize)> {
+        loop {
+            let warm = self.idle.lock().expect("idle browsers lock").pop();
+            let Some(Warm { browser, served }) = warm else {
+                break;
+            };
+            if gone(&browser).await {
+                continue;
+            }
+            match tokio::time::timeout(REUSE_CEILING, browser.isolated()).await {
+                Ok(Ok(tab)) => return Ok((tab, served + 1)),
+                _ => close(browser).await,
+            }
+        }
+        let browser = Arc::new(Browser::launch(options).await?);
+        self.launches.add();
+        Ok((browser.isolated().await?, 1))
+    }
+
+    /// Closes the browsers kept warm. Sessions still running keep theirs
+    /// until they end.
+    pub(crate) async fn shutdown(&self) {
+        let idle = std::mem::take(&mut *self.idle.lock().expect("idle browsers lock"));
+        for warm in idle {
+            close(warm.browser).await;
         }
     }
 
@@ -350,6 +429,15 @@ impl Browsers {
     pub(crate) fn recording_tapes(self) -> Self {
         Browsers {
             tapes: plumb_world::gate::Mode::Record,
+            ..self
+        }
+    }
+
+    /// Keeps an ended session's browser warm for the next session. The
+    /// owner must call [`Browsers::shutdown`] before its process exits.
+    pub(crate) fn keeping_warm(self) -> Self {
+        Browsers {
+            keep_warm: true,
             ..self
         }
     }
@@ -398,9 +486,9 @@ impl Browsers {
         let session_clock = world::clock(world.as_ref())?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
-        let browser = Arc::new(Browser::launch(options).await?);
-        self.launches.add();
-        let tab = Arc::new(browser.isolated().await?);
+        let (tab, served) = self.tab(options).await?;
+        let tab = Arc::new(tab);
+        let browser = tab.browser().clone();
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await?;
         }
@@ -503,6 +591,7 @@ impl Browsers {
             mounted: tokio::sync::Mutex::new(None),
             open_world,
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            served,
         });
         self.live
             .lock()
@@ -547,16 +636,29 @@ impl Browsers {
         };
         let finished = live.writer.finish(outcome);
         // The tree source holds the tab too; once it is gone this is the
-        // last handle, so the tab's user context can be removed and the
-        // browser closed cleanly. Otherwise it is killed when the last
-        // handle drops.
-        if let Ok(Live { tab, tree, .. }) = Arc::try_unwrap(live) {
+        // last handle, so the tab's user context can be removed, with its
+        // cookies and storage, and the browser kept warm for the next
+        // session. Otherwise the user context is removed, and the browser
+        // stopped, when the last handle drops.
+        if let Ok(Live {
+            tab, tree, served, ..
+        }) = Arc::try_unwrap(live)
+        {
             drop(tree);
             if let Ok(tab) = Arc::try_unwrap(tab) {
                 let browser = tab.browser().clone();
-                let _ = tab.close().await;
-                if let Ok(browser) = Arc::try_unwrap(browser) {
-                    let _ = browser.close().await;
+                let closed = tab.close().await;
+                if self.keep_warm
+                    && closed.is_ok()
+                    && served < RETIRE_AFTER
+                    && !gone(&browser).await
+                {
+                    self.idle
+                        .lock()
+                        .expect("idle browsers lock")
+                        .push(Warm { browser, served });
+                } else {
+                    close(browser).await;
                 }
             }
         }

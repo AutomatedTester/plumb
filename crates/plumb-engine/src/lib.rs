@@ -173,6 +173,17 @@ impl Wired {
         })
     }
 
+    /// Keeps an ended session's browser warm, so the next session starts
+    /// without launching one: only one session runs in a browser at a
+    /// time. Call [`Engine::shutdown`] before the process exits, so the
+    /// warm browsers are closed cleanly.
+    pub fn keeping_browsers_warm(self) -> Wired {
+        Wired {
+            browsers: self.browsers.keeping_warm(),
+            ..self
+        }
+    }
+
     /// How many browsers this engine has launched.
     pub fn launches(&self) -> browser::Launches {
         self.browsers.launches()
@@ -401,6 +412,10 @@ impl Wired {
 
 #[async_trait]
 impl Engine for Wired {
+    async fn shutdown(&self) {
+        self.browsers.shutdown().await;
+    }
+
     /// Opens the session's browser. When the test's world names a
     /// snapshot, restores it if it has been saved; if not, the session only
     /// builds it, so its run is not recorded as a run of the test.

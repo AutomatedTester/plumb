@@ -59,11 +59,23 @@ struct Client {
 
 impl Client {
     fn new(options: Option<LaunchOptions>) -> Client {
+        Client::with(options, false)
+    }
+
+    /// A client whose engine keeps browsers warm between sessions.
+    fn warm(options: Option<LaunchOptions>) -> Client {
+        Client::with(options, true)
+    }
+
+    fn with(options: Option<LaunchOptions>, warm: bool) -> Client {
         let dir = tempfile::tempdir().unwrap();
         let timelines = dir.path().join("timelines");
-        let engine = Wired::new(Driver::new(dir.path()), &timelines)
+        let mut engine = Wired::new(Driver::new(dir.path()), &timelines)
             .unwrap()
             .with_browser(options);
+        if warm {
+            engine = engine.keeping_browsers_warm();
+        }
         Client {
             launches: engine.launches(),
             daemon: Daemon::new(engine),
@@ -461,7 +473,7 @@ fn a_dependency_hash_that_is_not_one_is_refused() {
 #[tokio::test]
 async fn an_ended_sessions_browser_is_kept_warm_for_the_next_one() {
     let Some(options) = browser() else { return };
-    let c = Client::new(Some(options));
+    let c = Client::warm(Some(options));
     let start = || async {
         let new = c.ok(Method::SessionNew, json!({})).await;
         let s = new["session"].as_str().unwrap().to_owned();
@@ -493,4 +505,17 @@ async fn an_ended_sessions_browser_is_kept_warm_for_the_next_one() {
     let fifth = start().await;
     end(fifth).await;
     assert_eq!(c.launches.count(), 3);
+    c.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn unless_asked_to_keep_browsers_warm_each_session_closes_its_own() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    for _ in 0..2 {
+        let new = c.ok(Method::SessionNew, json!({})).await;
+        c.ok(Method::SessionEnd, json!({"session": new["session"]}))
+            .await;
+    }
+    assert_eq!(c.launches.count(), 2);
 }
