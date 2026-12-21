@@ -516,7 +516,16 @@ impl Browsers {
         params: ActPerformParams,
     ) -> EngineResult<ActPerformResult> {
         let live = self.get(session)?;
-        let result = actor(&live).perform(&params).await;
+        let result = {
+            let gate = live.gate.lock().await;
+            let held = gate::HeldInput {
+                browser: live.tab.as_ref(),
+                gate: gate.as_ref().map(|g| g as &dyn gate::Holds),
+            };
+            Actor::new(&held, &live.tree, live.writer.as_ref())
+                .perform(&params)
+                .await
+        };
         live.note(&result, |r| r.outcome);
         let cause = live
             .writer

@@ -245,3 +245,113 @@ impl Annotator {
         }
     }
 }
+
+/// Holds the gate's responses while it is paused (spec/world.md,
+/// "Holding responses").
+#[async_trait::async_trait]
+pub(crate) trait Holds: Send + Sync {
+    async fn hold_responses(&self, hold: bool);
+}
+
+#[async_trait::async_trait]
+impl Holds for SessionGate {
+    async fn hold_responses(&self, _hold: bool) {}
+}
+
+/// A session's browser whose input is dispatched with the gate's
+/// responses held: none lands between an input's events.
+pub(crate) struct HeldInput<'a> {
+    pub(crate) browser: &'a dyn plumb_browser::BrowserSession,
+    pub(crate) gate: Option<&'a dyn Holds>,
+}
+
+#[async_trait::async_trait]
+impl plumb_browser::BrowserSession for HeldInput<'_> {
+    async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.browser.navigate(url).await
+    }
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+        self.browser.add_preload_script(source).await
+    }
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        self.browser.probe_call(command).await
+    }
+    async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+        self.browser.remove_preload_script(id).await
+    }
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.browser.probe_call_documents(command).await
+    }
+    async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.browser.probe_call_frames(command).await
+    }
+    async fn next_probe_message(&self) -> ToolResult<plumb_protocol::protocol::ProbeMessage> {
+        self.browser.next_probe_message().await
+    }
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        self.browser.perform_input(actions).await
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        self.browser.capture_frame().await
+    }
+}
+
+#[cfg(test)]
+mod held_input_tests {
+    use std::sync::Mutex;
+
+    use plumb_browser::BrowserSession;
+    use plumb_protocol::protocol::ProbeMessage;
+
+    use super::*;
+
+    /// Records the order of holds and inputs.
+    #[derive(Default)]
+    struct Calls(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Holds for Calls {
+        async fn hold_responses(&self, hold: bool) {
+            self.0.lock().unwrap().push(format!("hold {hold}"));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BrowserSession for Calls {
+        async fn navigate(&self, _: &str) -> ToolResult<()> {
+            self.0.lock().unwrap().push("navigate".into());
+            Ok(())
+        }
+        async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
+            Ok(String::new())
+        }
+        async fn probe_call(&self, _: Value) -> ToolResult<Value> {
+            Ok(Value::Null)
+        }
+        async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+            std::future::pending().await
+        }
+        async fn perform_input(&self, _: Value) -> ToolResult<()> {
+            self.0.lock().unwrap().push("input".into());
+            Ok(())
+        }
+        async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn input_is_dispatched_with_responses_held_and_navigation_is_not() {
+        let calls = Calls::default();
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        held.perform_input(json!([])).await.unwrap();
+        held.navigate("http://app.test/").await.unwrap();
+        assert_eq!(
+            *calls.0.lock().unwrap(),
+            ["hold true", "input", "hold false", "navigate"]
+        );
+    }
+}
