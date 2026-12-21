@@ -111,6 +111,16 @@ with every request passed through and writes the tape. The nightly drift job
 replays each tape's requests against the real source and reports a response
 whose shape changed.
 
+A session that only builds its test's snapshot (see "Snapshots") is
+answered from, and records, a tape of its own: the tape of the test
+`<package>::snapshot <name>`, such as `e2e/tapes/snapshot-chose-run.json`
+for the snapshot `chose-run` of a test in `@plumb/e2e`. The test's own tape
+then holds only the test's requests, and replay can build the snapshot from
+an empty store. A snapshot saved while recording is kept apart from those
+saved in replay, and lasts only as long as the daemon that recorded it: its
+setup saw the live network, and often the app at another origin, so neither
+mode restores the other's.
+
 ### Overrides
 
 `overrides` is a list of per-test changes (`WorldOverride`). Each applies to
