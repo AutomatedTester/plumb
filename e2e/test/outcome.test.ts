@@ -15,6 +15,11 @@ test("tool errors and daemon stubs are tool errors", () => {
   assert.equal(toolErrorOf(protocolError("not_idle")), "not_idle happened");
 });
 
+test("a capability the session was not granted is a tool error, not the app's failure", () => {
+  // spec/agents.md: the session was set up without what the test needs.
+  assert.equal(toolErrorOf(protocolError("capability_denied")), "capability_denied happened");
+});
+
 test("failures and locator errors are the app's, so they fail the test", () => {
   assert.equal(toolErrorOf(new PlumbFailure("no heading")), undefined);
   assert.equal(toolErrorOf(protocolError("not_found")), undefined);
