@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use plumb_browser::chromium::LaunchOptions;
+use plumb_browser::browser::LaunchOptions;
 use plumb_build::driver::Driver;
 use plumb_daemon::{Daemon, Dispatch};
 use plumb_engine::Wired;
