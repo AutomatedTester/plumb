@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::timeline::{ClockMode, Event, Stream};
+use crate::timeline::{ClockMode, Event, Origin, ServiceBody, Stream};
 
 /// A field that must be present but may be `null`: unlike a plain
 /// `Option`, a missing field is an error, as in the schema.
@@ -13,6 +13,16 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d)
+}
+
+/// A field that may be `null` when present: present-and-null is
+/// `Some(Value::Null)`, unlike a plain `Option`, and absent (with
+/// `#[serde(default)]`) is `None`.
+fn present<'de, D>(d: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(d).map(Some)
 }
 
 /// The protocol's version marker, always `"2.0"`.
@@ -492,6 +502,116 @@ pub struct ProbeClockConfig {
     /// The virtual clock's position, a `Date.now` value.
     pub now_ms: f64,
     pub seed: u32,
+}
+
+/// The variables Plumb sets in a service that carries a probe: the
+/// daemon's WebSocket URL for service probes, the token that admits this
+/// one, and the service's name. See `spec/probe.md`.
+pub const SERVICE_PROBE_ENV: [&str; 3] = ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"];
+
+/// From a service probe to the daemon, one per WebSocket text frame. The
+/// first is `hello`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServiceProbeMessage {
+    /// Opens the connection with the token the probe was given.
+    Hello {
+        /// Always 1.
+        protocol: u64,
+        service: String,
+        /// The runtime and its version, such as `python 3.12.4`.
+        runtime_version: String,
+        pid: u64,
+        token: String,
+        /// The probe's name and version.
+        probe: String,
+    },
+    /// The service's pending work, whenever it changes. Idle when `items`
+    /// is empty.
+    Work {
+        items: Vec<ServiceWork>,
+        /// When the earliest timer not yet due falls due (a `Date.now`
+        /// value); `None` (null) when none is waiting.
+        #[serde(deserialize_with = "nullable")]
+        next_due_ms: Option<f64>,
+    },
+    /// A time source, thread or native extension the probe could not take
+    /// over. It runs on real time.
+    Escaped {
+        api: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Log {
+        level: LogLevel,
+        text: String,
+    },
+    /// Something the service did, for the timeline's service stream.
+    Record {
+        origin: Origin,
+        body: ServiceBody,
+    },
+    /// The answer to the command with the same id: exactly one of
+    /// `result` and `error`. A `result` of `null` is `Some(Value::Null)`.
+    Reply {
+        id: u64,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// What kind of pending work a [`ServiceWork`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Request,
+    Job,
+    Timer,
+    Message,
+    Other,
+}
+
+/// One piece of a service's pending work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceWork {
+    pub kind: WorkKind,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Declared periodic work, which settling never waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+/// From the daemon to a service probe. `welcome` answers `hello`; every
+/// other command is answered by a [`ServiceProbeMessage::Reply`] with its
+/// id: `clock.advance` and `clock.now` with a [`ProbeClockState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum ServiceProbeCommand {
+    /// Admits the probe and tells it the world's clock and seed.
+    #[serde(rename = "welcome")]
+    Welcome {
+        session: String,
+        clock: ClockMode,
+        now_ms: f64,
+        seed: u32,
+        /// The service's declared periodic work.
+        periodic: Vec<crate::services::PeriodicWork>,
+    },
+    #[serde(rename = "clock.advance")]
+    ClockAdvance { id: u64, to_ms: f64 },
+    #[serde(rename = "clock.now")]
+    ClockNow { id: u64 },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1031,7 +1151,27 @@ pub struct Divergence {
     /// The baseline's event; absent when the kind is `extra`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterpart: Option<Event>,
+    /// The process the differing event happened in, when it has an origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    /// The earlier events in the same trace that differ too, from the
+    /// nearest cause to the deepest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causes: Option<Vec<Cause>>,
     pub frames: DivergenceFrames,
+}
+
+/// One link in a divergence's chain of causes: an earlier event in the
+/// same trace that differs. At least one of `seq` and `baseline_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cause {
+    pub process: String,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_seq: Option<u64>,
 }
 
 /// The frames just before and after the difference, in each run.

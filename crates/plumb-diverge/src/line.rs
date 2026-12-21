@@ -30,6 +30,7 @@ fn stream(s: Stream) -> &'static str {
         Stream::Log => "log",
         Stream::Clock => "clock",
         Stream::Frame => "frame",
+        Stream::Service => "service",
     }
 }
 

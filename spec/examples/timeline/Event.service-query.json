@@ -1,0 +1,9 @@
+{
+  "seq": 7,
+  "t": 3000000,
+  "stream": "service",
+  "run": "r9",
+  "cause": "a1",
+  "origin": { "process": "service:pricing", "trace_id": "e57fce2c132181f13b920beb08962d01", "span_id": "a3ce929d0e0e4736", "parent_span_id": "4c379aa17da9771c" },
+  "body": { "kind": "query", "database": "checkout", "statement": "SELECT percent FROM discounts WHERE code = $1", "rows": 2, "duration_ms": 0.4 }
+}

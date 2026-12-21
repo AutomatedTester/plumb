@@ -5,6 +5,7 @@
 //! types, so a change to one without the other fails CI.
 
 pub mod protocol;
+pub mod services;
 pub mod timeline;
 pub mod tool;
 #[cfg(feature = "validate")]

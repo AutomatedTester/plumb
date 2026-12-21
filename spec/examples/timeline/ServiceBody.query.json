@@ -1,0 +1,1 @@
+{"kind":"query","database":"checkout","statement":"SELECT percent FROM discounts WHERE code = $1","rows":1,"result":"sha256:efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"}

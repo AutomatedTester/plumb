@@ -49,6 +49,7 @@ fn events_read_back_with_run_clock_cause_and_body() {
                 stream: Stream::Action,
                 run: "r1".into(),
                 cause: Some("a1".into()),
+                origin: None,
                 body: json!({"intent": "tap"}),
             },
             Event {
@@ -57,6 +58,7 @@ fn events_read_back_with_run_clock_cause_and_body() {
                 stream: Stream::Log,
                 run: "r1".into(),
                 cause: None,
+                origin: None,
                 body: json!({"text": "hi"}),
             },
         ]
@@ -80,6 +82,7 @@ fn one_hundred_thousand_synthetic_events_write_and_read_back_exactly() {
             stream,
             run: "big".into(),
             cause,
+            origin: None,
             body,
         });
     }
