@@ -1,0 +1,196 @@
+"""The Python service probe's virtual clock, without installing it: asyncio
+timers due later wait for advance, which runs them in due order on their
+loop; timers due now run as callbacks and are work until they have."""
+
+import asyncio
+import contextvars
+import os
+import sys
+import threading
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from plumb_probe._clock import VirtualClock  # noqa: E402
+
+START = 946684800000
+
+
+class Hooks:
+    def __init__(self):
+        self.work = []
+        self.changes = 0
+
+    def due(self, id):
+        self.work.append(id)
+        return lambda: self.work.remove(id)
+
+    def changed(self):
+        self.changes += 1
+
+
+class LoopThread:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def call(self, fn):
+        """Runs ``fn`` on the loop's thread and returns what it returns."""
+        done = threading.Event()
+        out = []
+        self.loop.call_soon_threadsafe(lambda: (out.append(fn()), done.set()))
+        done.wait(5)
+        return out[0]
+
+    def turn(self):
+        self.call(lambda: None)
+        self.call(lambda: None)
+
+    def close(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        self.loop.close()
+
+
+class BusyHooks(Hooks):
+    """Hooks whose service says whether it has work of its own."""
+
+    def __init__(self):
+        super().__init__()
+        self.is_busy = False
+
+    def busy(self):
+        return self.is_busy
+
+
+class TestLibraryTimer:
+    """Timers a library sets for itself (keep-alive, timeouts)."""
+
+    def setup_method(self):
+        self.hooks = BusyHooks()
+        self.clock = VirtualClock(START, 7, self.hooks)
+        self.lt = LoopThread()
+
+    def teardown_method(self):
+        self.lt.close()
+
+    def test_are_due_only_while_the_service_has_work(self):
+        ran = []
+        self.lt.call(lambda: self.clock.call_at(self.lt.loop, 2.0, lambda: ran.append(1), (), None, True))
+        assert self.clock.state() == {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": None}
+        assert self.clock.next_due() is None
+        # A held call's timeout is what ends it: advancing to the next due
+        # timer must reach it.
+        self.hooks.is_busy = True
+        assert self.clock.state() == {"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": START + 2000}
+        assert self.clock.next_due() == START + 2000
+        self.clock.advance(START + 2000)
+        self.lt.turn()
+        assert ran == [1]
+        assert self.hooks.work == []
+        assert self.clock.next_due() is None
+
+    def test_wait_for_their_loop_when_it_is_not_running(self):
+        stopped = asyncio.new_event_loop()
+        try:
+            self.clock.call_at(stopped, 1.0, lambda: None, (), None, True)
+            self.clock.advance(START + 5000)
+            self.hooks.is_busy = True
+            assert self.clock.next_due() == START + 1000
+        finally:
+            stopped.close()
+
+    def test_cancelled_ones_do_not_pile_up(self):
+        timers = [self.clock.call_at(self.lt.loop, 10.0 + i, lambda: None, (), None, True) for i in range(1000)]
+        for timer in timers:
+            timer.cancel()
+        assert len(self.clock._pending) + len(getattr(self.clock, "_library", [])) < 200
+
+
+class TestVirtualClock:
+    def setup_method(self):
+        self.hooks = Hooks()
+        self.clock = VirtualClock(START, 7, self.hooks)
+        self.lt = LoopThread()
+
+    def teardown_method(self):
+        self.lt.close()
+
+    def at(self, ms, fn):
+        """Sets a timer ``ms`` after the clock's start, on the loop."""
+        return self.lt.call(lambda: self.clock.call_at(self.lt.loop, ms / 1000.0, fn, (), contextvars.copy_context()))
+
+    def test_due_later_waits_for_advance_which_runs_in_due_order(self):
+        ran = []
+        self.at(200, lambda: ran.append(("b", self.clock.now)))
+        self.at(100, lambda: ran.append(("a", self.clock.now)))
+        self.at(200, lambda: ran.append(("c", self.clock.now)))
+        self.lt.turn()
+        assert ran == []
+        assert self.clock.next_due() == START + 100
+        state = self.clock.advance(START + 250)
+        assert ran == [("a", START + 100), ("b", START + 200), ("c", START + 200)]
+        assert state == {"now_ms": START + 250, "fired": 3, "pending": 0, "next_due_ms": None}
+
+    def test_due_now_runs_as_a_callback_and_is_work_until_it_has(self):
+        ran = threading.Event()
+        gate = threading.Event()
+
+        def callback():
+            gate.wait(5)
+            ran.set()
+
+        self.at(0, callback)
+        assert self.hooks.work == ["call_at#0"], "work while it runs"
+        gate.set()
+        assert ran.wait(5)
+        self.lt.turn()
+        assert self.hooks.work == []
+        assert self.clock.state()["pending"] == 0
+
+    def test_a_cancelled_timer_neither_runs_nor_counts(self):
+        ran = []
+        t = self.at(100, lambda: ran.append(1))
+        self.lt.call(t.cancel)
+        assert self.clock.next_due() is None
+        assert self.clock.advance(START + 200)["fired"] == 0
+        assert ran == []
+        # Set and cancelled before the loop turns, as a callback would.
+        self.lt.call(
+            lambda: self.clock.call_at(self.lt.loop, 0, lambda: ran.append(2), (), contextvars.copy_context()).cancel()
+        )
+        self.lt.turn()
+        assert ran == []
+        assert self.hooks.work == []
+
+    def test_advance_before_the_clock_s_position_is_an_error(self):
+        with pytest.raises(ValueError):
+            self.clock.advance(START - 1)
+
+    def test_asyncio_sleep_follows_the_clock(self):
+        loop = self.lt.loop
+        loop.time = self.clock.monotonic  # what install does for every loop
+
+        async def nap():
+            await asyncio.sleep(1)
+            return self.clock.now
+
+        # Through the clock's call_at, as install's loop patch makes it.
+        loop.call_at = lambda when, cb, *args, context=None: self.clock.call_at(loop, when, cb, args, context)
+        future = asyncio.run_coroutine_threadsafe(nap(), loop)
+        self.lt.turn()
+        assert self.clock.next_due() == START + 1000
+        self.clock.advance(START + 1000)
+        assert future.result(5) == START + 1000
+
+    def test_released_the_clock_runs_on_and_waiting_timers_go_back_to_their_loop(self):
+        ran = threading.Event()
+        self.at(5, ran.set)
+        self.clock.release()
+        assert self.clock.released
+        assert ran.wait(5)
+        assert self.clock.now >= START
+        with pytest.raises(ValueError):
+            self.clock.advance(START + 10)
+

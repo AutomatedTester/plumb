@@ -250,3 +250,73 @@ async fn a_frame_that_may_not_run_scripts_does_not_keep_the_page_busy() {
     // The probe starts in the frame, but the frame's own events never run.
     opens_and_settles("sandbox srcdoc='<p>Ad</p>'").await;
 }
+
+/// A 1x1 PNG.
+const PIXEL: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// Serves `html`, and a PNG a second late for any path with `slow.png`.
+async fn serve_slow_image(html: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let (kind, body) = if head.lines().next().unwrap_or("").contains("slow.png") {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    ("image/png", PIXEL)
+                } else {
+                    ("text/html", html.as_bytes())
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+                let _ = tcp.write_all(body).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// An image a click adds is waited for: the page settles once it has
+/// loaded, so a tree taken then has it laid out.
+#[tokio::test]
+async fn an_image_a_click_adds_is_waited_for() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let url = serve_slow_image(
+        "<script>\
+           __plumbProbe.handlers.done = () => {\
+             const img = document.images[0];\
+             return !!img && img.complete && img.naturalWidth === 1;\
+           };\
+         </script>\
+         <button style='position:fixed;left:0;top:0;width:200px;height:100px' \
+           onclick=\"const i = new Image(); i.src = '/slow.png'; document.body.append(i)\">Show</button>",
+    )
+    .await;
+    within(browser.navigate(&url)).await.unwrap();
+    within(settle(&browser, SettleFrom::Load, CEILING))
+        .await
+        .unwrap();
+    within(browser.perform_input(click(50, 50))).await.unwrap();
+    within(settle(&browser, SettleFrom::Input { inputs: 1 }, CEILING))
+        .await
+        .unwrap();
+    let done = within(browser.probe_call(json!({"type": "done"})))
+        .await
+        .unwrap();
+    assert_eq!(done, json!(true), "settled before the image loaded");
+    within(browser.close()).await.unwrap();
+}

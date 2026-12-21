@@ -1,0 +1,12 @@
+{
+  "name": "@plumb/probe-python",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Service probe for Python (a pyproject package, built and tested with pip and pytest); this file only lets plumb ci find it among the npm workspaces",
+  "scripts": {
+    "build": "python3 -m venv dist/venv && PYTHONPYCACHEPREFIX=dist/pycache dist/venv/bin/python -m pip install --quiet --disable-pip-version-check -e '.[test]'",
+    "typecheck": "PYTHONPYCACHEPREFIX=dist/pycache python3 -m compileall -q src",
+    "test": "PYTHONPYCACHEPREFIX=dist/pycache dist/venv/bin/python -m pytest -q"
+  }
+}

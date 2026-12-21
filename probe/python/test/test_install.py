@@ -1,0 +1,171 @@
+"""The Python probe installed in a process of its own: its virtual clock in
+place of the runtime's, and its HTTP instrumentation, each checked in a
+fresh interpreter so this one stays untouched."""
+
+import os
+import subprocess
+import sys
+import textwrap
+import pytest
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+
+PRELUDE = """
+import sys
+sys.path.insert(0, %r)
+from plumb_probe import _clock
+START = 946684800000
+escaped = []
+class Hooks:
+    def due(self, id):
+        return lambda: None
+    def changed(self):
+        pass
+clock = _clock.VirtualClock(START, 7, Hooks())
+def install():
+    _clock.install(clock, lambda api, detail=None: escaped.append(api))
+""" % SRC
+
+
+def run(code, timeout=20):
+    """Runs ``code`` after the prelude; returns its stdout, failing on error."""
+    out = subprocess.run(
+        [sys.executable, "-c", PRELUDE + textwrap.dedent(code)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env={k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")},
+    )
+    if out.returncode != 0:
+        raise AssertionError("the script failed:\n" + out.stderr)
+    return out.stdout.strip()
+
+
+class TestInstall:
+    def test_datetime_and_date_keep_their_types(self):
+        out = run(
+            """
+            install()
+            import datetime
+            now = datetime.datetime.now()
+            print(now.timestamp() * 1000 == START)
+            print(isinstance(now, datetime.date), isinstance(now, datetime.datetime))
+            print(isinstance(now.date(), datetime.date), isinstance(datetime.date.today(), datetime.date))
+            print(issubclass(datetime.datetime, datetime.date))
+            import json
+            print(json.dumps({"d": now.isoformat()}) != "")
+            """
+        )
+        assert out.split("\n") == ["True", "True True", "True True", "True", "True"]
+
+    def test_time_struct_functions_read_the_clock(self):
+        out = run(
+            """
+            install()
+            import time
+            print(time.localtime() == time.localtime(START / 1000), time.gmtime() == time.gmtime(START / 1000))
+            print(time.ctime() == time.ctime(START / 1000), time.strftime("%Y") == "2000")
+            """
+        )
+        assert out.split("\n") == ["True True", "True True"]
+
+    def test_waits_on_a_deadline_in_the_standard_library_keep_real_time(self):
+        out = run(
+            """
+            install()
+            import queue
+            try:
+                queue.Queue().get(timeout=0.05)
+            except queue.Empty:
+                print("empty")
+            """,
+            timeout=10,
+        )
+        assert out == "empty"
+
+    def test_a_timer_cancelled_after_release_does_not_run(self):
+        out = run(
+            """
+            install()
+            import asyncio
+            async def main():
+                ran = []
+                t = asyncio.get_running_loop().call_later(0.01, lambda: ran.append(1))
+                clock.release()
+                await asyncio.sleep(0)
+                t.cancel()
+                await asyncio.sleep(0.05)
+                return ran
+            print(asyncio.run(main()))
+            """
+        )
+        assert out == "[]"
+
+    def test_uvloop_is_reported_as_escaped(self):
+        out = run(
+            """
+            install()
+            try:
+                import uvloop
+            except ImportError:
+                pass
+            print(escaped)
+            """
+        )
+        assert "uvloop" in out
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+    def test_a_forked_child_draws_its_own_random_numbers(self):
+        out = run(
+            """
+            install()
+            import os, random, uuid
+            from plumb_probe import _service
+            os.register_at_fork(after_in_child=_service._reseed_child, before=_service._count_fork)
+            _service.current = type("P", (), {"clock": clock})()
+            r, w = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.write(w, ("%s %s" % (random.random(), uuid.uuid4())).encode())
+                os._exit(0)
+            os.waitpid(pid, 0)
+            child = os.read(r, 200).decode()
+            print(child != "%s %s" % (random.random(), uuid.uuid4()))
+            """
+        )
+        assert out == "True"
+
+
+class TestWsgiref:
+    def test_a_wsgiref_request_is_answered_and_its_work_ends(self):
+        out = run(
+            """
+            from plumb_probe import _http
+            from plumb_probe._service import Work
+            import threading, urllib.request
+            records = []
+            class P:
+                work = Work([], lambda: None)
+                def record(self, body, t):
+                    records.append((body["phase"], body.get("status")))
+                def now(self):
+                    return 0.0
+            p = P()
+            _http.instrument_server(p)
+            from wsgiref.simple_server import make_server, WSGIRequestHandler
+            class Quiet(WSGIRequestHandler):
+                def log_message(self, *a):
+                    pass
+            def app(environ, start):
+                start("201 Created", [("content-type", "text/plain")])
+                return [b"ok"]
+            server = make_server("127.0.0.1", 0, app, handler_class=Quiet)
+            serving = threading.Thread(target=server.handle_request, daemon=True)
+            serving.start()
+            urllib.request.urlopen("http://127.0.0.1:%d/x" % server.server_address[1]).read()
+            serving.join(10)
+            print(records, p.work.items())
+            """
+        )
+        assert out == "[('received', None), ('answered', 201)] []"
+
