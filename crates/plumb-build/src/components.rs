@@ -262,26 +262,25 @@ impl Components {
         };
         // The modules the entry imports, and the stylesheets the bundle
         // made from what they import.
-        let (harness_url, module_url, mut bundled_css) = match &compiled {
-            Compiled::Bundle(_) => (
+        let (harness_url, module_url, bundled_css) = match &compiled {
+            Compiled::Bundle { css, .. } => (
                 format!("{base}/{BUNDLE}/harness.js"),
                 format!("{base}/{BUNDLE}/component.js"),
-                Vec::new(),
+                css.iter()
+                    .map(|r| format!("{base}/{}", encode(r)))
+                    .collect(),
             ),
             Compiled::Modules(_) => (url_of(harness), url_of(module), Vec::new()),
         };
-        let (Compiled::Bundle(written) | Compiled::Modules(written)) = &compiled;
+        let (Compiled::Bundle { files: written, .. } | Compiled::Modules(written)) = &compiled;
         for r in written {
             let url = format!("{base}/{}", encode(r));
             // Without a bundler every file written is a module, compiled
             // to JavaScript at its source's path.
             let content_type = match compiled {
-                Compiled::Bundle(_) => content_type(r),
+                Compiled::Bundle { .. } => content_type(r),
                 Compiled::Modules(_) => JS,
             };
-            if content_type == CSS && r.matches('/').count() == BUNDLE.matches('/').count() + 1 {
-                bundled_css.push(url.clone());
-            }
             files.insert(
                 url,
                 Served {
@@ -496,12 +495,12 @@ impl BuildAdapter for Components {
                 inputs.insert(self.file(name, "css", css)?);
             }
             if bundler.is_some() {
-                // What the bundle depends on beyond the files it reaches:
-                // how JSX compiles, and which versions of packages it takes.
-                let configs: BTreeSet<PathBuf> =
-                    inputs.iter().flat_map(|f| configs_over(&root, f)).collect();
-                inputs.extend(configs);
-                if !packages.is_empty() {
+                // What the bundle depends on beyond the modules it reaches:
+                // what stylesheets name, how JSX compiles, and which
+                // versions of packages it takes.
+                let (read, names_packages) = read_by_esbuild(&root, &inputs);
+                inputs.extend(read);
+                if names_packages || !packages.is_empty() {
                     inputs.extend(
                         LOCKFILES
                             .iter()
@@ -571,14 +570,15 @@ impl BuildAdapter for Components {
 
 /// Compiles the modules the page loads into `out`. Node does it.
 ///
-/// With esbuild in the repository (resolved from its root as node
-/// resolves a package, so the app's own esbuild, as its build uses it),
+/// With esbuild in the repository's `node_modules` (the app's own
+/// esbuild, as its build uses it),
 /// the harness and the component are bundled as ES modules, split so the
 /// modules they share load once: packages, JSX (as the nearest
 /// `tsconfig.json` says), stylesheets they import and files they name
 /// (pictures, fonts) all go in. Everything is written below
 /// `__plumb/bundle`, and the bundle names files by their URL below
-/// `base`. A module outside the repository fails the build.
+/// `base`, the harness's stylesheet linked before the component's. A
+/// module outside the repository fails the build.
 ///
 /// Without esbuild, node walks from the entries through each module's
 /// static imports as its own parser reads them: TypeScript has its types
@@ -588,12 +588,14 @@ impl BuildAdapter for Components {
 /// package, JSX or a stylesheet fails the build, saying esbuild would
 /// bundle it.
 ///
-/// Either way, the component's own failure is named in `Ok(Err(..))`.
+/// Either way, the component's own failure is named in `Ok(Err(..))`; an
+/// esbuild that does not load or fails without naming a file is the
+/// tool's.
 const COMPILE: &str = r#"
 import { createRequire, stripTypeScriptTypes } from "node:module";
 import { SourceTextModule } from "node:vm";
 import { readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 const { root, out, base, module, harness } = JSON.parse(readFileSync(0, "utf8"));
 const rel = (file) => relative(root, file).split(sep).join("/");
@@ -617,19 +619,36 @@ const outside = (file) => {
   }
 };
 
+// The tool's own failure, not the component's: Plumb reports it as such.
+const broken = (why) => {
+  process.stderr.write(why);
+  process.exit(1);
+};
+
+// Only the repository's own esbuild: packages it bundles come from its
+// node_modules, and its lockfile pins them.
 let esbuild = null;
-try {
-  const found = createRequire(resolve(root, "package.json")).resolve("esbuild");
-  esbuild = await import(pathToFileURL(found).href);
-} catch {}
+if (isFile(join(root, "node_modules", "esbuild", "package.json"))) {
+  try {
+    const found = createRequire(join(root, "package.json")).resolve("esbuild");
+    esbuild = await import(pathToFileURL(found).href);
+  } catch (e) {
+    broken(`the repository's esbuild does not load: ${e.message}`);
+  }
+}
 
 if (esbuild) {
-  const outdir = resolve(out, "__plumb", "bundle");
-  const files = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf"];
+  // esbuild names files from the real path of its working directory, so
+  // resolve both ends through any symlink.
+  const cwd = realpathSync(root);
+  mkdirSync(out, { recursive: true });
+  const real = realpathSync(out);
+  const outdir = resolve(real, "__plumb", "bundle");
+  const assets = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf"];
   let result;
   try {
     result = await esbuild.build({
-      absWorkingDir: root,
+      absWorkingDir: cwd,
       entryPoints: { harness, component: module },
       bundle: true,
       splitting: true,
@@ -641,7 +660,7 @@ if (esbuild) {
       chunkNames: "chunks/[name]-[hash]",
       assetNames: "files/[name]-[hash]",
       publicPath: `${base}/__plumb/bundle`,
-      loader: Object.fromEntries(files.map((ext) => [ext, "file"])),
+      loader: Object.fromEntries(assets.map((ext) => [ext, "file"])),
       define: { "process.env.NODE_ENV": JSON.stringify("development") },
       sourcemap: "inline",
       metafile: true,
@@ -651,14 +670,28 @@ if (esbuild) {
     const named = (e.errors ?? []).slice(0, 5).map((m) =>
       m.location ? `${m.location.file}:${m.location.line}:${m.location.column}: ${m.text}` : m.text,
     );
-    fail(named.length > 0 ? named.join("; ") : String(e));
+    if (named.length === 0) broken(`esbuild failed: ${e.message ?? e}`);
+    fail(named.join("; "));
   }
   for (const input of Object.keys(result.metafile.inputs)) {
-    const file = resolve(root, input);
-    if (!input.includes(":") && outside(file)) fail(`the page reaches ${input}, which is outside the repository`);
+    if (input.includes(":")) continue;
+    let file = resolve(cwd, input);
+    try {
+      file = realpathSync(file);
+    } catch {}
+    if (relative(cwd, file).startsWith("..")) fail(`the page reaches ${input}, which is outside the repository`);
   }
-  const written = Object.keys(result.metafile.outputs).map((o) => relative(out, resolve(root, o)).split(sep).join("/"));
-  process.stdout.write(JSON.stringify({ bundle: written.sort() }));
+  const page = (o) => relative(real, resolve(cwd, o)).split(sep).join("/");
+  const outputs = result.metafile.outputs;
+  const files = Object.keys(outputs).map(page).sort();
+  // Each entry's stylesheet, the harness's first so the component's
+  // rules win where both say something.
+  const css = ["harness", "component"]
+    .map((entry) => Object.entries(outputs).find(([o]) => page(o) === `__plumb/bundle/${entry}.js`))
+    .map((found) => found?.[1].cssBundle)
+    .filter(Boolean)
+    .map(page);
+  process.stdout.write(JSON.stringify({ bundle: { files, css } }));
   process.exit(0);
 }
 
@@ -714,7 +747,13 @@ process.stdout.write(JSON.stringify({ modules: [...seen].map(rel).sort() }));
 enum Compiled {
     /// esbuild's output below `__plumb/bundle`: `harness.js`,
     /// `component.js`, their stylesheets, shared chunks and files.
-    Bundle(Vec<String>),
+    Bundle {
+        /// Every file written.
+        files: Vec<String>,
+        /// The harness's stylesheet and then the component's, those of
+        /// them the bundle made.
+        css: Vec<String>,
+    },
     /// Each module at its path from the repository root.
     Modules(Vec<String>),
 }
@@ -784,30 +823,163 @@ const LOCKFILES: &[&str] = &[
     "bun.lock",
 ];
 
-/// The esbuild the repository at `root` resolves, as `esbuild <version>`,
-/// looking where node would: `node_modules` in `root` and each directory
-/// above it.
+/// The repository's own esbuild, as `esbuild <version>`: the one in
+/// `root`'s `node_modules`, so the packages it bundles come from there
+/// too, pinned by `root`'s lockfile.
 fn bundler(root: &Path) -> Option<String> {
-    root.ancestors().find_map(|dir| {
-        let text = std::fs::read_to_string(dir.join("node_modules/esbuild/package.json")).ok()?;
-        let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
-        Some(format!(
-            "esbuild {}",
-            manifest["version"].as_str().unwrap_or("unknown")
-        ))
-    })
+    let text = std::fs::read_to_string(root.join("node_modules/esbuild/package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(format!(
+        "esbuild {}",
+        manifest["version"].as_str().unwrap_or("unknown")
+    ))
 }
 
-/// The `tsconfig.json` and `jsconfig.json` files in `file`'s directory and
-/// each one above it, up to `root`: esbuild reads the nearest for how to
-/// compile JSX.
-fn configs_over(root: &Path, file: &Path) -> Vec<PathBuf> {
-    file.ancestors()
-        .skip(1)
-        .take_while(|dir| dir.starts_with(root))
-        .flat_map(|dir| ["tsconfig.json", "jsconfig.json"].map(|c| dir.join(c)))
-        .filter(|c| c.is_file())
+/// What esbuild reads for a bundle beyond the modules `inputs` holds: what
+/// their stylesheets `@import` and name with `url()`, the nearest
+/// `package.json` over each file (its `sideEffects` decides what is
+/// kept), and the `tsconfig.json` and `jsconfig.json` files over them
+/// with what those extend. Also whether any of that names a package.
+fn read_by_esbuild(root: &Path, inputs: &BTreeSet<PathBuf>) -> (BTreeSet<PathBuf>, bool) {
+    let mut found = BTreeSet::new();
+    let mut packages = false;
+    let mut todo: Vec<PathBuf> = inputs.iter().cloned().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(file) = todo.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let dir = file.parent().unwrap_or(root).to_path_buf();
+        if file.extension().is_some_and(|e| e == "css") {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            for (spec, import) in css_references(&text) {
+                let target = normalize(&dir.join(&spec));
+                if target.is_file() && target.starts_with(root) {
+                    found.insert(target.clone());
+                    todo.push(target);
+                } else if import && !spec.starts_with('.') && !spec.starts_with('/') {
+                    packages = true;
+                }
+            }
+        }
+        if let Some(manifest) = dir
+            .ancestors()
+            .take_while(|d| d.starts_with(root))
+            .map(|d| d.join("package.json"))
+            .find(|m| m.is_file())
+        {
+            found.insert(manifest);
+        }
+        let mut configs: Vec<PathBuf> = dir
+            .ancestors()
+            .take_while(|d| d.starts_with(root))
+            .flat_map(|d| ["tsconfig.json", "jsconfig.json"].map(|c| d.join(c)))
+            .filter(|c| c.is_file())
+            .collect();
+        while let Some(config) = configs.pop() {
+            if !found.insert(config.clone()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&config).unwrap_or_default();
+            let base = config.parent().unwrap_or(root);
+            for extended in extends(&text) {
+                if !extended.starts_with('.') {
+                    packages = true;
+                    continue;
+                }
+                let mut target = normalize(&base.join(&extended));
+                if !target.is_file() {
+                    target = normalize(&base.join(format!("{extended}.json")));
+                }
+                if target.is_file() && target.starts_with(root) {
+                    configs.push(target);
+                }
+            }
+        }
+    }
+    (found, packages)
+}
+
+/// What a stylesheet refers to: each `url(...)`, and each `@import`
+/// (marked `true`), but not data, remote or fragment URLs. Comments are
+/// skipped; queries and fragments are cut off.
+fn css_references(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    let quoted = |s: &str| -> Option<(String, usize)> {
+        let q = s.chars().next()?;
+        if q != '"' && q != '\'' {
+            return None;
+        }
+        let end = s[1..].find(q)?;
+        Some((s[1..=end].to_string(), end + 2))
+    };
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.find("*/").map_or("", |e| &after[e + 2..]);
+            continue;
+        }
+        let lower = rest.get(..7).unwrap_or("").to_ascii_lowercase();
+        if lower == "@import" {
+            let after = rest[7..].trim_start();
+            if let Some((spec, n)) = quoted(after) {
+                out.push((spec, true));
+                rest = &after[n..];
+                continue;
+            }
+        }
+        if lower.starts_with("url(") {
+            let after = rest[4..].trim_start();
+            let (spec, n) = match quoted(after) {
+                Some(found) => found,
+                None => {
+                    let end = after.find(')').unwrap_or(after.len());
+                    (after[..end].trim().to_string(), end)
+                }
+            };
+            out.push((spec, false));
+            rest = &after[n..];
+            continue;
+        }
+        let step = rest.chars().next().map_or(1, char::len_utf8);
+        rest = &rest[step..];
+    }
+    out.into_iter()
+        .map(|(spec, import)| {
+            let cut = spec.find(['?', '#']).unwrap_or(spec.len());
+            (spec[..cut].to_string(), import)
+        })
+        .filter(|(spec, _)| !spec.is_empty() && !spec.contains(':') && !spec.starts_with("//"))
         .collect()
+}
+
+/// What a `tsconfig.json` extends: a string, or a list of them. tsconfig
+/// allows comments and trailing commas, so this reads only that one key.
+fn extends(text: &str) -> Vec<String> {
+    let Some(at) = text.find("\"extends\"") else {
+        return Vec::new();
+    };
+    let after = text[at + 9..].trim_start();
+    let Some(after) = after.strip_prefix(':') else {
+        return Vec::new();
+    };
+    let after = after.trim_start();
+    let list = if after.starts_with('[') {
+        &after[1..after.find(']').unwrap_or(after.len())]
+    } else {
+        after
+    };
+    let mut out = Vec::new();
+    let mut parts = list.split('"');
+    parts.next();
+    while let Some(value) = parts.next() {
+        out.push(value.to_string());
+        if !after.starts_with('[') {
+            break;
+        }
+        parts.next();
+    }
+    out
 }
 
 /// What a file the page serves is, by its extension.

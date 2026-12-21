@@ -718,7 +718,7 @@ fn built(r: &Path) -> (ItemOutcome, Option<String>) {
     let items = Components::new(r)
         .build(&["component:badge".to_string()])
         .unwrap();
-    (items[0].outcome.clone(), items[0].reason.clone())
+    (items[0].outcome, items[0].reason.clone())
 }
 
 #[test]
