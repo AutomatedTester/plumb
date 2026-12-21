@@ -294,3 +294,56 @@ fn an_argument_that_is_not_utf8_is_not_a_crash() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// `plumb mcp` speaks MCP on stdin and stdout and forwards each tool call
+/// to the daemon `--daemon` names, here the mock server.
+#[test]
+fn mcp_forwards_tool_calls_to_the_daemon() {
+    use std::io::Write;
+
+    let (_server, url) = mock_daemon();
+
+    let mut mcp = plumb()
+        .args(["mcp", "--daemon", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let mut ask = |request: serde_json::Value| {
+        writeln!(stdin, "{request}").unwrap();
+        let mut reply = String::new();
+        stdout.read_line(&mut reply).unwrap();
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+    };
+
+    let init = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "plumb", "{init}");
+
+    let created = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "session_new", "arguments": {}}}),
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    assert_eq!(
+        created["result"]["structuredContent"]["session"],
+        "mock-session-1"
+    );
+
+    // The daemon checks params; its error comes back whole.
+    let refused = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "session_new", "arguments": {"bogus": 1}}}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let error: serde_json::Value =
+        serde_json::from_str(refused["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error["data"]["kind"], "invalid_params");
+
+    drop(stdin);
+    assert!(mcp.wait().unwrap().success());
+}

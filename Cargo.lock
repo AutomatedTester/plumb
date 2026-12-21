@@ -779,6 +779,7 @@ dependencies = [
  "plumb-build",
  "plumb-daemon",
  "plumb-engine",
+ "plumb-mcp",
  "plumb-protocol",
  "plumb-world",
  "serde_json",
@@ -876,6 +877,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "plumb-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "jsonschema",
+ "plumb-protocol",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
