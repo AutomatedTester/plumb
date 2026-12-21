@@ -87,6 +87,7 @@ impl Daemon {
         let result = SessionNewResult {
             session: session.id.clone(),
             run: Some(session.run.clone()),
+            snapshot: None,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
