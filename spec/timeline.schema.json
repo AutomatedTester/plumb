@@ -58,7 +58,7 @@
       "additionalProperties": false
     },
     "Process": {
-      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, and service:<name> is a service in [services] (spec/services.md).",
+      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, and service:<name> is a service in [services] (spec/services.md). The kinds are open: other platforms add their own.",
       "type": "string",
       "pattern": "^[a-z]+(:[a-z][a-z0-9_-]*)?$"
     },

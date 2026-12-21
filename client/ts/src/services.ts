@@ -15,7 +15,7 @@ interface ServiceFields {
   dir?: string;
   /** The port it listens on; Plumb also sets PORT. */
   port: number;
-  /** A path Plumb polls with GET until it answers 2xx, for a service without a probe. */
+  /** A path Plumb polls with GET until it answers 2xx; without it, ready once the port accepts connections. */
   ready?: string;
   env?: Record<string, string>;
   /** A key of ServicesConfig.databases; Plumb sets DATABASE_URL. */
@@ -45,7 +45,7 @@ export interface ServicesConfig {
   databases?: Record<string, Database>;
 }
 
-/** Whether Plumb loads a probe into the service: probe when given, else whether its runtime has one. */
+/** Whether Plumb loads a probe into the service: never for runtime other, otherwise unless probe is false. */
 export function hasProbe(service: Service): boolean {
-  return service.probe ?? service.runtime !== "other";
+  return service.runtime !== "other" && service.probe !== false;
 }

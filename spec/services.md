@@ -52,20 +52,25 @@ whether it carries a probe.
 | `dir` | the directory of `plumb.toml` | Where `start` runs. |
 | `runtime` | required | `node`, `python` or `other`: which probe Plumb loads. |
 | `port` | required | The port it listens on; Plumb also sets `PORT`. |
-| `ready` | none | A path Plumb polls with `GET` until it answers 2xx, for a service without a probe. |
+| `ready` | none | A path Plumb polls with `GET` until it answers 2xx; without it, the service is ready once its port accepts connections. |
 | `env` | none | Extra environment variables. |
 | `database` | none | A key of `[databases]`; Plumb sets `DATABASE_URL`. |
 | `probe` | `true` for `node` and `python`, `false` for `other` | Whether Plumb loads its service probe. |
 | `periodic` | none | Work on a schedule, which settling never waits for. |
 
-A probe is loaded with no change to the application: Node.js through
-`--import`, Python through a `.pth` hook on the interpreter's path. A
+A probe is loaded with no change to the application (see
+[`probe.md`](probe.md) for how): Node.js through `--import` in
+`NODE_OPTIONS`, Python through a `sitecustomize` module on `PYTHONPATH`. A
+probe's `hello` does not make a service ready, since the probe loads
+before the application binds its port: a service is ready when `ready`
+answers 2xx, or, without `ready`, when its port accepts connections. A
 service with `probe = false`, or whose runtime has no probe, still runs:
 its traffic passes through the world as every service's does (tapes, the
 hold, faults and trace ids), it is settled on that traffic (no response is
 due from it), and every run that starts it declares
 `service:<name> has no probe` as nondeterminism instead of failing.
-`runtime = "other"` with `probe = true` is rejected.
+`runtime = "other"` with `probe = true` is rejected. A slice or a
+service that names a service or database not declared is a tool error.
 
 A slice (`Slice`) names the services that run for real in a test. A call to
 a service outside the slice is answered by the world from fixtures and
@@ -80,7 +85,7 @@ and gives each service that names the database its URL.
 ### What Plumb sets in a service
 
 Plumb starts each service in the slice with its `env` and these variables,
-which `env` cannot set:
+which `env` cannot set (the schema rejects them there):
 
 | Variable | Value |
 | --- | --- |
@@ -88,6 +93,7 @@ which `env` cannot set:
 | `DATABASE_URL` | Its database's URL, when it names one. |
 | `PLUMB_SERVICE_<NAME>_URL` | For each other service, the URL that reaches it through the world. `<NAME>` is the service's name upper-cased, with `-` read as `_`. |
 | `PLUMB_PROBE_URL`, `PLUMB_PROBE_TOKEN`, `PLUMB_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
+| `NODE_OPTIONS`, `PYTHONPATH` | For a service with a probe: the existing value with the probe added, so it loads before the application. |
 
 A service reaches another through `PLUMB_SERVICE_<NAME>_URL` and nothing
 else, so every call between services passes through the world, whatever
@@ -105,12 +111,15 @@ and the trace it belongs to.
   in the service, carries them without Plumb's help.
 
 Each user action (an event's `cause`) starts a trace. Its ids are derived,
-not random, so that two runs of the same test carry the same ids:
+not random, so that a run replayed with the same seed and the same causes
+carries the same ids. Causes come from the client and can differ between
+runs, which is why divergence never compares trace ids:
 
 - `trace_id` is the first 32 hex digits of the SHA-256 of the UTF-8 text
   `plumb.trace.v1\n<seed>\n<cause>`, where `<seed>` is the world's seed in
   decimal (`0` by default);
-- the action's own span, the parent of the client's first request, is the
+- the action's own span, the parent of each request the client sends for
+  the action, is the
   first 16 hex digits of the SHA-256 of `plumb.span.v1\n<seed>\n<cause>`.
 
 With seed `0` and cause `a1` they are `e57fce2c132181f13b920beb08962d01`
@@ -120,11 +129,16 @@ and `4c379aa17da9771c`; with seed `1234` and cause `a7`,
 them.
 
 The world adds `traceparent: 00-<trace_id>-<span_id>-01` to each request the
-client sends for an action, and keeps the header on every call a service
-makes through the world. A service probe reads it on each request it
-receives, and every event the probe records (`ServiceBody`: requests,
-queries and jobs) carries the trace. Spans the services create themselves
-keep their own ids; only the trace id is Plumb's.
+client sends for an action. A service probe reads it on each request the
+service receives, keeps it in the runtime's async context
+(`AsyncLocalStorage` in Node.js, `contextvars` in Python) and adds it to
+every HTTP call the service makes while serving that request, so the
+world sees each call between services with its trace. Every event the
+probe records (`ServiceBody`: requests, queries and jobs) carries the
+trace. Spans the services create themselves keep their own ids; only the
+trace id is Plumb's. A service without a probe carries the header only if
+its own instrumentation does; otherwise the world records its calls with
+an origin that has no `trace_id`.
 
 `timeline.diverge` follows the trace: when the first differing event has
 an origin, the reply names its `process`, and `causes` lists the earlier

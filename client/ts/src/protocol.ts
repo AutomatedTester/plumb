@@ -240,8 +240,8 @@ export interface ServiceWork {
 
 /** Sent by a service probe to the daemon, one per WebSocket text frame. The first is hello. */
 export type ServiceProbeMessage =
-  | { type: "hello"; protocol: 1; service: string; runtime: string; pid: number; token: string; probe: string }
-  /** Idle when items is empty. */
+  | { type: "hello"; protocol: 1; service: string; runtime_version: string; pid: number; token: string; probe: string }
+  /** Idle when items has nothing but periodic work. */
   | { type: "work"; items: ServiceWork[]; next_due_ms: number | null }
   | { type: "escaped"; api: string; detail?: string }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
@@ -256,7 +256,7 @@ export type ServiceProbeMessage =
  * commands).
  */
 export type ServiceProbeCommand =
-  | { type: "welcome"; session: string; clock: "virtual" | "real"; now_ms: number; seed: number }
+  | { type: "welcome"; session: string; clock: "virtual" | "real"; now_ms: number; seed: number; periodic: { name: string; every_ms: number }[] }
   | { type: "clock.advance"; id: number; to_ms: number }
   | { type: "clock.now"; id: number };
 

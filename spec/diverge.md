@@ -18,7 +18,9 @@ take part:
 
 - `frame` events, which are evidence and are reported in `frames`;
 - network events marked `periodic` (declared polls);
-- `clock` events of kind `escaped`, which are reported as nondeterminism.
+- `clock` events of kind `escaped`, which are reported as nondeterminism;
+- service events that belong to declared periodic work (a job or request
+  whose name is a service's `periodic` entry).
 
 Two events match when their `stream` is the same and their bodies are equal
 after leaving out the fields that differ between any two runs:
@@ -27,7 +29,9 @@ after leaving out the fields that differ between any two runs:
   trace ids (`trace_id`, `span_id`, `parent_span_id`); `origin.process`
   is compared;
 - on the network stream: `request` (the browser's id), `duration_ms` and
-  `from_cache`.
+  `from_cache`;
+- on the service stream: `duration_ms`, and a job's `id`, which queues
+  number as they like.
 - on the network stream, each run's own app origin in `url`: the origin
   of the run's first `http` or `https` request (the page its first
   `app.open` loaded), without userinfo and in lowercase, reads as `{app}`,
@@ -75,8 +79,10 @@ its frames are those around the end of its group.
 ## Following the cause
 
 When the first differing event has an `origin`, the reply names its
-`process`, and `causes` walks back through its trace: among the events
-before it with the same `trace_id` in each run, it lists those that differ
+`process`, and `causes` walks back through its trace. The trace is
+followed within each run (the events before it with its `trace_id` in
+that run), and the two runs' events are paired by the alignment above,
+never by trace id. Of those, it lists the ones that differ
 too, in the same way as above, each as its process, a one-line report and
 its `seq` in each run. The list runs from the nearest cause to the deepest,
 so a changed total on screen reads as the pricing service's response that

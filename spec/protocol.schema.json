@@ -377,14 +377,14 @@
       "description": "Sent by a service probe to the daemon, one per WebSocket text frame. The first is hello; the daemon answers welcome or closes the connection. See spec/probe.md.",
       "oneOf": [
         {
-          "description": "Opens the connection. token is PLUMB_PROBE_TOKEN as the probe received it; service is PLUMB_SERVICE; probe names the probe and its version.",
+          "description": "Opens the connection. token is PLUMB_PROBE_TOKEN as the probe received it; service is PLUMB_SERVICE; runtime_version names the runtime and its version (such as python 3.12.4); probe names the probe and its version. A protocol the daemon does not speak closes the connection with a reason.",
           "type": "object",
-          "required": ["type", "protocol", "service", "runtime", "pid", "token", "probe"],
+          "required": ["type", "protocol", "service", "runtime_version", "pid", "token", "probe"],
           "properties": {
             "type": { "const": "hello" },
             "protocol": { "const": 1 },
             "service": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
-            "runtime": { "type": "string", "minLength": 1 },
+            "runtime_version": { "type": "string", "minLength": 1 },
             "pid": { "type": "integer", "minimum": 1 },
             "token": { "type": "string", "minLength": 1 },
             "probe": { "type": "string", "minLength": 1 }
@@ -392,7 +392,7 @@
           "additionalProperties": false
         },
         {
-          "description": "The service's pending work, sent whenever it changes: everything in flight, queued or due. The service is idle when items is empty. next_due_ms is when its earliest timer that is not due yet falls due, as a Date.now value, or null.",
+          "description": "The service process's pending work, sent whenever it changes: everything in flight, queued or due. The process is idle when items has nothing but periodic work. next_due_ms is when its earliest timer that is not due yet and not periodic falls due, as a Date.now value, or null.",
           "type": "object",
           "required": ["type", "items", "next_due_ms"],
           "properties": {
@@ -424,12 +424,15 @@
           "additionalProperties": false
         },
         {
-          "description": "Something the service did, for the timeline's service stream. origin's process is service:<name>; the daemon fills in seq, t and run.",
+          "description": "Something the service did, for the timeline's service stream. origin's process is service:<name> for the service in hello; the daemon drops a record for any other, and fills in seq, t and run.",
           "type": "object",
           "required": ["type", "origin", "body"],
           "properties": {
             "type": { "const": "record" },
-            "origin": { "$ref": "timeline.schema.json#/$defs/Origin" },
+            "origin": {
+              "allOf": [{ "$ref": "timeline.schema.json#/$defs/Origin" }],
+              "properties": { "process": { "pattern": "^service:[a-z][a-z0-9_-]*$" } }
+            },
             "body": { "$ref": "timeline.schema.json#/$defs/ServiceBody" }
           },
           "additionalProperties": false
@@ -466,15 +469,16 @@
       "description": "Sent by the daemon to a service probe. welcome answers hello and is not answered. Every other command carries an id and is answered by a reply with that id: clock.advance and clock.now with a ProbeClockState, as in the page.",
       "oneOf": [
         {
-          "description": "Admits the probe and tells it the world's clock: its mode, its position as a Date.now value, and the random seed. Under a real clock the probe takes nothing over and only reports work.",
+          "description": "Admits the probe and tells it the world's clock (its mode, its position as a Date.now value), the random seed, and the service's declared periodic work, so the probe can mark work declared under those names as periodic. Under a real clock the probe takes nothing over and only reports work.",
           "type": "object",
-          "required": ["type", "session", "clock", "now_ms", "seed"],
+          "required": ["type", "session", "clock", "now_ms", "seed", "periodic"],
           "properties": {
             "type": { "const": "welcome" },
             "session": { "type": "string", "minLength": 1 },
             "clock": { "enum": ["virtual", "real"] },
             "now_ms": { "type": "number" },
-            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "periodic": { "type": "array", "items": { "$ref": "services.schema.json#/$defs/PeriodicWork" } }
           },
           "additionalProperties": false
         },

@@ -27,7 +27,7 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     pub runtime: Runtime,
-    /// The port it listens on; Plumb also sets `PORT`.
+    /// The port it listens on (1 or more); Plumb also sets `PORT`.
     pub port: u16,
     /// A path Plumb polls with `GET` until it answers 2xx, for a service
     /// without a probe.
@@ -46,10 +46,10 @@ pub struct Service {
 }
 
 impl Service {
-    /// Whether Plumb loads a probe into it: `probe` when given, otherwise
-    /// whether its runtime has a probe.
+    /// Whether Plumb loads a probe into it: never when its runtime has no
+    /// probe, otherwise unless `probe` is false.
     pub fn has_probe(&self) -> bool {
-        self.probe.unwrap_or(self.runtime.has_probe())
+        self.runtime.has_probe() && self.probe.unwrap_or(true)
     }
 }
 
@@ -127,5 +127,7 @@ mod tests {
         service.probe = None;
         service.runtime = Runtime::Other;
         assert!(!service.has_probe());
+        service.probe = Some(true);
+        assert!(!service.has_probe(), "other has no probe to load");
     }
 }

@@ -257,7 +257,8 @@ pub enum JobPhase {
 
 /// The body of an event on the service stream: one thing a service did, as
 /// its probe records it. A call from one service to another is on the
-/// network stream instead, where the world sees it.
+/// network stream instead, where the world sees it. The schema's rules that
+/// tie `status` and `error` to a phase are not checked here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServiceBody {

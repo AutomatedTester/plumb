@@ -270,7 +270,7 @@ test("the services types describe schema-valid tables, probe messages and events
   assert.ok(validate("services", "ServicesConfig", config));
   const trace_id = "e57fce2c132181f13b920beb08962d01";
   const messages: ServiceProbeMessage[] = [
-    { type: "hello", protocol: 1, service: "cart", runtime: "node 22", pid: 10, token: "t", probe: "plumb-probe-node 0.1.0" },
+    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "plumb-probe-node 0.1.0" },
     { type: "work", items: [{ kind: "request", id: "POST /cart", trace_id }], next_due_ms: null },
     { type: "escaped", api: "worker_threads" },
     { type: "log", level: "info", text: "up" },
@@ -280,7 +280,7 @@ test("the services types describe schema-valid tables, probe messages and events
   ];
   for (const m of messages) assert.ok(validate("protocol", "ServiceProbeMessage", m), JSON.stringify(m));
   const commands: ServiceProbeCommand[] = [
-    { type: "welcome", session: "s1", clock: "virtual", now_ms: 0, seed: 0 },
+    { type: "welcome", session: "s1", clock: "virtual", now_ms: 0, seed: 0, periodic: [] },
     { type: "clock.advance", id: 1, to_ms: 10 },
     { type: "clock.now", id: 2 },
   ];

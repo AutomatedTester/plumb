@@ -15,6 +15,16 @@ where
     Option::<T>::deserialize(d)
 }
 
+/// A field that may be `null` when present: present-and-null is
+/// `Some(Value::Null)`, unlike a plain `Option`, and absent (with
+/// `#[serde(default)]`) is `None`.
+fn present<'de, D>(d: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(d).map(Some)
+}
+
 /// The protocol's version marker, always `"2.0"`.
 pub const JSONRPC: &str = "2.0";
 
@@ -509,7 +519,8 @@ pub enum ServiceProbeMessage {
         /// Always 1.
         protocol: u64,
         service: String,
-        runtime: String,
+        /// The runtime and its version, such as `python 3.12.4`.
+        runtime_version: String,
         pid: u64,
         token: String,
         /// The probe's name and version.
@@ -541,10 +552,14 @@ pub enum ServiceProbeMessage {
         body: ServiceBody,
     },
     /// The answer to the command with the same id: exactly one of
-    /// `result` and `error`.
+    /// `result` and `error`. A `result` of `null` is `Some(Value::Null)`.
     Reply {
         id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
         result: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
@@ -590,6 +605,8 @@ pub enum ServiceProbeCommand {
         clock: ClockMode,
         now_ms: f64,
         seed: u32,
+        /// The service's declared periodic work.
+        periodic: Vec<crate::services::PeriodicWork>,
     },
     #[serde(rename = "clock.advance")]
     ClockAdvance { id: u64, to_ms: f64 },
