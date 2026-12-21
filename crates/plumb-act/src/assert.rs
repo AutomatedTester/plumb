@@ -256,8 +256,11 @@ mod tests {
     use crate::fake::{self, by_role_name, node, page, FakePage, FakeTimeline};
     use crate::ActConfig;
     use plumb_protocol::{
-        protocol::{ErrorKind, EventMatcher, HistoryPredicate, Locator, Outcome, StateExpectation},
-        timeline::Stream,
+        protocol::{
+            ErrorKind, EventMatcher, HistoryPredicate, Locator, Outcome, ServiceEventKind,
+            ServiceEventPhase, StateExpectation,
+        },
+        timeline::{Origin, Stream},
     };
     use serde_json::json;
 
@@ -697,6 +700,167 @@ mod tests {
         let runs = by_role_name("list", "  Runs ");
         let in_runs = within(by_role_name("button", "a\n"), runs);
         assert_eq!(tapped(in_runs, HistoryPredicate::Once), Outcome::Pass);
+    }
+
+    /// The cart asks pricing twice and queues an email, and pricing reads
+    /// its database once.
+    fn services_run() -> FakeTimeline {
+        let cart = "service:cart";
+        let pricing = "service:pricing";
+        let service = |process: &str, body| (Stream::Service, process.to_owned(), body);
+        let quote = |phase: &str, path: &str| {
+            let mut body =
+                json!({"kind": "request", "phase": phase, "method": "POST", "path": path});
+            if phase == "answered" {
+                body["status"] = json!(200);
+            }
+            service(pricing, body)
+        };
+        let events = vec![
+            service(
+                cart,
+                json!({"kind": "request", "phase": "received", "method": "POST", "path": "/orders"}),
+            ),
+            quote("received", "/quote?cart=1"),
+            service(
+                pricing,
+                json!({"kind": "query", "database": "pricing", "statement": "SELECT 1", "rows": 1}),
+            ),
+            quote("answered", "/quote?cart=1"),
+            quote("received", "/tiers"),
+            service(
+                cart,
+                json!({"kind": "job", "phase": "queued", "queue": "jobs", "job": "order-email",
+                       "id": "1"}),
+            ),
+        ];
+        let timeline = FakeTimeline::with(
+            events
+                .iter()
+                .map(|(stream, _, body)| (*stream, body.clone()))
+                .collect(),
+        );
+        for (event, (_, process, _)) in timeline.events.lock().unwrap().iter_mut().zip(events) {
+            event.origin = Some(Origin::process(process));
+        }
+        timeline
+    }
+
+    fn service() -> EventMatcher {
+        on(Stream::Service)
+    }
+
+    fn seen(subject: EventMatcher) -> Vec<u64> {
+        let params = history(HistoryPredicate::Once, subject, None);
+        assert_history(&services_run(), "r1", &params)
+            .unwrap()
+            .events
+            .unwrap()
+    }
+
+    #[test]
+    fn a_service_request_matches_on_its_process_phase_method_and_path() {
+        let quote = EventMatcher {
+            process: Some("service:pricing".into()),
+            kind: Some(ServiceEventKind::Request),
+            phase: Some(ServiceEventPhase::Received),
+            path: Some("/quote*".into()),
+            ..service()
+        };
+        assert_eq!(seen(quote), [1]);
+        let to_pricing = EventMatcher {
+            process: Some("service:pricing".into()),
+            phase: Some(ServiceEventPhase::Received),
+            ..service()
+        };
+        assert_eq!(seen(to_pricing.clone()), [1, 4]);
+        let whole_path = EventMatcher {
+            path: Some("/quote".into()),
+            ..service()
+        };
+        assert!(seen(whole_path).is_empty(), "a path without * is the whole");
+        let get = EventMatcher {
+            method: Some("GET".into()),
+            ..to_pricing
+        };
+        assert!(seen(get).is_empty());
+    }
+
+    #[test]
+    fn a_job_matches_on_its_kind_and_a_query_on_its_database() {
+        let email = EventMatcher {
+            job: Some("order-email".into()),
+            phase: Some(ServiceEventPhase::Queued),
+            ..service()
+        };
+        assert_eq!(seen(email), [5]);
+        let query = EventMatcher {
+            database: Some("pricing".into()),
+            ..service()
+        };
+        assert_eq!(seen(query), [2]);
+        let queries = EventMatcher {
+            kind: Some(ServiceEventKind::Query),
+            ..service()
+        };
+        assert_eq!(seen(queries), [2]);
+        let other = EventMatcher {
+            database: Some("cart".into()),
+            ..service()
+        };
+        assert!(seen(other).is_empty());
+    }
+
+    /// `never` would pass for a matcher that nothing can match.
+    #[test]
+    fn a_matcher_nothing_can_match_is_invalid_params() {
+        let kind = |kind, m| EventMatcher {
+            kind: Some(kind),
+            ..m
+        };
+        let phase = |phase, m| EventMatcher {
+            phase: Some(phase),
+            ..m
+        };
+        let path = EventMatcher {
+            path: Some("/quote".into()),
+            ..service()
+        };
+        let locator = EventMatcher {
+            locator: Some(by_role_name("button", "Pay")),
+            ..service()
+        };
+        let url = EventMatcher {
+            url: Some("/api/pay".into()),
+            ..service()
+        };
+        for (matcher, names) in [
+            (on(Stream::Span), "span"),
+            (kind(ServiceEventKind::Request, on(Stream::Network)), "kind"),
+            (phase(ServiceEventPhase::Queued, on(Stream::Log)), "phase"),
+            (kind(ServiceEventKind::Query, path.clone()), "path"),
+            (phase(ServiceEventPhase::Finished, path), "path"),
+            (
+                phase(
+                    ServiceEventPhase::Received,
+                    kind(ServiceEventKind::Query, service()),
+                ),
+                "phase",
+            ),
+            (locator, "locator"),
+            (url, "url"),
+        ] {
+            let error = assert_history(
+                &services_run(),
+                "r1",
+                &history(HistoryPredicate::Never, matcher.clone(), None),
+            )
+            .unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{matcher:?}");
+            assert!(error.message.contains(names), "{}", error.message);
+            let as_other = history(HistoryPredicate::Before, service(), Some(matcher));
+            assert!(assert_history(&services_run(), "r1", &as_other).is_err());
+        }
     }
 
     fn checkout_run_with_node_names() -> FakeTimeline {
