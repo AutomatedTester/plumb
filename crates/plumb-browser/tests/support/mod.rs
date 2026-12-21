@@ -16,7 +16,7 @@ use tokio::{
 };
 
 use plumb_protocol::{
-    timeline::{RunOutcome, Stream},
+    timeline::{Origin, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use plumb_timeline::{Hash, TimelineWriter};
@@ -121,7 +121,13 @@ impl TimelineWriter for FakeTimeline {
     fn run(&self) -> &str {
         "fake-run"
     }
-    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        _origin: Option<&Origin>,
+        body: Value,
+    ) -> ToolResult<u64> {
         if let Some(message) = self.fail_with.lock().unwrap().clone() {
             return Err(ToolError::Internal(message));
         }
