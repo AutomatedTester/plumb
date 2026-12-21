@@ -151,13 +151,87 @@ fn a_result_on_other_inputs_is_not_a_pass_of_these() {
 }
 
 #[test]
+fn a_target_that_had_no_tests_is_not_taken_to_have_none_now() {
+    let repo = Repo::new();
+    let targets: &[(&str, &[&str])] = &[("untested", &[])];
+    let driver = repo.driver(targets);
+    run_all(&driver);
+    assert!(driver.reached(&edited(&["untested/a"])).unwrap().is_empty());
+    repo.write("untested/a", "its first test");
+    let found = repo
+        .driver(targets)
+        .reached(&edited(&["untested/a"]))
+        .unwrap();
+    assert_eq!(ids(&found), ["x:untested"]);
+    assert!(!found[0].ran);
+}
+
+#[test]
+fn a_removed_root_file_counts_against_the_ecosystem_that_reads_it() {
+    let repo = Repo::new();
+    repo.write("lib/a", "lib");
+    let target = |id: &str| Target {
+        id: id.into(),
+        kind: TargetKind::Library,
+        inputs: vec![repo.0.path().join("lib/a")],
+        deps: vec![],
+        stamps: vec![],
+    };
+    let driver = Driver::new(repo.0.path()).with_adapter(Fake {
+        targets: vec![target("cargo:a"), target("npm:b")],
+    });
+    let removed = |file| {
+        let found = driver.reached(&edited(&[file])).unwrap();
+        ids(&found).join(" ")
+    };
+    assert_eq!(removed(".cargo/config.toml"), "cargo:a");
+    assert_eq!(removed("Cargo.lock"), "cargo:a");
+    assert_eq!(removed("package-lock.json"), "npm:b");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_counts_by_any_path_git_names_it_by() {
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new();
+    repo.write("lib/a", "lib");
+    repo.write("lib/sub/deep", "x");
+    repo.write("spec/s.json", "{}");
+    symlink("../spec/s.json", repo.0.path().join("lib/s.json")).unwrap();
+    let driver = repo.driver(&[("lib", &[]), ("other", &[])]);
+    // Where a linked input leads, and a submodule named as a whole.
+    for file in ["spec/s.json", "lib/sub"] {
+        let found = driver.reached(&edited(&[file])).unwrap();
+        assert_eq!(ids(&found), ["x:lib"], "{file}");
+    }
+    // The root itself reached through a link: the inputs are real paths.
+    let link = tempfile::tempdir().unwrap();
+    let root = link.path().join("root");
+    symlink(repo.0.path().canonicalize().unwrap(), &root).unwrap();
+    let real = repo.0.path().canonicalize().unwrap().join("lib/a");
+    let driver = Driver::new(&root).with_adapter(Fake {
+        targets: vec![Target {
+            id: "x:lib".into(),
+            kind: TargetKind::Library,
+            inputs: vec![real],
+            deps: vec![],
+            stamps: vec![],
+        }],
+    });
+    assert_eq!(
+        ids(&driver.reached(&edited(&["lib/a"])).unwrap()),
+        ["x:lib"]
+    );
+}
+
+#[test]
 fn a_removed_file_counts_against_the_targets_around_it() {
     let repo = Repo::new();
     let driver = repo.driver(&[("lib", &[]), ("other", &[])]);
     let found = driver.reached(&edited(&["lib/deep/gone"])).unwrap();
     assert_eq!(ids(&found), ["x:lib"]);
     assert_eq!(found[0].changes, ["lib/deep/gone"]);
-    // Nothing is left around it: a removal at the root names nobody.
+    // No adapter reads a file of this name at the root.
     assert!(driver.reached(&edited(&["gone"])).unwrap().is_empty());
 }
 
