@@ -1,0 +1,1 @@
+{"outcome":"answered","status":201,"headers":{"content-type":"application/json","location":"/orders/o-1042"},"body":{"order":"o-1042","total":"40.00"},"seq":12,"bytes":120,"handles":[]}
