@@ -548,3 +548,18 @@ async fn on_real_time_the_clock_reads_what_events_are_stamped_with() {
     assert!(now["t"].as_u64().unwrap() >= last, "{now} after {last}");
     api.end().await;
 }
+
+#[tokio::test]
+async fn a_check_on_a_service_that_records_nothing_is_refused_not_passed() {
+    let dir = repo(BOTH, "probe = false");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    for (process, why) in [("service:pricing", "probe"), ("service:nope", "slice")] {
+        let subject = json!({"stream": "service", "process": process, "path": "/quote"});
+        let params = json!({"predicate": "never", "subject": subject});
+        let error = api.call(Method::AssertHistory, params).await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+        assert!(error.message.contains(why), "{}", error.message);
+    }
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
