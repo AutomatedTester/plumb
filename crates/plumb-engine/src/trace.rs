@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 
 use plumb_protocol::timeline::{trace_context, Origin, Stream};
-use plumb_world::network::Tracer;
 use serde_json::Value;
 
 /// What a session is doing now.
@@ -14,9 +13,12 @@ enum Doing {
     /// Nothing that starts a trace.
     Nothing,
     /// A call whose action event, not yet written, will be the cause.
-    Acting,
-    /// The action, or other call, that events now come from.
-    Cause(String),
+    /// Until it is, what scrolling and aiming lead to comes from `aim-<n>`.
+    Acting(String),
+    /// A call that names its own cause.
+    Call(String),
+    /// The action, written with this number.
+    Action(String),
 }
 
 /// The causes of one session's events. The session's writer asks it about
@@ -26,11 +28,10 @@ pub(crate) struct Traces {
     /// The world's seed.
     seed: u32,
     doing: Doing,
-    /// What each network request came from, so that its response does too,
-    /// however late it is.
+    /// What each network request came from, by its id, decided once: when it
+    /// is written or sent on, whichever is first. So its header, its
+    /// redirects and its responses all agree, however late they are.
     requests: HashMap<String, Option<String>>,
-    /// Puts the trace on the browser's requests, once its network is gated.
-    tracer: Option<Tracer>,
     /// How many calls of each kind that name their own cause were made.
     calls: HashMap<&'static str, u64>,
 }
@@ -41,47 +42,49 @@ impl Traces {
             seed,
             doing: Doing::Nothing,
             requests: HashMap::new(),
-            tracer: None,
             calls: HashMap::new(),
         }
     }
 
-    pub(crate) fn set_tracer(&mut self, tracer: Tracer) {
-        self.tracer = Some(tracer);
-        self.trace_requests();
-    }
-
     /// A call starts whose action event becomes the cause of what follows.
     pub(crate) fn acting(&mut self) {
-        self.set(Doing::Acting);
+        let aim = self.next("aim");
+        self.doing = Doing::Acting(aim);
     }
 
     /// A call that writes no action event starts: what follows comes from
     /// `<kind>-<n>`, the run's `n`th such call.
     pub(crate) fn calling(&mut self, kind: &'static str) {
-        let n = self.calls.entry(kind).or_default();
-        *n += 1;
-        let cause = format!("{kind}-{n}");
-        self.set(Doing::Cause(cause));
+        let cause = self.next(kind);
+        self.doing = Doing::Call(cause);
     }
 
     /// The call has settled: what follows comes from none.
     pub(crate) fn done(&mut self) {
-        self.set(Doing::Nothing);
+        self.doing = Doing::Nothing;
     }
 
-    fn set(&mut self, doing: Doing) {
-        self.doing = doing;
-        self.trace_requests();
+    fn next(&mut self, kind: &'static str) -> String {
+        let n = self.calls.entry(kind).or_default();
+        *n += 1;
+        format!("{kind}-{n}")
     }
 
-    fn trace_requests(&self) {
-        if let Some(tracer) = &self.tracer {
-            tracer.set(match &self.doing {
-                Doing::Cause(cause) => Some(trace_context(self.seed, cause).traceparent()),
-                _ => None,
-            });
+    fn now(&self) -> Option<String> {
+        match &self.doing {
+            Doing::Nothing => None,
+            Doing::Acting(cause) | Doing::Call(cause) | Doing::Action(cause) => Some(cause.clone()),
         }
+    }
+
+    /// The `traceparent` the request with this id carries, if an action led
+    /// to it.
+    pub(crate) fn traceparent(&mut self, request: &str) -> Option<String> {
+        let now = self.now();
+        let cause = self.requests.entry(request.to_owned()).or_insert(now);
+        cause
+            .as_ref()
+            .map(|c| trace_context(self.seed, c).traceparent())
     }
 
     /// The cause and origin of the event numbered `seq`, given the ones its
@@ -98,30 +101,29 @@ impl Traces {
             Stream::Action | Stream::Tree | Stream::Network | Stream::Log if !own => "browser",
             _ => "plumb",
         };
-        if stream == Stream::Action && matches!(self.doing, Doing::Acting) {
+        if stream == Stream::Action && matches!(self.doing, Doing::Acting(_)) {
             // The action starts the trace its number names.
             let cause = seq.to_string();
             let origin = self.origin(process, Some(&cause), true);
-            self.set(Doing::Cause(cause));
+            self.doing = Doing::Action(cause);
             return (None, origin);
         }
-        let now = match &self.doing {
-            Doing::Cause(cause) => Some(cause.clone()),
-            _ => None,
-        };
+        let now = self.now();
         let cause = match stream {
             Stream::Network => {
                 let id = body["request"].as_str().unwrap_or_default();
                 let named = cause.map(str::to_owned);
                 if body["phase"] == "request" {
-                    let from = named.or(now);
-                    self.requests.insert(id.to_owned(), from.clone());
-                    from
+                    let first = self.requests.entry(id.to_owned());
+                    first.or_insert(named.or(now)).clone()
                 } else {
-                    named.or_else(|| self.requests.get(id).cloned().unwrap_or(now))
+                    let sent = self.requests.get(id).cloned();
+                    sent.unwrap_or_else(|| named.or(now))
                 }
             }
             Stream::Tree | Stream::Log if cause.is_none() => now,
+            // The writer names the advance's own event, which starts no trace.
+            Stream::Log if matches!(self.doing, Doing::Call(_)) => now,
             _ => cause.map(str::to_owned),
         };
         // A request belongs to the action's own span, which is the parent

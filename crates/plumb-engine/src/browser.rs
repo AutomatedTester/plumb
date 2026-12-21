@@ -680,7 +680,13 @@ impl Browsers {
                     )
                     .await?;
                     let _ = writer.annotator.set(gate.annotator());
-                    writer.trace(|t| t.set_tracer(gate.tracer()));
+                    // Weak: the writer holds the gate's annotator.
+                    let traced = Arc::downgrade(&writer);
+                    gate.trace_requests(move |id| {
+                        let writer = traced.upgrade()?;
+                        let mut traces = writer.traces.lock().expect("traces lock");
+                        traces.0.traceparent(id)
+                    });
                     Some(gate)
                 }
                 None => None,

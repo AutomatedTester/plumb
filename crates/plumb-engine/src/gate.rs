@@ -21,7 +21,7 @@ use plumb_protocol::{
 use plumb_world::{
     gate::{fits, Mode},
     host::HostPattern,
-    network::{Holder, Interceptor, Options, Tracer, Verdict, Verdicts},
+    network::{Holder, Interceptor, Options, Verdict, Verdicts},
     tape,
 };
 use serde_json::{json, Value};
@@ -116,9 +116,13 @@ impl SessionGate {
         }
     }
 
-    /// Puts the trace of the action under way on the browser's requests.
-    pub(crate) fn tracer(&self) -> Tracer {
-        self.interceptor.tracer()
+    /// Puts on each of the browser's requests the `traceparent` that `of`
+    /// answers for its id.
+    pub(crate) fn trace_requests(
+        &self,
+        of: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.interceptor.trace_requests(of);
     }
 
     /// The session is opening its app at `url`: the first such origin is

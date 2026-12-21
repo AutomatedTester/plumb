@@ -1494,8 +1494,7 @@ async fn requests_that_reach_the_network_carry_the_actions_trace() {
     assert!(!before.contains("traceparent"), "{before}");
 
     let parent = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01";
-    let tracer = gate.tracer();
-    tracer.set(Some(parent.into()));
+    gate.trace_requests(move |_| Some(parent.into()));
     let line = format!("traceparent: {parent}");
     let during = echoed(fetch(&browser, "/during").await);
     assert_eq!(during.matches(&line).count(), 1, "{during}");
@@ -1519,7 +1518,7 @@ async fn requests_that_reach_the_network_carry_the_actions_trace() {
     let crossed = echoed(fetch(&browser, &format!("{other}/crossed")).await);
     assert!(crossed.contains(&line), "{crossed}");
 
-    tracer.set(None);
+    gate.trace_requests(|_| None);
     let after = echoed(fetch(&browser, "/after").await);
     assert!(!after.contains("traceparent"), "{after}");
     let report = within(gate.stop()).await;
@@ -1538,9 +1537,7 @@ async fn a_tape_never_holds_the_trace() {
     ))
     .await
     .unwrap();
-    gate.tracer().set(Some(
-        "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01".into(),
-    ));
+    gate.trace_requests(|_| Some("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01".into()));
     within(browser.navigate(&format!("{origin}/")))
         .await
         .unwrap();
