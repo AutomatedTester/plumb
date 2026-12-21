@@ -3,6 +3,11 @@
 //! [`BidiClient`] sends commands, matches each reply to its command by id
 //! (replies may arrive in any order), and fans events out to every
 //! subscriber. It knows nothing about Chromium: any BiDi remote end works.
+//!
+//! Plumb's own commands are bounded ([`COMMAND_CEILING`]): a remote end
+//! that never answers one fails it as [`BidiError::Unanswered`], naming the
+//! command, instead of hanging whatever waits on it. Commands forwarded for
+//! a client wait as long as that client does ([`BidiClient::command_unbounded`]).
 
 use std::{
     collections::HashMap,
@@ -10,6 +15,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -20,6 +26,11 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_tungstenite::tungstenite::Message;
+
+/// How long Plumb waits for the answer to one of its own commands. Well
+/// above any wait Plumb asks of the browser (a page load may take 30
+/// seconds), and below the minutes a test runner allows a test.
+pub const COMMAND_CEILING: Duration = Duration::from_secs(60);
 
 /// How many events a slow subscriber may fall behind before it misses some.
 const EVENT_BUFFER: usize = 4096;
@@ -46,6 +57,9 @@ pub enum BidiError {
     /// The connection closed before the reply arrived.
     #[error("the BiDi connection closed")]
     Closed,
+    /// The remote end did not answer the command within the ceiling.
+    #[error("BiDi command {method} had no answer after {after_ms} ms")]
+    Unanswered { method: String, after_ms: u64 },
     /// The remote end sent something that is not BiDi.
     #[error("unexpected BiDi message: {0}")]
     Protocol(String),
@@ -90,6 +104,8 @@ pub struct BidiClient {
     taps: Arc<Mutex<Vec<Tap>>>,
     reader: JoinHandle<()>,
     closed: watch::Receiver<bool>,
+    /// How long [`BidiClient::command`] waits for an answer.
+    ceiling: Duration,
 }
 
 impl Drop for BidiClient {
@@ -191,11 +207,34 @@ impl BidiClient {
             taps,
             reader,
             closed,
+            ceiling: COMMAND_CEILING,
         })
     }
 
-    /// Sends a command and waits for its reply's `result`.
+    /// The same client, waiting `ceiling` for the answer to each command
+    /// instead of [`COMMAND_CEILING`].
+    pub fn with_command_ceiling(mut self, ceiling: Duration) -> Self {
+        self.ceiling = ceiling;
+        self
+    }
+
+    /// Sends a command and waits for its reply's `result`, at most the
+    /// client's ceiling: a command with no answer by then fails as
+    /// [`BidiError::Unanswered`], and its answer, if it comes, is dropped.
     pub async fn command(&self, method: &str, params: Value) -> Result<Value, BidiError> {
+        match tokio::time::timeout(self.ceiling, self.command_unbounded(method, params)).await {
+            Ok(reply) => reply,
+            Err(_) => Err(BidiError::Unanswered {
+                method: method.to_owned(),
+                after_ms: self.ceiling.as_millis() as u64,
+            }),
+        }
+    }
+
+    /// Sends a command and waits for its reply's `result` for as long as it
+    /// takes: for a client's own commands passed through, which may wait on
+    /// the page as long as that client chooses.
+    pub async fn command_unbounded(&self, method: &str, params: Value) -> Result<Value, BidiError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {

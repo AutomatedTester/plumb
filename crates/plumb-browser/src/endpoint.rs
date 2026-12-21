@@ -657,7 +657,9 @@ async fn pass_through(
     subscriptions: Arc<Mutex<Subscriptions>>,
     replies: mpsc::UnboundedSender<Message>,
 ) -> bool {
-    let result = bidi.command(&command.method, command.params.clone()).await;
+    let result = bidi
+        .command_unbounded(&command.method, command.params.clone())
+        .await;
     if let Ok(result) = &result {
         let unsubscribed = {
             let mut subs = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
