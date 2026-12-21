@@ -40,6 +40,8 @@ pub fn for_test(world: &World, test: &str) -> World {
             replace(&mut mine.viewport, &device.viewport);
         }
         replace(&mut out.snapshot, &o.snapshot);
+        replace(&mut out.slice, &o.slice);
+        replace(&mut out.faults, &o.faults);
     }
     out
 }
