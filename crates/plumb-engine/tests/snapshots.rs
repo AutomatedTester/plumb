@@ -117,6 +117,17 @@ impl Client {
         }
     }
 
+    /// The same, recording each test's tape.
+    fn recording(dir: &Path, options: LaunchOptions) -> Client {
+        let engine = Wired::new(Driver::new(dir), dir.join("timelines"))
+            .unwrap()
+            .with_browser(Some(options))
+            .recording_tapes();
+        Client {
+            daemon: Daemon::new(engine),
+        }
+    }
+
     async fn call(
         &self,
         method: Method,
@@ -273,6 +284,40 @@ async fn a_snapshot_outlives_the_engine_that_saved_it() {
     c.open(&s, &format!("http://127.0.0.1:{port}/")).await;
     assert_eq!(c.stored(&s).await, ["Theme dark", "Cookie sid=abc"]);
     c.end(&s).await;
+}
+
+/// A snapshot built while recording tapes saw the live network, and one
+/// built in replay saw the tapes, so neither is restored in the other mode.
+#[tokio::test]
+async fn a_snapshot_saved_while_recording_tapes_is_not_restored_in_replay() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve().await;
+    let recording = Client::recording(dir.path(), options.clone());
+    let saved = save(&recording, port).await;
+
+    let replaying = Client::new(dir.path(), options);
+    let (s, _) = replaying.session().await;
+    let restore = json!({"session": s, "id": key().id()});
+    let err = replaying
+        .call(Method::SnapshotRestore, restore)
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+    replaying.end(&s).await;
+
+    // Replay saves its own, and recording still restores the one it saved.
+    let replayed = save(&replaying, port).await;
+    assert_eq!(replayed["id"], saved["id"]);
+    let (s, _) = recording.session().await;
+    let restored = recording
+        .ok(
+            Method::SnapshotRestore,
+            json!({"session": s, "id": key().id()}),
+        )
+        .await;
+    assert_eq!(restored, saved);
+    recording.end(&s).await;
 }
 
 #[tokio::test]
