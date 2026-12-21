@@ -21,7 +21,7 @@ mod snapshots;
 pub mod view;
 pub mod world;
 
-pub use browser::{clock_preload_script, idle_preload_script, CLOCK_PROBE, IDLE_PROBE};
+pub use browser::{clock_preload_script, idle_preload_script, Launches, CLOCK_PROBE, IDLE_PROBE};
 
 use std::{
     collections::HashSet,
@@ -171,6 +171,11 @@ impl Wired {
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
         })
+    }
+
+    /// How many browsers this engine has launched.
+    pub fn launches(&self) -> browser::Launches {
+        self.browsers.launches()
     }
 
     /// Opens browser sessions with `options`; `None` makes every session a

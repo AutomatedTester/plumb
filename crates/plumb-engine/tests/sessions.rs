@@ -52,6 +52,7 @@ fn browser() -> Option<LaunchOptions> {
 
 struct Client {
     daemon: Daemon,
+    launches: plumb_engine::Launches,
     engine_timelines: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -64,6 +65,7 @@ impl Client {
             .unwrap()
             .with_browser(options);
         Client {
+            launches: engine.launches(),
             daemon: Daemon::new(engine),
             engine_timelines: timelines,
             _dir: dir,
@@ -454,4 +456,41 @@ fn a_dependency_hash_that_is_not_one_is_refused() {
         panic!("an engine took \"nope\" for a dependency hash");
     };
     assert!(e.to_string().contains("nope"), "{e}");
+}
+
+#[tokio::test]
+async fn an_ended_sessions_browser_is_kept_warm_for_the_next_one() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let start = || async {
+        let new = c.ok(Method::SessionNew, json!({})).await;
+        let s = new["session"].as_str().unwrap().to_owned();
+        c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+            .await;
+        s
+    };
+    let c = &c;
+    let end = |s: String| async move {
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    };
+
+    let first = start().await;
+    end(first).await;
+    // The next session takes the first one's browser, warm.
+    let second = start().await;
+    assert_eq!(c.launches.count(), 1);
+    // A session never shares a browser with one still running.
+    let third = start().await;
+    assert_eq!(c.launches.count(), 2);
+    end(second).await;
+    end(third).await;
+    let fourth = start().await;
+    end(fourth).await;
+    assert_eq!(c.launches.count(), 2);
+
+    // Shut down, the engine closes the browsers it kept warm.
+    c.daemon.shutdown().await;
+    let fifth = start().await;
+    end(fifth).await;
+    assert_eq!(c.launches.count(), 3);
 }
