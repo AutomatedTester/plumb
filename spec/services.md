@@ -175,7 +175,9 @@ are in the path, whatever name the service's SDK reports, and
 `OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf`; the receiver takes
 `http/json` too). It also sets `OTEL_TRACES_EXPORTER=otlp`,
 `OTEL_TRACES_SAMPLER=parentbased_always_on`, so the sampled flag in the
-`traceparent` Plumb sends is honoured, `OTEL_BSP_SCHEDULE_DELAY=0`,
+`traceparent` Plumb sends is honoured,
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE=1`, so each span leaves as soon as it ends
+and waits for no timer (the clock may be stopped),
 and `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` set to `none`. `env`
 cannot set any of these, nor `OTEL_SDK_DISABLED` or the traces-only
 endpoint and protocol, which would override them.
