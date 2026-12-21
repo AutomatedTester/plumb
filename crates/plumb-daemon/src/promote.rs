@@ -12,6 +12,25 @@ use serde_json::{Map, Value};
 pub struct Step {
     pub method: Method,
     pub params: Value,
+    /// The seq of the last event the call recorded in its run, where the
+    /// engine could tell: `session.fork` replays steps that end at or
+    /// before its point.
+    pub end: Option<u64>,
+}
+
+impl Step {
+    /// Whether `session.fork` replays this step: it acts, it does not
+    /// check.
+    pub fn replayed(&self) -> bool {
+        matches!(
+            self.method,
+            Method::AppOpen
+                | Method::ActPerform
+                | Method::ClockAdvance
+                | Method::SnapshotRestore
+                | Method::AppLifecycle
+        )
+    }
 }
 
 /// Whether a call of `method` that answered `result` belongs in a

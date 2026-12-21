@@ -14,9 +14,8 @@ use plumb_protocol::{
         Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
         ComponentMountResult, ContractCheckParams, ContractCheckResult, DivergeParams,
         DivergeResult, Error, GraphGapsParams, GraphGapsResult, HttpSendParams, HttpSendResult,
-        Node, RunItem, SessionForkParams, SessionForkResult, SessionPromoteParams, SessionSnapshot,
-        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        Node, RunItem, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -40,6 +39,17 @@ pub struct Session {
     /// refuses a world that needs one it lacks with
     /// [`crate::capability_denied`].
     pub capabilities: Vec<Capability>,
+    /// Where the session was forked from (`session.fork`), if it was. The
+    /// engine runs it in that run's world, its network answered from that
+    /// run's tapes, before the daemon replays the run's actions into it.
+    pub fork: Option<ForkPoint>,
+}
+
+/// A point in a finished run that a session was forked from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkPoint {
+    pub run: String,
+    pub seq: u64,
 }
 
 /// Where a promoted test goes, as [`Engine::promote_to`] decides.
@@ -182,11 +192,6 @@ pub trait Engine: Send + Sync + 'static {
     /// Checks a service's contracts with the services around it.
     async fn contract_check(&self, _: ContractCheckParams) -> EngineResult<ContractCheckResult> {
         ni("contract.check")
-    }
-
-    /// A new session branched from a point in a run.
-    async fn session_fork(&self, _: SessionForkParams) -> EngineResult<SessionForkResult> {
-        ni("session.fork")
     }
 
     /// Where `session.promote` writes a session's test: its path relative
