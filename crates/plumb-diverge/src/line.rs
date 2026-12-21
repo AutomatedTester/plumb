@@ -1,5 +1,7 @@
 //! The one-line report CI prints for a failing test.
 
+use std::collections::HashSet;
+
 use plumb_protocol::{
     protocol::{Cause, DivergenceKind},
     timeline::{Event, Stream},
@@ -195,7 +197,8 @@ pub(crate) fn cause(
 }
 
 /// The report followed by its causes, each after `because`: the deepest
-/// always, then as many of the nearest as fit.
+/// always, then as many of the nearest as fit. One in the same words as
+/// another, such as a call a service repeats, is said once.
 /// `left_out` more were not listed at all.
 pub(crate) fn with_causes(line: String, causes: &[Cause], left_out: usize) -> String {
     let Some((deepest, nearer)) = causes.split_last() else {
@@ -206,6 +209,8 @@ pub(crate) fn with_causes(line: String, causes: &[Cause], left_out: usize) -> St
     let last = words(deepest);
     // Room for the deepest and for saying how many were left out.
     let room = MAX_WITH_CAUSES - last.chars().count() - 24;
+    let mut said = HashSet::from([deepest.line.as_str()]);
+    let nearer: Vec<&Cause> = nearer.iter().filter(|c| said.insert(&c.line)).collect();
     let mut left = nearer.len() + left_out;
     for c in nearer {
         let next = words(c);
