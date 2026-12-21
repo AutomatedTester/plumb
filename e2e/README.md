@@ -22,6 +22,7 @@ snapshots/*.ts     setup functions that build the browser state a test starts fr
 src/sim.ts         a simulated daemon over testdata/timelines, the suite's default target
 src/lint.ts        the no-sleep lint; also requires each suite file's `// @live` header
 src/outcome.ts     tells tool errors apart from the app's failures
+src/stages.ts      the stages `npm test` runs, every one even after a failure
 ```
 
 ## Running
@@ -39,6 +40,11 @@ PLUMB_E2E_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own
 ```
+
+`npm test` runs every stage (lint, unit tests and the simulated suite, the
+mock daemon, a real daemon, rung 1) even when an earlier one fails, then
+fails if any did and names them. A live view broken early still reaches the
+real daemon, whose failing tests name their first divergence.
 
 `PLUMB_E2E_DAEMON` picks what the suite talks to:
 
