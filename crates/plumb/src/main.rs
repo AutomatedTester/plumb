@@ -6,6 +6,7 @@
 //! a session denied a capability exits 3 too, spec/agents.md).
 
 mod client;
+mod gaps;
 mod mcp;
 mod methods;
 mod tapes;
@@ -19,8 +20,8 @@ use plumb_daemon::Daemon;
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
-        Capability, DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome,
-        RunResult, TimelineQueryResult,
+        Capability, DivergeOutcome, DivergeParams, DivergeResult, GraphGapsParams, ItemOutcome,
+        Method, Outcome, RunResult, TimelineQueryResult,
     },
     timeline::Stream,
 };
@@ -134,6 +135,21 @@ enum Command {
         /// passing run of the same test at the nearest ancestor commit.
         #[arg(long)]
         baseline: Option<String>,
+        /// Byte budget for the reply.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Print what the change since a base commit leaves untested: the tests
+    /// it reaches, new elements no test acts on, changed code no test
+    /// checks, and tests a failure kept from running, each with the commands
+    /// that act on it. Runs no tests, and exits 0 whatever it finds.
+    Gaps {
+        /// The commit to compare with: a hash, branch or tag. Default: the
+        /// nearest commit whose passing runs are the baseline.
+        #[arg(long, value_name = "REVISION")]
+        base: Option<String>,
         /// Byte budget for the reply.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: Option<u64>,
@@ -553,6 +569,22 @@ async fn main() -> ExitCode {
                 max_bytes,
             };
             client_run(daemon, |mut c| async move { diverge(&mut c, params).await }).await
+        }
+        Command::Gaps {
+            base,
+            max_bytes,
+            daemon,
+        } => {
+            let params = GraphGapsParams {
+                base,
+                lists: None,
+                max_bytes,
+            };
+            client_run(
+                daemon,
+                |mut c| async move { gaps::gaps(&mut c, params).await },
+            )
+            .await
         }
     };
     ExitCode::from(code)

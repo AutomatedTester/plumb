@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 
 use plumb_protocol::{
-    protocol::{DivergeResult, Error, ErrorKind, Method, RunResult},
+    protocol::{DivergeResult, Error, ErrorKind, GraphGapsResult, Method, RunResult},
     validate::{PROTOCOL_SCHEMA, SERVICES_SCHEMA, TIMELINE_SCHEMA, WORLD_SCHEMA},
 };
 use serde_json::{Map, Value};
@@ -360,7 +360,7 @@ fn outcome_code(result: &Value) -> u8 {
 }
 
 /// Prints a result for people: a run as the short commands print it, a
-/// divergence in one line, anything else as indented JSON.
+/// divergence in one line, gaps as lists, anything else as indented JSON.
 fn show(method: Method, result: Value) -> u8 {
     let unreadable = |e: serde_json::Error| {
         eprintln!(
@@ -379,6 +379,13 @@ fn show(method: Method, result: Value) -> u8 {
                 eprintln!("{}", f.report());
                 f.exit_code()
             }),
+            Err(e) => unreadable(e),
+        },
+        Method::GraphGaps => match serde_json::from_value::<GraphGapsResult>(result) {
+            Ok(found) => {
+                print!("{}", crate::gaps::report(&found));
+                0
+            }
             Err(e) => unreadable(e),
         },
         _ => {
