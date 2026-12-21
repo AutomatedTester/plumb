@@ -17,7 +17,7 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, GraphGapsParams,
+        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, GapList, GraphGapsParams,
         GraphGapsResult, ItemOutcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Stream},
@@ -145,8 +145,9 @@ impl Engine for Shared {
         if p.base.as_deref() == Some("nope") {
             return Err(Error::new(ErrorKind::NotFound, "no revision \"nope\""));
         }
+        let asked = |list| p.lists.as_ref().map_or(true, |l| l.contains(&list));
         let finding = |id: &str, target: &str, line: &str, next: Value| json!({"id": id, "target": target, "line": line, "next": [next]});
-        Ok(serde_json::from_value(json!({
+        let mut reply: GraphGapsResult = serde_json::from_value(json!({
             "base": "0123456789abcdef0123456789abcdef01234567",
             "run": [],
             "unexercised": [finding(
@@ -164,7 +165,17 @@ impl Engine for Shared {
             "bytes": 0,
             "handles": []
         }))
-        .unwrap())
+        .unwrap();
+        if !asked(GapList::Run) {
+            reply.run = None;
+        }
+        if !asked(GapList::Unexercised) {
+            reply.unexercised = None;
+        }
+        if !asked(GapList::Blocked) {
+            reply.blocked = None;
+        }
+        Ok(reply)
     }
 }
 
@@ -644,13 +655,13 @@ run: none
 
 unexercised: new elements no test acts on
   the new button "Empty cart" is on screen in 8 tests and no test acts on it
-    plumb session new --test 'a b'  # it shows it
+    plumb session new --test 'a b' --daemon URL  # it shows it
 
 unverified: not worked out
 
 blocked: tests an earlier failure kept from running
   pricing::quote failed, so not run: 9 tests of npm:shop
-    plumb test run --selection affected
+    plumb test run --selection affected --daemon URL
 "#;
 
 #[test]
@@ -659,14 +670,43 @@ fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
     let url = daemon(fake.clone());
     let (code, out, err) = run(&["gaps", "--base", "trunk", "--daemon", &url]);
     assert_eq!(code, 0, "gaps are not a failure: {err}");
-    assert_eq!(out, GAPS);
+    let printed = GAPS.replace("URL", &url);
+    assert_eq!(out, printed);
     assert_eq!(
         fake.calls.lock().unwrap().as_slice(),
         ["graph.gaps {\"base\":\"trunk\"}"]
     );
     // The method's own command reads the same.
     let (code, out, err) = run(&["graph", "gaps", "--daemon", &url]);
-    assert_eq!((code, out.as_str()), (0, GAPS), "{err}");
+    assert_eq!((code, out), (0, printed), "{err}");
+}
+
+#[test]
+fn gaps_never_reads_a_cut_reply_as_nothing_found() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let (code, out, err) = run(&["gaps", "--max-bytes", "400", "--daemon", &url]);
+    assert_eq!(code, 0, "{err}");
+    // The reply does not fit, so the daemon sends the last list empty.
+    assert!(!out.contains("blocked: none\n"), "{out}");
+    assert!(
+        out.contains("blocked: none shown, as the reply was cut"),
+        "{out}"
+    );
+    assert!(out.contains("larger --max-bytes"), "{out}");
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        ["graph.gaps {\"max_bytes\":400}"]
+    );
+}
+
+#[test]
+fn graph_gaps_prints_only_the_lists_asked_for() {
+    let url = daemon(Arc::new(Fake::default()));
+    let ask = ["graph", "gaps", "--lists", r#"["run"]"#, "--daemon", &url];
+    let (code, out, err) = run(&ask);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "changes since 0123456789ab\n\nrun: none\n");
 }
 
 #[test]
