@@ -22,7 +22,7 @@ export const METHODS = [
   "session.fork",
   "session.promote",
   "graph.gaps",
-  "world.lifecycle",
+  "app.lifecycle",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -108,28 +108,31 @@ export type Owner = (typeof OWNERS)[number];
 
 export const PLATFORM_NAMES = ["web", "android", "ios"] as const;
 
-/** Where a session's app runs, as a fact; absent means web. See spec/platforms.md. */
-export interface Platform {
-  name: (typeof PLATFORM_NAMES)[number];
-  /** For web only: the browser. */
-  browser?: string;
-  /** The browser's version for web, the operating system's otherwise. */
-  version?: string;
-  form?: "desktop" | "tablet" | "phone";
-}
+export type PlatformName = (typeof PLATFORM_NAMES)[number];
+
+/** A device's form; on web it follows the viewport's width. */
+export const FORMS = ["desktop", "tablet", "phone"] as const;
+
+export type Form = (typeof FORMS)[number];
+
+/** Where a session's app runs, as a fact; absent means web. version is the
+ * browser's for web and the operating system's otherwise. See spec/platforms.md. */
+export type Platform =
+  | { name: "web"; browser?: string; version?: string; form?: Form }
+  | { name: "android" | "ios"; version?: string; form?: Form };
 
 /** Something the platform does to the app. See spec/platforms.md. */
 export const LIFECYCLE_EVENTS = ["background", "foreground", "terminate", "open_link", "push", "install_over"] as const;
 
 export type Lifecycle = (typeof LIFECYCLE_EVENTS)[number];
 
-/** world.lifecycle: url goes with open_link and payload with push, and only there. */
-export type WorldLifecycleParams =
+/** app.lifecycle: url goes with open_link and payload with push, and only there. */
+export type AppLifecycleParams =
   | { session: string; event: "open_link"; url: string }
   | { session: string; event: "push"; payload: Record<string, unknown> }
   | { session: string; event: Exclude<Lifecycle, "open_link" | "push"> };
 
-export interface WorldLifecycleResult {
+export interface AppLifecycleResult {
   version: number;
   seq: number;
 }
@@ -167,7 +170,7 @@ export const PROBE_GLOBAL = "__plumbProbe";
  * unhandled input, a timer due at or before the clock's position, and the
  * virtual clock's move (one per `clock.advance`).
  */
-export const BUSY_REASONS = ["load", "input", "timer", "clock"] as const;
+export const BUSY_REASONS = ["load", "input", "timer", "clock", "lifecycle"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
@@ -413,6 +416,8 @@ export interface Run {
   test?: string;
   /** The full git commit the run was built from. */
   commit?: string;
+  /** Where the run's app ran; absent means web. */
+  platform?: Platform;
 }
 
 /** A frame event of a run, fetchable from the blob store by its hash. */
@@ -745,7 +750,7 @@ export interface Methods {
   "session.fork": { params: SessionForkParams; result: SessionForkResult };
   "session.promote": { params: SessionPromoteParams; result: SessionPromoteResult };
   "graph.gaps": { params: GraphGapsParams; result: GraphGapsResult };
-  "world.lifecycle": { params: WorldLifecycleParams; result: WorldLifecycleResult };
+  "app.lifecycle": { params: AppLifecycleParams; result: AppLifecycleResult };
 }
 
 export interface ActPerformResult {

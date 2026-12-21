@@ -18,11 +18,16 @@ chooses it, through its browser or device.
 | `name` | `web` (in a browser), `android` or `ios` (natively, on a device or emulator) |
 | `browser` | for `web` only: the browser, such as `chrome` or `firefox` |
 | `version` | the browser's version for `web`, the operating system's otherwise |
-| `form` | `desktop`, `tablet` or `phone`, from the world's device |
+| `form` | `desktop`, `tablet` or `phone`: the device's, or on web the world's viewport width (phone below 600 CSS pixels, tablet below 1024, desktop otherwise) |
 
 A daemon that does not report `platform` runs web apps. A test that only
-makes sense on one platform reads `platform.name` and reports a skip; it
-never branches its steps on it.
+makes sense on one platform reads `Session.platform` in `client/ts` and
+reports a skip; it never branches its steps on it.
+
+Each run records its platform (`Run.platform`), and divergence takes a
+baseline only from runs on the same platform ([diverge.md](diverge.md)).
+Snapshots are web only for now; their inputs will gain the platform when
+a native platform can save one.
 
 ## One tree, many owners
 
@@ -49,27 +54,50 @@ and an iOS button trait are both `button`).
 
 Some things happen to an app that the app does not do itself: it goes to
 the background, the platform ends it, a link or a push message arrives.
-`world.lifecycle` (`WorldLifecycleParams`) makes one happen, as part of
-the world, then answers once the app has settled, like `act.perform`.
+`app.lifecycle` (`AppLifecycleParams`) makes one happen, then answers
+once the app has settled, like `act.perform`. It is an `app` method
+because it acts on the app, beside `app.open`; the client calls it as
+`session.lifecycle(...)`.
 
 | Event | Web | Android and iOS |
 | --- | --- | --- |
 | `background` | the page becomes hidden | the app leaves the screen |
-| `foreground` | the page becomes visible | the app comes back |
-| `terminate` | the page is discarded; the next `foreground` reloads it | the platform ends the app's process |
+| `foreground` | the page becomes visible; after `terminate`, its URL opens again in the same user context | the app comes back, or starts again after `terminate` |
+| `terminate` | the browsing context is closed | the platform ends the app's process |
 | `open_link` (`url`) | the page navigates to `url` | the platform opens `url` as a deep link |
-| `push` (`payload`) | the service worker gets a push event | the app gets a push message |
+| `push` (`payload`) | the service worker gets a `push` event | the app gets a push message |
 | `install_over` | none | the app is updated in place to the build under test, keeping its data |
 
 `url` goes with `open_link` and `payload` with `push`, and with nothing
-else. An event the platform has none of fails with `invalid_params`, whose
-`choices` list the events it has.
+else. The payload is delivered as its JSON text, so `event.data.json()`
+returns it on web; native drivers put it in the platform's data fields.
+
+An event the platform has none of fails with `invalid_params`, whose
+`choices` list the events it has. An event the platform has but Plumb
+cannot send there yet fails with `not_implemented`, a tool error, never
+the app's failure. WebDriver BiDi has no command for page visibility or
+push today, so on web Plumb sends `background` and `foreground` by
+switching the active browsing context, and `push` only where the browser
+offers a way to deliver one; elsewhere they fail with `not_implemented`.
+
+### Settling, the clock and the timeline
 
 Plumb records each event on the action stream before the app reacts
-(`LifecycleBody`: `source: "plumb"`, `event: "lifecycle"`, `kind`), so
-divergence sees it as an input like any action, and replay and
-`session.fork` send it again at the same point. `session.promote` writes
-it as a step of the test.
+(`LifecycleBody`: `source: "plumb"`, `event: "lifecycle"`, `kind`), with
+the next action id as its `cause`, so the app's reaction is traced to it
+([services.md](services.md)) and divergence sees it as an input like any
+action. Replay and `session.fork` send it again at the same point, and
+`session.promote` writes it as a `session.lifecycle(...)` step.
+
+The top-level document's probe marks the event with a `lifecycle` busy
+([probe.md](probe.md)), and Plumb settles on the idle after it. A push
+runs in a service worker, which has no probe: Plumb answers once the
+worker's handler has finished and the page is idle. The virtual clock
+does not move on its own while the page is hidden, as at any other time.
+
+After `terminate` the app has no tree: `app.lifecycle` returns the last
+tree version, and `tree.get` and `act.perform` fail with `not_actionable`
+until `foreground` starts the app again.
 
 ## Changing it
 

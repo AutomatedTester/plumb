@@ -17,7 +17,7 @@
         "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
         "origin": { "$ref": "#/$defs/Origin" },
         "body": {
-          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, and on the service stream a ServiceBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody.",
+          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, and on the service stream a ServiceBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody and one whose event is lifecycle a LifecycleBody.",
           "oneOf": [{ "type": "object", "not": { "required": ["blob"] } }, { "$ref": "#/$defs/BlobRef" }]
         }
       },
@@ -93,7 +93,8 @@
         },
         "dep_hash": { "$ref": "#/$defs/Hash" },
         "test": { "description": "The test this run checked, as RunItem.name gives it.", "type": "string" },
-        "commit": { "description": "The git commit the run was built from: a full SHA-1 or SHA-256 object name.", "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+        "commit": { "description": "The git commit the run was built from: a full SHA-1 or SHA-256 object name.", "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "platform": { "description": "Where the run's app ran; absent means web. Divergence takes a baseline only from runs on the same platform.", "$ref": "protocol.schema.json#/$defs/Platform" }
       },
       "additionalProperties": false
     },
@@ -252,7 +253,7 @@
       ]
     },
     "LifecycleBody": {
-      "description": "Plumb's record, on the action stream, of a lifecycle event it sent the app (protocol world.lifecycle): kind is the event, url and payload as it was sent. Written when the event is sent, before the app reacts, so what the app does follows it.",
+      "description": "Plumb's record, on the action stream, of a lifecycle event it sent the app (protocol app.lifecycle): kind is the event, url and payload as it was sent, with the same rule as AppLifecycleParams. Written when the event is sent, before the app reacts, so what the app does follows it. Its Event carries the next action id as cause, as an action does, so the app's reaction is traced to it.",
       "type": "object",
       "required": ["source", "event", "kind"],
       "properties": {
@@ -262,6 +263,18 @@
         "url": { "type": "string", "minLength": 1 },
         "payload": { "type": "object" }
       },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "open_link" } } },
+          "then": { "required": ["url"] },
+          "else": { "not": { "required": ["url"] } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "push" } } },
+          "then": { "required": ["payload"] },
+          "else": { "not": { "required": ["payload"] } }
+        }
+      ],
       "additionalProperties": false
     },
     "SnapshotRestoredBody": {

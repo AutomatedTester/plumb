@@ -61,7 +61,7 @@
         "session.fork",
         "session.promote",
         "graph.gaps",
-        "world.lifecycle"
+        "app.lifecycle"
       ]
     },
     "McpToolName": {
@@ -317,8 +317,8 @@
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
-      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. See spec/probe.md.",
-      "enum": ["load", "input", "timer", "clock"]
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. lifecycle: the daemon has just sent app.lifecycle; each such event produces exactly one busy whose only reason is lifecycle, and the daemon settles on the idle after it. See spec/probe.md.",
+      "enum": ["load", "input", "timer", "clock", "lifecycle"]
     },
     "ProbeCommand": {
       "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register and mark.",
@@ -560,7 +560,7 @@
       "additionalProperties": false
     },
     "Platform": {
-      "description": "Where the session's app runs, as a fact for the client to read, not a setting. name: web (in a browser), android or ios (natively, on a device or emulator). browser: for web, the browser (chrome, firefox). version: the browser's version for web, the operating system's for android and ios. form: the device's form, from the world's device (desktop, tablet or phone). A daemon that predates platforms leaves platform out, which means web. See spec/platforms.md.",
+      "description": "Where the session's app runs, as a fact for the client to read, not a setting. name: web (in a browser), android or ios (natively, on a device or emulator). browser: for web only, the browser (chrome, firefox). version: the browser's version for web, the operating system's for android and ios. form: the device's form; on web it follows the world's viewport width (phone below 600 CSS pixels, tablet below 1024, desktop otherwise). A daemon that predates platforms leaves platform out, which means web. See spec/platforms.md.",
       "type": "object",
       "required": ["name"],
       "properties": {
@@ -574,11 +574,11 @@
       "additionalProperties": false
     },
     "Lifecycle": {
-      "description": "Something the platform does to the app that the app does not do itself. background: the app leaves the screen (the page is hidden on web). foreground: it comes back. terminate: the platform ends the app's process; on web the page is discarded, and the next foreground reloads it. open_link: the platform hands the app a link (url), as a deep link or by navigating. push: a push message arrives (payload). install_over: the app is updated in place to the build under test, keeping its data. A platform without an event (install_over on web) fails the call with invalid_params, whose choices list the events it has. See spec/platforms.md.",
+      "description": "Something the platform does to the app that the app does not do itself. background: the app leaves the screen. foreground: it comes back. terminate: the platform ends the app; the next foreground starts it again. open_link: the platform hands the app a link (url). push: a push message arrives (payload, delivered as its JSON text). install_over: the app is updated in place to the build under test, keeping its data. An event the platform has none of (install_over on web) fails with invalid_params, whose choices list the events it has; one the platform has but Plumb cannot send there yet fails with not_implemented. spec/platforms.md says how each is sent on each platform.",
       "enum": ["background", "foreground", "terminate", "open_link", "push", "install_over"]
     },
-    "WorldLifecycleParams": {
-      "description": "Sends the session's app a lifecycle event, then answers once the app has settled, as act.perform does. url is required for open_link and payload for push, and neither is allowed otherwise. Plumb records it on the action stream (timeline LifecycleBody).",
+    "AppLifecycleParams": {
+      "description": "Sends the session's app a lifecycle event, then answers once the app has settled after the event's lifecycle busy mark, as act.perform does after an input's. url is required for open_link and payload for push, and neither is allowed otherwise. Plumb records it on the action stream (timeline LifecycleBody).",
       "type": "object",
       "required": ["session", "event"],
       "properties": {
@@ -601,8 +601,8 @@
       ],
       "additionalProperties": false
     },
-    "WorldLifecycleResult": {
-      "description": "The tree version once the app settled after the event, and the seq of the event's record on the action stream.",
+    "AppLifecycleResult": {
+      "description": "The tree version once the app settled after the event (after terminate, the last version before it), and the seq of the event's record on the action stream.",
       "type": "object",
       "required": ["version", "seq"],
       "properties": {

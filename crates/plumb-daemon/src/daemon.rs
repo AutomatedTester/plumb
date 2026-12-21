@@ -199,9 +199,7 @@ impl Daemon {
             Method::SessionPromote => {
                 to_value(engine.session_promote(session, decode(params)?).await?)
             }
-            Method::WorldLifecycle => {
-                to_value(engine.world_lifecycle(session, decode(params)?).await?)
-            }
+            Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -223,7 +221,7 @@ impl Dispatch for Daemon {
             | Method::SnapshotSave
             | Method::SnapshotRestore
             | Method::SessionPromote
-            | Method::WorldLifecycle => self.in_session(method, params).await,
+            | Method::AppLifecycle => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;

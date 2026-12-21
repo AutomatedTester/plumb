@@ -83,7 +83,7 @@ impl Dispatch for Mock {
                 "path": "suite/mock.e2e.ts", "test": "mock", "run": RUN, "code": ""
             }),
             Method::GraphGaps => json!({"base": "0".repeat(40), "bytes": 0, "handles": []}),
-            Method::WorldLifecycle => json!({"version": 0, "seq": 0}),
+            Method::AppLifecycle => json!({"version": 0, "seq": 0}),
             Method::ContractCheck => json!({
                 "outcome": "pass", "run": RUN, "checked": 0, "findings": [], "bytes": 0
             }),

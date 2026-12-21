@@ -114,12 +114,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "Service" => roundtrip_as::<Service>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
-        "WorldLifecycleParams" => {
-            roundtrip_as::<plumb_protocol::protocol::WorldLifecycleParams>(value)
-        }
-        "WorldLifecycleResult" => {
-            roundtrip_as::<plumb_protocol::protocol::WorldLifecycleResult>(value)
-        }
+        "AppLifecycleParams" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleParams>(value),
+        "AppLifecycleResult" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleResult>(value),
         "LifecycleBody" => roundtrip_as::<plumb_protocol::timeline::LifecycleBody>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
     }
@@ -325,7 +321,8 @@ fn the_probe_channel_and_global_match_the_schema() {
             plumb_protocol::protocol::BUSY_LOAD,
             plumb_protocol::protocol::BUSY_INPUT,
             plumb_protocol::protocol::BUSY_TIMER,
-            plumb_protocol::protocol::BUSY_CLOCK
+            plumb_protocol::protocol::BUSY_CLOCK,
+            plumb_protocol::protocol::BUSY_LIFECYCLE
         ])
     );
 }
@@ -522,34 +519,17 @@ fn capabilities_match_the_schema() {
 
 #[test]
 fn platform_owner_and_lifecycle_names_match_the_schema() {
-    use plumb_protocol::protocol::{Lifecycle, Owner, PlatformName};
+    use plumb_protocol::protocol::{Form, Lifecycle, Owner, PlatformName};
+    fn names<T: Serialize>(all: &[T]) -> Value {
+        all.iter()
+            .map(|v| serde_json::to_value(v).unwrap())
+            .collect()
+    }
     let schema = read_json(&spec_dir().join("protocol.schema.json"));
-    let names = |all: Vec<Value>| Value::Array(all);
-    assert_eq!(
-        schema["$defs"]["Owner"]["enum"],
-        names(
-            Owner::ALL
-                .iter()
-                .map(|o| serde_json::to_value(o).unwrap())
-                .collect()
-        )
-    );
-    assert_eq!(
-        schema["$defs"]["Lifecycle"]["enum"],
-        names(
-            Lifecycle::ALL
-                .iter()
-                .map(|o| serde_json::to_value(o).unwrap())
-                .collect()
-        )
-    );
-    assert_eq!(
-        schema["$defs"]["Platform"]["properties"]["name"]["enum"],
-        names(
-            PlatformName::ALL
-                .iter()
-                .map(|o| serde_json::to_value(o).unwrap())
-                .collect()
-        )
-    );
+    let defs = &schema["$defs"];
+    assert_eq!(defs["Owner"]["enum"], names(&Owner::ALL));
+    assert_eq!(defs["Lifecycle"]["enum"], names(&Lifecycle::ALL));
+    let platform = &defs["Platform"]["properties"];
+    assert_eq!(platform["name"]["enum"], names(&PlatformName::ALL));
+    assert_eq!(platform["form"]["enum"], names(&Form::ALL));
 }

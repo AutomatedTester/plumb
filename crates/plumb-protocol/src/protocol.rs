@@ -72,8 +72,8 @@ pub enum Method {
     SessionPromote,
     #[serde(rename = "graph.gaps")]
     GraphGaps,
-    #[serde(rename = "world.lifecycle")]
-    WorldLifecycle,
+    #[serde(rename = "app.lifecycle")]
+    AppLifecycle,
 }
 
 impl Method {
@@ -98,7 +98,7 @@ impl Method {
         Method::SessionFork,
         Method::SessionPromote,
         Method::GraphGaps,
-        Method::WorldLifecycle,
+        Method::AppLifecycle,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -125,7 +125,7 @@ impl Method {
             Method::SessionFork => Some("SessionForkParams"),
             Method::SessionPromote => Some("SessionPromoteParams"),
             Method::GraphGaps => Some("GraphGapsParams"),
-            Method::WorldLifecycle => Some("WorldLifecycleParams"),
+            Method::AppLifecycle => Some("AppLifecycleParams"),
         }
     }
 
@@ -150,7 +150,7 @@ impl Method {
             Method::SessionFork => Some("SessionForkResult"),
             Method::SessionPromote => Some("SessionPromoteResult"),
             Method::GraphGaps => Some("GraphGapsResult"),
-            Method::WorldLifecycle => Some("WorldLifecycleResult"),
+            Method::AppLifecycle => Some("AppLifecycleResult"),
         }
     }
 
@@ -177,7 +177,7 @@ impl Method {
             Method::SessionFork => "session.fork",
             Method::SessionPromote => "session.promote",
             Method::GraphGaps => "graph.gaps",
-            Method::WorldLifecycle => "world.lifecycle",
+            Method::AppLifecycle => "app.lifecycle",
         }
     }
 
@@ -582,6 +582,10 @@ pub const BUSY_TIMER: &str = "timer";
 /// The busy reason that marks a move of the virtual clock: each
 /// `clock.advance` produces exactly one busy with only this reason.
 pub const BUSY_CLOCK: &str = "clock";
+
+/// The busy reason that marks a lifecycle event: each `app.lifecycle`
+/// produces exactly one busy with only this reason.
+pub const BUSY_LIFECYCLE: &str = "lifecycle";
 
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
@@ -1583,30 +1587,12 @@ pub struct FrameRef {
     pub blob: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_session_snapshot_carries_its_keys_id_and_gives_the_key_back() {
-        let key = SnapshotKey {
-            name: "two-runs-one-failed".into(),
-            setup: "e2e/snapshots/runs.ts#twoRunsOneFailed".into(),
-            inputs: format!("sha256:{}", "ab".repeat(32)),
-        };
-        let snapshot = SessionSnapshot::new(&key, true);
-        assert_eq!(snapshot.id, key.id());
-        assert!(snapshot.restored);
-        assert_eq!(snapshot.key(), key);
-    }
-}
-
 /// Where a session's app runs, as a fact. See `spec/platforms.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
     pub name: PlatformName,
-    /// For web, the browser.
+    /// For web only, the browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
     /// The browser's version for web, the operating system's otherwise.
@@ -1638,6 +1624,10 @@ pub enum Form {
     Phone,
 }
 
+impl Form {
+    pub const ALL: [Form; 3] = [Form::Desktop, Form::Tablet, Form::Phone];
+}
+
 /// Something the platform does to the app. See `spec/platforms.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1661,10 +1651,10 @@ impl Lifecycle {
     ];
 }
 
-/// `world.lifecycle`: `url` goes with `open_link` and `payload` with `push`.
+/// `app.lifecycle`: `url` goes with `open_link` and `payload` with `push`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorldLifecycleParams {
+pub struct AppLifecycleParams {
     pub session: String,
     pub event: Lifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1676,7 +1666,25 @@ pub struct WorldLifecycleParams {
 /// The tree version once the app settled, and the seq of the event's record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorldLifecycleResult {
+pub struct AppLifecycleResult {
     pub version: u64,
     pub seq: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_snapshot_carries_its_keys_id_and_gives_the_key_back() {
+        let key = SnapshotKey {
+            name: "two-runs-one-failed".into(),
+            setup: "e2e/snapshots/runs.ts#twoRunsOneFailed".into(),
+            inputs: format!("sha256:{}", "ab".repeat(32)),
+        };
+        let snapshot = SessionSnapshot::new(&key, true);
+        assert_eq!(snapshot.id, key.id());
+        assert!(snapshot.restored);
+        assert_eq!(snapshot.key(), key);
+    }
 }

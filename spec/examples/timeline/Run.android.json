@@ -1,0 +1,1 @@
+{"id":"r9","started_at":"2026-12-21T10:00:00Z","outcome":"pass","nondeterminism":[],"test":"npm:checkout::applies a discount code","platform":{"name":"android","version":"16","form":"phone"}}

@@ -9,13 +9,13 @@
 use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
-        ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Error,
-        GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult, Node, RunItem,
-        SessionForkParams, SessionForkResult, SessionPromoteParams, SessionPromoteResult,
-        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams, WorldLifecycleParams, WorldLifecycleResult,
+        ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
+        AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
+        ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
+        ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
+        HandleReadParams, HandleReadResult, Node, RunItem, SessionForkParams, SessionForkResult,
+        SessionPromoteParams, SessionPromoteResult, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -128,12 +128,12 @@ pub trait Engine: Send + Sync + 'static {
     }
 
     /// Sends the app a lifecycle event and answers once it settles.
-    async fn world_lifecycle(
+    async fn app_lifecycle(
         &self,
         _: &Session,
-        _: WorldLifecycleParams,
-    ) -> EngineResult<WorldLifecycleResult> {
-        ni("world.lifecycle")
+        _: AppLifecycleParams,
+    ) -> EngineResult<AppLifecycleResult> {
+        ni("app.lifecycle")
     }
 
     /// Checks a service's contracts with the services around it.

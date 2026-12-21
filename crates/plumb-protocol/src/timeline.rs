@@ -122,6 +122,9 @@ pub struct Run {
     /// The git commit the run was built from, in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Where the run's app ran; absent means web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<crate::protocol::Platform>,
 }
 
 /// Which step of a request a [`NetworkBody`] records.
@@ -337,7 +340,7 @@ pub struct SnapshotRestoredBody {
 }
 
 /// Plumb's record, on the action stream, of a lifecycle event it sent the
-/// app (`world.lifecycle`). Serialized with `source: "plumb"` and
+/// app (`app.lifecycle`). Serialized with `source: "plumb"` and
 /// `event: "lifecycle"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -12,6 +12,7 @@ pub fn run(id: &str, outcome: RunOutcome) -> Run {
         dep_hash: None,
         test: None,
         commit: None,
+        platform: None,
     }
 }
 
