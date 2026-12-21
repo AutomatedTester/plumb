@@ -102,14 +102,14 @@ reply.
 
 The daemon checks them at these points:
 
-- `session.new`: when the resolved world needs a real clock or record
-  mode and the session was not granted `real_clock` or `record`, it fails
-  with `capability_denied` before the session starts.
+- `session.new`: when the resolved world needs a real clock without
+  `real_clock`, or record mode without `record`, it fails with
+  `capability_denied` before the session starts.
 - During a run: a world with pass-through hosts still starts in a session
   without `pass_through`, but those hosts are closed to it. A request to
-  one is refused like any undeclared host, as a `refused` network event
-  and the app's failure ([world.md](world.md)), never as an error of the
-  call that caused it.
+  one is refused, in record mode too: it is a `refused` network event and
+  the app's failure ([world.md](world.md)), never sent to the network,
+  never written to a tape and never an error of the call that caused it.
 - `session.fork` and `session.promote`: the call fails when the session
   it acts on lacks `fork` or `promote`.
 
