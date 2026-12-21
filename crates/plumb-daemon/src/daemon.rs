@@ -44,6 +44,8 @@ struct Entry {
     ended: AtomicBool,
     /// The calls a promoted test repeats, in order ([`promote::kept`]).
     steps: Mutex<Vec<Step>>,
+    /// The snapshot the engine restored as the session started.
+    start: Option<String>,
     /// The seq after the last event a step was seen to end on.
     next_seq: Mutex<u64>,
 }
@@ -86,6 +88,9 @@ struct Runs {
 /// tape a fork starts in, and the steps a fork replays.
 struct Finished {
     test: Option<String>,
+    /// The snapshot the engine restored when the session started, which
+    /// no step records.
+    start: Option<String>,
     steps: Vec<Step>,
 }
 
@@ -201,6 +206,10 @@ impl Daemon {
                 turn: tokio::sync::Mutex::new(()),
                 ended: AtomicBool::new(false),
                 steps: Mutex::new(Vec::new()),
+                start: snapshot
+                    .as_ref()
+                    .filter(|s| s.restored)
+                    .map(|s| s.id.clone()),
                 next_seq: Mutex::new(0),
             });
             sessions
@@ -364,6 +373,17 @@ impl Daemon {
                     ))
                 }
             }
+        }
+        // A run that started from its test's snapshot replays from it.
+        if let Some(id) = &finished.start {
+            replay.insert(
+                0,
+                Step {
+                    method: Method::SnapshotRestore,
+                    params: json!({ "id": id }),
+                    end: Some(0),
+                },
+            );
         }
         // Start from the nearest snapshot at or before the point: what came
         // before it does not reach the restored state.
@@ -1244,6 +1264,7 @@ async fn end(
         if runs.grants.contains_key(&entry.session.run) {
             let finished = Finished {
                 test: entry.session.test.clone(),
+                start: entry.start.clone(),
                 steps,
             };
             runs.steps
