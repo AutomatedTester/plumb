@@ -158,8 +158,9 @@ interface Ev {
   body: Record<string, unknown>;
 }
 
-/** Runs with services follow a trace across processes, which only
- * plumb-diverge does: its own tests check their diverge.json. */
+/** A difference in a run with services is followed across processes, which
+ * only plumb-diverge does: their diverge.json is its output, not checked
+ * against the plain walk below. */
 const hasServices = (run: string): boolean => eventsOf(run).some((e) => e.stream === "service");
 
 const eventsOf = (run: string): Ev[] =>

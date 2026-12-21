@@ -344,14 +344,15 @@ test("a run with one client has no lanes and no trace", () => {
 test("the trace of an event shows spans under the call that caused them", () => {
   const ax = view(open("discount-fail", 14));
   const trace = one(one(ax, { role: "region", name: "Trace of event 14" }), { role: "list", name: "Trace" });
-  one(trace, { role: "listitem", name: 'browser: tap button "Apply": pass' });
-  const call = { role: "listitem", name: "service:cart: POST http://pricing.plumb.test/quote sent" };
-  const served = { role: "listitem", name: "service:pricing: span POST /quote (1.1 ms)", within: call };
+  one(trace, { role: "listitem", name: '3: browser: tap button "Apply": pass' });
+  const call = { role: "listitem", name: "6: service:cart: POST http://pricing.plumb.test/quote sent" };
+  const served = { role: "listitem", name: "16: service:pricing: span POST /quote (1.1 ms)", within: call };
   one(trace, served);
-  one(trace, { role: "listitem", name: "service:pricing: span SELECT discount_tiers (0.5 ms)", within: served });
+  one(trace, { role: "listitem", name: "15: service:pricing: span SELECT discount_tiers (0.5 ms)", within: served });
+  assert.deepEqual(one(trace, { role: "listitem", name: "14: browser: diff to version 2: 1 change" }).states, ["current"]);
   // Nothing from before the action.
-  assert.equal(find(trace, { role: "listitem", name: "browser: open http://checkout.test/: pass" }).length, 0);
-  one(view(open("discount-fail", 0)), { role: "note", name: "Event 0 belongs to no action." });
+  assert.equal(find(trace, { role: "listitem", name: "1: browser: open http://checkout.test/: pass" }).length, 0);
+  one(view(open("discount-fail", 0)), { role: "note", name: "Event 0 has no trace." });
 });
 
 test("the divergence lists the causes behind it, each a way to its event", () => {

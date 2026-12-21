@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, parseEvents, summary, traceAt, treeAt, type SemanticNode, type TimelineEvent, type TraceStep } from "../src/model.ts";
+import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, lanesOf, parseEvents, summary, traceAt, treeAt, type SemanticNode, type TimelineEvent, type TraceStep } from "../src/model.ts";
 import { fixture } from "./helpers.ts";
 
 const names = (node: SemanticNode): string[] => [`${node.role} ${node.name}`, ...node.children.flatMap(names)];
@@ -203,6 +203,36 @@ const shape = (steps: TraceStep[] | undefined): unknown => steps?.map((s) => (s.
 test("a span goes under its parent whichever arrives first, and a root one under the request it names", () => {
   const events = [sent(0, "http://a.test/one?x=1"), sent(1, "http://a.test/two"), span(2, "child", "root"), span(3, "root", "s0", { "url.path": "/one" })];
   assert.deepEqual(shape(traceAt(events, 0)), [[0, [[3, [2]]]], 1]);
+});
+
+/** A request from a service, whose trace header names the action's span. */
+const call = (seq: number, method: string, url: string, process = "browser"): TimelineEvent => {
+  const event = sent(seq, url);
+  return { ...event, origin: { ...event.origin!, process }, body: { ...event.body, method } };
+};
+
+test("each of two calls to the same place gets its own span", () => {
+  const events = [call(0, "POST", "http://a.test/quote"), call(1, "POST", "http://a.test/quote"), span(2, "x", "s0", { "url.path": "/quote" }), span(3, "y", "s0", { "url.path": "/quote" })];
+  assert.deepEqual(shape(traceAt(events, 0)), [[0, [2]], [1, [3]]]);
+});
+
+test("a span goes under the call with its method and host too", () => {
+  const events = [call(0, "GET", "http://a.test/cart"), call(1, "PUT", "http://b.test/cart"), call(2, "PUT", "http://a.test/cart")];
+  const put = (attributes: Record<string, unknown>) => shape(traceAt([...events, span(3, "x", "s0", attributes)], 0));
+  assert.deepEqual(put({ "http.request.method": "PUT", "url.path": "/cart", "server.address": "a.test" }), [0, 1, [2, [3]]]);
+  assert.deepEqual(put({ "http.method": "PUT", "http.url": "http://a.test/cart?x=1" }), [0, 1, [2, [3]]]);
+});
+
+test("a span that names no call, or only one its own process sent, is under none", () => {
+  const events = [call(0, "PUT", "http://a.test/cart"), call(1, "POST", "http://b.test/quote", "service:a")];
+  assert.deepEqual(shape(traceAt([...events, span(2, "x", "s0")], 0)), [0, 1, 2]);
+  assert.deepEqual(shape(traceAt([...events, span(2, "x", "s0", { "url.path": "/quote" })], 0)), [0, 1, 2]);
+});
+
+test("a browserless run's test is its client, not a service", () => {
+  const run = (process: string): TimelineEvent => ({ ...sent(0, "/"), origin: { process } });
+  assert.deepEqual(lanesOf([run("test"), run("plumb")]), []);
+  assert.deepEqual(lanesOf([run("plumb"), run("service:a"), run("test")]).map((l) => l.process), ["test", "service:a", "plumb"]);
 });
 
 test("a span whose parent never arrived, or that is its own, still shows", () => {

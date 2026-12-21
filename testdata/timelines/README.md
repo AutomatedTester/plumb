@@ -36,7 +36,7 @@ The live view shows `diverge.json` when it is there; a run without one
 `checkout-fail/diverge.json` records its first divergence from `checkout-pass`:
 the payment answered 502 where the baseline's answered 200.
 `discount-fail/diverge.json` is what `plumb timeline diverge` answers for it
-against `discount-pass`: the total on screen, and the three events behind it.
+against `discount-pass`: the total on screen, and the three events behind it (`spec/diverge.md`).
 
 ## Event bodies
 

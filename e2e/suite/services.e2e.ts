@@ -27,10 +27,10 @@ test("choosing an event in one lane moves every lane to it", async () => {
 
 test("the trace of an action shows a service's spans under the call that caused them", async () => {
   const { view } = await open({ run: "discount-fail", event: 14 });
-  const call = "service:cart: POST http://pricing.plumb.test/quote sent";
-  await expect(view.traceStep(14, 'browser: tap button "Apply": pass')).toBeVisible();
-  await expect(view.traceStep(14, "service:pricing: span POST /quote (1.1 ms)", call)).toBeVisible();
-  await expect(view.traceStep(14, "service:pricing: span SELECT discount_tiers (0.5 ms)", call)).toBeVisible();
+  const call = "6: service:cart: POST http://pricing.plumb.test/quote sent";
+  await expect(view.traceStep(14, '3: browser: tap button "Apply": pass')).toBeVisible();
+  await expect(view.traceStep(14, "16: service:pricing: span POST /quote (1.1 ms)", call)).toBeVisible();
+  await expect(view.traceStep(14, "15: service:pricing: span SELECT discount_tiers (0.5 ms)", call)).toBeVisible();
 });
 
 test("a wrong total on screen is followed to the service call and the query behind it", async () => {
