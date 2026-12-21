@@ -711,7 +711,8 @@ pub struct Tab {
 }
 
 impl Browser {
-    /// Opens a tab in a new user context, listening to its probe.
+    /// Opens a tab in a new user context and a window of its own,
+    /// listening to its probe.
     pub async fn isolated(self: &Arc<Self>) -> ToolResult<Tab> {
         let created = self
             .bidi
@@ -744,11 +745,13 @@ impl Browser {
             input: crate::input::Router::default(),
             closed: false,
         };
+        // A window of its own: a tab beside another in a window is hidden
+        // in Firefox, and a hidden page's timers and frames are throttled.
         let opened = self
             .bidi
             .command(
                 "browsingContext.create",
-                json!({"type": "tab", "userContext": tab.user_context}),
+                json!({"type": "window", "userContext": tab.user_context}),
             )
             .await?;
         tab.context = opened["context"]

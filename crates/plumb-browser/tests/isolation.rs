@@ -319,3 +319,24 @@ async fn each_tab_reads_only_the_events_of_its_own_page_and_frames() {
     within(b.close()).await.unwrap();
     Arc::into_inner(browser).unwrap().close().await.unwrap();
 }
+
+#[tokio::test]
+async fn every_tab_of_a_browser_is_visible_so_none_is_throttled() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    let url = serve("<title>shown</title>").await;
+    let a = within(browser.isolated()).await.unwrap();
+    let b = within(browser.isolated()).await.unwrap();
+    within(a.navigate(&url)).await.unwrap();
+    within(b.navigate(&url)).await.unwrap();
+    // A hidden page's timers and frames are throttled, so a test in it
+    // would run slower than one alone in its browser.
+    for tab in [&a, &b] {
+        assert_eq!(eval(tab, "document.visibilityState").await, "visible");
+    }
+    within(a.close()).await.unwrap();
+    within(b.close()).await.unwrap();
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}
