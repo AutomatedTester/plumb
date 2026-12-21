@@ -1,0 +1,21 @@
+{
+  "name": "@plumb/probe-node",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Service probe for Node.js: loaded with --import, it reports a service's work and records, carries the trace and runs its virtual clock",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./probe": "./dist/probe.js"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p tsconfig.check.json",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "engines": { "node": ">=20.6" }
+}

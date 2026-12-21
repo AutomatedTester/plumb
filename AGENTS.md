@@ -61,7 +61,7 @@ CONTRIBUTING.md; change both together.
 | `crates/plumb-diverge` | First divergence |
 | `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
-| `probe/node`, `probe/python` | Service probes for Node.js and Python, and their shared conformance suite |
+| `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
 
@@ -80,7 +80,7 @@ See [e2e/README.md](e2e/README.md) for how to run it.
   The lint checks for it.
 - Suite files take `test` from `e2e/src/harness.ts`, not `node:test`.
 - A tool error (`PlumbToolError`, or a daemon error of kind `tool_error`,
-  `not_implemented` or `not_idle`) is never a pass or a fail. The harness
-  reports it as a TODO. Every other error is the app's and fails the test:
+  `not_implemented`, `not_idle` or `capability_denied`) is never a pass or
+  a fail. The harness reports it as a TODO. Every other error is the app's and fails the test:
   locator errors (`not_found`, `ambiguous`), `not_actionable`, and failed
   actions or assertions (`PlumbFailure`).

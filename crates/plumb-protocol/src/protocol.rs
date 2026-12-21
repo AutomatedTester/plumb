@@ -74,10 +74,14 @@ pub enum Method {
     GraphGaps,
     #[serde(rename = "app.lifecycle")]
     AppLifecycle,
+    #[serde(rename = "http.send")]
+    HttpSend,
+    #[serde(rename = "component.mount")]
+    ComponentMount,
 }
 
 impl Method {
-    pub const ALL: [Method; 21] = [
+    pub const ALL: [Method; 23] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -99,6 +103,8 @@ impl Method {
         Method::SessionPromote,
         Method::GraphGaps,
         Method::AppLifecycle,
+        Method::HttpSend,
+        Method::ComponentMount,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -126,6 +132,8 @@ impl Method {
             Method::SessionPromote => Some("SessionPromoteParams"),
             Method::GraphGaps => Some("GraphGapsParams"),
             Method::AppLifecycle => Some("AppLifecycleParams"),
+            Method::HttpSend => Some("HttpSendParams"),
+            Method::ComponentMount => Some("ComponentMountParams"),
         }
     }
 
@@ -151,6 +159,8 @@ impl Method {
             Method::SessionPromote => Some("SessionPromoteResult"),
             Method::GraphGaps => Some("GraphGapsResult"),
             Method::AppLifecycle => Some("AppLifecycleResult"),
+            Method::HttpSend => Some("HttpSendResult"),
+            Method::ComponentMount => Some("ComponentMountResult"),
         }
     }
 
@@ -178,6 +188,8 @@ impl Method {
             Method::SessionPromote => "session.promote",
             Method::GraphGaps => "graph.gaps",
             Method::AppLifecycle => "app.lifecycle",
+            Method::HttpSend => "http.send",
+            Method::ComponentMount => "component.mount",
         }
     }
 
@@ -208,6 +220,7 @@ impl Method {
         matches!(
             self,
             Method::ActPerform
+                | Method::HttpSend
                 | Method::TreeGet
                 | Method::TimelineQuery
                 | Method::TimelineDiverge
@@ -771,6 +784,27 @@ pub struct SessionNewParams {
     /// daemon records it as the session's run's test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test: Option<String>,
+    /// What drives the app; a browser when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<SessionClient>,
+}
+
+/// Where a test runner's process loads the service probe, as `PLUMB_PROBE_URL`
+/// and `PLUMB_PROBE_TOKEN`, with `PLUMB_SERVICE` set to `test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeAccess {
+    pub url: String,
+    pub token: String,
+}
+
+/// What drives a session's app. See `spec/services.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionClient {
+    Browser,
+    /// A browserless session: the slice runs and `http.send` drives it.
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -782,6 +816,13 @@ pub struct SessionNewResult {
     /// Where the session's app runs; absent means web.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
+    /// What drives the app; a browser when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<SessionClient>,
+    /// For a browserless session: where a test runner's own process loads
+    /// the service probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeAccess>,
     /// The capabilities granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<Capability>>,
@@ -944,6 +985,40 @@ pub struct EventMatcher {
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The event's origin process, such as `service:pricing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ServiceEventKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ServiceEventPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+}
+
+/// The kind of a service event an [`EventMatcher`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceEventKind {
+    Request,
+    Query,
+    Job,
+}
+
+/// The phase of a service request or job an [`EventMatcher`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceEventPhase {
+    Received,
+    Answered,
+    Queued,
+    Started,
+    Finished,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1668,6 +1743,96 @@ pub struct AppLifecycleParams {
 #[serde(deny_unknown_fields)]
 pub struct AppLifecycleResult {
     pub version: u64,
+    pub seq: u64,
+}
+
+/// `http.send`: one request in at the edge of the session's slice. At most
+/// one of `body` (sent as JSON) and `text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSendParams {
+    pub session: String,
+    pub service: String,
+    pub method: String,
+    /// The path and query, from `/`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+/// How an `http.send` request ended, once the slice has settled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSendResult {
+    pub outcome: HttpOutcome,
+    /// For `answered`: the response's status and headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For `failed`: how the connection failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<HttpFailure>,
+    /// The request's record on the action stream.
+    pub seq: u64,
+    pub bytes: u64,
+    pub handles: Vec<String>,
+}
+
+/// How an `http.send` request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpOutcome {
+    Answered,
+    /// The slice settled before the service answered: it waits on the clock.
+    Pending,
+    Failed,
+}
+
+/// How a connection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpFailure {
+    Refused,
+    Reset,
+}
+
+/// `component.mount`: one component, alone, with props, in its harness page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentMountParams {
+    pub session: String,
+    /// A key of the `[components]` table.
+    pub component: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props: Option<serde_json::Map<String, Value>>,
+}
+
+/// The tree version once the mounted component settled, the harness page's
+/// URL and the seq of the mount's record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentMountResult {
+    pub version: u64,
+    pub url: String,
     pub seq: u64,
 }
 
