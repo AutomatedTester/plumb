@@ -144,13 +144,18 @@ enum Command {
     /// Print what the change since a base commit leaves untested: the tests
     /// it reaches, new elements no test acts on, changed code no test
     /// would notice breaking, and tests a failure kept from running, each
-    /// with the commands that act on it. It says so when a list is not
-    /// worked out. Runs no tests, and exits 0 whatever it finds.
+    /// with the commands that act on it. To find the third it breaks each
+    /// changed function in a copy of the repository and runs the tests
+    /// again, after it has printed the others. Exits 0 whatever it finds.
     Gaps {
         /// The commit to compare with: a hash, branch or tag. Default: the
         /// nearest commit whose passing runs are the baseline.
         #[arg(long, value_name = "REVISION")]
         base: Option<String>,
+        /// Leave out changed code no test would notice breaking, the one
+        /// list that runs tests to find out.
+        #[arg(long)]
+        quick: bool,
         /// Byte budget for the reply.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: Option<u64>,
@@ -573,6 +578,7 @@ async fn main() -> ExitCode {
         }
         Command::Gaps {
             base,
+            quick,
             max_bytes,
             daemon,
         } => {
@@ -583,7 +589,7 @@ async fn main() -> ExitCode {
             };
             let url = daemon.daemon.clone();
             client_run(daemon, |mut c| async move {
-                gaps::gaps(&mut c, params, url.as_deref()).await
+                gaps::gaps(&mut c, params, quick, url.as_deref()).await
             })
             .await
         }

@@ -1,34 +1,80 @@
 //! `plumb gaps`: what a change leaves untested, for people to read.
 
-use plumb_protocol::protocol::{GapFinding, GraphGapsParams, GraphGapsResult, Method};
+use std::io::Write;
+
+use plumb_protocol::protocol::{
+    ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, Method,
+};
 
 use serde_json::Value;
 
 use crate::client::{command_line, quote, Client, Failure};
 
+/// Prints the lists that need no tests run and then, unless `quick`, the
+/// one that does, on the same base.
 pub async fn gaps(
     client: &mut Client,
     params: GraphGapsParams,
+    quick: bool,
     daemon: Option<&str>,
 ) -> Result<u8, Failure> {
-    let params = serde_json::to_value(&params).expect("params always serialize");
-    let value = client.call(Method::GraphGaps, params.clone()).await?;
-    let result: GraphGapsResult = serde_json::from_value(value)
-        .map_err(|e| Failure::Transport(format!("daemon sent unreadable gaps: {e}")))?;
-    print!("{}", report(&result, &params["lists"], daemon));
+    let first = [GapList::Run, GapList::Unexercised, GapList::Blocked];
+    let result = ask(client, &params, &first).await?;
+    print!("{}", report(&result, &names(&first), daemon));
+    if quick {
+        println!("\nunverified: not looked for, as --quick was given");
+        return Ok(0);
+    }
+    // The rest can take minutes: show what is known first.
+    let _ = std::io::stdout().flush();
+    let params = GraphGapsParams {
+        base: Some(result.base),
+        ..params
+    };
+    let last = [GapList::Unverified];
+    match ask(client, &params, &last).await {
+        Ok(result) => print!("{}", lists(&result, &names(&last), daemon)),
+        Err(Failure::Rpc(e)) if e.data.kind == ErrorKind::NotImplemented => {
+            println!("\nunverified: not worked out");
+        }
+        Err(e) => return Err(e),
+    }
     // Gaps are a report, not a verdict: finding some is no failure.
     Ok(0)
+}
+
+async fn ask(
+    client: &mut Client,
+    params: &GraphGapsParams,
+    lists: &[GapList],
+) -> Result<GraphGapsResult, Failure> {
+    let params = GraphGapsParams {
+        lists: Some(lists.to_vec()),
+        ..params.clone()
+    };
+    let params = serde_json::to_value(&params).expect("params always serialize");
+    let value = client.call(Method::GraphGaps, params).await?;
+    serde_json::from_value(value)
+        .map_err(|e| Failure::Transport(format!("daemon sent unreadable gaps: {e}")))
+}
+
+fn names(lists: &[GapList]) -> Value {
+    serde_json::to_value(lists).expect("list names always serialize")
 }
 
 /// Each list with its findings, and under each the commands that act on it,
 /// on `daemon` if the gaps came from one that outlives this command.
 /// `asked` is the `lists` param: null, or the names of the lists asked for.
 pub fn report(result: &GraphGapsResult, asked: &Value, daemon: Option<&str>) -> String {
+    let base = result.base.get(..12).unwrap_or(&result.base);
+    format!("changes since {base}\n{}", lists(result, asked, daemon))
+}
+
+fn lists(result: &GraphGapsResult, asked: &Value, daemon: Option<&str>) -> String {
     let on = daemon.map_or(String::new(), |url| format!(" --daemon {}", quote(url)));
     // The daemon empties the lists after the one it cuts.
     let cut = !result.handles.is_empty();
-    let base = result.base.get(..12).unwrap_or(&result.base);
-    let mut text = format!("changes since {base}\n");
+    let mut text = String::new();
     let lists: [(&str, &str, &Option<Vec<GapFinding>>); 4] = [
         ("run", "tests the change reaches", &result.run),
         (
