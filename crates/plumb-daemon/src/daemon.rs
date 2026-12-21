@@ -348,7 +348,13 @@ impl Daemon {
             let mut call = step.params.clone();
             call["session"] = Value::from(session.id.clone());
             let failed = match self.call_on(entry.clone(), step.method, call).await {
-                Ok(result) if matches!(result.get("outcome"), None | Some(Value::String(_)) if result.get("outcome").and_then(Value::as_str).unwrap_or("pass") == "pass") => {
+                Ok(result)
+                    if result
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pass")
+                        == "pass" =>
+                {
                     None
                 }
                 Ok(result) => Some(Error::new(
