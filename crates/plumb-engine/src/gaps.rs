@@ -180,7 +180,7 @@ fn to_run(node: &Reached, base: &str) -> GapFinding {
                 said += &format!(", {:.1} s last time", took.as_secs_f64());
             }
             if node.passed {
-                said += ", passed on this code";
+                said += ", no failures on this code";
             }
             said
         }
