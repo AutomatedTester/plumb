@@ -54,6 +54,21 @@ and is taped. Re-record when the client starts asking for something
 new or a service's answers change, and review the tape changes with the
 change that needed them. Recording needs Postgres, so not as root.
 
+## The API tests
+
+`suite/api.e2e.ts` tests the two services together, with no browser. Each
+test starts a browserless session: Plumb starts the cart with its Node.js
+probe and pricing with its Python one, each on a Postgres database built
+from its migrations, on the world's virtual clock. A request goes in with
+`session.send`, which resolves once both services have settled, the
+receipt's job included, and `session.history` checks what each of them did.
+The root `plumb.toml` declares them (`[services]`, `[databases]`) and gives
+the tests named `API: ...` the `checkout` slice.
+
+They need `pricing/.venv` and the Node.js probe
+(`plumb build py:checkout-pricing npm:@plumb/probe-node`) and Postgres, so
+not root, and ports 4001 and 4002 free.
+
 ## The cart service
 
 ```
@@ -84,9 +99,9 @@ queue (`cart/src/queue.ts`) is a Postgres table: a job is claimed with
 `FOR UPDATE SKIP LOCKED` and runs at least once (a receipt already
 recorded is not sent again), and a failed job waits for the service's
 periodic work, `order-email-retry`, every 10 minutes
-(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. For now that is a plain
-`setInterval`; once the Node.js service probe exists, the service declares
-it to the probe by that name, so settling does not wait for it. Times come from the service's
+(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. The queue reports each job to
+Plumb's probe when it is loaded, so a request settles once the receipt it
+queued is sent. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa

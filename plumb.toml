@@ -33,12 +33,14 @@ env = [
 # plumb binary's daemon, in the world below, with the services answered
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
 # own server (PLUMB_POSTGRES_BIN, or one found on the machine) and run the
-# pricing service from the environment py:checkout-pricing builds.
+# pricing service from the environment py:checkout-pricing builds. Its API
+# tests run both services with their probes.
 [build.targets."npm:@plumb/checkout"]
-deps = ["cargo:plumb", "py:checkout-pricing"]
+deps = ["cargo:plumb", "py:checkout-pricing", "npm:@plumb/probe-node", "py:plumb-probe"]
 world = true
 env = [
   "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES",
+  "PLUMB_PROBE_NODE", "PLUMB_PROBE_PYTHON",
   "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
   "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
 ]
