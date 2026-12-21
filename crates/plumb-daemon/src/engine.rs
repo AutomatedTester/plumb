@@ -81,6 +81,11 @@ pub trait Engine: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The daemon is stopping. Engines close what they keep warm between
+    /// sessions, such as browsers, while there is still time to do it
+    /// cleanly.
+    async fn shutdown(&self) {}
+
     async fn app_open(&self, _: &Session, _: AppOpenParams) -> EngineResult<AppOpenResult> {
         ni("app.open")
     }

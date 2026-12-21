@@ -109,6 +109,12 @@ impl Daemon {
         }
     }
 
+    /// Stops the engine: call it before the process exits, so that what
+    /// the engine keeps warm is closed cleanly.
+    pub async fn shutdown(&self) {
+        self.engine.shutdown().await;
+    }
+
     /// Grants no session more than `ceiling`, whatever it asks for.
     pub fn with_ceiling(mut self, ceiling: Vec<Capability>) -> Self {
         self.ceiling = ceiling;
