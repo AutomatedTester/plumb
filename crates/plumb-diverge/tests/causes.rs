@@ -614,3 +614,33 @@ fn a_node_that_changed_is_named_by_what_it_is_before_where_it_is() {
          the baseline r7 had 28.5 at event 2"
     );
 }
+
+#[test]
+fn the_line_says_a_cause_that_happened_twice_only_once() {
+    // The cart asks pricing for the quote twice while it applies the code.
+    let twice = |run: &str, rows: u64, body: &str, total: &str| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        for _ in 0..2 {
+            t.query(RULES, rows)
+                .answer("service:cart", "POST", QUOTE, body);
+        }
+        t.screen(total);
+        t
+    };
+    let a = twice("r9", 2, "sha256:a", "Total £42.00");
+    let z = twice("r7", 1, "sha256:b", "Total £40.00");
+    let first = check(&a, &z).first.unwrap();
+    let causes = first.causes.unwrap();
+    assert_eq!(causes.len(), 4, "each is still listed");
+    assert_eq!(causes[0].line, causes[2].line);
+    assert!(
+        first.line.ends_with(&format!(
+            ", because {}, because {}",
+            causes[0].line, causes[1].line
+        )),
+        "{}",
+        first.line
+    );
+    assert_eq!(first.line.matches(", because ").count(), 2);
+}
