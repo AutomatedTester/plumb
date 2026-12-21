@@ -566,12 +566,10 @@ impl Daemon {
                 let items = match &*part {
                     Part::List(items) => items,
                     Part::Text(text) => {
-                        let rest = text
-                            .get(offset..)
-                            .filter(|r| !r.is_empty())
-                            .ok_or_else(gone)?;
-                        let frame = json!({"value": "", "bytes": 0, "handles": []});
-                        return Ok(self.text_cut(frame, "value", n, offset, rest, budget));
+                        if text.get(offset..).filter(|r| !r.is_empty()).is_none() {
+                            return Err(gone());
+                        }
+                        return self.text_read(n, offset, text, budget);
                     }
                 };
                 let rest = items
@@ -607,9 +605,8 @@ impl Daemon {
     fn http_reply(&self, result: HttpSendResult, budget: u64) -> EngineResult<Value> {
         let mut reply = to_value(result)?;
         reply["bytes"] = json!(0);
-        reply["handles"] = json!([]);
         bound::sized(&mut reply);
-        if reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+        if fits(&reply, budget) {
             return Ok(reply);
         }
         let body = reply.as_object_mut().and_then(|r| r.remove("body"));
@@ -617,59 +614,68 @@ impl Daemon {
             Some(body) => body.to_string(),
             None => reply["text"].as_str().unwrap_or_default().to_owned(),
         };
-        reply["text"] = json!("");
-        if text.is_empty() || bound::len(&reply) + self.stash.longest_handle() as u64 + 8 > budget {
-            return Err(plumb_protocol::tool::ToolError::Internal(format!(
-                "the http.send reply does not fit max_bytes {budget} even without its body"
-            ))
-            .into());
+        // The engine's own handles (such as a binary body's) stay first.
+        let engine_handles = reply["handles"].as_array().cloned().unwrap_or_default();
+        let longest = self.stash.longest_handle();
+        let end = longest_prefix(
+            &reply,
+            "text",
+            &text,
+            &engine_handles,
+            |_| "x".repeat(longest),
+            budget,
+        )
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::ToolError,
+                format!(
+                    "the http.send reply does not fit max_bytes {budget} even without its body"
+                ),
+            )
+        })?;
+        if end == text.len() {
+            return Ok(with_text(&reply, "text", &text, &engine_handles, None));
         }
-        let n = self.stash.keep_text(text.clone());
-        Ok(self.text_cut(reply, "text", n, 0, &text, budget))
+        let n = self.stash.keep_text(text[end..].to_owned());
+        Ok(with_text(
+            &reply,
+            "text",
+            &text[..end],
+            &engine_handles,
+            Some(self.stash.handle(n, 0)),
+        ))
     }
 
-    /// `frame` with `rest`, the text of stash part `n` from byte `offset`
-    /// on, at `key`: whole when it fits `budget`, else its longest leading
-    /// part that fits beside a handle for what follows. At least one
-    /// character is kept, so following handles always makes progress.
-    fn text_cut(
-        &self,
-        frame: Value,
-        key: &str,
-        n: u64,
-        offset: usize,
-        rest: &str,
-        budget: u64,
-    ) -> Value {
-        let with = |end: usize| {
-            let mut reply = frame.clone();
-            reply[key] = json!(&rest[..end]);
-            reply["handles"] = if end < rest.len() {
-                json!([self.stash.handle(n, offset + end)])
-            } else {
-                json!([])
-            };
-            bound::sized(&mut reply);
-            reply
-        };
-        let fits = |r: &Value| r["bytes"].as_u64().unwrap_or(u64::MAX) <= budget;
-        let whole = with(rest.len());
-        if fits(&whole) {
-            return whole;
-        }
-        let ends: Vec<usize> = rest.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
-        // The longest leading part that fits: escaping makes the reply
-        // grow with the part, never shrink.
-        let (mut lo, mut hi) = (0usize, ends.len() - 1);
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if fits(&with(ends[mid])) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
+    /// What a stash text handle reads: the rest of text `n` from `offset`
+    /// on, whole when it fits, else its longest leading part that fits
+    /// beside a handle for what follows.
+    fn text_read(&self, n: u64, offset: usize, text: &str, budget: u64) -> EngineResult<Value> {
+        let frame = json!({"value": "", "bytes": 0, "handles": []});
+        let rest = &text[offset..];
+        if rest.len() as u64 <= budget {
+            let whole = with_text(&frame, "value", rest, &[], None);
+            if fits(&whole, budget) {
+                return Ok(whole);
             }
         }
-        with(ends[lo])
+        let end = longest_prefix(
+            &frame,
+            "value",
+            rest,
+            &[],
+            |end| self.stash.handle(n, offset + end),
+            budget,
+        )
+        // As with a cut list, one character goes even past the budget,
+        // so following handles always makes progress.
+        .unwrap_or_else(|| rest.chars().next().map_or(rest.len(), char::len_utf8));
+        Ok(with_text(
+            &frame,
+            "value",
+            &rest[..end],
+            &[],
+            Some(self.stash.handle(n, offset + end)),
+        ))
     }
 
     /// Calls that name a session wait their turn on it.
@@ -736,6 +742,63 @@ impl Daemon {
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
+}
+
+fn fits(reply: &Value, budget: u64) -> bool {
+    reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget
+}
+
+/// `frame` with `key` set to `text` and `handles` set to `first`, then
+/// `more` when given, sized.
+fn with_text(frame: &Value, key: &str, text: &str, first: &[Value], more: Option<String>) -> Value {
+    let mut reply = frame.clone();
+    reply[key] = json!(text);
+    let mut handles = first.to_vec();
+    handles.extend(more.map(Value::from));
+    reply["handles"] = json!(handles);
+    bound::sized(&mut reply);
+    reply
+}
+
+/// The longest leading part of `text`, ending on a character boundary,
+/// that fits `budget` at `key` in `frame` beside the handles `first` and
+/// then `handle(end)`; `None` when not even one character does. Escaping
+/// never shrinks text, so only the first `budget` bytes are tried.
+fn longest_prefix(
+    frame: &Value,
+    key: &str,
+    text: &str,
+    first: &[Value],
+    handle: impl Fn(usize) -> String,
+    budget: u64,
+) -> Option<usize> {
+    let window = usize::try_from(budget)
+        .unwrap_or(usize::MAX)
+        .min(text.len());
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&end| end <= window)
+        .collect();
+    let ok = |end: usize| {
+        fits(
+            &with_text(frame, key, &text[..end], first, Some(handle(end))),
+            budget,
+        )
+    };
+    if !ends.first().is_some_and(|&end| ok(end)) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, ends.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if ok(ends[mid]) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(ends[lo])
 }
 
 #[async_trait]
