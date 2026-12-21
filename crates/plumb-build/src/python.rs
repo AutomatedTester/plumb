@@ -70,8 +70,16 @@ impl Python {
     }
 
     /// Whether any project lives under the root.
+    /// Whether any project lives under the root. A `pyproject.toml` that
+    /// cannot be read counts, so that its error is reported, not ignored.
     pub fn has_projects(&self) -> bool {
-        self.projects().is_ok_and(|p| !p.is_empty())
+        let mut dirs = Vec::new();
+        if discover(&self.root, &mut dirs).is_err() {
+            return true;
+        }
+        dirs.iter().any(|d| {
+            read_pyproject(&d.join("pyproject.toml")).map_or(true, |m| m.project.is_some())
+        })
     }
 
     /// The directory of the project called `name`, or `None` when no
@@ -111,7 +119,7 @@ impl BuildAdapter for Python {
                     } else {
                         TargetKind::Binary
                     },
-                    inputs: inputs(&p.dir)?,
+                    inputs: inputs(&p.dir, &p.nested)?,
                     deps: deps.into_iter().collect(),
                     stamps: vec![version.clone()],
                 })
@@ -150,13 +158,23 @@ impl BuildAdapter for Python {
             .collect()
     }
 
-    /// Every project's sources compile: `python -m compileall`.
+    /// Every project's sources compile: `python -m compileall` over the
+    /// `.py` files among its inputs.
     fn check(&self) -> ToolResult<Vec<RunItem>> {
         let mut items = Vec::new();
         for p in self.projects()? {
             let name = format!("check: python compileall {}", p.name);
+            let sources: Vec<PathBuf> = inputs(&p.dir, &p.nested)?
+                .into_iter()
+                .filter(|f| f.extension().is_some_and(|e| e == "py"))
+                .collect();
+            if sources.is_empty() {
+                items.push(item(&name, ItemOutcome::Pass, None));
+                continue;
+            }
             let mut cmd = Command::new(&self.python);
-            cmd.args(["-m", "compileall", "-q", "-x", COMPILEALL_SKIP, "."])
+            cmd.args(["-m", "compileall", "-q"])
+                .args(&sources)
                 .current_dir(&p.dir)
                 .stdin(Stdio::null());
             let out = run(&mut cmd)?;
@@ -178,15 +196,14 @@ impl BuildAdapter for Python {
     }
 }
 
-/// What `compileall -x` leaves out, matched against paths under `.`: what
-/// [`inputs`] leaves out.
-const COMPILEALL_SKIP: &str = r"^\.[/\\](node_modules|target|dist|build)([/\\]|$)|[/\\](\.[^/\\]+|__pycache__|[^/\\]+\.egg-info)([/\\]|$)";
-
 struct Project {
     /// The normalized name.
     name: String,
     dir: PathBuf,
     manifest: PyProject,
+    /// The directories of the projects inside this one, which are not its
+    /// own sources or tests.
+    nested: Vec<PathBuf>,
 }
 
 #[derive(Deserialize, Default)]
@@ -347,7 +364,16 @@ impl Python {
                 name: normalize(&table.name),
                 dir,
                 manifest,
+                nested: Vec::new(),
             });
+        }
+        let dirs: Vec<PathBuf> = projects.iter().map(|p| p.dir.clone()).collect();
+        for p in &mut projects {
+            p.nested = dirs
+                .iter()
+                .filter(|d| **d != p.dir && d.starts_with(&p.dir))
+                .cloned()
+                .collect();
         }
         let mut seen = BTreeMap::new();
         for p in &projects {
@@ -384,9 +410,21 @@ impl Python {
     fn install(&self, projects: &[Project], p: &Project) -> Result<(), String> {
         let venv = p.dir.join(VENV);
         let python = p.venv_python();
-        if !venv.join("pyvenv.cfg").is_file() || !python.is_file() {
+        let version = self.version().map_err(|e| e.to_string())?;
+        // An environment made by another interpreter, or another version,
+        // is made again.
+        let made_by = std::fs::read_to_string(venv.join("pyvenv.cfg"))
+            .ok()
+            .and_then(|cfg| {
+                cfg.lines().find_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    matches!(k.trim(), "version" | "version_info").then(|| v.trim().to_string())
+                })
+            });
+        let current = made_by.is_some_and(|v| version.strip_prefix("python ") == Some(v.as_str()));
+        if !current || !python.is_file() {
             let mut cmd = Command::new(&self.python);
-            cmd.args(["-m", "venv"])
+            cmd.args(["-m", "venv", "--clear"])
                 .arg(&venv)
                 .current_dir(&p.dir)
                 .stdin(Stdio::null());
@@ -397,7 +435,7 @@ impl Python {
         }
         let (args, manifests) = install_args(projects, p)?;
         let mut stamp = Sha256::new();
-        stamp.update(self.version().map_err(|e| e.to_string())?);
+        stamp.update(&version);
         for a in &args {
             stamp.update([0]);
             stamp.update(a.to_string_lossy().as_bytes());
@@ -461,11 +499,9 @@ impl Python {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let mut path = OsString::from(bin.as_os_str());
-        if let Some(rest) = std::env::var_os("PATH") {
-            path.push(if cfg!(windows) { ";" } else { ":" });
-            path.push(rest);
-        }
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(bin).chain(std::env::split_paths(&rest));
+        let path = std::env::join_paths(dirs).unwrap_or(rest);
         cmd.current_dir(&p.dir)
             .stdin(Stdio::null())
             .env("VIRTUAL_ENV", &venv)
@@ -486,6 +522,10 @@ impl Python {
         let mut cmd = self.in_venv(p, dep_hash);
         cmd.args(["-m", "pytest", "-q", "-p", "no:cacheprovider"])
             .arg(format!("--junitxml={}", report.display()));
+        // A nested project's tests are its own.
+        for n in &p.nested {
+            cmd.arg(format!("--ignore={}", n.display()));
+        }
         let out = run(&mut cmd)?;
         // Exit code 5: no tests were collected.
         if out.status.code() == Some(5) {
@@ -540,35 +580,70 @@ fn install_args(
     let by_name: BTreeMap<&str, &Project> = projects.iter().map(|q| (q.name.as_str(), q)).collect();
     let mut args = Vec::new();
     let mut manifests = vec![p.dir.join("pyproject.toml")];
-    // The local projects `p` needs, transitively: each is installed
-    // editable (if it can be) and its own requirements come with it.
-    let mut local = BTreeSet::new();
-    let mut todo: Vec<&str> = p
+    // The local projects `p` needs, transitively, with the extras asked
+    // of each: each is installed editable and its own requirements come
+    // with it.
+    let local_name = |r: &str| {
+        requirement_name(r)
+            .and_then(|n| by_name.get(n.as_str()).map(|q| q.name.as_str()))
+            .filter(|n| *n != p.name)
+    };
+    let mut local: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut todo: Vec<(&str, &str)> = p
         .test_requirements()
         .into_iter()
-        .filter_map(requirement_name)
-        .filter_map(|n| by_name.get(n.as_str()).map(|q| q.name.as_str()))
+        .filter_map(|r| Some((local_name(r)?, r)))
         .collect();
-    while let Some(n) = todo.pop() {
-        if n == p.name || !local.insert(n) {
+    // Who requires each local project, for the error below.
+    let mut required_by: BTreeMap<&str, &str> = BTreeMap::new();
+    for (n, _) in &todo {
+        required_by.entry(n).or_insert(p.name.as_str());
+    }
+    while let Some((n, r)) = todo.pop() {
+        let extras = requirement_extras(r);
+        let seen = local.contains_key(n);
+        let asked = local.entry(n).or_default();
+        let new: Vec<String> = extras
+            .into_iter()
+            .filter(|e| asked.insert(e.clone()))
+            .collect();
+        if seen && new.is_empty() {
             continue;
         }
-        let q = by_name[n];
-        let t = q.manifest.table();
-        todo.extend(
-            t.dependencies
-                .iter()
-                .filter_map(|r| requirement_name(r))
-                .filter_map(|d| by_name.get(d.as_str()).map(|q| q.name.as_str())),
-        );
+        let t = by_name[n].manifest.table();
+        let mut reqs: Vec<&str> = if seen {
+            Vec::new()
+        } else {
+            t.dependencies.iter().map(String::as_str).collect()
+        };
+        for e in &new {
+            reqs.extend(t.optional.get(e).into_iter().flatten().map(String::as_str));
+        }
+        for r in reqs {
+            if let Some(d) = local_name(r) {
+                required_by.entry(d).or_insert(n);
+                todo.push((d, r));
+            }
+        }
     }
     let mut remote: BTreeSet<&str> = BTreeSet::new();
-    for n in &local {
+    for (n, extras) in &local {
         let q = by_name[n];
         manifests.push(q.dir.join("pyproject.toml"));
         if q.packaged() {
+            let mut spec = q.dir.clone().into_os_string();
+            if !extras.is_empty() {
+                let extras: Vec<&str> = extras.iter().map(String::as_str).collect();
+                spec.push(format!("[{}]", extras.join(",")));
+            }
             args.push("-e".into());
-            args.push(q.dir.clone().into_os_string());
+            args.push(spec);
+        } else if by_name[required_by[n]].packaged() {
+            // pip would look for it on the package index.
+            return Err(format!(
+                "{} requires {n}, a local project with no [build-system], which pip cannot install",
+                required_by[n]
+            ));
         } else {
             remote.extend(q.manifest.table().dependencies.iter().map(String::as_str));
         }
@@ -635,22 +710,22 @@ fn skipped(dir: &Path, top: bool) -> bool {
 /// Every file of the project under `dir`, sorted: its sources, tests and
 /// manifest, without environments, caches, build output or nested
 /// projects.
-fn inputs(dir: &Path) -> ToolResult<Vec<PathBuf>> {
+fn inputs(dir: &Path, nested: &[PathBuf]) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
-    visit(dir, true, &mut out)?;
+    visit(dir, nested, true, &mut out)?;
     out.sort();
     Ok(out)
 }
 
-fn visit(dir: &Path, top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+fn visit(dir: &Path, nested: &[PathBuf], top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| io(dir, e))?;
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io(&path, e))?;
         if kind.is_dir() {
-            if !skipped(&path, top) && !path.join("pyproject.toml").is_file() {
-                visit(&path, false, out)?;
+            if !skipped(&path, top) && !nested.contains(&path) {
+                visit(&path, nested, false, out)?;
             }
         } else if kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             out.push(path);
@@ -668,6 +743,26 @@ pub fn requirement_name(requirement: &str) -> Option<String> {
         .unwrap_or(r.len());
     let name = &r[..end];
     (!name.is_empty()).then(|| normalize(name))
+}
+
+/// The extras a requirement string asks for, such as `speedups` for
+/// `aiohttp[speedups]>=3.9`, normalized.
+pub fn requirement_extras(requirement: &str) -> Vec<String> {
+    let r = requirement.trim_start();
+    let end = r
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+        .unwrap_or(r.len());
+    let rest = r[end..].trim_start();
+    let Some(inner) = rest.strip_prefix('[').and_then(|x| x.split_once(']')) else {
+        return Vec::new();
+    };
+    inner
+        .0
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(normalize)
+        .collect()
 }
 
 /// A project name as pip compares it (PEP 503): lower case, with each run
@@ -906,7 +1001,7 @@ mod tests {
             .collect();
         // core is a package, installed editable; helpers is an application,
         // so only its requirements come; web is one too.
-        assert_eq!(args, ["-e", "R/libs/core", "aiohttp>=3", "pytest"]);
+        assert_eq!(args, ["-e", "R/libs/core[extra]", "aiohttp>=3", "pytest"]);
         assert_eq!(manifests.len(), 3);
         let core = find(&projects, "py:core").unwrap();
         let (args, _) = install_args(&projects, core).unwrap();
