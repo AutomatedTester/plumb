@@ -268,8 +268,15 @@ for (const probe of probes) {
 
       test("a timer due later waits for clock.advance, which runs what fell due in order", async (t) => {
         const { conn, service } = await launch(t, probe);
-        const first = service.get("/later?ms=500");
+        // The later timer is set first and seen set before the earlier one is
+        // asked for, so both are on the clock before it moves: a request is
+        // work before its handler has set the timer it waits on.
         const second = service.get("/later?ms=1500");
+        await conn.waitForWork(
+          (w) => w.items.filter((i) => i.kind === "request").length === 1 && w.next_due_ms === START + 1500,
+          "one request waiting, due at +1500",
+        );
+        const first = service.get("/later?ms=500");
         await conn.waitForWork(
           (w) => w.items.filter((i) => i.kind === "request").length === 2 && w.next_due_ms === START + 500,
           "two requests waiting, the first due at +500",
