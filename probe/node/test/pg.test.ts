@@ -22,7 +22,8 @@ class Client {
   seen: unknown[][] = [];
   query(config: unknown, values?: unknown, callback?: unknown): unknown {
     this.seen.push([config, values, callback]);
-    const cb = (typeof values === "function" ? values : callback) as Callback | undefined;
+    const inConfig = config && typeof config === "object" ? (config as { callback?: unknown }).callback : undefined;
+    const cb = (typeof values === "function" ? values : (callback ?? inConfig)) as Callback | undefined;
     if (cb) {
       setImmediate(() => (this.fail ? cb(this.fail) : cb(null, this.answer)));
       return undefined;
@@ -128,4 +129,25 @@ test("a query that fails is no longer work", async () => {
   await assert.rejects(client.query("SELECT 1") as Promise<unknown>);
   await new Promise((resolve) => client.query("SELECT 1", resolve));
   assert.deepEqual(work.items(), []);
+});
+
+test("a query with its callback in its config is work until it is answered, then recorded", async () => {
+  const { work, records, Patched } = setup();
+  const client = new Patched();
+  client.answer = { rowCount: 1, rows: [] };
+  const config = { text: "SELECT 1", callback: (() => {}) as Callback };
+  const answered = new Promise<number>((resolve) => {
+    config.callback = () => resolve(records.length);
+    client.query(config);
+  });
+  assert.deepEqual(work.items(), [{ kind: "message", id: "query shop: SELECT 1" }]);
+  assert.equal(await answered, 1);
+  assert.deepEqual(work.items(), []);
+  assert.equal(typeof config.callback, "function");
+});
+
+test("whitespace inside a quoted literal or name stays as it is", async () => {
+  const { records, Patched } = setup();
+  await new Patched().query(`SELECT  "a  b" FROM t\n WHERE name = 'x  ''y''\tz'  AND n > $1`);
+  assert.equal(records[0]!.body.statement, `SELECT "a  b" FROM t WHERE name = 'x  ''y''\tz' AND n > $1`);
 });

@@ -228,3 +228,31 @@ def test_asyncpg_is_instrumented_when_it_is_imported():
         """
     )
     assert out == "asyncpg.connection plumb_probe._db"
+
+
+def test_whitespace_inside_a_quoted_literal_or_name_stays_as_it_is():
+    out = run(
+        r"""
+        async def main():
+            await Connection(status=b"SELECT 0").execute("SELECT  \"a  b\" FROM t\n WHERE name = 'x  ''y''\tz'  AND n > 1")
+            print(json.dumps(probe.records[0][0]["statement"]))
+        asyncio.run(main())
+        """
+    )
+    assert json.loads(out) == "SELECT \"a  b\" FROM t WHERE name = 'x  ''y''\tz' AND n > 1"
+
+
+def test_a_pool_reset_of_its_own_is_not_recorded():
+    out = run(
+        """
+        async def _reset(self):
+            await self.execute("ROLLBACK")
+        Connection._reset = _reset
+        _db.instrument_asyncpg_connection(probe, connection)
+        async def main():
+            await Connection(status=b"ROLLBACK")._reset()
+            print(json.dumps(probe.records))
+        asyncio.run(main())
+        """
+    )
+    assert json.loads(out) == []
