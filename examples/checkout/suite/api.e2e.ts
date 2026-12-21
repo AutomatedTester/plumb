@@ -30,6 +30,7 @@ test("API: paying for a cart prices it once and queues its receipt", async () =>
   const paid = await ask(session, "POST", `${cart}/checkout`, { card: saved.cards[0].id });
   assert.equal(paid.status, 201);
   assert.equal(paid.body.order.total_cents, 2880);
+  assert.equal(paid.body.order.email.status, "queued", "the reply does not race the job");
   assert.equal(paid.body.order.placed_at, "2026-01-01T09:00:00.000Z");
 
   // From the payment on: filling the cart priced it too.
