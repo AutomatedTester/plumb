@@ -873,6 +873,57 @@ mod tests {
 
     /// `never` would pass for a matcher that nothing can match.
     #[test]
+    fn a_process_the_run_did_not_record_is_not_implemented_never_a_verdict() {
+        // Written by a stream that does not say which process it is from.
+        let run = checkout_run();
+        let from = |process: &str, method: &str| EventMatcher {
+            process: Some(process.into()),
+            method: Some(method.into()),
+            ..on(Stream::Network)
+        };
+        for predicate in [HistoryPredicate::Never, HistoryPredicate::Once] {
+            let params = history(predicate, from("browser", "POST"), None);
+            let error = assert_history(&run, "r1", &params).unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::NotImplemented);
+        }
+        // No event agrees with the rest, so whose they are does not matter.
+        let params = history(HistoryPredicate::Never, from("browser", "PATCH"), None);
+        let result = assert_history(&run, "r1", &params).unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn a_field_or_process_its_stream_never_has_is_invalid_params() {
+        let run = services_run();
+        let bad = [
+            EventMatcher {
+                process: Some("browser".into()),
+                ..service()
+            },
+            EventMatcher {
+                url: Some("http://pricing/quote".into()),
+                ..on(Stream::Log)
+            },
+            EventMatcher {
+                method: Some("GET".into()),
+                ..on(Stream::Tree)
+            },
+        ];
+        for matcher in bad {
+            let params = history(HistoryPredicate::Never, matcher.clone(), None);
+            let error = assert_history(&run, "r1", &params).unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{matcher:?}");
+        }
+        let runner = EventMatcher {
+            process: Some("test".into()),
+            ..service()
+        };
+        let params = history(HistoryPredicate::Never, runner, None);
+        let result = assert_history(&run, "r1", &params).unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+    }
+
+    #[test]
     fn a_matcher_nothing_can_match_is_invalid_params() {
         let kind = |kind, m| EventMatcher {
             kind: Some(kind),
