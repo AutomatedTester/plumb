@@ -485,6 +485,9 @@ impl Browsers {
     ) -> EngineResult<AppOpenResult> {
         let live = self.get(session)?;
         live.opened.store(true, Ordering::SeqCst);
+        if let Some(gate) = live.gate.lock().await.as_ref() {
+            gate.opening_app(&params.url);
+        }
         let result = async {
             live.tab.navigate(&params.url).await?;
             settle_recording(

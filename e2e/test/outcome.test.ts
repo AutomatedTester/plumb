@@ -53,13 +53,13 @@ test("a run with no frame names only the run", async () => {
 
 test("the note says where to open the frame in the live view", () => {
   assert.equal(
-    evidenceNote({ run: "r-7", frame: 4, tree: 5 }, "/tmp/plumb-e2e-x"),
-    "evidence: run r-7, frame event 4, tree event 5; open it with `plumb view` in /tmp/plumb-e2e-x at #run=r-7&event=5",
+    evidenceNote({ run: "r-7", frame: 4, tree: 5 }, "/work/plumb"),
+    "evidence: run r-7, frame event 4, tree event 5; open it with `plumb view` in /work/plumb at #run=r-7&event=5",
   );
-  assert.equal(evidenceNote({ run: "r-7" }), "evidence: run r-7 (no frame recorded); set PLUMB_E2E_KEEP to keep its timeline");
+  assert.equal(evidenceNote({ run: "r-7" }), "evidence: run r-7 (no frame recorded)");
   assert.equal(
     evidenceNote({ run: "r-7", frame: 4 }),
-    "evidence: run r-7, frame event 4; set PLUMB_E2E_KEEP to keep its timeline, then open #run=r-7&event=4",
+    "evidence: run r-7, frame event 4; open it in the daemon's live view at #run=r-7&event=4",
   );
 });
 

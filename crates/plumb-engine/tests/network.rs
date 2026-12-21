@@ -289,11 +289,21 @@ async fn record_mode_writes_the_tests_tape() {
     assert_eq!(
         urls,
         vec![
-            (format!("{origin}/"), Some(page("/api/data"))),
+            ("{app}/".to_owned(), Some(page("/api/data"))),
             (
-                format!("{origin}/api/data"),
+                "{app}/api/data".to_owned(),
                 Some(r#"{"value":7}"#.to_owned())
             ),
         ]
     );
+
+    // The tape replays the app on another origin, which nothing serves.
+    let c = Client::new(dir.path(), browser().unwrap(), false);
+    let (s, run) = c
+        .open("@x/app::shows data", "http://replayed.test:8123/")
+        .await;
+    let seen = c.says(&s, "Got 7").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
 }
