@@ -9,14 +9,15 @@ use std::{
 
 use plumb_protocol::{
     timeline::{trace_context, AnsweredBy, NetworkPhase},
+    tool::ToolError,
     world::{
-        Fixture, FixtureResponse, RequestMatch, Tape, TapeEntry, TapeRequest, TapeResponse,
-        TapeStatus, World,
+        BodyEncoding, Fixture, FixtureResponse, NetworkMode, RequestMatch, Tape, TapeEntry,
+        TapeRequest, TapeResponse, TapeStatus, World,
     },
 };
 use plumb_world::{
     gate::Mode,
-    services::{Failure, Options, Outgoing, Service, ServiceGate, Step},
+    services::{Failure, Options, Outgoing, SendError, Service, ServiceGate, Step},
 };
 use serde_json::json;
 use tokio::{
@@ -103,30 +104,35 @@ async fn gate(
 ) -> (ServiceGate, Steps) {
     let steps: Steps = Arc::default();
     let sink = steps.clone();
+    let options = options(world, mode, tape, pricing);
     let gate = ServiceGate::start(
-        Options {
-            world,
-            mode,
-            tape,
-            tape_path: Some("app/tapes/t.json".into()),
-            root: std::env::temp_dir(),
-            services: BTreeMap::from([
-                (
-                    CART.into(),
-                    Service {
-                        port: 1,
-                        in_slice: true,
-                    },
-                ),
-                (PRICING.into(), pricing),
-            ]),
-            code: Some(format!("sha256:{}", "ab".repeat(32))),
-        },
+        options,
         Arc::new(move |step| sink.lock().unwrap().push(step)),
     )
     .await
     .unwrap();
     (gate, steps)
+}
+
+fn options(world: World, mode: Mode, tape: Option<Tape>, pricing: Service) -> Options {
+    Options {
+        world,
+        mode,
+        tape,
+        tape_path: Some("app/tapes/t.json".into()),
+        root: std::env::temp_dir(),
+        services: BTreeMap::from([
+            (
+                CART.into(),
+                Service {
+                    port: 1,
+                    in_slice: true,
+                },
+            ),
+            (PRICING.into(), pricing),
+        ]),
+        code: Some(format!("sha256:{}", "ab".repeat(32))),
+    }
 }
 
 fn entry(method: &str, url: &str, body: &str) -> TapeEntry {
@@ -292,11 +298,11 @@ async fn a_call_to_a_service_outside_the_slice_is_answered_by_the_world_or_refus
 #[tokio::test]
 async fn recording_tapes_each_answer_with_the_service_that_gave_it() {
     let (port, _) = service("{}").await;
-    let away = Service {
+    let live = Service {
         port,
-        in_slice: false,
+        in_slice: true,
     };
-    let (gate, steps) = gate(World::default(), Mode::Record, None, away).await;
+    let (gate, steps) = gate(World::default(), Mode::Record, None, live).await;
     let url = gate.url(CART, PRICING).unwrap();
     call(
         &url,
@@ -377,21 +383,29 @@ async fn plumb_sends_a_request_in_at_the_edge() {
     };
     let answer = gate.send(send(PRICING)).await.unwrap();
     assert_eq!((answer.status, &answer.body[..]), (200, &b"[1]"[..]));
-    assert_eq!(
-        answer
-            .headers
-            .iter()
-            .filter(|(k, _)| k == "set-cookie")
-            .count(),
-        2
-    );
+    assert_eq!(answer.headers.get_all("set-cookie").iter().count(), 2);
     let request = got.lock().unwrap()[0].clone();
     assert!(
         request.contains(&format!("traceparent: {}", trace.traceparent())),
         "{request}"
     );
     assert!(request.contains("x-one: 1"), "{request}");
-    assert_eq!(gate.send(send(CART)).await.unwrap_err(), Failure::Refused);
+    assert_eq!(
+        gate.send(send(CART)).await.unwrap_err(),
+        SendError::Service(Failure::Refused)
+    );
+    assert_eq!(
+        gate.send(send("stock")).await.unwrap_err(),
+        SendError::NotInSlice("stock".into())
+    );
+    let mut bad_path = send(PRICING);
+    bad_path.path = "quote".into();
+    let mut bad_header = send(PRICING);
+    bad_header.headers = vec![("x one".into(), "1".into())];
+    for bad in [bad_path, bad_header] {
+        let error = gate.send(bad).await.unwrap_err();
+        assert!(matches!(error, SendError::BadRequest(_)), "{error}");
+    }
     let steps = steps.lock().unwrap().clone();
     assert_eq!(steps[0].origin.process, "plumb");
     assert_eq!(steps[0].origin.span_id.as_deref(), Some(&*trace.span_id));
@@ -431,4 +445,110 @@ async fn a_call_is_open_until_it_is_answered_or_its_caller_goes_away() {
     let steps = steps.lock().unwrap().clone();
     assert_eq!(steps[1].phase, NetworkPhase::Error, "{steps:?}");
     assert!(steps[1].error.as_deref().unwrap().contains("gave up"));
+}
+
+#[tokio::test]
+async fn an_answer_from_outside_the_slice_is_taped_without_naming_its_code() {
+    let (port, _) = service("{}").await;
+    let away = Service {
+        port,
+        in_slice: false,
+    };
+    let (gate, _) = gate(World::default(), Mode::Record, None, away).await;
+    call(&gate.url(CART, PRICING).unwrap(), "GET", "/quote", "", "").await;
+    let report = gate.stop().await;
+    assert_eq!(report.recorded.len(), 1);
+    assert_eq!(report.recorded[0].provenance, None);
+    assert!(report.tool_errors.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn an_open_world_is_never_taped() {
+    for in_slice in [true, false] {
+        let (port, _) = service("{}").await;
+        let world = World {
+            network: Some(NetworkMode::Open),
+            ..Default::default()
+        };
+        let (gate, _) = gate(world, Mode::Record, None, Service { port, in_slice }).await;
+        let answer = call(&gate.url(CART, PRICING).unwrap(), "GET", "/quote", "", "").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(gate.stop().await.recorded.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stopping_ends_the_calls_under_way_and_tells_their_last_step_first() {
+    // A service that accepts and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = Service {
+        port: listener.local_addr().unwrap().port(),
+        in_slice: true,
+    };
+    let (gate, steps) = gate(World::default(), Mode::Record, None, live).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    let calling = tokio::spawn(async move { call(&url, "GET", "/quote", "", "").await });
+    let _held = listener.accept().await.unwrap();
+    let report = gate.stop().await;
+    assert_eq!(steps.lock().unwrap().len(), 2);
+    assert_eq!(
+        report.incomplete,
+        [("GET".to_owned(), "http://pricing/quote".to_owned())]
+    );
+    assert!(report.recorded.is_empty());
+    assert_eq!(calling.await.unwrap(), "");
+}
+
+#[tokio::test]
+async fn an_answer_the_world_cannot_give_is_plumbs_failure() {
+    let missing = World {
+        fixtures: Some(BTreeMap::from([(
+            "gone".into(),
+            Fixture {
+                matches: RequestMatch {
+                    method: None,
+                    url: "http://pricing/file".into(),
+                },
+                response: FixtureResponse {
+                    file: Some("no-such-file.json".into()),
+                    ..Default::default()
+                },
+            },
+        )])),
+        ..Default::default()
+    };
+    let mut corrupt = entry("GET", "http://pricing/quote", "not base64!");
+    corrupt.response.encoding = Some(BodyEncoding::Base64);
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-21T10:00:00Z".into(),
+        entries: vec![corrupt],
+    };
+    let away = Service {
+        port: 1,
+        in_slice: false,
+    };
+    let (gate, _) = gate(missing, Mode::Replay, Some(tape), away).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    assert_eq!(call(&url, "GET", "/file", "", "").await, "");
+    assert_eq!(call(&url, "GET", "/quote", "", "").await, "");
+    let report = gate.stop().await;
+    assert_eq!(report.tool_errors.len(), 2, "{report:?}");
+    assert!(report.refused.is_empty());
+}
+
+#[tokio::test]
+async fn a_world_with_faults_is_not_run_without_them() {
+    let world: World = serde_json::from_value(json!({
+        "faults": [{"kind": "partition", "between": [CART, PRICING]}]
+    }))
+    .unwrap();
+    let away = Service {
+        port: 1,
+        in_slice: false,
+    };
+    let started =
+        ServiceGate::start(options(world, Mode::Replay, None, away), Arc::new(|_| {})).await;
+    assert!(matches!(started, Err(ToolError::NotImplemented(_))));
 }
