@@ -18,7 +18,8 @@
 // --record-tapes and a local live view server answers.
 //
 // Each test gets its own session, named after the test, and opens the live
-// view at a deep link.
+// view at a deep link. The session ends when the test does, so its browser
+// is gone before the next test starts one.
 // Tests come from this module's test(): a tool error is reported as a TODO
 // naming the tool error, never as a pass or a fail of the live view.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -46,6 +47,7 @@ const skip =
 export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
   nodeTest(name, { skip }, async (t) => {
     current = undefined;
+    opened.length = 0;
     try {
       await running.run(name, () => fn(t));
     } catch (error) {
@@ -59,8 +61,20 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
       }
       t.diagnostic(`tool_error: ${detail}`);
       t.todo(`tool_error: ${detail}`);
+    } finally {
+      // After the evidence is read: ending the session finishes its run.
+      await endOpened();
     }
   });
+}
+
+/** Sessions opened and not yet ended. */
+const opened: Session[] = [];
+
+/** Ends every session opened and not yet ended. The run records how it
+ * ended; the test's result is its checks'. */
+async function endOpened(): Promise<void> {
+  for (const session of opened.splice(0)) await session.end().catch(() => undefined);
 }
 
 /** The title of the suite test whose code is running. */
@@ -116,7 +130,6 @@ export interface Opened {
 /** Registers the suite's setup and teardown, and returns how to open the view. */
 export function liveViewSuite(): (link?: { run?: string; event?: number }) => Promise<Opened> {
   const children: ChildProcess[] = [];
-  const sessions: Session[] = [];
   let caller: Caller | undefined;
   let client: PlumbClient | undefined;
   let server: RunningServer | undefined;
@@ -146,7 +159,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
 
   after(async () => {
     try {
-      for (const session of sessions) await session.end().catch(() => undefined);
+      await endOpened();
       client?.close();
       await server?.close();
     } finally {
@@ -156,7 +169,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
 
   return async (link = {}) => {
     const session = await Session.start(caller!, sessionOptions());
-    sessions.push(session);
+    opened.push(session);
     current = { session, dir: target === "plumb" ? repo : undefined };
     const params = new URLSearchParams();
     if (link.run) params.set("run", link.run);
