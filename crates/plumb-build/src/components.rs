@@ -32,7 +32,7 @@ use plumb_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::npm::{imports, package_of, Npm, Reports};
+use crate::npm::{Npm, Reports};
 use crate::world::{closure, normalize};
 use crate::{junit, BuildAdapter, Target, TargetKind};
 
@@ -195,23 +195,6 @@ impl Components {
             .map(|p| self.file(name, "css", p))
             .collect::<ToolResult<_>>()?;
 
-        let mut sources = BTreeSet::new();
-        for entry in [&module, &harness] {
-            let (files, packages) = closure(&root, entry);
-            if let Some(package) = packages.iter().next() {
-                return Ok(Err(format!(
-                    "{} imports the package {package}, which the harness page cannot serve yet: only the repository's own modules, imported by relative path",
-                    rel(&root, entry)
-                )));
-            }
-            sources.extend(files);
-        }
-        for file in &sources {
-            if let Some(why) = unservable(&root, file) {
-                return Ok(Err(why));
-            }
-        }
-
         let dir = page_dir(&self.root, name);
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
@@ -224,23 +207,18 @@ impl Components {
         let base = page_url(name);
         let url_of = |file: &Path| format!("{base}/{}", rel(&root, file));
         let mut files = BTreeMap::new();
-        let mut jobs = Vec::new();
-        for file in &sources {
-            let r = rel(&root, file);
-            jobs.push(Strip {
-                from: file.clone(),
-                to: dir.join(&r),
-            });
+        let compiled = match compile(&root, &dir, &[&module, &harness])? {
+            Ok(compiled) => compiled,
+            Err(why) => return Ok(Err(why)),
+        };
+        for r in compiled {
             files.insert(
-                url_of(file),
+                format!("{base}/{r}"),
                 Served {
                     file: PathBuf::from(&r),
                     content_type: JS.into(),
                 },
             );
-        }
-        if let Err(why) = strip_types(&root, &jobs)? {
-            return Ok(Err(why));
         }
         for file in &css {
             let r = rel(&root, file);
@@ -486,74 +464,94 @@ impl BuildAdapter for Components {
     }
 }
 
-/// Why the browser cannot load `file`'s imports as written, if it cannot:
-/// a relative specifier must name the file itself, since the page has no
-/// bundler to add an extension, swap `.js` for `.ts` or find an `index`.
-fn unservable(root: &Path, file: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let dir = file.parent()?;
-    for spec in imports(&text) {
-        if package_of(&spec).is_some() || !spec.starts_with('.') {
-            continue;
-        }
-        let target = normalize(&dir.join(&spec));
-        if !target.is_file() {
-            return Some(format!(
-                "{} imports {spec:?}, which names no file: the harness page serves modules as written, so name the file with its extension",
-                rel(root, file)
-            ));
-        }
-        if !target.starts_with(root) {
-            return Some(format!(
-                "{} imports {spec:?}, which is outside the repository",
-                rel(root, file)
-            ));
-        }
-    }
-    if file.extension().is_some_and(|e| e == "tsx" || e == "jsx") {
-        return Some(format!(
-            "{} is JSX, which the harness page cannot compile yet",
-            rel(root, file)
-        ));
-    }
-    None
-}
-
-#[derive(Serialize)]
-struct Strip {
-    from: PathBuf,
-    to: PathBuf,
-}
-
-/// Compiles each TypeScript module for the browser by stripping its types
-/// (node's own `stripTypeScriptTypes`, so the page needs nothing the repo
-/// does not already run), and copies JavaScript as it is.
-const STRIP: &str = r#"
+/// Compiles the modules the page loads, writing each into `out` at its
+/// path from `root`, and gives those paths. Node does it, walking from
+/// `entries` through each module's static imports as its own parser reads
+/// them: TypeScript has its types stripped (node's `stripTypeScriptTypes`,
+/// so the page needs nothing the repository does not already run), and
+/// JavaScript is copied as it is. The browser loads each module as
+/// written, with no bundler, so a relative import must name the file
+/// itself, inside the repository; anything else, such as a package, JSX, a
+/// stylesheet or a module that does not parse, is the component's failure,
+/// named in `Ok(Err(..))`.
+const COMPILE: &str = r#"
 import { stripTypeScriptTypes } from "node:module";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-process.removeAllListeners("warning");
-const jobs = JSON.parse(readFileSync(0, "utf8"));
-for (const { from, to } of jobs) {
-  const text = readFileSync(from, "utf8");
-  let out = text;
-  if (/\.[mc]?ts$/.test(from)) {
+import { SourceTextModule } from "node:vm";
+import { readFileSync, writeFileSync, mkdirSync, statSync } from "node:fs";
+import { dirname, relative, resolve, sep } from "node:path";
+const { root, out, entries } = JSON.parse(readFileSync(0, "utf8"));
+const rel = (file) => relative(root, file).split(sep).join("/");
+const fail = (why) => {
+  process.stderr.write(why);
+  process.exit(2);
+};
+const isFile = (file) => {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+const seen = new Set();
+const todo = [...entries];
+while (todo.length > 0) {
+  const file = todo.pop();
+  if (seen.has(file)) continue;
+  seen.add(file);
+  if (/\.[jt]sx$/.test(file)) fail(`${rel(file)} is JSX, which the harness page cannot compile yet`);
+  if (!/\.([mc]?[jt]s)$/.test(file)) fail(`${rel(file)} is not a JavaScript or TypeScript module`);
+  let code = readFileSync(file, "utf8");
+  if (/\.[mc]?ts$/.test(file)) {
     try {
-      out = stripTypeScriptTypes(text, { mode: "strip" });
+      code = stripTypeScriptTypes(code, { mode: "strip" });
     } catch (e) {
-      console.error(`${from}: ${e.message}`);
-      process.exit(2);
+      fail(`${rel(file)} does not compile: ${e.message}`);
     }
   }
+  let specifiers;
+  try {
+    specifiers = new SourceTextModule(code, { identifier: file }).dependencySpecifiers;
+  } catch (e) {
+    fail(`${rel(file)} does not parse as a module: ${e.message}`);
+  }
+  for (const spec of specifiers) {
+    if (!spec.startsWith("./") && !spec.startsWith("../")) {
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which the harness page cannot serve yet: only the repository's own modules, imported by relative path`);
+    }
+    const target = resolve(dirname(file), spec);
+    if (!isFile(target)) {
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which names no file: the harness page serves modules as written, so name the file with its extension`);
+    }
+    if (relative(root, target).startsWith("..")) {
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which is outside the repository`);
+    }
+    if (!/\.([mc]?[jt]sx?)$/.test(target)) {
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which the harness page cannot load as a module yet: list stylesheets under css`);
+    }
+    todo.push(target);
+  }
+  const to = resolve(out, rel(file));
   mkdirSync(dirname(to), { recursive: true });
-  writeFileSync(to, out);
+  writeFileSync(to, code);
 }
+process.stdout.write(JSON.stringify([...seen].map(rel).sort()));
 "#;
 
-fn strip_types(root: &Path, jobs: &[Strip]) -> ToolResult<Result<(), String>> {
-    let input = serde_json::to_vec(jobs).map_err(|e| internal(e.to_string()))?;
+fn compile(root: &Path, out: &Path, entries: &[&Path]) -> ToolResult<Result<Vec<String>, String>> {
+    let input = serde_json::to_vec(&serde_json::json!({
+        "root": root,
+        "out": out,
+        "entries": entries,
+    }))
+    .map_err(|e| internal(e.to_string()))?;
     let mut child = Command::new("node")
-        .args(["--input-type=module", "--no-warnings", "-e", STRIP])
+        .args([
+            "--experimental-vm-modules",
+            "--no-warnings",
+            "--input-type=module",
+            "-e",
+            COMPILE,
+        ])
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -566,20 +564,22 @@ fn strip_types(root: &Path, jobs: &[Strip]) -> ToolResult<Result<(), String>> {
         .expect("piped stdin")
         .write_all(&input)
         .map_err(|e| internal(format!("cannot write to node: {e}")))?;
-    let out = child
+    let done = child
         .wait_with_output()
         .map_err(|e| internal(format!("cannot run node: {e}")))?;
-    Ok(match out.status.code() {
-        Some(0) => Ok(()),
-        // A module node cannot compile: the component's failure.
-        Some(2) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        _ => {
-            return Err(internal(format!(
-                "node could not compile the harness page: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
-        }
-    })
+    match done.status.code() {
+        Some(0) => serde_json::from_slice(&done.stdout)
+            .map(Ok)
+            .map_err(|e| internal(format!("node gave no list of the page's modules: {e}"))),
+        // The component's own failure, already in words.
+        Some(2) => Ok(Err(String::from_utf8_lossy(&done.stderr)
+            .trim()
+            .to_string())),
+        _ => Err(internal(format!(
+            "node could not compile the harness page: {}",
+            String::from_utf8_lossy(&done.stderr).trim()
+        ))),
+    }
 }
 
 /// `file` relative to `root`, with `/` separators.
