@@ -83,7 +83,14 @@ recorded is not sent again), and a failed job waits for the service's
 periodic work, `order-email-retry`, every 10 minutes
 (`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. For now that is a plain
 `setInterval`; once the Node.js service probe exists, the service declares
-it to the probe by that name, so settling does not wait for it. Times come from the service's
+it to the probe by that name, so settling does not wait for it.
+
+The queue reports each job to the Node.js service probe with
+`job("jobs", kind, id)` (`probe/node`): queued once the transaction that
+made it due commits, or the retry or a restart queues it again, and run
+through it. So under Plumb a receipt is work from the order until it is
+sent, in the checkout's trace, and settling waits for it, though it runs
+after the response. Without Plumb the report only runs the job. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa

@@ -32,9 +32,11 @@ env = [
 # The checkout reference app's suite drives its web client through the
 # plumb binary's daemon, in the world below, with the services answered
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
-# own server (PLUMB_POSTGRES_BIN, or one found on the machine).
+# own server (PLUMB_POSTGRES_BIN, or one found on the machine). The cart
+# service reports its jobs through the Node.js probe's job API, which it
+# imports from probe/node's source.
 [build.targets."npm:@plumb/checkout"]
-deps = ["cargo:plumb"]
+deps = ["cargo:plumb", "npm:@plumb/probe-node"]
 world = true
 env = [
   "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES", "PLUMB_PYTHON",
