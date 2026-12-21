@@ -95,8 +95,19 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
 
     for (name, files) in fixture_files(world) {
         let mut inputs = Vec::new();
+        let mut deps = Vec::new();
         for file in files {
             let path = root.join(&file);
+            // A file in a package's built dist/ is that package's output:
+            // gitignored, so it may not exist yet, and hashed through the
+            // package's sources. (`plumb ci` and `plumb build` build the
+            // package before the tests that use the fixture run.)
+            if let Some(package) = building_package(root, &path, known) {
+                if !deps.contains(&package) {
+                    deps.push(package);
+                }
+                continue;
+            }
             if !path.is_file() {
                 return Err(internal(format!(
                     "plumb.toml: the response file of fixture {name}, {file}, does not exist"
@@ -108,7 +119,7 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
             id: format!("{FIXTURE}{name}"),
             kind: TargetKind::Library,
             inputs,
-            deps: Vec::new(),
+            deps,
             stamps: Vec::new(),
         });
     }
@@ -154,6 +165,33 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
         }
     }
     out.into_iter().collect()
+}
+
+/// The known npm target (`npm:<name>`) whose package builds `path`: the
+/// nearest package directory above it, below the repository root, when
+/// `path` sits in its `dist/` output.
+fn building_package(root: &Path, path: &Path, known: &BTreeSet<String>) -> Option<String> {
+    let root = normalize(root);
+    let path = normalize(path);
+    let mut dir = path.parent()?;
+    while dir.starts_with(&root) && dir != root {
+        let manifest = dir.join("package.json");
+        if manifest.is_file() {
+            let text = std::fs::read_to_string(&manifest).ok()?;
+            let name = serde_json::from_str::<serde_json::Value>(&text).ok()?["name"]
+                .as_str()?
+                .to_owned();
+            let id = format!("npm:{name}");
+            let output = path
+                .strip_prefix(dir)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(|first| matches!(first, Component::Normal(n) if n == "dist"));
+            return (known.contains(&id) && output).then_some(id);
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 /// Each fixture answered from a file, by name, with every file the table
@@ -457,6 +495,47 @@ mod tests {
             found[2].stamps[0].contains("\"seed\":3"),
             "{:?}",
             found[2].stamps
+        );
+    }
+
+    #[test]
+    fn a_fixture_file_a_package_builds_depends_on_that_package() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("view/src")).unwrap();
+        fs::write(t.path().join("view/package.json"), r#"{"name":"@x/view"}"#).unwrap();
+        let w = world(
+            r#"[world.fixtures.page]
+               match = { url = "http://x/" }
+               response = { file = "view/dist/index.html" }"#,
+        );
+        // Not built yet, as on a fresh checkout: the package's build makes it.
+        let found = targets(t.path(), &w, &known(&["npm:@x/view"])).unwrap();
+        let page = found.iter().find(|n| n.id == "world:fixture:page").unwrap();
+        assert_eq!(page.deps, vec!["npm:@x/view".to_owned()]);
+        assert!(page.inputs.is_empty(), "{:?}", page.inputs);
+        // Built, it is still the package's output, hashed through it.
+        fs::create_dir_all(t.path().join("view/dist")).unwrap();
+        fs::write(t.path().join("view/dist/index.html"), "<p>").unwrap();
+        let found = targets(t.path(), &w, &known(&["npm:@x/view"])).unwrap();
+        let page = found.iter().find(|n| n.id == "world:fixture:page").unwrap();
+        assert_eq!(page.deps, vec!["npm:@x/view".to_owned()]);
+        assert!(page.inputs.is_empty(), "{:?}", page.inputs);
+    }
+
+    #[test]
+    fn a_missing_source_file_in_a_package_is_still_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("view/src")).unwrap();
+        fs::write(t.path().join("view/package.json"), r#"{"name":"@x/view"}"#).unwrap();
+        let w = world(
+            r#"[world.fixtures.typo]
+               match = { url = "http://x/" }
+               response = { file = "view/src/indx.json" }"#,
+        );
+        let err = targets(t.path(), &w, &known(&["npm:@x/view"])).unwrap_err();
+        assert!(
+            matches!(&err, ToolError::Internal(m) if m.contains("indx.json")),
+            "{err:?}"
         );
     }
 
