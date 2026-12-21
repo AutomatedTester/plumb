@@ -296,6 +296,54 @@ fn an_import_the_browser_cannot_load_fails_the_build() {
 }
 
 #[test]
+fn text_that_only_looks_like_an_import_is_not_one() {
+    let t = repo();
+    let r = t.path();
+    write(
+        r,
+        "web/src/badge.ts",
+        "import type { VNode } from \"./vnode.ts\";\n\
+         const moved = (b: Record<string, number>) => `moved from \"${b[\"from\"]}\" to \"x\"`;\n\
+         // import nothing from \"some-package\"\n\
+         export function Badge(): VNode {\n  return { tag: moved({ from: 1 }), text: \"\" };\n}\n",
+    );
+    let items = Components::new(r)
+        .build(&["component:badge".to_string()])
+        .unwrap();
+    assert_eq!(items[0].outcome, ItemOutcome::Pass, "{:?}", items[0].reason);
+}
+
+#[test]
+fn a_module_that_does_not_parse_fails_the_build_naming_it() {
+    let t = repo();
+    let r = t.path();
+    write(r, "web/src/vnode.ts", "export const h = (;\n");
+    let items = Components::new(r)
+        .build(&["component:badge".to_string()])
+        .unwrap();
+    assert_eq!(items[0].outcome, ItemOutcome::Fail);
+    let why = items[0].reason.as_deref().unwrap();
+    assert!(why.contains("web/src/vnode.ts"), "{why}");
+}
+
+#[test]
+fn a_css_import_fails_the_build_naming_it() {
+    let t = repo();
+    let r = t.path();
+    write(
+        r,
+        "web/src/badge.ts",
+        "import \"./style.css\";\nexport const Badge = 1;\n",
+    );
+    let items = Components::new(r)
+        .build(&["component:badge".to_string()])
+        .unwrap();
+    assert_eq!(items[0].outcome, ItemOutcome::Fail);
+    let why = items[0].reason.as_deref().unwrap();
+    assert!(why.contains("./style.css"), "{why}");
+}
+
+#[test]
 fn a_missing_module_is_named() {
     let t = repo();
     let r = t.path();
