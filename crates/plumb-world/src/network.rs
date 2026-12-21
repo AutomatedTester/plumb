@@ -176,6 +176,9 @@ struct State {
     /// The app's origin, from the session's first `app.open`: tapes write
     /// it as `{app}`.
     app_origin: Option<String>,
+    /// Fixtures added while gating, for the task to hand its gate before
+    /// it decides the next request.
+    added: Vec<(String, Fixture)>,
     /// Record mode: one slot per request sent, filled when it completes.
     slots: Vec<Option<TapeEntry>>,
     waiting: HashMap<(String, u64), (usize, TapeRequest)>,
@@ -422,6 +425,15 @@ impl Interceptor {
         if state.app_origin.is_none() {
             state.app_origin = tape::app_origin(url);
         }
+    }
+
+    /// Adds fixtures to the world being gated, each replacing any fixture
+    /// of its name. They answer the requests the browser sends after this
+    /// returns, as the world's own fixtures do: Plumb serves pages of its
+    /// own this way, such as a component's harness page. In an open world
+    /// they answer nothing.
+    pub fn add_fixtures(&self, fixtures: impl IntoIterator<Item = (String, Fixture)>) {
+        lock(&self.state).added.extend(fixtures);
     }
 
     /// Holds, or resumes releasing, the responses the gate gives: see
@@ -1175,9 +1187,15 @@ impl Task {
         let url = request["url"].as_str().unwrap_or_default().to_owned();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let periodic = self.gate.is_poll(&method, &url);
-        let app = lock(&self.state).app_origin.clone();
+        let (app, added) = {
+            let mut state = lock(&self.state);
+            (state.app_origin.clone(), std::mem::take(&mut state.added))
+        };
         if let (Some(app), None) = (&app, self.gate.app_origin()) {
             self.gate.set_app_origin(app);
+        }
+        for (name, fixture) in added {
+            self.gate.add_fixture(name, fixture);
         }
         let decision = self.gate.decide(&method, &url);
         let favicon = is_browser_favicon(params)
