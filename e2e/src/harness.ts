@@ -18,10 +18,7 @@
 // --record-tapes and a local live view server answers.
 //
 // Each test gets its own session, named after the test, and opens the live
-// view at a deep link. A test whose world names a snapshot starts from it:
-// when nothing has saved it yet, its first session builds it with the
-// snapshot's setup function (in e2e/snapshots), saves it and ends, and the
-// test runs in a second session that Plumb restores from it.
+// view at a deep link.
 // Tests come from this module's test(): a tool error is reported as a TODO
 // naming the tool error, never as a pass or a fail of the live view.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -29,8 +26,7 @@ import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { PlumbClient, PlumbToolError, Session, type Caller } from "../../client/ts/src/index.ts";
+import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
@@ -112,38 +108,6 @@ async function startPlumb(path: string, command: "mock-server" | "up", children:
   return Promise.race([listening, exited]);
 }
 
-/** A snapshot's setup function: builds the state in `session`, with the
- * live view at `base`. */
-type Setup = (session: Session, base: string) => Promise<void>;
-
-/** Builds and saves the snapshot `session` was started to build, then ends
- * the session. A setup that cannot be loaded is a tool error; one that
- * fails is the app's failure. */
-async function buildSnapshot(session: Session, base: string): Promise<void> {
-  const { name, setup } = session.snapshot!;
-  const [file, exported = "default"] = setup.split("#");
-  let failed = false;
-  try {
-    const module = (await import(pathToFileURL(join(repo, file!)).href).catch((e: Error) => {
-      throw new PlumbToolError(`snapshot ${name}: cannot load ${file}: ${e.message}`);
-    })) as Record<string, unknown>;
-    const build = module[exported];
-    if (typeof build !== "function") {
-      throw new PlumbToolError(`snapshot ${name}: ${file} exports no setup function ${exported}`);
-    }
-    await (build as Setup)(session, base);
-    await session.saveSnapshot();
-  } catch (error) {
-    failed = true;
-    throw error;
-  } finally {
-    // Ending must not hide the setup's own error.
-    await session.end().catch((e: unknown) => {
-      if (!failed) throw e;
-    });
-  }
-}
-
 export interface Opened {
   view: LiveView;
   session: Session;
@@ -191,19 +155,9 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   });
 
   return async (link = {}) => {
-    const dir = target === "plumb" ? repo : undefined;
-    let session = await Session.start(caller!, sessionOptions());
-    if (session.snapshot?.restored === false) {
-      current = { session, dir };
-      await buildSnapshot(session, base);
-      session = await Session.start(caller!, sessionOptions());
-      if (session.snapshot?.restored !== true) {
-        await session.end();
-        throw new PlumbToolError(`snapshot ${session.snapshot?.name} was saved, but the test's session did not start from it`);
-      }
-    }
+    const session = await Session.start(caller!, sessionOptions());
     sessions.push(session);
-    current = { session, dir };
+    current = { session, dir: target === "plumb" ? repo : undefined };
     const params = new URLSearchParams();
     if (link.run) params.set("run", link.run);
     if (link.event !== undefined) params.set("event", String(link.event));
