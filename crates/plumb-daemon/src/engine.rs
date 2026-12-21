@@ -11,7 +11,7 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
-        ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
+        Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
         ComponentMountResult, ContractCheckParams, ContractCheckResult, DivergeParams,
         DivergeResult, Error, GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult,
         HttpSendParams, HttpSendResult, Node, RunItem, SessionForkParams, SessionForkResult,
@@ -35,6 +35,11 @@ pub struct Session {
     /// The test this session checks, as `RunItem::name` gives it, if the
     /// client said (`session.new`'s `test`).
     pub test: Option<String>,
+    /// What the session was granted (`session.new`'s `capabilities`, under
+    /// the daemon's ceiling), in [`Capability::ALL`]'s order. An engine
+    /// refuses a world that needs one it lacks with
+    /// [`crate::capability_denied`].
+    pub capabilities: Vec<Capability>,
 }
 
 fn ni<T>(what: &'static str) -> EngineResult<T> {
