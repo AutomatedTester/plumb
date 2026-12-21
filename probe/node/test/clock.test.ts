@@ -1,0 +1,152 @@
+// The Node.js service probe's virtual clock, without installing it: timers
+// due later wait for advance, which runs them in due order; timers due now
+// run as ordinary tasks and are work until they have.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { natives, seededFloat, VirtualClock, virtualDate } from "../src/clock.ts";
+
+const START = 946684800000;
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function clock(seed = 0) {
+  const work: string[] = [];
+  const errors: unknown[] = [];
+  const alive: boolean[] = [];
+  const c = new VirtualClock(START, seed, natives(), {
+    due(id) {
+      work.push(id);
+      return () => {
+        const at = work.indexOf(id);
+        if (at >= 0) work.splice(at, 1);
+      };
+    },
+    changed() {},
+    keepAlive: (on) => alive.push(on),
+    error: (e) => errors.push(e),
+  });
+  return { c, work, errors, alive };
+}
+
+test("a timer due later waits for advance, which runs timers in due order, ties in the order set", async () => {
+  const { c } = clock();
+  const ran: string[] = [];
+  c.setTimeout(() => ran.push(`b@${c.now}`), 200);
+  c.setTimeout(() => ran.push(`a@${c.now}`), 100);
+  c.setTimeout(() => ran.push(`c@${c.now}`), 200);
+  await tick();
+  assert.deepEqual(ran, []);
+  assert.equal(c.nextDue(), START + 100);
+  const state = await c.advance(START + 250);
+  assert.deepEqual(ran, [`a@${START + 100}`, `b@${START + 200}`, `c@${START + 200}`]);
+  assert.deepEqual(state, { now_ms: START + 250, fired: 3, pending: 0, next_due_ms: null });
+});
+
+test("an interval runs at each period it passes, until it is cleared", async () => {
+  const { c } = clock();
+  const ran: number[] = [];
+  const handle = c.setInterval(() => ran.push(c.now - START), 100);
+  await c.advance(START + 350);
+  assert.deepEqual(ran, [100, 200, 300]);
+  assert.equal(c.nextDue(), START + 400);
+  c.clear(handle);
+  assert.equal(c.nextDue(), null);
+});
+
+test("a timer due now runs as a task, and is work until it has run", async () => {
+  const { c, work } = clock();
+  let ran = false;
+  c.setTimeout(() => (ran = true), 0);
+  const immediate = c.setImmediate(() => {});
+  assert.deepEqual(work, ["setTimeout#1", `setImmediate#${immediate.id}`]);
+  assert.equal(c.state().pending, 2);
+  await tick();
+  assert.equal(ran, true);
+  assert.deepEqual(work, []);
+  assert.equal(c.state().pending, 0);
+});
+
+test("clearing a timer due now ends its work without running it", async () => {
+  const { c, work } = clock();
+  let ran = false;
+  const t = c.setTimeout(() => (ran = true));
+  c.clear(Number(t));
+  assert.deepEqual(work, []);
+  await tick();
+  assert.equal(ran, false);
+});
+
+test("advance to before the clock's position throws", async () => {
+  const { c } = clock();
+  await assert.rejects(c.advance(START - 1), /before the clock's position/);
+});
+
+test("refresh starts the delay again, even after the timer ran", async () => {
+  const { c } = clock();
+  const ran: number[] = [];
+  const t = c.setTimeout(() => ran.push(c.now - START), 100);
+  await c.advance(START + 50);
+  t.refresh();
+  await c.advance(START + 120);
+  assert.deepEqual(ran, []);
+  await c.advance(START + 150);
+  assert.deepEqual(ran, [150]);
+  t.refresh();
+  await c.advance(START + 250);
+  assert.deepEqual(ran, [150, 250]);
+});
+
+test("a waiting timer keeps the process alive unless it is unref'd", () => {
+  const { c, alive } = clock();
+  const t = c.setTimeout(() => {}, 100);
+  assert.deepEqual(alive, [true]);
+  t.unref();
+  assert.deepEqual(alive, [true, false]);
+  assert.equal(t.hasRef(), false);
+  t.ref();
+  c.clear(t);
+  assert.deepEqual(alive, [true, false, true, false]);
+});
+
+test("a callback that throws is reported, and later timers still run", async () => {
+  const { c, errors } = clock();
+  let ran = false;
+  c.setTimeout(() => {
+    throw new Error("boom");
+  }, 10);
+  c.setTimeout(() => (ran = true), 20);
+  await c.advance(START + 20);
+  assert.equal((errors[0] as Error).message, "boom");
+  assert.equal(ran, true);
+});
+
+test("timers pass their arguments, and a non-function callback throws", () => {
+  const { c } = clock();
+  let got: unknown[] = [];
+  c.setTimeout((...args: unknown[]) => (got = args), 0, 1, "two");
+  assert.throws(() => c.setTimeout("code" as unknown as () => void, 0), TypeError);
+  return tick().then(() => assert.deepEqual(got, [1, "two"]));
+});
+
+test("the virtual Date reads the clock, and keeps Date's behaviour otherwise", () => {
+  let now = START;
+  const D = virtualDate(Date, () => now);
+  assert.equal(D.now(), START);
+  assert.equal(new D().getTime(), START);
+  assert.equal(new D(0).getTime(), 0);
+  assert.equal(new D(2001, 0, 1).getFullYear(), 2001);
+  assert.ok(new D() instanceof Date);
+  assert.equal(D.UTC(2000, 0, 1), START);
+  assert.equal(typeof (D as unknown as () => string)(), "string");
+  now += 5;
+  assert.equal(new D().getTime(), START + 5);
+});
+
+test("random numbers are the page's for the same seed", () => {
+  const a = seededFloat(1234);
+  const b = seededFloat(1234);
+  const xs = [a(), a(), a()];
+  assert.deepEqual([b(), b(), b()], xs);
+  for (const x of xs) assert.ok(x >= 0 && x < 1);
+  assert.notEqual(seededFloat(1235)(), xs[0]);
+});

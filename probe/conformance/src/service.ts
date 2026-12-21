@@ -1,0 +1,72 @@
+// Starts a fixture service with a probe loaded, as Plumb would, and talks
+// to it over HTTP. The fixture listens on a port of its own choosing and
+// prints `listening <port>` once it does.
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { request } from "node:http";
+import { createInterface } from "node:readline";
+import type { ProbeUnderTest } from "./probes.ts";
+
+export interface Response {
+  status: number;
+  body: string;
+}
+
+export class Service {
+  readonly child: ChildProcess;
+  readonly port: number;
+  readonly output: string[];
+
+  private constructor(child: ChildProcess, port: number, output: string[]) {
+    this.child = child;
+    this.port = port;
+    this.output = output;
+  }
+
+  /**
+   * Starts the fixture. `env` holds the probe's variables; with
+   * `probe: false` the probe is not loaded at all.
+   */
+  static start(probe: ProbeUnderTest, env: Record<string, string>, options: { probe?: boolean } = {}): Promise<Service> {
+    const base: NodeJS.ProcessEnv = { ...process.env, ...env, PORT: "0" };
+    for (const name of ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"]) {
+      if (!(name in env)) delete base[name];
+    }
+    const full = options.probe === false ? base : probe.load(base);
+    const [program, ...args] = probe.start as [string, ...string[]];
+    const child = spawn(program, args, { env: full, stdio: ["ignore", "pipe", "pipe"] });
+    const output: string[] = [];
+    return new Promise((resolve, reject) => {
+      const lines = createInterface({ input: child.stdout! });
+      createInterface({ input: child.stderr! }).on("line", (line) => output.push(line));
+      lines.on("line", (line) => {
+        output.push(line);
+        const m = /^listening (\d+)$/.exec(line);
+        if (m) resolve(new Service(child, Number(m[1]), output));
+      });
+      child.once("exit", (code) => reject(new Error(`the service exited (${code}) before listening:\n${output.join("\n")}`)));
+      child.once("error", reject);
+    });
+  }
+
+  /** Sends `GET path`, with `headers`, and reads the whole answer. */
+  get(path: string, headers: Record<string, string> = {}): Promise<Response> {
+    return new Promise((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port: this.port, path, headers, agent: false }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => (body += chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  async stop(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) => this.child.once("exit", () => resolve()));
+    this.child.kill("SIGKILL");
+    await exited;
+  }
+}

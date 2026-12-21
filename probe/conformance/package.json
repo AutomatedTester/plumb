@@ -1,0 +1,18 @@
+{
+  "name": "@plumb/probe-conformance",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The conformance suite every service probe passes: a fake daemon drives a small service in each language through spec/probe.md",
+  "type": "module",
+  "scripts": {
+    "build": "true",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test --test-timeout=60000 \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@plumb/probe-node": "0.1.0",
+    "@types/ws": "^8.18.2",
+    "ws": "^8.21.0"
+  }
+}
