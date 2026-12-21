@@ -1,0 +1,337 @@
+//! Planning a slice, the environment each service gets, probe tokens, and
+//! starting real processes until they are ready.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use plumb_protocol::services::ServicesConfig;
+use plumb_service::{env_name, plan, start, Environment, ProbeLoad, TokenKey};
+
+fn config(json: &str) -> ServicesConfig {
+    serde_json::from_str(json).expect("a valid ServicesConfig")
+}
+
+fn checkout() -> ServicesConfig {
+    config(
+        r#"{
+          "services": {
+            "cart": { "start": ["node", "src/server.js"], "dir": "examples/checkout/cart", "runtime": "node",
+                      "port": 4001, "database": "checkout", "env": { "LOG": "1" } },
+            "pricing": { "start": ["python", "-m", "pricing"], "runtime": "python", "port": 4002, "ready": "/healthz" },
+            "legacy-billing": { "start": ["./billing"], "runtime": "other", "port": 4003 }
+          },
+          "slices": { "checkout": { "services": ["pricing", "cart"] } },
+          "databases": { "checkout": { "engine": "postgres", "migrations": "db" } }
+        }"#,
+    )
+}
+
+#[test]
+fn a_slice_plans_its_services_in_order_with_their_directories() {
+    let planned = plan(&checkout(), Some("checkout"), Path::new("/repo")).unwrap();
+    let names: Vec<_> = planned.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["pricing", "cart"]);
+    assert_eq!(planned[0].dir, PathBuf::from("/repo"));
+    assert_eq!(
+        planned[1].dir,
+        PathBuf::from("/repo/examples/checkout/cart")
+    );
+    let all = plan(&checkout(), None, Path::new("/repo")).unwrap();
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn naming_what_is_not_declared_is_a_tool_error() {
+    let e = plan(&checkout(), Some("nope"), Path::new("/")).unwrap_err();
+    assert!(format!("{e:?}").contains("no slice called nope"), "{e:?}");
+    let mut c = checkout();
+    c.slices
+        .as_mut()
+        .unwrap()
+        .get_mut("checkout")
+        .unwrap()
+        .services
+        .push("ghost".into());
+    let e = plan(&c, None, Path::new("/")).unwrap_err();
+    assert!(format!("{e:?}").contains("ghost"), "{e:?}");
+    let mut c = checkout();
+    c.databases = None;
+    let e = plan(&c, Some("checkout"), Path::new("/")).unwrap_err();
+    assert!(format!("{e:?}").contains("database checkout"), "{e:?}");
+}
+
+#[test]
+fn names_that_read_the_same_in_a_variable_are_a_tool_error() {
+    let c = config(
+        r#"{ "services": {
+          "order-mail": { "start": ["a"], "runtime": "other", "port": 1 },
+          "order_mail": { "start": ["b"], "runtime": "other", "port": 2 } } }"#,
+    );
+    let e = plan(&c, None, Path::new("/")).unwrap_err();
+    assert!(
+        format!("{e:?}").contains("PLUMB_SERVICE_ORDER_MAIL_URL"),
+        "{e:?}"
+    );
+    assert_eq!(env_name("order-mail"), "ORDER_MAIL");
+}
+
+#[test]
+fn a_runtime_without_a_probe_cannot_ask_for_one() {
+    let c = config(
+        r#"{ "services": { "x": { "start": ["a"], "runtime": "other", "port": 1, "probe": true } } }"#,
+    );
+    assert!(plan(&c, None, Path::new("/")).is_err());
+}
+
+fn environment() -> Environment {
+    let mut env = Environment {
+        service_urls: [
+            ("cart".to_string(), "http://127.0.0.1:9001".to_string()),
+            ("pricing".to_string(), "http://127.0.0.1:9002".to_string()),
+            (
+                "legacy-billing".to_string(),
+                "http://127.0.0.1:9003".to_string(),
+            ),
+        ]
+        .into(),
+        database_urls: [(
+            "checkout".to_string(),
+            "postgres://127.0.0.1/checkout".to_string(),
+        )]
+        .into(),
+        probe: None,
+        inherited: [
+            (
+                "NODE_OPTIONS".to_string(),
+                "--max-old-space-size=512".to_string(),
+            ),
+            ("PYTHONPATH".to_string(), "/site".to_string()),
+        ]
+        .into(),
+    };
+    env = env.with_probe(
+        ProbeLoad {
+            url: "ws://127.0.0.1:7777/probe".into(),
+            node: PathBuf::from("/plumb/probe/node/dist/probe.js"),
+            python: PathBuf::from("/plumb/probe/python/src"),
+        },
+        TokenKey::from_bytes([7; 32]),
+        "s1",
+    );
+    env
+}
+
+#[test]
+fn a_node_service_gets_its_variables_and_the_probe_through_node_options() {
+    let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
+    let cart = planned.iter().find(|p| p.name == "cart").unwrap();
+    let vars = environment().for_service(cart);
+    let key = TokenKey::from_bytes([7; 32]);
+    let expected: BTreeMap<String, String> = [
+        ("LOG", "1".to_string()),
+        ("PORT", "4001".to_string()),
+        ("DATABASE_URL", "postgres://127.0.0.1/checkout".to_string()),
+        (
+            "PLUMB_SERVICE_PRICING_URL",
+            "http://127.0.0.1:9002".to_string(),
+        ),
+        (
+            "PLUMB_SERVICE_LEGACY_BILLING_URL",
+            "http://127.0.0.1:9003".to_string(),
+        ),
+        ("PLUMB_PROBE_URL", "ws://127.0.0.1:7777/probe".to_string()),
+        ("PLUMB_PROBE_TOKEN", key.sign("s1", "cart")),
+        ("PLUMB_SERVICE", "cart".to_string()),
+        (
+            "NODE_OPTIONS",
+            "--max-old-space-size=512 --import=/plumb/probe/node/dist/probe.js".to_string(),
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(vars, expected);
+}
+
+#[test]
+fn a_python_service_gets_the_probe_first_on_pythonpath() {
+    let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
+    let pricing = planned.iter().find(|p| p.name == "pricing").unwrap();
+    let vars = environment().for_service(pricing);
+    assert_eq!(
+        vars["PYTHONPATH"],
+        format!(
+            "/plumb/probe/python/src{}/site",
+            if cfg!(windows) { ';' } else { ':' }
+        )
+    );
+    assert_eq!(vars["PLUMB_SERVICE"], "pricing");
+    assert!(!vars.contains_key("DATABASE_URL"));
+    assert!(
+        !vars.contains_key("PLUMB_SERVICE_PRICING_URL"),
+        "no URL for itself"
+    );
+}
+
+#[test]
+fn a_service_without_a_probe_gets_no_probe_variables() {
+    let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
+    let legacy = planned.iter().find(|p| p.name == "legacy-billing").unwrap();
+    let vars = environment().for_service(legacy);
+    for name in [
+        "PLUMB_PROBE_URL",
+        "PLUMB_PROBE_TOKEN",
+        "PLUMB_SERVICE",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+    ] {
+        assert!(!vars.contains_key(name), "{name}");
+    }
+    assert_eq!(vars["PORT"], "4003");
+}
+
+#[test]
+fn a_node_probe_path_with_spaces_is_quoted() {
+    let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
+    let cart = planned.iter().find(|p| p.name == "cart").unwrap();
+    let mut env = environment();
+    env.inherited.clear();
+    if let Some((load, _, _)) = env.probe.as_mut() {
+        load.node = PathBuf::from("/my plumb/probe.js");
+    }
+    assert_eq!(
+        env.for_service(cart)["NODE_OPTIONS"],
+        "--import=\"/my plumb/probe.js\""
+    );
+}
+
+#[test]
+fn a_token_admits_only_its_session_and_service() {
+    let key = TokenKey::from_bytes([1; 32]);
+    let token = key.sign("s1", "cart");
+    assert_eq!(token.len(), 64);
+    assert!(key.verify(&token, "s1", "cart"));
+    assert!(!key.verify(&token, "s2", "cart"));
+    assert!(!key.verify(&token, "s1", "pricing"));
+    assert!(!TokenKey::from_bytes([2; 32]).verify(&token, "s1", "cart"));
+    assert!(!key.verify("", "s1", "cart"));
+    assert_ne!(
+        TokenKey::generate().sign("s1", "cart"),
+        TokenKey::generate().sign("s1", "cart")
+    );
+}
+
+#[test]
+fn a_token_keeps_the_session_and_service_apart() {
+    let key = TokenKey::from_bytes([0; 32]);
+    assert_eq!(key.sign("s1", "cart"), key.sign("s1", "cart"));
+    assert_ne!(key.sign("s1", "cart"), key.sign("s1\ncart", ""));
+}
+
+/// A port nothing listens on, for the test service.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+const SERVER: &str = r#"
+import http.server, os, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200 if self.path == "/healthz" else 404)
+        self.end_headers()
+print("starting", os.environ.get("GREETING"), flush=True)
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+
+fn python_service(
+    port: u16,
+    ready: Option<&str>,
+    script: &str,
+) -> (tempfile::TempDir, plumb_service::Planned) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.py"), script).unwrap();
+    let ready = ready
+        .map(|r| format!(r#", "ready": "{r}""#))
+        .unwrap_or_default();
+    let c = config(&format!(
+        r#"{{ "services": {{ "svc": {{ "start": ["python3", "server.py"], "runtime": "other", "port": {port}{ready},
+             "env": {{ "GREETING": "hi" }} }} }} }}"#
+    ));
+    let planned = plan(&c, None, dir.path()).unwrap().remove(0);
+    (dir, planned)
+}
+
+#[tokio::test]
+async fn a_service_is_ready_when_its_ready_path_answers_2xx() {
+    let port = free_port();
+    let (_dir, planned) = python_service(port, Some("/healthz"), SERVER);
+    let vars = Environment::default().for_service(&planned);
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert!(running.pid().is_some());
+    assert_eq!(running.output(), ["starting hi"]);
+    running.stop().await.unwrap();
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "stopped"
+    );
+}
+
+#[tokio::test]
+async fn without_a_ready_path_a_service_is_ready_when_its_port_accepts() {
+    let port = free_port();
+    let (_dir, planned) = python_service(port, None, SERVER);
+    let vars = Environment::default().for_service(&planned);
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_service_that_exits_before_it_is_ready_is_a_tool_error_with_its_output() {
+    let (_dir, planned) = python_service(
+        free_port(),
+        None,
+        "import sys\nprint('no database', file=sys.stderr)\nsys.exit(3)\n",
+    );
+    let vars = Environment::default().for_service(&planned);
+    let e = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap_err();
+    let text = format!("{e:?}");
+    assert!(
+        text.contains("exited") && text.contains("no database"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_service_not_ready_in_time_is_stopped_and_a_tool_error() {
+    let port = free_port();
+    let (_dir, planned) = python_service(port, Some("/missing"), SERVER);
+    let vars = Environment::default().for_service(&planned);
+    let e = start(&planned, &vars, Duration::from_millis(1500))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:?}").contains("not ready"), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_program_that_cannot_start_is_a_tool_error() {
+    let c = config(
+        r#"{ "services": { "x": { "start": ["/no/such/program"], "runtime": "other", "port": 1 } } }"#,
+    );
+    let planned = plan(&c, None, Path::new("/")).unwrap().remove(0);
+    let e = start(&planned, &BTreeMap::new(), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:?}").contains("cannot start service x"), "{e:?}");
+}
