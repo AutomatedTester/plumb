@@ -316,6 +316,9 @@ pub(crate) struct Browsers {
     /// a browser still running when its process exits leaves its profile
     /// behind.
     keep_warm: bool,
+    /// Set by [`Browsers::shutdown`], under the `idle` lock: no session
+    /// starts after it, and no browser is kept warm.
+    stopping: std::sync::atomic::AtomicBool,
     launches: Launches,
 }
 
@@ -329,6 +332,10 @@ struct Warm {
 /// one: what each session leaves in it (subscriptions and preload scripts
 /// for user contexts long gone) stays small.
 const RETIRE_AFTER: usize = 50;
+
+/// How many browsers are kept warm at most: enough for sessions run a few
+/// at a time, without keeping a long-lived daemon's peak.
+const MAX_IDLE: usize = 4;
 
 /// How long a warm browser may take to open a tab before it is given up
 /// for a fresh one: a browser that hangs must not hold up the session.
@@ -380,6 +387,7 @@ impl Browsers {
             live: Mutex::new(HashMap::new()),
             idle: Mutex::new(Vec::new()),
             keep_warm: false,
+            stopping: std::sync::atomic::AtomicBool::new(false),
             launches: Launches::default(),
         }
     }
@@ -399,7 +407,9 @@ impl Browsers {
             }
             match tokio::time::timeout(REUSE_CEILING, browser.isolated()).await {
                 Ok(Ok(tab)) => return Ok((tab, served + 1)),
-                _ => close(browser).await,
+                // In the background: a browser that hangs must not hold up
+                // the session waiting for it to close.
+                _ => drop(tokio::spawn(close(browser))),
             }
         }
         let browser = Arc::new(Browser::launch(options).await?);
@@ -407,13 +417,36 @@ impl Browsers {
         Ok((browser.isolated().await?, 1))
     }
 
-    /// Closes the browsers kept warm. Sessions still running keep theirs
-    /// until they end.
+    /// Stops for good: starts no more sessions, ends each session still
+    /// running as a tool error, and closes every browser, so none outlives
+    /// the process with its profile.
     pub(crate) async fn shutdown(&self) {
-        let idle = std::mem::take(&mut *self.idle.lock().expect("idle browsers lock"));
+        let idle = {
+            let mut idle = self.idle.lock().expect("idle browsers lock");
+            self.stopping.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *idle)
+        };
+        let mut closing = tokio::task::JoinSet::new();
         for warm in idle {
-            close(warm.browser).await;
+            closing.spawn(close(warm.browser));
         }
+        let running: Vec<Arc<Live>> = self
+            .live
+            .lock()
+            .expect("session map lock")
+            .drain()
+            .map(|(_, live)| live)
+            .collect();
+        for live in running {
+            let _ = live.writer.append(
+                Stream::Log,
+                None,
+                json!({"tool_error": "the engine shut down before the session ended"}),
+            );
+            live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+            let _ = self.finish(live).await;
+        }
+        while closing.join_next().await.is_some() {}
     }
 
     /// How many browsers these sessions have launched.
@@ -486,11 +519,23 @@ impl Browsers {
         let session_clock = world::clock(world.as_ref())?;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                ErrorKind::ToolError,
+                "the engine is shutting down: it starts no more sessions",
+            ));
+        }
         let (tab, served) = self.tab(options).await?;
         let tab = Arc::new(tab);
         let browser = tab.browser().clone();
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
-            plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await?;
+            if let Err(e) =
+                plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await
+            {
+                drop(tab);
+                close(browser).await;
+                return Err(e.into());
+            }
         }
         // Under a virtual clock the run clock is virtual time too (an
         // event's t is where the clock stood), so the run is not
@@ -571,6 +616,10 @@ impl Browsers {
                 let _ = recorder.stop().await;
                 let _ = writer.append(Stream::Log, None, json!({"tool_error": e.to_string()}));
                 let _ = writer.finish(RunOutcome::ToolError);
+                // Closed, not kept warm: it may hold what the start left
+                // half done.
+                drop(tab);
+                close(browser).await;
                 return Err(e.into());
             }
         };
@@ -609,6 +658,14 @@ impl Browsers {
         else {
             return Ok(());
         };
+        self.finish(live).await
+    }
+
+    /// Finishes a session taken out of the live map: its gate, recorder and
+    /// run, then its tab, keeping its browser warm when the session ended
+    /// cleanly.
+    async fn finish(&self, live: Arc<Live>) -> EngineResult<()> {
+        let mut clean = true;
         // The gate first: it answers what it still holds, and the recorder
         // then writes those answers. A refused request fails the test,
         // whether or not a check saw it.
@@ -625,6 +682,9 @@ impl Browsers {
             }
             if !finished.tool_errors.is_empty() {
                 live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+                // Its intercept or data collector may still be in the
+                // browser, which would hold up the next session's requests.
+                clean = false;
             }
         }
         let stopped = live.recorder.stop().await;
@@ -634,6 +694,7 @@ impl Browsers {
             _ if stopped.is_err() => RunOutcome::ToolError,
             _ => RunOutcome::Pass,
         };
+        clean &= stopped.is_ok() && outcome != RunOutcome::ToolError;
         let finished = live.writer.finish(outcome);
         // The tree source holds the tab too; once it is gone this is the
         // last handle, so the tab's user context can be removed, with its
@@ -648,16 +709,24 @@ impl Browsers {
             if let Ok(tab) = Arc::try_unwrap(tab) {
                 let browser = tab.browser().clone();
                 let closed = tab.close().await;
-                if self.keep_warm
+                let reusable = self.keep_warm
+                    && clean
                     && closed.is_ok()
                     && served < RETIRE_AFTER
-                    && !gone(&browser).await
-                {
-                    self.idle
-                        .lock()
-                        .expect("idle browsers lock")
-                        .push(Warm { browser, served });
-                } else {
+                    && !gone(&browser).await;
+                let kept = reusable && {
+                    // Under the lock that shutdown takes the idle list with.
+                    let mut idle = self.idle.lock().expect("idle browsers lock");
+                    let keep = !self.stopping.load(Ordering::SeqCst) && idle.len() < MAX_IDLE;
+                    if keep {
+                        idle.push(Warm {
+                            browser: browser.clone(),
+                            served,
+                        });
+                    }
+                    keep
+                };
+                if !kept {
                     close(browser).await;
                 }
             }
