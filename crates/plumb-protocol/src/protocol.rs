@@ -64,10 +64,18 @@ pub enum Method {
     TimelineDiverge,
     #[serde(rename = "contract.check")]
     ContractCheck,
+    #[serde(rename = "handle.read")]
+    HandleRead,
+    #[serde(rename = "session.fork")]
+    SessionFork,
+    #[serde(rename = "session.promote")]
+    SessionPromote,
+    #[serde(rename = "graph.gaps")]
+    GraphGaps,
 }
 
 impl Method {
-    pub const ALL: [Method; 16] = [
+    pub const ALL: [Method; 20] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -84,6 +92,10 @@ impl Method {
         Method::SnapshotRestore,
         Method::TimelineDiverge,
         Method::ContractCheck,
+        Method::HandleRead,
+        Method::SessionFork,
+        Method::SessionPromote,
+        Method::GraphGaps,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -106,6 +118,10 @@ impl Method {
             Method::SnapshotRestore => Some("SnapshotRestoreParams"),
             Method::TimelineDiverge => Some("DivergeParams"),
             Method::ContractCheck => Some("ContractCheckParams"),
+            Method::HandleRead => Some("HandleReadParams"),
+            Method::SessionFork => Some("SessionForkParams"),
+            Method::SessionPromote => Some("SessionPromoteParams"),
+            Method::GraphGaps => Some("GraphGapsParams"),
         }
     }
 
@@ -126,6 +142,10 @@ impl Method {
             Method::SnapshotSave | Method::SnapshotRestore => Some("SnapshotInfo"),
             Method::TimelineDiverge => Some("DivergeResult"),
             Method::ContractCheck => Some("ContractCheckResult"),
+            Method::HandleRead => Some("HandleReadResult"),
+            Method::SessionFork => Some("SessionForkResult"),
+            Method::SessionPromote => Some("SessionPromoteResult"),
+            Method::GraphGaps => Some("GraphGapsResult"),
         }
     }
 
@@ -148,7 +168,49 @@ impl Method {
             Method::SnapshotRestore => "snapshot.restore",
             Method::TimelineDiverge => "timeline.diverge",
             Method::ContractCheck => "contract.check",
+            Method::HandleRead => "handle.read",
+            Method::SessionFork => "session.fork",
+            Method::SessionPromote => "session.promote",
+            Method::GraphGaps => "graph.gaps",
         }
+    }
+
+    /// The MCP tool that serves this method: its name with each `.` read
+    /// as `_`, such as `session_new`. See `spec/agents.md`.
+    pub fn mcp_tool(self) -> String {
+        self.as_str().replace('.', "_")
+    }
+
+    /// The method an MCP tool serves, if any.
+    pub fn from_mcp_tool(tool: &str) -> Option<Method> {
+        Method::ALL.into_iter().find(|m| m.mcp_tool() == tool)
+    }
+
+    /// The CLI command for this method, after `plumb`: its name split at
+    /// the `.`, such as `["session", "new"]`.
+    pub fn cli_command(self) -> [&'static str; 2] {
+        let (noun, verb) = self
+            .as_str()
+            .split_once('.')
+            .expect("every method is noun.verb");
+        [noun, verb]
+    }
+
+    /// Whether the reply can grow, so the method takes `max_bytes` and its
+    /// reply reports `bytes` and `handles`.
+    pub fn is_bounded(self) -> bool {
+        matches!(
+            self,
+            Method::ActPerform
+                | Method::TreeGet
+                | Method::TimelineQuery
+                | Method::TimelineDiverge
+                | Method::ContractCheck
+                | Method::BuildRun
+                | Method::TestRun
+                | Method::HandleRead
+                | Method::GraphGaps
+        )
     }
 }
 
@@ -220,6 +282,7 @@ impl Error {
             data: ErrorData {
                 kind,
                 candidates: Vec::new(),
+                choices: None,
                 next: Vec::new(),
             },
         }
@@ -241,7 +304,20 @@ impl Error {
 pub struct ErrorData {
     pub kind: ErrorKind,
     pub candidates: Vec<Candidate>,
+    /// For a value that named nothing: the values that would have,
+    /// closest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<Choice>>,
     pub next: Vec<NextCall>,
+}
+
+/// A value that would have named something, with what it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +333,8 @@ pub enum ErrorKind {
     NotIdle,
     NotImplemented,
     ToolError,
+    /// The session was not granted a capability the call needs.
+    CapabilityDenied,
 }
 
 impl ErrorKind {
@@ -274,6 +352,7 @@ impl ErrorKind {
             ErrorKind::Ambiguous => -32010,
             ErrorKind::NotActionable => -32012,
             ErrorKind::NotIdle => -32013,
+            ErrorKind::CapabilityDenied => -32014,
         }
     }
 }
@@ -291,6 +370,31 @@ pub struct NextCall {
     pub method: Method,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+    /// What the call would do about the error, in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// What a session may do beyond driving its app in its world. See
+/// `spec/agents.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    PassThrough,
+    Record,
+    RealClock,
+    Promote,
+    Fork,
+}
+
+impl Capability {
+    pub const ALL: [Capability; 5] = [
+        Capability::PassThrough,
+        Capability::Record,
+        Capability::RealClock,
+        Capability::Promote,
+        Capability::Fork,
+    ];
 }
 
 /// Pass, fail, or a failure of Plumb itself.
@@ -623,8 +727,9 @@ pub enum ServiceProbeCommand {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionNewParams {
+    /// The capabilities to grant; all of them when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<Capability>>,
     /// The test this session checks, as `RunItem::name` gives it; the
     /// daemon records it as the session's run's test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,6 +742,9 @@ pub struct SessionNewResult {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// The capabilities granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<Capability>>,
     /// The snapshot the session's test starts from, when its world names
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,6 +827,8 @@ pub struct ActPerformParams {
     pub locator: Locator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -727,6 +837,11 @@ pub struct ActPerformResult {
     pub outcome: Outcome,
     pub received_by: String,
     pub diff: TreeDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// When the diff was cut to fit `max_bytes`: handles for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -831,6 +946,8 @@ pub struct TimelineQueryResult {
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -838,6 +955,8 @@ pub struct TimelineQueryResult {
 pub struct BuildRunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,6 +972,8 @@ pub struct TestRunParams {
     pub selection: Selection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -879,6 +1000,11 @@ pub struct RunResult {
     pub outcome: Outcome,
     pub run: String,
     pub items: Vec<RunItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// When items were cut to fit `max_bytes`: handles for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 /// Where `clock.advance` moves the clock to, besides a duration.
@@ -1016,6 +1142,8 @@ pub struct ContractCheckResult {
     pub checked: u64,
     pub findings: Vec<ContractFinding>,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 /// Which side of an exchange broke its contract.
@@ -1205,6 +1333,8 @@ pub struct DivergeResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nondeterminism: Option<Nondeterminism>,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 /// Undeclared nondeterminism: the dependency that escaped, where Plumb can
@@ -1275,6 +1405,137 @@ pub struct DivergenceFrames {
     pub baseline_before: Option<FrameRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_after: Option<FrameRef>,
+}
+
+/// Reads a part a bounded reply cut, by its handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandleReadParams {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+/// The part, in the shape it would have had in place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandleReadResult {
+    pub value: Value,
+    pub bytes: u64,
+    pub handles: Vec<String>,
+}
+
+/// Branches a new session from a point (`seq`) in a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionForkParams {
+    pub run: String,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<Capability>>,
+}
+
+/// A point in a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPoint {
+    pub run: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionForkResult {
+    pub session: String,
+    pub run: String,
+    pub from: RunPoint,
+    /// The snapshot it was restored from; absent when it started empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// Actions replayed to reach the point.
+    pub replayed: u64,
+    pub capabilities: Vec<Capability>,
+}
+
+/// The language `session.promote` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestLanguage {
+    Typescript,
+}
+
+/// Writes a session's actions and assertions as a test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromoteParams {
+    pub session: String,
+    pub name: String,
+    pub language: TestLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromoteResult {
+    pub path: String,
+    pub test: String,
+    pub run: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+}
+
+/// One of the lists `graph.gaps` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapList {
+    Run,
+    Unexercised,
+    Unverified,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphGapsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists: Option<Vec<GapList>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphGapsResult {
+    pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Vec<GapFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexercised: Option<Vec<GapFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<Vec<GapFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Vec<GapFinding>>,
+    pub bytes: u64,
+    pub handles: Vec<String>,
+}
+
+/// One finding: what it is about, a one-line report, the tests involved
+/// and the calls that act on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GapFinding {
+    pub id: String,
+    pub target: String,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<String>>,
+    pub next: Vec<NextCall>,
 }
 
 /// A frame event: its run, its seq and the blob holding the image.

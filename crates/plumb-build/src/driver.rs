@@ -47,6 +47,8 @@ impl Report {
             outcome: self.outcome,
             run: run.into(),
             items: self.items,
+            bytes: None,
+            handles: None,
         }
     }
 }
@@ -334,6 +336,7 @@ impl Driver {
             self.test(&TestRunParams {
                 selection: Selection::All,
                 filter: None,
+                max_bytes: None,
             })?
             .items,
         );
@@ -472,10 +475,12 @@ impl<'a> Watcher<'a> {
         };
         let build = self.driver.build(&BuildRunParams {
             targets: Some(change.targets.clone()),
+            max_bytes: None,
         })?;
         let test = self.driver.test(&TestRunParams {
             selection: Selection::Affected,
             filter: None,
+            max_bytes: None,
         })?;
         // Only now, so a step that fails is retried on the next poll.
         let changed = change.changed.clone();
@@ -817,6 +822,7 @@ mod tests {
         TestRunParams {
             selection: Selection::Affected,
             filter: None,
+            max_bytes: None,
         }
     }
 
@@ -824,6 +830,7 @@ mod tests {
         TestRunParams {
             selection: Selection::All,
             filter: None,
+            max_bytes: None,
         }
     }
 
@@ -981,6 +988,7 @@ mod tests {
         d.test(&TestRunParams {
             selection: Selection::All,
             filter: Some("lib".into()),
+            max_bytes: None,
         })
         .unwrap();
         assert!(!repo.fake.calls().contains(&"check".to_string()));
@@ -1007,6 +1015,7 @@ mod tests {
             .test(&TestRunParams {
                 selection: Selection::All,
                 filter: Some("app".into()),
+                max_bytes: None,
             })
             .unwrap();
         assert_eq!(repo.fake.calls(), ["test fake:app"]);
@@ -1048,6 +1057,7 @@ mod tests {
         let r = d
             .build(&BuildRunParams {
                 targets: Some(vec!["fake:tool".into()]),
+                max_bytes: None,
             })
             .unwrap();
         assert_eq!(r.outcome, Outcome::Fail);
@@ -1061,6 +1071,7 @@ mod tests {
             .driver()
             .build(&BuildRunParams {
                 targets: Some(vec!["fake:ghost".into()]),
+                max_bytes: None,
             })
             .unwrap_err();
         assert!(matches!(err, ToolError::Internal(m) if m.contains("fake:ghost")));
@@ -1416,6 +1427,7 @@ mod tests {
         let r = d
             .build(&BuildRunParams {
                 targets: Some(vec!["world:snapshot:base".into(), "fake:app".into()]),
+                max_bytes: None,
             })
             .unwrap();
         assert_eq!(outcomes(&r), [("fake:app", ItemOutcome::Pass)]);

@@ -169,6 +169,8 @@ impl Engine for Fake {
                 to_version: 2,
                 ops: vec![],
             },
+            bytes: None,
+            handles: None,
         })
     }
     async fn tree(&self, _: &Session) -> EngineResult<(u64, Node)> {

@@ -224,6 +224,7 @@ impl Store {
             events: vec![],
             bytes: 0,
             next_seq: None,
+            handles: None,
         };
         for event in self.read_log(run)? {
             if query.to_seq.is_some_and(|to| event.seq > to) {

@@ -88,6 +88,7 @@ impl Daemon {
             session: session.id.clone(),
             run: Some(session.run.clone()),
             snapshot: None,
+            capabilities: None,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
@@ -142,6 +143,7 @@ impl Daemon {
                     .with_next(vec![NextCall {
                         method: Method::TreeGet,
                         params: Some(json!({"session": session.id})),
+                        why: None,
                     }])
                 })?,
         };
@@ -195,6 +197,9 @@ impl Daemon {
             Method::SnapshotRestore => {
                 to_value(engine.snapshot_restore(session, decode(params)?).await?)
             }
+            Method::SessionPromote => {
+                to_value(engine.session_promote(session, decode(params)?).await?)
+            }
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -214,7 +219,8 @@ impl Dispatch for Daemon {
             | Method::ClockAdvance
             | Method::ClockNow
             | Method::SnapshotSave
-            | Method::SnapshotRestore => self.in_session(method, params).await,
+            | Method::SnapshotRestore
+            | Method::SessionPromote => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;
@@ -231,6 +237,9 @@ impl Dispatch for Daemon {
                 to_value(run_result(run, items))
             }
             Method::ContractCheck => to_value(self.engine.contract_check(decode(params)?).await?),
+            Method::HandleRead => to_value(self.engine.handle_read(decode(params)?).await?),
+            Method::SessionFork => to_value(self.engine.session_fork(decode(params)?).await?),
+            Method::GraphGaps => to_value(self.engine.graph_gaps(decode(params)?).await?),
         }
     }
 }
@@ -252,6 +261,8 @@ fn run_result(run: String, items: Vec<RunItem>) -> RunResult {
         outcome,
         run,
         items,
+        bytes: None,
+        handles: None,
     }
 }
 
@@ -259,6 +270,7 @@ fn unknown_session(id: &str) -> Error {
     Error::new(ErrorKind::NotFound, format!("no session {id:?}")).with_next(vec![NextCall {
         method: Method::SessionNew,
         params: Some(json!({})),
+        why: None,
     }])
 }
 

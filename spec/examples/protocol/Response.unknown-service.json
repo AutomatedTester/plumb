@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":8,"error":{"code":-32011,"message":"no service is named price","data":{"kind":"not_found","candidates":[],"choices":[{"value":"pricing"},{"value":"cart"}],"next":[{"method":"contract.check","params":{"service":"pricing","direction":"receiver"},"why":"the closest service name"}]}}}

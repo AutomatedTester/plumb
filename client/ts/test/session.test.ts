@@ -44,6 +44,10 @@ const paramsDef: Record<Method, string> = {
   "snapshot.restore": "SnapshotRestoreParams",
   "timeline.diverge": "DivergeParams",
   "contract.check": "ContractCheckParams",
+  "handle.read": "HandleReadParams",
+  "session.fork": "SessionForkParams",
+  "session.promote": "SessionPromoteParams",
+  "graph.gaps": "GraphGapsParams",
 };
 
 interface Call {
@@ -82,10 +86,10 @@ async function started(): Promise<{ daemon: FakeDaemon; session: Session }> {
 test("Session.start makes one session.new call and keeps its session and run", async () => {
   const daemon = new FakeDaemon();
   daemon.answers.push({ session: "s1", run: "r1" });
-  const session = await Session.start(daemon, { capabilities: ["read"] });
+  const session = await Session.start(daemon, { capabilities: ["promote"] });
   assert.equal(session.id, "s1");
   assert.equal(session.run, "r1");
-  assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["read"] } }]);
+  assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["promote"] } }]);
 });
 
 test("open and end are one call each", async () => {

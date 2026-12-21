@@ -12,8 +12,10 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
         ClockState, ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Error,
-        Node, RunItem, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams,
-        TestRunParams, TimelineQueryParams,
+        GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult, Node, RunItem,
+        SessionForkParams, SessionForkResult, SessionPromoteParams, SessionPromoteResult,
+        SessionSnapshot, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -129,6 +131,30 @@ pub trait Engine: Send + Sync + 'static {
     /// Checks a service's contracts with the services around it.
     async fn contract_check(&self, _: ContractCheckParams) -> EngineResult<ContractCheckResult> {
         ni("contract.check")
+    }
+
+    /// A part a bounded reply cut, by its handle.
+    async fn handle_read(&self, _: HandleReadParams) -> EngineResult<HandleReadResult> {
+        ni("handle.read")
+    }
+
+    /// A new session branched from a point in a run.
+    async fn session_fork(&self, _: SessionForkParams) -> EngineResult<SessionForkResult> {
+        ni("session.fork")
+    }
+
+    /// A session's actions and assertions written as a test.
+    async fn session_promote(
+        &self,
+        _: &Session,
+        _: SessionPromoteParams,
+    ) -> EngineResult<SessionPromoteResult> {
+        ni("session.promote")
+    }
+
+    /// What a change leaves untested.
+    async fn graph_gaps(&self, _: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        ni("graph.gaps")
     }
 }
 

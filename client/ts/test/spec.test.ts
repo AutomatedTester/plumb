@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
+import { BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
@@ -333,4 +333,35 @@ test("contract.check and the world for services are schema-valid", () => {
     snapshots: { cart: { setup: "s.ts", databases: ["checkout"] } },
   };
   assert.ok(validate("world", "World", world));
+});
+
+test("every method has one MCP tool and one CLI command, as in Rust", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as {
+    $defs: { BoundedMethods: { const: string[] }; Capability: { enum: string[] } };
+  };
+  const tools = new Set<string>();
+  const commands = new Set<string>();
+  for (const m of METHODS) {
+    const tool = mcpToolName(m);
+    assert.ok(validate("protocol", "McpToolName", tool), tool);
+    assert.equal(methodOfMcpTool(tool), m);
+    tools.add(tool);
+    commands.add(cliCommand(m).join(" "));
+  }
+  assert.equal(tools.size, METHODS.length);
+  assert.equal(commands.size, METHODS.length);
+  assert.deepEqual(cliCommand("session.new"), ["session", "new"]);
+  assert.equal(methodOfMcpTool("no_such_tool"), undefined);
+  assert.deepEqual([...BOUNDED_METHODS], schema.$defs.BoundedMethods.const);
+  assert.deepEqual([...CAPABILITIES], schema.$defs.Capability.enum);
+});
+
+test("agent methods are schema-valid", () => {
+  const fork = request(13, "session.fork", { run: "r20", seq: 41, capabilities: ["promote"] });
+  assert.ok(validate("protocol", "Request", fork));
+  assert.ok(validate("protocol", "SessionForkParams", fork.params));
+  assert.ok(validate("protocol", "SessionPromoteParams", request(14, "session.promote", { session: "s5", name: "t", language: "typescript" }).params));
+  assert.ok(validate("protocol", "HandleReadParams", request(15, "handle.read", { handle: "h:r1.items" }).params));
+  assert.ok(validate("protocol", "GraphGapsParams", request(16, "graph.gaps", { lists: ["unexercised"] }).params));
+  assert.ok(validate("protocol", "SessionNewParams", request(17, "session.new", { capabilities: ["fork"] }).params));
 });
