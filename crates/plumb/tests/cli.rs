@@ -266,3 +266,31 @@ fn the_short_commands_keep_their_meaning() {
         .unwrap()
         .contains("matches r0"));
 }
+
+#[test]
+fn a_text_param_defined_in_another_schema_file_is_taken_as_text() {
+    // snapshot.restore's id is timeline.schema.json's Hash, a string.
+    let (_server, url) = mock_daemon();
+    let id = format!("sha256:{}", "ab".repeat(32));
+    let out = plumb()
+        .args(["snapshot", "restore", "--session", "s1", "--id", &id])
+        .args(["--json", "--daemon", &url])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_is_not_a_crash() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("plumb.toml"), "").unwrap();
+    let out = plumb()
+        .args(["tapes", "check"])
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

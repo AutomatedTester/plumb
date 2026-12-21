@@ -214,6 +214,14 @@ mod tests {
     }
 
     #[test]
+    fn capability_denied_exits_as_a_tool_error() {
+        // spec/agents.md: not the app's failure; harnesses report it as a
+        // tool error.
+        let error = Error::new(ErrorKind::CapabilityDenied, "not granted fork");
+        assert_eq!(Failure::Rpc(error).exit_code(), 3);
+    }
+
+    #[test]
     fn an_object_param_in_a_next_call_is_quoted_json() {
         let error =
             Error::new(ErrorKind::CapabilityDenied, "not granted fork").with_next(vec![NextCall {

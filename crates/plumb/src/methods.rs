@@ -349,3 +349,57 @@ fn show(method: Method, result: Value) -> u8 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_param_resolves_and_every_text_param_is_read_as_text() {
+        for method in Method::ALL {
+            let Some(def) = method.params_def() else {
+                continue;
+            };
+            for (name, schema) in defs()[def]["properties"].as_object().unwrap() {
+                let schema = resolve(schema);
+                assert!(
+                    schema.get("$ref").is_none(),
+                    "{}: --{name} is left at {schema}",
+                    method.as_str()
+                );
+                if schema["type"] == "string" {
+                    assert_eq!(kind(schema), Kind::Text, "{}: --{name}", method.as_str());
+                }
+            }
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn json_takes_no_value() {
+        let e = parse(Method::SessionNew, &args(&["--json=true"]))
+            .err()
+            .unwrap();
+        assert!(e.contains("--json takes no value"), "{e}");
+    }
+
+    #[test]
+    fn an_option_given_twice_is_refused() {
+        let e = parse(
+            Method::TestRun,
+            &args(&["--filter", "x", "--filter", "y", "--selection", "all"]),
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("--filter is given twice"), "{e}");
+    }
+
+    #[test]
+    fn help_wins_over_a_bad_option() {
+        let parsed = parse(Method::SessionNew, &args(&["--bogus", "--help"])).unwrap();
+        assert!(parsed.help);
+    }
+}
