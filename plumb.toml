@@ -71,6 +71,12 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 seed = 0
 clock = { mode = "virtual", start = "2026-01-01T09:00:00Z" }
 
+# Snapshots are declared once, here; an override only picks which one a
+# test starts from. The checkout's cart-with-3-items holds the browser's
+# memory of a cart with three items, built through its web client.
+[world.snapshots.cart-with-3-items]
+setup = "examples/checkout/snapshots/carts.ts#cartWith3Items"
+
 # The live view's fixtures apply to the e2e suite's tests only. The page
 # loads these modules; a new module needs a fixture here too.
 [[world.overrides]]
@@ -122,9 +128,6 @@ response = { file = "examples/checkout/dist/web/index.html", headers = { content
 [world.overrides.fixtures.checkout-script]
 match = { method = "GET", url = "http://*/main.js" }
 response = { file = "examples/checkout/dist/web/main.js", headers = { content-type = "text/javascript; charset=utf-8" } }
-
-[world.snapshots.cart-with-3-items]
-setup = "examples/checkout/snapshots/carts.ts#cartWith3Items"
 
 [[world.overrides]]
 tests = "@plumb/checkout::a cart with three items opens as it was left"

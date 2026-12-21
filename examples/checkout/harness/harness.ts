@@ -11,7 +11,7 @@
 // Without PLUMB_BIN the suite is skipped. A tool error is reported as a
 // TODO naming it, never as a pass or a fail of the checkout.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { after, before, test as nodeTest, type TestContext } from "node:test";
+import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
@@ -96,7 +96,13 @@ export type Setup = (checkout: Checkout, base: string) => Promise<void>;
 export function checkoutSuite(): () => Promise<Checkout> {
   const children: ChildProcess[] = [];
   const sessions: Session[] = [];
-  const apps: App[] = [];
+  /** The running test's services, when recording. */
+  let app: App | undefined;
+  const stopApp = async () => {
+    const stopping = app;
+    app = undefined;
+    await stopping?.stop().catch((error: unknown) => console.error("the checkout did not stop:", error));
+  };
   let client: PlumbClient | undefined;
   let caller: Watching | undefined;
 
@@ -106,11 +112,14 @@ export function checkoutSuite(): () => Promise<Checkout> {
     caller = new Watching(client);
   });
 
+  // Each recorded test gets fresh services, stopped when it ends.
+  afterEach(stopApp);
+
   after(async () => {
     try {
       for (const session of sessions) await session.end().catch(() => undefined);
       client?.close();
-      for (const app of apps) await app.stop();
+      await stopApp();
     } finally {
       for (const child of children) child.kill();
     }
@@ -122,12 +131,12 @@ export function checkoutSuite(): () => Promise<Checkout> {
     const options = { test: `@plumb/checkout::${title}` };
     let base = TAPED;
     if (recording) {
-      const app = await startApp();
-      apps.push(app);
+      app = await startApp();
       base = app.url;
     }
     let session = await Session.start(caller!, options);
     sessions.push(session);
+    opened = session;
     const snapshot = caller!.snapshot;
     if (snapshot && !snapshot.restored) {
       // This session only builds the snapshot the test starts from: build
@@ -137,8 +146,8 @@ export function checkoutSuite(): () => Promise<Checkout> {
       await session.end();
       session = await Session.start(caller!, options);
       sessions.push(session);
+      opened = session;
     }
-    opened = session;
     await session.open(base);
     return new Checkout(session);
   };

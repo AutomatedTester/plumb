@@ -324,8 +324,8 @@ async function route(deps: Deps, req: IncomingMessage): Promise<Reply> {
   if (is("POST", "api", "carts", null, "checkout")) return checkout(deps, parts[2]!, await readJson(req));
   if (is("GET", "api", "cards")) return cards(deps);
   if (is("GET", "api", "orders", null)) return order(deps, parts[2]!);
-  if (is("GET")) return webFile(deps, "index.html");
-  if (method === "GET" && parts.length === 1 && parts[0] !== "api") return webFile(deps, parts[0]!);
+  if (is("GET") || is("HEAD")) return webFile(deps, "index.html");
+  if ((method === "GET" || method === "HEAD") && parts.length === 1 && parts[0] !== "api") return webFile(deps, parts[0]!);
   return json(404, { error: "not_found" });
 }
 
@@ -341,8 +341,8 @@ export function handler(deps: Deps) {
       })
       .then((reply) => {
         if (reply.file) {
-          res.writeHead(reply.status, { "content-type": reply.file.type });
-          res.end(reply.file.bytes);
+          res.writeHead(reply.status, { "content-type": reply.file.type, "content-length": reply.file.bytes.length });
+          res.end(req.method === "HEAD" ? undefined : reply.file.bytes);
           return;
         }
         res.writeHead(reply.status, { "content-type": "application/json; charset=utf-8" });

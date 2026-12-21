@@ -29,7 +29,7 @@ its name.
 The rules are the e2e suite's (`AGENTS.md`): elements are found by role
 and accessible name only (`harness/checkout.ts`), with no sleeps, waits,
 retries or polling, which `npm run lint -w @plumb/checkout` checks with
-the e2e suite's lint; each file names its one live dependency; tests take
+the e2e suite's lint (over the snapshots' setup functions too); each file names its one live dependency; tests take
 `test` from `harness/harness.ts`, which reports a tool error as a TODO.
 
 `a cart with three items opens as it was left` starts from the
@@ -43,9 +43,11 @@ PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout                
 PLUMB_CHECKOUT_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout    # re-record tapes/
 ```
 
-Recording gives each test a fresh Postgres and both services, with the
-cart service serving the built client, and runs the daemon with
-`--record-tapes`. Re-record when the client starts asking for something
+Recording gives each test a fresh Postgres and both services, stopped
+when the test ends, and runs the daemon with `--record-tapes`. The client
+opens on the cart service's origin, but the world's fixtures still answer
+its page and script from `dist/web`, so only `/api` reaches the services
+and is taped. Re-record when the client starts asking for something
 new or a service's answers change, and review the tape changes with the
 change that needed them. Recording needs Postgres, so not as root.
 

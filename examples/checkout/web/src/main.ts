@@ -105,6 +105,8 @@ function explain(refusal: Refusal): string {
     }
     case "cart_empty":
       return "Your cart is empty.";
+    case "cart_closed":
+      return "That cart has already been paid for, so this is a new one.";
     case "pricing_unavailable":
       return "Prices are unavailable just now. Try again in a moment.";
     default:
@@ -138,14 +140,27 @@ async function change(run: () => Promise<{ cart: Cart }>): Promise<void> {
     state.cart = (await run()).cart;
     state.problem = undefined;
   } catch (error) {
-    if (!(error instanceof Refused)) throw error;
-    if (error.body.error === "cart_closed") {
-      // Paid for elsewhere: start again with a new cart.
-      await newCart();
-    }
-    state.problem = explain(error.body);
+    await refused(error);
   }
   render();
+}
+
+/** Shows why a request failed. A cart paid for elsewhere is replaced
+ * with a new one. */
+async function refused(error: unknown): Promise<void> {
+  if (!(error instanceof Refused)) {
+    state.problem = `The checkout could not reach the shop: ${error instanceof Error ? error.message : String(error)}`;
+    return;
+  }
+  state.problem = explain(error.body);
+  if (error.body.error === "cart_closed") {
+    try {
+      await newCart();
+      state.card = undefined;
+    } catch (again) {
+      await refused(again);
+    }
+  }
 }
 
 async function newCart(): Promise<void> {
@@ -159,7 +174,9 @@ function setQuantity(sku: string, quantity: number): Promise<void> {
 }
 
 function productsSection(): HTMLElement {
-  const quantities = new Map(state.cart?.quote.lines.map((l) => [l.sku, l.quantity]));
+  // The quantity is read when the button is pressed, from the cart as the
+  // last reply left it.
+  const quantity = (sku: string) => state.cart?.quote.lines.find((l) => l.sku === sku)?.quantity ?? 0;
   return el(
     "section",
     { "aria-labelledby": "products-heading" },
@@ -172,7 +189,7 @@ function productsSection(): HTMLElement {
           "li",
           {},
           el("span", {}, `${p.name}, ${pounds(p.unit_cents)}`),
-          button(`Add ${p.name}`, () => void setQuantity(p.sku, (quantities.get(p.sku) ?? 0) + 1)),
+          button(`Add ${p.name}`, () => void setQuantity(p.sku, quantity(p.sku) + 1)),
         ),
       ),
     ),
@@ -273,8 +290,7 @@ async function checkout(cart: Cart): Promise<void> {
     state.order = order;
     state.problem = undefined;
   } catch (error) {
-    if (!(error instanceof Refused)) throw error;
-    state.problem = explain(error.body);
+    await refused(error);
   }
   render();
 }
