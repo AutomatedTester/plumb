@@ -71,8 +71,8 @@ pub struct Daemon {
 }
 
 /// The most runs whose grant the daemon remembers. Past this the oldest
-/// is forgotten, and forking it is held to the ceiling like any run this
-/// daemon did not start.
+/// is forgotten, and forking it goes by what the engine kept beside it,
+/// like any run this daemon did not start.
 pub const REMEMBERED_RUNS: usize = 4096;
 
 /// What each run's session was granted, oldest first.
@@ -325,9 +325,10 @@ impl Daemon {
     }
 
     /// A fork may do no more than the session that made its run, which
-    /// must have been granted `fork`. Only runs whose steps this daemon
-    /// recorded can be forked; any other is checked against the ceiling,
-    /// then not found.
+    /// must have been granted `fork`. A run this daemon did not record is
+    /// forked from what the engine kept beside it (held to that session's
+    /// grants and this daemon's ceiling); with nothing kept it is checked
+    /// against the ceiling, then not found.
     async fn session_fork(&self, params: SessionForkParams) -> EngineResult<Value> {
         let here = self
             .runs
@@ -1305,8 +1306,10 @@ async fn end(
             kept
         })
     };
-    // Beside the run, for a daemon that did not run it. Failing to keep
-    // it costs only forks from elsewhere, so the session still ends.
+    let ended = engine.session_ended(&entry.session).await;
+    // Beside the run, once the store has it finished, for a daemon that
+    // did not run it. Failing to keep it costs only forks from elsewhere,
+    // so the session still ends.
     if let Some(kept) = kept {
         if let Err(e) = engine.keep_run(&entry.session.run, &kept).await {
             eprintln!(
@@ -1315,7 +1318,7 @@ async fn end(
             );
         }
     }
-    engine.session_ended(&entry.session).await
+    ended
 }
 
 /// Ends a forked session whose replay did not finish, unless disarmed,
