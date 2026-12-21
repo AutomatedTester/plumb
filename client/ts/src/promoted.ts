@@ -1,0 +1,81 @@
+// What a test written by session.promote (spec/agents.md) runs in: a
+// session of its own on the daemon at PLUMB_URL, named after the test,
+// ended whatever happens. A tool error, including capability_denied, is a
+// TODO, never a pass or a fail of the app.
+import { test as nodeTest } from "node:test";
+import { PlumbClient, PlumbError } from "./client.ts";
+import type { ErrorKind } from "./protocol.ts";
+import { PlumbToolError, Session, type Caller } from "./session.ts";
+
+/** Daemon error kinds that are not the app's failure. */
+const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle", "capability_denied"]);
+
+/** The detail of an error that is Plumb's, not the app's, if it is one. */
+export function toolErrorOf(error: unknown): string | undefined {
+  if (error instanceof PlumbToolError) return error.message;
+  if (error instanceof PlumbError && TOOL_KINDS.has(error.kind)) return `${error.kind}: ${error.message}`;
+  return undefined;
+}
+
+/** The parts of a test context a promoted test reports through. */
+export interface Reporter {
+  todo(why: string): void;
+  diagnostic(message: string): void;
+}
+
+export interface PromotedOptions {
+  /** The test's name as Plumb records its result (RunItem.name). */
+  test?: string;
+}
+
+/** Runs one promoted test's body in its own session on `caller`. */
+export async function runPromoted(
+  t: Reporter,
+  caller: Caller,
+  name: string,
+  options: PromotedOptions,
+  body: (session: Session) => Promise<void>,
+): Promise<void> {
+  try {
+    const session = await Session.start(caller, options.test === undefined ? {} : { test: options.test });
+    let failed: { error: unknown } | undefined;
+    try {
+      await body(session);
+    } catch (error) {
+      failed = { error };
+    }
+    // The body's own error wins over one from ending the session.
+    try {
+      await session.end();
+    } catch (error) {
+      if (!failed) throw error;
+    }
+    if (failed) throw failed.error;
+  } catch (error) {
+    const detail = toolErrorOf(error);
+    if (detail === undefined) throw error;
+    t.diagnostic(`${name}: ${detail}`);
+    t.todo(detail);
+  }
+}
+
+/** A test written by session.promote. It talks to the daemon at
+ * PLUMB_URL, or ws://127.0.0.1:7777. */
+export function promoted(name: string, body: (session: Session) => Promise<void>, options: PromotedOptions = {}): void {
+  nodeTest(name, async (t) => {
+    const url = process.env["PLUMB_URL"] ?? "ws://127.0.0.1:7777";
+    let client: PlumbClient;
+    try {
+      client = await PlumbClient.connect(url);
+    } catch (error) {
+      // No daemon to run on: Plumb's failure, not the app's.
+      t.todo(`tool_error: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    try {
+      await runPromoted(t, client, name, options, body);
+    } finally {
+      client.close();
+    }
+  });
+}

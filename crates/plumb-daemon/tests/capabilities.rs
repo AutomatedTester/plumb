@@ -6,14 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use plumb_daemon::{
-    engine::{Engine, EngineResult, Session},
+    engine::{Engine, EngineResult, PromoteTarget, Session, Written},
     Daemon, Dispatch,
 };
 use plumb_protocol::{
-    protocol::{
-        Capability, Error, ErrorKind, Method, SessionForkParams, SessionForkResult,
-        SessionPromoteParams, SessionPromoteResult,
-    },
+    protocol::{Capability, Error, ErrorKind, Method, SessionPromoteParams},
     validate::{errors, Schema},
 };
 use serde_json::{json, Value};
@@ -23,7 +20,6 @@ use serde_json::{json, Value};
 struct Recorder {
     started: Arc<Mutex<Vec<Session>>>,
     promoted: Arc<Mutex<usize>>,
-    forked: Arc<Mutex<Vec<SessionForkParams>>>,
 }
 
 #[async_trait]
@@ -36,32 +32,21 @@ impl Engine for Recorder {
         Ok(None)
     }
 
-    async fn session_promote(
+    async fn promote_to(
         &self,
-        session: &Session,
-        params: SessionPromoteParams,
-    ) -> EngineResult<SessionPromoteResult> {
+        _: &Session,
+        params: &SessionPromoteParams,
+    ) -> EngineResult<PromoteTarget> {
         *self.promoted.lock().unwrap() += 1;
-        Ok(SessionPromoteResult {
+        Ok(PromoteTarget {
             path: "e2e/suite/promoted.e2e.ts".into(),
-            test: params.name,
-            run: session.run.clone(),
-            code: "// promoted\n".into(),
-            tape: None,
-            snapshot: None,
+            test: params.name.clone(),
+            client: "@plumb/client".into(),
         })
     }
 
-    async fn session_fork(&self, params: SessionForkParams) -> EngineResult<SessionForkResult> {
-        self.forked.lock().unwrap().push(params.clone());
-        Ok(SessionForkResult {
-            session: "s-fork".into(),
-            run: "r-fork".into(),
-            from: serde_json::from_value(json!({"run": params.run, "seq": params.seq})).unwrap(),
-            snapshot: None,
-            replayed: 0,
-            capabilities: params.capabilities.unwrap_or_default(),
-        })
+    async fn write_test(&self, _: &PromoteTarget, _: &str) -> EngineResult<Written> {
+        Ok(Written::default())
     }
 }
 
@@ -237,7 +222,7 @@ async fn forking_a_run_whose_session_lacked_fork_is_denied() {
         .await
         .unwrap_err();
     assert_denied(&e, &["fork"]);
-    assert!(engine.forked.lock().unwrap().is_empty());
+    assert_eq!(engine.started.lock().unwrap().len(), 1, "no fork started");
 }
 
 #[tokio::test]
@@ -252,6 +237,13 @@ async fn a_fork_is_never_granted_more_than_the_session_that_made_the_run() {
     .await
     .unwrap();
     let run = reply["run"].as_str().unwrap().to_string();
+    call(
+        &daemon,
+        Method::SessionEnd,
+        json!({"session": reply["session"]}),
+    )
+    .await
+    .unwrap();
     let e = call(
         &daemon,
         Method::SessionFork,
@@ -266,10 +258,10 @@ async fn a_fork_is_never_granted_more_than_the_session_that_made_the_run() {
         .await
         .unwrap();
     assert_eq!(granted(&forked), ["promote", "fork"]);
-    let asked = engine.forked.lock().unwrap();
+    let started = engine.started.lock().unwrap();
     assert_eq!(
-        asked[0].capabilities,
-        Some(vec![Capability::Promote, Capability::Fork])
+        started.last().unwrap().capabilities,
+        vec![Capability::Promote, Capability::Fork]
     );
 }
 
@@ -385,6 +377,13 @@ async fn a_fork_of_a_fork_is_held_to_the_fork_s_grant() {
     let daemon = Daemon::new(Recorder::default());
     let reply = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
     let run = reply["run"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::SessionEnd,
+        json!({"session": reply["session"]}),
+    )
+    .await
+    .unwrap();
     let forked = call(
         &daemon,
         Method::SessionFork,
