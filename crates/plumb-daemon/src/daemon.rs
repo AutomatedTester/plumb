@@ -11,18 +11,24 @@ use std::{
 };
 
 use async_trait::async_trait;
-use plumb_protocol::protocol::{
-    Capability, DivergeParams, Error, ErrorKind, ItemOutcome, Method, NextCall, Outcome, RunItem,
-    RunPoint, RunResult, SessionForkParams, SessionForkResult, SessionNewParams, SessionNewResult,
-    SessionPromoteParams, SessionPromoteResult, SessionRef, SessionSnapshot, TimelineQueryParams,
-    TreeGetParams,
+use plumb_protocol::{
+    protocol::{
+        ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
+        HandleReadParams, HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node,
+        Outcome, RunItem, RunPoint, RunResult, SessionForkParams, SessionForkResult,
+        SessionNewParams, SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef,
+        SessionSnapshot, TimelineQueryParams, TreeGetParams, TreeOp,
+    },
+    timeline::Event,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    bound, capability_denied,
+    bound::{self, DEFAULT_MAX_BYTES},
+    capability_denied,
     engine::{Engine, EngineResult, ForkPoint, Session},
+    handle::{Handle, Part, Stash},
     promote::{self, Header, Step},
     Dispatch,
 };
@@ -53,6 +59,8 @@ pub struct Daemon {
     /// one timeline store, as the e2e suite's do).
     epoch: String,
     counter: AtomicU64,
+    /// The rest of every list a reply cut, for `handle.read`.
+    stash: Stash,
     /// The most any session may be granted (`plumb up --capabilities`).
     ceiling: Vec<Capability>,
     /// What the session that made each run was granted, kept after the
@@ -105,10 +113,12 @@ impl Daemon {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
+        let epoch = format!("{millis:x}p{:x}", std::process::id());
         Daemon {
             engine: Arc::new(engine),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            epoch: format!("{millis:x}p{:x}", std::process::id()),
+            stash: Stash::new(&epoch),
+            epoch,
             counter: AtomicU64::new(0),
             ceiling: Capability::ALL.to_vec(),
             runs: Arc::new(Mutex::new(Runs::default())),
@@ -253,29 +263,40 @@ impl Daemon {
         let (version, whole) = self.engine.tree(session).await?;
         let (start, offset) = match &params.handle {
             None => (&whole, 0),
-            Some(handle) => bound::parse_handle(handle)
-                .and_then(|(id, offset)| {
-                    let node = bound::find(&whole, &id)?;
-                    (offset < node.children.len().max(1)).then_some((node, offset))
-                })
-                .ok_or_else(|| {
+            Some(handle) => {
+                let stale = || {
                     Error::new(
                         ErrorKind::NotFound,
-                        format!("handle {handle:?} is not in tree version {version}"),
+                        format!(
+                            "handle {handle:?} is not in this session's tree version {version}"
+                        ),
                     )
                     .with_next(vec![NextCall {
                         method: Method::TreeGet,
                         params: Some(json!({"session": session.id})),
-                        why: None,
+                        why: Some("read the tree as it is now".into()),
                     }])
-                })?,
+                };
+                let (node, offset) = match Handle::parse(handle) {
+                    Some(Handle::Tree {
+                        session: of,
+                        version: at,
+                        node,
+                        offset,
+                    }) if of == session.id && at == version => (node, offset),
+                    _ => return Err(stale()),
+                };
+                (subtree(&whole, &node, offset).ok_or_else(stale)?, offset)
+            }
         };
-        to_value(bound::tree(
+        let mk = tree_handles(&session.id, version);
+        to_value(bound::tree_with(
             version,
             start,
             offset,
             params.depth,
             params.max_bytes,
+            &mk,
         ))
     }
 
@@ -472,7 +493,362 @@ impl Daemon {
 
     async fn timeline_query(&self, params: TimelineQueryParams) -> EngineResult<Value> {
         let all = self.engine.events(&params).await?;
-        to_value(bound::events(all, params.max_bytes))
+        Ok(events_reply(
+            all,
+            &params,
+            params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+            false,
+        ))
+    }
+
+    /// Cuts the lists at `lists` (JSON pointers into `reply`) so the whole
+    /// reply fits `budget`, keeps the rest in the stash, and lists a handle
+    /// for each after `handles`.
+    fn cut_lists(&self, reply: &mut Value, lists: &[&str], mut handles: Vec<String>, budget: u64) {
+        reply["handles"] = json!(handles);
+        bound::sized(reply);
+        if reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+            return;
+        }
+        let mut taken: Vec<(&str, Vec<Value>)> = Vec::new();
+        for &at in lists {
+            if let Some(Value::Array(items)) = reply.pointer_mut(at) {
+                taken.push((at, std::mem::take(items)));
+            }
+        }
+        let mut frame = reply.clone();
+        frame["bytes"] = Value::from(u64::MAX);
+        frame["handles"] = json!(handles);
+        let slices: Vec<&[Value]> = taken.iter().map(|(_, l)| l.as_slice()).collect();
+        let kept = bound::plan(
+            bound::len(&frame),
+            &slices,
+            self.stash.longest_handle() as u64,
+            budget,
+        );
+        for ((at, mut items), k) in taken.into_iter().zip(kept) {
+            let rest = items.split_off(k);
+            if let Some(list) = reply.pointer_mut(at) {
+                *list = Value::Array(items);
+            }
+            if !rest.is_empty() {
+                handles.push(self.stash.keep(rest));
+            }
+        }
+        reply["handles"] = json!(handles);
+        bound::sized(reply);
+    }
+
+    /// A reply whose lists are cut to fit `budget`.
+    fn bounded(
+        &self,
+        result: impl Serialize,
+        lists: &[&str],
+        budget: Option<u64>,
+    ) -> EngineResult<Value> {
+        let mut reply = to_value(result)?;
+        self.cut_lists(
+            &mut reply,
+            lists,
+            Vec::new(),
+            budget.unwrap_or(DEFAULT_MAX_BYTES),
+        );
+        Ok(reply)
+    }
+
+    /// An `act.perform` reply within budget: subtrees the diff added are
+    /// cut, shallowest form last, with handles into the tree at the diff's
+    /// new version; if even that is too long, the ops are cut too.
+    fn act_reply(
+        &self,
+        session: &Session,
+        result: ActPerformResult,
+        budget: Option<u64>,
+    ) -> EngineResult<Value> {
+        let budget = budget.unwrap_or(DEFAULT_MAX_BYTES);
+        let whole = |result: &ActPerformResult, handles: Option<Vec<String>>| {
+            let mut reply = to_value(ActPerformResult {
+                bytes: Some(0),
+                handles,
+                ..result.clone()
+            })?;
+            bound::sized(&mut reply);
+            EngineResult::Ok(reply)
+        };
+        let reply = whole(&result, None)?;
+        if reply["bytes"].as_u64().unwrap_or(0) <= budget {
+            return Ok(reply);
+        }
+        let mk = tree_handles(&session.id, result.diff.to_version);
+        let deepest = result
+            .diff
+            .ops
+            .iter()
+            .filter_map(op_node)
+            .map(bound::height)
+            .max()
+            .unwrap_or(0);
+        let mut depth = deepest.saturating_sub(1);
+        loop {
+            let mut cut = result.clone();
+            // Each op's own handles, so a cut of the ops keeps only those
+            // of the ops it kept.
+            let mut per_op = Vec::new();
+            for op in cut.diff.ops.iter_mut() {
+                let mut handles = Vec::new();
+                if let TreeOp::Add { node, .. } | TreeOp::Root { node } = op {
+                    *node = bound::cut(node, depth, &mut handles, &mk);
+                }
+                per_op.push(handles);
+            }
+            let handles: Vec<String> = per_op.iter().flatten().cloned().collect();
+            let reply = whole(&cut, Some(handles))?;
+            if reply["bytes"].as_u64().unwrap_or(0) <= budget {
+                return Ok(reply);
+            }
+            if depth == 0 {
+                return self.act_ops_cut(result, cut, per_op, budget);
+            }
+            depth -= 1;
+        }
+    }
+
+    /// An `act.perform` reply whose ops, each already cut to its root,
+    /// still do not fit: as many leading ops as fit, with their handles,
+    /// and a handle for the rest, kept whole.
+    fn act_ops_cut(
+        &self,
+        result: ActPerformResult,
+        cut: ActPerformResult,
+        per_op: Vec<Vec<String>>,
+        budget: u64,
+    ) -> EngineResult<Value> {
+        let mut empty = cut.clone();
+        empty.diff.ops.clear();
+        let mut frame = to_value(ActPerformResult {
+            bytes: Some(u64::MAX),
+            handles: Some(vec![]),
+            ..empty.clone()
+        })?;
+        frame["handles"] = json!([]);
+        let mut used = bound::len(&frame) + self.stash.longest_handle() as u64 + 3;
+        let mut kept = 0;
+        for (op, handles) in cut.diff.ops.iter().zip(&per_op) {
+            let add = bound::len(op)
+                + u64::from(kept > 0)
+                + handles.iter().map(|h| h.len() as u64 + 3).sum::<u64>();
+            if kept > 0 && used + add > budget {
+                break;
+            }
+            used += add;
+            kept += 1;
+        }
+        let mut handles: Vec<String> = per_op[..kept].iter().flatten().cloned().collect();
+        let rest: Vec<Value> = result.diff.ops[kept..]
+            .iter()
+            .map(|op| serde_json::to_value(op).unwrap_or(Value::Null))
+            .collect();
+        if !rest.is_empty() {
+            handles.push(self.stash.keep(rest));
+        }
+        let mut out = empty;
+        out.diff.ops = cut.diff.ops[..kept].to_vec();
+        let mut reply = to_value(ActPerformResult {
+            bytes: Some(0),
+            handles: Some(handles),
+            ..out
+        })?;
+        bound::sized(&mut reply);
+        Ok(reply)
+    }
+
+    /// `handle.read`: the part a handle names, cut to fit like any reply.
+    async fn handle_read(&self, params: HandleReadParams) -> EngineResult<Value> {
+        let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        let gone = || {
+            Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "handle {:?} names nothing: it is not one of this daemon's, or what it named has gone",
+                    params.handle
+                ),
+            )
+        };
+        match Handle::parse(&params.handle).ok_or_else(gone)? {
+            Handle::Tree {
+                session,
+                version,
+                node,
+                offset,
+            } => {
+                let entry = self.entry(&session).map_err(|_| gone())?;
+                let _turn = entry.turn.lock().await;
+                if entry.ended.load(Ordering::SeqCst) {
+                    return Err(gone());
+                }
+                let (now, whole) = self.engine.tree(&entry.session).await.map_err(|e| {
+                    if e.data.kind == ErrorKind::NotFound {
+                        gone()
+                    } else {
+                        e
+                    }
+                })?;
+                if now != version {
+                    return Err(gone());
+                }
+                let start = subtree(&whole, &node, offset).ok_or_else(gone)?;
+                let mk = tree_handles(&session, version);
+                // Cut as tree.get would, then shrink its budget by however
+                // much this reply's frame differs from tree.get's.
+                let mut fit = budget;
+                loop {
+                    let t = bound::tree_with(version, start, offset, None, Some(fit), &mk);
+                    let mut reply = json!({"value": t.root, "bytes": 0, "handles": t.handles});
+                    bound::sized(&mut reply);
+                    let n = reply["bytes"].as_u64().unwrap_or(0);
+                    if n <= budget || fit <= 1 {
+                        return Ok(reply);
+                    }
+                    fit = fit.saturating_sub(n - budget).max(1);
+                }
+            }
+            Handle::Events {
+                run,
+                from,
+                to,
+                streams,
+            } => {
+                let query = TimelineQueryParams {
+                    run,
+                    streams,
+                    from_seq: Some(from),
+                    to_seq: to,
+                    max_bytes: None,
+                };
+                let all = self.engine.events(&query).await.map_err(|e| {
+                    if e.data.kind == ErrorKind::NotFound {
+                        gone()
+                    } else {
+                        e
+                    }
+                })?;
+                Ok(events_reply(all, &query, budget, true))
+            }
+            Handle::Stash { daemon, n, offset } => {
+                let part = self.stash.get(&daemon, n).ok_or_else(gone)?;
+                let items = match &*part {
+                    Part::List(items) => items,
+                    Part::Text(text) => {
+                        if text.get(offset..).filter(|r| !r.is_empty()).is_none() {
+                            return Err(gone());
+                        }
+                        return self.text_read(n, offset, text, budget);
+                    }
+                };
+                let rest = items
+                    .get(offset..)
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(gone)?;
+                let mut reply = json!({"value": rest, "bytes": 0, "handles": []});
+                bound::sized(&mut reply);
+                if reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+                    return Ok(reply);
+                }
+                let frame = json!({"value": [], "bytes": u64::MAX, "handles": []});
+                let kept = bound::plan(
+                    bound::len(&frame),
+                    &[rest],
+                    self.stash.longest_handle() as u64,
+                    budget,
+                )[0];
+                let mut reply = json!({
+                    "value": &rest[..kept],
+                    "bytes": 0,
+                    "handles": [self.stash.handle(n, offset + kept)],
+                });
+                bound::sized(&mut reply);
+                Ok(reply)
+            }
+        }
+    }
+
+    /// An `http.send` reply within `budget`. A response body that does not
+    /// fit keeps its first part in `text`, JSON given as text, and a handle
+    /// reads the rest (spec/protocol.schema.json, `HttpSendResult`).
+    fn http_reply(&self, result: HttpSendResult, budget: u64) -> EngineResult<Value> {
+        let mut reply = to_value(result)?;
+        reply["bytes"] = json!(0);
+        bound::sized(&mut reply);
+        if fits(&reply, budget) {
+            return Ok(reply);
+        }
+        let body = reply.as_object_mut().and_then(|r| r.remove("body"));
+        let text = match body {
+            Some(body) => body.to_string(),
+            None => reply["text"].as_str().unwrap_or_default().to_owned(),
+        };
+        // The engine's own handles (such as a binary body's) stay first.
+        let engine_handles = reply["handles"].as_array().cloned().unwrap_or_default();
+        let longest = self.stash.longest_handle();
+        let end = longest_prefix(
+            &reply,
+            "text",
+            &text,
+            &engine_handles,
+            |_| "x".repeat(longest),
+            budget,
+        )
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::ToolError,
+                format!(
+                    "the http.send reply does not fit max_bytes {budget} even without its body"
+                ),
+            )
+        })?;
+        if end == text.len() {
+            return Ok(with_text(&reply, "text", &text, &engine_handles, None));
+        }
+        let n = self.stash.keep_text(text[end..].to_owned());
+        Ok(with_text(
+            &reply,
+            "text",
+            &text[..end],
+            &engine_handles,
+            Some(self.stash.handle(n, 0)),
+        ))
+    }
+
+    /// What a stash text handle reads: the rest of text `n` from `offset`
+    /// on, whole when it fits, else its longest leading part that fits
+    /// beside a handle for what follows.
+    fn text_read(&self, n: u64, offset: usize, text: &str, budget: u64) -> EngineResult<Value> {
+        let frame = json!({"value": "", "bytes": 0, "handles": []});
+        let rest = &text[offset..];
+        if rest.len() as u64 <= budget {
+            let whole = with_text(&frame, "value", rest, &[], None);
+            if fits(&whole, budget) {
+                return Ok(whole);
+            }
+        }
+        let end = longest_prefix(
+            &frame,
+            "value",
+            rest,
+            &[],
+            |end| self.stash.handle(n, offset + end),
+            budget,
+        )
+        // As with a cut list, one character goes even past the budget,
+        // so following handles always makes progress.
+        .unwrap_or_else(|| rest.chars().next().map_or(rest.len(), char::len_utf8));
+        Ok(with_text(
+            &frame,
+            "value",
+            &rest[..end],
+            &[],
+            Some(self.stash.handle(n, offset + end)),
+        ))
     }
 
     /// Calls that name a session wait their turn on it.
@@ -544,7 +920,12 @@ impl Daemon {
         let engine = &self.engine;
         match method {
             Method::AppOpen => to_value(engine.app_open(session, decode(params)?).await?),
-            Method::ActPerform => to_value(engine.act(session, decode(params)?).await?),
+            Method::ActPerform => {
+                let params: ActPerformParams = decode(params)?;
+                let budget = params.max_bytes;
+                let result = engine.act(session, params).await?;
+                self.act_reply(session, result, budget)
+            }
             Method::TreeGet => self.tree_get(session, decode(params)?).await,
             Method::AssertState => to_value(engine.assert_state(session, decode(params)?).await?),
             Method::AssertHistory => {
@@ -587,13 +968,75 @@ impl Daemon {
                 })
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
-            Method::HttpSend => to_value(engine.http_send(session, decode(params)?).await?),
+            Method::HttpSend => {
+                let params: HttpSendParams = decode(params)?;
+                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+                let result = engine.http_send(session, params).await?;
+                self.http_reply(result, budget)
+            }
             Method::ComponentMount => {
                 to_value(engine.component_mount(session, decode(params)?).await?)
             }
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
+}
+
+fn fits(reply: &Value, budget: u64) -> bool {
+    reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget
+}
+
+/// `frame` with `key` set to `text` and `handles` set to `first`, then
+/// `more` when given, sized.
+fn with_text(frame: &Value, key: &str, text: &str, first: &[Value], more: Option<String>) -> Value {
+    let mut reply = frame.clone();
+    reply[key] = json!(text);
+    let mut handles = first.to_vec();
+    handles.extend(more.map(Value::from));
+    reply["handles"] = json!(handles);
+    bound::sized(&mut reply);
+    reply
+}
+
+/// The longest leading part of `text`, ending on a character boundary,
+/// that fits `budget` at `key` in `frame` beside the handles `first` and
+/// then `handle(end)`; `None` when not even one character does. Escaping
+/// never shrinks text, so only the first `budget` bytes are tried.
+fn longest_prefix(
+    frame: &Value,
+    key: &str,
+    text: &str,
+    first: &[Value],
+    handle: impl Fn(usize) -> String,
+    budget: u64,
+) -> Option<usize> {
+    let window = usize::try_from(budget)
+        .unwrap_or(usize::MAX)
+        .min(text.len());
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&end| end <= window)
+        .collect();
+    let ok = |end: usize| {
+        fits(
+            &with_text(frame, key, &text[..end], first, Some(handle(end))),
+            budget,
+        )
+    };
+    if !ends.first().is_some_and(|&end| ok(end)) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, ends.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if ok(ends[mid]) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(ends[lo])
 }
 
 #[async_trait]
@@ -626,22 +1069,50 @@ impl Daemon {
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;
-                to_value(self.engine.diverge(&params).await?)
+                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+                let mut reply = to_value(self.engine.diverge(&params).await?)?;
+                bound::sized(&mut reply);
+                let n = reply["bytes"].as_u64().unwrap_or(0);
+                if n > budget {
+                    return Err(Error::new(
+                        ErrorKind::ToolError,
+                        format!("the engine's timeline.diverge reply is {n} bytes, over max_bytes {budget}"),
+                    ));
+                }
+                Ok(reply)
             }
             Method::BuildRun => {
+                let params: plumb_protocol::protocol::BuildRunParams = decode(params)?;
+                let budget = params.max_bytes;
                 let run = self.next_id("r");
-                let items = self.engine.build(&run, decode(params)?).await?;
-                to_value(run_result(run, items))
+                let items = self.engine.build(&run, params).await?;
+                self.bounded(run_result(run, items), &["/items"], budget)
             }
             Method::TestRun => {
+                let params: plumb_protocol::protocol::TestRunParams = decode(params)?;
+                let budget = params.max_bytes;
                 let run = self.next_id("r");
-                let items = self.engine.test(&run, decode(params)?).await?;
-                to_value(run_result(run, items))
+                let items = self.engine.test(&run, params).await?;
+                self.bounded(run_result(run, items), &["/items"], budget)
             }
-            Method::ContractCheck => to_value(self.engine.contract_check(decode(params)?).await?),
-            Method::HandleRead => to_value(self.engine.handle_read(decode(params)?).await?),
+            Method::ContractCheck => {
+                let params: plumb_protocol::protocol::ContractCheckParams = decode(params)?;
+                let budget = params.max_bytes;
+                let result = self.engine.contract_check(params).await?;
+                self.bounded(result, &["/findings"], budget)
+            }
+            Method::HandleRead => self.handle_read(decode(params)?).await,
             Method::SessionFork => self.session_fork(decode(params)?).await,
-            Method::GraphGaps => to_value(self.engine.graph_gaps(decode(params)?).await?),
+            Method::GraphGaps => {
+                let params: plumb_protocol::protocol::GraphGapsParams = decode(params)?;
+                let budget = params.max_bytes;
+                let result = self.engine.graph_gaps(params).await?;
+                self.bounded(
+                    result,
+                    &["/run", "/unexercised", "/unverified", "/blocked"],
+                    budget,
+                )
+            }
         }
     }
 }
@@ -666,6 +1137,86 @@ fn run_result(run: String, items: Vec<RunItem>) -> RunResult {
         bytes: None,
         handles: None,
     }
+}
+
+/// The node `id` in `whole`, if its children reach `offset`.
+fn subtree<'a>(whole: &'a Node, id: &str, offset: usize) -> Option<&'a Node> {
+    bound::find(whole, id).filter(|node| offset < node.children.len().max(1))
+}
+
+/// Makes handles into `session`'s tree at `version`.
+fn tree_handles(session: &str, version: u64) -> impl Fn(&str, usize) -> String + '_ {
+    move |node, offset| {
+        Handle::Tree {
+            session: session.to_string(),
+            version,
+            node: node.to_string(),
+            offset,
+        }
+        .render()
+    }
+}
+
+fn op_node(op: &TreeOp) -> Option<&Node> {
+    match op {
+        TreeOp::Add { node, .. } | TreeOp::Root { node } => Some(node),
+        _ => None,
+    }
+}
+
+/// Events within `budget`, with a handle for the rest that keeps the
+/// query's streams and range. `timeline.query` (`read` false) also gives
+/// `next_seq` and lists handles only when it cut; `handle.read` (`read`
+/// true) holds them in `value`.
+fn events_reply(all: Vec<Event>, query: &TimelineQueryParams, budget: u64, read: bool) -> Value {
+    let field = if read { "value" } else { "events" };
+    let items: Vec<Value> = all
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+        .collect();
+    let rest_from = |from: u64| {
+        Handle::Events {
+            run: query.run.clone(),
+            from,
+            to: query.to_seq,
+            streams: query.streams.clone(),
+        }
+        .render()
+    };
+    let mut whole = json!({field: items, "bytes": 0});
+    if read {
+        whole["handles"] = json!([]);
+    }
+    bound::sized(&mut whole);
+    if whole["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+        return whole;
+    }
+    let mut frame = json!({field: [], "bytes": u64::MAX, "handles": []});
+    if !read {
+        frame["next_seq"] = Value::from(u64::MAX);
+    }
+    let kept = bound::plan(
+        bound::len(&frame),
+        &[&items],
+        rest_from(u64::MAX).len() as u64,
+        budget,
+    )[0];
+    let next = all.get(kept).map(|e| e.seq);
+    let mut items = items;
+    items.truncate(kept);
+    let mut reply = json!({field: items, "bytes": 0});
+    match next {
+        Some(seq) => {
+            reply["handles"] = json!([rest_from(seq)]);
+            if !read {
+                reply["next_seq"] = Value::from(seq);
+            }
+        }
+        None if read => reply["handles"] = json!([]),
+        None => {}
+    }
+    bound::sized(&mut reply);
+    reply
 }
 
 /// Ends a session the session map no longer holds: once its last call

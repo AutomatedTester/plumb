@@ -1,8 +1,8 @@
 //! What the daemon delegates to: the browser, semantic model, actions,
 //! timeline and build driver, behind one trait.
 //!
-//! The daemon itself owns sessions, run ids, params decoding, byte budgets
-//! and error shaping. An [`Engine`] only does the work. Every method has a
+//! The daemon itself owns sessions, run ids, params decoding, byte budgets,
+//! handles and `handle.read`, and error shaping. An [`Engine`] only does the work. Every method has a
 //! default that answers `not_implemented`, so an engine can be wired up one
 //! method at a time and [`Unwired`] is a valid engine on its own.
 
@@ -13,10 +13,9 @@ use plumb_protocol::{
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
         Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
         ComponentMountResult, ContractCheckParams, ContractCheckResult, DivergeParams,
-        DivergeResult, Error, GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult,
-        HttpSendParams, HttpSendResult, Node, RunItem, SessionPromoteParams, SessionSnapshot,
-        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        DivergeResult, Error, GraphGapsParams, GraphGapsResult, HttpSendParams, HttpSendResult,
+        Node, RunItem, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -198,11 +197,6 @@ pub trait Engine: Send + Sync + 'static {
     /// Checks a service's contracts with the services around it.
     async fn contract_check(&self, _: ContractCheckParams) -> EngineResult<ContractCheckResult> {
         ni("contract.check")
-    }
-
-    /// A part a bounded reply cut, by its handle.
-    async fn handle_read(&self, _: HandleReadParams) -> EngineResult<HandleReadResult> {
-        ni("handle.read")
     }
 
     /// Where `session.promote` writes a session's test: its path relative
