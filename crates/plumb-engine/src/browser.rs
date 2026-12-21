@@ -22,6 +22,7 @@ use plumb_browser::{
     record::{self, Recorder},
     BrowserSession,
 };
+use plumb_build::components::page_url;
 use plumb_daemon::{
     capability_denied,
     engine::{EngineResult, Session},
@@ -30,10 +31,13 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, Capability, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, Error, ErrorKind, Node, Outcome, ProbeClockConfig, SnapshotInfo,
-        SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
+        ClockState, ComponentMountParams, ComponentMountResult, Error, ErrorKind, Node, Outcome,
+        ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
     },
-    timeline::{ClockBody, ClockMode, RunOutcome, SnapshotRestoredBody, Stream},
+    timeline::{
+        ClockBody, ClockMode, ComponentMountedBody, ComponentMountedEvent, PlumbSource, RunOutcome,
+        SnapshotRestoredBody, Stream,
+    },
     tool::{ToolError, ToolResult},
     world::World,
 };
@@ -42,6 +46,7 @@ use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use serde_json::{json, Value};
 
 use crate::{
+    components::Built,
     gate::{self, SessionGate},
     world::{self, SessionClock},
 };
@@ -170,6 +175,46 @@ struct Live {
     gate: tokio::sync::Mutex<Option<SessionGate>>,
     /// How many refused requests a check has already failed for.
     refusals_told: std::sync::atomic::AtomicUsize,
+    /// The URL the session last opened its app at, whose origin a
+    /// component's harness page opens on.
+    app_url: Mutex<Option<String>>,
+    /// The component mounted in the page now; `None` once the page is
+    /// anything else.
+    mounted: tokio::sync::Mutex<Option<Mounted>>,
+    /// Whether the session's world is open, so nothing gates its network.
+    open_world: bool,
+    /// Held by each call on the session, so the engine's own work on it
+    /// waits for the call in flight.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A live session, held for one call.
+struct Held {
+    live: Arc<Live>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Held {
+    async fn take(live: Arc<Live>) -> Held {
+        let turn = live.turn.clone().lock_owned().await;
+        Held { live, _turn: turn }
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Live;
+    fn deref(&self) -> &Live {
+        &self.live
+    }
+}
+
+/// What a session's page shows when it holds a mounted component.
+#[derive(Clone, PartialEq)]
+struct Mounted {
+    component: String,
+    /// The hash of the harness page it was mounted from.
+    hash: String,
+    props: serde_json::Map<String, Value>,
 }
 
 /// A session's virtual clock and the preload script that starts each new
@@ -294,25 +339,27 @@ impl Browsers {
         Browsers { options, ..self }
     }
 
-    fn get(&self, session: &Session) -> EngineResult<Arc<Live>> {
-        self.live
-            .lock()
-            .expect("session map lock")
-            .get(&session.id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::ToolError,
-                    format!("the engine has no browser for session {}", session.id),
-                )
-            })
+    /// The session's browser, held for the call: the daemon already makes
+    /// a session's calls take turns, and this makes the engine's own work
+    /// on a session (a remount after a build) wait its turn too.
+    async fn get(&self, session: &Session) -> EngineResult<Held> {
+        let live = self.live_of(&session.id).ok_or_else(|| {
+            Error::new(
+                ErrorKind::ToolError,
+                format!("the engine has no browser for session {}", session.id),
+            )
+        })?;
+        Ok(Held::take(live).await)
+    }
+
+    fn live_of(&self, id: &str) -> Option<Arc<Live>> {
+        self.live.lock().expect("session map lock").get(id).cloned()
     }
 
     /// Whether a pass-through host answered any of the session's requests
     /// so far; `false` for a session with no browser.
     pub(crate) fn passed_through(&self, session: &Session) -> bool {
-        self.get(session)
-            .ok()
+        self.live_of(&session.id)
             .and_then(|live| live.writer.annotator.get().map(|a| a.passed_through()))
             .unwrap_or(false)
     }
@@ -351,6 +398,17 @@ impl Browsers {
                 "this daemon records tapes from the real network",
             ));
         }
+        let open = world
+            .as_ref()
+            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
+        if open && !granted(Capability::PassThrough) {
+            return Err(capability_denied(
+                &[Capability::PassThrough],
+                &session.capabilities,
+                "the session's world is open (network = \"open\"), so every request goes to the \
+                 real network",
+            ));
+        }
         // Without pass_through, the world's pass-through hosts are closed:
         // their requests are refused by name, like any undeclared request.
         let mut closed = Vec::new();
@@ -367,6 +425,7 @@ impl Browsers {
                     .into(),
             )
         })?;
+        let open_world = open;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Browser::launch(options).await?);
@@ -485,6 +544,10 @@ impl Browsers {
             clock,
             gate: tokio::sync::Mutex::new(gate),
             refusals_told: std::sync::atomic::AtomicUsize::new(0),
+            app_url: Mutex::new(None),
+            mounted: tokio::sync::Mutex::new(None),
+            open_world,
+            turn: Arc::new(tokio::sync::Mutex::new(())),
         });
         self.live
             .lock()
@@ -551,11 +614,13 @@ impl Browsers {
         session: &Session,
         params: AppOpenParams,
     ) -> EngineResult<AppOpenResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         live.opened.store(true, Ordering::SeqCst);
         if let Some(gate) = live.gate.lock().await.as_ref() {
             gate.opening_app(&params.url);
         }
+        *live.app_url.lock().expect("app url lock") = Some(params.url.clone());
+        *live.mounted.lock().await = None;
         let result = async {
             live.tab.navigate(&params.url).await?;
             settle_recording(
@@ -583,7 +648,7 @@ impl Browsers {
         session: &Session,
         params: ActPerformParams,
     ) -> EngineResult<ActPerformResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = {
             // Only borrowed while the holder is taken: the gate stays free
             // for the rest of the session while the action runs.
@@ -614,7 +679,7 @@ impl Browsers {
     }
 
     pub(crate) async fn tree(&self, session: &Session) -> EngineResult<(u64, Node)> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = live.tree.snapshot().await.map_err(Error::from);
         live.note(&result, |_| Outcome::Pass);
         result
@@ -625,7 +690,7 @@ impl Browsers {
         session: &Session,
         params: AssertStateParams,
     ) -> EngineResult<AssertResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = actor(&live).assert_state(&params).await;
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
@@ -638,7 +703,7 @@ impl Browsers {
         session: &Session,
         params: AssertHistoryParams,
     ) -> EngineResult<AssertResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = plumb_act::assert_history(store, &session.run, &params);
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
@@ -655,7 +720,7 @@ impl Browsers {
         session: &Session,
         params: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = async {
             let state =
                 plumb_world::snapshot::capture(live.tab.bidi(), live.tab.user_context()).await?;
@@ -687,7 +752,7 @@ impl Browsers {
         session: &Session,
         params: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         if live.opened.load(Ordering::SeqCst) {
             return Err(Error::new(
                 ErrorKind::InvalidParams,
@@ -755,7 +820,7 @@ impl Browsers {
         session: &Session,
         params: ClockAdvanceParams,
     ) -> EngineResult<ClockAdvanceResult> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let Some(clock) = &live.clock else {
             return Err(real_clock());
         };
@@ -795,7 +860,7 @@ impl Browsers {
     /// `clock.now`: a virtual clock as the page's probe reads it, or a
     /// real one from the system clock, with `t` since the session started.
     pub(crate) async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
-        let live = self.get(session)?;
+        let live = self.get(session).await?;
         let result = match &live.clock {
             Some(clock) => clock.clock.now(live.tab.as_ref()).await,
             None => Ok(ClockState {
@@ -811,6 +876,242 @@ impl Browsers {
         live.note(&result, |_| Outcome::Pass);
         result
     }
+}
+
+/// Where a component's harness page opens when the session has not opened
+/// an app: an origin nothing serves but the world.
+pub(crate) const COMPONENT_ORIGIN: &str = "http://components.test";
+
+/// Mounts `props` with the harness page's `__plumbMount`, after marking an
+/// input so settling waits for what the mount starts. Answers JSON text:
+/// `{}` once mounted, `{error}` when the harness threw, or `{missing}`
+/// when the page has no probe or never loaded its modules.
+const MOUNT: &str = "async (props) => {\
+    if (typeof globalThis.__plumbProbe?.call !== 'function') \
+      return JSON.stringify({ missing: 'the harness page has no probe' });\
+    if (typeof globalThis.__plumbMount !== 'function') \
+      return JSON.stringify({ missing: 'the harness page did not load its modules' });\
+    await globalThis.__plumbProbe.call({ type: 'mark' });\
+    try {\
+      await globalThis.__plumbMount(JSON.parse(props));\
+      return JSON.stringify({});\
+    } catch (e) {\
+      return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });\
+    }\
+  }";
+
+impl Browsers {
+    /// `component.mount`: opens the component's harness page on the app's
+    /// origin, served by the session's world, unless the same page is
+    /// already open at the same build, then mounts `props` with the
+    /// harness and answers once the page has settled. The mount is
+    /// recorded on the action stream before the harness runs it.
+    pub(crate) async fn component_mount(
+        &self,
+        session: &Session,
+        params: ComponentMountParams,
+        built: Built,
+    ) -> EngineResult<ComponentMountResult> {
+        let live = self.get(session).await?;
+        mount(&live, params.props.unwrap_or_default(), &built).await
+    }
+
+    /// Whether the session can have a component mounted: its world must
+    /// gate its network, since the world serves the harness page.
+    pub(crate) async fn mountable(&self, session: &Session) -> EngineResult<()> {
+        let live = self.get(session).await?;
+        let why = if live.open_world {
+            "the session's world is open (network = \"open\"), so nothing serves the harness page: \
+             component.mount needs the [world] to gate the network"
+        } else if live.gate.lock().await.is_none() {
+            "component.mount serves the harness page through the session's world, and this \
+             session has none: give plumb.toml a [world] table"
+        } else {
+            return Ok(());
+        };
+        Err(ToolError::Internal(why.into()).into())
+    }
+
+    /// The sessions whose page holds component `name` mounted from another
+    /// build than `hash`, with the props it was mounted with.
+    pub(crate) async fn stale_mounts(
+        &self,
+        name: &str,
+        hash: &str,
+    ) -> Vec<(String, serde_json::Map<String, Value>)> {
+        let live: Vec<(String, Arc<Live>)> = self
+            .live
+            .lock()
+            .expect("session map lock")
+            .iter()
+            .map(|(id, l)| (id.clone(), l.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for (id, l) in live {
+            if let Some(m) = l.mounted.lock().await.as_ref() {
+                if m.component == name && m.hash != hash {
+                    out.push((id, m.props.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Mounts `built` again in session `id`'s page with `props`, as a
+    /// `component.mount` the session made: after a rebuild, the page is
+    /// opened afresh and shows the new code. A session that has ended
+    /// since is left alone.
+    pub(crate) async fn remount(
+        &self,
+        id: &str,
+        props: serde_json::Map<String, Value>,
+        built: &Built,
+    ) -> EngineResult<()> {
+        match self.live_of(id) {
+            Some(live) => mount(&*Held::take(live).await, props, built)
+                .await
+                .map(drop),
+            None => Ok(()),
+        }
+    }
+}
+
+/// See [`Browsers::component_mount`].
+async fn mount(
+    live: &Live,
+    props: serde_json::Map<String, Value>,
+    built: &Built,
+) -> EngineResult<ComponentMountResult> {
+    let origin = live
+        .app_url
+        .lock()
+        .expect("app url lock")
+        .as_deref()
+        .and_then(origin_of)
+        .unwrap_or_else(|| COMPONENT_ORIGIN.to_owned());
+    let url = format!("{origin}{}", page_url(&built.name));
+    let result = async {
+        {
+            let gate = live.gate.lock().await;
+            let gate = gate.as_ref().ok_or_else(|| {
+                ToolError::Internal(
+                    "component.mount serves the harness page through the session's world, \
+                     and this session has none: give plumb.toml a [world] table"
+                        .into(),
+                )
+            })?;
+            // Not the app's origin: an app opened later keeps its own.
+            gate.serve(built.fixtures());
+        }
+        live.opened.store(true, Ordering::SeqCst);
+        let mut mounted = live.mounted.lock().await;
+        let body = ComponentMountedBody {
+            source: PlumbSource::Plumb,
+            event: ComponentMountedEvent::ComponentMounted,
+            component: built.name.clone(),
+            props: props.clone(),
+        };
+        let seq = live.writer.append(Stream::Action, None, to_body(&body)?)?;
+        let cause = seq.to_string();
+        let here = Mounted {
+            component: built.name.clone(),
+            hash: built.hash.clone(),
+            props: props.clone(),
+        };
+        let same_page = mounted
+            .as_ref()
+            .is_some_and(|m| m.component == here.component && m.hash == here.hash);
+        if !same_page {
+            *mounted = None;
+            live.tab.navigate(&url).await?;
+            settle_recording(
+                live.tab.as_ref(),
+                SettleFrom::Load,
+                LOAD_CEILING,
+                live.writer.as_ref(),
+            )
+            .await?;
+        }
+        // The page holds it whether or not the harness takes the props,
+        // so a later mount remounts in place.
+        *mounted = Some(here);
+        let reply = live
+            .tab
+            .bidi()
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": MOUNT,
+                    "arguments": [{"type": "string", "value": Value::Object(props.clone()).to_string()}],
+                    "target": {"context": live.tab.context()},
+                    "awaitPromise": true,
+                }),
+            )
+            .await
+            .map_err(ToolError::from)?;
+        let text = reply["result"]["value"].as_str().ok_or_else(|| {
+            ToolError::Internal(format!("mounting the component answered {reply}"))
+        })?;
+        let answer: Value = serde_json::from_str(text)
+            .map_err(|e| ToolError::Internal(format!("mounting the component: {e}")))?;
+        if let Some(missing) = answer["missing"].as_str() {
+            *mounted = None;
+            return Err(ToolError::Internal(format!("{missing} ({url})")).into());
+        }
+        if let Some(error) = answer["error"].as_str() {
+            let text = format!("the harness could not mount component {}: {error}", built.name);
+            live.writer.append(
+                Stream::Log,
+                Some(&cause),
+                json!({"level": "error", "text": text, "source": "plumb"}),
+            )?;
+            return Err(Error::new(ErrorKind::NotActionable, text));
+        }
+        settle_recording(
+            live.tab.as_ref(),
+            SettleFrom::Input { inputs: 1 },
+            LOAD_CEILING,
+            live.writer.as_ref(),
+        )
+        .await?;
+        let (version, root) = live.tree.snapshot().await?;
+        live.writer.append(
+            Stream::Tree,
+            Some(&cause),
+            json!({"root": root, "version": version}),
+        )?;
+        Ok(ComponentMountResult {
+            version,
+            url: url.clone(),
+            seq,
+        })
+    }
+    .await;
+    live.note(&result, |_| Outcome::Pass);
+    let cause = live
+        .writer
+        .last_action
+        .lock()
+        .expect("last action lock")
+        .take()
+        .map(|seq| seq.to_string());
+    // Evidence is best effort: the mount's own result stands either way.
+    if Live::fails(&result, |_| Outcome::Pass) {
+        let _ = live.evidence(cause.as_deref()).await;
+    } else if result.is_ok() {
+        let _ = live.frame(cause.as_deref()).await;
+    }
+    result
+}
+
+/// The origin of `url` (`scheme://host[:port]`), when it has a network one.
+fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
 /// Runs `work` with the idle and clock probes out of new documents, then
