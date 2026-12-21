@@ -757,3 +757,25 @@ test("a lazy image is not waited for: it may never load", async () => {
   await tick();
   assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
 });
+
+test("an image that stops loading without an event is looked at again", async () => {
+  // Removed from the document mid-load, its load fires where the document
+  // cannot hear it.
+  const images = [{ complete: false, src: "http://app.test/gone.png" }];
+  const p = withImages(images);
+  p.t.recheck();
+  await tick();
+  images.pop();
+  p.runFrames();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a long image URL is cut short in its reason", async () => {
+  const p = withImages([{ complete: false, src: `data:image/png;base64,${"A".repeat(5000)}` }]);
+  p.t.recheck();
+  await tick();
+  const reason = (p.sent.at(-1) as { reasons: string[] }).reasons[0]!;
+  assert.ok(reason.length < 200, reason.length.toString());
+  assert.ok(reason.startsWith("image data:image/png;base64,AAA"));
+});
