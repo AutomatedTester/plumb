@@ -137,31 +137,21 @@ type Setup = (session: Session, base: string) => Promise<void>;
 
 /** Builds and saves the snapshot `session` was started to build, then ends
  * the session. A setup that cannot be loaded is a tool error; one that
- * fails is the app's failure. */
+ * fails is the app's failure, and its session is left to end with the test,
+ * after the failure's evidence is read. */
 async function buildSnapshot(session: Session, base: string): Promise<void> {
   const { name, setup } = session.snapshot!;
   const [file, exported = "default"] = setup.split("#");
-  let failed = false;
-  try {
-    const module = (await import(pathToFileURL(join(repo, file!)).href).catch((e: Error) => {
-      throw new PlumbToolError(`snapshot ${name}: cannot load ${file}: ${e.message}`);
-    })) as Record<string, unknown>;
-    const build = module[exported];
-    if (typeof build !== "function") {
-      throw new PlumbToolError(`snapshot ${name}: ${file} exports no setup function ${exported}`);
-    }
-    await (build as Setup)(session, base);
-    await session.saveSnapshot();
-  } catch (error) {
-    failed = true;
-    throw error;
-  } finally {
-    // Ending must not hide the setup's own error.
-    live.delete(session);
-    await session.end().catch((e: unknown) => {
-      if (!failed) throw e;
-    });
+  const module = (await import(pathToFileURL(join(repo, file!)).href).catch((e: Error) => {
+    throw new PlumbToolError(`snapshot ${name}: cannot load ${file}: ${e.message}`);
+  })) as Record<string, unknown>;
+  const build = module[exported];
+  if (typeof build !== "function") {
+    throw new PlumbToolError(`snapshot ${name}: ${file} exports no setup function ${exported}`);
   }
+  await (build as Setup)(session, base);
+  await session.saveSnapshot();
+  await endSessions([session]);
 }
 
 export interface Opened {
