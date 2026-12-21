@@ -57,8 +57,7 @@ pub const MAX_BODY: usize = 16 * 1024 * 1024;
 pub const EDGE: &str = "plumb";
 
 /// Headers that belong to one connection, or that the gate writes itself.
-/// `accept-encoding` goes too, so that bodies are recorded as text.
-const HOP_HEADERS: [&str; 10] = [
+const HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -68,7 +67,6 @@ const HOP_HEADERS: [&str; 10] = [
     "upgrade",
     "host",
     "content-length",
-    "accept-encoding",
 ];
 
 /// A declared service, as the gate sees it.
@@ -154,8 +152,7 @@ pub struct Outgoing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub status: u16,
-    /// Names in lower case, in the order they came, repeats included.
-    pub headers: Vec<(String, String)>,
+    pub headers: HeaderMap,
     pub body: Bytes,
 }
 
@@ -175,6 +172,29 @@ impl std::fmt::Display for Failure {
             Failure::Reset => "connection reset",
         })
     }
+}
+
+/// Why a request sent in at the edge has no answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SendError {
+    /// The service's failure.
+    #[error("{0}")]
+    Service(Failure),
+    /// The slice does not run this service.
+    #[error("the slice runs no service {0}")]
+    NotInSlice(String),
+    /// Not a request HTTP can carry: the caller's mistake.
+    #[error("{0}")]
+    BadRequest(String),
+    /// Plumb's own failure.
+    #[error("{0}")]
+    Plumb(String),
+}
+
+/// Why a call that went on to its service came back without an answer.
+enum Trouble {
+    Service(Failure),
+    Plumb(String),
 }
 
 /// What the gate did, once stopped.
@@ -223,6 +243,8 @@ pub struct ServiceGate {
     shared: Arc<Shared>,
     urls: HashMap<(String, String), String>,
     listeners: Vec<JoinHandle<()>>,
+    /// Set to stop the listeners, each with its calls under way.
+    stopping: watch::Sender<bool>,
 }
 
 impl Drop for ServiceGate {
@@ -237,6 +259,10 @@ impl ServiceGate {
     /// Starts a listener for each pair of services, so that every service
     /// can call every other through the world.
     pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
+        // Better no run than one that passes without the faults it names.
+        if options.world.faults.iter().flatten().next().is_some() {
+            return Err(ToolError::NotImplemented("faults between services"));
+        }
         let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
         let (changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
@@ -255,6 +281,7 @@ impl ServiceGate {
             shared: shared.clone(),
             urls: HashMap::new(),
             listeners: Vec::new(),
+            stopping: watch::channel(false).0,
         };
         let names: Vec<&String> = shared.options.services.keys().collect();
         // Only a service the slice runs calls anything.
@@ -276,6 +303,7 @@ impl ServiceGate {
                     listener,
                     from.clone(),
                     (*to).clone(),
+                    me.stopping.subscribe(),
                 )));
             }
         }
@@ -290,15 +318,26 @@ impl ServiceGate {
 
     /// Sends one request in at the edge of the slice, straight to its
     /// service: no fixture or tape answers it, and it is never taped.
-    pub async fn send(&self, out: Outgoing) -> Result<Answer, Failure> {
+    pub async fn send(&self, out: Outgoing) -> Result<Answer, SendError> {
+        if !self.shared.in_slice(&out.service) {
+            return Err(SendError::NotInSlice(out.service));
+        }
+        let bad = |what: &str| SendError::BadRequest(format!("{what} is not one HTTP can carry"));
+        if out.path.parse::<hyper::Uri>().is_err() || !out.path.starts_with('/') {
+            return Err(bad(&format!("the path {:?}", out.path)));
+        }
+        if hyper::Method::from_bytes(out.method.as_bytes()).is_err() {
+            return Err(bad(&format!("the method {:?}", out.method)));
+        }
         let mut headers = HeaderMap::new();
         for (name, value) in &out.headers {
-            if let (Ok(name), Ok(value)) = (
+            let (Ok(name), Ok(value)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HttpValue::from_str(value),
-            ) {
-                headers.append(name, value);
-            }
+            ) else {
+                return Err(bad(&format!("the header {name:?}: {value:?}")));
+            };
+            headers.append(name, value);
         }
         if let Ok(value) = HttpValue::from_str(&out.trace.traceparent()) {
             headers.insert("traceparent", value);
@@ -308,25 +347,34 @@ impl ServiceGate {
             span_id: Some(out.trace.span_id),
             ..Origin::process(EDGE)
         };
+        let mut call = Call::open(
+            &self.shared,
+            EDGE,
+            &out.service,
+            &out.method,
+            &out.path,
+            origin,
+        );
         let asked = Asked {
-            from: EDGE.to_owned(),
-            url: format!("http://{}{}", out.service, out.path),
             to: out.service,
             method: out.method,
             path: out.path,
             headers,
             body: out.body.into(),
-            origin,
         };
-        let (call, _) = Call::begin(&self.shared, &asked, |_| Ok(Decision::Open));
+        let _ = call.asked(&asked, |_| Ok(Decision::Open));
         match self.shared.forward(&asked).await {
             Ok(answer) => {
                 call.answered(&answer, None);
                 Ok(answer)
             }
-            Err(failure) => {
+            Err(Trouble::Service(failure)) => {
                 call.failed(&failure.to_string());
-                Err(failure)
+                Err(SendError::Service(failure))
+            }
+            Err(Trouble::Plumb(why)) => {
+                call.tool_error(&why);
+                Err(SendError::Plumb(why))
             }
         }
     }
@@ -346,11 +394,12 @@ impl ServiceGate {
         self.shared.lock().report.refused.clone()
     }
 
-    /// Stops the gate and says what it did. Stop the services first: a
+    /// Stops the gate, ending the calls still under way, and says what it
+    /// did. No step is told after it returns. Stop the services first: a
     /// call made after this finds nothing listening.
     pub async fn stop(mut self) -> Report {
+        self.stopping.send_replace(true);
         for listener in self.listeners.drain(..) {
-            listener.abort();
             let _ = listener.await;
         }
         let mut state = self.shared.lock();
@@ -365,9 +414,15 @@ impl ServiceGate {
     }
 }
 
-/// Accepts `from`'s calls to `to` until aborted, and with it the calls
-/// under way.
-async fn accept(shared: Arc<Shared>, listener: TcpListener, from: String, to: String) {
+/// Accepts `from`'s calls to `to` until told to stop, and then ends the
+/// calls under way.
+async fn accept(
+    shared: Arc<Shared>,
+    listener: TcpListener,
+    from: String,
+    to: String,
+    mut stopping: watch::Receiver<bool>,
+) {
     let mut calls = tokio::task::JoinSet::new();
     loop {
         let stream = tokio::select! {
@@ -380,6 +435,8 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener, from: String, to: St
                 }
             },
             Some(_) = calls.join_next() => continue,
+            // The guard it gives must not live across an await.
+            () = async { drop(stopping.wait_for(|stop| *stop).await) } => break,
         };
         let (shared, from, to) = (shared.clone(), from.clone(), to.clone());
         calls.spawn(async move {
@@ -396,18 +453,17 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener, from: String, to: St
                 .await;
         });
     }
+    // Waits until each has ended, so its last step is told by then.
+    calls.shutdown().await;
 }
 
 /// One request, as the gate passes it on.
 struct Asked {
-    from: String,
     to: String,
     method: String,
     path: String,
-    url: String,
     headers: HeaderMap,
     body: Bytes,
-    origin: Origin,
 }
 
 /// Ends a connection without an answer: to its caller, a reset.
@@ -416,6 +472,13 @@ struct Asked {
 struct Closed;
 
 impl Shared {
+    fn in_slice(&self, service: &str) -> bool {
+        self.options
+            .services
+            .get(service)
+            .is_some_and(|s| s.in_slice)
+    }
+
     async fn serve(
         &self,
         request: Request<Incoming>,
@@ -429,50 +492,44 @@ impl Shared {
             .map_or("/", |p| p.as_str())
             .to_owned();
         let method = parts.method.as_str().to_owned();
-        let url = format!("http://{to}{path}");
         let origin = Origin {
             trace_id: parts.headers.get("traceparent").and_then(trace_id),
             ..Origin::process(format!("service:{from}"))
         };
-        let body = match Limited::new(body, MAX_BODY).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(e) => {
-                // A caller that left before its request was whole asked
-                // nothing; one that sent too much is told apart.
-                if e.is::<http_body_util::LengthLimitError>() {
-                    self.lock().report.tool_errors.push(format!(
-                        "{method} {url}: the request's body is over {MAX_BODY} bytes"
-                    ));
-                }
-                return Err(Closed);
-            }
+        // Open from its first byte, so settling waits for a slow upload.
+        let mut call = Call::open(self, &from, &to, &method, &path, origin);
+        let (body, too_long) = match Limited::new(body, MAX_BODY).collect().await {
+            Ok(body) => (body.to_bytes(), false),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => (Bytes::new(), true),
+            // A caller that left before its request was whole asked nothing.
+            Err(_) => return Err(Closed),
         };
+        let mut headers = parts.headers;
+        // So that answers are recorded, and taped, as text.
+        headers.remove("accept-encoding");
         let asked = Asked {
-            from,
             to,
             method,
             path,
-            url,
-            headers: parts.headers,
+            headers,
             body,
-            origin,
         };
-        let in_slice = self
-            .options
-            .services
-            .get(&asked.to)
-            .is_some_and(|s| s.in_slice);
+        if too_long {
+            let _ = call.asked(&asked, |_| Ok(Decision::Open));
+            call.tool_error(&format!("the request's body is over {MAX_BODY} bytes"));
+            return Err(Closed);
+        }
+        let in_slice = self.in_slice(&asked.to);
         let recording = self.options.mode == Mode::Record;
-        let (call, decision) = Call::begin(self, &asked, |gate| {
-            if in_slice {
-                // It answers for itself; recording also tapes it.
-                Ok(if recording {
-                    Decision::Record
-                } else {
-                    Decision::Open
-                })
+        let url = call.base.url.clone();
+        let decision = call.asked(&asked, |gate| {
+            if !in_slice {
+                gate.decide(&asked.method, &url)
+            } else if recording && !gate.is_open() {
+                // It answers for itself, and the tape keeps the answer.
+                Ok(Decision::Record)
             } else {
-                gate.decide(&asked.method, &asked.url)
+                Ok(Decision::Open)
             }
         });
         let decision = match decision {
@@ -482,24 +539,20 @@ impl Shared {
                 return Err(Closed);
             }
         };
+        let given = |answer: Result<Answer, String>| answer.map_err(Trouble::Plumb);
         let (answer, by) = match decision {
             Decision::Refused => {
                 call.refused();
                 return Err(Closed);
             }
-            Decision::Fixture { name, fixture } => {
-                match fixture_answer(&self.options.root, &fixture) {
-                    Ok(answer) => (Ok(answer), Some(AnsweredBy::Fixture { name })),
-                    Err(e) => {
-                        call.tool_error(&e);
-                        return Err(Closed);
-                    }
-                }
-            }
+            Decision::Fixture { name, fixture } => (
+                given(fixture_answer(&self.options.root, &fixture)),
+                Some(AnsweredBy::Fixture { name }),
+            ),
             Decision::Tape { entry } => {
                 let tape = self.options.tape.as_ref().expect("a tape decision has one");
                 (
-                    Ok(taped_answer(&tape.entries[entry])),
+                    given(taped_answer(&tape.entries[entry])),
                     Some(AnsweredBy::Tape {
                         tape: self.options.tape_path.clone().unwrap_or_default(),
                         entry: entry as u64,
@@ -517,23 +570,26 @@ impl Shared {
                 call.answered(&answer, by);
                 Ok(respond(&asked.method, answer))
             }
-            Err(failure) => {
+            Err(Trouble::Service(failure)) => {
                 call.failed(&failure.to_string());
+                Err(Closed)
+            }
+            Err(Trouble::Plumb(why)) => {
+                call.tool_error(&why);
                 Err(Closed)
             }
         }
     }
 
     /// Asks the real service, on its declared port.
-    async fn forward(&self, asked: &Asked) -> Result<Answer, Failure> {
-        let port = self
-            .options
-            .services
-            .get(&asked.to)
-            .ok_or(Failure::Refused)?
-            .port;
-        let stream = connect(port).await.ok_or(Failure::Refused)?;
-        let reset = |_| Failure::Reset;
+    async fn forward(&self, asked: &Asked) -> Result<Answer, Trouble> {
+        const REFUSED: Trouble = Trouble::Service(Failure::Refused);
+        let port = match self.options.services.get(&asked.to) {
+            Some(service) => service.port,
+            None => return Err(REFUSED),
+        };
+        let stream = connect(port).await.ok_or(REFUSED)?;
+        let reset = |_| Trouble::Service(Failure::Reset);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(reset)?;
@@ -545,7 +601,7 @@ impl Shared {
             .method(asked.method.as_str())
             .uri(asked.path.as_str())
             .body(Full::new(asked.body.clone()))
-            .map_err(|_| Failure::Reset)?;
+            .map_err(|e| Trouble::Plumb(format!("cannot pass the request on: {e}")))?;
         let headers = request.headers_mut();
         for (name, value) in &asked.headers {
             if !HOP_HEADERS.contains(&name.as_str()) {
@@ -560,28 +616,16 @@ impl Shared {
         let (parts, body) = response.into_parts();
         let body = match Limited::new(body, MAX_BODY).collect().await {
             Ok(body) => body.to_bytes(),
-            Err(e) => {
-                if e.is::<http_body_util::LengthLimitError>() {
-                    self.lock().report.tool_errors.push(format!(
-                        "{} {}: the response's body is over {MAX_BODY} bytes",
-                        asked.method, asked.url
-                    ));
-                }
-                return Err(Failure::Reset);
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                return Err(Trouble::Plumb(format!(
+                    "the response's body is over {MAX_BODY} bytes"
+                )))
             }
+            Err(_) => return Err(Trouble::Service(Failure::Reset)),
         };
         Ok(Answer {
             status: parts.status.as_u16(),
-            headers: parts
-                .headers
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_owned(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect(),
+            headers: parts.headers,
             body,
         })
     }
@@ -616,64 +660,79 @@ struct Call<'a> {
     /// The step's fields that every step of the call repeats.
     base: Step,
     to: String,
+    /// Whether its request step has been told.
+    asked: bool,
     ended: bool,
 }
 
 impl<'a> Call<'a> {
-    /// Opens a call and decides what answers it, in one step, so that
-    /// calls are numbered, recorded and answered from the tape in one
-    /// order.
-    fn begin(
+    /// Opens a call, once its caller has begun to ask.
+    fn open(
         shared: &'a Shared,
-        asked: &Asked,
-        decide: impl FnOnce(&mut Gate) -> Result<Decision, crate::WorldError>,
-    ) -> (Call<'a>, Result<Decision, crate::WorldError>) {
+        from: &str,
+        to: &str,
+        method: &str,
+        path: &str,
+        origin: Origin,
+    ) -> Call<'a> {
+        let url = format!("http://{to}{path}");
         let mut state = shared.lock();
         state.calls += 1;
         let id = state.calls;
-        let periodic = state.gate.is_poll(&asked.method, &asked.url);
         let base = Step {
             phase: NetworkPhase::Request,
             request: format!("w{id}"),
-            origin: asked.origin.clone(),
-            method: asked.method.clone(),
-            url: asked.url.clone(),
+            origin,
+            method: method.to_owned(),
+            url: url.clone(),
             status: None,
             mime_type: None,
             error: None,
             answered_by: None,
-            periodic,
+            periodic: state.gate.is_poll(method, &url),
             body: None,
         };
-        state.open.insert(
-            id,
-            OpenCall {
-                request: base.request.clone(),
-                from: asked.from.clone(),
-                to: asked.to.clone(),
-                method: asked.method.clone(),
-                url: asked.url.clone(),
-                periodic,
-            },
-        );
-        (shared.sink)(Step {
-            body: not_empty(&asked.body),
-            ..base.clone()
-        });
-        let decision = decide(&mut state.gate);
-        if matches!(decision, Ok(Decision::Record)) {
-            state.slots.insert(id, (taped_request(asked), None));
-        }
+        let open = OpenCall {
+            request: base.request.clone(),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            method: method.to_owned(),
+            url,
+            periodic: base.periodic,
+        };
+        state.open.insert(id, open);
         drop(state);
         shared.notify();
-        let call = Call {
+        Call {
             shared,
             id,
             base,
-            to: asked.to.clone(),
+            to: to.to_owned(),
+            asked: false,
             ended: false,
-        };
-        (call, decision)
+        }
+    }
+
+    /// Its whole request is here: tells the request step and decides what
+    /// answers it, at once, so that calls are recorded and answered from
+    /// the tape in one order.
+    fn asked(
+        &mut self,
+        asked: &Asked,
+        decide: impl FnOnce(&mut Gate) -> Result<Decision, crate::WorldError>,
+    ) -> Result<Decision, crate::WorldError> {
+        self.asked = true;
+        let mut state = self.shared.lock();
+        (self.shared.sink)(Step {
+            body: not_empty(&asked.body),
+            ..self.base.clone()
+        });
+        let decision = decide(&mut state.gate)?;
+        if decision == Decision::Record {
+            let request = taped_request(asked, &self.base.url);
+            state.slots.insert(self.id, (request, None));
+        }
+        Ok(decision)
     }
 
     fn end(&mut self, step: Step, then: impl FnOnce(&mut State)) {
@@ -687,29 +746,35 @@ impl<'a> Call<'a> {
     }
 
     fn answered(mut self, answer: &Answer, by: Option<AnsweredBy>) {
+        let by_service = by.is_none();
         let step = Step {
             phase: NetworkPhase::Response,
             status: Some(answer.status),
             mime_type: answer
                 .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_owned()),
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.split(';').next().unwrap_or_default().trim().to_owned()),
             answered_by: by,
             body: not_empty(&answer.body),
             ..self.base.clone()
         };
-        let provenance = self
-            .shared
-            .options
+        // Only the slice's code is known: an answer from a service outside
+        // it cannot say which code gave it.
+        let options = &self.shared.options;
+        let live = by_service && self.shared.in_slice(&self.to);
+        let provenance = options
             .code
             .as_ref()
+            .filter(|_| live)
             .map(|code| TapeProvenance {
                 service: self.to.clone(),
                 code: code.clone(),
                 status: TapeStatus::Provisional,
                 accepted_by: None,
             });
+        let unknown = live && options.code.is_none();
+        let name = format!("{} {}", self.base.method, self.base.url);
         let id = self.id;
         self.end(step, |state| {
             if let Some((request, entry)) = state.slots.get_mut(&id) {
@@ -718,6 +783,11 @@ impl<'a> Call<'a> {
                     request: request.clone(),
                     response: taped_response(answer),
                 });
+                if unknown {
+                    state.report.tool_errors.push(format!(
+                        "{name}: taped without the hash of the code that answered it"
+                    ));
+                }
             }
         });
     }
@@ -757,14 +827,20 @@ impl<'a> Call<'a> {
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        if !self.ended {
-            let step = Step {
-                phase: NetworkPhase::Error,
-                error: Some("the caller gave up waiting for the answer".into()),
-                ..self.base.clone()
-            };
-            self.end(step, |_| {});
+        if self.ended {
+            return;
         }
+        if !self.asked {
+            self.shared.lock().open.remove(&self.id);
+            self.shared.notify();
+            return;
+        }
+        let step = Step {
+            phase: NetworkPhase::Error,
+            error: Some("the caller gave up waiting for the answer".into()),
+            ..self.base.clone()
+        };
+        self.end(step, |_| {});
     }
 }
 
@@ -795,13 +871,8 @@ fn respond(method: &str, answer: Answer) -> Response<Full<Bytes>> {
     *response.status_mut() = status;
     let headers = response.headers_mut();
     for (name, value) in &answer.headers {
-        let keep = !HOP_HEADERS.contains(&name.as_str()) || (bodiless && name == "content-length");
-        if let (true, Ok(name), Ok(value)) = (
-            keep,
-            HeaderName::from_bytes(name.as_bytes()),
-            HttpValue::from_str(value),
-        ) {
-            headers.append(name, value);
+        if !HOP_HEADERS.contains(&name.as_str()) || (bodiless && name == "content-length") {
+            headers.append(name.clone(), value.clone());
         }
     }
     response
@@ -810,16 +881,12 @@ fn respond(method: &str, answer: Answer) -> Response<Full<Bytes>> {
 /// A fixture's response.
 fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
     let r = &fixture.response;
-    let mut headers: Vec<(String, String)> = r
-        .headers
-        .iter()
-        .flatten()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-        .collect();
+    let pairs = r.headers.iter().flatten();
+    let mut headers = header_map(pairs.map(|(k, v)| (k.as_str(), v.as_str())))?;
     let body = if let Some(json) = &r.json {
-        if !headers.iter().any(|(k, _)| k == "content-type") {
-            headers.push(("content-type".into(), "application/json".into()));
-        }
+        headers
+            .entry("content-type")
+            .or_insert(HttpValue::from_static("application/json"));
         Bytes::from(json.to_string())
     } else if let Some(file) = &r.file {
         let path = root.join(file);
@@ -836,47 +903,55 @@ fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
     })
 }
 
-/// A tape entry's response.
-fn taped_answer(entry: &TapeEntry) -> Answer {
+/// A tape entry's response. One that cannot be read is the tape's fault,
+/// so Plumb's.
+fn taped_answer(entry: &TapeEntry) -> Result<Answer, String> {
     let r = &entry.response;
-    let headers = r
-        .headers
-        .iter()
-        .flatten()
-        .flat_map(|(name, value)| match value {
-            HeaderValue::One(v) => vec![(name.clone(), v.clone())],
-            HeaderValue::Many(vs) => vs.iter().map(|v| (name.clone(), v.clone())).collect(),
-        })
-        .collect();
+    let pairs = r.headers.iter().flatten().flat_map(|(name, value)| {
+        let values = match value {
+            HeaderValue::One(v) => std::slice::from_ref(v),
+            HeaderValue::Many(vs) => vs,
+        };
+        values.iter().map(move |v| (name.as_str(), v.as_str()))
+    });
+    let headers = header_map(pairs)?;
     let body = r.body.clone().unwrap_or_default();
     let body = match r.encoding {
         Some(BodyEncoding::Base64) => base64::engine::general_purpose::STANDARD
             .decode(&body)
-            .unwrap_or_default()
+            .map_err(|e| format!("the tape's body is not base64: {e}"))?
             .into(),
         _ => Bytes::from(body),
     };
-    Answer {
+    Ok(Answer {
         status: r.status,
         headers,
         body,
+    })
+}
+
+fn header_map<'h>(pairs: impl Iterator<Item = (&'h str, &'h str)>) -> Result<HeaderMap, String> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in pairs {
+        match (
+            HeaderName::from_bytes(name.as_bytes()),
+            HttpValue::from_str(value),
+        ) {
+            (Ok(name), Ok(value)) => headers.append(name, value),
+            _ => return Err(format!("{name:?}: {value:?} is not a header")),
+        };
     }
+    Ok(headers)
 }
 
 /// A request as a tape keeps it: of its headers, only what shapes the
 /// answer.
-fn taped_request(asked: &Asked) -> TapeRequest {
-    let headers = tape_headers(
-        asked
-            .headers
-            .iter()
-            .filter(|(k, _)| *k == "content-type" || *k == "accept")
-            .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?))),
-    );
+fn taped_request(asked: &Asked, url: &str) -> TapeRequest {
+    let headers = tape_headers(&asked.headers, |k| k == "content-type" || k == "accept");
     let (body, encoding) = tape_body(&asked.body);
     TapeRequest {
         method: asked.method.clone(),
-        url: asked.url.clone(),
+        url: url.to_owned(),
         headers,
         body,
         encoding,
@@ -884,13 +959,7 @@ fn taped_request(asked: &Asked) -> TapeRequest {
 }
 
 fn taped_response(answer: &Answer) -> TapeResponse {
-    let headers = tape_headers(
-        answer
-            .headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .filter(|(k, _)| !HOP_HEADERS.contains(k)),
-    );
+    let headers = tape_headers(&answer.headers, |k| !HOP_HEADERS.contains(&k));
     let (body, encoding) = tape_body(&answer.body);
     TapeResponse {
         status: answer.status,
@@ -900,10 +969,13 @@ fn taped_response(answer: &Answer) -> TapeResponse {
     }
 }
 
-fn tape_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Option<TapeHeaders> {
+fn tape_headers(headers: &HeaderMap, keep: impl Fn(&str) -> bool) -> Option<TapeHeaders> {
     let mut out = TapeHeaders::new();
-    for (name, value) in headers {
-        let value = value.to_owned();
+    for (name, value) in headers.iter().filter(|(k, _)| keep(k.as_str())) {
+        let name = name.as_str();
+        // A tape is JSON text, so a value in another encoding is read as
+        // UTF-8 as far as it goes.
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         let all = match out.remove(name) {
             None => HeaderValue::One(value),
             Some(HeaderValue::One(first)) => HeaderValue::Many(vec![first, value]),
