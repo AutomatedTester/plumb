@@ -398,6 +398,17 @@ impl Browsers {
                 "this daemon records tapes from the real network",
             ));
         }
+        let open = world
+            .as_ref()
+            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
+        if open && !granted(Capability::PassThrough) {
+            return Err(capability_denied(
+                &[Capability::PassThrough],
+                &session.capabilities,
+                "the session's world is open (network = \"open\"), so every request goes to the \
+                 real network",
+            ));
+        }
         // Without pass_through, the world's pass-through hosts are closed:
         // their requests are refused by name, like any undeclared request.
         let mut closed = Vec::new();
@@ -414,9 +425,7 @@ impl Browsers {
                     .into(),
             )
         })?;
-        let open_world = world
-            .as_ref()
-            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
+        let open_world = open;
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Browser::launch(options).await?);
