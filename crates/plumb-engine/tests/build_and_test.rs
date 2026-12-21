@@ -223,3 +223,86 @@ async fn runs_on_one_engine_take_turns_on_the_driver() {
         1
     );
 }
+
+/// An adapter whose test run says it has started, then waits to be let go.
+struct Held {
+    started: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl BuildAdapter for Held {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn targets(&self) -> ToolResult<Vec<Target>> {
+        Fake::default().targets()
+    }
+    fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        Fake::default().build(targets)
+    }
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let _ = self.started.send(());
+        let _ = self.release.lock().unwrap().recv();
+        Fake::default().test(targets)
+    }
+}
+
+#[tokio::test]
+async fn a_session_starts_while_a_test_run_is_running() {
+    // The e2e suite opens sessions on the daemon whose test.run runs it, so
+    // working out a session's snapshot must not wait for the run.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("snap")).unwrap();
+    std::fs::write(dir.path().join("snap/s.ts"), "export default 1;\n").unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        "[world]\nsnapshot = \"s\"\n\n[world.snapshots.s]\nsetup = \"snap/s.ts\"\n",
+    )
+    .unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let held = Held {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    };
+    let driver = plumb_build::driver::Driver::new(dir.path()).with_adapter(held);
+    let e = Arc::new(Wired::new(driver, dir.path().join("timelines")).unwrap());
+    let running = e.clone();
+    let run = tokio::spawn(async move {
+        running
+            .test(
+                "r-held",
+                TestRunParams {
+                    selection: Selection::All,
+                    filter: None,
+                },
+            )
+            .await
+    });
+    tokio::task::spawn_blocking(move || {
+        started
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the test run never started")
+    })
+    .await
+    .unwrap();
+    let session = plumb_daemon::engine::Session {
+        id: "s-1".into(),
+        run: "r-1".into(),
+        test: Some("fake:lib-tests".into()),
+    };
+    // No browser is configured, so the session fails, but only after its
+    // snapshot's key is known; it must not wait for the run to finish.
+    let started_session = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        e.session_started(&session),
+    )
+    .await;
+    // Dropping the sender lets every waiting test call go on.
+    drop(release);
+    run.await.unwrap().unwrap();
+    let err = started_session
+        .expect("session.new waited for the test run")
+        .unwrap_err();
+    assert!(err.message.contains("no browser"), "{err:?}");
+}
