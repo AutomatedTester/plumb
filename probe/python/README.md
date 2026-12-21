@@ -53,7 +53,17 @@ done()
 Not yet: aiohttp and ASGI servers and clients, and database query and job
 records (`query` and `job` in `ServiceBody`).
 
+The tests are plain `unittest`, run from this directory with Python:
+
 ```sh
-npm test -w probe/python        # unit tests (python3 -m unittest)
-npm test -w probe/conformance   # the shared contract suite
+python3 -m unittest discover -s test -t .
+```
+
+`package.json` only names that same command as the `test` script, because
+`plumb ci` finds what to build and test through the npm workspaces. The
+conformance suite, which checks this probe and the Node.js one against the
+same fake daemon, is TypeScript:
+
+```sh
+npm test -w probe/conformance
 ```
