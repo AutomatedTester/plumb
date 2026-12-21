@@ -74,10 +74,14 @@ impl Engine for App {
         _: &Session,
         _: ClockAdvanceParams,
     ) -> EngineResult<ClockAdvanceResult> {
-        serde_json::from_value(
-            json!({"version": 3, "clock": {"mode": "virtual", "t": 1, "wall_ms": 1}}),
-        )
-        .map_err(|e| Error::new(ErrorKind::ToolError, e.to_string()))
+        Ok(ClockAdvanceResult {
+            from: 0,
+            to: 600_000_000_000,
+            fired: 1,
+            wall_ms: 600_000.0,
+            pending: 0,
+            next_due: None,
+        })
     }
 
     async fn clock_now(&self, _: &Session) -> EngineResult<ClockState> {

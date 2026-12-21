@@ -15,6 +15,7 @@ pub mod bound;
 mod daemon;
 pub mod engine;
 pub mod mock;
+pub mod promote;
 
 pub use daemon::Daemon;
 

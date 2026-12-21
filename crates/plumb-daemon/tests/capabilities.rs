@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use plumb_daemon::{
-    engine::{Engine, EngineResult, Session},
+    engine::{Engine, EngineResult, PromoteTarget, Session},
     Daemon, Dispatch,
 };
 use plumb_protocol::{
     protocol::{
         Capability, Error, ErrorKind, Method, SessionForkParams, SessionForkResult,
-        SessionPromoteParams, SessionPromoteResult,
+        SessionPromoteParams,
     },
     validate::{errors, Schema},
 };
@@ -36,20 +36,21 @@ impl Engine for Recorder {
         Ok(None)
     }
 
-    async fn session_promote(
+    async fn promote_to(
         &self,
-        session: &Session,
-        params: SessionPromoteParams,
-    ) -> EngineResult<SessionPromoteResult> {
+        _: &Session,
+        params: &SessionPromoteParams,
+    ) -> EngineResult<PromoteTarget> {
         *self.promoted.lock().unwrap() += 1;
-        Ok(SessionPromoteResult {
+        Ok(PromoteTarget {
             path: "e2e/suite/promoted.e2e.ts".into(),
-            test: params.name,
-            run: session.run.clone(),
-            code: "// promoted\n".into(),
-            tape: None,
-            snapshot: None,
+            test: params.name.clone(),
+            client: "@plumb/client".into(),
         })
+    }
+
+    async fn write_test(&self, _: &PromoteTarget, _: &str) -> EngineResult<()> {
+        Ok(())
     }
 
     async fn session_fork(&self, params: SessionForkParams) -> EngineResult<SessionForkResult> {

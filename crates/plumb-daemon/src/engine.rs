@@ -14,8 +14,8 @@ use plumb_protocol::{
         Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
         ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
         HandleReadParams, HandleReadResult, Node, RunItem, SessionForkParams, SessionForkResult,
-        SessionPromoteParams, SessionPromoteResult, SessionSnapshot, SnapshotInfo,
-        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -39,6 +39,18 @@ pub struct Session {
     /// refuses a world that needs one it lacks with
     /// [`crate::capability_denied`].
     pub capabilities: Vec<Capability>,
+}
+
+/// Where a promoted test goes, as [`Engine::promote_to`] decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromoteTarget {
+    /// The file, relative to plumb.toml.
+    pub path: String,
+    /// The test's name as `RunItem::name` will give it.
+    pub test: String,
+    /// The module the test imports client/ts from, such as
+    /// `@plumb/client`.
+    pub client: String,
 }
 
 fn ni<T>(what: &'static str) -> EngineResult<T> {
@@ -157,12 +169,20 @@ pub trait Engine: Send + Sync + 'static {
         ni("session.fork")
     }
 
-    /// A session's actions and assertions written as a test.
-    async fn session_promote(
+    /// Where `session.promote` writes a session's test: its path relative
+    /// to plumb.toml (`params.path` when given, else one beside the
+    /// package's other suites), its name as `RunItem::name` will give it,
+    /// and how the test imports client/ts. The daemon writes the code.
+    async fn promote_to(
         &self,
         _: &Session,
-        _: SessionPromoteParams,
-    ) -> EngineResult<SessionPromoteResult> {
+        _: &SessionPromoteParams,
+    ) -> EngineResult<PromoteTarget> {
+        ni("session.promote")
+    }
+
+    /// Writes a promoted test's code at its target.
+    async fn write_test(&self, _: &PromoteTarget, _code: &str) -> EngineResult<()> {
         ni("session.promote")
     }
 
