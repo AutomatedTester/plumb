@@ -16,6 +16,8 @@ import type {
   SessionClient,
   SessionForkParams,
   SessionPromoteResult,
+  SessionSnapshot,
+  SnapshotInfo,
   Stream,
 } from "./protocol.ts";
 
@@ -194,6 +196,9 @@ export class Session {
   readonly capabilities: Capability[] | undefined;
   /** The run and step a forked session started from. */
   readonly from: { run: string; seq: number } | undefined;
+  /** The snapshot the session's test starts from, when its world names
+   * one. Not restored means this session only builds it: see saveSnapshot. */
+  readonly snapshot: SessionSnapshot | undefined;
   readonly app: Scope;
   readonly history: History;
 
@@ -205,6 +210,7 @@ export class Session {
     client: SessionClient,
     capabilities: Capability[] | undefined,
     from: { run: string; seq: number } | undefined,
+    snapshot: SessionSnapshot | undefined,
   ) {
     this.caller = caller;
     this.id = id;
@@ -213,13 +219,14 @@ export class Session {
     this.client = client;
     this.capabilities = capabilities;
     this.from = from;
+    this.snapshot = snapshot;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, platform, client, capabilities } = await caller.call("session.new", options);
-    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser", capabilities, undefined);
+    const { session, run, platform, client, capabilities, snapshot } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser", capabilities, undefined, snapshot);
   }
 
   /** A new session that replays a finished run up to one of its events,
@@ -228,7 +235,7 @@ export class Session {
    * only the browser runs it recorded, so the session is web, in a browser. */
   static async fork(caller: Caller, params: SessionForkParams): Promise<Session> {
     const { session, run, from, capabilities } = await caller.call("session.fork", params);
-    return new Session(caller, session, run, { name: "web" }, "browser", capabilities, from);
+    return new Session(caller, session, run, { name: "web" }, "browser", capabilities, from, undefined);
   }
 
   /** Writes the session's steps as a test, before the session ends.
@@ -237,6 +244,16 @@ export class Session {
     const params: Methods["session.promote"]["params"] = { session: this.id, name, language: "typescript" };
     if (options.path !== undefined) params.path = options.path;
     return this.caller.call("session.promote", params);
+  }
+
+  /** Saves the browser's state as the snapshot this session's test starts
+   * from, under the key session.new gave. */
+  saveSnapshot(): Promise<SnapshotInfo> {
+    if (this.snapshot === undefined) {
+      return Promise.reject(new Error("this session's test names no snapshot to save"));
+    }
+    const { name, setup, inputs } = this.snapshot;
+    return this.caller.call("snapshot.save", { session: this.id, name, setup, inputs });
   }
 
   open(url: string): Promise<Methods["app.open"]["result"]> {

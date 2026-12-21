@@ -115,6 +115,12 @@ impl Daemon {
         }
     }
 
+    /// Stops the engine: call it before the process exits, so that what
+    /// the engine keeps warm is closed cleanly.
+    pub async fn shutdown(&self) {
+        self.engine.shutdown().await;
+    }
+
     /// Grants no session more than `ceiling`, whatever it asks for.
     pub fn with_ceiling(mut self, ceiling: Vec<Capability>) -> Self {
         self.ceiling = ceiling;
@@ -787,5 +793,22 @@ mod tests {
         // The schema already accepted them, so the types and schema disagree.
         let e = decode::<SessionRef>(json!({})).unwrap_err();
         assert_eq!(e.data.kind, ErrorKind::ToolError);
+    }
+
+    #[tokio::test]
+    async fn shutting_the_daemon_down_shuts_its_engine_down() {
+        #[derive(Default)]
+        struct Closes(Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl Engine for Closes {
+            async fn shutdown(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let engine = Closes::default();
+        let closed = engine.0.clone();
+        let daemon = Daemon::new(engine);
+        daemon.shutdown().await;
+        assert!(closed.load(Ordering::SeqCst));
     }
 }
