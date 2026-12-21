@@ -25,6 +25,7 @@ tokio = { workspace = true, features = ["fs", "io-util"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+plumb-mcp.workspace = true
 
 [lints]
 workspace = true
