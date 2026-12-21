@@ -14,6 +14,8 @@ plumb-build.workspace = true
 plumb-protocol.workspace = true
 plumb-browser.workspace = true
 plumb-world.workspace = true
+plumb-mcp.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
@@ -21,7 +23,6 @@ futures-util.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -5,6 +5,7 @@
 //! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
 
 mod client;
+mod mcp;
 mod tapes;
 mod watch;
 
@@ -16,8 +17,8 @@ use plumb_daemon::Daemon;
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
-        DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome, RunResult,
-        TimelineQueryResult,
+        Capability, DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome,
+        RunResult, TimelineQueryResult,
     },
     timeline::Stream,
 };
@@ -54,6 +55,12 @@ enum Command {
         /// test's tape when its session ends (spec/world.md, "Tapes").
         #[arg(long)]
         record_tapes: bool,
+        /// The most any session may be granted, comma-separated
+        /// (pass_through, record, real_clock, promote, fork), or `none`.
+        /// Default: all. `session.new` and `session.fork` grant no more
+        /// than this (spec/agents.md, "Capabilities").
+        #[arg(long, value_name = "LIST", value_parser = parse_ceiling)]
+        capabilities: Option<Ceiling>,
     },
     /// Serve the live view of this repo's runs, including runs still going.
     View {
@@ -133,6 +140,12 @@ enum Command {
         /// Byte budget for the reply.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
+    /// Serve MCP on stdin and stdout: one tool per protocol method, each
+    /// call forwarded to the daemon (spec/agents.md). For agents.
+    Mcp {
         #[command(flatten)]
         daemon: DaemonArg,
     },
@@ -255,6 +268,29 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
         .unwrap_or(here)
 }
 
+/// `plumb up --capabilities`: the most any session may be granted.
+#[derive(Clone, Debug)]
+struct Ceiling(Vec<Capability>);
+
+/// Capabilities by their protocol names, comma-separated, such as
+/// `pass_through,record`; `none` or nothing grants none.
+fn parse_ceiling(list: &str) -> Result<Ceiling, String> {
+    if list.trim().is_empty() || list.trim() == "none" {
+        return Ok(Ceiling(Vec::new()));
+    }
+    list.split(',')
+        .map(|name| {
+            let name = name.trim();
+            serde_json::from_value(serde_json::Value::from(name)).map_err(|_| {
+                format!(
+                    "{name:?} is not a capability: pass_through, record, real_clock, promote, fork or none"
+                )
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Ceiling)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let code = match Cli::parse().command {
@@ -262,6 +298,7 @@ async fn main() -> ExitCode {
             listen,
             view,
             record_tapes,
+            capabilities,
         } => match engine() {
             Ok(engine) => {
                 let engine = if record_tapes {
@@ -280,7 +317,12 @@ async fn main() -> ExitCode {
                         Err(code) => return ExitCode::from(code),
                     }
                 }
-                serve(listen, "plumb daemon", Arc::new(Daemon::new(engine))).await
+                let daemon = Daemon::new(engine);
+                let daemon = match capabilities {
+                    Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
+                    None => daemon,
+                };
+                serve(listen, "plumb daemon", Arc::new(daemon)).await
             }
             Err(e) => {
                 eprintln!("plumb: {e}");
@@ -300,6 +342,19 @@ async fn main() -> ExitCode {
         Command::Tapes {
             action: TapesCommand::Check { paths },
         } => tapes::check(&here_root(), paths).await,
+        Command::Mcp { daemon } => {
+            let url = match daemon.daemon {
+                Some(url) => url,
+                None => match in_process().await {
+                    Ok(url) => url,
+                    Err(e) => {
+                        eprintln!("plumb: cannot start a daemon: {e}");
+                        return ExitCode::from(TOOL_ERROR);
+                    }
+                },
+            };
+            mcp::serve(url).await
+        }
         Command::MockServer { listen } => {
             serve(
                 listen,
