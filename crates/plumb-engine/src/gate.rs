@@ -255,7 +255,9 @@ pub(crate) trait Holds: Send + Sync {
 
 #[async_trait::async_trait]
 impl Holds for SessionGate {
-    async fn hold_responses(&self, _hold: bool) {}
+    async fn hold_responses(&self, hold: bool) {
+        self.interceptor.hold_responses(hold).await;
+    }
 }
 
 /// A session's browser whose input is dispatched with the gate's
@@ -289,7 +291,13 @@ impl plumb_browser::BrowserSession for HeldInput<'_> {
         self.browser.next_probe_message().await
     }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
-        self.browser.perform_input(actions).await
+        let Some(gate) = self.gate else {
+            return self.browser.perform_input(actions).await;
+        };
+        gate.hold_responses(true).await;
+        let result = self.browser.perform_input(actions).await;
+        gate.hold_responses(false).await;
+        result
     }
     async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
         self.browser.capture_frame().await
