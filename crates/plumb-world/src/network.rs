@@ -1660,6 +1660,19 @@ impl Task {
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_status_gets_a_reason_phrase() {
+        // Chrome refuses network.provideResponse with an empty reason
+        // phrase ("Invalid http status code"), so a tape's 402 never
+        // reached the page.
+        assert_eq!(reason(402), "Payment Required");
+        assert_eq!(reason(410), "Gone");
+        assert_eq!(reason(504), "Gateway Timeout");
+        for status in 100..=599 {
+            assert!(!reason(status).is_empty(), "{status} has no reason phrase");
+        }
+    }
+
     fn favicon_event(url: &str, initiator_type: Value) -> Value {
         json!({
             "navigation": null,
