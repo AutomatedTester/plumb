@@ -229,6 +229,7 @@ mod tests {
             name: "n".into(),
             blob: blob.0.clone(),
             bytes: 2,
+            databases: None,
         };
         put(&store, Mode::Record, &info).unwrap();
         assert!(get(&store, Mode::Record, &id()).is_ok());
