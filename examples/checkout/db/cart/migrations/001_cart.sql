@@ -57,7 +57,7 @@ CREATE INDEX jobs_queued ON jobs (id) WHERE status = 'queued';
 
 CREATE TABLE emails (
   id bigserial PRIMARY KEY,
-  order_id bigint NOT NULL REFERENCES orders,
+  order_id bigint NOT NULL UNIQUE REFERENCES orders,
   recipient text NOT NULL,
   subject text NOT NULL,
   body text NOT NULL,

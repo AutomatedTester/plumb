@@ -34,11 +34,16 @@ Plumb's world. `MAIL_URL`, when set, is a mail provider it POSTs each
 receipt to (`{to, subject, text}`); either way the receipt is recorded in
 the `emails` table. It prints `cart listening on <url>`.
 
-Paying places the order and enqueues its receipt in one transaction. The
+Paying places the order and enqueues its receipt in one transaction, and
+every change to a cart takes the cart's row lock, so a change lands
+before the order or is refused with 409 `cart_closed`. The
 queue (`cart/src/queue.ts`) is a Postgres table: a job is claimed with
-`FOR UPDATE SKIP LOCKED`, runs once, and a failed job waits for the
-service's periodic work, `order-email-retry`, every 10 minutes
-(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. Times come from the service's
+`FOR UPDATE SKIP LOCKED` and runs at least once (a receipt already
+recorded is not sent again), and a failed job waits for the service's
+periodic work, `order-email-retry`, every 10 minutes
+(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. For now that is a plain
+`setInterval`; once the Node.js service probe exists, the service declares
+it to the probe by that name, so settling does not wait for it. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa
@@ -51,6 +56,7 @@ dir = "examples/checkout/cart"
 runtime = "node"
 port = 4001
 database = "cart"
+ready = "/healthz"
 periodic = [{ name = "order-email-retry", every_ms = 600000 }]
 
 [databases.cart]

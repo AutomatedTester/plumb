@@ -1,8 +1,11 @@
 // A job queue in Postgres. A job is enqueued inside the transaction that
 // makes it due, so it exists exactly when that transaction commits, and is
-// claimed with FOR UPDATE SKIP LOCKED, so it runs once even with several
-// workers. A failed job waits for retryFailed, which the service runs on a
-// schedule (its declared periodic work), up to MAX_ATTEMPTS attempts.
+// claimed with FOR UPDATE SKIP LOCKED, so one worker runs it at a time. It
+// runs at least once: a crash after its work but before it is marked done
+// runs it again when the service restarts, so handlers are idempotent. The
+// service has one worker, and start() assumes so: it queues again every
+// job left running. A failed job waits for retryFailed, which the service
+// runs on a schedule (its periodic work), up to MAX_ATTEMPTS attempts.
 import type pg from "pg";
 
 export type Handler = (payload: unknown) => Promise<void>;

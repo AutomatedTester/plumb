@@ -20,6 +20,9 @@ import { pounds } from "./money.ts";
 import { Pricing, PricingUnavailable, type Line, type Quote, type Refusal } from "./pricing.ts";
 import type { Queue, Queryable } from "./queue.ts";
 
+/** The largest request body the service reads, in characters. */
+const MAX_BODY = 64 * 1024;
+
 /** The demo has one customer. */
 const CUSTOMER = 1;
 
@@ -44,7 +47,10 @@ const refuse = (refusal: Refusal) => new Reply(refusal.status, refusal.body);
 
 async function readJson(req: IncomingMessage): Promise<unknown> {
   let text = "";
-  for await (const chunk of req) text += chunk;
+  for await (const chunk of req) {
+    text += chunk;
+    if (text.length > MAX_BODY) throw json(413, { error: "too_large" });
+  }
   if (text === "") return undefined;
   try {
     return JSON.parse(text);
@@ -59,23 +65,43 @@ interface CartRow {
   order_number: string | null;
 }
 
-async function loadCart(db: Queryable, id: string, lock = false): Promise<CartRow> {
+async function loadCart(db: Queryable, id: string): Promise<CartRow> {
   if (!/^\d{1,18}$/.test(id)) throw json(404, { error: "unknown_cart" });
   const { rows } = await db.query(
-    `SELECT c.id, c.code, o.id AS order_number FROM carts c LEFT JOIN orders o ON o.cart_id = c.id
-     WHERE c.id = $1 ${lock ? "FOR UPDATE OF c" : ""}`,
+    "SELECT c.id, c.code, o.id AS order_number FROM carts c LEFT JOIN orders o ON o.cart_id = c.id WHERE c.id = $1",
     [id],
   );
   if (!rows[0]) throw json(404, { error: "unknown_cart" });
   return rows[0];
 }
 
-function openCart(cart: CartRow): void {
-  if (cart.order_number !== null) throw json(409, { error: "cart_closed", order: Number(cart.order_number) });
+/** Runs `change` in a transaction holding the cart's row lock, once the
+ * cart is known to have no order. Every change to a cart and every payment
+ * goes through here, so a change lands before the order or is refused. */
+async function withOpenCart<T>(deps: Deps, id: string, change: (db: pg.PoolClient, cart: CartRow) => Promise<T>): Promise<T> {
+  if (!/^\d{1,18}$/.test(id)) throw json(404, { error: "unknown_cart" });
+  const client = await deps.pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query("SELECT id, code FROM carts WHERE id = $1 FOR UPDATE", [id]);
+    if (!rows[0]) throw json(404, { error: "unknown_cart" });
+    // A statement of its own, after the lock, so it sees an order that a
+    // payment holding the lock before us committed.
+    const placed = await client.query("SELECT id FROM orders WHERE cart_id = $1", [id]);
+    if (placed.rows[0]) throw json(409, { error: "cart_closed", order: Number(placed.rows[0].id) });
+    const result = await change(client, { ...rows[0], order_number: null });
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function lines(db: Queryable, cartId: string): Promise<Line[]> {
-  const { rows } = await db.query("SELECT sku, quantity FROM cart_items WHERE cart_id = $1 ORDER BY position", [cartId]);
+  const { rows } = await db.query("SELECT sku, quantity FROM cart_items WHERE cart_id = $1 ORDER BY position, sku", [cartId]);
   return rows;
 }
 
@@ -109,21 +135,23 @@ async function setQuantity(deps: Deps, id: string, sku: string, body: unknown): 
   if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 0 || quantity > 99) {
     return json(422, { error: "bad_quantity", detail: "quantity is a whole number from 0 to 99" });
   }
-  const cart = await loadCart(deps.pool, id);
-  openCart(cart);
   if (quantity > 0) {
     // Pricing knows the catalogue: a sku it cannot price is not added.
     const check = await deps.pricing.quote([{ sku, quantity }], null);
     if ("refused" in check) return refuse(check.refused);
-    await deps.pool.query(
+  }
+  await withOpenCart(deps, id, async (db, cart) => {
+    if (quantity === 0) {
+      await db.query("DELETE FROM cart_items WHERE cart_id = $1 AND sku = $2", [cart.id, sku]);
+      return;
+    }
+    await db.query(
       `INSERT INTO cart_items (cart_id, sku, quantity, position)
        VALUES ($1, $2, $3, (SELECT coalesce(max(position), 0) + 1 FROM cart_items WHERE cart_id = $1))
        ON CONFLICT (cart_id, sku) DO UPDATE SET quantity = excluded.quantity`,
       [cart.id, sku, quantity],
     );
-  } else {
-    await deps.pool.query("DELETE FROM cart_items WHERE cart_id = $1 AND sku = $2", [cart.id, sku]);
-  }
+  });
   return cartView(deps, id);
 }
 
@@ -131,18 +159,16 @@ async function setCode(deps: Deps, id: string, body: unknown): Promise<Reply> {
   const code = (body as { code?: unknown } | undefined)?.code;
   if (typeof code !== "string" || code.trim() === "") return json(422, { error: "bad_code" });
   const normal = code.trim().toUpperCase();
-  const cart = await loadCart(deps.pool, id);
-  openCart(cart);
-  const check = await deps.pricing.quote(await lines(deps.pool, cart.id), normal);
-  if ("refused" in check) return refuse(check.refused);
-  await deps.pool.query("UPDATE carts SET code = $2 WHERE id = $1", [cart.id, normal]);
+  await withOpenCart(deps, id, async (db, cart) => {
+    const check = await deps.pricing.quote(await lines(db, cart.id), normal);
+    if ("refused" in check) throw refuse(check.refused);
+    await db.query("UPDATE carts SET code = $2 WHERE id = $1", [cart.id, normal]);
+  });
   return cartView(deps, id);
 }
 
 async function removeCode(deps: Deps, id: string): Promise<Reply> {
-  const cart = await loadCart(deps.pool, id);
-  openCart(cart);
-  await deps.pool.query("UPDATE carts SET code = NULL WHERE id = $1", [cart.id]);
+  await withOpenCart(deps, id, (db, cart) => db.query("UPDATE carts SET code = NULL WHERE id = $1", [cart.id]));
   return cartView(deps, id);
 }
 
@@ -159,40 +185,29 @@ async function cards(deps: Deps): Promise<Reply> {
 
 async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
   const cardId = (body as { card?: unknown } | undefined)?.card;
-  const cart = await loadCart(deps.pool, id);
-  openCart(cart);
-  const items = await lines(deps.pool, cart.id);
-  if (items.length === 0) return json(409, { error: "cart_empty" });
-  const { rows: found } = Number.isInteger(cardId)
-    ? await deps.pool.query("SELECT id, brand, last4, expiry_month, expiry_year FROM cards WHERE id = $1 AND customer_id = $2", [cardId, CUSTOMER])
-    : { rows: [] };
-  const card = found[0];
-  if (!card) return json(422, { error: "unknown_card" });
-  if (expired(card, deps.now())) {
-    return json(402, { error: "card_expired", card: { brand: card.brand, last4: card.last4, expiry: expiry(card) } });
-  }
-  const { quote } = await price(deps, items, cart.code);
-
-  const client = await deps.pool.connect();
-  let number: number;
-  try {
-    await client.query("BEGIN");
-    // Locked, so two payments for one cart place one order.
-    openCart(await loadCart(client, cart.id, true));
-    const { rows } = await client.query(
+  const number = await withOpenCart(deps, id, async (db, cart) => {
+    // The items are read under the lock, so the order holds exactly the
+    // lines the cart had when it was paid for.
+    const items = await lines(db, cart.id);
+    if (items.length === 0) throw json(409, { error: "cart_empty" });
+    const { rows: found } = Number.isInteger(cardId)
+      ? await db.query("SELECT id, brand, last4, expiry_month, expiry_year FROM cards WHERE id = $1 AND customer_id = $2", [cardId, CUSTOMER])
+      : { rows: [] };
+    const card = found[0];
+    if (!card) throw json(422, { error: "unknown_card" });
+    if (expired(card, deps.now())) {
+      throw json(402, { error: "card_expired", card: { brand: card.brand, last4: card.last4, expiry: expiry(card) } });
+    }
+    const { quote } = await price(deps, items, cart.code);
+    const { rows } = await db.query(
       "INSERT INTO orders (cart_id, card_id, quote, total_cents, placed_at) VALUES ($1, $2, $3, $4, $5) RETURNING id",
       [cart.id, card.id, JSON.stringify(quote), quote.total_cents, deps.now()],
     );
-    number = Number(rows[0].id);
-    await deps.queue.enqueue(client, "order-email", { order: number });
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-  void deps.queue.kick();
+    const placed = Number(rows[0].id);
+    await deps.queue.enqueue(db, "order-email", { order: placed });
+    return placed;
+  });
+  deps.queue.kick().catch((error: unknown) => console.error("the queue failed:", error));
   return json(201, { order: await orderView(deps, number) });
 }
 
@@ -232,6 +247,9 @@ export function orderEmail(deps: Pick<Deps, "pool" | "now">, mailUrl: string | u
     );
     const o = rows[0];
     if (!o) throw new Error(`order ${number} does not exist`);
+    // A job runs at least once: a receipt already recorded is not sent again.
+    const { rows: already } = await deps.pool.query("SELECT 1 FROM emails WHERE order_id = $1", [number]);
+    if (already[0]) return;
     const email = {
       to: o.email as string,
       subject: `Order ${number} confirmed`,
@@ -246,7 +264,7 @@ export function orderEmail(deps: Pick<Deps, "pool" | "now">, mailUrl: string | u
       await response.arrayBuffer();
       if (!response.ok) throw new Error(`the mail provider answered ${response.status}`);
     }
-    await deps.pool.query("INSERT INTO emails (order_id, recipient, subject, body, sent_at) VALUES ($1, $2, $3, $4, $5)", [
+    await deps.pool.query("INSERT INTO emails (order_id, recipient, subject, body, sent_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (order_id) DO NOTHING", [
       number,
       email.to,
       email.subject,
@@ -258,7 +276,12 @@ export function orderEmail(deps: Pick<Deps, "pool" | "now">, mailUrl: string | u
 
 async function route(deps: Deps, req: IncomingMessage): Promise<Reply> {
   const url = new URL(req.url ?? "/", "http://cart");
-  const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  let parts: string[];
+  try {
+    parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return json(404, { error: "not_found" });
+  }
   const method = req.method ?? "GET";
   const is = (m: string, ...shape: (string | null)[]) =>
     method === m && parts.length === shape.length && shape.every((s, i) => s === null || s === parts[i]);
