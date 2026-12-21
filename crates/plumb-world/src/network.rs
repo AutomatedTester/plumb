@@ -483,6 +483,7 @@ impl Interceptor {
                     encoding: body.as_ref().and(encoding),
                     body,
                 },
+                provenance: None,
             });
         }
     }
@@ -1099,6 +1100,7 @@ impl Task {
                 body: None,
                 encoding: None,
             },
+            provenance: None,
         };
         // A redirect's body is never shown, and on Firefox asking for it
         // waits for the final response, which is blocked behind us.

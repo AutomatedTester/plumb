@@ -226,6 +226,7 @@ mod tests {
                 body: None,
                 encoding: None,
             },
+            provenance: None,
         }
     }
 

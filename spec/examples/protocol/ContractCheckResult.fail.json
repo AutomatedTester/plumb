@@ -1,0 +1,16 @@
+{
+  "outcome": "fail",
+  "run": "r12",
+  "checked": 14,
+  "findings": [
+    {
+      "tape": "examples/checkout/tapes/suite/total.json",
+      "entry": 0,
+      "side": "response",
+      "line": "POST /quote: total was a string, now a number",
+      "recorded": "sha256:abababababababababababababababababababababababababababababababab",
+      "actual": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    }
+  ],
+  "bytes": 410
+}

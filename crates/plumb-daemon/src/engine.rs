@@ -11,9 +11,9 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, DivergeParams, DivergeResult, Error, Node, RunItem, SessionSnapshot,
-        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        ClockState, ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Error,
+        Node, RunItem, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams,
+        TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -124,6 +124,11 @@ pub trait Engine: Send + Sync + 'static {
         _: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
         ni("snapshot.restore")
+    }
+
+    /// Checks a service's contracts with the services around it.
+    async fn contract_check(&self, _: ContractCheckParams) -> EngineResult<ContractCheckResult> {
+        ni("contract.check")
     }
 }
 

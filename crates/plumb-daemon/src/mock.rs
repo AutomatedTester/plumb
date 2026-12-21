@@ -74,6 +74,9 @@ impl Dispatch for Mock {
                 "run": RUN, "baseline": "r0", "outcome": "same", "aligned": 1,
                 "same_inputs": true, "bytes": 0
             }),
+            Method::ContractCheck => json!({
+                "outcome": "pass", "run": RUN, "checked": 0, "findings": [], "bytes": 0
+            }),
             Method::ClockNow => json!({
                 "mode": "virtual", "t": 0, "wall_ms": 946_684_800_000_u64, "pending": 0
             }),

@@ -17,6 +17,7 @@ export const METHODS = [
   "snapshot.save",
   "snapshot.restore",
   "timeline.diverge",
+  "contract.check",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
@@ -260,6 +261,14 @@ export type ServiceProbeCommand =
   | { type: "clock.advance"; id: number; to_ms: number }
   | { type: "clock.now"; id: number };
 
+export type FaultKind = "latency" | "drop" | "reorder" | "partition";
+
+/** A declared fault, by its kind and its index in the test's faults list. */
+export interface FaultRef {
+  kind: FaultKind;
+  index: number;
+}
+
 /** What answered a request in a gated world. */
 export type AnsweredBy =
   | { kind: "fixture"; name: string }
@@ -284,6 +293,8 @@ export interface NetworkBody {
   /** Never on a refused request. */
   answered_by?: AnsweredBy;
   periodic?: boolean;
+  /** The declared faults the world applied, in list order. */
+  faults?: FaultRef[];
   request_body?: string;
   response_body?: string;
 }
@@ -304,6 +315,8 @@ export interface SnapshotRestoredBody {
   id: string;
   state: string;
   bytes: number;
+  /** The databases restored with it. */
+  databases?: DatabaseSnapshot[];
 }
 
 /** A run's record. test and commit let divergence find the accepted baseline. */
@@ -439,11 +452,49 @@ export async function snapshotId(key: SnapshotKey): Promise<string> {
   return `sha256:${hex}`;
 }
 
-/** A saved snapshot and the blob holding its SnapshotState. */
+/** A database to capture in a snapshot: its name in [databases] and its inputs (databaseInputs). */
+export interface DatabaseKey {
+  name: string;
+  inputs: string;
+}
+
+/** A database saved in a snapshot, and the template database a restore clones it from. */
+export interface DatabaseSnapshot extends DatabaseKey {
+  template: string;
+}
+
+/** A saved snapshot, the blob holding its SnapshotState, and the databases saved with it. */
 export interface SnapshotInfo {
   id: string;
   name: string;
   blob: string;
+  bytes: number;
+  databases?: DatabaseSnapshot[];
+}
+
+/** One exchange that broke its contract: recorded and actual are blob hashes of the bodies. */
+export interface ContractFinding {
+  tape: string;
+  entry: number;
+  side: "request" | "response";
+  line: string;
+  recorded?: string;
+  actual?: string;
+}
+
+export interface ContractCheckParams {
+  service: string;
+  direction: "receiver" | "sender";
+  /** Narrows the tapes checked, by path from the repository root. */
+  tapes?: string[];
+  max_bytes?: number;
+}
+
+export interface ContractCheckResult {
+  outcome: Outcome;
+  run: string;
+  checked: number;
+  findings: ContractFinding[];
   bytes: number;
 }
 
@@ -543,9 +594,14 @@ export interface Methods {
     result: ClockAdvanceResult;
   };
   "clock.now": { params: { session: string }; result: ClockState };
-  "snapshot.save": { params: SnapshotKey & { session: string }; result: SnapshotInfo };
+  /** databases, when given, is not empty. */
+  "snapshot.save": { params: SnapshotKey & { session: string; databases?: DatabaseKey[] }; result: SnapshotInfo };
   "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
   "timeline.diverge": { params: { run: string; baseline?: string; max_bytes?: number }; result: DivergeResult };
+  "contract.check": {
+    params: ContractCheckParams;
+    result: ContractCheckResult;
+  };
 }
 
 export interface Request<M extends Method = Method> {

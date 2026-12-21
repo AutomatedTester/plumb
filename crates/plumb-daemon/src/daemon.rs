@@ -230,6 +230,7 @@ impl Dispatch for Daemon {
                 let items = self.engine.test(&run, decode(params)?).await?;
                 to_value(run_result(run, items))
             }
+            Method::ContractCheck => to_value(self.engine.contract_check(decode(params)?).await?),
         }
     }
 }
