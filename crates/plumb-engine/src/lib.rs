@@ -289,7 +289,7 @@ impl Engine for Wired {
         let key = self.snapshot_key(session).await?;
         let saved = match &key {
             None => false,
-            Some(key) => match snapshots::get(&self.store, &key.id()) {
+            Some(key) => match snapshots::get(&self.store, self.browsers.tapes(), &key.id()) {
                 Ok(_) => true,
                 Err(e) if e.data.kind == ErrorKind::NotFound => false,
                 Err(e) => return Err(e),
