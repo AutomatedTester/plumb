@@ -163,7 +163,11 @@ async fn a_process_is_busy_until_it_first_reports_its_work() {
     let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
     assert!(!hub.idle("s1"));
     assert_eq!(hub.busy("s1").len(), 1);
-    send(&mut probe, json!({ "type": "work", "items": [], "next_due_ms": null })).await;
+    send(
+        &mut probe,
+        json!({ "type": "work", "items": [], "next_due_ms": null }),
+    )
+    .await;
     until(&hub, || hub.idle("s1")).await;
     assert!(hub.busy("s1").is_empty());
 }
@@ -172,7 +176,10 @@ async fn a_process_is_busy_until_it_first_reports_its_work() {
 async fn a_refused_advance_leaves_the_clock_where_it_was() {
     let (hub, _events, url) = hub().await;
     let (probe, _) = connect(&url, &hub, "cart", 1).await;
-    answer_advances(probe, |c| json!({ "type": "reply", "id": c["id"], "error": "no" }));
+    answer_advances(
+        probe,
+        |c| json!({ "type": "reply", "id": c["id"], "error": "no" }),
+    );
     assert!(hub.advance("s1", START + 5.0).await.is_err());
     let (_late, welcome) = connect(&url, &hub, "pricing", 2).await;
     assert_eq!(welcome["now_ms"], json!(START));
@@ -189,7 +196,11 @@ async fn probes_that_do_not_answer_share_one_deadline() {
     let started = std::time::Instant::now();
     let e = hub.advance("s1", START + 1.0).await.unwrap_err();
     assert!(format!("{e:?}").contains("did not move its clock"), "{e:?}");
-    assert!(started.elapsed() < std::time::Duration::from_millis(800), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(800),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -303,7 +314,7 @@ async fn advance_moves_every_process_s_clock_together() {
     assert_eq!(moved.len(), 3);
     assert!(moved
         .iter()
-        .all(|(_, c)| c.now_ms == START + 1000.0 && c.fired == 1));
+        .all(|(_, _, c)| c.now_ms == START + 1000.0 && c.fired == 1));
     let (_late, welcome) = connect(&url, &hub, "pricing", 4).await;
     assert_eq!(
         welcome["now_ms"],

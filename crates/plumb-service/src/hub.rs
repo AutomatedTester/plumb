@@ -10,12 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use plumb_protocol::protocol::{
-    LogLevel, ProbeClockState, ServiceProbeCommand, ServiceProbeMessage, ServiceWork,
+    LogLevel, ProbeClockState, ServiceProbeCommand, ServiceProbeMessage, ServiceWork, WorkKind,
 };
 use plumb_protocol::services::PeriodicWork;
 use plumb_protocol::timeline::{ClockMode, Origin, ServiceBody};
@@ -23,17 +24,20 @@ use plumb_protocol::tool::{ToolError, ToolResult};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::token::TokenKey;
 
 /// How long a probe has to say `hello` once connected.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a probe has to answer a command.
+/// How long the probes have to answer a command, together.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest message a probe may send.
+pub const MAX_MESSAGE: usize = 1 << 20;
 
 /// What a session tells its probes in `welcome`.
 #[derive(Debug, Clone)]
@@ -83,9 +87,17 @@ pub enum HubEvent {
     },
 }
 
+/// A probe's answer to a command: its result, or why it could not.
+type Reply = oneshot::Receiver<Result<Value, String>>;
+
 /// One connected process.
 struct Process {
-    work: Vec<ServiceWork>,
+    /// Tells this connection from a later one with the same service and
+    /// pid, in a session closed and opened again.
+    conn: u64,
+    /// `None` until the probe first reports its work: until then the
+    /// process counts as busy.
+    work: Option<Vec<ServiceWork>>,
     next_due_ms: Option<f64>,
     commands: mpsc::UnboundedSender<Message>,
     replies: BTreeMap<u64, oneshot::Sender<Result<Value, String>>>,
@@ -103,6 +115,17 @@ struct Session {
 struct State {
     sessions: BTreeMap<String, Session>,
     next_id: u64,
+    next_conn: u64,
+}
+
+/// Accepts probes while it is kept; dropping it stops the listener.
+#[derive(Debug)]
+pub struct Listener(AbortHandle);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// The hub. Cloning it shares it.
@@ -112,6 +135,7 @@ pub struct Hub {
     state: Arc<Mutex<State>>,
     events: mpsc::UnboundedSender<HubEvent>,
     changed: Arc<watch::Sender<u64>>,
+    reply_timeout_ms: Arc<AtomicU64>,
 }
 
 /// Why a probe was refused: the close reason it is sent.
@@ -132,9 +156,11 @@ impl Hub {
             state: Arc::new(Mutex::new(State {
                 sessions: BTreeMap::new(),
                 next_id: 0,
+                next_conn: 0,
             })),
             events,
             changed: Arc::new(changed),
+            reply_timeout_ms: Arc::new(AtomicU64::new(REPLY_TIMEOUT.as_millis() as u64)),
         };
         (hub, rx)
     }
@@ -142,6 +168,13 @@ impl Hub {
     /// The key the hub admits probes with, for [`crate::Environment::with_probe`].
     pub fn key(&self) -> &TokenKey {
         &self.key
+    }
+
+    /// How long the probes have to answer a command; [`REPLY_TIMEOUT`]
+    /// unless set.
+    pub fn set_reply_timeout(&self, limit: Duration) {
+        self.reply_timeout_ms
+            .store(limit.as_millis() as u64, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -203,21 +236,39 @@ impl Hub {
     }
 
     /// The pending work, leaving out periodic work, of every process in
-    /// `session`, by service. Empty when the session's services are idle.
+    /// `session`, by service. A process that has not yet reported its work
+    /// shows as one item, `other` `first work report`.
     pub fn busy(&self, session: &str) -> Vec<(String, ServiceWork)> {
         let state = self.lock();
         let Some(s) = state.sessions.get(session) else {
             return Vec::new();
         };
-        s.processes
-            .iter()
-            .flat_map(|((service, _), p)| {
-                p.work
-                    .iter()
-                    .filter(|w| w.periodic != Some(true))
-                    .map(move |w| (service.clone(), w.clone()))
-            })
-            .collect()
+        let mut busy = Vec::new();
+        for ((service, pid), p) in &s.processes {
+            match &p.work {
+                None => busy.push((
+                    service.clone(),
+                    ServiceWork {
+                        kind: WorkKind::Other,
+                        id: "first work report".into(),
+                        detail: Some(format!("process {pid} has not reported its work yet")),
+                        periodic: None,
+                        trace_id: None,
+                    },
+                )),
+                Some(work) => busy.extend(
+                    work.iter()
+                        .filter(|w| w.periodic != Some(true))
+                        .map(|w| (service.clone(), w.clone())),
+                ),
+            }
+        }
+        busy
+    }
+
+    /// Whether every process in `session` is idle.
+    pub fn idle(&self, session: &str) -> bool {
+        self.busy(session).is_empty()
     }
 
     /// When the earliest timer of any process in `session` falls due.
@@ -231,21 +282,21 @@ impl Hub {
     }
 
     /// Moves the clock of every process in `session` to `to_ms`, together,
-    /// and waits for each to answer. A refusal or a probe that does not
-    /// answer is a tool error.
+    /// and waits for each to answer, all within one deadline. A refusal or
+    /// a probe that does not answer in time is a tool error, and leaves the
+    /// session's clock (which later processes start from) where it was.
     pub async fn advance(
         &self,
         session: &str,
         to_ms: f64,
-    ) -> ToolResult<Vec<(String, ProbeClockState)>> {
-        let waiting = {
+    ) -> ToolResult<Vec<(String, u64, ProbeClockState)>> {
+        let (id, waiting) = {
             let mut state = self.lock();
             let id = state.next_id;
             state.next_id += 1;
             let s = state.sessions.get_mut(session).ok_or_else(|| {
                 ToolError::Internal(format!("no session {session} in the service hub"))
             })?;
-            s.clock.now_ms = to_ms;
             let command = serde_json::to_string(&ServiceProbeCommand::ClockAdvance { id, to_ms })
                 .expect("a command");
             let mut waiting = Vec::new();
@@ -255,12 +306,32 @@ impl Hub {
                 let _ = process.commands.send(Message::Text(command.clone().into()));
                 waiting.push((service.clone(), *pid, rx));
             }
-            waiting
+            (id, waiting)
         };
+        let deadline =
+            Instant::now() + Duration::from_millis(self.reply_timeout_ms.load(Ordering::Relaxed));
+        let result = self.collect(waiting, deadline).await;
+        // Whatever happened, no process keeps waiting to answer this id.
+        let mut state = self.lock();
+        if let Some(s) = state.sessions.get_mut(session) {
+            for process in s.processes.values_mut() {
+                process.replies.remove(&id);
+            }
+            if result.is_ok() {
+                s.clock.now_ms = to_ms;
+            }
+        }
+        result
+    }
+
+    async fn collect(
+        &self,
+        waiting: Vec<(String, u64, Reply)>,
+        deadline: Instant,
+    ) -> ToolResult<Vec<(String, u64, ProbeClockState)>> {
         let mut states = Vec::new();
         for (service, pid, rx) in waiting {
-            let answer = timeout(REPLY_TIMEOUT, rx).await;
-            let result = match answer {
+            let result = match timeout_at(deadline, rx).await {
                 Ok(Ok(Ok(value))) => value,
                 Ok(Ok(Err(e))) => {
                     return Err(ToolError::Internal(format!(
@@ -270,8 +341,7 @@ impl Hub {
                 Ok(Err(_)) => continue, // It went away: nothing left to move.
                 Err(_) => {
                     return Err(ToolError::Internal(format!(
-                        "service {service} (pid {pid}) did not move its clock within {} s",
-                        REPLY_TIMEOUT.as_secs()
+                        "service {service} (pid {pid}) did not move its clock in time"
                     )))
                 }
             };
@@ -280,29 +350,43 @@ impl Hub {
                     "service {service} (pid {pid}) answered clock.advance with {e}"
                 ))
             })?;
-            states.push((service, clock));
+            states.push((service, pid, clock));
         }
         Ok(states)
     }
 
-    /// Accepts probes on `addr` until the hub is dropped; returns the URL
-    /// they connect to (`PLUMB_PROBE_URL`).
-    pub async fn listen(&self, addr: SocketAddr) -> std::io::Result<String> {
+    /// Accepts probes on `addr` for as long as the returned [`Listener`] is
+    /// kept; returns the URL they connect to (`PLUMB_PROBE_URL`).
+    pub async fn listen(&self, addr: SocketAddr) -> std::io::Result<(String, Listener)> {
         let listener = TcpListener::bind(addr).await?;
         let url = format!("ws://{}/probe", listener.local_addr()?);
         let hub = self.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let hub = hub.clone();
-                tokio::spawn(async move { hub.serve(stream).await });
+        let task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let hub = hub.clone();
+                        tokio::spawn(async move { hub.serve(stream).await });
+                    }
+                    // Out of file descriptors, say: try again shortly.
+                    Err(_) => sleep(Duration::from_millis(50)).await,
+                }
             }
         });
-        Ok(url)
+        Ok((url, Listener(task.abort_handle())))
     }
 
     /// Serves one probe's connection until it closes.
     pub async fn serve(&self, stream: TcpStream) {
-        let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let accepted = timeout(
+            HELLO_TIMEOUT,
+            tokio_tungstenite::accept_async_with_config(stream, Some(config)),
+        )
+        .await;
+        let Ok(Ok(socket)) = accepted else {
             return;
         };
         let (mut sink, mut source) = socket.split();
@@ -322,21 +406,25 @@ impl Hub {
             }
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-        {
+        let conn = {
             let mut state = self.lock();
+            let conn = state.next_conn;
+            state.next_conn += 1;
             let Some(s) = state.sessions.get_mut(&session) else {
                 return;
             };
             s.processes.insert(
                 (service.clone(), pid),
                 Process {
-                    work: Vec::new(),
+                    conn,
+                    work: None,
                     next_due_ms: None,
                     commands: tx.clone(),
                     replies: BTreeMap::new(),
                 },
             );
-        }
+            conn
+        };
         let _ = tx.send(Message::Text(welcome.into()));
         let _ = self.events.send(HubEvent::Connected {
             session: session.clone(),
@@ -354,21 +442,29 @@ impl Hub {
             let _ = sink.close().await;
         });
         while let Some(text) = next_text(&mut source).await {
-            if !self.receive(&session, &service, pid, &text) {
-                break;
+            if let Err(reason) = self.receive(&session, &service, pid, conn, &text) {
+                if let Some(reason) = reason {
+                    let _ = tx.send(refuse(reason));
+                    let _ = timeout(Duration::from_secs(1), writer).await;
+                } else {
+                    writer.abort();
+                }
+                return self.gone(session, service, pid, conn);
             }
         }
         writer.abort();
-        let removed = {
+        self.gone(session, service, pid, conn);
+    }
+
+    /// Forgets a connection that has ended; its pending replies end with it.
+    fn gone(&self, session: String, service: String, pid: u64, conn: u64) {
+        {
             let mut state = self.lock();
-            state
-                .sessions
-                .get_mut(&session)
-                .and_then(|s| s.processes.remove(&(service.clone(), pid)))
-        };
-        if let Some(process) = removed {
-            for (_, reply) in process.replies {
-                drop(reply);
+            if let Some(s) = state.sessions.get_mut(&session) {
+                let key = (service.clone(), pid);
+                if s.processes.get(&key).is_some_and(|p| p.conn == conn) {
+                    s.processes.remove(&key);
+                }
             }
         }
         let _ = self.events.send(HubEvent::Disconnected {
@@ -427,8 +523,28 @@ impl Hub {
         ))
     }
 
-    /// Takes one message from a probe; false when the connection should end.
-    fn receive(&self, session: &str, service: &str, pid: u64, text: &str) -> bool {
+    /// Takes one message from a probe. `Err` ends the connection, with a
+    /// reason to send when there is one.
+    fn receive(
+        &self,
+        session: &str,
+        service: &str,
+        pid: u64,
+        conn: u64,
+        text: &str,
+    ) -> Result<(), Option<String>> {
+        {
+            // A connection whose session closed (or was opened again since)
+            // speaks for nothing any more.
+            let state = self.lock();
+            let current = state
+                .sessions
+                .get(session)
+                .and_then(|s| s.processes.get(&(service.to_string(), pid)));
+            if current.map_or(true, |p| p.conn != conn) {
+                return Err(None);
+            }
+        }
         let Ok(message) = serde_json::from_str::<ServiceProbeMessage>(text) else {
             let _ = self.events.send(HubEvent::Log {
                 session: session.into(),
@@ -439,13 +555,13 @@ impl Hub {
                     truncate(text)
                 ),
             });
-            return true;
+            return Ok(());
         };
         let event = |e: HubEvent| {
             let _ = self.events.send(e);
         };
         match message {
-            ServiceProbeMessage::Hello { .. } => return false,
+            ServiceProbeMessage::Hello { .. } => return Err(Some("hello was already sent".into())),
             ServiceProbeMessage::Work { items, next_due_ms } => {
                 let mut state = self.lock();
                 if let Some(p) = state
@@ -453,7 +569,7 @@ impl Hub {
                     .get_mut(session)
                     .and_then(|s| s.processes.get_mut(&(service.to_string(), pid)))
                 {
-                    p.work = items;
+                    p.work = Some(items);
                     p.next_due_ms = next_due_ms;
                 }
                 drop(state);
@@ -499,7 +615,7 @@ impl Hub {
                 }
             }
         }
-        true
+        Ok(())
     }
 }
 
