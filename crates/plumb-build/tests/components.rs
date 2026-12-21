@@ -196,13 +196,11 @@ fn building_writes_a_harness_page_that_mounts_the_component() {
     let (kind, entry) = served("/__plumb/components/badge/__plumb/mount.js");
     assert_eq!(kind, "text/javascript; charset=utf-8");
     assert!(
-        entry.contains(
-            r#"import * as harness from "/__plumb/components/badge/web/test/harness.ts";"#
-        ),
+        entry.contains(r#"import("/__plumb/components/badge/web/test/harness.ts")"#),
         "{entry}"
     );
     assert!(
-        entry.contains(r#"import * as exports from "/__plumb/components/badge/web/src/badge.ts";"#),
+        entry.contains(r#"import("/__plumb/components/badge/web/src/badge.ts")"#),
         "{entry}"
     );
     assert!(entry.contains(r#"exports["Badge"]"#), "{entry}");
@@ -445,4 +443,84 @@ fn a_page_that_does_not_build_fails_its_tests_without_running_them() {
     assert_eq!(items[0].name, "component:badge");
     assert_eq!(items[0].outcome, ItemOutcome::Fail);
     assert!(items[0].reason.as_deref().unwrap().contains("some-package"));
+}
+
+#[test]
+fn a_path_a_url_would_misread_is_served_percent_encoded() {
+    let t = repo();
+    let r = t.path();
+    write(
+        r,
+        "web/src/badge.ts",
+        "import { h } from \"./my vnode#1.ts\";\nexport const Badge = h;\n",
+    );
+    write(r, "web/src/my vnode#1.ts", "export const h = 1;\n");
+    let items = Components::new(r)
+        .build(&["component:badge".to_string()])
+        .unwrap();
+    assert_eq!(items[0].outcome, ItemOutcome::Pass, "{:?}", items[0].reason);
+    let page = Page::read(&page_dir(r, "badge")).unwrap();
+    let served = page
+        .lookup("/__plumb/components/badge/web/src/my%20vnode%231.ts")
+        .unwrap_or_else(|| panic!("{:?}", page.files.keys()));
+    assert_eq!(served.file, Path::new("web/src/my vnode#1.ts"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_module_linked_from_outside_the_repository_fails_the_build() {
+    let t = repo();
+    let r = t.path();
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "secret.ts", "export const h = 1;\n");
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.ts"),
+        r.join("web/src/linked.ts"),
+    )
+    .unwrap();
+    write(
+        r,
+        "web/src/badge.ts",
+        "import { h } from \"./linked.ts\";\nexport const Badge = h;\n",
+    );
+    let items = Components::new(r)
+        .build(&["component:badge".to_string()])
+        .unwrap();
+    assert_eq!(items[0].outcome, ItemOutcome::Fail);
+    let why = items[0].reason.as_deref().unwrap();
+    assert!(why.contains("outside the repository"), "{why}");
+}
+
+#[test]
+fn a_components_table_that_does_not_parse_is_said_not_skipped() {
+    let t = repo();
+    let r = t.path();
+    write(
+        r,
+        "plumb.toml",
+        "[components.Bad-Name]\nmodule = \"x\"\nharness = \"y\"\n",
+    );
+    let driver = Driver::for_repo(r);
+    assert!(driver.adapters().contains(&"components"));
+    let e = driver.graph().unwrap_err();
+    assert!(e.to_string().contains("Bad-Name"), "{e}");
+}
+
+#[test]
+fn a_rebuild_replaces_the_page_whole() {
+    let t = repo();
+    let r = t.path();
+    let adapter = Components::new(r);
+    adapter.build(&["component:badge".to_string()]).unwrap();
+    // A file only the old page had, as a request in flight would see it.
+    let stale = page_dir(r, "badge").join("stale.txt");
+    fs::write(&stale, "old").unwrap();
+    adapter.build(&["component:badge".to_string()]).unwrap();
+    assert!(!stale.exists());
+    // Nothing is left beside the page from writing it.
+    let siblings: Vec<_> = fs::read_dir(page_dir(r, "badge").parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(siblings, ["badge"]);
 }
