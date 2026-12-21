@@ -524,7 +524,18 @@ impl Browsers {
         params: ActPerformParams,
     ) -> EngineResult<ActPerformResult> {
         let live = self.get(session)?;
-        let result = actor(&live).perform(&params).await;
+        let result = {
+            // Only borrowed while the holder is taken: the gate stays free
+            // for the rest of the session while the action runs.
+            let holder = live.gate.lock().await.as_ref().map(SessionGate::holder);
+            let held = gate::HeldInput {
+                browser: live.tab.as_ref(),
+                gate: holder.as_ref().map(|h| h as &dyn gate::Holds),
+            };
+            Actor::new(&held, &live.tree, live.writer.as_ref())
+                .perform(&params)
+                .await
+        };
         live.note(&result, |r| r.outcome);
         let cause = live
             .writer
@@ -596,6 +607,7 @@ impl Browsers {
                 name: params.name.clone(),
                 blob: store.blobs().put(&bytes)?.0,
                 bytes: bytes.len() as u64,
+                databases: None,
             };
             crate::snapshots::put(store, self.tapes, &info)?;
             Ok(info)

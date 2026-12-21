@@ -129,6 +129,7 @@ mod tests {
                 ..Locator::default()
             },
             text: None,
+            max_bytes: None,
         };
         let err = actor.perform(&params).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotImplemented);

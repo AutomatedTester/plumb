@@ -1,0 +1,1 @@
+{"type":"record","origin":{"process":"browser"},"body":{"kind":"query","database":"checkout","statement":"SELECT 1","rows":1}}

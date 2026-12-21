@@ -29,6 +29,9 @@ field has a default that controls its part of the world:
 | `device` | the browser's | Locale, time zone and viewport. |
 | `snapshots` | none | Named snapshots and the setup functions that build them. |
 | `snapshot` | none | The snapshot each test starts from. |
+| `slice` | none | The slice whose services run for real ([`services.md`](services.md)). |
+| `faults` | none | Faults the world injects into calls. |
+| `redact` | none | Header values and body fields that are never written. |
 | `overrides` | none | Per-test changes. |
 
 Times are RFC 3339 strings. In TOML, quote them: a bare TOML datetime is
@@ -73,6 +76,43 @@ other request goes to the real network and is written to the test's tape.
 request, and divergence does not count them. A poll still needs an answer
 from the list above.
 
+### Holding responses
+
+In replay, the responses the gate gives itself (from a fixture or a tape)
+reach the page in a fixed order, so two runs of a test see the same
+responses at the same points:
+
+1. **In request order.** The gate holds each response it gives and
+   releases them one at a time, in the order the browser sent their
+   requests. It releases the next one only once the browser has finished
+   delivering the one before: its response completed, or its request
+   failed or was cancelled. A redirect the browser follows is finished
+   when its next hop arrives, and that hop keeps the request's place in
+   line. Concurrent fetches therefore resolve in the order the page
+   started them. A browser does not always report a response finished
+   (Firefox says nothing for a request the page aborted while it waited),
+   so the next one goes anyway after one second.
+2. **Not during an action's input.** While the daemon dispatches an
+   action's input (`input.performActions` for a click, a key or a scroll),
+   no held response is released, and the dispatch starts only once the
+   response released last has been delivered (or that second has passed).
+   Release resumes once the dispatch returns, so a response never lands
+   between an input's events, and the page handles the input before any
+   response that was waiting. A dispatch still running after one second
+   (its page waits for a response while it handles the input, with a
+   synchronous request, say) gets release resumed while it goes on.
+   Navigation (`app.open`) and
+   `clock.advance` do not hold: the requests they cause are what the page
+   is waiting for.
+
+A document's own response (a navigation's) is never held: the new page
+replaces the one the waiting responses were for. Responses from the real
+network (pass-through, and every request in record mode) are not held:
+their timing is already declared nondeterminism. Nor is the empty `404`
+for a browser's own favicon request. A response still held when the test
+ends is released then, all at once, like any other request the gate
+still holds.
+
 ### Tapes
 
 A test's tape is `<package>/<tapes.dir>/<suite>/<test>.json`, where
@@ -108,13 +148,97 @@ with every request passed through and writes the tape. The nightly drift job
 replays each tape's requests against the real source and reports a response
 whose shape changed.
 
+A session that only builds its test's snapshot (see "Snapshots") is
+answered from, and records, a tape of its own: the tape of the test
+`<package>::snapshot <name>`, such as `e2e/tapes/snapshot-chose-run.json`
+for the snapshot `chose-run` of a test in `@plumb/e2e`. The test's own tape
+then holds only the test's requests, and replay can build the snapshot from
+an empty store. A snapshot saved while recording is kept apart from those
+saved in replay, and lasts only as long as the daemon that recorded it: its
+setup saw the live network, and often the app at another origin, so neither
+mode restores the other's.
+
 ### Overrides
 
 `overrides` is a list of per-test changes (`WorldOverride`). Each applies to
 the tests whose names match its `tests` glob, in the order listed, on top of
 the table: a later value wins field by field, `fixtures` merge by name, and
-`pass_through` and `polls` replace the list. `network` and `snapshots` hold
-for the whole repository and cannot be overridden.
+`pass_through`, `polls` and `faults` replace the list. `network`,
+`snapshots` and `redact` hold for the whole repository and cannot be
+overridden.
+
+### Services in the world
+
+`slice` names the slice whose services run for real in a test
+([`services.md`](services.md)). Every call to a service, from the client or
+from another service, passes through the world as a client's request does:
+a service in the slice answers it; any other is answered by a fixture or
+the test's tape, or refused. A call a service makes to the outside world
+is gated the same way.
+
+### Faults
+
+`faults` (`Fault`) declares what goes wrong, for every call it matches
+(`FaultMatch`: a method and URL glob, and `from` to narrow it to calls made
+by `browser` or one service):
+
+- `latency`: the response is held and released `ms` later on the world's
+  clock. While it is held it counts as a timer due at that time, not as a
+  request in flight, so the app settles and a virtual clock reaches it with
+  `clock.advance`; no test waits on real time. A service without a probe
+  keeps its own timeouts on real time, so one may fire first, as declared
+  nondeterminism.
+- `drop`: the call fails as a reset connection before it reaches the
+  receiver, so a `POST` it drops never ran. `times` counts calls in one
+  test; without it every matching call is dropped.
+- `reorder`: matching responses are held until `window` of them are held
+  or the world is otherwise settled, then released in an order drawn from
+  the seed. A lone matching call is released when the world settles.
+- `partition`: the two sides in `between` (`browser` or service names)
+  cannot reach each other, and every call between them fails as
+  unreachable before it reaches the receiver.
+
+Several faults can apply to one call, in list order: the first `partition`
+or `drop` that applies ends it; otherwise each `latency` adds its delay and
+a `reorder` then holds the response. A faulted call's network event lists
+every fault applied to it (`FaultRef`: its kind and its index in the test's
+list). A faulted call is never written to a tape. A fault is part of the
+world, so the same seed and faults replay the same timeline.
+
+### Redaction
+
+`redact` (`Redact`) names values Plumb replaces with `plumb:redacted`
+(`RedactedValue`) when it captures them, before a tape or a timeline body is
+written:
+
+- `headers`: header values by name, without regard to case, including
+  `cookie` and `set-cookie` as a whole;
+- `query`: URL query parameters by name, in every URL Plumb writes;
+- `fields`: fields of JSON and form-urlencoded bodies. A name with no dot
+  matches that field anywhere in the body; a dotted path (`card.number`)
+  matches from the root, crossing arrays item by item. A redacted value of
+  any type becomes that string, so an app that replays it sees a string.
+
+Other bodies (multipart, binary, plain text) and free-text log lines are
+written as they are: keep secrets out of them, or declare the request with
+a fixture. Replay and divergence compare a redacted value as its text, so a
+tape stays usable. `fill` maps a redacted request header to an environment
+variable whose value `contract.check` sends in its place when it replays a
+request to a real service; a redacted header with no `fill` is left out of
+the replayed request. `redact` holds for the whole repository.
+
+### Tape provenance
+
+A tape entry answered by a service carries its provenance
+(`TapeProvenance`): the service that answered it, the dependency hash the
+build graph gave the code of the slice it was recorded in (every service
+in it, since an answer can depend on each), and its `status`. When that
+hash moves, the entry is stale: Plumb re-records the test's tape from a
+slice run before any client-only test uses it, writes its service entries
+as `provisional`, and the change shows in the same pull request. A person
+accepting it in review sets `accepted` and `accepted_by`. A client-only
+test that replays a provisional entry passes or fails as usual, and its
+run lists `tape <path> is provisional` in `nondeterminism`.
 
 ### Snapshots
 
@@ -171,8 +295,59 @@ Session storage belongs to a tab, so writing it in the test's tab makes it
 the app's. A cookie keeps the time it had left when the snapshot was saved
 (`expires_in`, in whole seconds), so a snapshot restored a year later still
 has its cookies, each for the time it had left. `snapshot.restore` answers
-`not_found` (next: `snapshot.save`) for an id nothing has saved. Snapshots
-hold browser state only; server state comes from tapes.
+`not_found` (next: `snapshot.save`) for an id nothing has saved.
+
+### Database snapshots
+
+A snapshot can capture databases too: `databases` in its `SnapshotDecl`
+lists keys of `[databases]` ([`services.md`](services.md)). Its setup
+function then runs in a session whose slice's services are up, on
+databases fresh from their migrations and seed, so it can build server
+state through the app as a user would. A database's inputs are the hashes
+the build graph gives its migrations directory and its seed module:
+`sha256:` and the hex SHA-256 of
+
+```
+plumb.database-inputs.v1
+migrations=<the migrations' dependency hash>
+seed=<the seed module's dependency hash, or empty>
+```
+
+joined by `\n`. When a snapshot captures databases, its key's `inputs`
+folds theirs into the inputs above: `sha256:` and the hex SHA-256 of
+
+```
+plumb.snapshot-databases.v1
+inputs=<the snapshot's inputs, as above>
+<name>=<that database's inputs>               (one line per database, by name)
+```
+
+Names are distinct. So with migrations `sha256:abab…ab` and seed
+`sha256:cdcd…cd`, a database's inputs are
+`sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414`
+(`sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03`
+with no seed). Folding that database as `checkout` into the first inputs
+example above gives
+`sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39`;
+adding a seedless `audit` database as well gives
+`sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60`.
+`world::database_inputs` and `world::fold_databases` in Rust, and
+`databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
+snapshot with no `databases` is not folded.
+
+`snapshot.save` with `databases` (`DatabaseKey`) checks that `inputs` is
+the folded hash (`invalid_params` otherwise), then copies each database
+into a template database named `plumb_`, the first 16 hex digits of the
+snapshot's id, `_` and the database's position among the snapshot's
+databases by name (`DatabaseSnapshot`), so two snapshots never share a
+template. `snapshot.restore` closes the services' connections, replaces
+each database with a clone of its template under its own name
+(`CREATE DATABASE … TEMPLATE`), so `DATABASE_URL` does not change and the
+services reconnect, and the restored record lists the templates. Cloning
+needs no open connection to the template, and stays inside the reset
+budget of under a second on Postgres 15 and later with
+`STRATEGY FILE_COPY` for small databases. A snapshot without `databases`
+holds browser state only, and server state comes from tapes.
 
 The `[world]` table's `snapshot`, after the test's overrides, names the
 snapshot a session's test starts from. `session.new` computes its key from

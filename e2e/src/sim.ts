@@ -83,6 +83,7 @@ const CODES: Record<ErrorKind, number> = {
   not_found: -32011,
   not_actionable: -32012,
   not_idle: -32013,
+  capability_denied: -32014,
 };
 
 function fail(kind: ErrorKind, message: string, candidates: Candidate[] = []): never {

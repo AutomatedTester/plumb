@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::timeline::{ClockMode, Event, Stream};
+use crate::timeline::{ClockMode, Event, Origin, ServiceBody, Stream};
 
 /// A field that must be present but may be `null`: unlike a plain
 /// `Option`, a missing field is an error, as in the schema.
@@ -13,6 +13,16 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d)
+}
+
+/// A field that may be `null` when present: present-and-null is
+/// `Some(Value::Null)`, unlike a plain `Option`, and absent (with
+/// `#[serde(default)]`) is `None`.
+fn present<'de, D>(d: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(d).map(Some)
 }
 
 /// The protocol's version marker, always `"2.0"`.
@@ -52,10 +62,22 @@ pub enum Method {
     SnapshotRestore,
     #[serde(rename = "timeline.diverge")]
     TimelineDiverge,
+    #[serde(rename = "contract.check")]
+    ContractCheck,
+    #[serde(rename = "handle.read")]
+    HandleRead,
+    #[serde(rename = "session.fork")]
+    SessionFork,
+    #[serde(rename = "session.promote")]
+    SessionPromote,
+    #[serde(rename = "graph.gaps")]
+    GraphGaps,
+    #[serde(rename = "app.lifecycle")]
+    AppLifecycle,
 }
 
 impl Method {
-    pub const ALL: [Method; 15] = [
+    pub const ALL: [Method; 21] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -71,6 +93,12 @@ impl Method {
         Method::SnapshotSave,
         Method::SnapshotRestore,
         Method::TimelineDiverge,
+        Method::ContractCheck,
+        Method::HandleRead,
+        Method::SessionFork,
+        Method::SessionPromote,
+        Method::GraphGaps,
+        Method::AppLifecycle,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -92,6 +120,12 @@ impl Method {
             Method::SnapshotSave => Some("SnapshotSaveParams"),
             Method::SnapshotRestore => Some("SnapshotRestoreParams"),
             Method::TimelineDiverge => Some("DivergeParams"),
+            Method::ContractCheck => Some("ContractCheckParams"),
+            Method::HandleRead => Some("HandleReadParams"),
+            Method::SessionFork => Some("SessionForkParams"),
+            Method::SessionPromote => Some("SessionPromoteParams"),
+            Method::GraphGaps => Some("GraphGapsParams"),
+            Method::AppLifecycle => Some("AppLifecycleParams"),
         }
     }
 
@@ -111,6 +145,12 @@ impl Method {
             Method::ClockNow => Some("ClockState"),
             Method::SnapshotSave | Method::SnapshotRestore => Some("SnapshotInfo"),
             Method::TimelineDiverge => Some("DivergeResult"),
+            Method::ContractCheck => Some("ContractCheckResult"),
+            Method::HandleRead => Some("HandleReadResult"),
+            Method::SessionFork => Some("SessionForkResult"),
+            Method::SessionPromote => Some("SessionPromoteResult"),
+            Method::GraphGaps => Some("GraphGapsResult"),
+            Method::AppLifecycle => Some("AppLifecycleResult"),
         }
     }
 
@@ -132,7 +172,51 @@ impl Method {
             Method::SnapshotSave => "snapshot.save",
             Method::SnapshotRestore => "snapshot.restore",
             Method::TimelineDiverge => "timeline.diverge",
+            Method::ContractCheck => "contract.check",
+            Method::HandleRead => "handle.read",
+            Method::SessionFork => "session.fork",
+            Method::SessionPromote => "session.promote",
+            Method::GraphGaps => "graph.gaps",
+            Method::AppLifecycle => "app.lifecycle",
         }
+    }
+
+    /// The MCP tool that serves this method: its name with each `.` read
+    /// as `_`, such as `session_new`. See `spec/agents.md`.
+    pub fn mcp_tool(self) -> String {
+        self.as_str().replace('.', "_")
+    }
+
+    /// The method an MCP tool serves, if any.
+    pub fn from_mcp_tool(tool: &str) -> Option<Method> {
+        Method::ALL.into_iter().find(|m| m.mcp_tool() == tool)
+    }
+
+    /// The CLI command for this method, after `plumb`: its name split at
+    /// the `.`, such as `["session", "new"]`.
+    pub fn cli_command(self) -> [&'static str; 2] {
+        let (noun, verb) = self
+            .as_str()
+            .split_once('.')
+            .expect("every method is noun.verb");
+        [noun, verb]
+    }
+
+    /// Whether the reply can grow, so the method takes `max_bytes` and its
+    /// reply reports `bytes` and `handles`.
+    pub fn is_bounded(self) -> bool {
+        matches!(
+            self,
+            Method::ActPerform
+                | Method::TreeGet
+                | Method::TimelineQuery
+                | Method::TimelineDiverge
+                | Method::ContractCheck
+                | Method::BuildRun
+                | Method::TestRun
+                | Method::HandleRead
+                | Method::GraphGaps
+        )
     }
 }
 
@@ -204,6 +288,7 @@ impl Error {
             data: ErrorData {
                 kind,
                 candidates: Vec::new(),
+                choices: None,
                 next: Vec::new(),
             },
         }
@@ -225,7 +310,20 @@ impl Error {
 pub struct ErrorData {
     pub kind: ErrorKind,
     pub candidates: Vec<Candidate>,
+    /// For a value that named nothing: the values that would have,
+    /// closest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<Choice>>,
     pub next: Vec<NextCall>,
+}
+
+/// A value that would have named something, with what it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +339,8 @@ pub enum ErrorKind {
     NotIdle,
     NotImplemented,
     ToolError,
+    /// The session was not granted a capability the call needs.
+    CapabilityDenied,
 }
 
 impl ErrorKind {
@@ -258,6 +358,7 @@ impl ErrorKind {
             ErrorKind::Ambiguous => -32010,
             ErrorKind::NotActionable => -32012,
             ErrorKind::NotIdle => -32013,
+            ErrorKind::CapabilityDenied => -32014,
         }
     }
 }
@@ -275,6 +376,31 @@ pub struct NextCall {
     pub method: Method,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+    /// What the call would do about the error, in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// What a session may do beyond driving its app in its world. See
+/// `spec/agents.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    PassThrough,
+    Record,
+    RealClock,
+    Promote,
+    Fork,
+}
+
+impl Capability {
+    pub const ALL: [Capability; 5] = [
+        Capability::PassThrough,
+        Capability::Record,
+        Capability::RealClock,
+        Capability::Promote,
+        Capability::Fork,
+    ];
 }
 
 /// Pass, fail, or a failure of Plumb itself.
@@ -321,9 +447,36 @@ pub struct Node {
     pub states: Vec<String>,
     pub actions: Vec<String>,
     pub bounds: Bounds,
+    /// Which layer drew this subtree; absent means its parent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
+    pub owner: Option<Owner>,
     pub children: Vec<Node>,
+}
+
+/// Which layer drew a subtree. See `spec/platforms.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    /// A web page's DOM, in a browser.
+    Page,
+    /// A native app's own views.
+    App,
+    /// A web page embedded in a native app.
+    WebView,
+    /// The operating system's UI over the app.
+    System,
+    /// What surrounds the app and is not the app's, such as browser dialogs.
+    Host,
+}
+
+impl Owner {
+    pub const ALL: [Owner; 5] = [
+        Owner::Page,
+        Owner::App,
+        Owner::WebView,
+        Owner::System,
+        Owner::Host,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -430,6 +583,10 @@ pub const BUSY_TIMER: &str = "timer";
 /// `clock.advance` produces exactly one busy with only this reason.
 pub const BUSY_CLOCK: &str = "clock";
 
+/// The busy reason that marks a lifecycle event: each `app.lifecycle`
+/// produces exactly one busy with only this reason.
+pub const BUSY_LIFECYCLE: &str = "lifecycle";
+
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
 /// for `clock.advance` and `clock.now`, and `null` for `register` and
@@ -494,11 +651,122 @@ pub struct ProbeClockConfig {
     pub seed: u32,
 }
 
+/// The variables Plumb sets in a service that carries a probe: the
+/// daemon's WebSocket URL for service probes, the token that admits this
+/// one, and the service's name. See `spec/probe.md`.
+pub const SERVICE_PROBE_ENV: [&str; 3] = ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"];
+
+/// From a service probe to the daemon, one per WebSocket text frame. The
+/// first is `hello`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServiceProbeMessage {
+    /// Opens the connection with the token the probe was given.
+    Hello {
+        /// Always 1.
+        protocol: u64,
+        service: String,
+        /// The runtime and its version, such as `python 3.12.4`.
+        runtime_version: String,
+        pid: u64,
+        token: String,
+        /// The probe's name and version.
+        probe: String,
+    },
+    /// The service's pending work, whenever it changes. Idle when `items`
+    /// is empty.
+    Work {
+        items: Vec<ServiceWork>,
+        /// When the earliest timer not yet due falls due (a `Date.now`
+        /// value); `None` (null) when none is waiting.
+        #[serde(deserialize_with = "nullable")]
+        next_due_ms: Option<f64>,
+    },
+    /// A time source, thread or native extension the probe could not take
+    /// over. It runs on real time.
+    Escaped {
+        api: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Log {
+        level: LogLevel,
+        text: String,
+    },
+    /// Something the service did, for the timeline's service stream.
+    Record {
+        origin: Origin,
+        body: ServiceBody,
+    },
+    /// The answer to the command with the same id: exactly one of
+    /// `result` and `error`. A `result` of `null` is `Some(Value::Null)`.
+    Reply {
+        id: u64,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// What kind of pending work a [`ServiceWork`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Request,
+    Job,
+    Timer,
+    Message,
+    Other,
+}
+
+/// One piece of a service's pending work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceWork {
+    pub kind: WorkKind,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Declared periodic work, which settling never waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+/// From the daemon to a service probe. `welcome` answers `hello`; every
+/// other command is answered by a [`ServiceProbeMessage::Reply`] with its
+/// id: `clock.advance` and `clock.now` with a [`ProbeClockState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum ServiceProbeCommand {
+    /// Admits the probe and tells it the world's clock and seed.
+    #[serde(rename = "welcome")]
+    Welcome {
+        session: String,
+        clock: ClockMode,
+        now_ms: f64,
+        seed: u32,
+        /// The service's declared periodic work.
+        periodic: Vec<crate::services::PeriodicWork>,
+    },
+    #[serde(rename = "clock.advance")]
+    ClockAdvance { id: u64, to_ms: f64 },
+    #[serde(rename = "clock.now")]
+    ClockNow { id: u64 },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionNewParams {
+    /// The capabilities to grant; all of them when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<Capability>>,
     /// The test this session checks, as `RunItem::name` gives it; the
     /// daemon records it as the session's run's test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +779,12 @@ pub struct SessionNewResult {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// Where the session's app runs; absent means web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
+    /// The capabilities granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<Capability>>,
     /// The snapshot the session's test starts from, when its world names
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,6 +867,8 @@ pub struct ActPerformParams {
     pub locator: Locator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -601,6 +877,11 @@ pub struct ActPerformResult {
     pub outcome: Outcome,
     pub received_by: String,
     pub diff: TreeDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// When the diff was cut to fit `max_bytes`: handles for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -705,6 +986,8 @@ pub struct TimelineQueryResult {
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -712,6 +995,8 @@ pub struct TimelineQueryResult {
 pub struct BuildRunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +1012,8 @@ pub struct TestRunParams {
     pub selection: Selection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,6 +1040,11 @@ pub struct RunResult {
     pub outcome: Outcome,
     pub run: String,
     pub items: Vec<RunItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// When items were cut to fit `max_bytes`: handles for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 /// Where `clock.advance` moves the clock to, besides a duration.
@@ -835,6 +1127,88 @@ pub struct SnapshotSaveParams {
     pub name: String,
     pub setup: String,
     pub inputs: String,
+    /// The databases to capture with the browser state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<DatabaseKey>>,
+}
+
+/// A database to capture in a snapshot: its name in `[databases]` and its
+/// inputs (`world::database_inputs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseKey {
+    pub name: String,
+    pub inputs: String,
+}
+
+/// A database saved in a snapshot, and the template database a restore
+/// clones it from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseSnapshot {
+    pub name: String,
+    pub inputs: String,
+    pub template: String,
+}
+
+/// Which way `contract.check` checks a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractDirection {
+    /// Replay recorded requests to the service against it as it is now.
+    Receiver,
+    /// Feed the service's calls as it makes them now to each receiver.
+    Sender,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractCheckParams {
+    pub service: String,
+    pub direction: ContractDirection,
+    /// Narrows the tapes checked, by path from the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tapes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractCheckResult {
+    pub outcome: Outcome,
+    pub run: String,
+    /// Exchanges compared.
+    pub checked: u64,
+    pub findings: Vec<ContractFinding>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
+}
+
+/// Which side of an exchange broke its contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeSide {
+    Request,
+    Response,
+}
+
+/// One exchange that broke its contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractFinding {
+    pub tape: String,
+    pub entry: u64,
+    pub side: ExchangeSide,
+    /// The first place the shapes differ, in one line.
+    pub line: String,
+    /// The blob holding the recorded body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
+    /// The blob holding the new body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
 }
 
 impl SnapshotSaveParams {
@@ -863,6 +1237,9 @@ pub struct SnapshotInfo {
     pub name: String,
     pub blob: String,
     pub bytes: u64,
+    /// The databases saved with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<DatabaseSnapshot>>,
 }
 
 /// The browser state a snapshot holds.
@@ -996,6 +1373,8 @@ pub struct DivergeResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nondeterminism: Option<Nondeterminism>,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 /// Undeclared nondeterminism: the dependency that escaped, where Plumb can
@@ -1031,7 +1410,27 @@ pub struct Divergence {
     /// The baseline's event; absent when the kind is `extra`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterpart: Option<Event>,
+    /// The process the differing event happened in, when it has an origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    /// The earlier events in the same trace that differ too, from the
+    /// nearest cause to the deepest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causes: Option<Vec<Cause>>,
     pub frames: DivergenceFrames,
+}
+
+/// One link in a divergence's chain of causes: an earlier event in the
+/// same trace that differs. At least one of `seq` and `baseline_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cause {
+    pub process: String,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_seq: Option<u64>,
 }
 
 /// The frames just before and after the difference, in each run.
@@ -1048,6 +1447,137 @@ pub struct DivergenceFrames {
     pub baseline_after: Option<FrameRef>,
 }
 
+/// Reads a part a bounded reply cut, by its handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandleReadParams {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+/// The part, in the shape it would have had in place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandleReadResult {
+    pub value: Value,
+    pub bytes: u64,
+    pub handles: Vec<String>,
+}
+
+/// Branches a new session from a point (`seq`) in a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionForkParams {
+    pub run: String,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<Capability>>,
+}
+
+/// A point in a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPoint {
+    pub run: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionForkResult {
+    pub session: String,
+    pub run: String,
+    pub from: RunPoint,
+    /// The snapshot it was restored from; absent when it started empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// Actions replayed to reach the point.
+    pub replayed: u64,
+    pub capabilities: Vec<Capability>,
+}
+
+/// The language `session.promote` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestLanguage {
+    Typescript,
+}
+
+/// Writes a session's actions and assertions as a test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromoteParams {
+    pub session: String,
+    pub name: String,
+    pub language: TestLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromoteResult {
+    pub path: String,
+    pub test: String,
+    pub run: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+}
+
+/// One of the lists `graph.gaps` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapList {
+    Run,
+    Unexercised,
+    Unverified,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphGapsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists: Option<Vec<GapList>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphGapsResult {
+    pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Vec<GapFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexercised: Option<Vec<GapFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<Vec<GapFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Vec<GapFinding>>,
+    pub bytes: u64,
+    pub handles: Vec<String>,
+}
+
+/// One finding: what it is about, a one-line report, the tests involved
+/// and the calls that act on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GapFinding {
+    pub id: String,
+    pub target: String,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<String>>,
+    pub next: Vec<NextCall>,
+}
+
 /// A frame event: its run, its seq and the blob holding the image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1055,6 +1585,90 @@ pub struct FrameRef {
     pub run: String,
     pub seq: u64,
     pub blob: String,
+}
+
+/// Where a session's app runs, as a fact. See `spec/platforms.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platform {
+    pub name: PlatformName,
+    /// For web only, the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    /// The browser's version for web, the operating system's otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformName {
+    Web,
+    Android,
+    Ios,
+}
+
+impl PlatformName {
+    pub const ALL: [PlatformName; 3] =
+        [PlatformName::Web, PlatformName::Android, PlatformName::Ios];
+}
+
+/// A device's form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Form {
+    Desktop,
+    Tablet,
+    Phone,
+}
+
+impl Form {
+    pub const ALL: [Form; 3] = [Form::Desktop, Form::Tablet, Form::Phone];
+}
+
+/// Something the platform does to the app. See `spec/platforms.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Background,
+    Foreground,
+    Terminate,
+    OpenLink,
+    Push,
+    InstallOver,
+}
+
+impl Lifecycle {
+    pub const ALL: [Lifecycle; 6] = [
+        Lifecycle::Background,
+        Lifecycle::Foreground,
+        Lifecycle::Terminate,
+        Lifecycle::OpenLink,
+        Lifecycle::Push,
+        Lifecycle::InstallOver,
+    ];
+}
+
+/// `app.lifecycle`: `url` goes with `open_link` and `payload` with `push`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppLifecycleParams {
+    pub session: String,
+    pub event: Lifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Map<String, Value>>,
+}
+
+/// The tree version once the app settled, and the seq of the event's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppLifecycleResult {
+    pub version: u64,
+    pub seq: u64,
 }
 
 #[cfg(test)]

@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use plumb_protocol::{
     protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
-        DivergeParams, DivergeResult, Locator, Node, ProbeClockConfig, ProbeClockState,
-        ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request, Response, RunResult,
-        SessionNewParams, SessionNewResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, SnapshotState, TreeDiff, TreeGetResult,
+        ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, GraphGapsParams,
+        GraphGapsResult, HandleReadParams, HandleReadResult, Locator, Node, ProbeClockConfig,
+        ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request,
+        Response, RunResult, ServiceProbeCommand, ServiceProbeMessage, SessionForkParams,
+        SessionForkResult, SessionNewParams, SessionNewResult, SessionPromoteParams,
+        SessionPromoteResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
+        SnapshotState, TreeDiff, TreeGetResult,
     },
-    timeline::{ClockBody, Event, NetworkBody, Run, SnapshotRestoredBody},
+    services::{Service, ServicesConfig},
+    timeline::{ClockBody, Event, NetworkBody, Origin, Run, ServiceBody, SnapshotRestoredBody},
     world::{Tape, World},
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -27,7 +31,7 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Serves the two spec files from disk so cross-file `$ref`s resolve offline.
+/// Serves the spec files from disk so cross-file `$ref`s resolve offline.
 struct SpecFiles;
 
 impl jsonschema::Retrieve for SpecFiles {
@@ -92,8 +96,27 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "NetworkBody" => roundtrip_as::<NetworkBody>(value),
         "ClockBody" => roundtrip_as::<ClockBody>(value),
         "SnapshotRestoredBody" => roundtrip_as::<SnapshotRestoredBody>(value),
+        "Origin" => roundtrip_as::<Origin>(value),
+        "ContractCheckParams" => roundtrip_as::<ContractCheckParams>(value),
+        "HandleReadParams" => roundtrip_as::<HandleReadParams>(value),
+        "HandleReadResult" => roundtrip_as::<HandleReadResult>(value),
+        "SessionForkParams" => roundtrip_as::<SessionForkParams>(value),
+        "SessionForkResult" => roundtrip_as::<SessionForkResult>(value),
+        "SessionPromoteParams" => roundtrip_as::<SessionPromoteParams>(value),
+        "SessionPromoteResult" => roundtrip_as::<SessionPromoteResult>(value),
+        "GraphGapsParams" => roundtrip_as::<GraphGapsParams>(value),
+        "GraphGapsResult" => roundtrip_as::<GraphGapsResult>(value),
+        "ContractCheckResult" => roundtrip_as::<ContractCheckResult>(value),
+        "ServiceBody" => roundtrip_as::<ServiceBody>(value),
+        "ServiceProbeMessage" => roundtrip_as::<ServiceProbeMessage>(value),
+        "ServiceProbeCommand" => roundtrip_as::<ServiceProbeCommand>(value),
+        "ServicesConfig" => roundtrip_as::<ServicesConfig>(value),
+        "Service" => roundtrip_as::<Service>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
+        "AppLifecycleParams" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleParams>(value),
+        "AppLifecycleResult" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleResult>(value),
+        "LifecycleBody" => roundtrip_as::<plumb_protocol::timeline::LifecycleBody>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
     }
 }
@@ -154,6 +177,54 @@ fn timeline_examples_are_valid_and_round_trip() {
 #[test]
 fn world_examples_are_valid_and_round_trip() {
     check_valid("world");
+}
+
+#[test]
+fn services_examples_are_valid_and_round_trip() {
+    check_valid("services");
+}
+
+/// The `[services]`, `[slices]` and `[databases]` tables are written in
+/// TOML. Their TOML twin must parse to the same value as the JSON example,
+/// and into the Rust types.
+#[test]
+fn the_services_tables_in_toml_match_their_json_example() {
+    let dir = spec_dir().join("examples/services");
+    let text = std::fs::read_to_string(dir.join("ServicesConfig.checkout.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("ServicesConfig.checkout.toml parses");
+    let from_toml = serde_json::to_value(&doc).unwrap();
+    assert_eq!(
+        from_toml,
+        read_json(&dir.join("ServicesConfig.checkout.json"))
+    );
+    let typed: ServicesConfig = doc.try_into().expect("the tables fit ServicesConfig");
+    assert_eq!(serde_json::to_value(typed).unwrap(), from_toml);
+}
+
+/// Each action's trace ids are derived from the seed and its cause, the
+/// same in every language. The vectors are also in spec/services.md.
+#[test]
+fn trace_ids_derive_from_the_seed_and_the_cause() {
+    use plumb_protocol::timeline::trace_context;
+    let a1 = trace_context(0, "a1");
+    assert_eq!(a1.trace_id, "e57fce2c132181f13b920beb08962d01");
+    assert_eq!(a1.span_id, "4c379aa17da9771c");
+    assert_eq!(
+        a1.traceparent(),
+        "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+    );
+    let a7 = trace_context(1234, "a7");
+    assert_eq!(a7.trace_id, "733fd853e598177dc98905af8c095bdc");
+    assert_eq!(a7.span_id, "5d0e85c9f2bae11e");
+}
+
+#[test]
+fn the_service_probe_variables_match_the_schema() {
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    assert_eq!(
+        schema["$defs"]["ServiceProbeEnv"]["const"],
+        serde_json::json!(plumb_protocol::protocol::SERVICE_PROBE_ENV)
+    );
 }
 
 /// The `[world]` table is written in TOML. Its TOML twin must parse to the
@@ -250,7 +321,8 @@ fn the_probe_channel_and_global_match_the_schema() {
             plumb_protocol::protocol::BUSY_LOAD,
             plumb_protocol::protocol::BUSY_INPUT,
             plumb_protocol::protocol::BUSY_TIMER,
-            plumb_protocol::protocol::BUSY_CLOCK
+            plumb_protocol::protocol::BUSY_CLOCK,
+            plumb_protocol::protocol::BUSY_LIFECYCLE
         ])
     );
 }
@@ -312,4 +384,152 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
         snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
         "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac"
     );
+}
+
+/// A database's inputs hash its migrations and seed, and a snapshot that
+/// captures databases folds theirs into its own, the same in every
+/// language. The vectors are also in spec/world.md.
+#[test]
+fn database_inputs_fold_into_a_snapshots_inputs() {
+    use plumb_protocol::world::{database_inputs, fold_databases};
+    let migrations = format!("sha256:{}", "ab".repeat(32));
+    let seed = format!("sha256:{}", "cd".repeat(32));
+    let checkout = database_inputs(&migrations, Some(&seed));
+    assert_eq!(
+        checkout,
+        "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414"
+    );
+    let audit = database_inputs(&migrations, None);
+    assert_eq!(
+        audit,
+        "sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03"
+    );
+    let inputs = "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28";
+    assert_eq!(
+        fold_databases(inputs, &[("checkout", checkout.as_str())]),
+        "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39"
+    );
+    assert_eq!(
+        fold_databases(
+            inputs,
+            &[("checkout", checkout.as_str()), ("audit", audit.as_str())]
+        ),
+        "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60",
+        "databases fold in by name, whatever order they are given in"
+    );
+}
+
+/// Every method has exactly one MCP tool and one CLI command, and each maps
+/// back to it. See spec/agents.md.
+#[test]
+fn every_method_has_one_mcp_tool_and_one_cli_command() {
+    use plumb_protocol::protocol::Method;
+    let tool_name = validator("protocol", "McpToolName");
+    let mut tools = std::collections::HashSet::new();
+    let mut commands = std::collections::HashSet::new();
+    for m in Method::ALL {
+        let tool = m.mcp_tool();
+        assert!(tool_name.is_valid(&Value::from(tool.clone())), "{tool}");
+        assert_eq!(Method::from_mcp_tool(&tool), Some(m));
+        assert!(tools.insert(tool));
+        let [noun, verb] = m.cli_command();
+        assert_eq!(format!("{noun}.{verb}"), m.as_str());
+        assert!(commands.insert((noun, verb)));
+    }
+    assert_eq!(Method::SessionNew.mcp_tool(), "session_new");
+    assert_eq!(Method::from_mcp_tool("no_such_tool"), None);
+}
+
+/// Each method whose reply can grow takes max_bytes, and its reply
+/// reports bytes and handles.
+#[test]
+fn bounded_methods_take_a_limit_and_report_size_and_handles() {
+    use plumb_protocol::protocol::Method;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let defs = &schema["$defs"];
+    let bounded: Vec<&str> = defs["BoundedMethods"]["const"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    for m in Method::ALL {
+        assert_eq!(
+            m.is_bounded(),
+            bounded.contains(&m.as_str()),
+            "{}",
+            m.as_str()
+        );
+        if !m.is_bounded() {
+            continue;
+        }
+        let name = m.as_str();
+        let params = &defs[m.params_def().unwrap()]["properties"];
+        assert!(
+            params.get("max_bytes").is_some(),
+            "{name} takes no max_bytes"
+        );
+        let result = &defs[m.result_def().unwrap()]["properties"];
+        assert!(result.get("bytes").is_some(), "{name} reports no bytes");
+        assert!(result.get("handles").is_some(), "{name} lists no handles");
+    }
+    assert_eq!(
+        bounded.len(),
+        Method::ALL.iter().filter(|m| m.is_bounded()).count()
+    );
+}
+
+/// Each method's params are an object, so its MCP tool's input schema is one,
+/// and no param takes a name the CLI keeps for itself.
+#[test]
+fn every_method_takes_an_object_the_cli_can_spell() {
+    use plumb_protocol::protocol::Method;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let defs = &schema["$defs"];
+    for m in Method::ALL {
+        let name = m.as_str();
+        let [noun, verb] = m.cli_command();
+        for word in [noun, verb] {
+            assert!(
+                !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()),
+                "{name}: {word}"
+            );
+        }
+        let Some(def) = m.params_def() else { continue };
+        assert_eq!(defs[def]["type"], "object", "{name}");
+        for reserved in ["json", "daemon", "help"] {
+            assert!(
+                defs[def]["properties"].get(reserved).is_none(),
+                "{name} has a param named {reserved}"
+            );
+        }
+    }
+}
+
+#[test]
+fn capabilities_match_the_schema() {
+    use plumb_protocol::protocol::Capability;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let names: Vec<Value> = Capability::ALL
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect();
+    assert_eq!(schema["$defs"]["Capability"]["enum"], Value::Array(names));
+}
+
+#[test]
+fn platform_owner_and_lifecycle_names_match_the_schema() {
+    use plumb_protocol::protocol::{Form, Lifecycle, Owner, PlatformName};
+    fn names<T: Serialize>(all: &[T]) -> Value {
+        all.iter()
+            .map(|v| serde_json::to_value(v).unwrap())
+            .collect()
+    }
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let defs = &schema["$defs"];
+    assert_eq!(defs["Owner"]["enum"], names(&Owner::ALL));
+    assert_eq!(defs["Lifecycle"]["enum"], names(&Lifecycle::ALL));
+    let platform = &defs["Platform"]["properties"];
+    assert_eq!(platform["name"]["enum"], names(&PlatformName::ALL));
+    assert_eq!(platform["form"]["enum"], names(&Form::ALL));
 }

@@ -12,6 +12,7 @@ pub fn run(id: &str, outcome: RunOutcome) -> Run {
         dep_hash: None,
         test: None,
         commit: None,
+        platform: None,
     }
 }
 
@@ -41,6 +42,7 @@ impl Log {
             stream,
             run: self.run.clone(),
             cause: Some(format!("{}-a{seq}", self.run)),
+            origin: None,
             body,
         });
         self

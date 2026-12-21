@@ -88,6 +88,7 @@ fn event(seq: u64) -> Event {
         stream: Stream::Log,
         run: "r-fake".into(),
         cause: None,
+        origin: None,
         body: json!({"level": "info", "text": format!("line {seq} ................................")}),
     }
 }
@@ -168,6 +169,8 @@ impl Engine for Fake {
                 to_version: 2,
                 ops: vec![],
             },
+            bytes: None,
+            handles: None,
         })
     }
     async fn tree(&self, _: &Session) -> EngineResult<(u64, Node)> {

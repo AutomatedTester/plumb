@@ -65,6 +65,12 @@ fn valid_params(method: Method) -> Value {
             "inputs": format!("sha256:{}", "ab".repeat(32))
         }),
         Method::TimelineDiverge => json!({"run": "r1"}),
+        Method::ContractCheck => json!({"service": "pricing", "direction": "receiver"}),
+        Method::HandleRead => json!({"handle": "h:r1.items"}),
+        Method::SessionFork => json!({"run": "r1", "seq": 0}),
+        Method::SessionPromote => json!({"session": "s1", "name": "t", "language": "typescript"}),
+        Method::GraphGaps => json!({}),
+        Method::AppLifecycle => json!({"session": "s1", "event": "background"}),
         Method::SnapshotRestore => {
             json!({"session": "s1", "id": format!("sha256:{}", "cd".repeat(32))})
         }

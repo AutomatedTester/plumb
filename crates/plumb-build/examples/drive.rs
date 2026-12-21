@@ -44,6 +44,7 @@ fn main() -> ExitCode {
                     Selection::Affected
                 },
                 filter: None,
+                max_bytes: None,
             })
             .map(Some),
         "ci" => driver.ci().map(Some),

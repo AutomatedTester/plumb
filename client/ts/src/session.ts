@@ -3,16 +3,20 @@
 // resolves nothing, waits for nothing and retries nothing: the daemon does
 // all of that, so every language behaves the same.
 import type {
+  AppLifecycleParams,
   AssertResult,
   EventMatcher,
   Locator,
   Method,
   Methods,
   Outcome,
+  Platform,
   SessionSnapshot,
   SnapshotInfo,
   Stream,
 } from "./protocol.ts";
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /** Anything that can make a protocol call: a PlumbClient, or a fake in tests. */
 export interface Caller {
@@ -179,24 +183,33 @@ export class Session {
   readonly caller: Caller;
   readonly id: string;
   readonly run: string | undefined;
+  /** Where the app runs; web when the daemon does not say. */
+  readonly platform: Platform;
   /** The snapshot the session's test starts from, when its world names
    * one. Not restored means this session only builds it: see saveSnapshot. */
   readonly snapshot: SessionSnapshot | undefined;
   readonly app: Scope;
   readonly history: History;
 
-  private constructor(caller: Caller, id: string, run: string | undefined, snapshot: SessionSnapshot | undefined) {
+  private constructor(
+    caller: Caller,
+    id: string,
+    run: string | undefined,
+    platform: Platform,
+    snapshot: SessionSnapshot | undefined,
+  ) {
     this.caller = caller;
     this.id = id;
     this.run = run;
+    this.platform = platform;
     this.snapshot = snapshot;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, snapshot } = await caller.call("session.new", options);
-    return new Session(caller, session, run, snapshot);
+    const { session, run, platform, snapshot } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, snapshot);
   }
 
   /** Saves the browser's state as the snapshot this session's test starts
@@ -211,6 +224,12 @@ export class Session {
 
   open(url: string): Promise<Methods["app.open"]["result"]> {
     return this.caller.call("app.open", { session: this.id, url });
+  }
+
+  /** Sends the app a lifecycle event (backgrounding, a deep link, a push)
+   * and resolves once it has settled. See spec/platforms.md. */
+  lifecycle(event: DistributiveOmit<AppLifecycleParams, "session">): Promise<Methods["app.lifecycle"]["result"]> {
+    return this.caller.call("app.lifecycle", { session: this.id, ...event } as AppLifecycleParams);
   }
 
   expect(element: Element): Expectation {

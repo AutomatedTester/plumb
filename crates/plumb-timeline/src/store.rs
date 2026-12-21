@@ -150,6 +150,7 @@ impl Store {
             dep_hash: options.dep_hash.map(|h| h.0),
             test: options.test,
             commit: options.commit,
+            platform: None,
         };
         // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()
@@ -224,6 +225,7 @@ impl Store {
             events: vec![],
             bytes: 0,
             next_seq: None,
+            handles: None,
         };
         for event in self.read_log(run)? {
             if query.to_seq.is_some_and(|to| event.seq > to) {
@@ -421,6 +423,7 @@ impl TimelineWriter for RunWriter {
             stream,
             run: self.run.clone(),
             cause: cause.map(str::to_string),
+            origin: None,
             body,
         };
         let mut line = serde_json::to_vec(&event).map_err(internal("encode event"))?;

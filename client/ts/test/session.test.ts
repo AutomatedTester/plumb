@@ -24,6 +24,8 @@ const ajv = new Ajv2020({ strict: false, allErrors: true });
 addFormats(ajv);
 ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
 ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
+ajv.addSchema(read(join(spec, "world.schema.json")) as object);
+ajv.addSchema(read(join(spec, "services.schema.json")) as object);
 
 const paramsDef: Record<Method, string> = {
   "session.new": "SessionNewParams",
@@ -41,6 +43,12 @@ const paramsDef: Record<Method, string> = {
   "snapshot.save": "SnapshotSaveParams",
   "snapshot.restore": "SnapshotRestoreParams",
   "timeline.diverge": "DivergeParams",
+  "contract.check": "ContractCheckParams",
+  "handle.read": "HandleReadParams",
+  "session.fork": "SessionForkParams",
+  "session.promote": "SessionPromoteParams",
+  "graph.gaps": "GraphGapsParams",
+  "app.lifecycle": "AppLifecycleParams",
 };
 
 interface Call {
@@ -79,10 +87,10 @@ async function started(): Promise<{ daemon: FakeDaemon; session: Session }> {
 test("Session.start makes one session.new call and keeps its session and run", async () => {
   const daemon = new FakeDaemon();
   daemon.answers.push({ session: "s1", run: "r1" });
-  const session = await Session.start(daemon, { capabilities: ["read"] });
+  const session = await Session.start(daemon, { capabilities: ["promote"] });
   assert.equal(session.id, "s1");
   assert.equal(session.run, "r1");
-  assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["read"] } }]);
+  assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["promote"] } }]);
 });
 
 test("Session.start keeps the snapshot its test starts from, and saveSnapshot saves under its key", async () => {
@@ -252,4 +260,26 @@ test("tree() and timeline() are one call each, timeline on the session's run", a
     { method: "tree.get", params: { session: "s1", depth: 2 } },
     { method: "timeline.query", params: { run: "r1", streams: ["action"] } },
   ]);
+});
+
+test("a session reads its platform, web when the daemon does not say", async () => {
+  const daemon: Caller = { call: async () => ({ session: "s1", run: "r1" }) } as unknown as Caller;
+  assert.deepEqual((await Session.start(daemon)).platform, { name: "web" });
+  const android: Caller = {
+    call: async () => ({ session: "s2", platform: { name: "android", version: "16", form: "phone" } }),
+  } as unknown as Caller;
+  assert.equal((await Session.start(android)).platform.name, "android");
+});
+
+test("lifecycle sends app.lifecycle for the session", async () => {
+  const calls: [string, unknown][] = [];
+  const daemon = {
+    call: async (method: string, params: unknown) => {
+      calls.push([method, params]);
+      return method === "session.new" ? { session: "s1" } : { version: 3, seq: 9 };
+    },
+  } as unknown as Caller;
+  const session = await Session.start(daemon);
+  assert.deepEqual(await session.lifecycle({ event: "open_link", url: "checkout://cart" }), { version: 3, seq: 9 });
+  assert.deepEqual(calls[1], ["app.lifecycle", { session: "s1", event: "open_link", url: "checkout://cart" }]);
 });

@@ -74,7 +74,7 @@ globalThis.__plumbProbe = {
 ## Busy reasons
 
 A `busy` message lists why the page is not settled. Most reasons are free
-text for people to read, such as `fetch GET /api/cart`. Four have a fixed
+text for people to read, such as `fetch GET /api/cart`. Five have a fixed
 meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
 - `load`: the probe is fresh and its page has not fired `load`. The first
@@ -103,6 +103,14 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   then has pending, which reaches the daemon as a `frame …` reason. The
   daemon advances every frame before the top-level document, and settles
   after that.
+- `lifecycle`: the daemon has just sent the app a lifecycle event
+  (`app.lifecycle`, [platforms.md](platforms.md)). Each one produces
+  exactly one `busy` whose only reason is `lifecycle`, sent by the
+  top-level document's probe when it sees the event (`visibilitychange`,
+  `pageshow` after a reload, or the navigation a link starts), before
+  the page's own handlers run. The daemon settles on the idle after it,
+  as it does after an input's mark. A push runs in a service worker,
+  which has no probe; platforms.md says how Plumb settles after one.
 
 ## The clock probe
 
@@ -145,9 +153,108 @@ the animations the page drives, `Math.random` and
   `{"type": "clock.escaped", "api": ..., "detail": ...}`, and the daemon
   records it on the clock stream and declares it as nondeterminism.
 
+## Service probes
+
+A service probe runs inside a service (see [`services.md`](services.md)),
+loaded at start-up with no change to the application:
+
+- Node.js (20.6 or later): Plumb appends `--import=<probe>` to any
+  `NODE_OPTIONS` the service has, so wrappers such as `npm start` load it
+  too.
+- Python: Plumb puts a directory first on `PYTHONPATH` whose
+  `sitecustomize.py` loads the probe and then imports any `sitecustomize`
+  the interpreter would otherwise have found.
+
+Probes for different languages
+follow this one contract, and one conformance suite checks each. The
+messages are `ServiceProbeMessage` (probe to daemon) and
+`ServiceProbeCommand` (daemon to probe).
+
+### Connecting
+
+The probe connects outward and never opens a port. Plumb starts the
+service with three variables (`ServiceProbeEnv`):
+
+- `PLUMB_PROBE_URL`: the daemon's WebSocket URL for service probes;
+- `PLUMB_PROBE_TOKEN`: a token the daemon signed for this session and this
+  service. It admits one connection for each process (`hello`'s `pid`);
+- `PLUMB_SERVICE`: the service's name in `[services]`.
+
+Each message is one JSON text frame. The probe's first message is `hello`,
+with `protocol` 1, the token, the service's name, its runtime's version,
+its process id and the probe's own name and version. The daemon answers
+`welcome` with the session, the world's clock (`virtual` or `real`), the
+clock's position as a `Date.now` value, the seed and the service's
+declared periodic work, or closes the connection with a reason when the
+protocol is not one it speaks, or the token is wrong, for another service
+or already used by that process.
+
+A service can run several processes: workers forked by gunicorn or Node.js
+`cluster`, or a child process that loads the probe again. Each process
+connects on its own with its own `pid`, and a process forked after its
+parent connected reconnects in the child (`os.register_at_fork` in
+Python). The service is idle when every connected process is idle, and
+its clock moves when every process's clock has. A probe that cannot
+connect, or whose variables are missing, leaves the service running
+unchanged and reports nothing: the daemon then treats the service as one
+without a probe.
+
+### What the probe reports
+
+- `work`: the service's pending work (`ServiceWork`), sent whenever it
+  changes, and once immediately after `welcome`. Each item is a request
+  it is handling, a job queued or running, a timer due at or before the
+  clock's position that has not finished, a message sent and not yet
+  acknowledged, or work the application declared. The service is idle
+  when `items` is empty, leaving out items marked `periodic`.
+  `next_due_ms` is when the earliest timer not yet due falls due, leaving
+  out periodic work, so advancing to the next timer ends.
+- Each probe offers the application one call to declare work, in its own
+  language's style (such as `declare(id)`, which returns a function that
+  ends it). Work declared with the name of one of `welcome`'s `periodic`
+  entries is periodic: the probe marks it `periodic` and reports its `id`
+  as that name. Work the probe sees for itself (requests, jobs, timers) is
+  never periodic.
+  The daemon settles an action when the client and every service in the
+  slice are idle, and cross-checks each probe's claim against its own count
+  of the service's traffic still open in the world.
+- `record`: something the service did, for the service stream: a request
+  received or answered, a query, a job's step (`ServiceBody`), with its
+  origin, whose process is `service:<name>` for the service in `hello`
+  (the daemon drops any other). The probe takes the trace from the
+  `traceparent` header of the request it serves, and adds that header to
+  every HTTP call the service makes while serving it.
+  A query's `statement` is the text the driver sends, with its parameters
+  as the driver's placeholders and each run of whitespace as one space;
+  literals written into the text stay as they are.
+- `escaped`: a time source, thread or native extension the probe could not
+  take over, once per kind. The daemon records it on the clock stream and
+  declares it as nondeterminism.
+- `log`: as in the page.
+
+### What the daemon asks
+
+- `clock.advance` with `to_ms` runs every timer due at or before `to_ms`
+  in due order, then leaves the clock there, as in the page; `clock.now`
+  reads the clock. Both are answered by a `reply` with the same `id` and a
+  `ProbeClockState`. The daemon moves every service's clock and the
+  page's to the same position, the services first, and settles after.
+- Under a virtual clock the probe takes over the runtime's clock and
+  timers and seeds its random numbers with `seed`, as the page's clock
+  probe does. In Node.js that is `Date`, `performance.now`,
+  `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval` and
+  `setImmediate`; in Python `time.time`, `time.monotonic`,
+  `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
+  `utcnow` and `date.today`, and the asyncio loop's clock and timers.
+  Anything else that reads time or schedules on it is reported as
+  `escaped`. Under a real clock it takes nothing over and only reports.
+- A `reply` with `error` instead of `result` is a tool error, never a pass
+  or a fail.
+
 ## Changing it
 
-The channel name and the global's name are fixed. Adding a command means
-adding a `ProbeCommand` variant and its reply shape here and in the schema,
+The channel name and the global's name are fixed, as are the service
+probe's variables. Adding a command means adding a `ProbeCommand` or
+`ServiceProbeCommand` variant and its reply shape here and in the schema,
 in a contract pull request. Command types are names like `hitTest` or, for a
 family of commands, dotted names like `clock.advance`.

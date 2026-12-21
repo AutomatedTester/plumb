@@ -6,11 +6,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BUSY_REASONS, METHODS, PROBE_CHANNEL, PROBE_GLOBAL, request, snapshotId, snapshotInputs } from "../src/index.ts";
+import { BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, FORMS, LIFECYCLE_EVENTS, OWNERS, PLATFORM_NAMES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
 import type { ProbeCommand, ProbeHitTest, ProbeHook, ProbeMessage, ProbeSnapshot } from "../src/index.ts";
+import type { Event, ServiceBody, ServiceProbeCommand, ServiceProbeMessage, ServicesConfig } from "../src/index.ts";
 
 const spec = join(import.meta.dirname, "../../../spec");
 const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
@@ -21,6 +22,7 @@ addFormats(ajv);
 ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
 ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
 ajv.addSchema(read(join(spec, "world.schema.json")) as object);
+ajv.addSchema(read(join(spec, "services.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
   const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
@@ -28,7 +30,7 @@ function validate(schema: string, def: string, value: unknown): boolean {
   return fn(value) as boolean;
 }
 
-for (const schema of ["protocol", "timeline", "world"]) {
+for (const schema of ["protocol", "timeline", "world", "services"]) {
   for (const file of readdirSync(join(spec, "examples", schema)).filter((f) => f.endsWith(".json"))) {
     test(`${schema}/${file} is valid`, () => {
       const def = file.split(".")[0]!;
@@ -243,4 +245,134 @@ test("snapshot inputs fold in the device, clock and seed, as in Rust", async () 
     }),
     "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac",
   );
+});
+
+test("trace ids derive from the seed and the cause, as in Rust", async () => {
+  const a1 = await traceContext(0, "a1");
+  assert.deepEqual(a1, { trace_id: "e57fce2c132181f13b920beb08962d01", span_id: "4c379aa17da9771c" });
+  assert.deepEqual(await traceContext(1234, "a7"), { trace_id: "733fd853e598177dc98905af8c095bdc", span_id: "5d0e85c9f2bae11e" });
+});
+
+test("the service probe variables match the schema", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as { $defs: { ServiceProbeEnv: { const: string[] } } };
+  assert.deepEqual([...SERVICE_PROBE_ENV], schema.$defs.ServiceProbeEnv.const);
+});
+
+test("the services types describe schema-valid tables, probe messages and events", () => {
+  const config: ServicesConfig = {
+    services: {
+      cart: { start: ["node", "src/server.js"], runtime: "node", port: 4001, database: "checkout", periodic: [{ name: "retry", every_ms: 1000 }] },
+      inventory: { start: ["./bin/inventory"], runtime: "other", port: 4003, ready: "/status" },
+    },
+    slices: { checkout: { services: ["cart", "inventory"] } },
+    databases: { checkout: { engine: "postgres", migrations: "db/migrations" } },
+  };
+  assert.ok(validate("services", "ServicesConfig", config));
+  const trace_id = "e57fce2c132181f13b920beb08962d01";
+  const messages: ServiceProbeMessage[] = [
+    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "plumb-probe-node 0.1.0" },
+    { type: "work", items: [{ kind: "request", id: "POST /cart", trace_id }], next_due_ms: null },
+    { type: "escaped", api: "worker_threads" },
+    { type: "log", level: "info", text: "up" },
+    { type: "record", origin: { process: "service:cart", trace_id }, body: { kind: "job", phase: "queued", queue: "emails", job: "send", id: "1" } },
+    { type: "reply", id: 1, result: { now_ms: 0, fired: 0, pending: 0, next_due_ms: null } },
+    { type: "reply", id: 2, error: "no" },
+  ];
+  for (const m of messages) assert.ok(validate("protocol", "ServiceProbeMessage", m), JSON.stringify(m));
+  const commands: ServiceProbeCommand[] = [
+    { type: "welcome", session: "s1", clock: "virtual", now_ms: 0, seed: 0, periodic: [] },
+    { type: "clock.advance", id: 1, to_ms: 10 },
+    { type: "clock.now", id: 2 },
+  ];
+  for (const c of commands) assert.ok(validate("protocol", "ServiceProbeCommand", c), JSON.stringify(c));
+  const body: ServiceBody = { kind: "request", phase: "answered", method: "GET", path: "/cart", status: 200 };
+  const event: Event = { seq: 0, t: 0, stream: "service", run: "r1", cause: "a1", origin: { process: "service:cart", trace_id }, body };
+  assert.ok(validate("timeline", "Event", event));
+  const diverged: DivergeResult = {
+    run: "r9",
+    baseline: "r7",
+    outcome: "diverged",
+    aligned: 3,
+    same_inputs: false,
+    bytes: 400,
+    first: {
+      kind: "changed",
+      line: "the total differed",
+      process: "browser",
+      event,
+      counterpart: { ...event, run: "r7" },
+      causes: [{ process: "service:pricing", line: "a query returned 2 rows where it returned 1", seq: 2, baseline_seq: 2 }],
+      frames: {},
+    },
+  };
+  assert.ok(validate("protocol", "DivergeResult", diverged));
+});
+
+test("database inputs fold into a snapshot's inputs, as in Rust", async () => {
+  const migrations = `sha256:${"ab".repeat(32)}`;
+  const checkout = await databaseInputs(migrations, `sha256:${"cd".repeat(32)}`);
+  assert.equal(checkout, "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414");
+  const audit = await databaseInputs(migrations);
+  assert.equal(audit, "sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03");
+  const inputs = "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28";
+  assert.equal(await foldDatabases(inputs, { checkout }), "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39");
+  assert.equal(await foldDatabases(inputs, { checkout, audit }), "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60");
+});
+
+test("contract.check and the world for services are schema-valid", () => {
+  const check = request(12, "contract.check", { service: "pricing", direction: "receiver" });
+  assert.ok(validate("protocol", "Request", check));
+  assert.ok(validate("protocol", "ContractCheckParams", check.params));
+  const world: World = {
+    slice: "checkout",
+    faults: [
+      { kind: "latency", match: { url: "http://pricing/*", from: "cart" }, ms: 10 },
+      { kind: "partition", between: ["browser", "cart"] },
+    ],
+    redact: { headers: ["authorization"], query: ["token"], fields: ["card.number"], fill: { authorization: "TOKEN" } },
+    snapshots: { cart: { setup: "s.ts", databases: ["checkout"] } },
+  };
+  assert.ok(validate("world", "World", world));
+});
+
+test("every method has one MCP tool and one CLI command, as in Rust", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as {
+    $defs: { BoundedMethods: { const: string[] }; Capability: { enum: string[] } };
+  };
+  const tools = new Set<string>();
+  const commands = new Set<string>();
+  for (const m of METHODS) {
+    const tool = mcpToolName(m);
+    assert.ok(validate("protocol", "McpToolName", tool), tool);
+    assert.equal(methodOfMcpTool(tool), m);
+    tools.add(tool);
+    commands.add(cliCommand(m).join(" "));
+  }
+  assert.equal(tools.size, METHODS.length);
+  assert.equal(commands.size, METHODS.length);
+  assert.deepEqual(cliCommand("session.new"), ["session", "new"]);
+  assert.equal(methodOfMcpTool("no_such_tool"), undefined);
+  assert.deepEqual([...BOUNDED_METHODS], schema.$defs.BoundedMethods.const);
+  assert.deepEqual([...CAPABILITIES], schema.$defs.Capability.enum);
+});
+
+test("agent methods are schema-valid", () => {
+  const fork = request(13, "session.fork", { run: "r20", seq: 41, capabilities: ["promote"] });
+  assert.ok(validate("protocol", "Request", fork));
+  assert.ok(validate("protocol", "SessionForkParams", fork.params));
+  assert.ok(validate("protocol", "SessionPromoteParams", request(14, "session.promote", { session: "s5", name: "t", language: "typescript" }).params));
+  assert.ok(validate("protocol", "HandleReadParams", request(15, "handle.read", { handle: "h:r1.items" }).params));
+  assert.ok(validate("protocol", "GraphGapsParams", request(16, "graph.gaps", { lists: ["unexercised"] }).params));
+  assert.ok(validate("protocol", "SessionNewParams", request(17, "session.new", { capabilities: ["fork"] }).params));
+});
+
+test("platform, owner and lifecycle names match the schema", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as { $defs: Record<string, any> };
+  assert.deepEqual([...OWNERS], schema.$defs.Owner.enum);
+  assert.deepEqual([...LIFECYCLE_EVENTS], schema.$defs.Lifecycle.enum);
+  assert.deepEqual([...PLATFORM_NAMES], schema.$defs.Platform.properties.name.enum);
+  assert.deepEqual([...FORMS], schema.$defs.Platform.properties.form.enum);
+  const open = request(18, "app.lifecycle", { session: "s2", event: "open_link", url: "checkout://cart" });
+  assert.ok(validate("protocol", "Request", open));
+  assert.ok(validate("protocol", "AppLifecycleParams", open.params));
 });

@@ -1,0 +1,27 @@
+{
+  "services": {
+    "cart": {
+      "start": ["node", "src/server.js"],
+      "dir": "examples/checkout/cart",
+      "runtime": "node",
+      "port": 4001,
+      "database": "checkout",
+      "periodic": [{ "name": "order-email-retry", "every_ms": 600000 }]
+    },
+    "pricing": {
+      "start": ["python", "-m", "pricing"],
+      "dir": "examples/checkout/pricing",
+      "runtime": "python",
+      "port": 4002,
+      "ready": "/healthz",
+      "env": { "PRICING_CURRENCY": "GBP" }
+    }
+  },
+  "slices": {
+    "checkout": { "services": ["cart", "pricing"] },
+    "cart-only": { "services": ["cart"] }
+  },
+  "databases": {
+    "checkout": { "engine": "postgres", "migrations": "examples/checkout/db/migrations" }
+  }
+}

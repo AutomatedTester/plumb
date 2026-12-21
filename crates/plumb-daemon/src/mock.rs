@@ -74,6 +74,19 @@ impl Dispatch for Mock {
                 "run": RUN, "baseline": "r0", "outcome": "same", "aligned": 1,
                 "same_inputs": true, "bytes": 0
             }),
+            Method::HandleRead => json!({"value": [], "bytes": 2, "handles": []}),
+            Method::SessionFork => json!({
+                "session": SESSION, "run": RUN, "from": {"run": "r0", "seq": 0},
+                "replayed": 0, "capabilities": []
+            }),
+            Method::SessionPromote => json!({
+                "path": "suite/mock.e2e.ts", "test": "mock", "run": RUN, "code": ""
+            }),
+            Method::GraphGaps => json!({"base": "0".repeat(40), "bytes": 0, "handles": []}),
+            Method::AppLifecycle => json!({"version": 0, "seq": 0}),
+            Method::ContractCheck => json!({
+                "outcome": "pass", "run": RUN, "checked": 0, "findings": [], "bytes": 0
+            }),
             Method::ClockNow => json!({
                 "mode": "virtual", "t": 0, "wall_ms": 946_684_800_000_u64, "pending": 0
             }),

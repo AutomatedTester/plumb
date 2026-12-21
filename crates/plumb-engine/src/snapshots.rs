@@ -94,6 +94,7 @@ pub(crate) fn get(store: &Store, mode: Mode, id: &str) -> EngineResult<(Snapshot
             NextCall {
                 method: Method::SnapshotSave,
                 params: None,
+                why: None,
             },
         ])
     };
@@ -176,6 +177,7 @@ mod tests {
             name: "n".into(),
             blob: blob.0,
             bytes: 2,
+            databases: None,
         };
         put(&store, Mode::Replay, &info).unwrap();
         assert_eq!(
@@ -195,6 +197,7 @@ mod tests {
             name: "n".into(),
             blob: format!("sha256:{}", "cd".repeat(32)),
             bytes: 2,
+            databases: None,
         };
         put(&store, Mode::Replay, &info).unwrap();
         let err = get(&store, Mode::Replay, &id()).unwrap_err();
