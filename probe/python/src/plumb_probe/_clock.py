@@ -13,6 +13,10 @@ moves only when the daemon sends ``clock.advance``. See spec/probe.md,
   at or before ``to_ms`` in due order (ties in the order they were set),
   each on its own loop's thread with the clock at its due time, letting
   the loop turn after each, then leaves the clock at ``to_ms``.
+- A timer a library sets for itself (aiohttp's keep-alive and timeouts,
+  say: see ``LIBRARIES``) is on the virtual clock too, and runs when the
+  clock passes it, but is not work, and not counted in ``pending`` or
+  ``next_due_ms``: the service is not waiting on it.
 - ``time.sleep`` and ``threading.Timer`` keep real time, and are reported
   as escaped.
 """
@@ -35,6 +39,10 @@ _real_monotonic = _time.monotonic
 _real_call_at = asyncio.base_events.BaseEventLoop.call_at
 _real_loop_time = asyncio.base_events.BaseEventLoop.time
 
+#: Libraries whose own timers (keep-alive, timeouts) the service does not
+#: wait on: a timer set from their code is the library's, not the service's.
+LIBRARIES = ("aiohttp", "aiohappyeyeballs")
+
 #: How long ``clock.advance`` waits for a loop to run one of its timers.
 RUN_TIMEOUT_S = 10.0
 
@@ -43,12 +51,14 @@ class _Timer(asyncio.TimerHandle):
     """An asyncio timer on the virtual clock. ``_when`` is in loop time
     (seconds since the clock started); ``due`` in ``Date.now`` milliseconds."""
 
-    def __init__(self, clock, due, seq, when, callback, args, loop, context):
+    def __init__(self, clock, due, seq, when, callback, args, loop, context, internal=False):
         super().__init__(when, callback, args, loop, context)
         self.clock = clock
         self.due = due
         self.seq = seq
         self.end = None
+        #: Set by a library for itself: runs on the clock, but is not work.
+        self.internal = internal
 
     def cancel(self):
         was = self._cancelled
@@ -94,18 +104,30 @@ class VirtualClock:
 
     def next_due(self):
         with self._lock:
-            self._drop_cancelled()
-            return self._pending[0][0] if self._pending else None
+            return self._next_due()
+
+    def _next_due(self):
+        self._drop_cancelled()
+        return min((due for due, _, t in self._pending if not t.internal and not t.cancelled()), default=None)
 
     def state(self, fired=0):
         with self._lock:
-            self._drop_cancelled()
             return {
                 "now_ms": self.now,
                 "fired": fired,
-                "pending": len(self._pending) + self._queued,
-                "next_due_ms": self._pending[0][0] if self._pending else None,
+                "pending": sum(1 for _, _, t in self._pending if not t.internal and not t.cancelled()) + self._queued,
+                "next_due_ms": self._next_due(),
             }
+
+    def _compact(self):
+        """Drops cancelled timers once they are most of those waiting, so a
+        service that sets and cancels timeouts while the clock stands still
+        does not keep them all."""
+        if len(self._pending) > 64:
+            live = [entry for entry in self._pending if not entry[2].cancelled()]
+            if len(live) * 2 < len(self._pending):
+                heapq.heapify(live)
+                self._pending = live
 
     def _drop_cancelled(self):
         while self._pending and self._pending[0][2].cancelled():
@@ -113,16 +135,21 @@ class VirtualClock:
 
     # -- asyncio -------------------------------------------------------------
 
-    def call_at(self, loop, when, callback, args, context):
-        """``loop.call_at`` on the virtual clock. ``when`` is loop time."""
+    def call_at(self, loop, when, callback, args, context, internal=False):
+        """``loop.call_at`` on the virtual clock. ``when`` is loop time.
+        ``internal`` marks a library's own timer, which is not work."""
         if self.released:
             return _real_call_at(loop, when, callback, *args, context=context)
         with self._lock:
             due = self.start + when * 1000.0
-            timer = _Timer(self, due, next(self._seq), when, callback, args, loop, context)
+            timer = _Timer(self, due, next(self._seq), when, callback, args, loop, context, internal)
             now = due <= self._now
             if not now:
                 heapq.heappush(self._pending, (due, timer.seq, timer))
+        if internal:
+            if now:
+                loop.call_soon(lambda: timer.cancelled() or timer._run())
+            return timer
         # Hooks run outside the lock: they take the probe's own.
         if now:
             self._queue(timer)
@@ -152,6 +179,10 @@ class VirtualClock:
         timer._loop.call_soon(run)
 
     def _cancelled(self, timer):
+        with self._lock:
+            self._compact()
+        if timer.internal:
+            return
         end = None
         with self._lock:
             if timer.end is not None:
@@ -181,6 +212,11 @@ class VirtualClock:
                     break
                 due, _, timer = heapq.heappop(self._pending)
                 self._now = max(self._now, due)
+            if timer.internal:
+                # Not the service's: it runs if its loop can, and never
+                # holds the clock up.
+                self._run_internal(timer)
+                continue
             fired += 1
             self._run_on_loop(timer)
             self._hooks.changed()
@@ -214,6 +250,15 @@ class VirtualClock:
             return  # The loop has closed: its timers will never run.
         if not done.wait(RUN_TIMEOUT_S):
             raise RuntimeError("the event loop did not run a timer due at %r within %ss" % (timer.due, RUN_TIMEOUT_S))
+
+    def _run_internal(self, timer):
+        loop = timer._loop
+        if loop.is_closed() or not loop.is_running():
+            return
+        try:
+            self._run_on_loop(timer)
+        except RuntimeError:
+            pass
 
     def release(self):
         """Hands the clock to real time, for when the daemon has gone: it runs
@@ -264,6 +309,18 @@ class _RealInstanceCheck(type):
 
     def __subclasscheck__(cls, sub):
         return issubclass(sub, cls._real)
+
+
+def _set_by_library():
+    """Whether the code that set a timer, the first frame outside asyncio
+    and the probe, is one of the ``LIBRARIES``."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_globals.get("__name__") or ""
+        if not (name == "asyncio" or name.startswith(("asyncio.", "plumb_probe."))):
+            return name.split(".", 1)[0] in LIBRARIES
+        frame = frame.f_back
+    return False
 
 
 class _ReportImport(importlib.abc.MetaPathFinder):
@@ -352,7 +409,7 @@ def install(clock, escaped):
         if when is None:
             raise TypeError("when cannot be None")
         self._check_closed()
-        return clock.call_at(self, when, callback, args, context)
+        return clock.call_at(self, when, callback, args, context, _set_by_library())
 
     BaseEventLoop.call_at = call_at
 

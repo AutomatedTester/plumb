@@ -69,7 +69,7 @@ class ServerTest(unittest.TestCase):
             """
             seen = []
             async def hello(request):
-                seen.append(probe.work.items())
+                seen.append([i for i in probe.work.items() if i["kind"] == "request"])
                 seen.append(_http.trace.get().trace_id)
                 return web.Response(text="hello")
             async def missing(request):
@@ -124,7 +124,7 @@ class ServerTest(unittest.TestCase):
             SERVE,
             """
             async def hello(request):
-                return web.Response(text=str(len(probe.work.items())))
+                return web.Response(text=str(len([i for i in probe.work.items() if i["kind"] == "request"])))
 
             async def main():
                 app = web.Application()
@@ -153,7 +153,8 @@ class ClientTest(unittest.TestCase):
             during = []
             async def echo(request):
                 echoed.append(request.headers.get("traceparent"))
-                during.append([i for i in probe.work.items() if i["kind"] == "message"])
+                # The test's own call to /call is work too: only the calls to /echo.
+                during.append([i for i in probe.work.items() if i["kind"] == "message" and i["id"].endswith("/echo")])
                 return web.Response(text="echo")
 
             async def call(request):

@@ -14,21 +14,24 @@ probes"; `probe/conformance` checks it.
   daemon cannot be reached or refuses it, the service runs unchanged. A
   process forked after it connected (gunicorn's workers, say) connects on
   its own (`os.register_at_fork`).
-- **Work.** Each request an `http.server` handler (and so `wsgiref`) is
-  serving, each `http.client` call (`urllib.request`, `urllib3`,
-  `requests`) not yet answered, each asyncio timer due now and each piece
+- **Work.** Each request an `http.server` handler (and so `wsgiref`) or
+  an aiohttp server is serving, each `http.client` call (`urllib.request`,
+  `urllib3`, `requests`) or aiohttp `ClientSession` call not yet answered, each asyncio timer due now and each piece
   of declared work, sent as `work` whenever it changes.
 - **Records.** Each request, when received and when answered.
 - **The trace.** A request's `traceparent` is kept in a `ContextVar` while
-  it is served and added to every `http.client` call made meanwhile that
-  has none of its own.
+  it is served and added to every `http.client` or aiohttp call made
+  meanwhile that has none of its own. aiohttp is instrumented when it is
+  imported, before or after the probe starts.
 - **The clock.** Under a virtual clock: `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
   `utcnow` and `today`, `datetime.date.today`, the asyncio loop's clock and
   timers (`asyncio.sleep`, `call_later`, `call_at`, timeouts), and the
   `random` module and `uuid.uuid4`, seeded (a forked worker reseeds from
   the seed and which fork it is). `time.localtime`, `gmtime`, `ctime` and
-  `strftime` read it when given no time. `time.sleep`, `threading.Timer`
+  `strftime` read it when given no time. Timers aiohttp sets for itself
+  (keep-alive, timeouts) run on the virtual clock but are not work and
+  not counted as pending, so the service is never waiting on them. `time.sleep`, `threading.Timer`
   and uvloop keep real time and are reported as `escaped`. The standard
   library's timed waits (`queue`, `subprocess`, `selectors`,
   `socketserver`, `concurrent.futures`) keep real time, so they still end;
@@ -50,10 +53,14 @@ done = declare("order-email-retry")
 done()
 ```
 
-Not yet: aiohttp and ASGI servers and clients, and database query and job
-records (`query` and `job` in `ServiceBody`).
+Not yet: ASGI servers, and database query and job records (`query` and
+`job` in `ServiceBody`).
+
+The tests run in an environment in `dist/venv` that holds the libraries
+the probe instruments (`test/requirements.txt`); `npm run build` makes it
+with `python3`, and the conformance suite serves with it too.
 
 ```sh
-npm test -w probe/python        # unit tests (python3 -m unittest)
+npm test -w probe/python        # unit tests (python3 -m unittest, in dist/venv)
 npm test -w probe/conformance   # the shared contract suite
 ```
