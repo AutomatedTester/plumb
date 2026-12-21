@@ -27,11 +27,15 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// took the free one first.
 const PORT_TRIES: usize = 3;
 
-/// A running server. Dropping it kills the server and deletes its data.
+/// How long dropping a server waits for it to stop before it is killed.
+const DROP_GRACE: Duration = Duration::from_secs(1);
+
+/// A running server. Dropping it stops the server and deletes its data;
+/// [`Postgres::stop`] does so without blocking the thread.
 #[derive(Debug)]
 pub struct Postgres {
-    // Before `dir`, so a dropped server is killed before its data goes.
-    server: Child,
+    // Before `dir`, so a dropped server has stopped before its data goes.
+    server: Server,
     bin: PathBuf,
     port: u16,
     dir: TempDir,
@@ -143,7 +147,7 @@ impl Postgres {
     /// Stops the server, closing every connection at once, and deletes its
     /// data.
     pub async fn stop(mut self) -> ToolResult<()> {
-        halt(&mut self.server).await;
+        self.server.halt().await;
         let path = self.dir.path().to_path_buf();
         self.dir
             .close()
@@ -152,11 +156,11 @@ impl Postgres {
 }
 
 /// Starts the server on `port` and waits until it accepts connections.
-async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Child> {
+async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Server> {
     let path = dir.join("log");
     let log = std::fs::File::create(&path)
         .map_err(|e| internal(format!("cannot write {}: {e}", path.display())))?;
-    let mut server = Command::new(bin.join("postgres"))
+    let server = Command::new(bin.join("postgres"))
         .arg("-D")
         .arg(data)
         .arg("-k")
@@ -172,13 +176,17 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Chi
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| internal(format!("cannot start Postgres: {e}")))?;
+    let mut server = Server(server);
     let deadline = Instant::now() + START_TIMEOUT;
     let why = loop {
-        if let Some(status) = server.try_wait().ok().flatten() {
+        if let Some(status) = server.0.try_wait().ok().flatten() {
             break format!("exited ({status}) before it accepted connections");
         }
+        // Through the socket in its own directory: another server may have
+        // taken the port, and would answer there.
         let ready = Command::new(bin.join("pg_isready"))
-            .args(["--quiet", "--host=127.0.0.1", "--username=postgres"])
+            .args(["--quiet", "--username=postgres", "--host"])
+            .arg(dir)
             .args(["--port", &port.to_string()])
             .status()
             .await;
@@ -186,7 +194,7 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Chi
             return Ok(server);
         }
         if Instant::now() >= deadline {
-            halt(&mut server).await;
+            server.halt().await;
             break format!("did not accept connections in {START_TIMEOUT:?}");
         }
         sleep(START_EVERY).await;
@@ -198,19 +206,43 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Chi
     )))
 }
 
-/// Stops a server without waiting for its clients (SIGQUIT is Postgres's
-/// immediate shutdown), killing it after a grace period.
-async fn halt(server: &mut Child) {
-    if let Some(pid) = server.id() {
-        let _ = Command::new("kill")
-            .args(["-QUIT", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+/// The server's process, stopped by SIGQUIT, Postgres's immediate shutdown:
+/// it does not wait for clients, and unlike a kill it frees the server's
+/// shared memory, which outlives the process.
+#[derive(Debug)]
+struct Server(Child);
+
+impl Server {
+    async fn halt(&mut self) {
+        self.quit();
+        if timeout(STOP_GRACE, self.0.wait()).await.is_err() {
+            let _ = self.0.kill().await;
+        }
     }
-    if timeout(STOP_GRACE, server.wait()).await.is_err() {
-        let _ = server.kill().await;
+
+    fn quit(&self) {
+        // No id once it has been waited for, so no other process is hit.
+        if let Some(pid) = self.0.id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-QUIT", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.quit();
+        let deadline = std::time::Instant::now() + DROP_GRACE;
+        while matches!(self.0.try_wait(), Ok(None)) {
+            if std::time::Instant::now() >= deadline {
+                let _ = self.0.start_kill();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
