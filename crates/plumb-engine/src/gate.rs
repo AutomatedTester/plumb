@@ -104,6 +104,12 @@ impl SessionGate {
         }
     }
 
+    /// The session is opening its app at `url`: the first such origin is
+    /// the app's, which tapes write as `{app}` (`spec/world.md`, "Tapes").
+    pub(crate) fn opening_app(&self, url: &str) {
+        self.interceptor.set_app_origin(url);
+    }
+
     /// The requests refused so far, each named `METHOD url`.
     pub(crate) fn refused(&self) -> Vec<String> {
         self.interceptor
