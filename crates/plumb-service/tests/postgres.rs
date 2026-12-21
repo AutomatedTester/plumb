@@ -11,7 +11,10 @@ async fn server() -> Option<Postgres> {
         Ok(pg) => Some(pg),
         Err(e) if std::env::var("PLUMB_REQUIRE_POSTGRES").as_deref() == Ok("1") => panic!("{e}"),
         Err(e) => {
-            eprintln!("skipped: {e}");
+            let why = e.to_string();
+            let cannot_run = why.contains("no Postgres found") || why.contains("run as root");
+            assert!(cannot_run, "{why}");
+            eprintln!("skipped: {why}");
             None
         }
     }
@@ -85,6 +88,7 @@ async fn a_migration_that_fails_is_a_tool_error_naming_its_file() {
     let missing = pg.create("cart", &dir.path().join("none")).await;
     let error = missing.unwrap_err().to_string();
     assert!(error.contains("cart") && error.contains("none"), "{error}");
+    pg.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -95,4 +99,23 @@ async fn a_stopped_server_leaves_nothing_behind() {
     pg.stop().await.unwrap();
     assert!(!dir.exists());
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[tokio::test]
+async fn a_dropped_server_stops_cleanly() {
+    let Some(pg) = server().await else { return };
+    let (dir, port) = (pg.dir().to_path_buf(), pg.port());
+    // The key of its shared memory, which a killed server leaves behind.
+    let lock = std::fs::read_to_string(dir.join("data/postmaster.pid")).unwrap();
+    let key = lock.lines().nth(6).unwrap_or_default();
+    let key = key.split_whitespace().nth(1).map(str::to_owned);
+    drop(pg);
+    assert!(!dir.exists());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    let left = std::fs::read_to_string("/proc/sysvipc/shm").unwrap_or_default();
+    let ids = |l: &str| l.split_whitespace().nth(1).map(str::to_owned);
+    assert!(
+        key.is_none() || !left.lines().skip(1).any(|l| ids(l) == key),
+        "{left}"
+    );
 }
