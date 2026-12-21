@@ -45,7 +45,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::gate::{Decision, Gate, Mode};
+use crate::{
+    gate::{Decision, Gate, Mode},
+    tape,
+};
 
 /// Response headers a tape leaves out: record mode tapes the decoded body,
 /// so the wire's encoding and length no longer describe it, and the rest
@@ -162,6 +165,9 @@ pub struct Report {
 #[derive(Debug, Default)]
 struct State {
     handled: Vec<Handled>,
+    /// The app's origin, from the session's first `app.open`: tapes write
+    /// it as `{app}`.
+    app_origin: Option<String>,
     /// Record mode: one slot per request sent, filled when it completes.
     slots: Vec<Option<TapeEntry>>,
     waiting: HashMap<(String, u64), (usize, TapeRequest)>,
@@ -307,6 +313,17 @@ impl Interceptor {
         me.stop = Some(stop);
         me.task = Some(tokio::spawn(task.run(events, stopped)));
         Ok(me)
+    }
+
+    /// Sets the app's origin from `url`, the URL the session opens the app
+    /// at (spec/world.md, "Tapes"). Call it before navigating there. The
+    /// first URL with a network origin sets it, and later calls change
+    /// nothing; one with none, such as `about:blank`, sets nothing.
+    pub fn set_app_origin(&self, url: &str) {
+        let mut state = lock(&self.state);
+        if state.app_origin.is_none() {
+            state.app_origin = tape::app_origin(url);
+        }
     }
 
     /// The requests refused so far, by method and URL: each fails the test.
@@ -517,6 +534,15 @@ fn is_browser_favicon(params: &Value) -> bool {
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// Whether a request is for a snapshot restore page
+/// ([`crate::snapshot::RESTORE_PATH`] on any origin), which
+/// [`crate::snapshot::restore`] answers itself: the gate leaves it alone.
+fn is_restore_page(params: &Value) -> bool {
+    let url = params["request"]["url"].as_str().unwrap_or_default();
+    let before_query = url.split(['?', '#']).next().unwrap_or_default();
+    on_the_network(url) && before_query.ends_with(crate::snapshot::RESTORE_PATH)
 }
 
 /// Whether a request for `url` goes to the network, where the gate applies.
@@ -749,6 +775,14 @@ impl Task {
                 .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(mine)))
     }
 
+    /// Whether another intercept, besides the gate's, holds the request.
+    fn held_by_another(&self, params: &Value) -> bool {
+        params["intercepts"].as_array().is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id.as_str().is_some() && id.as_str() != self.intercept.as_deref())
+        })
+    }
+
     async fn before_request(&mut self, params: &Value) -> ToolResult<()> {
         let hop = (
             params["request"]["request"]
@@ -780,7 +814,9 @@ impl Task {
             ));
             return Ok(());
         }
-        if !self.ours(params) {
+        // Snapshot restore answers its own pages with its own intercept;
+        // one that no other intercept holds is the gate's to answer.
+        if !self.ours(params) || (is_restore_page(params) && self.held_by_another(params)) {
             return Ok(());
         }
         let request = &params["request"];
@@ -789,6 +825,10 @@ impl Task {
         let url = request["url"].as_str().unwrap_or_default().to_owned();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let periodic = self.gate.is_poll(&method, &url);
+        let app = lock(&self.state).app_origin.clone();
+        if let (Some(app), None) = (&app, self.gate.app_origin()) {
+            self.gate.set_app_origin(app);
+        }
         let decision = self.gate.decide(&method, &url);
         let favicon = is_browser_favicon(params)
             && matches!(decision, Ok(Decision::Refused | Decision::Record));
@@ -844,7 +884,7 @@ impl Task {
                         slot,
                         TapeRequest {
                             method: method.clone(),
-                            url: url.clone(),
+                            url: tape::to_taped(&url, app.as_deref()),
                             headers,
                             body: None,
                             encoding: None,
@@ -1075,6 +1115,7 @@ impl Task {
             return None;
         }
         let mut state = lock(&self.state);
+        let taped_url = tape::to_taped(&url, state.app_origin.as_deref());
         // A copy, so asking uses up no tape entry.
         match self.gate.clone().decide(&method, &url) {
             // The gate would have sent it to the network as well.
@@ -1086,7 +1127,7 @@ impl Task {
                     slot,
                     TapeRequest {
                         method,
-                        url,
+                        url: taped_url,
                         headers: recorded_request_headers(&request["headers"]),
                         body: None,
                         encoding: None,

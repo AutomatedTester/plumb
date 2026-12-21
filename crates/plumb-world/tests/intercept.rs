@@ -12,6 +12,7 @@ use plumb_browser::{
     BrowserSession,
 };
 use plumb_protocol::{
+    protocol::{SnapshotOrigin, SnapshotState},
     timeline::AnsweredBy,
     world::{
         BodyEncoding, Fixture, FixtureResponse, HeaderValue, NetworkMode, RequestMatch, Tape,
@@ -450,6 +451,140 @@ async fn a_tape_answers_in_replay() {
     assert_eq!(
         verdicts,
         vec![tape_entry(0), tape_entry(1), Verdict::Refused]
+    );
+}
+
+/// Snapshot restore answers its own pages with its own intercept while the
+/// gate is on: the gate leaves them alone and never refuses them.
+#[tokio::test]
+async fn the_gate_leaves_snapshot_restore_pages_to_restore() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    let state = SnapshotState {
+        cookies: Vec::new(),
+        origins: vec![SnapshotOrigin {
+            origin: "http://restored.test:8123".into(),
+            local_storage: BTreeMap::from([("runs".into(), "2".into())]),
+            session_storage: BTreeMap::new(),
+            indexed_db: Vec::new(),
+        }],
+    };
+    within(plumb_world::snapshot::restore(
+        browser.bidi(),
+        "default",
+        browser.context(),
+        &state,
+    ))
+    .await
+    .unwrap();
+    // Without restore, the app's own request for that path is gated.
+    let page = format!(
+        "fetch('http://restored.test:8123{}?q').then(r => 'answered', e => 'refused')",
+        plumb_world::snapshot::RESTORE_PATH
+    );
+    let fetched = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": page,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(fetched["result"]["value"], "refused", "{fetched}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let verdicts: Vec<_> = report
+        .handled
+        .iter()
+        .filter(|h| h.url.contains(plumb_world::snapshot::RESTORE_PATH))
+        .map(|h| (h.url.clone(), h.verdict.clone()))
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![(
+            format!(
+                "http://restored.test:8123{}?q",
+                plumb_world::snapshot::RESTORE_PATH
+            ),
+            Verdict::Refused
+        )]
+    );
+}
+
+/// The app is served on a port chosen per run: its origin is taped as
+/// `{app}`, and the tape replays on another origin with no server at all.
+#[tokio::test]
+async fn a_tape_replays_the_app_on_any_origin() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    gate.set_app_origin(&format!("{origin}/"));
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&browser, &format!("{origin}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let urls: Vec<_> = report
+        .recorded
+        .iter()
+        .map(|e| e.request.url.clone())
+        .collect();
+    assert_eq!(urls, vec!["{app}/", "{app}/api"]);
+
+    let tape = Tape {
+        version: 1,
+        test: "t".into(),
+        recorded_at: "2026-12-20T15:00:00Z".into(),
+        entries: report.recorded,
+    };
+    // A host nothing serves: only the tape can answer.
+    let elsewhere = "http://replayed.test:8123";
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Replay, Some(tape)),
+    ))
+    .await
+    .unwrap();
+    gate.set_app_origin(&format!("{elsewhere}/"));
+    within(browser.navigate(&format!("{elsewhere}/")))
+        .await
+        .unwrap();
+    assert_eq!(page_text(&browser).await, "served");
+    assert_eq!(
+        fetch(&browser, &format!("{elsewhere}/api")).await,
+        json!({"status": 200, "body": "{\"from\":\"server\"}"})
+    );
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    assert!(
+        report
+            .handled
+            .iter()
+            // Firefox also asks for the favicon itself.
+            .filter(|h| h.verdict != Verdict::BrowserFavicon)
+            .all(|h| matches!(h.verdict, Verdict::Answered(Some(AnsweredBy::Tape { .. })))),
+        "{:?}",
+        report.handled
     );
 }
 

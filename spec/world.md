@@ -87,6 +87,20 @@ the name after `::`. Two tests that map to the same tape path are a tool
 error when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
 
+The app's origin is the origin of the session's first `app.open` to a
+network URL (not `about:blank`): the app
+under test, which a suite often serves on a port chosen per run. A tape
+writes that origin as `{app}`, so `http://127.0.0.1:41733/runs` is taped
+as `{app}/runs`, and in replay `{app}` stands for the current session's app
+origin. A tape therefore replays whatever port the app is served on, and
+in replay the app need not be served at all: the session opens any origin
+nothing else uses, and the tape answers it before the browser connects.
+Requests made before the first `app.open`, and requests to any other
+origin, are taped as they are, and an entry that names the app's URL as it
+was still answers that URL. Divergence compares URLs the same way. The
+drift job skips `{app}` entries: the app is the code under test, not a
+source that drifts.
+
 A tape (`Tape`) lists its exchanges in the order they were recorded. A body
 is UTF-8 text unless `encoding` is `base64`. A header sent more than once,
 such as `set-cookie`, keeps each value in a list. Record mode runs the test once
@@ -159,6 +173,15 @@ the app's. A cookie keeps the time it had left when the snapshot was saved
 has its cookies, each for the time it had left. `snapshot.restore` answers
 `not_found` (next: `snapshot.save`) for an id nothing has saved. Snapshots
 hold browser state only; server state comes from tapes.
+
+The `[world]` table's `snapshot`, after the test's overrides, names the
+snapshot a session's test starts from. `session.new` computes its key from
+the build graph, restores it when it has been saved, and says which in its
+result (`SessionSnapshot`). When it has not been saved, that session only
+builds it: its run is not recorded as a run of the test, so it is never a
+baseline. The client builds the state with the setup function in that
+session, saves it with `snapshot.save` and that key, ends the session and
+starts a new one for the test, which is restored from it.
 
 A run that starts from a snapshot records it on the action stream when the
 restore finishes, before the app opens: `SnapshotRestoredBody` in
