@@ -7,16 +7,12 @@ use serde_json::Value;
 /// The budget for a reply whose call gave no `max_bytes`.
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024;
 
-const PREFIX: &str = "h:";
 /// Marks a hex-encoded node id.
 const HEX: &str = "x.";
-/// Marks a handle that continues a node's children from an offset.
-const AT: &str = "at.";
 
 fn plain(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with(HEX)
-        && !id.starts_with(AT)
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -43,41 +39,6 @@ pub(crate) fn decode(part: &str) -> Option<String> {
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     String::from_utf8(bytes).ok()
-}
-
-/// The handle for a node whose children were cut. Ids that the handle
-/// pattern allows are used as they are; others are hex-encoded.
-pub fn handle_for(node_id: &str) -> String {
-    format!("{PREFIX}{}", encode(node_id))
-}
-
-/// The handle for the rest of a node's children, from `offset` on.
-pub fn handle_at(node_id: &str, offset: usize) -> String {
-    if offset == 0 {
-        return handle_for(node_id);
-    }
-    format!("{PREFIX}{AT}{offset}.{}", encode(node_id))
-}
-
-/// The node id and child offset a handle refers to, or `None` if it is not
-/// one of ours.
-pub fn parse_handle(handle: &str) -> Option<(String, usize)> {
-    let rest = handle.strip_prefix(PREFIX)?;
-    match rest.strip_prefix(AT) {
-        None => Some((decode(rest)?, 0)),
-        Some(at) => {
-            let (offset, part) = at.split_once('.')?;
-            if offset.is_empty() || !offset.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            Some((decode(part)?, offset.parse().ok()?))
-        }
-    }
-}
-
-/// The node id a handle refers to, or `None` if it is not one of ours.
-pub fn node_for_handle(handle: &str) -> Option<String> {
-    parse_handle(handle).map(|(id, _)| id)
 }
 
 /// The subtree rooted at `id`, if the tree has one.
@@ -157,17 +118,7 @@ fn tree_result(version: u64, root: Node, handles: Vec<String>) -> TreeGetResult 
 /// many of them as fit are sent without their own children, and a handle
 /// continues from the first one left out. At least one child is always
 /// sent, so following handles always reaches every node.
-pub fn tree(
-    version: u64,
-    start: &Node,
-    offset: usize,
-    depth: Option<u64>,
-    max_bytes: Option<u64>,
-) -> TreeGetResult {
-    tree_with(version, start, offset, depth, max_bytes, &handle_at)
-}
-
-/// [`tree`], with handles made by `mk`.
+/// Handles are made by `mk`.
 pub fn tree_with(
     version: u64,
     start: &Node,
@@ -288,19 +239,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_ids_cannot_be_mistaken_for_encoded_ones() {
-        for id in ["x.6869", "at.3.n1"] {
-            assert_eq!(node_for_handle(&handle_for(id)).as_deref(), Some(id));
+    fn node_ids_survive_encoding_whatever_they_hold() {
+        for id in ["n1", "x.6869", "weird id/with:chars", "ünïcode", ""] {
+            let part = encode(id);
+            assert!(part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')));
+            assert_eq!(decode(&part).as_deref(), Some(id));
         }
-    }
-
-    #[test]
-    fn continuation_handles_carry_their_offset() {
-        for id in ["list", "row/7", "at.1.x"] {
-            let h = handle_at(id, 12);
-            assert_eq!(parse_handle(&h), Some((id.to_string(), 12)));
-        }
-        assert_eq!(parse_handle("h:at..list"), None);
-        assert_eq!(parse_handle("h:at.-1.list"), None);
+        assert_eq!(decode("x.zz"), None);
     }
 }

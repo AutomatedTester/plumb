@@ -9,9 +9,9 @@
 //!   once the tree moves to another version or the session ends.
 //! - `h:e.<run>.<from>.<to>.<streams>`: a run's events from seq `from`, as
 //!   `timeline.query` would select them. It lasts as long as the run.
-//! - `h:s.<daemon>.<n>`: the rest of a cut list, kept in this daemon's
-//!   stash. It lasts while the daemon runs, unless the stash grows past
-//!   [`STASH_BYTES`] and drops it as one of its oldest parts.
+//! - `h:s.<daemon>.<n>.<offset>`: a cut list from `offset` on, kept in
+//!   this daemon's stash. It lasts while the daemon runs, unless the stash
+//!   grows past [`STASH_BYTES`] and drops it as one of its oldest parts.
 //!
 //! Session and run ids are hex-encoded, so no id can break the pattern.
 
@@ -44,6 +44,7 @@ pub enum Handle {
     Stash {
         daemon: String,
         n: u64,
+        offset: usize,
     },
 }
 
@@ -114,7 +115,7 @@ impl Handle {
                     .unwrap_or_default();
                 format!("h:e.{}.{from}.{to}.{mask}", hex(run))
             }
-            Handle::Stash { daemon, n } => format!("h:s.{daemon}.{n}"),
+            Handle::Stash { daemon, n, offset } => format!("h:s.{daemon}.{n}.{offset}"),
         }
     }
 
@@ -170,13 +171,17 @@ impl Handle {
                 })
             }
             "s" => {
-                let (daemon, n) = rest.split_once('.')?;
+                let parts: Vec<&str> = rest.split('.').collect();
+                let [daemon, n, offset] = parts[..] else {
+                    return None;
+                };
                 if daemon.is_empty() || !daemon.bytes().all(|b| b.is_ascii_alphanumeric()) {
                     return None;
                 }
                 Some(Handle::Stash {
                     daemon: daemon.to_string(),
                     n: number(n)?,
+                    offset: number(offset)?,
                 })
             }
             _ => None,
@@ -215,12 +220,17 @@ impl Stash {
 
     /// The longest handle this stash can give.
     pub fn longest_handle(&self) -> usize {
+        self.handle(u64::MAX, usize::MAX).len()
+    }
+
+    /// The handle for part `n` from `offset` on.
+    pub fn handle(&self, n: u64, offset: usize) -> String {
         Handle::Stash {
             daemon: self.daemon.clone(),
-            n: u64::MAX,
+            n,
+            offset,
         }
         .render()
-        .len()
     }
 
     /// Keeps `items` and returns the handle that reads them.
@@ -241,11 +251,7 @@ impl Stash {
             kept.parts.remove(&old);
             kept.bytes -= size;
         }
-        Handle::Stash {
-            daemon: self.daemon.clone(),
-            n,
-        }
-        .render()
+        self.handle(n, 0)
     }
 
     /// The items a stash handle names, if this stash still has them.
@@ -291,6 +297,7 @@ mod tests {
             Handle::Stash {
                 daemon: "18fp1a".into(),
                 n: 3,
+                offset: 40,
             },
         ];
         for h in handles {
@@ -312,7 +319,8 @@ mod tests {
             "h:t.73.x.0.n1",
             "h:e.72",
             "h:e.72.1.2.999",
-            "h:s.a-b.1",
+            "h:s.a-b.1.0",
+            "h:s.a.1",
             "x:s.a.1",
         ] {
             assert_eq!(Handle::parse(text), None, "{text}");

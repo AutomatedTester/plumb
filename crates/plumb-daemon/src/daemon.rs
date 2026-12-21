@@ -161,10 +161,7 @@ impl Daemon {
                         node,
                         offset,
                     }) if of == session.id && at == version => (node, offset),
-                    Some(_) => return Err(stale()),
-                    // A bare node handle, as daemons before handles named
-                    // their origin gave.
-                    None => bound::parse_handle(handle).ok_or_else(stale)?,
+                    _ => return Err(stale()),
                 };
                 (subtree(&whole, &node, offset).ok_or_else(stale)?, offset)
             }
@@ -194,6 +191,11 @@ impl Daemon {
     /// reply fits `budget`, keeps the rest in the stash, and lists a handle
     /// for each after `handles`.
     fn cut_lists(&self, reply: &mut Value, lists: &[&str], mut handles: Vec<String>, budget: u64) {
+        reply["handles"] = json!(handles);
+        bound::sized(reply);
+        if reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+            return;
+        }
         let mut taken: Vec<(&str, Vec<Value>)> = Vec::new();
         for &at in lists {
             if let Some(Value::Array(items)) = reply.pointer_mut(at) {
@@ -272,25 +274,78 @@ impl Daemon {
             .map(bound::height)
             .max()
             .unwrap_or(0);
-        let mut depth = deepest;
+        let mut depth = deepest.saturating_sub(1);
         loop {
             let mut cut = result.clone();
-            let mut handles = Vec::new();
+            // Each op's own handles, so a cut of the ops keeps only those
+            // of the ops it kept.
+            let mut per_op = Vec::new();
             for op in cut.diff.ops.iter_mut() {
+                let mut handles = Vec::new();
                 if let TreeOp::Add { node, .. } | TreeOp::Root { node } = op {
                     *node = bound::cut(node, depth, &mut handles, &mk);
                 }
+                per_op.push(handles);
             }
-            let mut reply = whole(&cut, Some(handles.clone()))?;
+            let handles: Vec<String> = per_op.iter().flatten().cloned().collect();
+            let reply = whole(&cut, Some(handles))?;
             if reply["bytes"].as_u64().unwrap_or(0) <= budget {
                 return Ok(reply);
             }
             if depth == 0 {
-                self.cut_lists(&mut reply, &["/diff/ops"], handles, budget);
-                return Ok(reply);
+                return self.act_ops_cut(result, cut, per_op, budget);
             }
             depth -= 1;
         }
+    }
+
+    /// An `act.perform` reply whose ops, each already cut to its root,
+    /// still do not fit: as many leading ops as fit, with their handles,
+    /// and a handle for the rest, kept whole.
+    fn act_ops_cut(
+        &self,
+        result: ActPerformResult,
+        cut: ActPerformResult,
+        per_op: Vec<Vec<String>>,
+        budget: u64,
+    ) -> EngineResult<Value> {
+        let mut empty = cut.clone();
+        empty.diff.ops.clear();
+        let mut frame = to_value(ActPerformResult {
+            bytes: Some(u64::MAX),
+            handles: Some(vec![]),
+            ..empty.clone()
+        })?;
+        frame["handles"] = json!([]);
+        let mut used = bound::len(&frame) + self.stash.longest_handle() as u64 + 3;
+        let mut kept = 0;
+        for (op, handles) in cut.diff.ops.iter().zip(&per_op) {
+            let add = bound::len(op)
+                + u64::from(kept > 0)
+                + handles.iter().map(|h| h.len() as u64 + 3).sum::<u64>();
+            if kept > 0 && used + add > budget {
+                break;
+            }
+            used += add;
+            kept += 1;
+        }
+        let mut handles: Vec<String> = per_op[..kept].iter().flatten().cloned().collect();
+        let rest: Vec<Value> = result.diff.ops[kept..]
+            .iter()
+            .map(|op| serde_json::to_value(op).unwrap_or(Value::Null))
+            .collect();
+        if !rest.is_empty() {
+            handles.push(self.stash.keep(rest));
+        }
+        let mut out = empty;
+        out.diff.ops = cut.diff.ops[..kept].to_vec();
+        let mut reply = to_value(ActPerformResult {
+            bytes: Some(0),
+            handles: Some(handles),
+            ..out
+        })?;
+        bound::sized(&mut reply);
+        Ok(reply)
     }
 
     /// `handle.read`: the part a handle names, cut to fit like any reply.
@@ -317,7 +372,13 @@ impl Daemon {
                 if entry.ended.load(Ordering::SeqCst) {
                     return Err(gone());
                 }
-                let (now, whole) = self.engine.tree(&entry.session).await?;
+                let (now, whole) = self.engine.tree(&entry.session).await.map_err(|e| {
+                    if e.data.kind == ErrorKind::NotFound {
+                        gone()
+                    } else {
+                        e
+                    }
+                })?;
                 if now != version {
                     return Err(gone());
                 }
@@ -359,10 +420,30 @@ impl Daemon {
                 })?;
                 Ok(events_reply(all, &query, budget, true))
             }
-            Handle::Stash { daemon, n } => {
+            Handle::Stash { daemon, n, offset } => {
                 let items = self.stash.get(&daemon, n).ok_or_else(gone)?;
-                let mut reply = json!({"value": items.as_ref(), "bytes": 0, "handles": []});
-                self.cut_lists(&mut reply, &["/value"], Vec::new(), budget);
+                let rest = items
+                    .get(offset..)
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(gone)?;
+                let mut reply = json!({"value": rest, "bytes": 0, "handles": []});
+                bound::sized(&mut reply);
+                if reply["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+                    return Ok(reply);
+                }
+                let frame = json!({"value": [], "bytes": u64::MAX, "handles": []});
+                let kept = bound::plan(
+                    bound::len(&frame),
+                    &[rest],
+                    self.stash.longest_handle() as u64,
+                    budget,
+                )[0];
+                let mut reply = json!({
+                    "value": &rest[..kept],
+                    "bytes": 0,
+                    "handles": [self.stash.handle(n, offset + kept)],
+                });
+                bound::sized(&mut reply);
                 Ok(reply)
             }
         }
@@ -552,6 +633,14 @@ fn events_reply(all: Vec<Event>, query: &TimelineQueryParams, budget: u64, read:
         }
         .render()
     };
+    let mut whole = json!({field: items, "bytes": 0});
+    if read {
+        whole["handles"] = json!([]);
+    }
+    bound::sized(&mut whole);
+    if whole["bytes"].as_u64().unwrap_or(u64::MAX) <= budget {
+        return whole;
+    }
     let mut frame = json!({field: [], "bytes": u64::MAX, "handles": []});
     if !read {
         frame["next_seq"] = Value::from(u64::MAX);
