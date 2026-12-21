@@ -26,10 +26,11 @@ def job(queue, job, id):
     ``with job(...).run():`` (or ``async with``): the job is work while
     queued and while running, recorded at each step, and runs in the trace
     it was queued in."""
+    _jobs.check(queue, job, id)
     probe = _service.current
     if probe is None or not probe.connected:
         return _jobs.IdleJob()
-    return _jobs.Job(probe, queue, job, id)
+    return _jobs.Job(_service._Delegate(), queue, job, id)
 
 
 def connected():

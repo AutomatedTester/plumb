@@ -56,7 +56,7 @@ const API_KEY = "__plumbService";
 
 /** The API with no daemon: declaring work does nothing. */
 function idleApi(): ServiceApi {
-  return { declare: () => () => {}, job: () => idleJob(), connected: false };
+  return { declare: () => () => {}, job: (queue, kind, id) => idleJob(queue, kind, id), connected: false };
 }
 
 export interface StartOptions {

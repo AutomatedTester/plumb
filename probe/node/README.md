@@ -62,8 +62,9 @@ await job("jobs", "order-email", String(id)).run(() => sendEmail(payload));
 `run` gives back what its function does, and throws on what it throws
 (recorded as failed, with the error's message). Without the package it is
 `globalThis.__plumbService?.job`. All of these do nothing, or only run
-the job, when the service runs without Plumb. A job queued in one process
-and run in another is work in the first until the probe stops.
+the job, when the service runs without Plumb. A job queued in one process and
+run in another stays work in the first, so that service never settles:
+call `queued()` only where the same process runs the job.
 
 Not yet: `pg` cursors and streams,
 and `http2` servers.

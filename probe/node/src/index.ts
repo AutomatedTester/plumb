@@ -26,7 +26,7 @@ export function declare(id: string, detail?: string): () => void {
  * trace it was queued in.
  */
 export function job(queue: string, kind: string, id: string): Job {
-  return api()?.job(queue, kind, id) ?? idleJob();
+  return api()?.job(queue, kind, id) ?? idleJob(queue, kind, id);
 }
 
 /** Whether the service runs under Plumb with its probe connected. */

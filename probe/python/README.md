@@ -72,7 +72,8 @@ async with job("jobs", "order-email", str(id)).run():   # or with
 ```
 
 Without Plumb, `job` only runs the job. A job queued in one process and
-run in another is work in the first until the probe stops.
+run in another stays work in the first, so that service never settles:
+call `queued()` only where the same process runs the job.
 
 Not yet: ASGI servers, and asyncpg's
 `executemany`, prepared statements, cursors and `copy_*`.

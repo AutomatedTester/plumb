@@ -4,23 +4,41 @@ queued until it starts, and while it runs; each step is recorded in the
 trace the job was queued in, which the job also runs in, so the calls it
 makes carry that trace on."""
 
+import collections
 import threading
 
 from . import _http
 
+#: How many jobs that started here are remembered, so a late ``queued()``
+#: for one is not work.
+_REMEMBERED = 1000
+
 _lock = threading.Lock()
 #: Jobs queued in this process and not started: (queue, id) -> (end, trace).
 _queued = {}
+#: Jobs that have started here: ``queued()`` for one of them (the worker
+#: claimed it before the application said it was queued) adds no work.
+_started = collections.OrderedDict()
 
 
 def reset():
-    """Forgets the jobs queued so far (a forked child's are not its own)."""
-    with _lock:
-        _queued.clear()
+    """Forgets the jobs queued so far: a forked child's are not its own.
+    Called in the child after a fork, where the lock may have been held by
+    a thread that is not there, so it is made anew rather than taken."""
+    global _lock, _queued, _started
+    _lock = threading.Lock()
+    _queued = {}
+    _started = collections.OrderedDict()
+
+
+def check(queue, job, id):
+    """A job's queue, kind and id as strings, checked the same with or
+    without Plumb."""
+    return _text("queue", queue), _text("kind", job), _text("id", id)
 
 
 def _text(name, value):
-    if not isinstance(value, (str, int)):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise TypeError("a job's %s must be a string" % name)
     text = str(value)
     if not text:
@@ -38,9 +56,7 @@ class Job:
 
     def __init__(self, probe, queue, job, id):
         self._probe = probe
-        self.queue = _text("queue", queue)
-        self.job = _text("kind", job)
-        self.id = _text("id", id)
+        self.queue, self.job, self.id = check(queue, job, id)
 
     def _body(self, phase, **extra):
         return dict({"kind": "job", "phase": phase, "queue": self.queue, "job": self.job, "id": self.id}, **extra)
@@ -53,9 +69,18 @@ class Job:
 
     def queued(self):
         t = _http.trace.get()
+        key = (self.queue, self.id)
         with _lock:
-            if (self.queue, self.id) not in _queued:
-                _queued[(self.queue, self.id)] = (self._probe.work.add(self._item(t)), t)
+            running = key in _started
+        if not running:
+            # Added outside the lock: adding work sends it to the daemon.
+            # Queued again, the latest trace is the one it runs in.
+            end = self._probe.work.add(self._item(t))
+            with _lock:
+                before = _queued.get(key)
+                _queued[key] = (end, t)
+            if before:
+                before[0]()
         self._probe.record(self._body("queued"), t)
 
     def run(self):
@@ -73,8 +98,13 @@ class _Running:
 
     def __enter__(self):
         job = self._job
+        key = (job.queue, job.id)
         with _lock:
-            waiting = _queued.pop((job.queue, job.id), None)
+            waiting = _queued.pop(key, None)
+            _started.pop(key, None)
+            _started[key] = True
+            if len(_started) > _REMEMBERED:
+                _started.popitem(last=False)
         self._trace = waiting[1] if waiting else _http.trace.get()
         # The running job is work before the queued one ends, so the
         # service is never idle in between.

@@ -28,11 +28,20 @@ export interface Job {
 }
 
 function text(name: string, value: unknown): string {
-  if (typeof value !== "string" && typeof value !== "number") throw new TypeError(`a job's ${name} must be a string`);
+  const ok = typeof value === "string" || (typeof value === "number" && Number.isFinite(value));
+  if (!ok) throw new TypeError(`a job's ${name} must be a string`);
   const s = String(value);
   if (!s) throw new TypeError(`a job's ${name} must not be empty`);
   return s;
 }
+
+/** A job's queue, kind and id as strings, checked the same with or without Plumb. */
+export function checkJob(queue: unknown, kind: unknown, id: unknown): [string, string, string] {
+  return [text("queue", queue), text("kind", kind), text("id", id)];
+}
+
+/** How many jobs that started here are remembered, so a late `queued()` for one is not work. */
+const REMEMBERED = 1000;
 
 function why(error: unknown): string {
   if (error instanceof Error) return error.message || error.name;
@@ -42,10 +51,11 @@ function why(error: unknown): string {
 /** The `job(queue, kind, id)` call the probe offers the application. */
 export function jobs(probe: JobProbe): (queue: string, job: string, id: string) => Job {
   const queued = new Map<string, { end: () => void; trace: Trace | undefined }>();
+  // Jobs that have started here: queued() for one of them (the worker
+  // claimed it before the application said it was queued) adds no work.
+  const started = new Set<string>();
   return (q, k, i) => {
-    const queue = text("queue", q);
-    const job = text("kind", k);
-    const id = text("id", i);
+    const [queue, job, id] = checkJob(q, k, i);
     const key = `${queue}\0${id}`;
     const body = { kind: "job", queue, job, id } as const;
     const item = (trace: Trace | undefined): Parameters<Work["add"]>[0] => {
@@ -56,12 +66,20 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
     return {
       queued() {
         const trace = probe.trace.getStore();
-        if (!queued.has(key)) queued.set(key, { end: probe.work.add(item(trace)), trace });
+        if (!started.has(key)) {
+          // Queued again: the latest trace is the one it runs in.
+          const before = queued.get(key);
+          queued.set(key, { end: probe.work.add(item(trace)), trace });
+          before?.end();
+        }
         probe.record({ ...body, phase: "queued" }, trace);
       },
       async run<T>(fn: () => T | Promise<T>): Promise<T> {
         const waiting = queued.get(key);
         queued.delete(key);
+        started.delete(key);
+        started.add(key);
+        if (started.size > REMEMBERED) started.delete(started.values().next().value!);
         const trace = waiting ? waiting.trace : probe.trace.getStore();
         // The running job is work before the queued one ends, so the
         // service is never idle in between.
@@ -83,7 +101,8 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
   };
 }
 
-/** The job API with no daemon: it only runs the job. */
-export function idleJob(): Job {
+/** The job API with no daemon: it checks its arguments and only runs the job. */
+export function idleJob(queue?: unknown, kind?: unknown, id?: unknown): Job {
+  if (arguments.length) checkJob(queue, kind, id);
   return { queued() {}, run: async (fn) => fn() };
 }
