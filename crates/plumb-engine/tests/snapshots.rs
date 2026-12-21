@@ -368,6 +368,7 @@ fn themed_repo() -> tempfile::TempDir {
         r#"
 [world]
 clock = { mode = "real" }
+pass_through = ["127.0.0.1:*"]
 
 [world.snapshots.dark-theme]
 setup = "snap/theme.ts#dark"
