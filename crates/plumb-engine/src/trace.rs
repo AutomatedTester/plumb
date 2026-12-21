@@ -140,3 +140,78 @@ impl Traces {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A tap, numbered `seq`, that has been written and not yet settled.
+    fn tap(traces: &mut Traces, seq: u64) {
+        traces.acting();
+        let (cause, _) = traces.of(seq, Stream::Action, None, &json!({"intent": "tap"}));
+        assert_eq!(cause, None);
+    }
+
+    fn network(traces: &mut Traces, phase: &str, request: &str) -> Option<String> {
+        let body = json!({"phase": phase, "request": request});
+        traces.of(9, Stream::Network, None, &body).0
+    }
+
+    fn header(cause: &str) -> Option<String> {
+        Some(trace_context(7, cause).traceparent())
+    }
+
+    #[test]
+    fn a_request_carries_the_trace_its_event_names_whichever_is_asked_first() {
+        let mut traces = Traces::new(7);
+        tap(&mut traces, 4);
+        // Written first, and sent on only once the next action started.
+        assert_eq!(network(&mut traces, "request", "a"), Some("4".into()));
+        traces.done();
+        tap(&mut traces, 6);
+        assert_eq!(traces.traceparent("a"), header("4"));
+        // Sent on first.
+        assert_eq!(traces.traceparent("b"), header("6"));
+        traces.done();
+        assert_eq!(network(&mut traces, "request", "b"), Some("6".into()));
+        assert_eq!(traces.traceparent("c"), None);
+        tap(&mut traces, 9);
+        assert_eq!(network(&mut traces, "request", "c"), None);
+    }
+
+    #[test]
+    fn a_redirect_and_every_response_belong_to_what_sent_the_request() {
+        let mut traces = Traces::new(7);
+        tap(&mut traces, 4);
+        network(&mut traces, "request", "a");
+        traces.done();
+        tap(&mut traces, 6);
+        // The next hop has the same id.
+        assert_eq!(network(&mut traces, "request", "a"), Some("4".into()));
+        assert_eq!(network(&mut traces, "response", "a"), Some("4".into()));
+    }
+
+    #[test]
+    fn what_scrolling_and_aiming_lead_to_has_a_cause_before_the_action_is_written() {
+        let mut traces = Traces::new(7);
+        traces.acting();
+        assert_eq!(network(&mut traces, "request", "a"), Some("aim-1".into()));
+        assert_eq!(traces.traceparent("a"), header("aim-1"));
+        traces.of(4, Stream::Action, None, &json!({"intent": "scroll"}));
+        traces.done();
+        traces.acting();
+        assert_eq!(network(&mut traces, "request", "b"), Some("aim-2".into()));
+    }
+
+    #[test]
+    fn a_clock_advances_logs_belong_to_the_advance() {
+        let mut traces = Traces::new(7);
+        traces.calling("clock");
+        let warning = json!({"level": "warn", "text": "late"});
+        let (cause, origin) = traces.of(5, Stream::Log, Some("4"), &warning);
+        assert_eq!(cause.as_deref(), Some("clock-1"));
+        assert_eq!(origin.trace_id, Some(trace_context(7, "clock-1").trace_id));
+    }
+}

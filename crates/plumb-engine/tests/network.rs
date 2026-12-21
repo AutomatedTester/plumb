@@ -410,3 +410,110 @@ async fn what_an_action_leads_to_carries_its_trace() {
         assert!(e.origin.is_some(), "{e:?}");
     }
 }
+
+/// Serves `html` at `/` and nothing at every other path; `sent` hears each
+/// request's path and its `traceparent`.
+async fn heard(html: String, sent: tokio::sync::mpsc::UnboundedSender<(String, String)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (html, sent) = (html.clone(), sent.clone());
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let got = String::from_utf8_lossy(&got).into_owned();
+                let path = got.split(' ').nth(1).unwrap_or_default().to_owned();
+                let parent = got.lines().find_map(|l| l.strip_prefix("traceparent: "));
+                let body = if path == "/" { html.as_str() } else { "" };
+                let _ = sent.send((path, parent.unwrap_or("none").to_owned()));
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn each_request_arrives_with_the_trace_its_event_has() {
+    let Some(options) = browser() else { return };
+    // Beacons keep going out after their tap has settled: nothing waits for
+    // them, and the gate sends them on one at a time.
+    let html = r#"<button onclick="for (let i = 0; i < 30; i++) navigator.sendBeacon('/beacon/' + i)">Many</button>
+        <button onclick="fetch('/next')">Next</button>
+        <button onmouseenter="fetch('/hovered')">Menu</button>
+        <div style="height: 3000px"></div><button>Low</button>
+        <script>addEventListener('scroll', () => fetch('/scrolled'), {once: true})</script>"#;
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let origin = heard(html.into(), sent).await;
+    let dir = repo("pass_through = [\"127.0.0.1:*\"]\n");
+    let c = Client::new(dir.path(), options, false);
+    let new = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@x/app::traces", "capabilities": ["real_clock", "pass_through"]}),
+        )
+        .await;
+    let (s, run) = (
+        new["session"].clone(),
+        new["run"].as_str().unwrap().to_owned(),
+    );
+    c.ok(
+        Method::AppOpen,
+        json!({"session": s, "url": format!("{origin}/")}),
+    )
+    .await;
+    for (intent, name) in [
+        ("tap", "Many"),
+        ("tap", "Next"),
+        ("hover", "Menu"),
+        ("scroll", "Low"),
+    ] {
+        c.ok(
+            Method::ActPerform,
+            json!({"session": s, "intent": intent, "locator": {"role": "button", "name": name}}),
+        )
+        .await;
+    }
+    let mut parents = std::collections::HashMap::new();
+    while parents.len() < 34 {
+        let next = tokio::time::timeout(Duration::from_secs(20), arrived.recv()).await;
+        let (path, parent) = next
+            .unwrap_or_else(|_| panic!("only {parents:?} arrived"))
+            .unwrap();
+        parents.insert(path, parent);
+    }
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let mut checked = 0;
+    for e in events(&c, &run).await {
+        if e["stream"] != "network" || e["body"]["phase"] != "request" {
+            continue;
+        }
+        let url = e["body"]["url"].as_str().unwrap();
+        let Some(parent) = parents.get(url.trim_start_matches(&origin)) else {
+            continue;
+        };
+        let of = &e["origin"];
+        let named = format!(
+            "00-{}-{}-01",
+            of["trace_id"].as_str().unwrap_or("none"),
+            of["span_id"].as_str().unwrap_or("none")
+        );
+        assert_eq!(*parent, named, "{e}");
+        checked += 1;
+    }
+    assert_eq!(checked, 34);
+}
