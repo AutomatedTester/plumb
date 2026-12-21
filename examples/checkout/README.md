@@ -82,8 +82,8 @@ queue (`cart/src/queue.ts`) is a Postgres table: a job is claimed with
 recorded is not sent again), and a failed job waits for the service's
 periodic work, `order-email-retry`, every 10 minutes
 (`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. For now that is a plain
-`setInterval`; once the Node.js service probe exists, the service declares
-it to the probe by that name, so settling does not wait for it.
+`setInterval`, not yet declared to the Node.js service probe as periodic
+work.
 
 The queue reports each job to the Node.js service probe with
 `job("jobs", kind, id)` (`probe/node`): queued once the transaction that

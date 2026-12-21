@@ -130,7 +130,9 @@ function jobItems(m: Message): Array<{ kind: string; id: string; detail?: string
   return (m["items"] as Array<{ kind: string; id: string }>).filter((i) => i.kind === "job");
 }
 
-test("the receipt is work in the checkout's trace until the mail provider has it", { skip }, async () => {
+// The waits end on the probe's messages; the timeout fails a probe that
+// never sends the one awaited instead of hanging the run.
+test("the receipt is work in the checkout's trace until the mail provider has it", { skip, timeout: 60_000 }, async () => {
   const d = daemon!;
   const created = await call("POST", "/api/carts");
   const id = created.body.cart.id as number;

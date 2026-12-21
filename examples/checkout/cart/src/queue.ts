@@ -67,12 +67,11 @@ export class Queue {
     for (const { kind, id } of jobs) this.#report(NAME, kind, id).queued();
   }
 
-  /** Queues again the jobs a crash left running, then runs what is due. */
+  /** Queues again the jobs a crash left running, reports every queued
+   * job, then runs what is due. */
   async start(): Promise<void> {
-    const { rows } = await this.#pool.query(
-      "UPDATE jobs SET status = 'queued', updated_at = $1 WHERE status = 'running' RETURNING id, kind",
-      [this.#now()],
-    );
+    await this.#pool.query("UPDATE jobs SET status = 'queued', updated_at = $1 WHERE status = 'running'", [this.#now()]);
+    const { rows } = await this.#pool.query("SELECT id, kind FROM jobs WHERE status = 'queued' ORDER BY id");
     this.queued(...rows.map(enqueued));
     await this.kick();
   }
@@ -143,8 +142,12 @@ export class Queue {
         }
       });
     } catch (error) {
-      // A failure the row records is the job's; marking it failed is not.
-      if (!marked) throw error;
+      // A failure the row records is the job's; one marking it failed is
+      // the queue's, and stops the drain.
+      if (!marked) {
+        console.error(`job ${job.id} (${job.kind}) could not be marked:`, error);
+        throw error;
+      }
     }
   }
 }
