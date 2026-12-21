@@ -1,0 +1,53 @@
+# The Python service probe
+
+Plumb loads this probe into each Python service it starts with a probe
+(`runtime = "python"` in `[services]`, see `spec/services.md`) by putting
+`src/` first on the service's `PYTHONPATH`. Its `sitecustomize.py` starts
+the probe and then imports the `sitecustomize` the interpreter would
+otherwise have found. It needs no change to the application and only the
+standard library. What it does is fixed by `spec/probe.md`, "Service
+probes"; `probe/conformance` checks it.
+
+- **Connecting.** With `PLUMB_PROBE_URL`, `PLUMB_PROBE_TOKEN` and
+  `PLUMB_SERVICE` set, it opens a WebSocket to the daemon, says `hello` and
+  waits for `welcome` before the application runs. Without them, or if the
+  daemon cannot be reached or refuses it, the service runs unchanged. A
+  process forked after it connected (gunicorn's workers, say) connects on
+  its own (`os.register_at_fork`).
+- **Work.** Each request an `http.server` handler (and so `wsgiref`) is
+  serving, each `http.client` call (`urllib.request`, `urllib3`,
+  `requests`) not yet answered, each asyncio timer due now and each piece
+  of declared work, sent as `work` whenever it changes.
+- **Records.** Each request, when received and when answered.
+- **The trace.** A request's `traceparent` is kept in a `ContextVar` while
+  it is served and added to every `http.client` call made meanwhile that
+  has none of its own.
+- **The clock.** Under a virtual clock: `time.time`, `time.monotonic`,
+  `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
+  `utcnow` and `today`, `datetime.date.today`, the asyncio loop's clock and
+  timers (`asyncio.sleep`, `call_later`, `call_at`, timeouts), and the
+  `random` module and `uuid.uuid4`, seeded. `time.sleep` and
+  `threading.Timer` keep real time and are reported as `escaped`. If the
+  daemon goes away, the clock is handed to real time.
+
+An application declares work the probe cannot see with `declare`:
+
+```python
+try:
+    from plumb_probe import declare
+except ImportError:  # running without Plumb
+    def declare(id, detail=None):
+        return lambda: None
+
+done = declare("order-email-retry")
+...
+done()
+```
+
+Not yet: aiohttp and ASGI servers and clients, and database query and job
+records (`query` and `job` in `ServiceBody`).
+
+```sh
+npm test -w probe/python        # unit tests (python3 -m unittest)
+npm test -w probe/conformance   # the shared contract suite
+```

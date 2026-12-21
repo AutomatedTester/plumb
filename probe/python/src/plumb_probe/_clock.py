@@ -1,0 +1,297 @@
+"""The service's virtual clock. Under ``clock = "virtual"`` in ``welcome``,
+the probe takes over ``time.time``, ``time.monotonic``,
+``time.perf_counter`` and their ``_ns`` forms, ``datetime.datetime.now``,
+``utcnow`` and ``today``, ``datetime.date.today``, the asyncio loop's clock
+and timers, and the ``random`` module's numbers (seeded), so that time
+moves only when the daemon sends ``clock.advance``. See spec/probe.md,
+"Service probes".
+
+- An asyncio timer due at or before the clock's position runs as an
+  ordinary callback (``call_soon``), and is the service's work until it
+  has run.
+- A timer due later waits for ``clock.advance``, which runs every timer due
+  at or before ``to_ms`` in due order (ties in the order they were set),
+  each on its own loop's thread with the clock at its due time, letting
+  the loop turn after each, then leaves the clock at ``to_ms``.
+- ``time.sleep`` and ``threading.Timer`` keep real time, and are reported
+  as escaped.
+"""
+
+import asyncio
+import asyncio.base_events
+import datetime as _datetime
+import heapq
+import itertools
+import random as _random
+import threading
+import time as _time
+import uuid as _uuid
+
+# The runtime's own, before the probe replaces them.
+_real_time = _time.time
+_real_monotonic = _time.monotonic
+_real_call_at = asyncio.base_events.BaseEventLoop.call_at
+_real_loop_time = asyncio.base_events.BaseEventLoop.time
+
+#: How long ``clock.advance`` waits for a loop to run one of its timers.
+RUN_TIMEOUT_S = 10.0
+
+
+class _Timer(asyncio.TimerHandle):
+    """An asyncio timer on the virtual clock. ``_when`` is in loop time
+    (seconds since the clock started); ``due`` in ``Date.now`` milliseconds."""
+
+    def __init__(self, clock, due, seq, when, callback, args, loop, context):
+        super().__init__(when, callback, args, loop, context)
+        self.clock = clock
+        self.due = due
+        self.seq = seq
+        self.end = None
+
+    def cancel(self):
+        was = self._cancelled
+        super().cancel()
+        if not was:
+            self.clock._cancelled(self)
+
+
+class VirtualClock:
+    def __init__(self, now_ms, seed, hooks):
+        """``hooks`` has ``due(id) -> end``, ``changed()`` and ``escaped(api,
+        detail)``."""
+        self.start = now_ms
+        self._now = now_ms
+        self._released_at = None
+        self._hooks = hooks
+        self._lock = threading.RLock()
+        self._pending = []  # heap of (due, seq, timer)
+        self._queued = 0
+        self._seq = itertools.count()
+        self.seed = seed
+        #: For ``uuid.uuid4``, apart from the ``random`` module's own stream.
+        self.random = _random.Random(seed)
+
+    # -- reading ------------------------------------------------------------
+
+    @property
+    def now(self):
+        """The clock's position, a ``Date.now`` value. Once released, it runs
+        on from where it was at the runtime's own pace."""
+        with self._lock:
+            if self._released_at is None:
+                return self._now
+            return self._now + max(0.0, (_real_monotonic() - self._released_at) * 1000.0)
+
+    @property
+    def released(self):
+        return self._released_at is not None
+
+    def monotonic(self):
+        """Seconds since the clock started: ``time.monotonic`` and the loop's."""
+        return (self.now - self.start) / 1000.0
+
+    def next_due(self):
+        with self._lock:
+            self._drop_cancelled()
+            return self._pending[0][0] if self._pending else None
+
+    def state(self, fired=0):
+        with self._lock:
+            self._drop_cancelled()
+            return {
+                "now_ms": self.now,
+                "fired": fired,
+                "pending": len(self._pending) + self._queued,
+                "next_due_ms": self._pending[0][0] if self._pending else None,
+            }
+
+    def _drop_cancelled(self):
+        while self._pending and self._pending[0][2].cancelled():
+            heapq.heappop(self._pending)
+
+    # -- asyncio -------------------------------------------------------------
+
+    def call_at(self, loop, when, callback, args, context):
+        """``loop.call_at`` on the virtual clock. ``when`` is loop time."""
+        if self.released:
+            return _real_call_at(loop, when, callback, *args, context=context)
+        with self._lock:
+            due = self.start + when * 1000.0
+            timer = _Timer(self, due, next(self._seq), when, callback, args, loop, context)
+            now = due <= self._now
+            if not now:
+                heapq.heappush(self._pending, (due, timer.seq, timer))
+        # Hooks run outside the lock: they take the probe's own.
+        if now:
+            self._queue(timer)
+        self._hooks.changed()
+        return timer
+
+    def _queue(self, timer):
+        """A timer due now runs as an ordinary callback, and is work until it
+        has."""
+        end = self._hooks.due("call_at#%d" % timer.seq)
+        with self._lock:
+            self._queued += 1
+            timer.end = end
+
+        def run():
+            with self._lock:
+                if timer.end is None:
+                    return
+                self._queued -= 1
+                end, timer.end = timer.end, None
+            try:
+                if not timer.cancelled():
+                    timer._run()
+            finally:
+                end()
+
+        timer._loop.call_soon(run)
+
+    def _cancelled(self, timer):
+        end = None
+        with self._lock:
+            if timer.end is not None:
+                self._queued -= 1
+                end, timer.end = timer.end, None
+        if end:
+            end()
+        self._hooks.changed()
+
+    def advance(self, to):
+        """Runs every timer due at or before ``to``, in due order, then leaves
+        the clock at ``to``. Raises ``ValueError`` when ``to`` is before the
+        clock's position. Runs on the probe's reader thread."""
+        if self.released:
+            raise ValueError("the clock was released to real time")
+        to = float(to)
+        if to != to or to in (float("inf"), float("-inf")):
+            raise ValueError("clock.advance needs a finite to_ms")
+        with self._lock:
+            if to < self._now:
+                raise ValueError("clock.advance to %r is before the clock's position, %r" % (to, self._now))
+        fired = 0
+        while True:
+            with self._lock:
+                self._drop_cancelled()
+                if not self._pending or self._pending[0][0] > to:
+                    break
+                due, _, timer = heapq.heappop(self._pending)
+                self._now = max(self._now, due)
+            fired += 1
+            self._run_on_loop(timer)
+            self._hooks.changed()
+        with self._lock:
+            self._now = to
+        self._hooks.changed()
+        return self.state(fired)
+
+    def _run_on_loop(self, timer):
+        """Runs a timer on its loop's thread, then lets that loop turn once,
+        so what the callback woke (tasks, futures) runs at this time too."""
+        loop = timer._loop
+        done = threading.Event()
+
+        def run():
+            try:
+                if not timer.cancelled():
+                    timer._run()
+            finally:
+                loop.call_soon(done.set)
+
+        try:
+            loop.call_soon_threadsafe(run)
+        except RuntimeError:
+            return  # The loop has closed: its timers will never run.
+        if not done.wait(RUN_TIMEOUT_S):
+            raise RuntimeError("the event loop did not run a timer due at %r within %ss" % (timer.due, RUN_TIMEOUT_S))
+
+    def release(self):
+        """Hands the clock to real time, for when the daemon has gone: it runs
+        on from its position, and each waiting timer goes back to its loop."""
+        with self._lock:
+            if self.released:
+                return
+            self._released_at = _real_monotonic()
+            waiting, self._pending = self._pending, []
+        for _, _, timer in waiting:
+            if timer.cancelled():
+                continue
+            try:
+                timer._loop.call_soon_threadsafe(self._rearm, timer)
+            except RuntimeError:
+                pass
+        self._hooks.changed()
+
+    @staticmethod
+    def _rearm(timer):
+        if not timer.cancelled():
+            _real_call_at(timer._loop, timer._when, timer._run)
+
+
+def install(clock, escaped):
+    """Puts the clock in place of the runtime's."""
+    _time.time = lambda: clock.now / 1000.0
+    _time.time_ns = lambda: int(round(clock.now * 1_000_000))
+    _time.monotonic = clock.monotonic
+    _time.monotonic_ns = lambda: int(round((clock.now - clock.start) * 1_000_000))
+    _time.perf_counter = clock.monotonic
+    _time.perf_counter_ns = _time.monotonic_ns
+
+    real_sleep = _time.sleep
+
+    def sleep(seconds):
+        escaped("time.sleep", "sleeps in real time")
+        return real_sleep(seconds)
+
+    _time.sleep = sleep
+
+    class datetime(_datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.now / 1000.0, tz)
+
+        @classmethod
+        def utcnow(cls):
+            return cls.fromtimestamp(clock.now / 1000.0, _datetime.timezone.utc).replace(tzinfo=None)
+
+        @classmethod
+        def today(cls):
+            return cls.fromtimestamp(clock.now / 1000.0)
+
+    class date(_datetime.date):
+        @classmethod
+        def today(cls):
+            return cls.fromtimestamp(clock.now / 1000.0)
+
+    for cls, real in ((datetime, _datetime.datetime), (date, _datetime.date)):
+        cls.__name__ = real.__name__
+        cls.__qualname__ = real.__qualname__
+        cls.__module__ = real.__module__
+    _datetime.datetime = datetime
+    _datetime.date = date
+
+    BaseEventLoop = asyncio.base_events.BaseEventLoop
+    BaseEventLoop.time = lambda self: clock.monotonic()
+
+    def call_at(self, when, callback, *args, context=None):
+        if when is None:
+            raise TypeError("when cannot be None")
+        self._check_closed()
+        return clock.call_at(self, when, callback, args, context)
+
+    BaseEventLoop.call_at = call_at
+
+    real_timer_start = threading.Timer.start
+
+    def timer_start(self):
+        escaped("threading.Timer", "runs on real time")
+        return real_timer_start(self)
+
+    threading.Timer.start = timer_start
+
+    # The random module's functions are bound methods of one hidden
+    # instance: seed it, and draw uuid4 from the clock's own generator.
+    _random.seed(clock.seed)
+    _uuid.uuid4 = lambda: _uuid.UUID(int=clock.random.getrandbits(128), version=4)
