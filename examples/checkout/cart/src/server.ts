@@ -2,10 +2,12 @@
 //
 // Reads PORT (0 picks a free one), DATABASE_URL, PLUMB_SERVICE_PRICING_URL
 // (where pricing is) and, optionally, MAIL_URL (a mail provider that takes
-// a POST of {to, subject, text}). Prints "cart listening on <url>" once it
+// a POST of {to, subject, text}). Serves the web client from WEB_DIR
+// (../dist/web by default, where the package's build puts it). Prints "cart listening on <url>" once it
 // accepts connections. Its periodic work, order-email-retry, retries failed
 // receipts every ORDER_EMAIL_RETRY_MS (10 minutes by default).
 import { createServer } from "node:http";
+import { join } from "node:path";
 import pg from "pg";
 import { handler, orderEmail } from "./app.ts";
 import { Pricing } from "./pricing.ts";
@@ -21,7 +23,8 @@ const pool = new pg.Pool({ connectionString: required("DATABASE_URL"), max: 8 })
 const now = () => new Date();
 const queue = new Queue(pool, { "order-email": orderEmail({ pool, now }, process.env["MAIL_URL"] || undefined) }, now);
 const pricing = new Pricing(required("PLUMB_SERVICE_PRICING_URL"));
-const server = createServer(handler({ pool, pricing, queue, now }));
+const web = process.env["WEB_DIR"] || join(import.meta.dirname, "../../dist/web");
+const server = createServer(handler({ web, pool, pricing, queue, now }));
 
 const retryEvery = Number(process.env["ORDER_EMAIL_RETRY_MS"] ?? 600_000);
 const retry = setInterval(() => {

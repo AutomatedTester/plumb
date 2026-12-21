@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "test": "@plumb/checkout::removing the last of a product takes its line away",
+  "recorded_at": "2026-12-21T12:14:03Z",
+  "entries": [
+    {
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/products",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:03 GMT"
+        },
+        "body": "{\"products\":[{\"sku\":\"BEANS-250\",\"name\":\"House blend beans, 250 g\",\"unit_cents\":850},{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"unit_cents\":1200},{\"sku\":\"FILTERS-100\",\"name\":\"Paper filters, pack of 100\",\"unit_cents\":450},{\"sku\":\"GRINDER\",\"name\":\"Hand grinder\",\"unit_cents\":3995}]}"
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/cards",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:03 GMT"
+        },
+        "body": "{\"cards\":[{\"id\":1,\"brand\":\"Visa\",\"last4\":\"4242\",\"expiry\":\"12/2030\",\"expired\":false},{\"id\":2,\"brand\":\"Mastercard\",\"last4\":\"4444\",\"expiry\":\"08/2028\",\"expired\":false},{\"id\":3,\"brand\":\"Visa\",\"last4\":\"0005\",\"expiry\":\"11/2025\",\"expired\":true}]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "url": "{app}/api/carts",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:03 GMT"
+        },
+        "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[],\"subtotal_cents\":0,\"discount\":null,\"tax_cents\":0,\"total_cents\":0,\"currency\":\"GBP\"},\"code_refused\":null}}"
+      }
+    },
+    {
+      "request": {
+        "method": "PUT",
+        "url": "{app}/api/carts/1/items/GRINDER",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"quantity\":1}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:03 GMT"
+        },
+        "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[{\"sku\":\"GRINDER\",\"name\":\"Hand grinder\",\"quantity\":1,\"unit_cents\":3995,\"line_cents\":3995}],\"subtotal_cents\":3995,\"discount\":null,\"tax_cents\":799,\"total_cents\":4794,\"currency\":\"GBP\"},\"code_refused\":null}}"
+      }
+    },
+    {
+      "request": {
+        "method": "PUT",
+        "url": "{app}/api/carts/1/items/GRINDER",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"quantity\":0}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Mon, 21 Dec 2026 12:14:04 GMT"
+        },
+        "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[],\"subtotal_cents\":0,\"discount\":null,\"tax_cents\":0,\"total_cents\":0,\"currency\":\"GBP\"},\"code_refused\":null}}"
+      }
+    }
+  ]
+}

@@ -6,12 +6,50 @@ behind the client written in more than one language.
 
 | Part | Here | What it is |
 | --- | --- | --- |
+| Web client | `web/` | TypeScript, no framework. Add items, apply a discount code, choose a saved card, pay, see the confirmation. Built into `dist/web`, which the cart service serves. |
+| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Plumb, by role and name only, with both services answered from tapes. |
 | Cart service | `cart/` | Node.js (`node:http`, `pg`). Carts, saved cards, orders, and a job queue in Postgres that emails each order's receipt. Calls pricing for every price. |
 | Pricing service | `pricing/` | Python (asyncio, aiohttp, asyncpg). Quotes a cart's lines: the catalogue, discount codes with tiers, VAT. |
 | Databases | `db/<name>/migrations` | One Postgres database per service, built by applying its `.sql` files in name order. |
 
 Amounts are whole pence. A discount comes off the subtotal, then 20% VAT
 is added to what is left; every percentage rounds half up.
+
+## The suite
+
+The suite drives the web client through a real Plumb daemon
+(`$PLUMB_BIN up`, started at the repository's root), so the root
+`plumb.toml`'s `[world]` applies: the network is gated, the page and its
+script come from fixtures over `dist/web`, and every call to `/api` is
+answered from the test's tape, `tapes/<test>.json`. No service and no
+Postgres run, and the client opens at `http://checkout.test/`, which
+nothing serves. A request no fixture or tape answers fails the test with
+its name.
+
+The rules are the e2e suite's (`AGENTS.md`): elements are found by role
+and accessible name only (`harness/checkout.ts`), with no sleeps, waits,
+retries or polling, which `npm run lint -w @plumb/checkout` checks with
+the e2e suite's lint (over the snapshots' setup functions too); each file names its one live dependency; tests take
+`test` from `harness/harness.ts`, which reports a tool error as a TODO.
+
+`a cart with three items opens as it was left` starts from the
+`cart-with-3-items` snapshot. Its setup function,
+`snapshots/carts.ts#cartWith3Items`, builds it through the client in a
+session of its own, which the harness saves before the test's session
+restores it.
+
+```sh
+PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout                            # from tapes (needs a browser, as the browser tests do)
+PLUMB_CHECKOUT_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout    # re-record tapes/
+```
+
+Recording gives each test a fresh Postgres and both services, stopped
+when the test ends, and runs the daemon with `--record-tapes`. The client
+opens on the cart service's origin, but the world's fixtures still answer
+its page and script from `dist/web`, so only `/api` reaches the services
+and is taped. Re-record when the client starts asking for something
+new or a service's answers change, and review the tape changes with the
+change that needed them. Recording needs Postgres, so not as root.
 
 ## The cart service
 
@@ -28,6 +66,8 @@ POST   /api/carts/:id/checkout    {card}: 201 {order}; 402 card_expired, 409 car
 GET    /api/orders/:number        {order}, with its receipt's status: queued, sent or failed
 ```
 
+It also serves the built web client (`/` and its script) from `WEB_DIR`,
+`dist/web` by default, so the client calls `/api` on its own origin.
 It reads `PORT`, `DATABASE_URL` and `PLUMB_SERVICE_PRICING_URL`, the only
 way it reaches pricing, so every call between the two passes through
 Plumb's world. `MAIL_URL`, when set, is a mail provider it POSTs each
@@ -103,8 +143,8 @@ Each service has its own database, so migrations live under
 ## Building and testing
 
 ```sh
-npm run build -w @plumb/checkout   # makes dist/pricing-venv with the pricing service's dependencies
-npm test -w @plumb/checkout        # the Python unit tests (pytest), then both services and the queue against a real Postgres
+npm run build -w @plumb/checkout   # dist/pricing-venv for the pricing service, dist/web for the web client
+npm test -w @plumb/checkout        # the lint, the Python unit tests (pytest), both services against a real Postgres, then the suite
 ```
 
 The build needs `python3` (or `PLUMB_PYTHON`). Only the dependencies in
