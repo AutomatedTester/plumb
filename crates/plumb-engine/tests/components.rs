@@ -320,3 +320,56 @@ async fn a_harness_page_that_does_not_build_is_a_tool_error() {
     assert!(e.message.contains("some-package"), "{e:?}");
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
+
+#[tokio::test]
+async fn building_a_mounted_component_remounts_it_in_place_with_its_props() {
+    let Some(options) = browser() else { return };
+    let dir = repo("");
+    let c = Client::new(dir.path(), options);
+    let (s, run) = c.session("@x/web::hot").await;
+    c.mount(&s, json!({"outcome": "running"})).await.unwrap();
+    assert!(c.shows(&s, "status", "Outcome: running").await);
+
+    // A save under plumb watch: it builds what changed, and the open
+    // session shows the new code with the props it was mounted with.
+    write(dir.path(), "web/badge.ts", &badge("Result"));
+    let built = c
+        .ok(Method::BuildRun, json!({"targets": ["component:badge"]}))
+        .await;
+    assert_eq!(built["outcome"], "pass", "{built}");
+    assert!(c.shows(&s, "status", "Result: running").await);
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let mounts: Vec<Value> = c
+        .events(&run, "action")
+        .await
+        .into_iter()
+        .filter(|e| e["body"]["event"] == "component.mounted")
+        .map(|e| e["body"]["props"].clone())
+        .collect();
+    assert_eq!(
+        mounts,
+        [json!({"outcome": "running"}), json!({"outcome": "running"})]
+    );
+}
+
+#[tokio::test]
+async fn building_something_else_leaves_a_mounted_component_alone() {
+    let Some(options) = browser() else { return };
+    let dir = repo("");
+    let c = Client::new(dir.path(), options);
+    let (s, run) = c.session("@x/web::cold").await;
+    c.mount(&s, json!({"outcome": "pass"})).await.unwrap();
+    // Unchanged: building it again does not remount it.
+    c.ok(Method::BuildRun, json!({"targets": ["component:badge"]}))
+        .await;
+    assert!(c.shows(&s, "text", "mount 1").await);
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let mounts = c
+        .events(&run, "action")
+        .await
+        .into_iter()
+        .filter(|e| e["body"]["event"] == "component.mounted")
+        .count();
+    assert_eq!(mounts, 1);
+}
