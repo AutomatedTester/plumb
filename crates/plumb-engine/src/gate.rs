@@ -323,8 +323,9 @@ impl plumb_browser::BrowserSession for HeldInput<'_> {
         let Some(gate) = self.gate else {
             return self.browser.perform_input(actions).await;
         };
-        gate.hold_responses(true).await;
+        // Before holding: a cancel while holding waits must resume too.
         let _resume = Resume(gate);
+        gate.hold_responses(true).await;
         let input = self.browser.perform_input(actions);
         tokio::pin!(input);
         tokio::select! {
