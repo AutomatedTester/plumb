@@ -114,6 +114,13 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "Service" => roundtrip_as::<Service>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
+        "WorldLifecycleParams" => {
+            roundtrip_as::<plumb_protocol::protocol::WorldLifecycleParams>(value)
+        }
+        "WorldLifecycleResult" => {
+            roundtrip_as::<plumb_protocol::protocol::WorldLifecycleResult>(value)
+        }
+        "LifecycleBody" => roundtrip_as::<plumb_protocol::timeline::LifecycleBody>(value),
         other => panic!("no Rust type registered for {other}; add it to roundtrip()"),
     }
 }
@@ -511,4 +518,23 @@ fn capabilities_match_the_schema() {
         .map(|c| serde_json::to_value(c).unwrap())
         .collect();
     assert_eq!(schema["$defs"]["Capability"]["enum"], Value::Array(names));
+}
+
+#[test]
+fn platform_owner_and_lifecycle_names_match_the_schema() {
+    use plumb_protocol::protocol::{Lifecycle, Owner, PlatformName};
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let names = |all: Vec<Value>| Value::Array(all);
+    assert_eq!(
+        schema["$defs"]["Owner"]["enum"],
+        names(Owner::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect())
+    );
+    assert_eq!(
+        schema["$defs"]["Lifecycle"]["enum"],
+        names(Lifecycle::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect())
+    );
+    assert_eq!(
+        schema["$defs"]["Platform"]["properties"]["name"]["enum"],
+        names(PlatformName::ALL.iter().map(|o| serde_json::to_value(o).unwrap()).collect())
+    );
 }

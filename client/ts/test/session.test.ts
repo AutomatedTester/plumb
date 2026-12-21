@@ -48,6 +48,7 @@ const paramsDef: Record<Method, string> = {
   "session.fork": "SessionForkParams",
   "session.promote": "SessionPromoteParams",
   "graph.gaps": "GraphGapsParams",
+  "world.lifecycle": "WorldLifecycleParams",
 };
 
 interface Call {
