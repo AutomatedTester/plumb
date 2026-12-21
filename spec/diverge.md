@@ -101,24 +101,26 @@ first difference that is not a service's, or that has no `trace_id`, is
 reported as it is.
 
 The trace is followed within each run, by the `trace_id` it has in that
-run, and never compared between runs. The trace in the other run is the
-counterpart's; where the walk found none, it is the trace that came to
-the same place in its run, counting traces in the order their first
-events come. The two traces' events are paired without regard to order:
-first those that match, as above, then those left that are about the same
-thing (the same process and stream, and the same method and URL, database
-and statement, or queue, job and phase), in `seq` order. A pair left by
-the second step is `changed`, an event left alone is `extra` or
-`missing`, and both differ.
+run, and never compared between runs. Everything before the first
+difference matched, so the same trace in the other run is the one at the
+same place there, counting traces in the order their first events come.
+The two traces' events are paired without regard to order, in three
+rounds, each in `seq` order: those that match, as above; then those about
+the same thing (the same process and stream, and the same method and URL,
+database and statement, or queue and job, at the same step); then those of
+the same process, stream and kind. A pair of the later rounds is
+`changed`, an event left alone is `extra` or `missing`, and both differ.
+The events stand in this run's order, and one only the baseline has
+stands just after the nearest event before it that has a pair.
 
 When `first` has an origin, the reply names its `process`, and `causes`
-lists the other events of its trace that differ and come before it, each
-as its process, a one-line report and its `seq` in each run. An event that
-comes before in the run it exists in (this run, for a pair) counts. The
-list runs from the nearest cause to the deepest, so a changed total on
-screen reads as the pricing service's response that changed and then the
-query behind it that returned another row. Each `Cause` names an event
-that exists in at least one run. An event with no trace has no `causes`.
+lists the events of its trace that differ and stand before it, each as
+its process, a one-line report and its `seq` in each run. The list runs
+from the nearest cause to the deepest, so a changed total on screen reads
+as the pricing service's response that changed and then the query behind
+it that returned another row. It holds at most 32; past that, the ones in
+the middle are left out. Each `Cause` names an event that exists in at
+least one run. An event with no trace has no `causes`.
 
 ## The reply
 
