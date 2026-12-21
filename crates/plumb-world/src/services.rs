@@ -11,7 +11,7 @@
 //! Calls are named `http://<service>/<path>`, in events, tapes and the
 //! globs of `[world]` alike: ports are the machine's business.
 //!
-//! The gate tells its [`Sink`] each step of each call, in order; writing
+//! The gate tells its [`Observer`] each step of each call, in order; writing
 //! them to the timeline is the engine's job. Bodies are read whole before
 //! they go on, so a streamed response reaches its caller only once it is
 //! complete.
@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -120,9 +121,31 @@ pub struct Step {
     pub body: Option<Bytes>,
 }
 
-/// Hears each step, in order. It is called with the gate's state locked,
-/// so it must not call the gate.
-pub type Sink = Arc<dyn Fn(Step) + Send + Sync>;
+/// Hears what the gate does. A closure that takes each [`Step`] is one.
+#[async_trait]
+pub trait Observer: Send + Sync {
+    /// Hears each step, in order. It is called with the gate's state
+    /// locked, so it must not call the gate.
+    fn step(&self, step: Step);
+
+    /// Before the request step of a call `service` makes: the time to hear
+    /// what the service did before it called.
+    async fn calling(&self, _service: &str) {}
+
+    /// Before the step that ends a call `service` was asked: the time to
+    /// hear what it did to answer. `open` counts the calls to it that are
+    /// still open, this one included.
+    async fn answering(&self, _service: &str, _open: usize) {}
+}
+
+impl<F: Fn(Step) + Send + Sync> Observer for F {
+    fn step(&self, step: Step) {
+        self(step);
+    }
+}
+
+/// Who hears the gate's steps.
+pub type Sink = Arc<dyn Observer>;
 
 /// A call that has not been answered yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,23 +347,8 @@ impl ServiceGate {
         if !self.shared.in_slice(&out.service) {
             return Err(SendError::NotInSlice(out.service));
         }
-        let bad = |what: &str| SendError::BadRequest(format!("{what} is not one HTTP can carry"));
-        if out.path.parse::<hyper::Uri>().is_err() || !out.path.starts_with('/') {
-            return Err(bad(&format!("the path {:?}", out.path)));
-        }
-        if hyper::Method::from_bytes(out.method.as_bytes()).is_err() {
-            return Err(bad(&format!("the method {:?}", out.method)));
-        }
-        let mut headers = HeaderMap::new();
-        for (name, value) in &out.headers {
-            let (Ok(name), Ok(value)) = (
-                HeaderName::from_bytes(name.as_bytes()),
-                HttpValue::from_str(value),
-            ) else {
-                return Err(bad(&format!("the header {name:?}: {value:?}")));
-            };
-            headers.append(name, value);
-        }
+        let mut headers =
+            check_request(&out.method, &out.path, &out.headers).map_err(SendError::BadRequest)?;
         if let Ok(value) = HttpValue::from_str(&out.trace.traceparent()) {
             headers.insert("traceparent", value);
         }
@@ -365,7 +373,9 @@ impl ServiceGate {
             body: out.body.into(),
         };
         let _ = call.asked(&asked, |_| Ok(Decision::Open));
-        match self.shared.forward(&asked).await {
+        let answer = self.shared.forward(&asked).await;
+        self.shared.answering(&asked.to).await;
+        match answer {
             Ok(answer) => {
                 call.answered(&answer, None);
                 Ok(answer)
@@ -414,6 +424,33 @@ impl ServiceGate {
         }
         report
     }
+}
+
+/// Checks that HTTP can carry a request, and returns its headers as it
+/// does. What is wrong with it is the caller's mistake.
+pub fn check_request(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> Result<HeaderMap, String> {
+    let bad = |what: String| format!("{what} is not one HTTP can carry");
+    if path.parse::<hyper::Uri>().is_err() || !path.starts_with('/') {
+        return Err(bad(format!("the path {path:?}")));
+    }
+    if hyper::Method::from_bytes(method.as_bytes()).is_err() {
+        return Err(bad(format!("the method {method:?}")));
+    }
+    let mut out = HeaderMap::new();
+    for (name, value) in headers {
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HttpValue::from_str(value),
+        ) else {
+            return Err(bad(format!("the header {name:?}: {value:?}")));
+        };
+        out.append(name, value);
+    }
+    Ok(out)
 }
 
 /// Accepts `from`'s calls to `to` until told to stop, and then ends the
@@ -521,6 +558,7 @@ impl Shared {
             call.tool_error(&format!("the request's body is over {MAX_BODY} bytes"));
             return Err(Closed);
         }
+        self.sink.calling(&from).await;
         let in_slice = self.in_slice(&asked.to);
         let recording = self.options.mode == Mode::Record;
         let url = call.base.url.clone();
@@ -567,6 +605,9 @@ impl Shared {
             ),
             Decision::Open | Decision::Record => (self.forward(&asked).await, None),
         };
+        if in_slice {
+            self.answering(&asked.to).await;
+        }
         match answer {
             Ok(answer) => {
                 call.answered(&answer, by);
@@ -581,6 +622,15 @@ impl Shared {
                 Err(Closed)
             }
         }
+    }
+
+    /// Lets the sink hear what `service` did before a call to it ends.
+    async fn answering(&self, service: &str) {
+        let open = {
+            let state = self.lock();
+            state.open.values().filter(|c| c.to == service).count()
+        };
+        self.sink.answering(service, open).await;
     }
 
     /// Asks the real service, on its declared port.
@@ -726,7 +776,7 @@ impl<'a> Call<'a> {
     ) -> Result<Decision, crate::WorldError> {
         self.asked = true;
         let mut state = self.shared.lock();
-        (self.shared.sink)(Step {
+        self.shared.sink.step(Step {
             body: not_empty(&asked.body),
             ..self.base.clone()
         });
@@ -742,7 +792,7 @@ impl<'a> Call<'a> {
         self.ended = true;
         let mut state = self.shared.lock();
         state.open.remove(&self.id);
-        (self.shared.sink)(step);
+        self.shared.sink.step(step);
         then(&mut state);
         drop(state);
         self.shared.notify();

@@ -872,6 +872,7 @@ dependencies = [
  "plumb-diverge",
  "plumb-protocol",
  "plumb-semantic",
+ "plumb-service",
  "plumb-timeline",
  "plumb-world",
  "serde",
@@ -947,6 +948,7 @@ dependencies = [
 name = "plumb-world"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64",
  "bytes",
  "futures-util",
