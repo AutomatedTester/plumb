@@ -711,3 +711,49 @@ test("the mark command marks an input the page may not have seen, and replies nu
   await tick();
   assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
 });
+
+/** A window whose document holds these images and takes load listeners. */
+function withImages(images: Array<{ complete: boolean; src: string; loading?: string }>) {
+  const w = fakeWindow();
+  const listeners = new Map<string, Array<(e?: unknown) => void>>();
+  Object.assign(w.win.document, {
+    images,
+    addEventListener: (type: string, cb: (e?: unknown) => void) => {
+      listeners.set(type, [...(listeners.get(type) ?? []), cb]);
+    },
+  });
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  const fireDocument = (type: string) => (listeners.get(type) ?? []).forEach((cb) => cb({}));
+  return { ...w, t, sent, fireDocument };
+}
+
+test("an image still loading is busy until it has loaded, named by its URL", async () => {
+  const image = { complete: false, src: "http://app.test/blobs/abc" };
+  const p = withImages([image]);
+  p.t.recheck();
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["image http://app.test/blobs/abc"] }]);
+  image.complete = true;
+  p.fireDocument("load");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("an image that fails to load is no longer busy", async () => {
+  const image = { complete: false, src: "http://app.test/missing.png" };
+  const p = withImages([image]);
+  p.t.recheck();
+  await tick();
+  image.complete = true;
+  p.fireDocument("error");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a lazy image is not waited for: it may never load", async () => {
+  const p = withImages([{ complete: false, src: "http://app.test/below.png", loading: "lazy" }]);
+  p.t.recheck();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
