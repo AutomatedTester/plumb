@@ -52,6 +52,7 @@ fn browser() -> Option<LaunchOptions> {
 
 struct Client {
     daemon: Daemon,
+    launches: plumb_engine::Launches,
     engine_timelines: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -64,6 +65,7 @@ impl Client {
             .unwrap()
             .with_browser(options);
         Client {
+            launches: engine.launches(),
             daemon: Daemon::new(engine),
             engine_timelines: timelines,
             _dir: dir,
@@ -454,4 +456,32 @@ fn a_dependency_hash_that_is_not_one_is_refused() {
         panic!("an engine took \"nope\" for a dependency hash");
     };
     assert!(e.to_string().contains("nope"), "{e}");
+}
+
+#[tokio::test]
+async fn sessions_share_one_warm_browser() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let start = || async {
+        let new = c.ok(Method::SessionNew, json!({})).await;
+        new["session"].as_str().unwrap().to_owned()
+    };
+    let open = |s: String| {
+        let c = &c;
+        async move {
+            c.ok(Method::AppOpen, json!({"session": s, "url": url(PAGE)}))
+                .await;
+            s
+        }
+    };
+
+    // One after another, and two at once.
+    let first = start().await;
+    c.ok(Method::SessionEnd, json!({"session": first})).await;
+    let (a, b) = tokio::join!(start(), start());
+    let (a, b) = tokio::join!(open(a), open(b));
+    for s in [a, b] {
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    }
+    assert_eq!(c.launches.count(), 1);
 }

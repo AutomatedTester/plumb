@@ -307,3 +307,51 @@ async fn record_mode_writes_the_tests_tape() {
     c.ok(Method::SessionEnd, json!({"session": s})).await;
     assert_eq!(c.outcome(&run), RunOutcome::Pass);
 }
+
+#[tokio::test]
+async fn sessions_sharing_a_browser_record_and_answer_only_their_own_requests() {
+    let Some(options) = browser() else { return };
+    let mut world = page_fixture("page", "http://app.test/", &page("/api/missing"));
+    world.push_str(&page_fixture("ok", "http://ok.test/", &page("/api/data")));
+    world.push_str(
+        "[world.fixtures.data]\nmatch = { url = \"http://ok.test/api/data\" }\n\
+         response = { headers = { content-type = \"application/json\" }, body = '{\"value\":1}' }\n",
+    );
+    let dir = repo(&world);
+    let c = Client::new(dir.path(), options, false);
+    let new = |test: &'static str| {
+        let c = &c;
+        async move {
+            let new = c.ok(Method::SessionNew, json!({"test": test})).await;
+            (
+                new["session"].as_str().unwrap().to_owned(),
+                new["run"].as_str().unwrap().to_owned(),
+            )
+        }
+    };
+    let ((failing, failing_run), (passing, passing_run)) =
+        tokio::join!(new("@x/app::asks for more"), new("@x/app::shows data"));
+    let open = |s: &str, url: &str| c.ok(Method::AppOpen, json!({"session": s, "url": url}));
+    tokio::join!(
+        open(&failing, "http://app.test/"),
+        open(&passing, "http://ok.test/")
+    );
+    let (failed, got) = tokio::join!(c.says(&failing, "Failed"), c.says(&passing, "Got 1"));
+    assert_eq!(failed["outcome"], "fail", "{failed}");
+    assert_eq!(got["outcome"], "pass", "{got}");
+    for s in [&failing, &passing] {
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    }
+
+    assert_eq!(c.outcome(&failing_run), RunOutcome::Fail);
+    assert_eq!(c.outcome(&passing_run), RunOutcome::Pass);
+    for (run, host, other) in [
+        (&failing_run, "app.test", "ok.test"),
+        (&passing_run, "ok.test", "app.test"),
+    ] {
+        let events = c.network(run).await;
+        let urls: Vec<&str> = events.iter().filter_map(|e| e["url"].as_str()).collect();
+        assert!(urls.iter().any(|u| u.contains(host)), "{urls:?}");
+        assert!(!urls.iter().any(|u| u.contains(other)), "{urls:?}");
+    }
+}

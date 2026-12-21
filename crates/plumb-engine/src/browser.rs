@@ -303,6 +303,22 @@ pub(crate) struct Browsers {
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
+    launches: Launches,
+}
+
+/// How many browsers an engine has launched.
+#[derive(Debug, Clone, Default)]
+pub struct Launches(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Launches {
+    /// The browsers launched so far.
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn add(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Browsers {
@@ -317,7 +333,13 @@ impl Browsers {
             root,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
+            launches: Launches::default(),
         }
+    }
+
+    /// How many browsers these sessions have launched.
+    pub(crate) fn launches(&self) -> Launches {
+        self.launches.clone()
     }
 
     /// Whether tapes are replayed or recorded.
@@ -377,6 +399,7 @@ impl Browsers {
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         let browser = Arc::new(Browser::launch(options).await?);
+        self.launches.add();
         let tab = Arc::new(browser.isolated().await?);
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             plumb_world::device::emulate(tab.bidi(), tab.user_context(), device).await?;
