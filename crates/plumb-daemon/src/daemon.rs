@@ -1072,12 +1072,28 @@ impl Daemon {
                 let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
                 let mut reply = to_value(self.engine.diverge(&params).await?)?;
                 bound::sized(&mut reply);
+                // The engine left large bodies as blob references; what is
+                // left to cut is the chain of causes, read back by handle.
+                if reply["bytes"].as_u64().unwrap_or(0) > budget {
+                    self.cut_lists(&mut reply, &["/first/causes"], Vec::new(), budget);
+                }
                 let n = reply["bytes"].as_u64().unwrap_or(0);
                 if n > budget {
+                    // Cut as far as it goes, the reply is still n bytes:
+                    // the call asked for less than any reply can be.
+                    let mut retry = to_value(&params)?;
+                    retry["max_bytes"] = Value::from(n);
                     return Err(Error::new(
-                        ErrorKind::ToolError,
-                        format!("the engine's timeline.diverge reply is {n} bytes, over max_bytes {budget}"),
-                    ));
+                        ErrorKind::InvalidParams,
+                        format!(
+                            "max_bytes {budget} is too small: the smallest timeline.diverge reply for this run is {n} bytes"
+                        ),
+                    )
+                    .with_next(vec![NextCall {
+                        method: Method::TimelineDiverge,
+                        params: Some(retry),
+                        why: Some("the same call with room for the smallest reply".into()),
+                    }]));
                 }
                 Ok(reply)
             }
