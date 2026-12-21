@@ -125,3 +125,38 @@ test("kicks while a drain runs are folded into it", { skip }, async () => {
   await Promise.all([first, second]);
   assert.deepEqual(ran, [{ n: 1 }, { n: 2 }]);
 });
+
+test("the queue tells Plumb's probe each step of a job, once its transaction has committed", { skip }, async (t) => {
+  const told: string[] = [];
+  const scope = globalThis as { __plumbService?: unknown };
+  scope.__plumbService = {
+    job: (name: string, kind: string, id: string) => ({
+      queued: () => void told.push(`queued ${name} ${kind} ${id}`),
+      run: async (fn: () => Promise<unknown>) => {
+        told.push(`started ${id}`);
+        try {
+          const result = await fn();
+          told.push(`finished ${id}`);
+          return result;
+        } catch (error) {
+          told.push(`failed ${id}`);
+          throw error;
+        }
+      },
+    }),
+  };
+  t.after(() => delete scope.__plumbService);
+  let failing = true;
+  const { queue: q } = queue(() => failing);
+  const client = await pool.connect();
+  await client.query("BEGIN");
+  const id = await q.enqueue(client, "say-hello", { to: "sam" });
+  assert.deepEqual(told, [], "not yet committed, so not yet queued");
+  await client.query("COMMIT");
+  client.release();
+  await q.due("say-hello", id);
+  failing = false;
+  await q.retryFailed();
+  const first = [`queued jobs say-hello ${id}`, `started ${id}`];
+  assert.deepEqual(told, [...first, `failed ${id}`, ...first, `finished ${id}`]);
+});
