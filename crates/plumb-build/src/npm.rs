@@ -66,7 +66,8 @@ impl BuildAdapter for Npm {
         packages
             .iter()
             .map(|p| {
-                let files = files::walk(&p.dir, "package.json")?;
+                // A Python project inside a package is the Python adapter's.
+                let files = files::walk(&p.dir, &["package.json", "pyproject.toml"])?;
                 let mut deps: BTreeSet<String> = p
                     .manifest
                     .declared()

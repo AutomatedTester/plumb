@@ -576,7 +576,7 @@ impl Config {
             for input in &extra.inputs {
                 let path = root.join(input);
                 if path.is_dir() {
-                    t.inputs.extend(files::walk(&path, "")?);
+                    t.inputs.extend(files::walk(&path, &[])?);
                 } else if path.is_file() {
                     t.inputs.push(path);
                 } else {

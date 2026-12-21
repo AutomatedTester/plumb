@@ -225,7 +225,7 @@ pub fn targets_from_metadata(json: &str) -> ToolResult<Vec<Target>> {
                 .manifest_path
                 .parent()
                 .ok_or_else(|| internal(format!("bad manifest path for {}", p.name)))?;
-            let mut inputs = files::walk(dir, "Cargo.toml")?;
+            let mut inputs = files::walk(dir, &["Cargo.toml"])?;
             inputs.extend(root_inputs.iter().cloned());
             inputs.sort();
             inputs.dedup();
