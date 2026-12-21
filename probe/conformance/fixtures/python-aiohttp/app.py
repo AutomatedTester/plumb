@@ -7,6 +7,7 @@ Plumb beyond the optional ``plumb_probe`` module.
 """
 
 import asyncio
+import contextlib
 import http.client
 import json
 import os
@@ -18,11 +19,22 @@ import asyncpg
 from aiohttp import ClientSession, web
 
 try:
-    from plumb_probe import declare
+    from plumb_probe import declare, job
 except ImportError:
 
     def declare(id, detail=None):
         return lambda: None
+
+    class job:
+        def __init__(self, queue, job, id):
+            pass
+
+        def queued(self):
+            pass
+
+        def run(self):
+            return contextlib.nullcontext()
+
 
 
 declared = {}
@@ -78,6 +90,28 @@ async def post_call(request):
     return web.Response(body=await call(target, request.query.get("via")))
 
 
+async def run_job(j, ms, fail):
+    await asyncio.sleep(ms / 1000)
+    try:
+        async with j.run():
+            if fail:
+                raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+
+
+jobs = set()
+
+
+async def queue_job(request):
+    j = job("jobs", "send-receipt", request.query["id"])
+    j.queued()
+    task = asyncio.create_task(run_job(j, int(request.query.get("ms", "0")), request.query.get("fail")))
+    jobs.add(task)
+    task.add_done_callback(jobs.discard)
+    return web.Response(status=202, text="queued")
+
+
 async def declare_work(request):
     id = request.query["id"]
     declared[id] = declare(id)
@@ -129,6 +163,7 @@ async def main():
     app.router.add_post("/call", post_call)
     app.router.add_get("/declare", declare_work)
     app.router.add_get("/end", end_work)
+    app.router.add_get("/job", queue_job)
     app.router.add_get("/query", query)
     app.router.add_get("/sleep", sleep)
     runner = web.AppRunner(app, access_log=None)

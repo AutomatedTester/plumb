@@ -8,6 +8,7 @@ would.
 """
 
 import asyncio
+import contextlib
 import http.client
 import json
 import os
@@ -19,11 +20,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 try:
-    from plumb_probe import declare
+    from plumb_probe import declare, job
 except ImportError:
 
     def declare(id, detail=None):
         return lambda: None
+
+    class job:
+        def __init__(self, queue, job, id):
+            pass
+
+        def queued(self):
+            pass
+
+        def run(self):
+            return contextlib.nullcontext()
+
 
 
 loop = asyncio.new_event_loop()
@@ -42,6 +54,16 @@ def call(target, via):
         return body
     with urllib.request.urlopen(target) as res:
         return res.read()
+
+
+async def run_job(j, ms, fail):
+    await asyncio.sleep(ms / 1000)
+    try:
+        with j.run():
+            if fail:
+                raise RuntimeError("boom")
+    except RuntimeError:
+        pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -75,6 +97,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, json.dumps({"random": random.random()}), "application/json")
         if path == "/call":
             return self.answer(200, call(q.get("url", ""), q.get("via")))
+        if path == "/job":
+            j = job("jobs", "send-receipt", q["id"])
+            j.queued()
+            self.answer(202, "queued")
+            asyncio.run_coroutine_threadsafe(run_job(j, int(q.get("ms", "0")), q.get("fail")), loop)
+            return
         if path == "/declare":
             declared[q["id"]] = declare(q["id"])
             return self.answer(200, "declared")

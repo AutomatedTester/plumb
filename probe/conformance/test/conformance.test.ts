@@ -217,6 +217,44 @@ for (const probe of probes) {
       });
     });
 
+    describe("jobs", () => {
+      for (const fail of [false, true]) {
+        test(`a job is work while queued and running, and recorded queued, started and ${fail ? "failed" : "finished"} in the trace it was queued in`, async (t) => {
+          const { conn, service } = await launch(t, probe, { now_ms: START });
+          const res = await service.get(`/job?id=7&ms=100${fail ? "&fail=1" : ""}`, { traceparent: TRACEPARENT });
+          assert.deepEqual(res, { status: 202, body: "queued" });
+          const queued = await conn.waitForWork(
+            (w) => w.items.some((i) => i.kind === "job") && !w.items.some((i) => i.kind === "request") && w.next_due_ms === START + 100,
+            "the job queued, waiting on its timer",
+          );
+          assert.deepEqual(
+            queued.items.filter((i) => i.kind === "job"),
+            [{ kind: "job", id: "jobs 7", detail: "send-receipt", trace_id: TRACE_ID }],
+          );
+          const reply = await conn.command({ type: "clock.advance", to_ms: START + 100 });
+          assert.ok(reply.result, `advance: ${JSON.stringify(reply)}`);
+          const last = fail ? "failed" : "finished";
+          await conn.waitFor((m) => m.type === "record" && (m as RecordMessage).body.phase === last, `the ${last} record`);
+          await conn.waitForWork((w) => w.items.filter((i) => !i.periodic).length === 0, "idle again");
+          const origin = { process: "service:cart", trace_id: TRACE_ID, span_id: SPAN_ID };
+          const records = conn.records();
+          assert.deepEqual(
+            records.map((r) => (r.body.kind === "job" ? `job ${String(r.body.phase)}` : r.body.phase)),
+            ["received", "job queued", "answered", "job started", `job ${last}`],
+          );
+          const job = { kind: "job", queue: "jobs", job: "send-receipt", id: "7" };
+          assert.deepEqual(
+            records.filter((r) => r.body.kind === "job"),
+            [
+              { type: "record", origin, body: { ...job, phase: "queued" } },
+              { type: "record", origin, body: { ...job, phase: "started" } },
+              { type: "record", origin, body: fail ? { ...job, phase: "failed", error: "boom" } : { ...job, phase: "finished" } },
+            ],
+          );
+        });
+      }
+    });
+
     describe("database queries", { skip: !probe.queries ? `the ${probe.name} fixture has no Postgres driver` : noPostgres }, () => {
       test("records each query a request makes, in its trace, before the answer", async (t) => {
         const { conn, service } = await launch(t, probe, {}, { DATABASE_URL: postgres!.url("shop") });

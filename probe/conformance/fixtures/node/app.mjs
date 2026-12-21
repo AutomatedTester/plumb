@@ -7,6 +7,12 @@ import pg from "pg";
 
 const declared = new Map();
 
+/** A job on a queue, through the probe's API where it is loaded. */
+function job(queue, kind, id) {
+  const api = globalThis.__plumbService;
+  return api?.job ? api.job(queue, kind, id) : { queued() {}, run: async (fn) => fn() };
+}
+
 let pool;
 
 /** Runs the two statements every fixture's `/query` runs, each written over several lines. */
@@ -87,6 +93,17 @@ const server = http.createServer((req, res) => {
     case "/query":
       query(res).catch((e) => send(res, 500, String(e)));
       return;
+    case "/job": {
+      const j = job("jobs", "send-receipt", q("id"));
+      j.queued();
+      send(res, 202, "queued");
+      setTimeout(() => {
+        j.run(async () => {
+          if (q("fail")) throw new Error("boom");
+        }).catch(() => {});
+      }, Number(q("ms")));
+      return;
+    }
     case "/sleep":
       pool ??= new pg.Pool({ connectionString: process.env.DATABASE_URL });
       pool.query("SELECT pg_sleep($1)", [Number(q("s"))]).then(
