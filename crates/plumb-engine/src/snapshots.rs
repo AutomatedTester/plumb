@@ -76,6 +76,7 @@ pub(crate) fn get(store: &Store, id: &str) -> EngineResult<(SnapshotInfo, Vec<u8
             NextCall {
                 method: Method::SnapshotSave,
                 params: None,
+                why: None,
             },
         ])
     };

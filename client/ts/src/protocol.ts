@@ -18,9 +18,46 @@ export const METHODS = [
   "snapshot.restore",
   "timeline.diverge",
   "contract.check",
+  "handle.read",
+  "session.fork",
+  "session.promote",
+  "graph.gaps",
 ] as const;
 
 export type Method = (typeof METHODS)[number];
+
+/** The MCP tool that serves a method: its name with each . read as _. See spec/agents.md. */
+export function mcpToolName(method: Method): string {
+  return method.replaceAll(".", "_");
+}
+
+/** The method an MCP tool serves, if any. */
+export function methodOfMcpTool(tool: string): Method | undefined {
+  return METHODS.find((m) => mcpToolName(m) === tool);
+}
+
+/** The CLI command for a method, after plumb: its name split at the dot. */
+export function cliCommand(method: Method): [string, string] {
+  const [noun, verb] = method.split(".") as [string, string];
+  return [noun, verb];
+}
+
+/** Methods whose replies can grow: they take max_bytes and report bytes and handles. */
+export const BOUNDED_METHODS = [
+  "tree.get",
+  "timeline.query",
+  "timeline.diverge",
+  "contract.check",
+  "build.run",
+  "test.run",
+  "handle.read",
+  "graph.gaps",
+] as const satisfies readonly Method[];
+
+/** What a session may do beyond driving its app in its world. See spec/agents.md. */
+export const CAPABILITIES = ["pass_through", "record", "real_clock", "promote", "fork"] as const;
+
+export type Capability = (typeof CAPABILITIES)[number];
 
 export type Outcome = "pass" | "fail" | "tool_error";
 
@@ -34,7 +71,8 @@ export type ErrorKind =
   | "not_actionable"
   | "not_idle"
   | "not_implemented"
-  | "tool_error";
+  | "tool_error"
+  | "capability_denied";
 
 export interface Bounds {
   x: number;
@@ -371,6 +409,7 @@ export type DivergeResult = {
   aligned: number;
   same_inputs: boolean;
   bytes: number;
+  handles?: string[];
 } & (
   | { outcome: "same"; first?: never; nondeterminism?: never }
   | { outcome: "diverged"; first: Divergence; nondeterminism?: { escaped?: string } }
@@ -391,18 +430,70 @@ export interface Candidate {
 export interface NextCall {
   method: Method;
   params?: Record<string, unknown>;
+  /** What the call would do about the error, in one line. */
+  why?: string;
+}
+
+/** A value that would have named something, with what it names. */
+export interface Choice {
+  value: string;
+  detail?: string;
 }
 
 export interface ProtocolError {
   code: number;
   message: string;
-  data: { kind: ErrorKind; candidates: Candidate[]; next: NextCall[] };
+  /** choices: for a value that named nothing, the values that would have, closest first. */
+  data: { kind: ErrorKind; candidates: Candidate[]; choices?: Choice[]; next: NextCall[] };
 }
 
 export interface RunResult {
   outcome: Outcome;
   run: string;
   items: { name: string; outcome: Outcome | "skipped"; reason?: string }[];
+  bytes?: number;
+  /** When items were cut to fit max_bytes: handles for the rest. */
+  handles?: string[];
+}
+
+export type GapList = "run" | "unexercised" | "unverified" | "blocked";
+
+/** One finding of graph.gaps: what it is about, a one-line report, the tests involved and the calls that act on it. */
+export interface GapFinding {
+  id: string;
+  target: string;
+  line: string;
+  tests?: string[];
+  next: NextCall[];
+}
+
+export interface GraphGapsResult {
+  base: string;
+  run?: GapFinding[];
+  unexercised?: GapFinding[];
+  unverified?: GapFinding[];
+  blocked?: GapFinding[];
+  bytes: number;
+  handles: string[];
+}
+
+export interface SessionForkResult {
+  session: string;
+  run: string;
+  from: { run: string; seq: number };
+  /** The snapshot it was restored from; absent when it started empty. */
+  snapshot?: string;
+  replayed: number;
+  capabilities: Capability[];
+}
+
+export interface SessionPromoteResult {
+  path: string;
+  test: string;
+  run: string;
+  code: string;
+  tape?: string;
+  snapshot?: string;
 }
 
 /** The session's clock. t and next_due are nanoseconds on the run clock; wall_ms is Date.now's value. */
@@ -496,6 +587,7 @@ export interface ContractCheckResult {
   checked: number;
   findings: ContractFinding[];
   bytes: number;
+  handles?: string[];
 }
 
 /** An IndexedDB key path: one path, several, or null for out-of-line keys. */
@@ -547,8 +639,9 @@ export interface AssertResult {
 /** Params and result for each method. */
 export interface Methods {
   "session.new": {
-    params: { capabilities?: string[]; test?: string };
-    result: { session: string; run?: string; snapshot?: SessionSnapshot };
+    /** capabilities: those to grant; all of them when absent. */
+    params: { capabilities?: Capability[]; test?: string };
+    result: { session: string; run?: string; capabilities?: Capability[]; snapshot?: SessionSnapshot };
   };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };
@@ -584,10 +677,10 @@ export interface Methods {
   };
   "timeline.query": {
     params: { run: string; streams?: Stream[]; from_seq?: number; to_seq?: number; max_bytes?: number };
-    result: { events: Event[]; bytes: number; next_seq?: number };
+    result: { events: Event[]; bytes: number; next_seq?: number; handles?: string[] };
   };
-  "build.run": { params: { targets?: string[] }; result: RunResult };
-  "test.run": { params: { selection: "all" | "affected"; filter?: string }; result: RunResult };
+  "build.run": { params: { targets?: string[]; max_bytes?: number }; result: RunResult };
+  "test.run": { params: { selection: "all" | "affected"; filter?: string; max_bytes?: number }; result: RunResult };
   "clock.advance": {
     /** Exactly one of ms and to. */
     params: { session: string; ms: number; to?: never } | { session: string; to: "next_timer"; ms?: never };
@@ -602,6 +695,13 @@ export interface Methods {
     params: ContractCheckParams;
     result: ContractCheckResult;
   };
+  "handle.read": { params: { handle: string; max_bytes?: number }; result: { value: unknown; bytes: number; handles: string[] } };
+  "session.fork": { params: { run: string; seq: number; capabilities?: Capability[] }; result: SessionForkResult };
+  "session.promote": {
+    params: { session: string; name: string; language: "typescript"; path?: string };
+    result: SessionPromoteResult;
+  };
+  "graph.gaps": { params: { base?: string; lists?: GapList[]; max_bytes?: number }; result: GraphGapsResult };
 }
 
 export interface Request<M extends Method = Method> {

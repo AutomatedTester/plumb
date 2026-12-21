@@ -349,6 +349,7 @@ impl Engine for Wired {
                     vec![NextCall {
                         method: Method::TestRun,
                         params: Some(json!({"selection": "affected"})),
+                        why: None,
                     }],
                 ),
             );

@@ -540,6 +540,7 @@ pub(crate) fn look_at_tree(session: &str) -> Vec<NextCall> {
     vec![NextCall {
         method: Method::TreeGet,
         params: Some(json!({ "session": session })),
+        why: None,
     }]
 }
 

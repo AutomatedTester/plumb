@@ -72,6 +72,7 @@ fn affected() -> TestRunParams {
     TestRunParams {
         selection: Selection::Affected,
         filter: None,
+        max_bytes: None,
     }
 }
 

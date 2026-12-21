@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use plumb_protocol::{
     protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
-        ContractCheckParams, ContractCheckResult, DivergeParams, GraphGapsParams, GraphGapsResult,
-        HandleReadParams, HandleReadResult, SessionForkParams, SessionForkResult,
-        SessionPromoteParams, SessionPromoteResult, DivergeResult, Locator, Node,
-        ProbeClockConfig, ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot,
-        Request, Response, RunResult, ServiceProbeCommand, ServiceProbeMessage, SessionNewParams,
-        SessionNewResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
+        ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, GraphGapsParams,
+        GraphGapsResult, HandleReadParams, HandleReadResult, Locator, Node, ProbeClockConfig,
+        ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request,
+        Response, RunResult, ServiceProbeCommand, ServiceProbeMessage, SessionForkParams,
+        SessionForkResult, SessionNewParams, SessionNewResult, SessionPromoteParams,
+        SessionPromoteResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
         SnapshotState, TreeDiff, TreeGetResult,
     },
     services::{Service, ServicesConfig},
@@ -450,18 +450,29 @@ fn bounded_methods_take_a_limit_and_report_size_and_handles() {
         .map(|m| m.as_str().unwrap())
         .collect();
     for m in Method::ALL {
-        assert_eq!(m.is_bounded(), bounded.contains(&m.as_str()), "{}", m.as_str());
+        assert_eq!(
+            m.is_bounded(),
+            bounded.contains(&m.as_str()),
+            "{}",
+            m.as_str()
+        );
         if !m.is_bounded() {
             continue;
         }
         let name = m.as_str();
         let params = &defs[m.params_def().unwrap()]["properties"];
-        assert!(params.get("max_bytes").is_some(), "{name} takes no max_bytes");
+        assert!(
+            params.get("max_bytes").is_some(),
+            "{name} takes no max_bytes"
+        );
         let result = &defs[m.result_def().unwrap()]["properties"];
         assert!(result.get("bytes").is_some(), "{name} reports no bytes");
         assert!(result.get("handles").is_some(), "{name} lists no handles");
     }
-    assert_eq!(bounded.len(), Method::ALL.iter().filter(|m| m.is_bounded()).count());
+    assert_eq!(
+        bounded.len(),
+        Method::ALL.iter().filter(|m| m.is_bounded()).count()
+    );
 }
 
 #[test]

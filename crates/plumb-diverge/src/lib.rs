@@ -377,6 +377,7 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
         first: None,
         nondeterminism: None,
         bytes: 0,
+        handles: None,
     };
     if n == ua.len() && n == ub.len() {
         return result;
