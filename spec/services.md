@@ -141,8 +141,16 @@ trace id is Plumb's. A service without a probe carries the header only if
 its own instrumentation does; otherwise the world records its calls with
 an origin that has no `trace_id`.
 
-`timeline.diverge` follows the trace: when the first differing event has
-an origin, the reply names its `process`, and `causes` lists the earlier
+An event's `cause` is the action whose trace it carries, so an event a
+service records with an action's `trace_id` has that action's `cause`. A
+response has its request's, however late it comes. The network events the
+world records for calls between services, and for a service's answers to
+the client, name their bodies' blobs (`request_body`, `response_body`), so
+that a changed answer is a changed event.
+
+`timeline.diverge` follows the trace: when the first difference is in a
+service, the report starts from what the test saw of it, such as the
+total on screen, names its `process`, and `causes` lists the earlier
 events in the same trace that differ too, down to the deepest, such as the
 call to the pricing service and then the query behind it. See
 [`diverge.md`](diverge.md).
