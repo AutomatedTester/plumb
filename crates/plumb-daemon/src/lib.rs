@@ -26,7 +26,7 @@ use std::panic::AssertUnwindSafe;
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use plumb_protocol::{
-    protocol::{Error, ErrorKind, Method, NextCall, Request, Response},
+    protocol::{Capability, Choice, Error, ErrorKind, Method, NextCall, Request, Response},
     validate::{errors, Schema},
 };
 use serde_json::Value;
@@ -42,6 +42,48 @@ use tokio_tungstenite::tungstenite::Message;
 #[async_trait]
 pub trait Dispatch: Send + Sync + 'static {
     async fn call(&self, method: Method, params: Value) -> Result<Value, Error>;
+}
+
+/// The error for a call that needs capabilities the session was not
+/// granted: `needed` are those it lacks, `granted` what it has, and `what`
+/// says, in a few words, what needed them. The error lists `needed` as its
+/// choices, and its next call starts a session granted both.
+pub fn capability_denied(needed: &[Capability], granted: &[Capability], what: &str) -> Error {
+    let name = |c: &Capability| {
+        serde_json::to_value(c)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+    let listed: Vec<String> = needed.iter().map(name).collect();
+    let both: Vec<String> = Capability::ALL
+        .iter()
+        .filter(|c| needed.contains(c) || granted.contains(c))
+        .map(name)
+        .collect();
+    let mut error = Error::new(
+        ErrorKind::CapabilityDenied,
+        format!(
+            "{what}, which needs {}; the session was not granted {}",
+            listed.join(" and "),
+            if listed.len() == 1 { "it" } else { "them" }
+        ),
+    )
+    .with_next(vec![NextCall {
+        method: Method::SessionNew,
+        params: Some(serde_json::json!({ "capabilities": both })),
+        why: Some(format!("start a session granted {}", listed.join(" and "))),
+    }]);
+    error.data.choices = Some(
+        listed
+            .into_iter()
+            .map(|value| Choice {
+                value,
+                detail: None,
+            })
+            .collect(),
+    );
+    error
 }
 
 /// Calls one connection may have in flight. Past this, the daemon stops
