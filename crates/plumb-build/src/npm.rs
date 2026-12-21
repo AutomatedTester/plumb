@@ -674,6 +674,31 @@ mod tests {
     }
 
     #[test]
+    fn a_python_project_inside_a_package_is_not_its_input() {
+        // The Python adapter owns it, and its environment and caches
+        // change on every build.
+        let t = workspace();
+        let r = t.path();
+        write(
+            r,
+            "packages/a/pricing/pyproject.toml",
+            "[project]\nname = \"pricing\"\n",
+        );
+        write(r, "packages/a/pricing/app.py", "");
+        write(r, "packages/a/pricing/.venv/pyvenv.cfg", "");
+        write(r, "packages/a/scripts/__pycache__/x.pyc", "");
+        write(r, "packages/a/scripts/.pytest_cache/v", "");
+        let a = sorted_targets(r).remove(0);
+        let inputs: Vec<_> = a.inputs.iter().map(|p| rel(r, p)).collect();
+        assert!(
+            !inputs
+                .iter()
+                .any(|i| i.contains("pricing") || i.contains("cache")),
+            "{inputs:?}"
+        );
+    }
+
+    #[test]
     fn import_cycles_are_kept_for_the_graph_to_collapse() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
