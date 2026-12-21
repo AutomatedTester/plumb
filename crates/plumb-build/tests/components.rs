@@ -699,3 +699,159 @@ fn without_a_bundler_a_package_import_says_esbuild_would_bundle_it() {
     let why = items[0].reason.as_deref().unwrap();
     assert!(why.contains("esbuild"), "{why}");
 }
+
+/// The page's files, read: what is served at `url`, and as what.
+fn served(r: &Path, url: &str) -> (String, String) {
+    let dir = page_dir(r, "badge");
+    let page = Page::read(&dir).unwrap();
+    let file = page
+        .files
+        .get(url)
+        .unwrap_or_else(|| panic!("{url} is not served: {:?}", page.files.keys()));
+    (
+        file.content_type.clone(),
+        fs::read_to_string(dir.join(&file.file)).unwrap(),
+    )
+}
+
+fn built(r: &Path) -> (ItemOutcome, Option<String>) {
+    let items = Components::new(r)
+        .build(&["component:badge".to_string()])
+        .unwrap();
+    (items[0].outcome.clone(), items[0].reason.clone())
+}
+
+#[test]
+fn with_esbuild_the_harness_stylesheet_comes_before_the_components() {
+    let t = bundled_repo();
+    let r = t.path();
+    write(r, "web/test/reset.css", ".badge { color: black }\n");
+    write(
+        r,
+        "web/test/harness.ts",
+        "import \"./reset.css\";\nexport function mount(): void {}\n",
+    );
+    let (outcome, why) = built(r);
+    assert_eq!(outcome, ItemOutcome::Pass, "{why:?}");
+    let (_, html) = served(r, "/__plumb/components/badge");
+    let bundle = "/__plumb/components/badge/__plumb/bundle";
+    let harness = html
+        .find(&format!("{bundle}/harness.css"))
+        .unwrap_or_else(|| panic!("{html}"));
+    let component = html
+        .find(&format!("{bundle}/component.css"))
+        .unwrap_or_else(|| panic!("{html}"));
+    assert!(harness < component, "{html}");
+}
+
+#[test]
+fn with_esbuild_a_root_reached_through_a_symlink_serves_the_bundle() {
+    let t = bundled_repo();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("a/b/repo");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(t.path(), &link).unwrap();
+    let (outcome, why) = built(&link);
+    assert_eq!(outcome, ItemOutcome::Pass, "{why:?}");
+    let (kind, _) = served(
+        &link,
+        "/__plumb/components/badge/__plumb/bundle/component.js",
+    );
+    assert_eq!(kind, "text/javascript; charset=utf-8");
+    let (_, html) = served(&link, "/__plumb/components/badge");
+    assert!(html.contains("__plumb/bundle/component.css"), "{html}");
+}
+
+#[test]
+fn with_esbuild_the_hash_moves_with_what_esbuild_reads_beyond_the_modules() {
+    let t = bundled_repo();
+    let r = t.path();
+    write(
+        r,
+        "tsconfig.base.json",
+        r#"{"compilerOptions": {"target": "es2022"}}"#,
+    );
+    write(
+        r,
+        "tsconfig.json",
+        r#"{"extends": "./tsconfig.base.json", "compilerOptions": {"jsx": "react", "jsxFactory": "jsx"}}"#,
+    );
+    write(r, "package.json", r#"{"name": "app"}"#);
+    write(r, "web/src/more.css", ".more { color: blue }\n");
+    write(r, "web/src/face.woff2", "a font");
+    write(
+        r,
+        "web/src/badge.css",
+        "@import \"./more.css\";\n@font-face { font-family: f; src: url(\"face.woff2\") }\n.badge { color: green }\n",
+    );
+    let mut last = hash(r);
+    for (file, text) in [
+        (
+            "tsconfig.base.json",
+            r#"{"compilerOptions": {"target": "es2020"}}"#,
+        ),
+        ("package.json", r#"{"name": "app", "sideEffects": false}"#),
+        ("web/src/more.css", ".more { color: red }\n"),
+        ("web/src/face.woff2", "another font"),
+    ] {
+        write(r, file, text);
+        let now = hash(r);
+        assert_ne!(last, now, "{file}");
+        last = now;
+    }
+}
+
+#[test]
+fn esbuild_above_the_repository_is_not_used() {
+    let outer = tempfile::tempdir().unwrap();
+    with_esbuild(outer.path());
+    let inner = outer.path().join("app");
+    let t = bundled_repo();
+    fs::remove_dir_all(t.path().join("node_modules/esbuild")).ok();
+    fs::remove_file(t.path().join("node_modules/esbuild")).ok();
+    fs::remove_file(t.path().join("node_modules/@esbuild")).ok();
+    copy_dir(t.path(), &inner);
+    let (outcome, why) = built(&inner);
+    assert_eq!(outcome, ItemOutcome::Fail);
+    let why = why.unwrap();
+    assert!(why.contains("without a bundler"), "{why}");
+}
+
+#[test]
+fn an_esbuild_that_does_not_load_is_a_tool_error_not_the_components() {
+    let t = bundled_repo();
+    let r = t.path();
+    fs::remove_file(r.join("node_modules/esbuild")).unwrap();
+    write(
+        r,
+        "node_modules/esbuild/package.json",
+        r#"{"name": "esbuild", "version": "0.0.1", "main": "index.js"}"#,
+    );
+    write(
+        r,
+        "node_modules/esbuild/index.js",
+        "throw new Error(\"broken install\");\n",
+    );
+    let result = Components::new(r).build(&["component:badge".to_string()]);
+    match result {
+        Err(e) => assert!(format!("{e:?}").contains("broken install"), "{e:?}"),
+        Ok(items) => assert_ne!(items[0].outcome, ItemOutcome::Fail, "{:?}", items[0].reason),
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&path).unwrap(), to.join(entry.file_name()))
+                .unwrap();
+        } else if kind.is_dir() {
+            copy_dir(&path, &to.join(entry.file_name()));
+        } else {
+            fs::copy(&path, to.join(entry.file_name())).unwrap();
+        }
+    }
+}
