@@ -283,3 +283,19 @@ test("send and mount call http.send and component.mount for the session", async 
   await session.mount("badge", { outcome: "fail" });
   assert.deepEqual(calls[2], ["component.mount", { session: "s1", component: "badge", props: { outcome: "fail" } }]);
 });
+
+test("send throws when the service refused or reset the connection", async () => {
+  const daemon = {
+    call: async (method: string) => {
+      if (method === "session.new") return { session: "s1", client: "none" };
+      return { outcome: "failed", failure: "refused", seq: 2, bytes: 0, handles: [] };
+    },
+  } as unknown as Caller;
+  const session = await Session.start(daemon, { client: "none" });
+  await assert.rejects(session.send("cart", { method: "GET", path: "/" }), (error: Error) => {
+    assert.ok(error instanceof PlumbFailure);
+    assert.deepEqual(error.events, [2]);
+    assert.match(error.message, /GET \/ to cart: refused/);
+    return true;
+  });
+});
