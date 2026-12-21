@@ -1,0 +1,11 @@
+{
+  "components": {
+    "outcome-badge": {
+      "module": "liveview/src/badge.ts",
+      "export": "OutcomeBadge",
+      "harness": "liveview/test/harness.ts",
+      "css": ["liveview/src/style.css"]
+    },
+    "run-list": { "module": "liveview/src/runs.ts", "harness": "liveview/test/harness.ts" }
+  }
+}

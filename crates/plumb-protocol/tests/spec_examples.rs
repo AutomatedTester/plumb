@@ -114,6 +114,17 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "Service" => roundtrip_as::<Service>(value),
         "World" => roundtrip_as::<World>(value),
         "Tape" => roundtrip_as::<Tape>(value),
+        "HttpSendParams" => roundtrip_as::<plumb_protocol::protocol::HttpSendParams>(value),
+        "HttpSendResult" => roundtrip_as::<plumb_protocol::protocol::HttpSendResult>(value),
+        "ComponentMountParams" => {
+            roundtrip_as::<plumb_protocol::protocol::ComponentMountParams>(value)
+        }
+        "ComponentMountResult" => {
+            roundtrip_as::<plumb_protocol::protocol::ComponentMountResult>(value)
+        }
+        "ComponentsConfig" => {
+            roundtrip_as::<plumb_protocol::components::ComponentsConfig>(value)
+        }
         "AppLifecycleParams" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleParams>(value),
         "AppLifecycleResult" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleResult>(value),
         "LifecycleBody" => roundtrip_as::<plumb_protocol::timeline::LifecycleBody>(value),
@@ -182,6 +193,28 @@ fn world_examples_are_valid_and_round_trip() {
 #[test]
 fn services_examples_are_valid_and_round_trip() {
     check_valid("services");
+}
+
+#[test]
+fn components_examples_are_valid_and_round_trip() {
+    check_valid("components");
+}
+
+/// The `[components]` table is written in TOML. Its TOML twin must parse to
+/// the same value as the JSON example, and into the Rust types.
+#[test]
+fn the_components_table_in_toml_matches_its_json_example() {
+    let dir = spec_dir().join("examples/components");
+    let text = std::fs::read_to_string(dir.join("ComponentsConfig.liveview.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("ComponentsConfig.liveview.toml parses");
+    let from_toml = serde_json::to_value(&doc).unwrap();
+    assert_eq!(
+        from_toml,
+        read_json(&dir.join("ComponentsConfig.liveview.json"))
+    );
+    let typed: plumb_protocol::components::ComponentsConfig =
+        doc.try_into().expect("the table fits ComponentsConfig");
+    assert_eq!(serde_json::to_value(typed).unwrap(), from_toml);
 }
 
 /// The `[services]`, `[slices]` and `[databases]` tables are written in

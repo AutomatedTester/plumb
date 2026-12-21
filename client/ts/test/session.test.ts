@@ -49,6 +49,8 @@ const paramsDef: Record<Method, string> = {
   "session.promote": "SessionPromoteParams",
   "graph.gaps": "GraphGapsParams",
   "app.lifecycle": "AppLifecycleParams",
+  "http.send": "HttpSendParams",
+  "component.mount": "ComponentMountParams",
 };
 
 interface Call {
@@ -263,4 +265,22 @@ test("lifecycle sends app.lifecycle for the session", async () => {
   const session = await Session.start(daemon);
   assert.deepEqual(await session.lifecycle({ event: "open_link", url: "checkout://cart" }), { version: 3, seq: 9 });
   assert.deepEqual(calls[1], ["app.lifecycle", { session: "s1", event: "open_link", url: "checkout://cart" }]);
+});
+
+test("send and mount call http.send and component.mount for the session", async () => {
+  const calls: [string, unknown][] = [];
+  const daemon = {
+    call: async (method: string, params: unknown) => {
+      calls.push([method, params]);
+      if (method === "session.new") return { session: "s1", client: "none" };
+      if (method === "http.send") return { status: 201, headers: {}, seq: 2, bytes: 0, handles: [] };
+      return { version: 1, url: "http://plumb.test/components/badge", seq: 3 };
+    },
+  } as unknown as Caller;
+  const session = await Session.start(daemon, { client: "none" });
+  assert.equal(session.client, "none");
+  assert.equal((await session.send("cart", { method: "POST", path: "/orders", body: { cart: "c-17" } })).status, 201);
+  assert.deepEqual(calls[1], ["http.send", { session: "s1", service: "cart", method: "POST", path: "/orders", body: { cart: "c-17" } }]);
+  await session.mount("badge", { outcome: "fail" });
+  assert.deepEqual(calls[2], ["component.mount", { session: "s1", component: "badge", props: { outcome: "fail" } }]);
 });
