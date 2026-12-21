@@ -123,6 +123,10 @@ pub struct Options {
     /// The top-level browsing contexts to gate; `None` gates the whole
     /// session, workers included.
     pub contexts: Option<Vec<String>>,
+    /// The frames of the one tab to gate, when other tabs share its
+    /// browser (see [`plumb_browser::browser::Tab::frames`]): the gate then
+    /// reads only that tab's events. Give `contexts` the tab's page too.
+    pub frames: Option<plumb_browser::browser::Frames>,
 }
 
 /// How one request was answered.

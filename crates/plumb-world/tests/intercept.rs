@@ -148,6 +148,7 @@ fn options(world: World, mode: Mode, tape: Option<Tape>) -> Options {
         tape_path: Some("e2e/tapes/suite/a/t.json".into()),
         root: std::env::temp_dir(),
         contexts: None,
+        frames: None,
     }
 }
 
@@ -1396,5 +1397,51 @@ async fn a_held_response_is_released_when_the_gate_stops() {
     assert_eq!(
         eval(&browser, "order.slice().sort().join('')").await["value"],
         "abc"
+    );
+}
+
+#[tokio::test]
+async fn a_tabs_gate_takes_no_part_in_another_tab_of_its_browser() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let world = World {
+        fixtures: Some(BTreeMap::from([(
+            "page".into(),
+            fixture("http://app.test/", html("<p>gated</p>")),
+        )])),
+        ..Default::default()
+    };
+    let gated = within(browser.isolated()).await.unwrap();
+    let open = within(browser.isolated()).await.unwrap();
+    let mut options = options(world, Mode::Replay, None);
+    options.contexts = Some(vec![gated.context().to_owned()]);
+    options.frames = Some(gated.frames().clone());
+    let gate = within(Interceptor::start(browser.clone(), options))
+        .await
+        .unwrap();
+    // The other tab's world is open: its requests reach the network.
+    let (origin, hits) = serve().await;
+    within(browser.bidi().command(
+        "session.subscribe",
+        json!({"events": ["network.beforeRequestSent"], "contexts": [open.context()]}),
+    ))
+    .await
+    .unwrap();
+    within(open.navigate(&format!("{origin}/"))).await.unwrap();
+    within(gated.navigate("http://app.test/")).await.unwrap();
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    let verdicts: Vec<_> = app(&report.handled)
+        .into_iter()
+        .map(|h| h.verdict.clone())
+        .collect();
+    assert_eq!(
+        verdicts,
+        [Verdict::Answered(Some(AnsweredBy::Fixture {
+            name: "page".into()
+        }))]
     );
 }

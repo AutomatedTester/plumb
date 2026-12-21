@@ -84,6 +84,7 @@ impl SessionGate {
                 tape_path: tape.as_ref().map(|t| t.name.clone()),
                 root: root.to_path_buf(),
                 contexts: None,
+                frames: None,
             },
         )
         .await?;
