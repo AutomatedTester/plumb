@@ -43,6 +43,9 @@ PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout                
 PLUMB_CHECKOUT_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout    # re-record tapes/
 ```
 
+Recording runs the pricing service from `pricing/.venv`, so build it first
+with `plumb build py:checkout-pricing`.
+
 Recording gives each test a fresh Postgres and both services, stopped
 when the test ends, and runs the daemon with `--record-tapes`. The client
 opens on the cart service's origin, but the world's fixtures still answer
@@ -148,10 +151,12 @@ plumb test --filter checkout-pricing                  # the pricing service's un
 npm test -w @plumb/checkout                           # the lint, both services against a real Postgres, then the suite
 ```
 
-The pricing service is its own target, `py:checkout-pricing`, which
-`npm:@plumb/checkout` depends on; `plumb build` with no targets and
-`plumb ci` build both. Plumb's Python adapter makes `pricing/.venv` with
-`python3` (or `PLUMB_PYTHON`; the service needs 3.11 or later) and, since
+The pricing service is its own target, `py:checkout-pricing`.
+`npm:@plumb/checkout` depends on it, so its hash follows the pricing
+service's, but a build that names targets builds only those: name both,
+or run `plumb build` with no targets or `plumb ci`, which build every
+target. Plumb's Python adapter makes `pricing/.venv` with `PLUMB_PYTHON`,
+or `python3` (`python` on Windows), which must be 3.11 or later, and, since
 the project has no build system, installs only what
 `pricing/pyproject.toml` lists: the service runs from its source
 directory. Without that environment the checkout's own tests stop at once
