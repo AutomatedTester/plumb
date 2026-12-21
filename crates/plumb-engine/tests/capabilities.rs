@@ -59,7 +59,6 @@ async fn new_session(daemon: &Daemon, params: Value) -> Result<Value, Error> {
 }
 
 #[track_caller]
-#[track_caller]
 fn denied(e: &Error, needed: &str) {
     denied_all(e, &[needed]);
 }
