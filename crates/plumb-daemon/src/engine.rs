@@ -13,9 +13,9 @@ use plumb_protocol::{
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
         Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
         ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
-        HandleReadParams, HandleReadResult, Node, RunItem, SessionForkParams, SessionForkResult,
-        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        HandleReadParams, HandleReadResult, Node, RunItem, SessionPromoteParams, SessionSnapshot,
+        SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -39,6 +39,17 @@ pub struct Session {
     /// refuses a world that needs one it lacks with
     /// [`crate::capability_denied`].
     pub capabilities: Vec<Capability>,
+    /// Where the session was forked from (`session.fork`), if it was. The
+    /// engine runs it in that run's world, its network answered from that
+    /// run's tapes, before the daemon replays the run's actions into it.
+    pub fork: Option<ForkPoint>,
+}
+
+/// A point in a finished run that a session was forked from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkPoint {
+    pub run: String,
+    pub seq: u64,
 }
 
 /// Where a promoted test goes, as [`Engine::promote_to`] decides.
@@ -172,11 +183,6 @@ pub trait Engine: Send + Sync + 'static {
     /// A part a bounded reply cut, by its handle.
     async fn handle_read(&self, _: HandleReadParams) -> EngineResult<HandleReadResult> {
         ni("handle.read")
-    }
-
-    /// A new session branched from a point in a run.
-    async fn session_fork(&self, _: SessionForkParams) -> EngineResult<SessionForkResult> {
-        ni("session.fork")
     }
 
     /// Where `session.promote` writes a session's test: its path relative
