@@ -151,6 +151,7 @@ impl Store {
             test: options.test,
             commit: options.commit,
             platform: None,
+            client: None,
         };
         // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()

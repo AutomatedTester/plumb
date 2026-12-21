@@ -317,6 +317,57 @@ async fn fixtures_answer_pages_and_fetches() {
 }
 
 #[tokio::test]
+async fn fixtures_added_while_gating_answer_from_then_on() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let world = World {
+        fixtures: Some(BTreeMap::from([(
+            "page".into(),
+            fixture("http://app.test/", html("<p>page</p>")),
+        )])),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    let before = fetch(&browser, "http://app.test/late.js").await;
+    assert!(before.get("error").is_some(), "{before}");
+
+    let late = |body: &str| {
+        fixture(
+            "*/late.js",
+            FixtureResponse {
+                body: Some(body.into()),
+                ..Default::default()
+            },
+        )
+    };
+    gate.add_fixtures([("late".to_owned(), late("first"))]);
+    let got = fetch(&browser, "http://app.test/late.js").await;
+    assert_eq!(got, json!({"status": 200, "body": "first"}));
+    // A fixture of the same name replaces the one before it.
+    gate.add_fixtures([("late".to_owned(), late("second"))]);
+    let got = fetch(&browser, "http://app.test/late.js").await;
+    assert_eq!(got, json!({"status": 200, "body": "second"}));
+
+    let report = within(gate.stop()).await;
+    let verdicts: Vec<_> = app(&report.handled)
+        .into_iter()
+        .filter(|h| h.url.ends_with("late.js"))
+        .map(|h| h.verdict.clone())
+        .collect();
+    let late = Verdict::Answered(Some(AnsweredBy::Fixture {
+        name: "late".into(),
+    }));
+    assert_eq!(verdicts, [Verdict::Refused, late.clone(), late]);
+}
+
+#[tokio::test]
 async fn an_undeclared_request_is_refused_by_name() {
     let Some(browser) = launch().await else {
         return;

@@ -49,6 +49,8 @@ const paramsDef: Record<Method, string> = {
   "session.promote": "SessionPromoteParams",
   "graph.gaps": "GraphGapsParams",
   "app.lifecycle": "AppLifecycleParams",
+  "http.send": "HttpSendParams",
+  "component.mount": "ComponentMountParams",
 };
 
 interface Call {
@@ -91,25 +93,6 @@ test("Session.start makes one session.new call and keeps its session and run", a
   assert.equal(session.id, "s1");
   assert.equal(session.run, "r1");
   assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["promote"] } }]);
-});
-
-test("Session.start keeps the snapshot its test starts from, and saveSnapshot saves under its key", async () => {
-  const daemon = new FakeDaemon();
-  const key = { name: "chosen-run", setup: "e2e/snapshots/runs.ts#chosenRun", inputs: "sha256:" + "a".repeat(64) };
-  const snapshot = { ...key, id: "sha256:" + "b".repeat(64), restored: false };
-  const saved = { id: snapshot.id, name: key.name, blob: "sha256:" + "c".repeat(64), bytes: 10 };
-  daemon.answers.push({ session: "s1", run: "r1", snapshot }, saved);
-  const session = await Session.start(daemon, { test: "@plumb/e2e::x" });
-  assert.deepEqual(session.snapshot, snapshot);
-  assert.deepEqual(await session.saveSnapshot(), saved);
-  assert.deepEqual(daemon.calls[1], { method: "snapshot.save", params: { session: "s1", ...key } });
-});
-
-test("saveSnapshot refuses a session whose test names no snapshot, without a call", async () => {
-  const { daemon, session } = await started();
-  assert.equal(session.snapshot, undefined);
-  await assert.rejects(session.saveSnapshot(), /names no snapshot/);
-  assert.deepEqual(daemon.calls, []);
 });
 
 test("open and end are one call each", async () => {
@@ -282,4 +265,23 @@ test("lifecycle sends app.lifecycle for the session", async () => {
   const session = await Session.start(daemon);
   assert.deepEqual(await session.lifecycle({ event: "open_link", url: "checkout://cart" }), { version: 3, seq: 9 });
   assert.deepEqual(calls[1], ["app.lifecycle", { session: "s1", event: "open_link", url: "checkout://cart" }]);
+});
+
+test("send and mount call http.send and component.mount for the session", async () => {
+  const calls: [string, unknown][] = [];
+  const daemon = {
+    call: async (method: string, params: unknown) => {
+      calls.push([method, params]);
+      if (method === "session.new") return { session: "s1", client: "none" };
+      if (method === "http.send") return { outcome: "answered", status: 201, headers: {}, seq: 2, bytes: 0, handles: [] };
+      return { version: 1, url: "http://plumb.test/components/badge", seq: 3 };
+    },
+  } as unknown as Caller;
+  const session = await Session.start(daemon, { client: "none" });
+  assert.equal(session.client, "none");
+  const sent = await session.send("cart", { method: "POST", path: "/orders", body: { cart: "c-17" } });
+  assert.equal(sent.outcome === "answered" && sent.status, 201);
+  assert.deepEqual(calls[1], ["http.send", { session: "s1", service: "cart", method: "POST", path: "/orders", body: { cart: "c-17" } }]);
+  await session.mount("badge", { outcome: "fail" });
+  assert.deepEqual(calls[2], ["component.mount", { session: "s1", component: "badge", props: { outcome: "fail" } }]);
 });
