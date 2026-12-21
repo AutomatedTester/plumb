@@ -194,6 +194,10 @@ struct State {
     flushing: bool,
     /// How many responses are held, waiting their turn.
     held: usize,
+    /// Whether the task is telling the browser a released response.
+    sending: bool,
+    /// Whether a released response is still on its way to the page.
+    delivering: bool,
     tool_errors: Vec<String>,
 }
 
@@ -366,10 +370,32 @@ impl Interceptor {
     /// While held, no response is released; on resuming they go one at a
     /// time in request order. Only replay holds: responses from the real
     /// network are never held.
-    pub fn hold_responses(&self, hold: bool) {
+    ///
+    /// Holding returns once nothing is on its way to the page: no response
+    /// is being sent, and the last one released has been delivered (or
+    /// [`RESPONSE_GRACE`] has passed).
+    pub async fn hold_responses(&self, hold: bool) {
         lock(&self.state).holding = hold;
         if !hold {
             self.resume.notify_one();
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let state = lock(&self.state);
+                if !state.sending && !state.delivering {
+                    return;
+                }
+            }
+            if self.task.as_ref().map_or(true, |t| t.is_finished())
+                || tokio::time::timeout_at(deadline, progress).await.is_err()
+            {
+                return;
+            }
         }
     }
 
@@ -533,13 +559,6 @@ impl Interceptor {
         }
     }
 
-    /// Waits, up to [`STRAGGLER_GRACE`] in all, until no redirect is
-    /// waiting for its next hop and no request is waiting for its
-    /// response. A request waiting for its response is waited for only
-    /// until [`RESPONSE_QUIET`] passes with no network event, and for no
-    /// more than [`RESPONSE_GRACE`]: it may never end (a stream, a long
-    /// poll), and is then reported incomplete. Nothing is waited for once
-    /// the event task has ended.
     /// Releases every held response, so none is left blocked when the
     /// intercept goes, and waits until the task has sent them.
     async fn flush(&self) {
@@ -561,6 +580,13 @@ impl Interceptor {
         }
     }
 
+    /// Waits, up to [`STRAGGLER_GRACE`] in all, until no redirect is
+    /// waiting for its next hop and no request is waiting for its
+    /// response. A request waiting for its response is waited for only
+    /// until [`RESPONSE_QUIET`] passes with no network event, and for no
+    /// more than [`RESPONSE_GRACE`]: it may never end (a stream, a long
+    /// poll), and is then reported incomplete. Nothing is waited for once
+    /// the event task has ended.
     async fn wait_for_stragglers(&self) {
         let start = tokio::time::Instant::now();
         let deadline = start + STRAGGLER_GRACE;
@@ -880,8 +906,9 @@ struct Task {
     holds: bool,
     /// Held responses, in the order their requests were sent.
     queue: VecDeque<Held>,
-    /// The released response the browser is still delivering.
-    released: Option<(String, u64)>,
+    /// The released response the browser is still delivering, and when
+    /// it was released.
+    released: Option<((String, u64), tokio::time::Instant)>,
     gate: Gate,
     intercept: Option<String>,
     collector: Option<String>,
@@ -916,6 +943,20 @@ impl Task {
                     Some(event) => event,
                     None => return,
                 },
+                // A released response the browser never reports finished
+                // (Firefox says nothing for a request the page gave up
+                // on): the next goes anyway.
+                _ = async {
+                    match self.released.as_ref() {
+                        Some((_, at)) => tokio::time::sleep_until(*at + RESPONSE_GRACE).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.set_released(None);
+                    self.release().await;
+                    self.progress.notify_waiters();
+                    continue;
+                }
                 _ = self.resume.notified() => {
                     self.release().await;
                     self.progress.notify_waiters();
@@ -1126,27 +1167,38 @@ impl Task {
         );
         // A redirect's next hop: the browser is done with the hop before
         // (Firefox reports that hop's response only after the last one).
-        if self
+        let continues = self
             .released
             .as_ref()
-            .is_some_and(|(r, n)| *r == id && *n < redirect_count)
-        {
-            self.released = None;
-            self.release().await;
+            .is_some_and(|((r, n), _)| *r == id && *n < redirect_count);
+        if continues {
+            self.set_released(None);
         }
-        if self.holds && given {
-            self.queue.push_back(Held {
+        // A document's own response is never queued: a navigation replaces
+        // the page the queue was for.
+        let navigation = params["navigation"].is_string();
+        if self.holds && given && !navigation {
+            let held = Held {
                 key: (id, redirect_count),
                 args,
                 what,
                 index,
-            });
+            };
+            // A redirect keeps its request's place in line.
+            if continues {
+                self.queue.push_front(held);
+            } else {
+                self.queue.push_back(held);
+            }
             lock(&self.state).held = self.queue.len();
             self.release().await;
             return Ok(());
         }
         self.send(command, args, &what, index, (id, redirect_count))
             .await;
+        if continues {
+            self.release().await;
+        }
         Ok(())
     }
 
@@ -1155,18 +1207,21 @@ impl Task {
     /// dispatched; all of them when the gate is stopping.
     async fn release(&mut self) {
         loop {
-            let (holding, flushing) = {
-                let state = lock(&self.state);
-                (state.holding, state.flushing)
+            let held = {
+                let mut state = lock(&self.state);
+                if !state.flushing && (state.holding || self.released.is_some()) {
+                    return;
+                }
+                let Some(held) = self.queue.pop_front() else {
+                    return;
+                };
+                state.held = self.queue.len();
+                // Under the same lock as the check: `hold_responses` waits
+                // for this send.
+                state.sending = true;
+                held
             };
-            if !flushing && (holding || self.released.is_some()) {
-                return;
-            }
-            let Some(held) = self.queue.pop_front() else {
-                return;
-            };
-            lock(&self.state).held = self.queue.len();
-            self.released = Some(held.key.clone());
+            self.set_released(Some(held.key.clone()));
             let delivered = self
                 .send(
                     "network.provideResponse",
@@ -1176,9 +1231,11 @@ impl Task {
                     held.key,
                 )
                 .await;
+            lock(&self.state).sending = false;
             if !delivered {
-                self.released = None;
+                self.set_released(None);
             }
+            self.progress.notify_waiters();
         }
     }
 
@@ -1193,8 +1250,16 @@ impl Task {
                 .to_owned(),
             params["redirectCount"].as_u64().unwrap_or(0),
         );
-        if self.released.as_ref() == Some(&key) {
-            self.released = None;
+        // A redirect the browser follows is not done until its next hop
+        // arrives, which takes the redirect's place in line (see
+        // `before_request`); a hop that never comes waits out the grace.
+        let response = &params["response"];
+        let followed = matches!(
+            response["status"].as_u64(),
+            Some(301 | 302 | 303 | 307 | 308)
+        ) && header(&response["headers"], "location").is_some();
+        if !followed && self.released.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.set_released(None);
         }
         let before = self.queue.len();
         self.queue.retain(|h| h.key != key);
@@ -1202,6 +1267,11 @@ impl Task {
             lock(&self.state).held = self.queue.len();
         }
         self.release().await;
+    }
+
+    fn set_released(&mut self, key: Option<(String, u64)>) {
+        lock(&self.state).delivering = key.is_some();
+        self.released = key.map(|k| (k, tokio::time::Instant::now()));
     }
 
     /// Tells the browser the answer for a blocked request. Gives whether
@@ -1219,6 +1289,13 @@ impl Task {
             Ok(_) => true,
             // The page went away while we decided: nothing waits for it.
             Err(BidiError::Command { error, .. }) if error == "no such request" => false,
+            // Chrome's word for a request whose page has gone (held while
+            // the page navigated away).
+            Err(BidiError::Command { message, .. })
+                if message.contains("Invalid InterceptionId") =>
+            {
+                false
+            }
             Err(e) => {
                 // Never leave the request blocked: fail it, and the failure
                 // is Plumb's, not the app's.
