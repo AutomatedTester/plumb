@@ -59,9 +59,9 @@ export const CHECKOUT = join(import.meta.dirname, "..");
 export const CART = join(CHECKOUT, "cart");
 
 /** The Node.js cart service, on its own database, calling pricing and,
- * when given, a mail provider. */
-export function startCart(databaseUrl: string, pricingUrl: string, mailUrl?: string): Promise<Running> {
-  const env: Record<string, string> = { DATABASE_URL: databaseUrl, PLUMB_SERVICE_PRICING_URL: pricingUrl };
+ * when given, a mail provider, with `extra` added to its environment. */
+export function startCart(databaseUrl: string, pricingUrl: string, mailUrl?: string, extra: Record<string, string> = {}): Promise<Running> {
+  const env: Record<string, string> = { ...extra, DATABASE_URL: databaseUrl, PLUMB_SERVICE_PRICING_URL: pricingUrl };
   if (mailUrl !== undefined) env["MAIL_URL"] = mailUrl;
   return startService("cart", process.execPath, ["src/server.ts"], CART, env);
 }
