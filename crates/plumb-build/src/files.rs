@@ -8,21 +8,30 @@ use plumb_protocol::tool::{ToolError, ToolResult};
 /// dependencies.
 pub const SKIP_DIRS: &[&str] = &["target", "node_modules", "dist"];
 
-/// Directories skipped at any depth: version control data.
-pub const SKIP_ALWAYS: &[&str] = &[".git", ".hg", ".jj", ".svn"];
+/// Directories skipped at any depth: version control data, and the
+/// environments and caches Python writes.
+pub const SKIP_ALWAYS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".jj",
+    ".svn",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+];
 
 /// Every file under `dir`, sorted, following symlinked files. Skips
 /// [`SKIP_DIRS`] directly under `dir`, [`SKIP_ALWAYS`] anywhere, and
-/// subdirectories holding a `marker` file (another package's root). An
-/// empty marker skips no subdirectory.
-pub fn walk(dir: &Path, marker: &str) -> ToolResult<Vec<PathBuf>> {
+/// subdirectories holding any of the `markers` files (another package's
+/// root). No markers skip no subdirectory.
+pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
-    visit(dir, marker, true, &mut out)?;
+    visit(dir, markers, true, &mut out)?;
     out.sort();
     Ok(out)
 }
 
-fn visit(dir: &Path, marker: &str, top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| io(dir, e))?;
@@ -33,9 +42,9 @@ fn visit(dir: &Path, marker: &str, top: bool, out: &mut Vec<PathBuf>) -> ToolRes
         if kind.is_dir() {
             let skip = SKIP_ALWAYS.contains(&name.as_ref())
                 || (top && SKIP_DIRS.contains(&name.as_ref()))
-                || (!marker.is_empty() && path.join(marker).is_file());
+                || markers.iter().any(|m| path.join(m).is_file());
             if !skip {
-                visit(&path, marker, false, out)?;
+                visit(&path, markers, false, out)?;
             }
         } else if kind.is_file() {
             out.push(path);
@@ -77,7 +86,7 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, "x").unwrap();
         }
-        let got: Vec<_> = walk(root, "Cargo.toml")
+        let got: Vec<_> = walk(root, &["Cargo.toml"])
             .unwrap()
             .into_iter()
             .map(|p| {
@@ -108,7 +117,7 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, "x").unwrap();
         }
-        let got: Vec<_> = walk(root, "Cargo.toml")
+        let got: Vec<_> = walk(root, &["Cargo.toml"])
             .unwrap()
             .into_iter()
             .map(|p| {
@@ -137,13 +146,13 @@ mod tests {
         fs::create_dir(t.path().join("src")).unwrap();
         std::os::unix::fs::symlink(outside.path().join("real.rs"), t.path().join("src/link.rs"))
             .unwrap();
-        let got = walk(t.path(), "Cargo.toml").unwrap();
+        let got = walk(t.path(), &["Cargo.toml"]).unwrap();
         assert_eq!(got, [t.path().join("src/link.rs")]);
     }
 
     #[test]
     fn a_missing_directory_is_a_tool_error() {
         let t = tempfile::tempdir().unwrap();
-        assert!(walk(&t.path().join("nope"), "Cargo.toml").is_err());
+        assert!(walk(&t.path().join("nope"), &["Cargo.toml"]).is_err());
     }
 }

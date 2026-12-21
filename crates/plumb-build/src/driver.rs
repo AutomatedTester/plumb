@@ -19,6 +19,7 @@ use crate::cargo::Cargo;
 use crate::components::Components;
 use crate::graph::Graph;
 use crate::npm::Npm;
+use crate::python::Python;
 use crate::{files, world, BuildAdapter, Target};
 
 /// What one build or test call did.
@@ -72,8 +73,9 @@ impl Driver {
     }
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
-    /// for a `Cargo.toml`, npm for a `package.json` with workspaces, and
-    /// components for a `plumb.toml` with a `[components]` table.
+    /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
+    /// for any `pyproject.toml` project under the root, and components for
+    /// a `plumb.toml` with a `[components]` table.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
         let root = driver.root.clone();
@@ -86,6 +88,10 @@ impl Driver {
             .is_some_and(|v| v.get("workspaces").is_some());
         if has_workspaces {
             driver = driver.with_adapter(Npm::new(&root));
+        }
+        let python = Python::new(&root);
+        if python.has_projects() {
+            driver = driver.with_adapter(python);
         }
         if Components::declared_in(&root) {
             driver = driver.with_adapter(Components::new(&root));
@@ -575,7 +581,7 @@ impl Config {
             for input in &extra.inputs {
                 let path = root.join(input);
                 if path.is_dir() {
-                    t.inputs.extend(files::walk(&path, "")?);
+                    t.inputs.extend(files::walk(&path, &[])?);
                 } else if path.is_file() {
                     t.inputs.push(path);
                 } else {
@@ -1551,5 +1557,18 @@ mod tests {
         assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo"]);
         fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
         assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+        // A pyproject.toml that only configures tools is no project.
+        fs::create_dir_all(t.path().join("svc")).unwrap();
+        fs::write(t.path().join("svc/pyproject.toml"), "[tool.x]\n").unwrap();
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+        fs::write(
+            t.path().join("svc/pyproject.toml"),
+            "[project]\nname = \"svc\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "python"]
+        );
     }
 }

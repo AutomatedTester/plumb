@@ -1,9 +1,9 @@
 //! The build driver: adapters to each project's own compiler, joined into one
 //! hashed, acyclic dependency graph.
 //!
-//! - [`cargo::Cargo`] and [`npm::Npm`] wrap each ecosystem's own tools;
-//!   [`components::Components`] builds the harness pages of the components
-//!   `plumb.toml` declares and runs their tests.
+//! - [`cargo::Cargo`], [`npm::Npm`] and [`python::Python`] wrap each
+//!   ecosystem's own tools; [`components::Components`] builds the harness
+//!   pages of the components `plumb.toml` declares and runs their tests.
 //! - [`graph::Graph`] joins their targets into one acyclic graph, hashing
 //!   each node over its inputs and its dependencies' hashes.
 //! - [`driver::Driver`] builds and tests through the adapters, skipping a
@@ -20,6 +20,7 @@ pub mod files;
 pub mod graph;
 pub mod junit;
 pub mod npm;
+pub mod python;
 mod timing;
 pub mod world;
 
@@ -40,7 +41,8 @@ pub enum TargetKind {
 /// One node of the static dependency layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Stable id, such as `cargo:plumb-protocol` or `npm:@plumb/probe-web`.
+    /// Stable id, such as `cargo:plumb-protocol`, `npm:@plumb/probe-web` or
+    /// `py:plumb-probe`.
     pub id: String,
     pub kind: TargetKind,
     /// Files whose content feeds this target's hash.
