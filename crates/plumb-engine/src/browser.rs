@@ -27,9 +27,10 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, ClockAdvanceParams, ClockAdvanceResult, ClockState, Error,
-        ErrorKind, Node, Outcome, ProbeClockConfig,
+        ErrorKind, Node, Outcome, ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, SnapshotState,
     },
-    timeline::{ClockBody, ClockMode, RunOutcome, Stream},
+    timeline::{ClockBody, ClockMode, RunOutcome, SnapshotRestoredBody, Stream},
     tool::{ToolError, ToolResult},
     world::World,
 };
@@ -99,6 +100,10 @@ const FAIL: u8 = 2;
 struct Tracked {
     inner: Arc<dyn TimelineWriter>,
     last_action: Mutex<Option<u64>>,
+    /// Set while a snapshot is restored: the restore's own pages are
+    /// Plumb's, not the app's, so their network and log events are not
+    /// the run's.
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 impl TimelineWriter for Tracked {
@@ -106,6 +111,10 @@ impl TimelineWriter for Tracked {
         self.inner.run()
     }
     fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+        if matches!(stream, Stream::Network | Stream::Log) && self.quiet.load(Ordering::SeqCst) {
+            // Not written, so no sequence number; the recorder ignores it.
+            return Ok(0);
+        }
         let seq = self.inner.append(stream, cause, body)?;
         if stream == Stream::Action {
             *self.last_action.lock().expect("last action lock") = Some(seq);
@@ -134,6 +143,12 @@ struct Live {
     worst: AtomicU8,
     /// When the session started, for a real clock's `t`.
     started: Instant,
+    /// Whether `app.open` has been called: a snapshot is restored only
+    /// before it.
+    opened: std::sync::atomic::AtomicBool,
+    /// The idle preload's id: a restore takes it out while the restore's
+    /// own pages load, so their loads cannot settle the app's.
+    idle_preload: tokio::sync::Mutex<String>,
     /// The session's virtual clock; `None` when time is real.
     clock: Option<LiveClock>,
 }
@@ -294,12 +309,13 @@ impl Browsers {
         let writer = Arc::new(Tracked {
             inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
+            quiet: std::sync::atomic::AtomicBool::new(false),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
             record::subscribe(tab.bidi(), tab.context()).await?;
             let tree = WebTree::install(tab.clone()).await?;
-            tab.add_preload_script(&idle_preload_script()).await?;
+            let idle = tab.add_preload_script(&idle_preload_script()).await?;
             let clock = match (clock, &session_clock) {
                 (Some(clock), SessionClock::Virtual(config)) => {
                     let id = tab
@@ -326,9 +342,9 @@ impl Browsers {
                 }
                 _ => None,
             };
-            ToolResult::Ok((tree, clock))
+            ToolResult::Ok((tree, idle, clock))
         };
-        let (tree, clock) = match probes.await {
+        let (tree, idle, clock) = match probes.await {
             Ok(probes) => probes,
             Err(e) => {
                 let _ = recorder.stop().await;
@@ -344,6 +360,8 @@ impl Browsers {
             writer,
             recorder,
             worst: AtomicU8::new(PASS),
+            opened: std::sync::atomic::AtomicBool::new(false),
+            idle_preload: tokio::sync::Mutex::new(idle),
             started,
             clock,
         });
@@ -395,6 +413,7 @@ impl Browsers {
         params: AppOpenParams,
     ) -> EngineResult<AppOpenResult> {
         let live = self.get(session)?;
+        live.opened.store(true, Ordering::SeqCst);
         let result = async {
             live.tab.navigate(&params.url).await?;
             settle_recording(
@@ -473,6 +492,99 @@ impl Browsers {
 }
 
 impl Browsers {
+    /// `snapshot.save`: the browser state of the session's user context,
+    /// kept under the key's id.
+    pub(crate) async fn snapshot_save(
+        &self,
+        store: &Store,
+        session: &Session,
+        params: SnapshotSaveParams,
+    ) -> EngineResult<SnapshotInfo> {
+        let live = self.get(session)?;
+        let result = async {
+            let state =
+                plumb_world::snapshot::capture(live.tab.bidi(), live.tab.user_context()).await?;
+            let bytes = serde_json::to_vec(&state).map_err(|e| {
+                ToolError::Internal(format!("cannot write snapshot {}: {e}", params.name))
+            })?;
+            let info = SnapshotInfo {
+                id: params.key().id(),
+                name: params.name.clone(),
+                blob: store.blobs().put(&bytes)?.0,
+                bytes: bytes.len() as u64,
+            };
+            crate::snapshots::put(store, &info)?;
+            Ok(info)
+        }
+        .await;
+        live.note(&result, |_| Outcome::Pass);
+        result
+    }
+
+    /// `snapshot.restore`: replaces the browser state of the session's
+    /// user context with a saved snapshot, before the app opens, and
+    /// records `snapshot.restored` on the run. An unsaved snapshot is
+    /// `not_found`, which says nothing about the app.
+    pub(crate) async fn snapshot_restore(
+        &self,
+        store: &Store,
+        session: &Session,
+        params: SnapshotRestoreParams,
+    ) -> EngineResult<SnapshotInfo> {
+        let live = self.get(session)?;
+        if live.opened.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                "snapshot.restore comes before app.open: this session has opened the app",
+            ));
+        }
+        let (info, bytes) = match crate::snapshots::get(store, &params.id) {
+            Ok(found) => found,
+            // An unsaved snapshot says nothing about the app; one Plumb
+            // cannot read is the tool's.
+            Err(e) => {
+                if e.data.kind != ErrorKind::NotFound {
+                    live.note::<()>(&Err(e.clone()), |_| Outcome::Pass);
+                }
+                return Err(e);
+            }
+        };
+        let result = async {
+            let state: SnapshotState = serde_json::from_slice(&bytes).map_err(|e| {
+                ToolError::Internal(format!("snapshot {} is not a snapshot state: {e}", info.id))
+            })?;
+            live.writer.quiet.store(true, Ordering::SeqCst);
+            let restored = without_probes(&live, async {
+                plumb_world::snapshot::restore(
+                    live.tab.bidi(),
+                    live.tab.user_context(),
+                    live.tab.context(),
+                    &state,
+                )
+                .await
+            })
+            .await;
+            // Every event the restore caused is in before the run hears
+            // again: the recorder handles this after them.
+            let body = SnapshotRestoredBody::new(&info.name, &info.id, &info.blob, info.bytes);
+            let body = serde_json::to_value(&body)
+                .map_err(|e| ToolError::Internal(format!("cannot write a restore record: {e}")));
+            let recorded = match (restored, body) {
+                (Ok(()), Ok(body)) => live.recorder.action(body).await.map(drop),
+                (Err(e), _) | (_, Err(e)) => {
+                    live.recorder.set_cause(None).await;
+                    Err(e)
+                }
+            };
+            live.writer.quiet.store(false, Ordering::SeqCst);
+            recorded?;
+            Ok(info.clone())
+        }
+        .await;
+        live.note(&result, |_| Outcome::Pass);
+        result
+    }
+
     /// `clock.advance`: moves a virtual clock and settles, then replaces
     /// the clock preload so new documents start where the clock is. The
     /// preload is replaced whether or not the advance succeeded, since a
@@ -543,6 +655,45 @@ impl Browsers {
         live.note(&result, |_| Outcome::Pass);
         result
     }
+}
+
+/// Runs `work` with the idle and clock probes out of new documents, then
+/// puts them back (the clock's at where the clock is), so the pages `work`
+/// loads send nothing a later settle could take for the app's. The tree
+/// probe stays: it only reports versions, which settling ignores.
+async fn without_probes<T>(
+    live: &Live,
+    work: impl std::future::Future<Output = ToolResult<T>>,
+) -> ToolResult<T> {
+    let tab = live.tab.as_ref();
+    let mut idle = live.idle_preload.lock().await;
+    let mut clock = match &live.clock {
+        Some(c) => Some((c, c.preload.lock().await)),
+        None => None,
+    };
+    tab.remove_preload_script(&idle).await?;
+    let clock_out = match &clock {
+        Some((_, id)) => tab.remove_preload_script(id).await,
+        None => Ok(()),
+    };
+    let result = match &clock_out {
+        Ok(()) => work.await,
+        Err(e) => Err(e.clone()),
+    };
+    // Put back whatever was taken out, whatever happened.
+    let back = async {
+        *idle = tab.add_preload_script(&idle_preload_script()).await?;
+        if let (Some((c, id)), Ok(())) = (&mut clock, &clock_out) {
+            **id = tab
+                .add_preload_script(&clock_preload_script(&c.clock.probe_config()))
+                .await?;
+        }
+        ToolResult::Ok(())
+    }
+    .await;
+    let value = result?;
+    back?;
+    Ok(value)
 }
 
 /// Registers `source` in place of the preload script `id` names, and
