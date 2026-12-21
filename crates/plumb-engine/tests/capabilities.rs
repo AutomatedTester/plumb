@@ -105,6 +105,18 @@ async fn a_virtual_clock_needs_no_capability() {
 }
 
 #[tokio::test]
+async fn recording_without_a_world_needs_no_record() {
+    // Nothing is gated, so nothing is recorded: past the check, the
+    // session needs a browser this engine was not given.
+    let dir = repo("");
+    let daemon = Daemon::new(engine(dir.path(), None).recording_tapes());
+    let e = new_session(&daemon, json!({"capabilities": ["real_clock"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+}
+
+#[tokio::test]
 async fn recording_tapes_needs_record() {
     let dir = repo(VIRTUAL);
     let daemon = Daemon::new(engine(dir.path(), None).recording_tapes());
@@ -176,15 +188,129 @@ async fn a_promoted_test_in_the_plumb_repository_imports_the_client_by_path() {
     let dir = repo(VIRTUAL);
     std::fs::create_dir_all(dir.path().join("client/ts/src")).unwrap();
     std::fs::write(dir.path().join("client/ts/src/index.ts"), "").unwrap();
+    std::fs::write(
+        dir.path().join("client/ts/package.json"),
+        r#"{"name":"@plumb/client"}"#,
+    )
+    .unwrap();
+    let engine = engine(dir.path(), None);
+    for (path, client, at) in [
+        (
+            "app/suite/pays.test.ts",
+            "../../client/ts/src/index.ts",
+            "app/suite/pays.test.ts",
+        ),
+        (
+            "./app/pays.test.ts",
+            "../client/ts/src/index.ts",
+            "app/pays.test.ts",
+        ),
+        ("pays.test.ts", "./client/ts/src/index.ts", "pays.test.ts"),
+    ] {
+        let target = engine
+            .promote_to(&session(None), &promote("pays", Some(path)))
+            .await
+            .unwrap();
+        assert_eq!(target.client, client, "{path}");
+        assert_eq!(target.path, at, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn another_repository_with_a_client_directory_imports_the_package() {
+    let dir = repo(VIRTUAL);
+    std::fs::create_dir_all(dir.path().join("client/ts/src")).unwrap();
+    std::fs::write(dir.path().join("client/ts/src/index.ts"), "").unwrap();
+    let engine = engine(dir.path(), None);
+    let target = engine
+        .promote_to(&session(None), &promote("pays", Some("app/pays.test.ts")))
+        .await
+        .unwrap();
+    assert_eq!(target.client, "@plumb/client");
+}
+
+#[tokio::test]
+async fn a_promoted_test_goes_where_its_package_s_test_script_runs_suites() {
+    let dir = repo(VIRTUAL);
+    std::fs::write(
+        dir.path().join("app/package.json"),
+        r#"{"name":"@x/app","scripts":{"test":"node --test \"suite/**/*.e2e.ts\""}}"#,
+    )
+    .unwrap();
+    let engine = engine(dir.path(), None);
+    let target = engine
+        .promote_to(
+            &session(Some("@x/app::shows data")),
+            &promote("pays by card", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(target.path, "app/suite/promoted/pays-by-card.e2e.ts");
+    // A path its test script would not run is refused, naming the ending.
+    let e = engine
+        .promote_to(&session(None), &promote("pays", Some("app/pays.test.ts")))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams);
+    assert!(e.message.contains(".e2e.ts"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn a_package_outside_the_workspace_does_not_name_the_test() {
+    let dir = repo(VIRTUAL);
+    std::fs::create_dir_all(dir.path().join("tools")).unwrap();
+    std::fs::write(dir.path().join("tools/package.json"), r#"{"name":"tools"}"#).unwrap();
+    let engine = engine(dir.path(), None);
+    let target = engine
+        .promote_to(&session(None), &promote("pays", Some("tools/pays.test.ts")))
+        .await
+        .unwrap();
+    assert_eq!(target.test, "pays");
+}
+
+#[tokio::test]
+async fn a_promoted_test_never_replaces_a_file() {
+    let dir = repo(VIRTUAL);
+    std::fs::write(dir.path().join("app/old.test.ts"), "// mine\n").unwrap();
+    let engine = engine(dir.path(), None);
+    for path in ["app/old.test.ts", "plumb.toml", "app/package.json"] {
+        let e = engine
+            .promote_to(&session(None), &promote("pays", Some(path)))
+            .await
+            .unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{path}");
+    }
+    // Nor one written between deciding and writing.
+    let target = engine
+        .promote_to(&session(None), &promote("pays", Some("app/new.test.ts")))
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("app/new.test.ts"), "// mine\n").unwrap();
+    let e = engine.write_test(&target, "// code\n").await.unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("app/new.test.ts")).unwrap(),
+        "// mine\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symbolic_link_cannot_carry_a_promoted_test_out_of_the_repository() {
+    let dir = repo(VIRTUAL);
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("app/out")).unwrap();
     let engine = engine(dir.path(), None);
     let target = engine
         .promote_to(
             &session(None),
-            &promote("pays", Some("app/suite/pays.test.ts")),
+            &promote("pays", Some("app/out/pays.test.ts")),
         )
         .await
         .unwrap();
-    assert_eq!(target.client, "../../client/ts/src/index.ts");
+    let e = engine.write_test(&target, "// code\n").await.unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams);
+    assert!(!outside.path().join("pays.test.ts").exists());
 }
 
 #[tokio::test]
@@ -208,6 +334,10 @@ async fn a_promoted_test_stays_inside_the_repository() {
         "../out.test.ts",
         "/tmp/out.test.ts",
         "app/../../out.test.ts",
+        "..\\..\\out.test.ts",
+        ".git/hooks/pre-commit.test.ts",
+        "app/node_modules/x/a.test.ts",
+        "",
     ] {
         let e = engine
             .promote_to(&session(None), &promote("pays", Some(path)))
