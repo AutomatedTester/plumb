@@ -19,6 +19,8 @@ const ajv = new Ajv2020({ strict: false, allErrors: true });
 addFormats(ajv);
 ajv.addSchema(read(join(root, "spec/protocol.schema.json")) as object);
 ajv.addSchema(read(join(root, "spec/timeline.schema.json")) as object);
+ajv.addSchema(read(join(root, "spec/world.schema.json")) as object);
+ajv.addSchema(read(join(root, "spec/services.schema.json")) as object);
 const def = (schema: string, name: string) => {
   const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${name}`);
   assert.ok(fn, `no definition ${schema}#${name}`);
