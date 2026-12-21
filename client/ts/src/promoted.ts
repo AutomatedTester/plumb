@@ -38,11 +38,19 @@ export async function runPromoted(
 ): Promise<void> {
   try {
     const session = await Session.start(caller, options.test === undefined ? {} : { test: options.test });
+    let failed: { error: unknown } | undefined;
     try {
       await body(session);
-    } finally {
-      await session.end();
+    } catch (error) {
+      failed = { error };
     }
+    // The body's own error wins over one from ending the session.
+    try {
+      await session.end();
+    } catch (error) {
+      if (!failed) throw error;
+    }
+    if (failed) throw failed.error;
   } catch (error) {
     const detail = toolErrorOf(error);
     if (detail === undefined) throw error;
@@ -55,7 +63,15 @@ export async function runPromoted(
  * PLUMB_URL, or ws://127.0.0.1:7777. */
 export function promoted(name: string, body: (session: Session) => Promise<void>, options: PromotedOptions = {}): void {
   nodeTest(name, async (t) => {
-    const client = await PlumbClient.connect(process.env["PLUMB_URL"] ?? "ws://127.0.0.1:7777");
+    const url = process.env["PLUMB_URL"] ?? "ws://127.0.0.1:7777";
+    let client: PlumbClient;
+    try {
+      client = await PlumbClient.connect(url);
+    } catch (error) {
+      // No daemon to run on: Plumb's failure, not the app's.
+      t.todo(`tool_error: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
     try {
       await runPromoted(t, client, name, options, body);
     } finally {

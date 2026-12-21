@@ -53,6 +53,16 @@ pub struct PromoteTarget {
     pub client: String,
 }
 
+/// What [`Engine::write_test`] wrote beside the test.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    /// The tape the test replays, when the session recorded any.
+    pub tape: Option<String>,
+    /// The snapshot the test's `[world]` override names, when it starts
+    /// from one.
+    pub snapshot: Option<String>,
+}
+
 fn ni<T>(what: &'static str) -> EngineResult<T> {
     Err(ToolError::NotImplemented(what).into())
 }
@@ -173,6 +183,9 @@ pub trait Engine: Send + Sync + 'static {
     /// to plumb.toml (`params.path` when given, else one beside the
     /// package's other suites), its name as `RunItem::name` will give it,
     /// and how the test imports client/ts. The daemon writes the code.
+    ///
+    /// The engine refuses, with `invalid_params`, a session whose app used
+    /// pass-through network, since its test could not replay.
     async fn promote_to(
         &self,
         _: &Session,
@@ -181,8 +194,9 @@ pub trait Engine: Send + Sync + 'static {
         ni("session.promote")
     }
 
-    /// Writes a promoted test's code at its target.
-    async fn write_test(&self, _: &PromoteTarget, _code: &str) -> EngineResult<()> {
+    /// Writes a promoted test's code at its target, with the tape and
+    /// snapshot it needs beside it.
+    async fn write_test(&self, _: &PromoteTarget, _code: &str) -> EngineResult<Written> {
         ni("session.promote")
     }
 

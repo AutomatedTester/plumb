@@ -8,7 +8,10 @@ import { runPromoted, PlumbError, PlumbFailure, PlumbToolError, type Caller, typ
 
 class Fake implements Caller {
   readonly calls: { method: Method; params: unknown }[] = [];
-  constructor(readonly endFails = false) {}
+  readonly endFails: boolean;
+  constructor(endFails = false) {
+    this.endFails = endFails;
+  }
   call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]> {
     this.calls.push({ method, params });
     if (method === "session.end" && this.endFails) return Promise.reject(new PlumbToolError("daemon gone"));

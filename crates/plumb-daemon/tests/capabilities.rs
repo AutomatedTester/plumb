@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use plumb_daemon::{
-    engine::{Engine, EngineResult, PromoteTarget, Session},
+    engine::{Engine, EngineResult, PromoteTarget, Session, Written},
     Daemon, Dispatch,
 };
 use plumb_protocol::{
@@ -49,8 +49,8 @@ impl Engine for Recorder {
         })
     }
 
-    async fn write_test(&self, _: &PromoteTarget, _: &str) -> EngineResult<()> {
-        Ok(())
+    async fn write_test(&self, _: &PromoteTarget, _: &str) -> EngineResult<Written> {
+        Ok(Written::default())
     }
 
     async fn session_fork(&self, params: SessionForkParams) -> EngineResult<SessionForkResult> {

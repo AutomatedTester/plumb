@@ -48,7 +48,14 @@ fn js(value: &Value) -> String {
                         .next()
                         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                         && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                    let key = if ident { k.clone() } else { lit(k) };
+                    // `__proto__: ...` would set the prototype, not a key.
+                    let key = if k == "__proto__" {
+                        format!("[{}]", lit(k))
+                    } else if ident {
+                        k.clone()
+                    } else {
+                        lit(k)
+                    };
                     format!("{key}: {}", js(v))
                 })
                 .collect();
@@ -224,6 +231,7 @@ pub fn typescript(header: &Header, steps: &[Step]) -> Result<String, Error> {
     for step in steps {
         body.extend(line(step)?);
     }
+    let uses_expect = steps.iter().any(|s| s.method == Method::AssertState);
     let mut code = String::new();
     code.push_str("// @live plumb-daemon: the daemon that runs this test's app in its world.\n");
     code.push_str(&format!(
@@ -231,13 +239,14 @@ pub fn typescript(header: &Header, steps: &[Step]) -> Result<String, Error> {
         run = header.run
     ));
     code.push_str(&format!(
-        "import {{ expect, promoted }} from {};\n\n",
+        "import {{ {} }} from {};\n\n",
+        if uses_expect {
+            "expect, promoted"
+        } else {
+            "promoted"
+        },
         lit(header.client)
     ));
-    let uses_expect = body.iter().any(|l| l.contains("await expect("));
-    if !uses_expect {
-        code = code.replace("{ expect, promoted }", "{ promoted }");
-    }
     code.push_str(&format!(
         "promoted(\n  {},\n  async (session) => {{\n",
         lit(header.name)

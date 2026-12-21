@@ -377,14 +377,14 @@ impl Daemon {
                     },
                     &steps,
                 )?;
-                engine.write_test(&target, &code).await?;
+                let written = engine.write_test(&target, &code).await?;
                 to_value(SessionPromoteResult {
                     path: target.path,
                     test: target.test,
                     run: session.run.clone(),
                     code,
-                    tape: None,
-                    snapshot: None,
+                    tape: written.tape,
+                    snapshot: written.snapshot,
                 })
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
