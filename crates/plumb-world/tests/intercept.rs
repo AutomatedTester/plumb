@@ -1100,3 +1100,103 @@ async fn a_favicon_the_page_asks_for_is_the_apps() {
         report.handled
     );
 }
+
+/// Runs `expression` in the page, awaiting a promise, and gives its value.
+async fn eval(browser: &Browser, expression: &str) -> Value {
+    let result = within(browser.bidi().command(
+        "script.evaluate",
+        json!({
+            "expression": expression,
+            "target": {"context": browser.context()},
+            "awaitPromise": true,
+        }),
+    ))
+    .await
+    .unwrap();
+    result["result"].clone()
+}
+
+/// A world whose page is `http://app.test/` and whose `/a`, `/b` and `/c`
+/// answer their own letter.
+fn letters() -> World {
+    let mut fixtures = BTreeMap::from([(
+        "page".into(),
+        fixture("http://app.test/", html("<p>app</p>")),
+    )]);
+    for letter in ["a", "b", "c"] {
+        fixtures.insert(
+            letter.into(),
+            fixture(
+                &format!("http://app.test/{letter}"),
+                FixtureResponse {
+                    body: Some(letter.into()),
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    World {
+        fixtures: Some(fixtures),
+        ..Default::default()
+    }
+}
+
+/// Starts fetches of `/a`, `/b` and `/c` in that order. Each, once it has
+/// its response, adds its letter to `window.order`; `/b`'s body is never
+/// read, as a page that only checks a status would.
+const FETCH_LETTERS: &str = "window.order = []; window.letters = Promise.all(['a', 'b', 'c'].map(\
+     l => fetch('/' + l).then(r => { order.push(l); return l === 'b' ? r.status : r.text(); })))\
+     .then(() => order.join(''));";
+
+/// While an action's input is dispatched no response is released; once
+/// release resumes, the responses reach the page one at a time in the
+/// order the page asked for them, even one whose body it never reads.
+#[tokio::test]
+async fn held_responses_reach_the_page_in_request_order() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(letters(), Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    gate.hold_responses(true);
+    eval(&browser, FETCH_LETTERS).await;
+    within(gate.until_held(3)).await;
+    // All three are decided, and none has reached the page.
+    assert_eq!(eval(&browser, "order.join('')").await["value"], "");
+    gate.hold_responses(false);
+    assert_eq!(eval(&browser, "letters").await["value"], "abc");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// A response still held when the gate stops is released, never left
+/// blocked.
+#[tokio::test]
+async fn a_held_response_is_released_when_the_gate_stops() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(letters(), Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate("http://app.test/")).await.unwrap();
+    gate.hold_responses(true);
+    eval(&browser, FETCH_LETTERS).await;
+    within(gate.until_held(3)).await;
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+    // All at once: the order is no longer the gate's to keep.
+    eval(&browser, "letters").await;
+    assert_eq!(
+        eval(&browser, "order.slice().sort().join('')").await["value"],
+        "abc"
+    );
+}

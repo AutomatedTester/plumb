@@ -341,6 +341,13 @@ impl Interceptor {
         }
     }
 
+    /// Holds, or resumes releasing, the responses the gate gives
+    /// (spec/world.md, "Holding responses").
+    pub fn hold_responses(&self, _hold: bool) {}
+
+    /// Waits until `n` responses are held.
+    pub async fn until_held(&self, _n: usize) {}
+
     /// The requests refused so far, by method and URL: each fails the test.
     pub fn refused(&self) -> Vec<(String, String)> {
         lock(&self.state)
