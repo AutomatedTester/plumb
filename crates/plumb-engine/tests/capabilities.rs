@@ -499,3 +499,22 @@ fetch("/api/data").then(r => r.json()).then(
         ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
     }
 }
+
+// ---------------------------------------------------------------- stored bytes
+
+#[tokio::test]
+async fn stored_bytes_are_read_from_the_blob_store_by_hash() {
+    let dir = repo(VIRTUAL);
+    let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
+    let png = b"\x89PNG\r\n\x1a\nnot really an image".to_vec();
+    let hash = store.blobs().put(&png).unwrap();
+    let wired = engine(dir.path(), None);
+    assert_eq!(wired.blob(&hash.0).await.unwrap(), png);
+    for missing in [
+        format!("sha256:{}", "0".repeat(64)),
+        "sha256:../x".to_string(),
+    ] {
+        let e = wired.blob(&missing).await.unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::NotFound, "{missing}: {e:?}");
+    }
+}
