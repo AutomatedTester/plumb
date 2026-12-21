@@ -1,7 +1,7 @@
 //! The one-line report CI prints for a failing test.
 
 use plumb_protocol::{
-    protocol::DivergenceKind,
+    protocol::{Cause, DivergenceKind},
     timeline::{Event, Stream},
 };
 use serde_json::Value;
@@ -12,6 +12,10 @@ const MAX_VALUE: usize = 80;
 const MAX_PART: usize = 100;
 /// The longest the whole line runs.
 const MAX_LINE: usize = 300;
+/// The longest a cause runs.
+const MAX_CAUSE: usize = 200;
+/// The longest the whole line runs with its causes.
+const MAX_WITH_CAUSES: usize = 700;
 
 /// `s` cut to `max` characters, ending in `…` when cut.
 fn cut(s: &str, max: usize) -> String {
@@ -64,6 +68,14 @@ fn subject(e: &Event) -> Option<String> {
             }
             Some(s)
         }
+        Stream::Service => {
+            let process = &e.origin.as_ref()?.process;
+            Some(match text(b, "kind")?.as_str() {
+                "query" => format!("{process}'s query {}", text(b, "statement")?),
+                "job" => format!("{process}'s job {}", text(b, "job")?),
+                _ => format!("{process}'s {} {}", text(b, "method")?, text(b, "path")?),
+            })
+        }
         _ => None,
     }
 }
@@ -80,6 +92,15 @@ fn describe(e: &Event) -> String {
             _ => s,
         }),
         Stream::Action => subject(e),
+        Stream::Service => subject(e).map(|s| {
+            if let Some(rows) = b.get("rows") {
+                let plural = if rows == 1 { "" } else { "s" };
+                return format!("{s} returning {rows} row{plural}");
+            }
+            let status = b.get("status").map(|s| format!(" {s}"));
+            let phase = text(b, "phase").unwrap_or_default();
+            format!("{s} {phase}{}", status.unwrap_or_default())
+        }),
         Stream::Clock => match text(b, "kind").as_deref() {
             Some("start") => Some(format!("the clock started, {}", value(b.get("mode")))),
             Some("advance") => Some(format!(
@@ -123,6 +144,61 @@ fn first_difference<'a>(
 
 fn one_line(s: String) -> String {
     cut(&s.replace(['\n', '\r'], " "), MAX_LINE)
+}
+
+/// A cause in one line: `service:pricing's query SELECT ...: rows is 2, was
+/// 1`. Each side is an event with what the comparison compared of it.
+pub(crate) fn cause(
+    event: Option<(&Event, &Value)>,
+    counterpart: Option<(&Event, &Value)>,
+) -> String {
+    let named = |e: &Event, words: String| match (e.stream, &e.origin) {
+        // A service event's words name its process already.
+        (Stream::Service, _) | (_, None) => words,
+        (_, Some(o)) => format!("{}'s {words}", o.process),
+    };
+    let line = match (event, counterpart) {
+        (Some((e, x)), Some((_, y))) => {
+            let lead = named(e, subject(e).unwrap_or_else(|| stream(e.stream).into()));
+            match first_difference(String::new(), Some(x), Some(y)) {
+                Some((path, x, y)) => {
+                    let path = cut(&path, MAX_PART);
+                    format!("{lead}: {path} is {}, was {}", value(x), value(y))
+                }
+                None => format!("{lead} differs"),
+            }
+        }
+        (Some((e, _)), None) => format!("{} is new", named(e, describe(e))),
+        (None, Some((c, _))) => format!("{} never happened", named(c, describe(c))),
+        (None, None) => String::new(),
+    };
+    cut(&line.replace(['\n', '\r'], " "), MAX_CAUSE)
+}
+
+/// The report followed by its causes, each after `because`: the deepest
+/// always, then as many of the nearest as fit.
+pub(crate) fn with_causes(line: String, causes: &[Cause]) -> String {
+    let Some((deepest, nearer)) = causes.split_last() else {
+        return line;
+    };
+    let words = |c: &Cause| format!(", because {}", c.line);
+    let mut out = line;
+    let last = words(deepest);
+    // Room for the deepest and for saying how many were left out.
+    let room = MAX_WITH_CAUSES - last.chars().count() - 24;
+    let mut left = nearer.len();
+    for c in nearer {
+        let next = words(c);
+        if out.chars().count() + next.chars().count() > room {
+            break;
+        }
+        out.push_str(&next);
+        left -= 1;
+    }
+    if left > 0 {
+        out.push_str(&format!(", and {left} more"));
+    }
+    out + &last
 }
 
 pub(crate) fn report(

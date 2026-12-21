@@ -8,19 +8,22 @@
 //! compare with when the caller names none.
 
 pub mod baseline;
+mod causes;
 mod line;
 
 use plumb_protocol::{
     protocol::{
-        DivergeOutcome, DivergeResult, Divergence, DivergenceFrames, DivergenceKind, FrameRef,
-        Nondeterminism,
+        Cause, DivergeOutcome, DivergeResult, Divergence, DivergenceFrames, DivergenceKind,
+        FrameRef, Nondeterminism,
     },
     protocol::{Node, TreeDiff, TreeOp},
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use causes::{Compared, Differing};
 
 /// One side of a comparison: a run's record and its events in `seq` order.
 #[derive(Debug, Clone, Copy)]
@@ -29,27 +32,56 @@ pub struct Side<'a> {
     pub events: &'a [Event],
 }
 
+/// What a comparison needs besides the two timelines. Everything is
+/// optional.
+#[derive(Default, Clone, Copy)]
+pub struct Options<'a> {
+    /// Each service's declared periodic work, by name, which takes no part.
+    pub periodic: Option<&'a BTreeMap<String, Vec<String>>>,
+    /// Reads a stored blob by its hash, so the report can name where two
+    /// JSON bodies differ.
+    pub blob: Option<&'a dyn Fn(&str) -> Option<Vec<u8>>>,
+}
+
 /// Fields of a network body that differ between any two runs.
 const NETWORK_NOISE: [&str; 3] = ["request", "duration_ms", "from_cache"];
 
 /// Whether an event takes part in the comparison: frames are evidence,
-/// declared polls are periodic, and escaped clocks are reported as
-/// nondeterminism. A body stored whole as a blob cannot be looked into, so
-/// it always takes part and compares by its hash.
-fn takes_part(e: &Event) -> bool {
+/// spans are detail, declared polls and jobs are periodic, and escaped
+/// clocks are reported as nondeterminism. A body stored whole as a blob
+/// cannot be looked into, so it always takes part and compares by its hash.
+fn takes_part(e: &Event, options: &Options) -> bool {
     match e.stream {
-        Stream::Frame => false,
+        Stream::Frame | Stream::Span => false,
         Stream::Network => e.body.get("periodic") != Some(&Value::Bool(true)),
         Stream::Clock => e.body.get("kind").and_then(Value::as_str) != Some("escaped"),
+        Stream::Service => {
+            let names = causes::service(e).and_then(|s| options.periodic?.get(s));
+            let job = e.body.get("job").and_then(Value::as_str);
+            !matches!((names, job), (Some(names), Some(job)) if names.iter().any(|n| n == job))
+        }
         _ => true,
     }
 }
 
-/// What two events must share to match: their stream and their body without
+/// What an event compares by: its stream, the process it happened in when
+/// that is not the client or Plumb, and its body.
+pub(crate) type Key = (Stream, Option<String>, Value);
+
+/// The process an event compares by. The client's events and Plumb's own
+/// read as events with no origin: their stream tells them apart, and runs
+/// recorded before they had one still compare.
+fn process(e: &Event) -> Option<String> {
+    let process = &e.origin.as_ref()?.process;
+    (!matches!(process.as_str(), "browser" | "plumb")).then(|| process.clone())
+}
+
+/// What two events must share to match: their stream, their process and
+/// their body without
 /// the fields that differ between any two runs, including a real clock's
 /// start time, and with the run's own app origin in network URLs read as
-/// [`APP`]. `seq`, `t`, `run` and `cause` are never part of it.
-pub(crate) fn key(e: &Event, origin: Option<&str>) -> (Stream, Value) {
+/// [`APP`]. `seq`, `t`, `run`, `cause` and trace ids are never part of it.
+pub(crate) fn key(e: &Event, origin: Option<&str>) -> Key {
     let mut body = e.body.clone();
     if let Some(obj) = body.as_object_mut() {
         match e.stream {
@@ -65,6 +97,13 @@ pub(crate) fn key(e: &Event, origin: Option<&str>) -> (Stream, Value) {
                     }
                 }
             }
+            Stream::Service => {
+                obj.remove("duration_ms");
+                // A queue numbers its jobs as it likes.
+                if obj.get("kind") == Some(&json!("job")) {
+                    obj.remove("id");
+                }
+            }
             // A real clock starts at whatever the wall time was; a virtual
             // one is pinned, so its start still counts.
             Stream::Clock if obj.get("mode") == Some(&json!("real")) => {
@@ -73,7 +112,7 @@ pub(crate) fn key(e: &Event, origin: Option<&str>) -> (Stream, Value) {
             _ => {}
         }
     }
-    (e.stream, body)
+    (e.stream, process(e), body)
 }
 
 /// How a run's app origin reads in a compared URL, as in tapes.
@@ -95,9 +134,14 @@ fn web_origin(url: &str) -> Option<(String, &str)> {
 }
 
 /// A run's app origin: the origin of its first web request, which is the
-/// page its first `app.open` loaded.
+/// page its first `app.open` loaded. A service's own calls say nothing
+/// about it.
 fn app_origin(events: &[&Event]) -> Option<String> {
-    let network = || events.iter().filter(|e| e.stream == Stream::Network);
+    let network = || {
+        events
+            .iter()
+            .filter(|e| e.stream == Stream::Network && causes::service(e).is_none())
+    };
     let origin = |e: &&&Event| Some(web_origin(e.body.get("url")?.as_str()?)?.0);
     network()
         .filter(|e| e.body.get("phase") == Some(&json!("request")))
@@ -253,9 +297,9 @@ fn on_virtual_clock(events: &[&Event]) -> bool {
 type Unit = Vec<usize>;
 
 /// Splits events into units compared as a whole. On a virtual clock, the
-/// network events of a block of events in a row with the same `t` and
-/// `cause` (none counts as the same) are one unit, since their order is the
-/// browser's; it comes first, then the block's other events one by one.
+/// network and service events of a block of events in a row with the same
+/// `t` and `cause` (none counts as the same) are one unit, since their order
+/// is the browser's and the operating system's; it comes first, then the block's other events one by one.
 /// Every other event is its own unit.
 fn units(events: &[&Event], group: bool) -> Vec<Unit> {
     if !group {
@@ -268,10 +312,10 @@ fn units(events: &[&Event], group: bool) -> Vec<Unit> {
         let end = (start..events.len())
             .find(|&i| events[i].t != t || events[i].cause != *cause)
             .unwrap_or(events.len());
-        let (network, other): (Unit, Unit) =
-            (start..end).partition(|&i| events[i].stream == Stream::Network);
-        if !network.is_empty() {
-            out.push(network);
+        let (concurrent, other): (Unit, Unit) = (start..end)
+            .partition(|&i| matches!(events[i].stream, Stream::Network | Stream::Service));
+        if !concurrent.is_empty() {
+            out.push(concurrent);
         }
         out.extend(other.into_iter().map(|i| vec![i]));
         start = end;
@@ -308,7 +352,7 @@ const LOOKAHEAD: usize = 8;
 /// Walks `run` against `baseline` and reports the first event that differs.
 /// `bytes` is left at 0; [`fit`] sets it.
 ///
-/// On a virtual clock, network events in a row with the same `t` and
+/// On a virtual clock, network and service events in a row with the same `t` and
 /// `cause` are compared as one group, in any order (see `spec/diverge.md`).
 ///
 /// At the first mismatch, the difference is `changed` when the timelines
@@ -316,16 +360,29 @@ const LOOKAHEAD: usize = 8;
 /// (up to [`LOOKAHEAD`]) lead back to the baseline's, as when it made a
 /// request the baseline never made; `missing` when the baseline's do; and
 /// `changed` otherwise. In a group, it is the first event left unmatched.
+///
+/// A difference in a service is reported from what the test saw of it, with
+/// the events behind it in its trace as causes.
 pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
+    compare_with(run, baseline, &Options::default())
+}
+
+/// [`compare`], knowing the services' periodic work and the stored blobs.
+pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> DivergeResult {
     let (all_a, all_b) = (in_order(run.events), in_order(baseline.events));
-    let a: Vec<&Event> = all_a.iter().copied().filter(|e| takes_part(e)).collect();
-    let b: Vec<&Event> = all_b.iter().copied().filter(|e| takes_part(e)).collect();
+    let part = |all: &[&'_ Event]| -> Vec<usize> {
+        (0..all.len())
+            .filter(|&i| takes_part(all[i], options))
+            .collect()
+    };
+    let a: Vec<&Event> = part(&all_a).into_iter().map(|i| all_a[i]).collect();
+    let b: Vec<&Event> = part(&all_b).into_iter().map(|i| all_b[i]).collect();
     let (tra, trb) = (trees(&a), trees(&b));
     let (oa, ob) = (app_origin(&all_a), app_origin(&all_b));
-    let keys = |side: &[&Event], tr: &Trees, origin: Option<&str>| -> Vec<(Stream, Value)> {
+    let keys = |side: &[&Event], tr: &Trees, origin: Option<&str>| -> Vec<Key> {
         side.iter()
             .map(|e| match tr.bodies.get(&e.seq) {
-                Some(body) => (Stream::Tree, body.clone()),
+                Some(body) => (Stream::Tree, process(e), body.clone()),
                 None => key(e, origin),
             })
             .collect()
@@ -346,7 +403,7 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
     );
     // Each event's key as text, and each unit's sorted, so two units match,
     // in any order, when their sorted keys are equal.
-    let text = |k: &(Stream, Value)| serde_json::to_string(k).unwrap_or_default();
+    let text = |k: &Key| serde_json::to_string(k).unwrap_or_default();
     let (ta, tb): (Vec<String>, Vec<String>) =
         (ka.iter().map(text).collect(), kb.iter().map(text).collect());
     let sorted = |units: &[Unit], texts: &[String]| -> Vec<Vec<String>> {
@@ -427,8 +484,17 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
             (kind, x, y)
         }
     };
-    let event = at_a.map(|i| a[i].clone());
-    let counterpart = at_b.map(|j| b[j].clone());
+    let outcomes_differ = matches!(
+        (run.run.outcome, baseline.run.outcome),
+        (RunOutcome::Pass, RunOutcome::Fail) | (RunOutcome::Fail, RunOutcome::Pass)
+    );
+    if same_inputs && outcomes_differ {
+        // From where the trouble started, whatever the report starts from.
+        let differing = [at_a.map(|i| a[i]), at_b.map(|j| b[j])];
+        result.nondeterminism = Some(Nondeterminism {
+            escaped: escaped(differing, &all_a, &all_b),
+        });
+    }
 
     // Where the difference sits in each run: at its event; where the run
     // has none, after its whole group when the difference is inside one,
@@ -445,20 +511,71 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
             .and_then(|u| u.iter().map(|&i| side[i].seq).min())
             .unwrap_or(u64::MAX),
     };
+
+    let (skip_a, skip_b) = (
+        |e: &Event| tra.skip.contains(&e.seq),
+        |e: &Event| trb.skip.contains(&e.seq),
+    );
+    let followed = causes::follow(
+        &Compared {
+            events: &a,
+            keys: &ka,
+            texts: &ta,
+            skipped: &skip_a,
+        },
+        &Compared {
+            events: &b,
+            keys: &kb,
+            texts: &tb,
+            skipped: &skip_b,
+        },
+        Differing {
+            run: at_a,
+            baseline: at_b,
+        },
+    );
+    let (kind, at_a, at_b, behind) = match followed {
+        Some(f) => (f.lead.kind(), f.lead.run, f.lead.baseline, f.causes),
+        None => (kind, at_a, at_b, vec![]),
+    };
+    let event = at_a.map(|i| a[i].clone());
+    let counterpart = at_b.map(|j| b[j].clone());
     let (run_at, base_at) = (here(&a, &ua, at_a), here(&b, &ub, at_b));
     let (before, after) = frames_around(&all_a, run_at);
     let (baseline_before, baseline_after) = frames_around(&all_b, base_at);
 
-    // A tree compares by its digest; the report shows where trees differ.
-    let shown = |side: &[&Event], tr: &Trees, keys: &[(Stream, Value)], at: Option<usize>| {
+    // A tree compares by its digest and a stored body by its hash; the
+    // report shows where they differ.
+    let shown = |side: &[&Event], tr: &Trees, keys: &[Key], at: Option<usize>| {
         at.map(|i| match tr.bodies.get(&side[i].seq) {
             Some(body) if body.get("tree").is_some() => {
-                tree_at(side, side[i].seq).unwrap_or_else(|| keys[i].1.clone())
+                tree_at(side, side[i].seq).unwrap_or_else(|| keys[i].2.clone())
             }
-            _ => keys[i].1.clone(),
+            _ => keys[i].2.clone(),
         })
     };
-    let (shown_a, shown_b) = (shown(&a, &tra, &ka, at_a), shown(&b, &trb, &kb, at_b));
+    let show = |at_a: Option<usize>, at_b: Option<usize>| {
+        let mut both = (shown(&a, &tra, &ka, at_a), shown(&b, &trb, &kb, at_b));
+        if let (Some(x), Some(y), Some(blob)) = (&mut both.0, &mut both.1, options.blob) {
+            open_bodies(x, y, blob);
+        }
+        both
+    };
+    let causes: Vec<Cause> = behind
+        .iter()
+        .map(|d| {
+            let (x, y) = show(d.run, d.baseline);
+            let (e, c) = (d.run.map(|i| a[i]), d.baseline.map(|j| b[j]));
+            let of = e.or(c).and_then(|e| e.origin.as_ref());
+            Cause {
+                process: of.map_or_else(String::new, |o| o.process.clone()),
+                line: line::cause(e.zip(x.as_ref()), c.zip(y.as_ref())),
+                seq: e.map(|e| e.seq),
+                baseline_seq: c.map(|c| c.seq),
+            }
+        })
+        .collect();
+    let (shown_a, shown_b) = show(at_a, at_b);
     let line = line::report(
         kind,
         &run.run.id,
@@ -466,19 +583,14 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
         event.as_ref().zip(shown_a.as_ref()),
         counterpart.as_ref().zip(shown_b.as_ref()),
     );
-    let outcomes_differ = matches!(
-        (run.run.outcome, baseline.run.outcome),
-        (RunOutcome::Pass, RunOutcome::Fail) | (RunOutcome::Fail, RunOutcome::Pass)
-    );
-    if same_inputs && outcomes_differ {
-        result.nondeterminism = Some(Nondeterminism {
-            escaped: escaped([event.as_ref(), counterpart.as_ref()], &all_a, &all_b),
-        });
-    }
+    let origin = event.as_ref().or(counterpart.as_ref());
     result.outcome = DivergeOutcome::Diverged;
     result.first = Some(Divergence {
         kind,
-        line,
+        line: line::with_causes(line, &causes),
+        process: origin
+            .and_then(|e| e.origin.as_ref())
+            .map(|o| o.process.clone()),
         event,
         counterpart,
         frames: DivergenceFrames {
@@ -487,10 +599,32 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
             baseline_before,
             baseline_after,
         },
-        process: None,
-        causes: None,
+        causes: (!causes.is_empty()).then_some(causes),
     });
     result
+}
+
+/// The fields of a body that name a stored blob.
+const STORED: [&str; 3] = ["request_body", "response_body", "result"];
+
+/// Puts the stored bodies two events name in place of their hashes, where
+/// the hashes differ and both bodies are JSON.
+fn open_bodies(x: &mut Value, y: &mut Value, blob: &dyn Fn(&str) -> Option<Vec<u8>>) {
+    let read = |body: &Value, field: &str| -> Option<Value> {
+        serde_json::from_slice(&blob(body.get(field)?.as_str()?)?).ok()
+    };
+    for field in STORED {
+        if x.get(field) == y.get(field) {
+            continue;
+        }
+        if let (Some(p), Some(q)) = (read(x, field), read(y, field)) {
+            // The same JSON written differently: the hashes say more.
+            if p != q {
+                x[field] = p;
+                y[field] = q;
+            }
+        }
+    }
 }
 
 /// The frame events just before and just after `seq`, of events in `seq`

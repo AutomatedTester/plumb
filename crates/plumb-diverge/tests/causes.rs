@@ -151,7 +151,8 @@ fn a_changed_total_names_the_service_call_and_the_query_behind_it() {
     let z = checkout("r7", 1, "sha256:b", "Total £40.00");
     let result = check(&a, &z);
     assert_eq!(result.outcome, DivergeOutcome::Diverged);
-    assert_eq!(result.aligned, 2, "the clock and the tap");
+    // A moment's concurrent events are compared before its tap.
+    assert_eq!(result.aligned, 1, "the clock");
     let first = result.first.unwrap();
     assert_eq!(first.kind, DivergenceKind::Changed);
     assert_eq!(first.process.as_deref(), Some("browser"));
