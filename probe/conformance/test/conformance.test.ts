@@ -3,12 +3,15 @@
 // fixture service, the test drives the service over HTTP, and every
 // message the probe sends must match spec/protocol.schema.json.
 
-import { test, describe, type TestContext } from "node:test";
+import { test as nodeTest, describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import { Connection, FakeDaemon, type Message, type RecordMessage, type Welcome } from "../src/daemon.ts";
 import { probes, type ProbeUnderTest } from "../src/probes.ts";
 import { Service } from "../src/service.ts";
+
+/** Each check fails on its own when it hangs, rather than holding up the rest. */
+const test = (name: string, fn: (t: TestContext) => Promise<void>) => nodeTest(name, { timeout: 20_000 }, fn);
 
 const START = 946684800000;
 // The trace of cause a1 with seed 0 (spec/services.md).
@@ -77,7 +80,7 @@ async function echoServer(t: TestContext, hold = false): Promise<Echo> {
 }
 
 for (const probe of probes) {
-  describe(`the ${probe.runtime} service probe`, () => {
+  describe(`the ${probe.name} service probe`, () => {
     describe("connecting", () => {
       test("says hello first, with protocol 1, the token, the service and its process", async (t) => {
         const { conn, hello, service } = await launch(t, probe);

@@ -1,0 +1,4 @@
+# What the tests and the conformance suite's aiohttp service need, in the
+# environment scripts/environment.py makes. The probe itself needs only
+# the standard library.
+aiohttp==3.14.5
