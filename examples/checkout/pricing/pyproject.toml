@@ -1,0 +1,9 @@
+# The pricing service runs from this directory (`python -m pricing`); only
+# its dependencies are installed, into .venv, by ../scripts/python.ts.
+[project]
+name = "checkout-pricing"
+version = "0.1.0"
+description = "The checkout's pricing service: quotes a cart's lines with discounts and VAT"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.9,<4", "asyncpg>=0.29,<1"]

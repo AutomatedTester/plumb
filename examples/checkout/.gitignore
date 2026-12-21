@@ -1,0 +1,3 @@
+# The pricing service's virtual environment, built by scripts/python.ts.
+/pricing/.venv/
+__pycache__/

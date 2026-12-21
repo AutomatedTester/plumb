@@ -1,0 +1,48 @@
+// Builds and tests the pricing service, which is Python.
+//
+//   node scripts/python.ts        makes pricing/.venv and installs the
+//                                 dependencies pricing/pyproject.toml lists
+//   node scripts/python.ts test   then runs the service's unit tests
+//
+// The environment is rebuilt only when pyproject.toml changes. PLUMB_PYTHON
+// names the interpreter that makes it (python3 on PATH by default).
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export const PRICING = join(import.meta.dirname, "../pricing");
+export const VENV = join(PRICING, ".venv");
+/** The interpreter inside the environment. */
+export const VENV_PYTHON = join(VENV, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+
+function run(program: string, args: string[], cwd = PRICING): void {
+  const result = spawnSync(program, args, { cwd, stdio: "inherit" });
+  if (result.error) throw new Error(`cannot run ${program}: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}`);
+}
+
+/** Makes the environment unless it already matches pyproject.toml. */
+export function ensureVenv(): void {
+  const pyproject = readFileSync(join(PRICING, "pyproject.toml"));
+  const stamp = join(VENV, "plumb-pyproject.sha256");
+  const hash = createHash("sha256").update(pyproject).digest("hex");
+  if (existsSync(stamp) && readFileSync(stamp, "utf8") === hash && existsSync(VENV_PYTHON)) return;
+  rmSync(VENV, { recursive: true, force: true });
+  run(process.env["PLUMB_PYTHON"] ?? "python3", ["-m", "venv", VENV]);
+  // The dependencies only: the service runs from its source directory.
+  const listed = spawnSync(
+    VENV_PYTHON,
+    ["-c", "import json, tomllib; print(json.dumps(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))"],
+    { cwd: PRICING, encoding: "utf8" },
+  );
+  if (listed.status !== 0) throw new Error(`cannot read pyproject.toml's dependencies: ${listed.stderr}`);
+  const dependencies = JSON.parse(listed.stdout) as string[];
+  run(VENV_PYTHON, ["-m", "pip", "install", "--quiet", "--disable-pip-version-check", ...dependencies]);
+  writeFileSync(stamp, hash);
+}
+
+if (import.meta.main) {
+  ensureVenv();
+  if (process.argv[2] === "test") run(VENV_PYTHON, ["-m", "unittest", "discover", "--start-directory", "tests", "--top-level-directory", "."]);
+}
