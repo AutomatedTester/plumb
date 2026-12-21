@@ -3,9 +3,12 @@
 // loaded the way Plumb loads it (spec/services.md, "What Plumb sets in a
 // service").
 
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export interface ProbeUnderTest {
+  /** What the suite calls it: the runtime, and the library it serves with where that is not the standard one. */
+  name: string;
   /** The runtime, as `[services]` names it. */
   runtime: string;
   /** The program and arguments that start the fixture service. */
@@ -18,6 +21,7 @@ const fixtures = new URL("../fixtures/", import.meta.url);
 
 /** The Node.js probe, as built: `--import` added to `NODE_OPTIONS`. */
 export const node: ProbeUnderTest = {
+  name: "node",
   runtime: "node",
   start: [process.execPath, fileURLToPath(new URL("node/app.mjs", fixtures))],
   load(env) {
@@ -27,18 +31,35 @@ export const node: ProbeUnderTest = {
   },
 };
 
-/**
- * The Python probe: its directory, holding `sitecustomize.py`, first on
- * `PYTHONPATH`.
- */
+/** The Python probe's directory, holding `sitecustomize.py`, put first on `PYTHONPATH`. */
+function loadPython(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const probe = fileURLToPath(new URL("../../python/src", import.meta.url));
+  const path = [probe, env.PYTHONPATH].filter(Boolean).join(":");
+  return { ...env, PYTHONPATH: path };
+}
+
+/** The Python probe in a service on the standard library's `http.server`. */
 export const python: ProbeUnderTest = {
+  name: "python",
   runtime: "python",
   start: [process.env.PLUMB_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
-  load(env) {
-    const probe = fileURLToPath(new URL("../../python/src", import.meta.url));
-    const path = [probe, env.PYTHONPATH].filter(Boolean).join(":");
-    return { ...env, PYTHONPATH: path };
-  },
+  load: loadPython,
 };
 
-export const probes: ProbeUnderTest[] = [node, python];
+/**
+ * The Python probe in a service on aiohttp, run by the interpreter of the
+ * environment the Python probe's build makes (probe/python/dist/venv).
+ */
+const venvPython = fileURLToPath(new URL("../../python/dist/venv/bin/python", import.meta.url));
+if (!existsSync(venvPython)) {
+  throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in as probe/python/README.md says (or \`npm run build -w probe/python\`)`);
+}
+
+export const pythonAiohttp: ProbeUnderTest = {
+  name: "python (aiohttp)",
+  runtime: "python",
+  start: [venvPython, fileURLToPath(new URL("python-aiohttp/app.py", fixtures))],
+  load: loadPython,
+};
+
+export const probes: ProbeUnderTest[] = [node, python, pythonAiohttp];

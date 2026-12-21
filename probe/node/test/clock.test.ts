@@ -130,7 +130,10 @@ test("clearing the runtime's own timers still works, by handle or by number", as
   c.clearImmediate(immediate);
   c.clear(timeout);
   c.clear(Number(byNumber));
-  await new Promise<void>((resolve) => own.setTimeout(resolve, 5));
+  // Waits past the cleared timers' turn, then for an immediate queued after
+  // the virtual timer's: on a loaded machine the 5 ms timer can fire in the
+  // same loop turn, before the check phase that runs the virtual timer.
+  await new Promise<void>((resolve) => own.setTimeout(() => own.setImmediate(resolve), 5));
   assert.deepEqual(ran, ["virtual"]);
 });
 

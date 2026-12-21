@@ -164,6 +164,29 @@ var __plumbIdle = (() => {
       );
     }
   };
+  var IMAGE_REASON_URL = 120;
+  function trackImages(win, tracker, later) {
+    const doc = win.document;
+    if (!doc?.images) return;
+    tracker.addCheck(() => {
+      const reasons = [];
+      const images = doc.images;
+      for (let i = 0; i < images.length; i++) {
+        const image = images[i];
+        if (!image.complete && image.loading !== "lazy") {
+          const url = image.currentSrc || image.src;
+          reasons.push(
+            `image ${url.length > IMAGE_REASON_URL ? `${url.slice(0, IMAGE_REASON_URL)}…` : url}`
+          );
+        }
+      }
+      if (reasons.length > 0) later(() => tracker.recheck());
+      return reasons;
+    });
+    const settled = () => tracker.recheck();
+    doc.addEventListener?.("load", settled, { capture: true });
+    doc.addEventListener?.("error", settled, { capture: true });
+  }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var WHEEL_FRAMES = 2;
   var WHEEL_SCROLL_FRAMES = 60;
@@ -299,6 +322,7 @@ var __plumbIdle = (() => {
     const clearTimeout = win.clearTimeout.bind(win);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
     if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+    trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
     if (getAnimations) {
       tracker.addCheck(() => {
