@@ -135,9 +135,11 @@ over. Forking a live run fails with `invalid_params`.
 If the replay cannot find an element it acted on, the fork fails with
 `not_found`, whose next call is `timeline.diverge` on the forked run. A
 forked session never has more capabilities than the session that made
-the run; asking for more fails with `capability_denied`. Its network
-answers from the run's tapes; a request they do not hold is refused, as
-in any replay, unless the fork was granted `record`.
+the run; asking for more fails with `capability_denied`. It runs in the
+run's test's world, but its run is not a run of that test: it never
+becomes the test's baseline. Its network answers from the test's tape,
+on a recording daemon too, and a fork never writes it: a request the
+tape does not hold is refused, as in any replay.
 
 `session.promote` (`SessionPromoteParams`) writes a session's actions and
 assertions as a test against `client/ts`, as the `e2e` suite writes them:
