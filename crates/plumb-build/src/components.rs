@@ -9,12 +9,17 @@
 //!
 //! Building the node writes the component's harness page under
 //! `target/plumb/components/<name>`: a page that loads the css, imports
-//! the harness and the component, and waits for Plumb to mount, with each
-//! module it reaches compiled for the browser as an ES module (TypeScript
-//! types stripped). [`Page`] lists what the page serves at which path
-//! below [`page_url`], for the engine to answer. An import the page
-//! cannot serve as written (a package, or a specifier only a bundler
-//! would resolve) fails the build, naming it.
+//! the harness and the component, and waits for Plumb to mount. With
+//! esbuild in the repository's `node_modules`, the harness and the
+//! component are bundled by it, so packages, JSX, imported stylesheets
+//! and the files they name (pictures, fonts) all load; the node then also
+//! hashes the lockfile, the `tsconfig.json` files over its inputs and
+//! esbuild's version. Without a bundler each module it reaches is
+//! compiled for the browser as an ES module (TypeScript types stripped),
+//! and an import the page cannot serve as written (a package, or a
+//! specifier only a bundler would resolve) fails the build, naming it.
+//! [`Page`] lists what the page serves at which path below [`page_url`],
+//! for the engine to answer.
 //!
 //! Testing the node builds its page, then runs its test files with node's
 //! test runner, with `PLUMB_DEP_HASH` set to the node's hash so the runs
@@ -41,7 +46,7 @@ pub const PREFIX: &str = "component:";
 
 /// What the harness page is, as a stamp: a change to how pages are
 /// written rebuilds them all.
-const GENERATOR: &str = "harness page 1";
+const GENERATOR: &str = "harness page 2";
 
 /// The file in a page's directory that lists what the page serves.
 const MANIFEST: &str = "page.json";
@@ -251,16 +256,37 @@ impl Components {
         let base = page_url(name);
         let url_of = |file: &Path| format!("{base}/{}", encode(&rel(root, file)));
         let mut files = BTreeMap::new();
-        let compiled = match compile(root, dir, &[module, harness])? {
+        let compiled = match compile(root, dir, &base, module, harness)? {
             Ok(compiled) => compiled,
             Err(why) => return Ok(Err(why)),
         };
-        for r in compiled {
+        // The modules the entry imports, and the stylesheets the bundle
+        // made from what they import.
+        let (harness_url, module_url, mut bundled_css) = match &compiled {
+            Compiled::Bundle(_) => (
+                format!("{base}/{BUNDLE}/harness.js"),
+                format!("{base}/{BUNDLE}/component.js"),
+                Vec::new(),
+            ),
+            Compiled::Modules(_) => (url_of(harness), url_of(module), Vec::new()),
+        };
+        let (Compiled::Bundle(written) | Compiled::Modules(written)) = &compiled;
+        for r in written {
+            let url = format!("{base}/{}", encode(r));
+            // Without a bundler every file written is a module, compiled
+            // to JavaScript at its source's path.
+            let content_type = match compiled {
+                Compiled::Bundle(_) => content_type(r),
+                Compiled::Modules(_) => JS,
+            };
+            if content_type == CSS && r.matches('/').count() == BUNDLE.matches('/').count() + 1 {
+                bundled_css.push(url.clone());
+            }
             files.insert(
-                format!("{base}/{}", encode(&r)),
+                url,
                 Served {
-                    file: PathBuf::from(&r),
-                    content_type: JS.into(),
+                    file: PathBuf::from(r),
+                    content_type: content_type.into(),
                 },
             );
         }
@@ -304,8 +330,8 @@ impl Components {
              \x20 await harness.mount(root, component, props);\n\
              }}\n\
              Object.defineProperty(globalThis, \"__plumbMount\", {{ value: mount }});\n",
-            harness = quote(&url_of(harness)),
-            module = quote(&url_of(module)),
+            harness = quote(&harness_url),
+            module = quote(&module_url),
             root_id = quote(ROOT_ID),
             export = quote(c.export_name()),
             no_export = quote(&format!(
@@ -329,9 +355,12 @@ impl Components {
                 .replace('"', "&quot;")
                 .replace('<', "&lt;")
         };
+        // The declared stylesheets first, then what the modules import.
         let links: String = css
             .iter()
-            .map(|f| format!("<link rel=\"stylesheet\" href=\"{}\">\n", attr(&url_of(f))))
+            .map(|f| url_of(f))
+            .chain(bundled_css)
+            .map(|url| format!("<link rel=\"stylesheet\" href=\"{}\">\n", attr(&url)))
             .collect();
         let html = format!(
             "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -446,6 +475,7 @@ impl BuildAdapter for Components {
             .output()
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
+        let bundler = bundler(&root);
         let mut out = Vec::new();
         for (name, c) in &components {
             let mut inputs = BTreeSet::new();
@@ -464,6 +494,21 @@ impl BuildAdapter for Components {
             }
             for css in c.css.iter().flatten() {
                 inputs.insert(self.file(name, "css", css)?);
+            }
+            if bundler.is_some() {
+                // What the bundle depends on beyond the files it reaches:
+                // how JSX compiles, and which versions of packages it takes.
+                let configs: BTreeSet<PathBuf> =
+                    inputs.iter().flat_map(|f| configs_over(&root, f)).collect();
+                inputs.extend(configs);
+                if !packages.is_empty() {
+                    inputs.extend(
+                        LOCKFILES
+                            .iter()
+                            .map(|l| root.join(l))
+                            .filter(|l| l.is_file()),
+                    );
+                }
             }
             let mut deps = Vec::new();
             for package in packages {
@@ -487,6 +532,7 @@ impl BuildAdapter for Components {
                     format!("component {decl}"),
                     GENERATOR.to_string(),
                     node.clone(),
+                    bundler.clone().unwrap_or_else(|| "no bundler".into()),
                 ],
             });
         }
@@ -523,22 +569,33 @@ impl BuildAdapter for Components {
     }
 }
 
-/// Compiles the modules the page loads, writing each into `out` at its
-/// path from `root`, and gives those paths. Node does it, walking from
-/// `entries` through each module's static imports as its own parser reads
-/// them: TypeScript has its types stripped (node's `stripTypeScriptTypes`,
-/// so the page needs nothing the repository does not already run), and
-/// JavaScript is copied as it is. The browser loads each module as
-/// written, with no bundler, so a relative import must name the file
-/// itself, inside the repository; anything else, such as a package, JSX, a
-/// stylesheet or a module that does not parse, is the component's failure,
-/// named in `Ok(Err(..))`.
+/// Compiles the modules the page loads into `out`. Node does it.
+///
+/// With esbuild in the repository (resolved from its root as node
+/// resolves a package, so the app's own esbuild, as its build uses it),
+/// the harness and the component are bundled as ES modules, split so the
+/// modules they share load once: packages, JSX (as the nearest
+/// `tsconfig.json` says), stylesheets they import and files they name
+/// (pictures, fonts) all go in. Everything is written below
+/// `__plumb/bundle`, and the bundle names files by their URL below
+/// `base`. A module outside the repository fails the build.
+///
+/// Without esbuild, node walks from the entries through each module's
+/// static imports as its own parser reads them: TypeScript has its types
+/// stripped (node's `stripTypeScriptTypes`), JavaScript is copied as it
+/// is, and each is written at its path from `root`, for the browser to
+/// load as written. So a relative import must name the file itself; a
+/// package, JSX or a stylesheet fails the build, saying esbuild would
+/// bundle it.
+///
+/// Either way, the component's own failure is named in `Ok(Err(..))`.
 const COMPILE: &str = r#"
-import { stripTypeScriptTypes } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { SourceTextModule } from "node:vm";
 import { readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
-const { root, out, entries } = JSON.parse(readFileSync(0, "utf8"));
+import { pathToFileURL } from "node:url";
+const { root, out, base, module, harness } = JSON.parse(readFileSync(0, "utf8"));
 const rel = (file) => relative(root, file).split(sep).join("/");
 const fail = (why) => {
   process.stderr.write(why);
@@ -551,13 +608,68 @@ const isFile = (file) => {
     return false;
   }
 };
+const outside = (file) => {
+  if (relative(root, file).startsWith("..")) return true;
+  try {
+    return relative(realpathSync(root), realpathSync(file)).startsWith("..");
+  } catch {
+    return false;
+  }
+};
+
+let esbuild = null;
+try {
+  const found = createRequire(resolve(root, "package.json")).resolve("esbuild");
+  esbuild = await import(pathToFileURL(found).href);
+} catch {}
+
+if (esbuild) {
+  const outdir = resolve(out, "__plumb", "bundle");
+  const files = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf"];
+  let result;
+  try {
+    result = await esbuild.build({
+      absWorkingDir: root,
+      entryPoints: { harness, component: module },
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      platform: "browser",
+      target: "es2022",
+      outdir,
+      entryNames: "[name]",
+      chunkNames: "chunks/[name]-[hash]",
+      assetNames: "files/[name]-[hash]",
+      publicPath: `${base}/__plumb/bundle`,
+      loader: Object.fromEntries(files.map((ext) => [ext, "file"])),
+      define: { "process.env.NODE_ENV": JSON.stringify("development") },
+      sourcemap: "inline",
+      metafile: true,
+      logLevel: "silent",
+    });
+  } catch (e) {
+    const named = (e.errors ?? []).slice(0, 5).map((m) =>
+      m.location ? `${m.location.file}:${m.location.line}:${m.location.column}: ${m.text}` : m.text,
+    );
+    fail(named.length > 0 ? named.join("; ") : String(e));
+  }
+  for (const input of Object.keys(result.metafile.inputs)) {
+    const file = resolve(root, input);
+    if (!input.includes(":") && outside(file)) fail(`the page reaches ${input}, which is outside the repository`);
+  }
+  const written = Object.keys(result.metafile.outputs).map((o) => relative(out, resolve(root, o)).split(sep).join("/"));
+  process.stdout.write(JSON.stringify({ bundle: written.sort() }));
+  process.exit(0);
+}
+
+const hint = "; add esbuild to the repository's devDependencies, and the harness page bundles it";
 const seen = new Set();
-const todo = [...entries];
+const todo = [module, harness];
 while (todo.length > 0) {
   const file = todo.pop();
   if (seen.has(file)) continue;
   seen.add(file);
-  if (/\.[jt]sx$/.test(file)) fail(`${rel(file)} is JSX, which the harness page cannot compile yet`);
+  if (/\.[jt]sx$/.test(file)) fail(`${rel(file)} is JSX, which the harness page cannot compile without a bundler${hint}`);
   if (!/\.([mc]?[jt]s)$/.test(file)) fail(`${rel(file)} is not a JavaScript or TypeScript module`);
   let code = readFileSync(file, "utf8");
   if (/\.[mc]?ts$/.test(file)) {
@@ -575,18 +687,17 @@ while (todo.length > 0) {
   }
   for (const spec of specifiers) {
     if (!spec.startsWith("./") && !spec.startsWith("../")) {
-      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which the harness page cannot serve yet: only the repository's own modules, imported by relative path`);
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which the harness page cannot serve without a bundler: only the repository's own modules, imported by relative path${hint}`);
     }
     const target = resolve(dirname(file), spec);
     if (!isFile(target)) {
-      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which names no file: the harness page serves modules as written, so name the file with its extension`);
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which names no file: without a bundler the harness page serves modules as written, so name the file with its extension${hint}`);
     }
-    const real = relative(realpathSync(root), realpathSync(target));
-    if (relative(root, target).startsWith("..") || real.startsWith("..")) {
+    if (outside(target)) {
       fail(`${rel(file)} imports ${JSON.stringify(spec)}, which is outside the repository`);
     }
     if (!/\.([mc]?[jt]sx?)$/.test(target)) {
-      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which the harness page cannot load as a module yet: list stylesheets under css`);
+      fail(`${rel(file)} imports ${JSON.stringify(spec)}, which the harness page cannot load as a module without a bundler: list stylesheets under css${hint}`);
     }
     todo.push(target);
   }
@@ -594,14 +705,36 @@ while (todo.length > 0) {
   mkdirSync(dirname(to), { recursive: true });
   writeFileSync(to, code);
 }
-process.stdout.write(JSON.stringify([...seen].map(rel).sort()));
+process.stdout.write(JSON.stringify({ modules: [...seen].map(rel).sort() }));
 "#;
 
-fn compile(root: &Path, out: &Path, entries: &[&Path]) -> ToolResult<Result<Vec<String>, String>> {
+/// What [`COMPILE`] wrote, each path relative to the page's directory.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Compiled {
+    /// esbuild's output below `__plumb/bundle`: `harness.js`,
+    /// `component.js`, their stylesheets, shared chunks and files.
+    Bundle(Vec<String>),
+    /// Each module at its path from the repository root.
+    Modules(Vec<String>),
+}
+
+/// Where the bundle is written in a page's directory.
+const BUNDLE: &str = "__plumb/bundle";
+
+fn compile(
+    root: &Path,
+    out: &Path,
+    base: &str,
+    module: &Path,
+    harness: &Path,
+) -> ToolResult<Result<Compiled, String>> {
     let input = serde_json::to_vec(&serde_json::json!({
         "root": root,
         "out": out,
-        "entries": entries,
+        "base": base,
+        "module": module,
+        "harness": harness,
     }))
     .map_err(|e| internal(e.to_string()))?;
     let mut child = Command::new("node")
@@ -639,6 +772,64 @@ fn compile(root: &Path, out: &Path, entries: &[&Path]) -> ToolResult<Result<Vec<
             "node could not compile the harness page: {}",
             String::from_utf8_lossy(&done.stderr).trim()
         ))),
+    }
+}
+
+/// The lockfiles that pin the packages a bundle takes.
+const LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+];
+
+/// The esbuild the repository at `root` resolves, as `esbuild <version>`,
+/// looking where node would: `node_modules` in `root` and each directory
+/// above it.
+fn bundler(root: &Path) -> Option<String> {
+    root.ancestors().find_map(|dir| {
+        let text = std::fs::read_to_string(dir.join("node_modules/esbuild/package.json")).ok()?;
+        let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+        Some(format!(
+            "esbuild {}",
+            manifest["version"].as_str().unwrap_or("unknown")
+        ))
+    })
+}
+
+/// The `tsconfig.json` and `jsconfig.json` files in `file`'s directory and
+/// each one above it, up to `root`: esbuild reads the nearest for how to
+/// compile JSX.
+fn configs_over(root: &Path, file: &Path) -> Vec<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .flat_map(|dir| ["tsconfig.json", "jsconfig.json"].map(|c| dir.join(c)))
+        .filter(|c| c.is_file())
+        .collect()
+}
+
+/// What a file the page serves is, by its extension.
+fn content_type(path: &str) -> &'static str {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    match ext.to_ascii_lowercase().as_str() {
+        "js" | "mjs" => JS,
+        "css" => CSS,
+        "html" => HTML,
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => "application/octet-stream",
     }
 }
 
