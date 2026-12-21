@@ -145,6 +145,19 @@ impl Engine for Shared {
         if p.base.as_deref() == Some("nope") {
             return Err(Error::new(ErrorKind::NotFound, "no revision \"nope\""));
         }
+        if p.lists.as_deref() == Some(&[GapList::Unverified]) {
+            if p.max_bytes.is_none() {
+                return Err(Error::new(ErrorKind::NotImplemented, "not yet"));
+            }
+            return Ok(serde_json::from_value(json!({
+                "base": p.base, "unverified": [{
+                    "id": "g:3", "target": "py:pricing",
+                    "line": "when tax returns the wrong thing, all 9 tests still pass",
+                    "next": []
+                }], "bytes": 0, "handles": []
+            }))
+            .unwrap());
+        }
         let asked = |list| p.lists.as_ref().map_or(true, |l| l.contains(&list));
         let finding = |id: &str, target: &str, line: &str, next: Value| json!({"id": id, "target": target, "line": line, "next": [next]});
         let mut reply: GraphGapsResult = serde_json::from_value(json!({
@@ -657,12 +670,12 @@ unexercised: new elements no test acts on
   the new button "Empty cart" is on screen in 8 tests and no test acts on it
     plumb session new --test 'a b' --daemon URL  # it shows it
 
-unverified: not worked out
-
 blocked: tests an earlier failure kept from running
   pricing::quote failed, so not run: 9 tests of npm:shop
     plumb test run --selection affected --daemon URL
 "#;
+
+const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 
 #[test]
 fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
@@ -671,21 +684,40 @@ fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
     let (code, out, err) = run(&["gaps", "--base", "trunk", "--daemon", &url]);
     assert_eq!(code, 0, "gaps are not a failure: {err}");
     let printed = GAPS.replace("URL", &url);
-    assert_eq!(out, printed);
+    assert_eq!(out, format!("{printed}\nunverified: not worked out\n"));
+    // The list that runs tests is asked for last, on the same commit.
     assert_eq!(
         fake.calls.lock().unwrap().as_slice(),
-        ["graph.gaps {\"base\":\"trunk\"}"]
+        [
+            r#"graph.gaps {"base":"trunk","lists":["run","unexercised","blocked"]}"#.to_owned(),
+            format!(r#"graph.gaps {{"base":"{BASE}","lists":["unverified"]}}"#),
+        ]
     );
-    // The method's own command reads the same.
-    let (code, out, err) = run(&["graph", "gaps", "--daemon", &url]);
-    assert_eq!((code, out), (0, printed), "{err}");
+}
+
+#[test]
+fn gaps_prints_what_no_test_would_notice_last_and_quick_leaves_it_out() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let ask = ["gaps", "--max-bytes", "9000", "--daemon", &url];
+    let (code, out, err) = run(&ask);
+    assert_eq!(code, 0, "{err}");
+    let last = "\nunverified: changed code no test would notice breaking\n  \
+                when tax returns the wrong thing, all 9 tests still pass\n";
+    assert!(out.ends_with(last), "{out}");
+    assert_eq!(fake.calls.lock().unwrap().len(), 2);
+
+    let (code, out, err) = run(&[&ask[..], &["--quick"]].concat());
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("unverified: not looked for"), "{out}");
+    assert_eq!(fake.calls.lock().unwrap().len(), 3);
 }
 
 #[test]
 fn gaps_never_reads_a_cut_reply_as_nothing_found() {
     let fake = Arc::new(Fake::default());
     let url = daemon(fake.clone());
-    let (code, out, err) = run(&["gaps", "--max-bytes", "400", "--daemon", &url]);
+    let (code, out, err) = run(&["gaps", "--quick", "--max-bytes", "400", "--daemon", &url]);
     assert_eq!(code, 0, "{err}");
     // The reply does not fit, so the daemon sends the last list empty.
     assert!(!out.contains("blocked: none\n"), "{out}");
@@ -696,7 +728,7 @@ fn gaps_never_reads_a_cut_reply_as_nothing_found() {
     assert!(out.contains("larger --max-bytes"), "{out}");
     assert_eq!(
         fake.calls.lock().unwrap().as_slice(),
-        ["graph.gaps {\"max_bytes\":400}"]
+        [r#"graph.gaps {"lists":["run","unexercised","blocked"],"max_bytes":400}"#]
     );
 }
 
