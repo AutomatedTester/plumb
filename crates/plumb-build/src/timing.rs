@@ -1,9 +1,12 @@
 //! How long each tool command takes. With `PLUMB_TIMINGS` set (CI sets
 //! it), every cargo and npm command Plumb runs is logged to stderr with
-//! its time, so a slow run says where the time went.
+//! its time, so a slow run says where the time went. With `PLUMB_LOG_DIR`
+//! set, each command's output is also kept there, one file per command,
+//! so CI can show what a test printed after the run.
 
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
@@ -14,6 +17,13 @@ pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
     let out = cmd.output();
     if std::env::var_os("PLUMB_TIMINGS").is_some_and(|v| !v.is_empty()) {
         eprintln!("{}", line(tool, cmd.get_args(), start.elapsed()));
+    }
+    if let (Some(dir), Ok(out)) = (std::env::var_os("PLUMB_LOG_DIR"), &out) {
+        if !dir.is_empty() {
+            if let Err(e) = keep(Path::new(&dir), tool, cmd.get_args(), out) {
+                eprintln!("plumb: cannot keep the {tool} log in {dir:?}: {e}");
+            }
+        }
     }
     out
 }
@@ -32,14 +42,55 @@ pub(crate) fn line<'a>(
     line
 }
 
-/// Writes `out` to a new file in `dir`, named after the command.
+/// Writes `out` to a new file in `dir`, named after the command and
+/// numbered so a rerun keeps its own: the command line, then its stdout,
+/// then its stderr.
 pub(crate) fn keep<'a>(
-    _dir: &std::path::Path,
-    _tool: &str,
-    _args: impl IntoIterator<Item = &'a OsStr>,
-    _out: &Output,
-) -> io::Result<std::path::PathBuf> {
-    Err(io::Error::other("not kept"))
+    dir: &Path,
+    tool: &str,
+    args: impl IntoIterator<Item = &'a OsStr>,
+    out: &Output,
+) -> io::Result<PathBuf> {
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut slug: String = std::iter::once(tool.to_string())
+        .chain(args.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    slug.truncate(120);
+    std::fs::create_dir_all(dir)?;
+    let mut text = format!("$ {tool} {}\n", args.join(" ")).into_bytes();
+    text.extend_from_slice(b"--- stdout\n");
+    text.extend_from_slice(&out.stdout);
+    text.extend_from_slice(b"\n--- stderr\n");
+    text.extend_from_slice(&out.stderr);
+    for n in 1.. {
+        let path = dir.join(format!("{n:04}-{slug}.log"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(&text)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("some number is free")
 }
 
 #[cfg(test)]
@@ -59,9 +110,15 @@ mod tests {
         let second = keep(dir.path(), "npm", args, &out).unwrap();
         assert_ne!(first, second, "a rerun keeps its own log");
         let name = first.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.ends_with("npm-test---workspace--plumb-e2e.log"), "{name}");
+        assert!(
+            name.ends_with("npm-test---workspace--plumb-e2e.log"),
+            "{name}"
+        );
         let text = std::fs::read_to_string(&first).unwrap();
-        assert!(text.starts_with("$ npm test --workspace=@plumb/e2e\n"), "{text}");
+        assert!(
+            text.starts_with("$ npm test --workspace=@plumb/e2e\n"),
+            "{text}"
+        );
         assert!(text.contains("ok 1 - a test"), "{text}");
         assert!(text.contains("plumb daemon listening"), "{text}");
     }
