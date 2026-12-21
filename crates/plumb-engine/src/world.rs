@@ -1,8 +1,9 @@
 //! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
 //! reads it at startup, and the world each session's test runs in: the
 //! table with the overrides that name the test applied. The clock, the seed
-//! and the device are used; the network and snapshots are read but not yet
-//! applied.
+//! and the device are used. The network is read but not yet applied, and
+//! so is `snapshot`: a client restores the snapshot a test starts from
+//! with `snapshot.restore`.
 
 use std::path::Path;
 
