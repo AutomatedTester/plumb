@@ -3,75 +3,14 @@
 // return (pass) or a typed error (fail or tool_error), and nothing more.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { Ajv2020 } from "ajv/dist/2020.js";
-import addFormatsModule from "ajv-formats";
 import {
   Session,
   expect,
   PlumbFailure,
   PlumbToolError,
   type Caller,
-  type Method,
-  type Methods,
 } from "../src/index.ts";
-
-const spec = join(import.meta.dirname, "../../../spec");
-const read = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
-const addFormats = addFormatsModule as unknown as (ajv: Ajv2020) => void;
-const ajv = new Ajv2020({ strict: false, allErrors: true });
-addFormats(ajv);
-ajv.addSchema(read(join(spec, "protocol.schema.json")) as object);
-ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
-ajv.addSchema(read(join(spec, "world.schema.json")) as object);
-ajv.addSchema(read(join(spec, "services.schema.json")) as object);
-
-const paramsDef: Record<Method, string> = {
-  "session.new": "SessionNewParams",
-  "session.end": "SessionRef",
-  "app.open": "AppOpenParams",
-  "act.perform": "ActPerformParams",
-  "tree.get": "TreeGetParams",
-  "assert.state": "AssertStateParams",
-  "assert.history": "AssertHistoryParams",
-  "timeline.query": "TimelineQueryParams",
-  "build.run": "BuildRunParams",
-  "test.run": "TestRunParams",
-  "clock.advance": "ClockAdvanceParams",
-  "clock.now": "SessionRef",
-  "snapshot.save": "SnapshotSaveParams",
-  "snapshot.restore": "SnapshotRestoreParams",
-  "timeline.diverge": "DivergeParams",
-  "contract.check": "ContractCheckParams",
-  "handle.read": "HandleReadParams",
-  "session.fork": "SessionForkParams",
-  "session.promote": "SessionPromoteParams",
-  "graph.gaps": "GraphGapsParams",
-  "app.lifecycle": "AppLifecycleParams",
-};
-
-interface Call {
-  method: Method;
-  params: unknown;
-}
-
-/** A fake daemon that records each call, checks it against the schema and
- * answers from a script. */
-class FakeDaemon implements Caller {
-  readonly calls: Call[] = [];
-  readonly answers: unknown[] = [];
-
-  call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]> {
-    const validate = ajv.getSchema(`https://plumb.dev/spec/protocol.schema.json#/$defs/${paramsDef[method]}`);
-    assert.ok(validate, `no params definition for ${method}`);
-    assert.ok(validate(params), `${method} params: ${JSON.stringify(validate.errors)}`);
-    this.calls.push({ method, params });
-    const answer = this.answers.shift();
-    if (answer instanceof Error) return Promise.reject(answer);
-    return Promise.resolve(answer as Methods[M]["result"]);
-  }
-}
+import { FakeDaemon } from "./fake.ts";
 
 const pass = { outcome: "pass", detail: "ok" };
 const actPass = { outcome: "pass", received_by: "n2", diff: { from_version: 1, to_version: 2, ops: [] } };
@@ -263,4 +202,43 @@ test("lifecycle sends app.lifecycle for the session", async () => {
   const session = await Session.start(daemon);
   assert.deepEqual(await session.lifecycle({ event: "open_link", url: "checkout://cart" }), { version: 3, seq: 9 });
   assert.deepEqual(calls[1], ["app.lifecycle", { session: "s1", event: "open_link", url: "checkout://cart" }]);
+});
+
+test("a session keeps the capabilities the daemon granted it", async () => {
+  const daemon = new FakeDaemon();
+  daemon.answers.push({ session: "s1", run: "r1", capabilities: ["promote", "fork"] });
+  const session = await Session.start(daemon, { capabilities: ["promote", "fork", "record"] });
+  assert.deepEqual(session.capabilities, ["promote", "fork"]);
+  assert.equal(session.from, undefined);
+});
+
+test("Session.fork is one session.fork call, and the session knows where it came from", async () => {
+  const daemon = new FakeDaemon();
+  daemon.answers.push({
+    session: "s2",
+    run: "r2",
+    from: { run: "r1", seq: 12 },
+    snapshot: "signed-in",
+    replayed: 3,
+    capabilities: ["promote"],
+  });
+  const session = await Session.fork(daemon, { run: "r1", seq: 12, capabilities: ["promote"] });
+  assert.equal(session.id, "s2");
+  assert.equal(session.run, "r2");
+  assert.deepEqual(session.from, { run: "r1", seq: 12 });
+  assert.deepEqual(session.capabilities, ["promote"]);
+  assert.deepEqual(daemon.calls, [{ method: "session.fork", params: { run: "r1", seq: 12, capabilities: ["promote"] } }]);
+});
+
+test("promote is one session.promote call for the session, in TypeScript", async () => {
+  const { daemon, session } = await started();
+  const promoted = { path: "app/promoted/pays.test.ts", test: "@x/app::pays", run: "r1", code: "// code\n" };
+  daemon.answers.push(promoted);
+  assert.deepEqual(await session.promote("pays"), promoted);
+  daemon.answers.push(promoted);
+  await session.promote("pays", { path: "app/pays.test.ts" });
+  assert.deepEqual(daemon.calls, [
+    { method: "session.promote", params: { session: "s1", name: "pays", language: "typescript" } },
+    { method: "session.promote", params: { session: "s1", name: "pays", language: "typescript", path: "app/pays.test.ts" } },
+  ]);
 });
