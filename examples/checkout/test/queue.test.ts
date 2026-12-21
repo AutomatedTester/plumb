@@ -213,3 +213,14 @@ test("jobs a crash left running are reported queued again on start", { skip }, a
   await q.start();
   assert.deepEqual(reported.slice(0, 2), [`queued jobs say-hello ${id}`, `started jobs say-hello ${id}`]);
 });
+
+test("jobs still queued at start, as a crash after their commit leaves them, are reported queued", { skip }, async () => {
+  await pool.query(
+    "INSERT INTO jobs (kind, payload, status, attempts, created_at, updated_at) VALUES ('say-hello', '{}', 'queued', 0, $1, $1)",
+    [NOW],
+  );
+  const [id] = await ids();
+  const { queue: q, reported } = queue();
+  await q.start();
+  assert.deepEqual(reported.slice(0, 2), [`queued jobs say-hello ${id}`, `started jobs say-hello ${id}`]);
+});
