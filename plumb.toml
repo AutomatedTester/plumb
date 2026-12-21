@@ -124,18 +124,6 @@ response = { file = "liveview/dist/view.js", headers = { content-type = "text/ja
 match = { method = "GET", url = "http://*/vnode.js" }
 response = { file = "liveview/dist/vnode.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
-# Tests that start from a snapshot. Each snapshot's setup function, in
-# e2e/snapshots, builds the browser state through the live view; the e2e
-# harness runs it and saves the snapshot the first time a test needs it,
-# and Plumb restores it for every test session after that, until its inputs
-# change.
-[world.snapshots.chose-checkout-fail]
-setup = "e2e/snapshots/runs.ts#choseCheckoutFail"
-
-[[world.overrides]]
-tests = "@plumb/e2e::the view reopens the run chosen last"
-snapshot = "chose-checkout-fail"
-
 # Other fields, for reference:
 #
 # [world]
