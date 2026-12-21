@@ -273,13 +273,14 @@ test("send and mount call http.send and component.mount for the session", async 
     call: async (method: string, params: unknown) => {
       calls.push([method, params]);
       if (method === "session.new") return { session: "s1", client: "none" };
-      if (method === "http.send") return { status: 201, headers: {}, seq: 2, bytes: 0, handles: [] };
+      if (method === "http.send") return { outcome: "answered", status: 201, headers: {}, seq: 2, bytes: 0, handles: [] };
       return { version: 1, url: "http://plumb.test/components/badge", seq: 3 };
     },
   } as unknown as Caller;
   const session = await Session.start(daemon, { client: "none" });
   assert.equal(session.client, "none");
-  assert.equal((await session.send("cart", { method: "POST", path: "/orders", body: { cart: "c-17" } })).status, 201);
+  const sent = await session.send("cart", { method: "POST", path: "/orders", body: { cart: "c-17" } });
+  assert.equal(sent.outcome === "answered" && sent.status, 201);
   assert.deepEqual(calls[1], ["http.send", { session: "s1", service: "cart", method: "POST", path: "/orders", body: { cart: "c-17" } }]);
   await session.mount("badge", { outcome: "fail" });
   assert.deepEqual(calls[2], ["component.mount", { session: "s1", component: "badge", props: { outcome: "fail" } }]);

@@ -786,13 +786,22 @@ pub struct SessionNewParams {
     pub test: Option<String>,
     /// What drives the app; a browser when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client: Option<Client>,
+    pub client: Option<SessionClient>,
+}
+
+/// Where a test runner's process loads the service probe, as `PLUMB_PROBE_URL`
+/// and `PLUMB_PROBE_TOKEN`, with `PLUMB_SERVICE` set to `test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeAccess {
+    pub url: String,
+    pub token: String,
 }
 
 /// What drives a session's app. See `spec/services.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Client {
+pub enum SessionClient {
     Browser,
     /// A browserless session: the slice runs and `http.send` drives it.
     None,
@@ -809,7 +818,11 @@ pub struct SessionNewResult {
     pub platform: Option<Platform>,
     /// What drives the app; a browser when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client: Option<Client>,
+    pub client: Option<SessionClient>,
+    /// For a browserless session: where a test runner's own process loads
+    /// the service probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeAccess>,
     /// The capabilities granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<Capability>>,
@@ -1757,12 +1770,16 @@ pub struct HttpSendParams {
     pub max_bytes: Option<u64>,
 }
 
-/// The response to `http.send`, once the slice has settled.
+/// How an `http.send` request ended, once the slice has settled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSendResult {
-    pub status: u16,
-    pub headers: std::collections::BTreeMap<String, String>,
+    pub outcome: HttpOutcome,
+    /// For `answered`: the response's status and headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1771,10 +1788,31 @@ pub struct HttpSendResult {
     pub body: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// For `failed`: how the connection failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<HttpFailure>,
     /// The request's record on the action stream.
     pub seq: u64,
     pub bytes: u64,
     pub handles: Vec<String>,
+}
+
+/// How an `http.send` request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpOutcome {
+    Answered,
+    /// The slice settled before the service answered: it waits on the clock.
+    Pending,
+    Failed,
+}
+
+/// How a connection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpFailure {
+    Refused,
+    Reset,
 }
 
 /// `component.mount`: one component, alone, with props, in its harness page.

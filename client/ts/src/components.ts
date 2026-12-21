@@ -12,6 +12,8 @@ export interface Component {
   harness: string;
   /** Stylesheets the harness page loads before mounting. */
   css?: string[];
+  /** The test files that mount it; they run, and rerun, as the component's node. */
+  tests?: string[];
 }
 
 /** The [components] table, as it sits in plumb.toml. */

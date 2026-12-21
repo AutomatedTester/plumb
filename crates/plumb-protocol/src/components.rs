@@ -27,6 +27,9 @@ pub struct Component {
     /// Stylesheets the harness page loads before mounting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub css: Option<Vec<String>>,
+    /// The test files that mount it; they run as the component's node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<String>>,
 }
 
 impl Component {

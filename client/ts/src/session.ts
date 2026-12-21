@@ -2,7 +2,7 @@
 // history.once(el). Each method is exactly one protocol call. The client
 // resolves nothing, waits for nothing and retries nothing: the daemon does
 // all of that, so every language behaves the same.
-import type { AppLifecycleParams, AssertResult, Client, HttpSendParams, EventMatcher, Locator, Method, Methods, Outcome, Platform, Stream } from "./protocol.ts";
+import type { AppLifecycleParams, AssertResult, HttpSendParams, SessionClient, EventMatcher, Locator, Method, Methods, Outcome, Platform, Stream } from "./protocol.ts";
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
@@ -174,11 +174,11 @@ export class Session {
   /** Where the app runs; web when the daemon does not say. */
   readonly platform: Platform;
   /** What drives the app: none for a browserless session. */
-  readonly client: Client;
+  readonly client: SessionClient;
   readonly app: Scope;
   readonly history: History;
 
-  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform, client: Client) {
+  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform, client: SessionClient) {
     this.caller = caller;
     this.id = id;
     this.run = run;
@@ -200,7 +200,8 @@ export class Session {
   /** Sends one request in at the edge of the session's slice, through the
    * world, and resolves once the whole slice has settled. See spec/services.md. */
   send(service: string, request: DistributiveOmit<HttpSendParams, "session" | "service">): Promise<Methods["http.send"]["result"]> {
-    return this.caller.call("http.send", { session: this.id, service, ...request } as HttpSendParams);
+    const params: HttpSendParams = { session: this.id, service, ...request };
+    return this.caller.call("http.send", params);
   }
 
   /** Mounts one component from the [components] table alone, with props,

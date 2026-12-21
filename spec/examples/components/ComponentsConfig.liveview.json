@@ -4,7 +4,8 @@
       "module": "liveview/src/badge.ts",
       "export": "OutcomeBadge",
       "harness": "liveview/test/harness.ts",
-      "css": ["liveview/src/style.css"]
+      "css": ["liveview/src/style.css"],
+      "tests": ["liveview/test/badge.component.ts"]
     },
     "run-list": { "module": "liveview/src/runs.ts", "harness": "liveview/test/harness.ts" }
   }

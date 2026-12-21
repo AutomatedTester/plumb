@@ -17,7 +17,7 @@
         "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
         "origin": { "$ref": "#/$defs/Origin" },
         "body": {
-          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, on the service stream a ServiceBody, and on the span stream a SpanBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody one whose event is lifecycle a LifecycleBody, http.sent an HttpSentBody and component.mounted a ComponentMountedBody.",
+          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, on the service stream a ServiceBody, and on the span stream a SpanBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody, one whose event is lifecycle a LifecycleBody, http.sent an HttpSentBody and component.mounted a ComponentMountedBody.",
           "oneOf": [{ "type": "object", "not": { "required": ["blob"] } }, { "$ref": "#/$defs/BlobRef" }]
         }
       },
@@ -89,7 +89,7 @@
       "additionalProperties": false
     },
     "Process": {
-      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, and service:<name> is a service in [services] (spec/services.md). The kinds are open: other platforms add their own.",
+      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, service:<name> is a service in [services] (spec/services.md), and test is a test runner's own process in a browserless session. The kinds are open: other platforms add their own.",
       "type": "string",
       "pattern": "^[a-z]+(:[a-z][a-z0-9_-]*)?$"
     },
@@ -118,6 +118,7 @@
         "dep_hash": { "$ref": "#/$defs/Hash" },
         "test": { "description": "The test this run checked, as RunItem.name gives it.", "type": "string" },
         "commit": { "description": "The git commit the run was built from: a full SHA-1 or SHA-256 object name.", "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "client": { "description": "What drove the run's app; absent means browser. A fork of the run starts with the same.", "$ref": "protocol.schema.json#/$defs/SessionClient" },
         "platform": { "description": "Where the run's app ran; absent means web. Divergence takes a baseline only from runs on the same platform.", "$ref": "protocol.schema.json#/$defs/Platform" }
       },
       "additionalProperties": false
@@ -277,7 +278,7 @@
       ]
     },
     "SpanBody": {
-      "description": "An OpenTelemetry span a service in the slice exported to the daemon over OTLP, imported as detail. Its Event's origin carries the span's trace_id, span_id and parent_span_id and the service's process, and the span hangs under the Plumb event with the same trace whose span is its parent, or else under the trace's first event. Spans run on real time and may be sampled, so they are shown and never compared: divergence skips the span stream, and nothing settles on it. Its Event's t is the t of the event it hangs under. name and kind are the span's; start_unix_nano and end_unix_nano its real-time bounds as decimal strings (OTLP's fixed64); status its status code with an optional message; attributes its attributes with scalar values. spec/services.md gives the details.",
+      "description": "An OpenTelemetry span a service in the slice exported to the run's OTLP receiver, imported as detail. Its Event's origin carries the span's trace_id, span_id and parent_span_id and the service's process; t is the run clock when the span arrived, so a span may sit after the events it describes. It belongs under the Plumb event in the same trace whose span is its parent (a root server span under the request that caused it) and, through its parent spans, the rest of its trace. Spans may be sampled and their bounds come from whatever clock the service's SDK reads, so they are shown and never compared: divergence skips the span stream, nothing settles on it, and history assertions cannot match it. name and kind are the span's (OTLP's unspecified kind becomes internal); start_unix_nano and end_unix_nano its bounds as decimal strings (OTLP's fixed64); status its status code with an optional message; attributes its attributes, with arrays, maps, bytes, integers beyond 2^53 and non-finite numbers given as their JSON or decimal text. spec/services.md gives the details.",
       "type": "object",
       "required": ["name", "kind", "start_unix_nano", "end_unix_nano"],
       "properties": {
@@ -299,7 +300,7 @@
       "additionalProperties": false
     },
     "HttpSentBody": {
-      "description": "Plumb's record, on the action stream, of a request it sent in at a slice's edge (protocol http.send): the service, method and path. Written before the request leaves, with the next action id as its Event cause, so the services' events are traced to it. The request and its response are on the network stream like any other.",
+      "description": "Plumb's record, on the action stream, of a request it sent in from outside a slice (protocol http.send): the service, method, path, the headers the caller gave, and body or text as given, so replay, session.fork and session.promote can send it again. Written before the request leaves, with the next action id as its Event cause, so the services' events are traced to it. The request and its response are on the network stream like any other.",
       "type": "object",
       "required": ["source", "event", "service", "method", "path"],
       "properties": {
@@ -307,8 +308,12 @@
         "event": { "const": "http.sent" },
         "service": { "$ref": "services.schema.json#/$defs/Name" },
         "method": { "type": "string", "pattern": "^[A-Z]+$" },
-        "path": { "type": "string", "pattern": "^/" }
+        "path": { "type": "string", "pattern": "^/" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": {},
+        "text": { "type": "string" }
       },
+      "not": { "required": ["body", "text"] },
       "additionalProperties": false
     },
     "ComponentMountedBody": {

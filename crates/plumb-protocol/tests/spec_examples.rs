@@ -97,6 +97,10 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ClockBody" => roundtrip_as::<ClockBody>(value),
         "SnapshotRestoredBody" => roundtrip_as::<SnapshotRestoredBody>(value),
         "SpanBody" => roundtrip_as::<plumb_protocol::timeline::SpanBody>(value),
+        "HttpSentBody" => roundtrip_as::<plumb_protocol::timeline::HttpSentBody>(value),
+        "ComponentMountedBody" => {
+            roundtrip_as::<plumb_protocol::timeline::ComponentMountedBody>(value)
+        }
         "Origin" => roundtrip_as::<Origin>(value),
         "ContractCheckParams" => roundtrip_as::<ContractCheckParams>(value),
         "HandleReadParams" => roundtrip_as::<HandleReadParams>(value),

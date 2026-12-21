@@ -91,6 +91,7 @@ impl Daemon {
             capabilities: None,
             platform: None,
             client: None,
+            probe: None,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();

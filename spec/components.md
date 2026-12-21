@@ -17,6 +17,7 @@ module = "liveview/src/badge.ts"
 export = "OutcomeBadge"
 harness = "liveview/test/harness.ts"
 css = ["liveview/src/style.css"]
+tests = ["liveview/test/badge.component.ts"]
 ```
 
 | Key | Meaning |
@@ -25,6 +26,7 @@ css = ["liveview/src/style.css"]
 | `export` | The export's name; `default` when absent. |
 | `harness` | A module that mounts components of this kind (below). |
 | `css` | Stylesheets the harness page loads before mounting. |
+| `tests` | The test files that mount this component, relative to `plumb.toml`. They run, and rerun, as this component's node. |
 
 ## The harness
 
@@ -36,31 +38,45 @@ export function mount(root: HTMLElement, component: unknown, props: Record<strin
 export function unmount(root: HTMLElement): void | Promise<void>; // optional
 ```
 
-`client/ts` exports this shape as `Harness`. The build graph gains a node
-for each component's harness page: a small page that loads the css,
-imports the harness and the component, and waits for Plumb to mount. Its
-hash covers the module, the harness, the css and everything they import,
-so an unchanged component skips its tests, as any unchanged node does.
+`client/ts` exports this shape as `Harness`.
+
+The build graph gains a node for each component, `component:<name>`,
+which builds its harness page and runs its `tests`. Plumb's
+build driver bundles the component's module and the harness into one
+browser ES module with the package's own dependencies: TypeScript and JSX
+are compiled as the package's `tsconfig.json` says, bare imports (`react`)
+resolve from the package's `node_modules`, and a CSS import becomes a
+stylesheet on the page, after the `css` files. The node's hash covers the
+module, the harness, the css, the tests and everything they import, so an
+unchanged component skips its tests, as any unchanged node does, and a
+change reruns only the tests of the components it reaches.
 
 ## Mounting
 
 `component.mount` (`ComponentMountParams`) mounts a component in a browser
-session. The first mount opens the component's harness page in the
-session's world, at a URL Plumb serves; the reply gives it. A later mount
-in the same session calls the harness's `unmount`, when it has one, and
-mounts again with the new props, which is how `plumb watch` remounts a
-changed component without opening a new page. `props` must survive JSON.
+session. The first mount opens the component's harness page at
+`/__plumb/components/<name>` on the origin the world serves the app from,
+so the component's relative fetches meet the app's fixtures and tapes; the
+reply gives the URL. A later mount in the same session unmounts what is
+there (the harness's `unmount`, or Plumb empties the root when it has
+none) and mounts again with the new props. When the harness page was
+rebuilt since the last mount, as after a save under `plumb watch`, Plumb
+reloads the page first, so the changed code runs. `props` must survive
+JSON; callback props cannot be passed yet.
 
 Plumb records each mount on the action stream before the harness runs it
 (`ComponentMountedBody`, with the next action id as its `cause`), then
 answers once the page has settled, as `act.perform` does. Replay,
 `session.fork` and `session.promote` treat it as an action; promotion
-writes it as `session.mount(name, props)`. The client calls it as
-`session.mount(...)`.
+writes it as `session.mount(name, props)`, which is also how the client
+calls it.
 
-A component that is not in the table fails with `not_found`, whose
-`choices` list the components that are. A browserless session fails with
-`invalid_params`.
+| When | The call fails with |
+| --- | --- |
+| The component is not in the table | `not_found`, whose `choices` list those that are |
+| The harness page fails to build | `tool_error` |
+| The harness's `mount` throws or rejects | `not_actionable`, the app's failure, with the error on the log stream |
+| The session is browserless | `invalid_params` |
 
 ## Changing it
 

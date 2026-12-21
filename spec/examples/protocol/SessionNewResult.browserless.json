@@ -1,1 +1,1 @@
-{"session":"s3","run":"r3","client":"none"}
+{"session":"s3","run":"r3","client":"none","probe":{"url":"ws://127.0.0.1:7420/probe","token":"t-3f9a"}}

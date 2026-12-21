@@ -85,7 +85,8 @@ impl Dispatch for Mock {
             Method::GraphGaps => json!({"base": "0".repeat(40), "bytes": 0, "handles": []}),
             Method::AppLifecycle => json!({"version": 0, "seq": 0}),
             Method::HttpSend => json!({
-                "status": 200, "headers": {}, "seq": 0, "bytes": 0, "handles": []
+                "outcome": "answered", "status": 200, "headers": {}, "seq": 0, "bytes": 0,
+                "handles": []
             }),
             Method::ComponentMount => json!({
                 "version": 0, "url": "http://plumb.test/components/mock", "seq": 0

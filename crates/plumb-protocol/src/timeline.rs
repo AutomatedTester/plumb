@@ -125,6 +125,9 @@ pub struct Run {
     /// The git commit the run was built from, in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// What drove the run's app; a browser when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::protocol::SessionClient>,
     /// Where the run's app ran; absent means web.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<crate::protocol::Platform>,
@@ -408,7 +411,7 @@ pub enum SpanStatusCode {
 
 /// Plumb's record, on the action stream, of a request it sent in at a
 /// slice's edge (`http.send`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSentBody {
     pub source: PlumbSource,
@@ -416,6 +419,12 @@ pub struct HttpSentBody {
     pub service: String,
     pub method: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// The `event` of an [`HttpSentBody`].

@@ -28,14 +28,15 @@
       "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\]+$"
     },
     "Component": {
-      "description": "One component. module is the file that exports it and export the export's name (default when absent). harness is a module whose mount(root, component, props) puts the component into the root element, and whose optional unmount(root) takes it out; it is how a framework's components are mounted, written once per project. css lists stylesheets the harness page loads before mounting. The build graph has a node for the harness page, whose hash covers the module, the harness, the css and everything they import, so an unchanged component skips its tests.",
+      "description": "One component. module is the file that exports it and export the export's name (default when absent). harness is a module whose mount(root, component, props) puts the component into the root element, and whose optional unmount(root) takes it out; it is how a framework's components are mounted, written once per project. css lists stylesheets the harness page loads before mounting. tests lists the test files that mount this component. The build graph has a node for the component, whose hash covers the module, the harness, the css, the tests and everything they import; its tests run, and rerun, as that node, so an unchanged component skips them.",
       "type": "object",
       "required": ["module", "harness"],
       "properties": {
         "module": { "$ref": "#/$defs/Path" },
         "export": { "type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$" },
         "harness": { "$ref": "#/$defs/Path" },
-        "css": { "type": "array", "items": { "$ref": "#/$defs/Path" } }
+        "css": { "type": "array", "items": { "$ref": "#/$defs/Path" } },
+        "tests": { "type": "array", "items": { "$ref": "#/$defs/Path" }, "uniqueItems": true }
       },
       "additionalProperties": false
     }

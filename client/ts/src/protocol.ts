@@ -419,6 +419,8 @@ export interface Run {
   test?: string;
   /** The full git commit the run was built from. */
   commit?: string;
+  /** What drove the run's app; absent means browser. */
+  client?: SessionClient;
   /** Where the run's app ran; absent means web. */
   platform?: Platform;
 }
@@ -485,7 +487,7 @@ export interface EventMatcher {
 }
 
 /** What drives a session's app: a browser, or none for a browserless session. */
-export type Client = "browser" | "none";
+export type SessionClient = "browser" | "none";
 
 /** http.send: one request in at the edge of the session's slice; at most one of body and text. */
 export type HttpSendParams = {
@@ -498,16 +500,13 @@ export type HttpSendParams = {
   max_bytes?: number;
 } & ({ body?: unknown; text?: never } | { text?: string; body?: never });
 
-export interface HttpSendResult {
-  status: number;
-  headers: Record<string, string>;
-  body?: unknown;
-  text?: string;
-  /** The request's record on the action stream. */
-  seq: number;
-  bytes: number;
-  handles: string[];
-}
+/** How an http.send request ended, once the slice settled. pending: the
+ * service waits on the virtual clock; failed: the connection was refused or reset. */
+export type HttpSendResult = { seq: number; bytes: number; handles: string[] } & (
+  | { outcome: "answered"; status: number; headers: Record<string, string>; body?: unknown; text?: string }
+  | { outcome: "pending" }
+  | { outcome: "failed"; failure: "refused" | "reset" }
+);
 
 export interface ComponentMountParams {
   session: string;
@@ -539,6 +538,9 @@ export interface HttpSentBody {
   service: string;
   method: string;
   path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  text?: string;
 }
 
 /** Plumb's record of a component it mounted. */
@@ -767,8 +769,17 @@ export interface AssertResult {
 export interface Methods {
   "session.new": {
     /** capabilities: those to grant; all of them when absent. */
-    params: { capabilities?: Capability[]; test?: string; client?: Client };
-    result: { session: string; run?: string; platform?: Platform; client?: Client; capabilities?: Capability[]; snapshot?: SessionSnapshot };
+    params: { capabilities?: Capability[]; test?: string; client?: SessionClient };
+    result: {
+      session: string;
+      run?: string;
+      platform?: Platform;
+      client?: SessionClient;
+      /** For a browserless session: where a test runner's process loads the service probe. */
+      probe?: { url: string; token: string };
+      capabilities?: Capability[];
+      snapshot?: SessionSnapshot;
+    };
   };
   "session.end": { params: { session: string }; result: Record<string, never> };
   "app.open": { params: { session: string; url: string }; result: { version: number } };

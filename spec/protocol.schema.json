@@ -466,7 +466,7 @@
             "type": { "const": "record" },
             "origin": {
               "allOf": [{ "$ref": "timeline.schema.json#/$defs/Origin" }],
-              "properties": { "process": { "pattern": "^service:[a-z][a-z0-9_-]*$" } }
+              "properties": { "process": { "pattern": "^(service:[a-z][a-z0-9_-]*|test)$" } }
             },
             "body": { "$ref": "timeline.schema.json#/$defs/ServiceBody" }
           },
@@ -542,12 +542,12 @@
           "uniqueItems": true
         },
         "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" },
-        "client": { "$ref": "#/$defs/Client" }
+        "client": { "$ref": "#/$defs/SessionClient" }
       },
       "additionalProperties": false
     },
-    "Client": {
-      "description": "What drives the app. browser (the default): a browser, as every session before had. none: a browserless session, for API tests and unit tests that run in a world: no browser starts, the test's slice runs, and http.send sends requests in at its edge. A browserless session has no tree: app.open, act.perform, tree.get, assert.state, app.lifecycle and component.mount fail with invalid_params. See spec/services.md.",
+    "SessionClient": {
+      "description": "What drives the app. browser (the default): a browser, as every session before had. none: a browserless session, for API tests and unit tests that run in a world: no browser starts, the slice of the session's test runs, and http.send sends requests in from outside it. It needs test, whose world names the slice; without one it fails with invalid_params. A browserless session has no tree: app.open, act.perform, tree.get, assert.state, app.lifecycle and component.mount fail with invalid_params, and snapshot.save and snapshot.restore cover databases only. See spec/services.md.",
       "enum": ["browser", "none"]
     },
     "Capability": {
@@ -561,7 +561,14 @@
         "session": { "type": "string" },
         "run": { "type": "string" },
         "platform": { "$ref": "#/$defs/Platform" },
-        "client": { "description": "What drives the app; absent means browser.", "$ref": "#/$defs/Client" },
+        "client": { "description": "What drives the app; absent means browser.", "$ref": "#/$defs/SessionClient" },
+        "probe": {
+          "description": "For a browserless session: where a test runner's own process loads the service probe, so a unit test runs in the session's world. The runner sets PLUMB_PROBE_URL to url, PLUMB_PROBE_TOKEN to token and PLUMB_SERVICE to test, and loads the probe as a service does (NODE_OPTIONS or PYTHONPATH). Its events carry the process test. See spec/services.md.",
+          "type": "object",
+          "required": ["url", "token"],
+          "properties": { "url": { "type": "string", "minLength": 1 }, "token": { "type": "string", "minLength": 1 } },
+          "additionalProperties": false
+        },
         "capabilities": { "description": "The capabilities granted. A daemon that does not enforce capabilities yet leaves this out, and the session can do everything.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
         "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
       },
@@ -610,7 +617,7 @@
       "additionalProperties": false
     },
     "HttpSendParams": {
-      "description": "Sends one HTTP request in at the edge of the session's slice, to service, through the world: it is held, taped, faulted and traced like any request between services, with the next action id as its cause. body is sent as JSON (content-type application/json unless headers say otherwise) and text as it is; at most one of them. The call answers once the whole slice has settled after the response, as act.perform does after an input, so jobs the request queued have run or are waiting on the clock. max_bytes bounds the reply. Works in a browser session too.",
+      "description": "Sends one HTTP request from outside the session's slice to service, any service in the slice, as a client of the slice would. The request goes through the world, which traces it and records it, but always reaches the service: it is never answered from a tape or fixture, and declared faults do not apply to it. Plumb records it on the action stream first (timeline HttpSentBody), with the next action id as its cause, and sets traceparent, host and content-length itself, so headers that name them (or tracestate) fail with invalid_params. body is sent as JSON, with content-type application/json unless headers give another JSON type (application/json or any +json); a body with a non-JSON content type fails with invalid_params. text is sent as it is. At most one of body and text. A service not in the slice fails with not_found, whose choices list those that are. max_bytes bounds the reply. Works in a browser session too.",
       "type": "object",
       "required": ["session", "service", "method", "path"],
       "properties": {
@@ -627,23 +634,37 @@
       "additionalProperties": false
     },
     "HttpSendResult": {
-      "description": "The response: status, headers, and its body as JSON (body) when the content type is JSON, otherwise as text (text); absent when empty. seq is the request's record on the action stream (timeline HttpSentBody). A body cut to fit max_bytes is left out and named in handles.",
+      "description": "How the request ended, once the slice has settled. answered: the service responded; status and headers are its response's, and the body is in body when its content type is JSON (application/json or any +json) and parses, in text when it is other UTF-8 text, and left out with a handle when it is binary. A body cut to fit max_bytes keeps its first part in text (JSON is then given as text) and lists a handle for the rest. A header that came more than once is joined with \", \", except set-cookie, joined with a newline. pending: the slice settled with no response yet, because the service waits on the virtual clock; the response is recorded on the network stream when it comes, after clock.advance. failed: the connection was refused or reset (failure says which); that is the service's failure, not Plumb's. seq is the request's record on the action stream (timeline HttpSentBody).",
       "type": "object",
-      "required": ["status", "headers", "seq", "bytes", "handles"],
+      "required": ["outcome", "seq", "bytes", "handles"],
       "properties": {
+        "outcome": { "enum": ["answered", "pending", "failed"] },
         "status": { "type": "integer", "minimum": 100, "maximum": 599 },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "body": {},
         "text": { "type": "string" },
+        "failure": { "enum": ["refused", "reset"] },
         "seq": { "type": "integer", "minimum": 0 },
         "bytes": { "type": "integer", "minimum": 0 },
         "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
-      "not": { "required": ["body", "text"] },
+      "allOf": [
+        { "not": { "required": ["body", "text"] } },
+        {
+          "if": { "properties": { "outcome": { "const": "answered" } } },
+          "then": { "required": ["status", "headers"], "not": { "required": ["failure"] } },
+          "else": { "not": { "anyOf": [{ "required": ["status"] }, { "required": ["headers"] }, { "required": ["body"] }, { "required": ["text"] }] } }
+        },
+        {
+          "if": { "properties": { "outcome": { "const": "failed" } } },
+          "then": { "required": ["failure"] },
+          "else": { "not": { "required": ["failure"] } }
+        }
+      ],
       "additionalProperties": false
     },
     "ComponentMountParams": {
-      "description": "Mounts one component from the [components] table (components.schema.json) alone, with props, in its harness page, and answers once the page has settled. The first mount in a session opens the harness page; a later one unmounts what is there and mounts again, which is how plumb watch remounts a changed component. props must survive JSON. Needs a browser session. See spec/components.md.",
+      "description": "Mounts one component from the [components] table (components.schema.json) alone, with props, in its harness page, and answers once the page has settled. The first mount in a session opens the harness page, at /__plumb/components/<name> on the origin the world serves the app from, so the component's relative fetches meet the app's fixtures and tapes. A later mount of the same build unmounts what is there (the harness's unmount, or Plumb empties the root when it has none) and mounts again; a mount after the component's harness page was rebuilt reloads the page first. props must survive JSON. A component not in the table fails with not_found, whose choices list those that are; a harness page that fails to build fails with tool_error; a harness whose mount throws or rejects fails the call as the app's failure (not_actionable), with the error on the log stream. Needs a browser session. See spec/components.md.",
       "type": "object",
       "required": ["session", "component"],
       "properties": {
@@ -782,7 +803,7 @@
       "additionalProperties": false
     },
     "EventMatcher": {
-      "description": "Which events a history assertion counts: those on stream that match every field given. locator matches an action's element. method and url match a network request, method and path a service request; url and path take * as a wildcard. process matches the event's origin (timeline Process), such as service:pricing. kind and phase match a service event's ServiceBody, job a job's kind and database a query's database.",
+      "description": "Which events a history assertion counts: those on stream that match every field given. locator matches an action's element; method and url a network request, matched exactly; method and path a service request, where * in path matches any run of characters. process matches the event's origin (timeline Process), such as service:pricing. kind and phase match a service event's ServiceBody, job a job's kind and database a query's database. The span stream cannot be matched (spans are sampled detail): it fails with invalid_params. A daemon that cannot yet match a field it was given fails with not_implemented rather than ignore it.",
       "type": "object",
       "required": ["stream"],
       "properties": {

@@ -94,7 +94,7 @@ which `env` cannot set (the schema rejects them there):
 | `PLUMB_SERVICE_<NAME>_URL` | For each other service, the URL that reaches it through the world. `<NAME>` is the service's name upper-cased, with `-` read as `_`. |
 | `PLUMB_PROBE_URL`, `PLUMB_PROBE_TOKEN`, `PLUMB_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
 | `NODE_OPTIONS`, `PYTHONPATH` | For a service with a probe: the existing value with the probe added, so it loads before the application. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` | The daemon's OTLP receiver and `http/protobuf`, so a service that already uses OpenTelemetry sends its spans to Plumb (see "Spans from OpenTelemetry"). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_` variables below | The run's OTLP receiver and the settings that keep spans flowing to it (see "Spans from OpenTelemetry"). |
 
 A service reaches another through `PLUMB_SERVICE_<NAME>_URL` and nothing
 else, so every call between services passes through the world, whatever
@@ -149,50 +149,91 @@ call to the pricing service and then the query behind it. See
 
 ### Spans from OpenTelemetry
 
-A service that already uses OpenTelemetry exports its spans to the daemon,
-which receives OTLP over HTTP at the endpoint it sets. Each span becomes a
-`span` event (`SpanBody`) whose origin is the service's process and the
-span's own ids. It hangs under the Plumb event in the same trace whose
-span is its parent, such as the request that caused it, or else under the
-trace's first event, and takes that event's `t`. A span whose trace Plumb
-did not start is kept under the run's first event.
+A service that already uses OpenTelemetry joins with no code change: it is
+the first rung for a service, before its probe. Plumb points its SDK at an
+OTLP receiver for the run (`OTEL_EXPORTER_OTLP_ENDPOINT` is
+`http://127.0.0.1:<port>/otlp/<run>`, so the run is in the path, and
+`OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf`; the receiver takes
+`http/json` too). It also sets `OTEL_TRACES_EXPORTER=otlp`,
+`OTEL_TRACES_SAMPLER=parentbased_always_on`, so the sampled flag in the
+`traceparent` Plumb sends is honoured, `OTEL_BSP_SCHEDULE_DELAY=0`,
+and `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` set to `none`. `env`
+cannot set any of these, nor `OTEL_SDK_DISABLED` or the traces-only
+endpoint and protocol, which would override them.
 
-Spans are detail, not evidence. They run on real time and may be sampled,
-so divergence skips them ([diverge.md](diverge.md)) and nothing settles on
-them: the probe still owns control and determinism. For a service without
-a probe, its spans are the only view inside it. Attribute values are
-scalars; OTLP arrays and maps are kept as their JSON text.
+Each span becomes a `span` event (`SpanBody`) whose origin is the
+service's process and the span's own ids. Its `t` is the run clock when it
+arrived, so it may sit after the events it describes; its place is given
+by its trace instead. A root server span belongs under the request that
+caused it, the Plumb event whose span is its parent, and every other span
+under its parent span. A span whose trace Plumb did not start belongs to
+the run but to no event.
+
+Spans are detail, not evidence. They may be sampled, and their bounds come
+from whatever clock the service's SDK reads (the virtual clock, under the
+probe). So divergence skips them ([diverge.md](diverge.md)), history
+assertions cannot match them, and nothing settles on them. The exporter's
+traffic goes straight to the receiver, outside the world, and the probe
+counts the SDK's export timer as periodic work, so settling never waits for
+it. Spans that arrive after `session.end` are dropped. A run that saw a
+service only through its spans, with no probe, is declared
+nondeterministic, so its report shows the case for adding the probe.
 
 ## Browserless sessions and API tests
 
-`session.new` with `client: "none"` (`Client`) starts a browserless
-session: no browser starts, the test's slice runs in its world as it would
-behind a browser, and the session's run records the same streams except
-`tree` and `frame`. A browserless session has no tree, so `app.open`,
+`session.new` with `client: "none"` (`SessionClient`) and a `test` starts a
+browserless session: no browser starts, the slice its test's world names
+runs as it would behind a browser, and the session's run records the same
+streams except `tree` and `frame` (`Run.client` says so, and a fork starts
+browserless too). Without a `test` it fails with `invalid_params`, since
+nothing names the slice. A browserless session has no tree, so `app.open`,
 `act.perform`, `tree.get`, `assert.state`, `app.lifecycle` and
-`component.mount` fail with `invalid_params`.
+`component.mount` fail with `invalid_params`; `snapshot.save` and
+`snapshot.restore` cover its databases only.
 
-`http.send` (`HttpSendParams`) sends one request in at the edge of the
-slice, to a named service, through the world: it is held, taped, faulted
-and traced like any call between services. Plumb records it on the action
-stream first (`HttpSentBody`, with the next action id as its `cause`), so
-its trace id follows the rule above and every service event it leads to
-carries that trace. The call answers once the whole slice has settled
-after the response, so jobs the request queued have run or are waiting
-on the virtual clock. Its reply is bounded like any other
-([agents.md](agents.md)).
+`http.send` (`HttpSendParams`) sends one request to any service in the
+slice from outside it, as a client of the slice would. It goes through the
+world, which traces and records it, but it always reaches the service: it
+is never answered from a tape or a fixture, and declared faults do not
+apply to it, so the test checks the service and not a recording. Plumb
+records it on the action stream first (`HttpSentBody`, with the request as
+given and the next action id as its `cause`), so its trace id follows the
+rule above, every service event it leads to carries that trace, and
+replay, `session.fork` and `session.promote` can send it again; promotion
+writes `session.send(service, request)`. Plumb sets `traceparent`, `host`
+and `content-length` itself and rejects them in `headers`.
+
+The call answers once the whole slice has settled (`HttpSendResult`):
+
+- `answered`: the response, with its body as JSON when the content type is
+  JSON (`application/json` or any `+json`) and parses, otherwise as text,
+  or left out behind a handle when it is binary or too large;
+- `pending`: the slice settled before the service answered, because it
+  waits on the virtual clock. The response is recorded on the network
+  stream when it comes, after `clock.advance`;
+- `failed`: the connection was refused or reset, which is the service's
+  failure.
 
 `assert.history` then checks what each service did. An `EventMatcher` on
 the `service` stream names the process (`service:pricing`), the kind
-(`request`, `query`, `job`), the phase, and the path, job or database:
+(`request`, `query`, `job`), the phase, and the path (where `*` matches
+any run of characters), job or database:
 
 ```json
 { "predicate": "once", "subject": { "stream": "service", "process": "service:pricing", "kind": "request", "phase": "received", "path": "/quote*" } }
 ```
 
-A unit test that touches time, randomness or the network runs the same
-way: its runner's process loads the service probe, and a browserless
-session gives it a world, a virtual clock, tapes and a timeline.
+### Unit tests in a world
+
+A unit test keeps its own runner (Node's test runner, pytest). It starts a
+browserless session, and the reply's `probe` gives the URL and token for
+the runner's own processes: the runner sets `PLUMB_PROBE_URL`,
+`PLUMB_PROBE_TOKEN` and `PLUMB_SERVICE=test` and loads the probe as a
+service does, through `NODE_OPTIONS` or `PYTHONPATH`, in the processes it
+runs the tests in. The probe then puts them on the session's virtual
+clock and seeded random numbers, their network calls go through the world
+and its tapes, and their events carry the process `test`. Settling covers
+them like any service, which is why `test` cannot name a service.
 
 ## Contracts between services
 
