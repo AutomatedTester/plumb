@@ -58,7 +58,23 @@ done = declare("order-email-retry")
 done()
 ```
 
-Not yet: ASGI servers, job records (`job` in `ServiceBody`), and asyncpg's
+It reports the jobs it queues and runs with `job(queue, kind, id)`: a job
+is work from when it is queued until it starts, and while it runs, and is
+recorded queued, started, and finished or failed (with the exception's
+message), in the trace it was queued in, which it also runs in:
+
+```python
+from plumb_probe import job
+
+job("jobs", "order-email", str(id)).queued()   # once it is committed
+async with job("jobs", "order-email", str(id)).run():   # or with
+    await send_email(payload)
+```
+
+Without Plumb, `job` only runs the job. A job queued in one process and
+run in another is work in the first until the probe stops.
+
+Not yet: ASGI servers, and asyncpg's
 `executemany`, prepared statements, cursors and `copy_*`.
 
 It is a standard Python package (`pyproject.toml`), built and tested the
