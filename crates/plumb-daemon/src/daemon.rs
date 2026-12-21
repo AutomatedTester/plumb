@@ -552,4 +552,21 @@ mod tests {
         let e = decode::<SessionRef>(json!({})).unwrap_err();
         assert_eq!(e.data.kind, ErrorKind::ToolError);
     }
+
+    #[tokio::test]
+    async fn shutting_the_daemon_down_shuts_its_engine_down() {
+        #[derive(Default)]
+        struct Closes(Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl Engine for Closes {
+            async fn shutdown(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let engine = Closes::default();
+        let closed = engine.0.clone();
+        let daemon = Daemon::new(engine);
+        daemon.shutdown().await;
+        assert!(closed.load(Ordering::SeqCst));
+    }
 }
