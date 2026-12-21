@@ -15,9 +15,9 @@
       "additionalProperties": false
     },
     "Name": {
-      "description": "The name of a service, slice or database. It appears in environment variable names upper-cased, with - read as _, so two names that differ only there are a tool error. browser and plumb name Plumb's own processes and cannot name a service.",
+      "description": "The name of a service, slice or database. It appears in environment variable names upper-cased, with - read as _, so two names that differ only there are a tool error. browser, plumb and test name processes of Plumb's own and cannot name a service.",
       "type": "string",
-      "pattern": "^(?!(browser|plumb)$)[a-z][a-z0-9_-]*$"
+      "pattern": "^(?!(browser|plumb|test)$)[a-z][a-z0-9_-]*$"
     },
     "Services": {
       "description": "The [services] table: each service by name.",
@@ -45,9 +45,9 @@
           "pattern": "^/"
         },
         "env": {
-          "description": "Extra environment variables. Plumb's own (PORT, DATABASE_URL, NODE_OPTIONS, PYTHONPATH and every PLUMB_ name; spec/services.md) cannot be set here.",
+          "description": "Extra environment variables. Plumb's own (PORT, DATABASE_URL, NODE_OPTIONS, PYTHONPATH, every PLUMB_ name, and the OpenTelemetry variables Plumb sets or that would turn its import off; spec/services.md) cannot be set here.",
           "type": "object",
-          "propertyNames": { "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH"] }, { "pattern": "^PLUMB_" }] } },
+          "propertyNames": { "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "OTEL_TRACES_EXPORTER", "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "OTEL_SDK_DISABLED", "OTEL_BSP_SCHEDULE_DELAY", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER"] }, { "pattern": "^PLUMB_" }] } },
           "additionalProperties": { "type": "string" }
         },
         "database": { "description": "The database the service uses: a key of [databases]. Plumb passes its URL as DATABASE_URL.", "$ref": "#/$defs/Name" },

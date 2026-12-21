@@ -11,9 +11,10 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
-        Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
-        ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
-        HandleReadParams, HandleReadResult, Node, RunItem, SessionPromoteParams, SessionSnapshot,
+        Capability, ClockAdvanceParams, ClockAdvanceResult, ClockState, ComponentMountParams,
+        ComponentMountResult, ContractCheckParams, ContractCheckResult, DivergeParams,
+        DivergeResult, Error, GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult,
+        HttpSendParams, HttpSendResult, Node, RunItem, SessionPromoteParams, SessionSnapshot,
         SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
         TimelineQueryParams,
     },
@@ -173,6 +174,20 @@ pub trait Engine: Send + Sync + 'static {
         _: AppLifecycleParams,
     ) -> EngineResult<AppLifecycleResult> {
         ni("app.lifecycle")
+    }
+
+    /// Sends one request in at the edge of the session's slice.
+    async fn http_send(&self, _: &Session, _: HttpSendParams) -> EngineResult<HttpSendResult> {
+        ni("http.send")
+    }
+
+    /// Mounts one component alone in its harness page.
+    async fn component_mount(
+        &self,
+        _: &Session,
+        _: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        ni("component.mount")
     }
 
     /// Checks a service's contracts with the services around it.

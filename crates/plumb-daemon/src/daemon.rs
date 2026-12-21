@@ -147,6 +147,8 @@ impl Daemon {
             snapshot,
             capabilities: Some(session.capabilities),
             platform: None,
+            client: None,
+            probe: None,
         })
     }
 
@@ -579,6 +581,10 @@ impl Daemon {
                 })
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
+            Method::HttpSend => to_value(engine.http_send(session, decode(params)?).await?),
+            Method::ComponentMount => {
+                to_value(engine.component_mount(session, decode(params)?).await?)
+            }
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -608,7 +614,9 @@ impl Daemon {
             | Method::SnapshotSave
             | Method::SnapshotRestore
             | Method::SessionPromote
-            | Method::AppLifecycle => self.in_session(method, params).await,
+            | Method::AppLifecycle
+            | Method::HttpSend
+            | Method::ComponentMount => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;
