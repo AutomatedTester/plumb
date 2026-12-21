@@ -332,3 +332,256 @@ async fn a_fork_of_a_fork_replays_the_whole_chain() {
     let log = engine.events.lock().unwrap()[second["run"].as_str().unwrap()].clone();
     assert_eq!(log.last().unwrap(), "tap More");
 }
+
+#[tokio::test]
+async fn a_fork_starts_at_the_nearest_snapshot_at_or_before_its_point() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    let tap = |name: &str| json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": name}});
+    // tap Gone (0), restore (1), open (2), tap Cart (3)
+    call(&daemon, Method::ActPerform, tap("Gone"))
+        .await
+        .unwrap();
+    call(
+        &daemon,
+        Method::SnapshotRestore,
+        json!({"session": s, "id": snapshot_id()}),
+    )
+    .await
+    .unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    call(&daemon, Method::ActPerform, tap("Cart"))
+        .await
+        .unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let forked = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 3}),
+    )
+    .await
+    .expect("what came before the snapshot is not replayed, so Gone does not matter");
+    assert_eq!(forked["replayed"], 3);
+    assert_eq!(forked["snapshot"], snapshot_id());
+}
+
+#[tokio::test]
+async fn a_fork_point_inside_a_step_leaves_that_step_out() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let run = finished_run(&daemon).await;
+    // tap Cart ends at seq 2; a point at 1 is inside nothing after open.
+    let r = call(&daemon, Method::SessionFork, json!({"run": run, "seq": 1}))
+        .await
+        .unwrap();
+    assert_eq!(r["replayed"], 2);
+}
+
+/// Records no events for app.open, as an engine might for a page that
+/// was already open.
+#[derive(Default, Clone)]
+struct Quiet(App);
+
+#[async_trait]
+impl Engine for Quiet {
+    async fn session_started(&self, s: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        self.0.session_started(s).await
+    }
+    async fn app_open(&self, _: &Session, _: AppOpenParams) -> EngineResult<AppOpenResult> {
+        Ok(AppOpenResult { version: 1 })
+    }
+    async fn act(&self, s: &Session, p: ActPerformParams) -> EngineResult<ActPerformResult> {
+        self.0.act(s, p).await
+    }
+    async fn events(&self, q: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
+        if !self.0.events.lock().unwrap().contains_key(&q.run) {
+            return Ok(vec![]);
+        }
+        self.0.events(q).await
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_recorded_nothing_still_replays() {
+    let daemon = Daemon::new(Quiet::default());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &daemon,
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Cart"}}),
+    )
+    .await
+    .unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let forked = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forked["replayed"], 2);
+}
+
+/// Cannot read its timeline.
+#[derive(Default, Clone)]
+struct Blind;
+
+#[async_trait]
+impl Engine for Blind {
+    async fn app_open(&self, _: &Session, _: AppOpenParams) -> EngineResult<AppOpenResult> {
+        Ok(AppOpenResult { version: 1 })
+    }
+}
+
+#[tokio::test]
+async fn a_run_whose_steps_cannot_be_placed_is_a_tool_error_to_fork() {
+    let daemon = Daemon::new(Blind);
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let e = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError);
+}
+
+/// Fails to end sessions.
+#[derive(Default, Clone)]
+struct EndFails(App);
+
+#[async_trait]
+impl Engine for EndFails {
+    async fn session_ended(&self, _: &Session) -> EngineResult<()> {
+        Err(Error::new(ErrorKind::ToolError, "browser would not close"))
+    }
+    async fn app_open(&self, s: &Session, p: AppOpenParams) -> EngineResult<AppOpenResult> {
+        self.0.app_open(s, p).await
+    }
+    async fn events(&self, q: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
+        self.0.events(q).await
+    }
+}
+
+#[tokio::test]
+async fn a_run_whose_session_failed_to_close_can_still_be_forked() {
+    let daemon = Daemon::new(EndFails::default());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap_err();
+    let forked = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forked["replayed"], 1);
+}
+
+/// Fails every action in a forked session, as an app whose button is now
+/// disabled would.
+#[derive(Default, Clone)]
+struct Disabled(App);
+
+#[async_trait]
+impl Engine for Disabled {
+    async fn session_started(&self, s: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        self.0.session_started(s).await
+    }
+    async fn session_ended(&self, s: &Session) -> EngineResult<()> {
+        self.0.session_ended(s).await
+    }
+    async fn app_open(&self, s: &Session, p: AppOpenParams) -> EngineResult<AppOpenResult> {
+        self.0.app_open(s, p).await
+    }
+    async fn act(&self, s: &Session, p: ActPerformParams) -> EngineResult<ActPerformResult> {
+        let mut r = self.0.act(s, p).await?;
+        if s.fork.is_some() {
+            r.outcome = Outcome::Fail;
+        }
+        Ok(r)
+    }
+    async fn events(&self, q: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
+        self.0.events(q).await
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_action_that_fails_ends_the_fork_and_points_to_divergence() {
+    let engine = Disabled::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    call(
+        &daemon,
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Pay"}}),
+    )
+    .await
+    .unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let e = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 1}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::NotActionable, "{e:?}");
+    assert!(e.message.contains("Pay"), "{}", e.message);
+    assert_eq!(e.data.next[0].method, Method::TimelineDiverge);
+    let started = engine.0.started.lock().unwrap().last().unwrap().id.clone();
+    assert!(engine.0.ended.lock().unwrap().contains(&started));
+}
