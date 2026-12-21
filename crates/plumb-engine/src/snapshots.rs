@@ -6,7 +6,8 @@
 //! A snapshot saved while recording tapes is kept apart, under
 //! `snapshots/recording/`: its setup ran against the live network, and a
 //! replayed one against the tapes, often at another origin, so neither is
-//! the state the other mode's tests expect.
+//! the state the other mode's tests expect. A recording engine forgets the
+//! recordings before it ([`forget_recordings`]).
 //!
 //! Pruning removes blobs no run names, once they are old; [`keep`] makes
 //! every saved snapshot's blob new again first, so a snapshot stays until
@@ -114,6 +115,12 @@ pub(crate) fn get(store: &Store, mode: Mode, id: &str) -> EngineResult<(Snapshot
     }
     let state = store.blobs().get(&blob)?;
     Ok((info, state))
+}
+
+/// Forgets the snapshots saved while recording tapes. Best effort: one
+/// that cannot be removed is still found.
+pub(crate) fn forget_recordings(store: &Store) {
+    let _ = std::fs::remove_dir_all(dir(store, Mode::Record));
 }
 
 /// Marks every saved snapshot's blob as written now, so pruning, which
