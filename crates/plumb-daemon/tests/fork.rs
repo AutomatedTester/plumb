@@ -585,3 +585,43 @@ async fn a_replayed_action_that_fails_ends_the_fork_and_points_to_divergence() {
     let started = engine.0.started.lock().unwrap().last().unwrap().id.clone();
     assert!(engine.0.ended.lock().unwrap().contains(&started));
 }
+
+#[tokio::test]
+async fn a_fork_starts_in_its_run_s_test_so_it_gets_that_test_s_world_and_tape() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({"test": "@x/app::pays"}))
+        .await
+        .unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": s, "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let run = r["run"].as_str().unwrap();
+    let fork = call(&daemon, Method::SessionFork, json!({"run": run, "seq": 0}))
+        .await
+        .unwrap();
+    let test = |n: usize| engine.started.lock().unwrap()[n].test.clone();
+    assert_eq!(test(1).as_deref(), Some("@x/app::pays"));
+    // And so does a fork of the fork.
+    let f = fork["session"].as_str().unwrap();
+    call(&daemon, Method::SessionEnd, json!({"session": f}))
+        .await
+        .unwrap();
+    let forked_run = fork["run"].as_str().unwrap();
+    call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": forked_run, "seq": 0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(test(2).as_deref(), Some("@x/app::pays"));
+}
