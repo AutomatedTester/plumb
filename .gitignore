@@ -2,3 +2,5 @@
 node_modules/
 dist/
 .plumb/
+.venv/
+__pycache__/

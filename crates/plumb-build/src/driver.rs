@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::cargo::Cargo;
 use crate::graph::Graph;
 use crate::npm::Npm;
+use crate::python::Python;
 use crate::{files, world, BuildAdapter, Target};
 
 /// What one build or test call did.
@@ -71,7 +72,8 @@ impl Driver {
     }
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
-    /// for a `Cargo.toml`, npm for a `package.json` with workspaces.
+    /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
+    /// for any `pyproject.toml` project under the root.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
         let root = driver.root.clone();
@@ -84,6 +86,10 @@ impl Driver {
             .is_some_and(|v| v.get("workspaces").is_some());
         if has_workspaces {
             driver = driver.with_adapter(Npm::new(&root));
+        }
+        let python = Python::new(&root);
+        if python.has_projects() {
+            driver = driver.with_adapter(python);
         }
         driver
     }

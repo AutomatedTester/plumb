@@ -1,80 +1,745 @@
 //! The Python adapter: every `pyproject.toml` project in the repo, built and
 //! tested the way a Python project is, with no npm in between.
+//!
+//! - A project is a directory whose `pyproject.toml` has a `[project]`
+//!   table. Edges come from its declared requirements (dependencies,
+//!   optional dependencies and dependency groups) that name another project
+//!   in the repo.
+//! - Building a project creates its virtual environment at `.venv` if there
+//!   is none, and installs into it with pip: the project itself, editable,
+//!   with its test extras when it declares a `[build-system]`, else only its
+//!   requirements (a project with no build system is an application, not a
+//!   package, as uv treats it). Local projects it requires are installed
+//!   editable too. The install is skipped while what it installs is
+//!   unchanged.
+//! - Tests run in that environment with pytest, which also runs
+//!   `unittest`-style tests; it is installed there when the project does
+//!   not require it itself. Each test case is one item.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use plumb_protocol::{
     protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::{BuildAdapter, Target, TargetKind};
+use crate::{files, junit, BuildAdapter, Target, TargetKind};
 
-const NI: ToolError = ToolError::NotImplemented("python adapter");
+const PREFIX: &str = "py:";
+
+/// Where a project's virtual environment lives, as uv and most editors
+/// expect it.
+pub const VENV: &str = ".venv";
+
+/// Extras and dependency groups installed for a project's tests.
+pub const TEST_EXTRAS: &[&str] = &["test", "tests", "testing", "dev"];
+
+/// Directories skipped at the top of a project: build output and
+/// dependencies.
+pub const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build"];
+
+/// Directories skipped at any depth: caches Python writes. Hidden
+/// directories (`.venv`, `.tox`, `.pytest_cache`), `*.egg-info` and any
+/// directory holding a `pyvenv.cfg` (an environment by another name) are
+/// skipped too.
+pub const SKIP_ALWAYS: &[&str] = &["__pycache__"];
 
 #[derive(Debug, Clone)]
 pub struct Python {
     root: PathBuf,
+    python: OsString,
 }
 
 impl Python {
+    /// The adapter for the projects under `root`, using `PLUMB_PYTHON`, or
+    /// else `python3` (`python` on Windows), to create environments.
     pub fn new(root: impl Into<PathBuf>) -> Python {
-        Python { root: root.into() }
+        let python = std::env::var_os("PLUMB_PYTHON")
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        Python {
+            root: root.into(),
+            python,
+        }
     }
 
+    /// Whether any project lives under the root.
     pub fn has_projects(&self) -> bool {
-        false
+        self.projects().is_ok_and(|p| !p.is_empty())
     }
 
-    pub fn project_dir(&self, _name: &str) -> ToolResult<Option<PathBuf>> {
-        Err(NI)
-    }
-
-    fn projects(&self) -> ToolResult<Vec<Project>> {
-        let _ = &self.root;
-        Err(NI)
+    /// The directory of the project called `name`, or `None` when no
+    /// project has that name. Names compare normalized, as pip compares them.
+    pub fn project_dir(&self, name: &str) -> ToolResult<Option<PathBuf>> {
+        let name = normalize(name);
+        Ok(self
+            .projects()?
+            .into_iter()
+            .find(|p| p.name == name)
+            .map(|p| p.dir))
     }
 }
-
-struct Project;
 
 impl BuildAdapter for Python {
     fn name(&self) -> &str {
         "python"
     }
+
     fn targets(&self) -> ToolResult<Vec<Target>> {
-        Err(NI)
+        let projects = self.projects()?;
+        let version = self.version()?;
+        let names: BTreeSet<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        projects
+            .iter()
+            .map(|p| {
+                let deps: BTreeSet<String> = p
+                    .requirements()
+                    .filter_map(requirement_name)
+                    .filter(|d| names.contains(d.as_str()) && *d != p.name)
+                    .map(|d| format!("{PREFIX}{d}"))
+                    .collect();
+                Ok(Target {
+                    id: format!("{PREFIX}{}", p.name),
+                    kind: if p.manifest.scripts().is_empty() {
+                        TargetKind::Library
+                    } else {
+                        TargetKind::Binary
+                    },
+                    inputs: inputs(&p.dir)?,
+                    deps: deps.into_iter().collect(),
+                    stamps: vec![version.clone()],
+                })
+            })
+            .collect()
     }
-    fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
-        Err(NI)
+
+    fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let projects = self.projects()?;
+        targets
+            .iter()
+            .map(|t| {
+                let p = find(&projects, t)?;
+                Ok(match self.install(&projects, p) {
+                    Ok(()) => item(t, ItemOutcome::Pass, None),
+                    Err(why) => item(t, ItemOutcome::Fail, Some(why)),
+                })
+            })
+            .collect()
     }
-    fn test(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
-        Err(NI)
+
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        self.test_at(targets, None)
     }
+
+    /// Each node's tests, with `PLUMB_DEP_HASH` set to its hash.
+    fn test_hashed_nodes(
+        &self,
+        nodes: &[&[String]],
+        hashes: &[&str],
+    ) -> Vec<ToolResult<Vec<RunItem>>> {
+        nodes
+            .iter()
+            .zip(hashes)
+            .map(|(targets, hash)| self.test_at(targets, Some(hash)))
+            .collect()
+    }
+
+    /// Every project's sources compile: `python -m compileall`.
     fn check(&self) -> ToolResult<Vec<RunItem>> {
-        Err(NI)
+        let mut items = Vec::new();
+        for p in self.projects()? {
+            let name = format!("check: python compileall {}", p.name);
+            let mut cmd = Command::new(&self.python);
+            cmd.args(["-m", "compileall", "-q", "-x", COMPILEALL_SKIP, "."])
+                .current_dir(&p.dir)
+                .stdin(Stdio::null());
+            let out = run(&mut cmd)?;
+            items.push(if out.status.success() {
+                item(&name, ItemOutcome::Pass, None)
+            } else {
+                // compileall reports each error on stdout.
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+                let why = lines
+                    .iter()
+                    .position(|l| l.starts_with("***"))
+                    .and_then(|i| lines[i + 1..].iter().find(|l| l.contains("Error")))
+                    .map_or_else(|| failure(&out), |l| l.to_string());
+                item(&name, ItemOutcome::Fail, Some(why))
+            });
+        }
+        Ok(items)
     }
 }
 
-fn install_args(_: &[Project], _: &Project) -> (Vec<OsString>, Vec<PathBuf>) {
-    (Vec::new(), Vec::new())
+/// What `compileall -x` leaves out, matched against paths under `.`: what
+/// [`inputs`] leaves out.
+const COMPILEALL_SKIP: &str = r"^\.[/\\](node_modules|target|dist|build)([/\\]|$)|[/\\](\.[^/\\]+|__pycache__|[^/\\]+\.egg-info)([/\\]|$)";
+
+struct Project {
+    /// The normalized name.
+    name: String,
+    dir: PathBuf,
+    manifest: PyProject,
 }
 
-fn find<'a>(_: &'a [Project], _: &str) -> ToolResult<&'a Project> {
-    Err(NI)
+#[derive(Deserialize, Default)]
+struct PyProject {
+    #[serde(default)]
+    project: Option<ProjectTable>,
+    #[serde(default, rename = "build-system")]
+    build_system: Option<toml::Table>,
+    #[serde(default, rename = "dependency-groups")]
+    groups: BTreeMap<String, Vec<toml::Value>>,
 }
 
-pub fn requirement_name(_: &str) -> Option<String> {
-    None
+#[derive(Deserialize, Default)]
+struct ProjectTable {
+    name: String,
+    #[serde(default)]
+    dependencies: Vec<String>,
+    #[serde(default, rename = "optional-dependencies")]
+    optional: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    scripts: BTreeMap<String, String>,
+    #[serde(default, rename = "gui-scripts")]
+    gui_scripts: BTreeMap<String, String>,
 }
 
+impl PyProject {
+    fn table(&self) -> &ProjectTable {
+        self.project
+            .as_ref()
+            .expect("a project has a [project] table")
+    }
+
+    fn scripts(&self) -> Vec<&str> {
+        let t = self.table();
+        t.scripts
+            .keys()
+            .chain(t.gui_scripts.keys())
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The extras installed for tests.
+    fn test_extras(&self) -> Vec<&str> {
+        let optional = &self.table().optional;
+        TEST_EXTRAS
+            .iter()
+            .copied()
+            .filter(|e| optional.contains_key(*e))
+            .collect()
+    }
+
+    /// The requirements of the dependency groups installed for tests,
+    /// following `include-group`.
+    fn test_group_requirements(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<&str> = TEST_EXTRAS
+            .iter()
+            .copied()
+            .filter(|g| self.groups.contains_key(*g))
+            .collect();
+        while let Some(g) = todo.pop() {
+            if !seen.insert(g) {
+                continue;
+            }
+            for v in self.groups.get(g).into_iter().flatten() {
+                match v {
+                    toml::Value::String(r) => out.push(r.as_str()),
+                    toml::Value::Table(t) => {
+                        if let Some(toml::Value::String(inc)) = t.get("include-group") {
+                            todo.push(inc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Project {
+    /// Every requirement the project declares, in any extra or group.
+    fn requirements(&self) -> impl Iterator<Item = &str> {
+        let t = self.manifest.table();
+        let groups = self
+            .manifest
+            .groups
+            .values()
+            .flatten()
+            .filter_map(|v| v.as_str());
+        t.dependencies
+            .iter()
+            .chain(t.optional.values().flatten())
+            .map(String::as_str)
+            .chain(groups)
+    }
+
+    /// The requirements a test environment needs: its dependencies, test
+    /// extras and test groups.
+    fn test_requirements(&self) -> Vec<&str> {
+        let t = self.manifest.table();
+        let mut out: Vec<&str> = t.dependencies.iter().map(String::as_str).collect();
+        for e in self.manifest.test_extras() {
+            out.extend(t.optional[e].iter().map(String::as_str));
+        }
+        out.extend(self.manifest.test_group_requirements());
+        out
+    }
+
+    fn packaged(&self) -> bool {
+        self.manifest.build_system.is_some()
+    }
+
+    /// Whether the project's test environment brings pytest itself.
+    fn declares_pytest(&self) -> bool {
+        self.test_requirements()
+            .into_iter()
+            .filter_map(requirement_name)
+            .any(|n| n == "pytest")
+    }
+
+    fn venv_python(&self) -> PathBuf {
+        let venv = self.dir.join(VENV);
+        if cfg!(windows) {
+            venv.join("Scripts").join("python.exe")
+        } else {
+            venv.join("bin").join("python")
+        }
+    }
+}
+
+fn read_pyproject(path: &Path) -> ToolResult<PyProject> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
+    toml::from_str(&text).map_err(|e| internal(format!("bad {}: {e}", path.display())))
+}
+
+impl Python {
+    fn projects(&self) -> ToolResult<Vec<Project>> {
+        let mut dirs = Vec::new();
+        discover(&self.root, &mut dirs)?;
+        dirs.sort();
+        let mut projects = Vec::new();
+        for dir in dirs {
+            let manifest = read_pyproject(&dir.join("pyproject.toml"))?;
+            // A pyproject.toml with no [project] table only configures tools.
+            let Some(table) = &manifest.project else {
+                continue;
+            };
+            if table.name.is_empty() {
+                return Err(internal(format!(
+                    "{} has an empty project name",
+                    dir.join("pyproject.toml").display()
+                )));
+            }
+            projects.push(Project {
+                name: normalize(&table.name),
+                dir,
+                manifest,
+            });
+        }
+        let mut seen = BTreeMap::new();
+        for p in &projects {
+            if let Some(other) = seen.insert(p.name.as_str(), &p.dir) {
+                return Err(internal(format!(
+                    "two Python projects are called {}: {} and {}",
+                    p.name,
+                    other.display(),
+                    p.dir.display()
+                )));
+            }
+        }
+        Ok(projects)
+    }
+
+    /// The interpreter's version, such as `python 3.13.1`.
+    fn version(&self) -> ToolResult<String> {
+        let mut cmd = Command::new(&self.python);
+        cmd.arg("--version")
+            .current_dir(&self.root)
+            .stdin(Stdio::null());
+        let out = cmd
+            .output()
+            .map_err(|e| internal(format!("cannot run {}: {e}", self.python.to_string_lossy())))?;
+        // Python 2 printed its version to stderr.
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        Ok(text.trim().to_lowercase())
+    }
+
+    /// Creates the project's environment if it has none, and installs into
+    /// it what its tests need, unless that is already installed. `Err` says
+    /// why the build failed.
+    fn install(&self, projects: &[Project], p: &Project) -> Result<(), String> {
+        let venv = p.dir.join(VENV);
+        let python = p.venv_python();
+        if !venv.join("pyvenv.cfg").is_file() || !python.is_file() {
+            let mut cmd = Command::new(&self.python);
+            cmd.args(["-m", "venv"])
+                .arg(&venv)
+                .current_dir(&p.dir)
+                .stdin(Stdio::null());
+            let out = run(&mut cmd).map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("cannot create {VENV}: {}", failure(&out)));
+            }
+        }
+        let (args, manifests) = install_args(projects, p);
+        let mut stamp = Sha256::new();
+        stamp.update(self.version().map_err(|e| e.to_string())?);
+        for a in &args {
+            stamp.update([0]);
+            stamp.update(a.to_string_lossy().as_bytes());
+        }
+        for m in &manifests {
+            stamp.update([1]);
+            stamp.update(std::fs::read(m).unwrap_or_default());
+        }
+        let stamp = crate::graph::hex(&stamp.finalize());
+        let stamp_file = venv.join("plumb-installed");
+        if std::fs::read_to_string(&stamp_file).is_ok_and(|s| s.trim() == stamp) {
+            return Ok(());
+        }
+        if !args.is_empty() {
+            let mut cmd = Command::new(&python);
+            cmd.args([
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                "--disable-pip-version-check",
+            ])
+            .args(&args)
+            .current_dir(&p.dir)
+            .stdin(Stdio::null());
+            let out = run(&mut cmd).map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("pip install failed: {}", failure(&out)));
+            }
+        }
+        std::fs::write(&stamp_file, stamp)
+            .map_err(|e| format!("cannot write {}: {e}", stamp_file.display()))
+    }
+
+    /// Runs the named targets' tests; with `dep_hash`, they see it as
+    /// `PLUMB_DEP_HASH`.
+    fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
+        let projects = self.projects()?;
+        let mut items = Vec::new();
+        for t in targets {
+            let p = find(&projects, t)?;
+            // Tests import what is installed, so install it first.
+            if let Err(why) = self.install(&projects, p) {
+                let why = format!("build failed: {why}");
+                items.push(item(t, ItemOutcome::Fail, Some(why)));
+                continue;
+            }
+            let mut found = self.pytest(p, dep_hash)?;
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            items.extend(found);
+        }
+        Ok(items)
+    }
+
+    /// A command run with the project's environment active.
+    fn in_venv(&self, p: &Project, dep_hash: Option<&str>) -> Command {
+        let mut cmd = Command::new(p.venv_python());
+        let venv = p.dir.join(VENV);
+        let bin = p
+            .venv_python()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut path = OsString::from(bin.as_os_str());
+        if let Some(rest) = std::env::var_os("PATH") {
+            path.push(if cfg!(windows) { ";" } else { ":" });
+            path.push(rest);
+        }
+        cmd.current_dir(&p.dir)
+            .stdin(Stdio::null())
+            .env("VIRTUAL_ENV", &venv)
+            .env("PATH", path)
+            .env_remove("PYTHONHOME")
+            // Only the node being tested names a hash; one Plumb inherited
+            // from a script that ran it would be another node's.
+            .env_remove("PLUMB_DEP_HASH");
+        if let Some(hash) = dep_hash {
+            cmd.env("PLUMB_DEP_HASH", hash);
+        }
+        cmd
+    }
+
+    fn pytest(&self, p: &Project, dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
+        let dir = Scratch::new()?;
+        let report = dir.0.join("report.xml");
+        let mut cmd = self.in_venv(p, dep_hash);
+        cmd.args(["-m", "pytest", "-q", "-p", "no:cacheprovider"])
+            .arg(format!("--junitxml={}", report.display()));
+        let out = run(&mut cmd)?;
+        // Exit code 5: no tests were collected.
+        if out.status.code() == Some(5) {
+            return Ok(Vec::new());
+        }
+        let xml = std::fs::read_to_string(&report).unwrap_or_default();
+        let mut found = if xml.trim().is_empty() {
+            Vec::new()
+        } else {
+            junit::parse_named(&xml, |case| match case.class {
+                Some(class) if !class.is_empty() => format!("{}::{class}.{}", p.name, case.name),
+                _ => format!("{}::{}", p.name, case.name),
+            })?
+        };
+        if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail) {
+            found.push(item(
+                &format!("{PREFIX}{}", p.name),
+                ItemOutcome::Fail,
+                Some(failure(&out)),
+            ));
+        }
+        Ok(found)
+    }
+}
+
+/// A temporary directory, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> ToolResult<Scratch> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("plumb-python-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| internal(format!("cannot create {}: {e}", dir.display())))?;
+        Ok(Scratch(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What pip installs for `p`'s tests, and the manifests that decide it.
+fn install_args(projects: &[Project], p: &Project) -> (Vec<OsString>, Vec<PathBuf>) {
+    let by_name: BTreeMap<&str, &Project> = projects.iter().map(|q| (q.name.as_str(), q)).collect();
+    let mut args = Vec::new();
+    let mut manifests = vec![p.dir.join("pyproject.toml")];
+    // The local projects `p` needs, transitively: each is installed
+    // editable (if it can be) and its own requirements come with it.
+    let mut local = BTreeSet::new();
+    let mut todo: Vec<&str> = p
+        .test_requirements()
+        .into_iter()
+        .filter_map(requirement_name)
+        .filter_map(|n| by_name.get(n.as_str()).map(|q| q.name.as_str()))
+        .collect();
+    while let Some(n) = todo.pop() {
+        if n == p.name || !local.insert(n) {
+            continue;
+        }
+        let q = by_name[n];
+        let t = q.manifest.table();
+        todo.extend(
+            t.dependencies
+                .iter()
+                .filter_map(|r| requirement_name(r))
+                .filter_map(|d| by_name.get(d.as_str()).map(|q| q.name.as_str())),
+        );
+    }
+    let mut remote: BTreeSet<&str> = BTreeSet::new();
+    for n in &local {
+        let q = by_name[n];
+        manifests.push(q.dir.join("pyproject.toml"));
+        if q.packaged() {
+            args.push("-e".into());
+            args.push(q.dir.clone().into_os_string());
+        } else {
+            remote.extend(q.manifest.table().dependencies.iter().map(String::as_str));
+        }
+    }
+    if p.packaged() {
+        let extras = p.manifest.test_extras();
+        let mut spec = OsString::from(".");
+        if !extras.is_empty() {
+            spec.push(format!("[{}]", extras.join(",")));
+        }
+        args.push("-e".into());
+        args.push(spec);
+        remote.extend(p.manifest.test_group_requirements());
+    } else {
+        remote.extend(p.test_requirements());
+    }
+    // pytest runs every project's tests, unittest-style ones included.
+    if !p.declares_pytest() {
+        remote.insert("pytest");
+    }
+    let is_local = |r: &&str| requirement_name(r).is_some_and(|n| by_name.contains_key(n.as_str()));
+    args.extend(
+        remote
+            .into_iter()
+            .filter(|r| !is_local(r))
+            .map(OsString::from),
+    );
+    manifests.sort();
+    manifests.dedup();
+    (args, manifests)
+}
+
+/// The directories under `dir` holding a `pyproject.toml`.
+fn discover(dir: &Path, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+    if dir.join("pyproject.toml").is_file() {
+        out.push(dir.to_path_buf());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io(dir, e))?;
+        let path = entry.path();
+        if entry.file_type().map_err(|e| io(&path, e))?.is_dir() && !skipped(&path, true) {
+            discover(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a directory holds no sources; `top` when it is directly under a
+/// project (or anywhere, when looking for projects).
+fn skipped(dir: &Path, top: bool) -> bool {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    name.starts_with('.')
+        || (top && SKIP_DIRS.contains(&name.as_ref()))
+        || SKIP_ALWAYS.contains(&name.as_ref())
+        || files::SKIP_ALWAYS.contains(&name.as_ref())
+        || name.ends_with(".egg-info")
+        || dir.join("pyvenv.cfg").is_file()
+}
+
+/// Every file of the project under `dir`, sorted: its sources, tests and
+/// manifest, without environments, caches, build output or nested
+/// projects.
+fn inputs(dir: &Path) -> ToolResult<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    visit(dir, true, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn visit(dir: &Path, top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+    let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io(dir, e))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| io(&path, e))?;
+        if kind.is_dir() {
+            if !skipped(&path, top) && !path.join("pyproject.toml").is_file() {
+                visit(&path, false, out)?;
+            }
+        } else if kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The normalized name a requirement string names (PEP 508), such as
+/// `aiohttp` for `aiohttp[speedups]>=3.9; python_version >= "3.10"`.
+pub fn requirement_name(requirement: &str) -> Option<String> {
+    let r = requirement.trim_start();
+    let end = r
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+        .unwrap_or(r.len());
+    let name = &r[..end];
+    (!name.is_empty()).then(|| normalize(name))
+}
+
+/// A project name as pip compares it (PEP 503): lower case, with each run
+/// of `-`, `_` and `.` as one `-`.
 pub fn normalize(name: &str) -> String {
-    name.to_string()
+    let mut out = String::with_capacity(name.len());
+    let mut sep = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            sep = true;
+        } else {
+            if sep && !out.is_empty() {
+                out.push('-');
+            }
+            sep = false;
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
-#[allow(dead_code)]
-fn unused(_: &Path, _: ItemOutcome, _: TargetKind) {}
+fn find<'a>(projects: &'a [Project], target: &str) -> ToolResult<&'a Project> {
+    let name = target
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| internal(format!("{target} is not a Python target")))?;
+    projects
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| internal(format!("no Python project named {name}")))
+}
+
+fn run(cmd: &mut Command) -> ToolResult<Output> {
+    let program = cmd.get_program().to_string_lossy().to_string();
+    crate::timing::output("python", cmd).map_err(|e| internal(format!("cannot run {program}: {e}")))
+}
+
+fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {
+    RunItem {
+        name: name.to_string(),
+        outcome,
+        reason,
+    }
+}
+
+/// The error line of a failed run, else its first line of output.
+fn failure(out: &Output) -> String {
+    let code = out
+        .status
+        .code()
+        .map_or("a signal".to_string(), |c| format!("code {c}"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("[notice]"))
+        .collect();
+    let line = lines
+        .iter()
+        .find(|l| l.starts_with("ERROR") || l.contains("Error"))
+        .or(lines.first());
+    match line {
+        Some(l) => format!("exited with {code}: {l}"),
+        None => format!("exited with {code}"),
+    }
+}
+
+fn io(path: &Path, e: std::io::Error) -> ToolError {
+    internal(format!("cannot read {}: {e}", path.display()))
+}
+
+fn internal(msg: impl Into<String>) -> ToolError {
+    ToolError::Internal(msg.into())
+}
 
 #[cfg(test)]
 mod tests {

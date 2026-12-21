@@ -1,6 +1,6 @@
 //! How long each tool command takes. With `PLUMB_TIMINGS` set (CI sets
-//! it), every cargo and npm command Plumb runs is logged to stderr with
-//! its time, so a slow run says where the time went.
+//! it), every cargo, npm and Python command Plumb runs is logged to stderr
+//! with its time, so a slow run says where the time went.
 
 use std::ffi::OsStr;
 use std::io;

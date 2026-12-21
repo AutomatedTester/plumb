@@ -41,12 +41,19 @@ Or let Plumb do it, as CI does: build `plumb` with cargo (CI builds it with
 PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
 ```
 
-`plumb ci` builds every Cargo and npm target, runs every test, then runs the
-static checks: `cargo fmt --check`, clippy with warnings denied, doctests
-(nextest skips them) and each npm package's `typecheck` script. `plumb test`
+`plumb ci` builds every Cargo, npm and Python target, runs every test, then
+runs the static checks: `cargo fmt --check`, clippy with warnings denied,
+doctests (nextest skips them), each npm package's `typecheck` script and
+`python -m compileall` over each Python project. A Python project is any
+directory whose `pyproject.toml` has a `[project]` table; Plumb builds it
+the way Python projects are built, with no `package.json`: a virtual
+environment at `.venv` in the project (`PLUMB_PYTHON` picks the interpreter
+that creates it), `pip install -e '.[test]'` (only the requirements, for a
+project with no `[build-system]`), and its tests run with pytest, which is
+installed there when the project does not require it. `plumb test`
 runs them too; `plumb test --affected` and `--filter` leave them out. It
 records the run as a timeline under `target/plumb/timelines`. With
-`PLUMB_TIMINGS=1` it also logs how long each cargo and npm command took,
+`PLUMB_TIMINGS=1` it also logs how long each cargo, npm and Python command took,
 as CI does.
 `plumb test --affected` skips tests whose dependency hash has not changed
 since they last passed, and `plumb query <run>` prints a run's events.
