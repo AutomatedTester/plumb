@@ -55,11 +55,11 @@ enum Command {
         #[arg(long)]
         record_tapes: bool,
         /// The most any session may be granted, comma-separated
-        /// (pass_through, record, real_clock, promote, fork). Default: all.
-        /// `session.new` and `session.fork` grant no more than this
-        /// (spec/agents.md, "Capabilities").
-        #[arg(long, value_name = "LIST", value_delimiter = ',', value_parser = parse_capability)]
-        capabilities: Option<Vec<Capability>>,
+        /// (pass_through, record, real_clock, promote, fork), or `none`.
+        /// Default: all. `session.new` and `session.fork` grant no more
+        /// than this (spec/agents.md, "Capabilities").
+        #[arg(long, value_name = "LIST", value_parser = parse_ceiling)]
+        capabilities: Option<Ceiling>,
     },
     /// Serve the live view of this repo's runs, including runs still going.
     View {
@@ -261,11 +261,27 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
         .unwrap_or(here)
 }
 
-/// A capability by its protocol name, such as `pass_through`.
-fn parse_capability(name: &str) -> Result<Capability, String> {
-    serde_json::from_value(serde_json::Value::from(name)).map_err(|_| {
-        format!("{name:?} is not a capability: pass_through, record, real_clock, promote or fork")
-    })
+/// `plumb up --capabilities`: the most any session may be granted.
+#[derive(Clone, Debug)]
+struct Ceiling(Vec<Capability>);
+
+/// Capabilities by their protocol names, comma-separated, such as
+/// `pass_through,record`; `none` or nothing grants none.
+fn parse_ceiling(list: &str) -> Result<Ceiling, String> {
+    if list.trim().is_empty() || list.trim() == "none" {
+        return Ok(Ceiling(Vec::new()));
+    }
+    list.split(',')
+        .map(|name| {
+            let name = name.trim();
+            serde_json::from_value(serde_json::Value::from(name)).map_err(|_| {
+                format!(
+                    "{name:?} is not a capability: pass_through, record, real_clock, promote, fork or none"
+                )
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Ceiling)
 }
 
 #[tokio::main]
@@ -296,7 +312,7 @@ async fn main() -> ExitCode {
                 }
                 let daemon = Daemon::new(engine);
                 let daemon = match capabilities {
-                    Some(ceiling) => daemon.with_ceiling(ceiling),
+                    Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
                     None => daemon,
                 };
                 serve(listen, "plumb daemon", Arc::new(daemon)).await
