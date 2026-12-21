@@ -2,7 +2,9 @@
 // history.once(el). Each method is exactly one protocol call. The client
 // resolves nothing, waits for nothing and retries nothing: the daemon does
 // all of that, so every language behaves the same.
-import type { AssertResult, EventMatcher, Locator, Method, Methods, Outcome, Stream } from "./protocol.ts";
+import type { AppLifecycleParams, AssertResult, EventMatcher, Locator, Method, Methods, Outcome, Platform, Stream } from "./protocol.ts";
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /** Anything that can make a protocol call: a PlumbClient, or a fake in tests. */
 export interface Caller {
@@ -169,24 +171,33 @@ export class Session {
   readonly caller: Caller;
   readonly id: string;
   readonly run: string | undefined;
+  /** Where the app runs; web when the daemon does not say. */
+  readonly platform: Platform;
   readonly app: Scope;
   readonly history: History;
 
-  private constructor(caller: Caller, id: string, run: string | undefined) {
+  private constructor(caller: Caller, id: string, run: string | undefined, platform: Platform) {
     this.caller = caller;
     this.id = id;
     this.run = run;
+    this.platform = platform;
     this.app = new Scope(this);
     this.history = new History(this);
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run } = await caller.call("session.new", options);
-    return new Session(caller, session, run);
+    const { session, run, platform } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" });
   }
 
   open(url: string): Promise<Methods["app.open"]["result"]> {
     return this.caller.call("app.open", { session: this.id, url });
+  }
+
+  /** Sends the app a lifecycle event (backgrounding, a deep link, a push)
+   * and resolves once it has settled. See spec/platforms.md. */
+  lifecycle(event: DistributiveOmit<AppLifecycleParams, "session">): Promise<Methods["app.lifecycle"]["result"]> {
+    return this.caller.call("app.lifecycle", { session: this.id, ...event } as AppLifecycleParams);
   }
 
   expect(element: Element): Expectation {

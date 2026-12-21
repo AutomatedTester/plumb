@@ -60,7 +60,8 @@
         "handle.read",
         "session.fork",
         "session.promote",
-        "graph.gaps"
+        "graph.gaps",
+        "app.lifecycle"
       ]
     },
     "McpToolName": {
@@ -181,10 +182,14 @@
         "states": { "type": "array", "items": { "type": "string" } },
         "actions": { "type": "array", "items": { "type": "string" } },
         "bounds": { "$ref": "#/$defs/Bounds" },
-        "owner": { "type": "string", "description": "Which process or engine supplied this subtree." },
+        "owner": { "$ref": "#/$defs/Owner" },
         "children": { "type": "array", "items": { "$ref": "#/$defs/Node" } }
       },
       "additionalProperties": false
+    },
+    "Owner": {
+      "description": "Which layer drew this subtree; absent means its parent's owner, and page at the root. page: a web page's DOM, in a browser. app: a native app's own views. web_view: a web page embedded in a native app, read through the page inside it. system: the operating system's UI over the app, such as a permission dialog, the keyboard or a notification. host: what surrounds the app and is not the app's, such as the browser's own dialogs. Locators match across owners: an element is found by role and name whoever drew it. See spec/platforms.md.",
+      "enum": ["page", "app", "web_view", "system", "host"]
     },
     "TreeDiff": {
       "type": "object",
@@ -312,8 +317,8 @@
       "const": "__plumbProbe"
     },
     "ProbeBusyReason": {
-      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. See spec/probe.md.",
-      "enum": ["load", "input", "timer", "clock"]
+      "description": "Busy reasons with a fixed meaning. Any other string is a free-text reason. load: a fresh probe's page has not fired its load event; a fresh probe reports it at once. input: the probe has seen an input the page has not finished handling. timer: a timer is due at or before the clock's position and has not finished running. clock: the daemon has just called clock.advance in the top-level document; each such call that does not fail produces exactly one busy whose only reason is clock, and frames never send it. lifecycle: the daemon has just sent app.lifecycle; each such event produces exactly one busy whose only reason is lifecycle, and the daemon settles on the idle after it. See spec/probe.md.",
+      "enum": ["load", "input", "timer", "clock", "lifecycle"]
     },
     "ProbeCommand": {
       "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__plumbProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register and mark.",
@@ -548,8 +553,61 @@
       "properties": {
         "session": { "type": "string" },
         "run": { "type": "string" },
+        "platform": { "$ref": "#/$defs/Platform" },
         "capabilities": { "description": "The capabilities granted. A daemon that does not enforce capabilities yet leaves this out, and the session can do everything.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
         "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
+      },
+      "additionalProperties": false
+    },
+    "Platform": {
+      "description": "Where the session's app runs, as a fact for the client to read, not a setting. name: web (in a browser), android or ios (natively, on a device or emulator). browser: for web only, the browser (chrome, firefox). version: the browser's version for web, the operating system's for android and ios. form: the device's form; on web it follows the world's viewport width (phone below 600 CSS pixels, tablet below 1024, desktop otherwise). A daemon that predates platforms leaves platform out, which means web. See spec/platforms.md.",
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "enum": ["web", "android", "ios"] },
+        "browser": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+        "version": { "type": "string", "minLength": 1 },
+        "form": { "enum": ["desktop", "tablet", "phone"] }
+      },
+      "if": { "properties": { "name": { "not": { "const": "web" } } } },
+      "then": { "not": { "required": ["browser"] } },
+      "additionalProperties": false
+    },
+    "Lifecycle": {
+      "description": "Something the platform does to the app that the app does not do itself. background: the app leaves the screen. foreground: it comes back. terminate: the platform ends the app; the next foreground starts it again. open_link: the platform hands the app a link (url). push: a push message arrives (payload, delivered as its JSON text). install_over: the app is updated in place to the build under test, keeping its data. An event the platform has none of (install_over on web) fails with invalid_params, whose choices list the events it has; one the platform has but Plumb cannot send there yet fails with not_implemented. spec/platforms.md says how each is sent on each platform.",
+      "enum": ["background", "foreground", "terminate", "open_link", "push", "install_over"]
+    },
+    "AppLifecycleParams": {
+      "description": "Sends the session's app a lifecycle event, then answers once the app has settled after the event's lifecycle busy mark, as act.perform does after an input's. url is required for open_link and payload for push, and neither is allowed otherwise. Plumb records it on the action stream (timeline LifecycleBody).",
+      "type": "object",
+      "required": ["session", "event"],
+      "properties": {
+        "session": { "type": "string" },
+        "event": { "$ref": "#/$defs/Lifecycle" },
+        "url": { "type": "string", "minLength": 1 },
+        "payload": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "event": { "const": "open_link" } } },
+          "then": { "required": ["url"] },
+          "else": { "not": { "required": ["url"] } }
+        },
+        {
+          "if": { "properties": { "event": { "const": "push" } } },
+          "then": { "required": ["payload"] },
+          "else": { "not": { "required": ["payload"] } }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "AppLifecycleResult": {
+      "description": "The tree version once the app settled after the event (after terminate, the last version before it), and the seq of the event's record on the action stream.",
+      "type": "object",
+      "required": ["version", "seq"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "seq": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },

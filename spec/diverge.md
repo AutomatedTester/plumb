@@ -7,9 +7,9 @@ a baseline's and reports the first event that differs, in one line.
 ## The baseline
 
 Without `baseline`, it is the accepted baseline: the last passing run of the
-same test (`Run.test`) at the nearest ancestor commit (`Run.commit`) of the
-run's commit, never chosen by branch name. With none, the call fails with
-`not_found`.
+same test (`Run.test`) on the same platform (`Run.platform`, web when
+absent) at the nearest ancestor commit (`Run.commit`) of the run's commit,
+never chosen by branch name. With none, the call fails with `not_found`.
 
 ## What is compared
 

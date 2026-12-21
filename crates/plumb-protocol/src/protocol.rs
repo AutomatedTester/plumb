@@ -72,10 +72,12 @@ pub enum Method {
     SessionPromote,
     #[serde(rename = "graph.gaps")]
     GraphGaps,
+    #[serde(rename = "app.lifecycle")]
+    AppLifecycle,
 }
 
 impl Method {
-    pub const ALL: [Method; 20] = [
+    pub const ALL: [Method; 21] = [
         Method::SessionNew,
         Method::SessionEnd,
         Method::AppOpen,
@@ -96,6 +98,7 @@ impl Method {
         Method::SessionFork,
         Method::SessionPromote,
         Method::GraphGaps,
+        Method::AppLifecycle,
     ];
 
     /// The `$defs` entry in `protocol.schema.json` that describes this
@@ -122,6 +125,7 @@ impl Method {
             Method::SessionFork => Some("SessionForkParams"),
             Method::SessionPromote => Some("SessionPromoteParams"),
             Method::GraphGaps => Some("GraphGapsParams"),
+            Method::AppLifecycle => Some("AppLifecycleParams"),
         }
     }
 
@@ -146,6 +150,7 @@ impl Method {
             Method::SessionFork => Some("SessionForkResult"),
             Method::SessionPromote => Some("SessionPromoteResult"),
             Method::GraphGaps => Some("GraphGapsResult"),
+            Method::AppLifecycle => Some("AppLifecycleResult"),
         }
     }
 
@@ -172,6 +177,7 @@ impl Method {
             Method::SessionFork => "session.fork",
             Method::SessionPromote => "session.promote",
             Method::GraphGaps => "graph.gaps",
+            Method::AppLifecycle => "app.lifecycle",
         }
     }
 
@@ -441,9 +447,36 @@ pub struct Node {
     pub states: Vec<String>,
     pub actions: Vec<String>,
     pub bounds: Bounds,
+    /// Which layer drew this subtree; absent means its parent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
+    pub owner: Option<Owner>,
     pub children: Vec<Node>,
+}
+
+/// Which layer drew a subtree. See `spec/platforms.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    /// A web page's DOM, in a browser.
+    Page,
+    /// A native app's own views.
+    App,
+    /// A web page embedded in a native app.
+    WebView,
+    /// The operating system's UI over the app.
+    System,
+    /// What surrounds the app and is not the app's, such as browser dialogs.
+    Host,
+}
+
+impl Owner {
+    pub const ALL: [Owner; 5] = [
+        Owner::Page,
+        Owner::App,
+        Owner::WebView,
+        Owner::System,
+        Owner::Host,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -549,6 +582,10 @@ pub const BUSY_TIMER: &str = "timer";
 /// The busy reason that marks a move of the virtual clock: each
 /// `clock.advance` produces exactly one busy with only this reason.
 pub const BUSY_CLOCK: &str = "clock";
+
+/// The busy reason that marks a lifecycle event: each `app.lifecycle`
+/// produces exactly one busy with only this reason.
+pub const BUSY_LIFECYCLE: &str = "lifecycle";
 
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
@@ -742,6 +779,9 @@ pub struct SessionNewResult {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// Where the session's app runs; absent means web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
     /// The capabilities granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<Capability>>,
@@ -1545,6 +1585,90 @@ pub struct FrameRef {
     pub run: String,
     pub seq: u64,
     pub blob: String,
+}
+
+/// Where a session's app runs, as a fact. See `spec/platforms.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platform {
+    pub name: PlatformName,
+    /// For web only, the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    /// The browser's version for web, the operating system's otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformName {
+    Web,
+    Android,
+    Ios,
+}
+
+impl PlatformName {
+    pub const ALL: [PlatformName; 3] =
+        [PlatformName::Web, PlatformName::Android, PlatformName::Ios];
+}
+
+/// A device's form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Form {
+    Desktop,
+    Tablet,
+    Phone,
+}
+
+impl Form {
+    pub const ALL: [Form; 3] = [Form::Desktop, Form::Tablet, Form::Phone];
+}
+
+/// Something the platform does to the app. See `spec/platforms.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Background,
+    Foreground,
+    Terminate,
+    OpenLink,
+    Push,
+    InstallOver,
+}
+
+impl Lifecycle {
+    pub const ALL: [Lifecycle; 6] = [
+        Lifecycle::Background,
+        Lifecycle::Foreground,
+        Lifecycle::Terminate,
+        Lifecycle::OpenLink,
+        Lifecycle::Push,
+        Lifecycle::InstallOver,
+    ];
+}
+
+/// `app.lifecycle`: `url` goes with `open_link` and `payload` with `push`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppLifecycleParams {
+    pub session: String,
+    pub event: Lifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Map<String, Value>>,
+}
+
+/// The tree version once the app settled, and the seq of the event's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppLifecycleResult {
+    pub version: u64,
+    pub seq: u64,
 }
 
 #[cfg(test)]

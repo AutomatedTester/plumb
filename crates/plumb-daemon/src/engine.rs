@@ -9,13 +9,13 @@
 use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
-        ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Error,
-        GraphGapsParams, GraphGapsResult, HandleReadParams, HandleReadResult, Node, RunItem,
-        SessionForkParams, SessionForkResult, SessionPromoteParams, SessionPromoteResult,
-        SessionSnapshot, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
-        TimelineQueryParams,
+        ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
+        AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, BuildRunParams,
+        ClockAdvanceParams, ClockAdvanceResult, ClockState, ContractCheckParams,
+        ContractCheckResult, DivergeParams, DivergeResult, Error, GraphGapsParams, GraphGapsResult,
+        HandleReadParams, HandleReadResult, Node, RunItem, SessionForkParams, SessionForkResult,
+        SessionPromoteParams, SessionPromoteResult, SessionSnapshot, SnapshotInfo,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::Event,
     tool::ToolError,
@@ -126,6 +126,15 @@ pub trait Engine: Send + Sync + 'static {
         _: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
         ni("snapshot.restore")
+    }
+
+    /// Sends the app a lifecycle event and answers once it settles.
+    async fn app_lifecycle(
+        &self,
+        _: &Session,
+        _: AppLifecycleParams,
+    ) -> EngineResult<AppLifecycleResult> {
+        ni("app.lifecycle")
     }
 
     /// Checks a service's contracts with the services around it.

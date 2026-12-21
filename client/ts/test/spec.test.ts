@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
+import { BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, FORMS, LIFECYCLE_EVENTS, OWNERS, PLATFORM_NAMES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
@@ -364,4 +364,15 @@ test("agent methods are schema-valid", () => {
   assert.ok(validate("protocol", "HandleReadParams", request(15, "handle.read", { handle: "h:r1.items" }).params));
   assert.ok(validate("protocol", "GraphGapsParams", request(16, "graph.gaps", { lists: ["unexercised"] }).params));
   assert.ok(validate("protocol", "SessionNewParams", request(17, "session.new", { capabilities: ["fork"] }).params));
+});
+
+test("platform, owner and lifecycle names match the schema", () => {
+  const schema = read(join(spec, "protocol.schema.json")) as { $defs: Record<string, any> };
+  assert.deepEqual([...OWNERS], schema.$defs.Owner.enum);
+  assert.deepEqual([...LIFECYCLE_EVENTS], schema.$defs.Lifecycle.enum);
+  assert.deepEqual([...PLATFORM_NAMES], schema.$defs.Platform.properties.name.enum);
+  assert.deepEqual([...FORMS], schema.$defs.Platform.properties.form.enum);
+  const open = request(18, "app.lifecycle", { session: "s2", event: "open_link", url: "checkout://cart" });
+  assert.ok(validate("protocol", "Request", open));
+  assert.ok(validate("protocol", "AppLifecycleParams", open.params));
 });

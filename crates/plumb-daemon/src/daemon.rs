@@ -89,6 +89,7 @@ impl Daemon {
             run: Some(session.run.clone()),
             snapshot: None,
             capabilities: None,
+            platform: None,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
@@ -200,6 +201,7 @@ impl Daemon {
             Method::SessionPromote => {
                 to_value(engine.session_promote(session, decode(params)?).await?)
             }
+            Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -220,7 +222,8 @@ impl Dispatch for Daemon {
             | Method::ClockNow
             | Method::SnapshotSave
             | Method::SnapshotRestore
-            | Method::SessionPromote => self.in_session(method, params).await,
+            | Method::SessionPromote
+            | Method::AppLifecycle => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;

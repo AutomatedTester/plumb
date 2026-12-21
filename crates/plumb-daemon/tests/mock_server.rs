@@ -70,6 +70,7 @@ fn valid_params(method: Method) -> Value {
         Method::SessionFork => json!({"run": "r1", "seq": 0}),
         Method::SessionPromote => json!({"session": "s1", "name": "t", "language": "typescript"}),
         Method::GraphGaps => json!({}),
+        Method::AppLifecycle => json!({"session": "s1", "event": "background"}),
         Method::SnapshotRestore => {
             json!({"session": "s1", "id": format!("sha256:{}", "cd".repeat(32))})
         }

@@ -150,6 +150,7 @@ impl Store {
             dep_hash: options.dep_hash.map(|h| h.0),
             test: options.test,
             commit: options.commit,
+            platform: None,
         };
         // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()

@@ -48,6 +48,7 @@ const paramsDef: Record<Method, string> = {
   "session.fork": "SessionForkParams",
   "session.promote": "SessionPromoteParams",
   "graph.gaps": "GraphGapsParams",
+  "app.lifecycle": "AppLifecycleParams",
 };
 
 interface Call {
@@ -240,4 +241,26 @@ test("tree() and timeline() are one call each, timeline on the session's run", a
     { method: "tree.get", params: { session: "s1", depth: 2 } },
     { method: "timeline.query", params: { run: "r1", streams: ["action"] } },
   ]);
+});
+
+test("a session reads its platform, web when the daemon does not say", async () => {
+  const daemon: Caller = { call: async () => ({ session: "s1", run: "r1" }) } as unknown as Caller;
+  assert.deepEqual((await Session.start(daemon)).platform, { name: "web" });
+  const android: Caller = {
+    call: async () => ({ session: "s2", platform: { name: "android", version: "16", form: "phone" } }),
+  } as unknown as Caller;
+  assert.equal((await Session.start(android)).platform.name, "android");
+});
+
+test("lifecycle sends app.lifecycle for the session", async () => {
+  const calls: [string, unknown][] = [];
+  const daemon = {
+    call: async (method: string, params: unknown) => {
+      calls.push([method, params]);
+      return method === "session.new" ? { session: "s1" } : { version: 3, seq: 9 };
+    },
+  } as unknown as Caller;
+  const session = await Session.start(daemon);
+  assert.deepEqual(await session.lifecycle({ event: "open_link", url: "checkout://cart" }), { version: 3, seq: 9 });
+  assert.deepEqual(calls[1], ["app.lifecycle", { session: "s1", event: "open_link", url: "checkout://cart" }]);
 });

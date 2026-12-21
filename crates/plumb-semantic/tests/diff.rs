@@ -139,7 +139,7 @@ fn a_cleared_value_round_trips() {
 #[test]
 fn a_changed_owner_round_trips() {
     let mut new = page();
-    new.children[1].owner = Some("page".into());
+    new.children[1].owner = Some(plumb_protocol::protocol::Owner::Page);
     round_trips(page(), new);
 }
 
