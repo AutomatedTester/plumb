@@ -288,9 +288,10 @@ function requestsOf(steps: readonly TraceStep[]): Map<TraceStep, TraceStep> {
     if (path === undefined) continue;
     const named = sent.filter(
       ({ event }) =>
-        event.origin?.span_id !== undefined &&
-        event.origin.span_id === span.event.origin?.parent_span_id &&
-        event.origin.process !== span.event.origin.process &&
+        span.event.origin?.parent_span_id !== undefined &&
+        // The world may know a service's call by its trace alone.
+        [undefined, span.event.origin.parent_span_id].includes(event.origin?.span_id) &&
+        event.origin?.process !== span.event.origin.process &&
         urlParts(String(event.body["url"] ?? "")).path === path &&
         (method === undefined || String(event.body["method"]).toUpperCase() === method),
     );
