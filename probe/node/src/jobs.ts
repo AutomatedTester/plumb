@@ -40,8 +40,6 @@ export function checkJob(queue: unknown, kind: unknown, id: unknown): [string, s
   return [text("queue", queue), text("kind", kind), text("id", id)];
 }
 
-/** How many jobs that started here are remembered, so a late `queued()` for one is not work. */
-const REMEMBERED = 1000;
 
 function why(error: unknown): string {
   if (error instanceof Error) return error.message || error.name;
@@ -51,9 +49,10 @@ function why(error: unknown): string {
 /** The `job(queue, kind, id)` call the probe offers the application. */
 export function jobs(probe: JobProbe): (queue: string, job: string, id: string) => Job {
   const queued = new Map<string, { end: () => void; trace: Trace | undefined }>();
-  // Jobs that have started here: queued() for one of them (the worker
-  // claimed it before the application said it was queued) adds no work.
-  const started = new Set<string>();
+  // Jobs running here: queued() for one of them (the worker claimed it
+  // before the application said it was queued) adds no work. Once a run
+  // ends, queued() is new work: a failed job queued again for a retry.
+  const running = new Map<string, number>();
   return (q, k, i) => {
     const [queue, job, id] = checkJob(q, k, i);
     const key = `${queue}\0${id}`;
@@ -66,7 +65,7 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
     return {
       queued() {
         const trace = probe.trace.getStore();
-        if (!started.has(key)) {
+        if (!running.has(key)) {
           // Queued again: the latest trace is the one it runs in.
           const before = queued.get(key);
           queued.set(key, { end: probe.work.add(item(trace)), trace });
@@ -77,9 +76,7 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
       async run<T>(fn: () => T | Promise<T>): Promise<T> {
         const waiting = queued.get(key);
         queued.delete(key);
-        started.delete(key);
-        started.add(key);
-        if (started.size > REMEMBERED) started.delete(started.values().next().value!);
+        running.set(key, (running.get(key) ?? 0) + 1);
         const trace = waiting ? waiting.trace : probe.trace.getStore();
         // The running job is work before the queued one ends, so the
         // service is never idle in between.
@@ -94,6 +91,9 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
           probe.record({ ...body, phase: "failed", error: why(error) }, trace);
           throw error;
         } finally {
+          const left = (running.get(key) ?? 1) - 1;
+          if (left > 0) running.set(key, left);
+          else running.delete(key);
           end();
         }
       },

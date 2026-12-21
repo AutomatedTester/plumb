@@ -4,31 +4,28 @@ queued until it starts, and while it runs; each step is recorded in the
 trace the job was queued in, which the job also runs in, so the calls it
 makes carry that trace on."""
 
-import collections
 import threading
 
 from . import _http
 
-#: How many jobs that started here are remembered, so a late ``queued()``
-#: for one is not work.
-_REMEMBERED = 1000
-
 _lock = threading.Lock()
 #: Jobs queued in this process and not started: (queue, id) -> (end, trace).
 _queued = {}
-#: Jobs that have started here: ``queued()`` for one of them (the worker
-#: claimed it before the application said it was queued) adds no work.
-_started = collections.OrderedDict()
+#: How many runs of each job are going here: ``queued()`` for one of them
+#: (the worker claimed it before the application said it was queued) adds
+#: no work. Once its runs end, ``queued()`` is new work: a failed job
+#: queued again for a retry.
+_running = {}
 
 
 def reset():
     """Forgets the jobs queued so far: a forked child's are not its own.
     Called in the child after a fork, where the lock may have been held by
     a thread that is not there, so it is made anew rather than taken."""
-    global _lock, _queued, _started
+    global _lock, _queued, _running
     _lock = threading.Lock()
     _queued = {}
-    _started = collections.OrderedDict()
+    _running = {}
 
 
 def check(queue, job, id):
@@ -71,7 +68,7 @@ class Job:
         t = _http.trace.get()
         key = (self.queue, self.id)
         with _lock:
-            running = key in _started
+            running = key in _running
         if not running:
             # Added outside the lock: adding work sends it to the daemon.
             # Queued again, the latest trace is the one it runs in.
@@ -101,10 +98,7 @@ class _Running:
         key = (job.queue, job.id)
         with _lock:
             waiting = _queued.pop(key, None)
-            _started.pop(key, None)
-            _started[key] = True
-            if len(_started) > _REMEMBERED:
-                _started.popitem(last=False)
+            _running[key] = _running.get(key, 0) + 1
         self._trace = waiting[1] if waiting else _http.trace.get()
         # The running job is work before the queued one ends, so the
         # service is never idle in between.
@@ -121,6 +115,13 @@ class _Running:
             _http.trace.reset(self._token)
         except ValueError:
             pass
+        key = (job.queue, job.id)
+        with _lock:
+            left = _running.get(key, 1) - 1
+            if left > 0:
+                _running[key] = left
+            else:
+                _running.pop(key, None)
         if error is None:
             job._probe.record(job._body("finished"), self._trace)
         else:
