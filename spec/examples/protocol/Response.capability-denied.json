@@ -1,0 +1,16 @@
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "error": {
+    "code": -32014,
+    "message": "GET https://api.stripe.com/v1/tokens needs pass_through, which session s4 was not granted",
+    "data": {
+      "kind": "capability_denied",
+      "candidates": [],
+      "choices": [{ "value": "pass_through", "detail": "reach the real network through declared pass-through hosts" }],
+      "next": [
+        { "method": "session.new", "params": { "capabilities": ["pass_through", "promote", "fork"] }, "why": "start a session that may pass through" }
+      ]
+    }
+  }
+}

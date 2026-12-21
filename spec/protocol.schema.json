@@ -56,8 +56,21 @@
         "snapshot.save",
         "snapshot.restore",
         "timeline.diverge",
-        "contract.check"
+        "contract.check",
+        "handle.read",
+        "session.fork",
+        "session.promote",
+        "graph.gaps"
       ]
+    },
+    "McpToolName": {
+      "description": "The MCP tool that serves a method: the method's name with each . replaced by _, such as session_new for session.new. Every method has exactly one tool and every tool is a method; see spec/agents.md.",
+      "type": "string",
+      "pattern": "^[a-z]+(_[a-z]+)+$"
+    },
+    "BoundedMethods": {
+      "description": "The methods whose replies can grow. Each takes max_bytes (65536 when absent) and its reply reports bytes and lists handles for the parts it cut, which handle.read returns. See spec/agents.md.",
+      "const": ["tree.get", "timeline.query", "timeline.diverge", "contract.check", "build.run", "test.run", "handle.read", "graph.gaps"]
     },
     "Error": {
       "description": "Every error is actionable: it says what kind of failure it is, lists candidates where a choice was ambiguous, and lists the valid next calls.",
@@ -72,6 +85,11 @@
           "properties": {
             "kind": { "$ref": "#/$defs/ErrorKind" },
             "candidates": { "type": "array", "items": { "$ref": "#/$defs/Candidate" } },
+            "choices": {
+              "description": "For a value that named nothing, such as a test, run, service or capability: the values that would have, closest first.",
+              "type": "array",
+              "items": { "$ref": "#/$defs/Choice" }
+            },
             "next": { "type": "array", "items": { "$ref": "#/$defs/NextCall" } }
           },
           "additionalProperties": false
@@ -90,8 +108,16 @@
         "not_actionable",
         "not_idle",
         "not_implemented",
-        "tool_error"
+        "tool_error",
+        "capability_denied"
       ]
+    },
+    "Choice": {
+      "description": "A value that would have named something, with what it names.",
+      "type": "object",
+      "required": ["value"],
+      "properties": { "value": { "type": "string" }, "detail": { "type": "string" } },
+      "additionalProperties": false
     },
     "Candidate": {
       "type": "object",
@@ -107,7 +133,8 @@
       "required": ["method"],
       "properties": {
         "method": { "$ref": "#/$defs/Method" },
-        "params": { "type": "object" }
+        "params": { "type": "object" },
+        "why": { "description": "What the call would do about the error, in one line.", "type": "string" }
       },
       "additionalProperties": false
     },
@@ -501,10 +528,19 @@
     "SessionNewParams": {
       "type": "object",
       "properties": {
-        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "capabilities": {
+          "description": "The capabilities to grant the session. Absent: all of them. Present: only these, and a call that needs another fails with capability_denied. The daemon enforces them, whichever client asked.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/Capability" },
+          "uniqueItems": true
+        },
         "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" }
       },
       "additionalProperties": false
+    },
+    "Capability": {
+      "description": "What a session may do beyond driving its app in its world. pass_through: requests may reach the real network through declared pass-through hosts. record: tapes may be recorded. real_clock: the session may run on a real clock. promote: session.promote may write test code. fork: session.fork may branch new sessions from its runs.",
+      "enum": ["pass_through", "record", "real_clock", "promote", "fork"]
     },
     "SessionNewResult": {
       "type": "object",
@@ -512,6 +548,7 @@
       "properties": {
         "session": { "type": "string" },
         "run": { "type": "string" },
+        "capabilities": { "description": "The capabilities granted.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
         "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
       },
       "additionalProperties": false
@@ -659,13 +696,14 @@
       "properties": {
         "events": { "type": "array", "items": { "$ref": "timeline.schema.json#/$defs/Event" } },
         "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } },
         "next_seq": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
     "BuildRunParams": {
       "type": "object",
-      "properties": { "targets": { "type": "array", "items": { "type": "string" } } },
+      "properties": { "targets": { "type": "array", "items": { "type": "string" } }, "max_bytes": { "type": "integer", "minimum": 1 } },
       "additionalProperties": false
     },
     "TestRunParams": {
@@ -673,7 +711,8 @@
       "required": ["selection"],
       "properties": {
         "selection": { "enum": ["all", "affected"] },
-        "filter": { "type": "string" }
+        "filter": { "type": "string" },
+        "max_bytes": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false
     },
@@ -695,7 +734,9 @@
             },
             "additionalProperties": false
           }
-        }
+        },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "description": "When items were cut to fit max_bytes: handles for the rest, for handle.read.", "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "additionalProperties": false
     },
@@ -820,7 +861,8 @@
         "run": { "type": "string" },
         "checked": { "type": "integer", "minimum": 0 },
         "findings": { "type": "array", "items": { "$ref": "#/$defs/ContractFinding" } },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "additionalProperties": false
     },
@@ -945,7 +987,8 @@
         "same_inputs": { "type": "boolean" },
         "first": { "$ref": "#/$defs/Divergence" },
         "nondeterminism": { "type": "object", "properties": { "escaped": { "type": "string" } }, "additionalProperties": false },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "if": { "properties": { "outcome": { "const": "diverged" } } },
       "then": { "required": ["first"] },
@@ -1002,6 +1045,122 @@
         "baseline_seq": { "type": "integer", "minimum": 0 }
       },
       "anyOf": [{ "required": ["seq"] }, { "required": ["baseline_seq"] }],
+      "additionalProperties": false
+    },
+    "HandleReadParams": {
+      "description": "Reads a part a bounded reply cut, by the handle it gave. A handle lasts as long as the run or session it came from; an unknown or expired one fails with not_found, whose next call is the method that gave it.",
+      "type": "object",
+      "required": ["handle"],
+      "properties": { "handle": { "$ref": "#/$defs/Handle" }, "max_bytes": { "type": "integer", "minimum": 1 } },
+      "additionalProperties": false
+    },
+    "HandleReadResult": {
+      "description": "The part: value is what the cut reply left out at that place, in the shape it would have had there (a Node for a subtree, an array of events, of run items or of findings). Cut again to fit max_bytes, it lists handles of its own.",
+      "type": "object",
+      "required": ["value", "bytes", "handles"],
+      "properties": {
+        "value": {},
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "additionalProperties": false
+    },
+    "SessionForkParams": {
+      "description": "Branches a new session from a point in a run: the daemon restores the nearest snapshot at or before seq and replays the run's actions up to and including seq in the run's world, then hands the session over. capabilities are granted as on session.new, and never more than the forked run's session had. Needs the fork capability on the session that made the run.",
+      "type": "object",
+      "required": ["run", "seq"],
+      "properties": {
+        "run": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" }, "uniqueItems": true }
+      },
+      "additionalProperties": false
+    },
+    "SessionForkResult": {
+      "description": "The new session and its run, where it was forked from, the snapshot it was restored from (absent when it started empty), and how many actions were replayed to reach the point.",
+      "type": "object",
+      "required": ["session", "run", "from", "replayed", "capabilities"],
+      "properties": {
+        "session": { "type": "string" },
+        "run": { "type": "string" },
+        "from": {
+          "type": "object",
+          "required": ["run", "seq"],
+          "properties": { "run": { "type": "string" }, "seq": { "type": "integer", "minimum": 0 } },
+          "additionalProperties": false
+        },
+        "snapshot": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "replayed": { "type": "integer", "minimum": 0 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" } }
+      },
+      "additionalProperties": false
+    },
+    "SessionPromoteParams": {
+      "description": "Writes a session's actions and assertions so far as a test: name is the test's name, language the test code's (typescript, against client/ts), path the file to write relative to plumb.toml (the daemon picks one beside the package's other suites when absent). The code finds elements by role and name only, opens with a comment linking the session's run, and contains no sleeps. Needs the promote capability. A session that used pass-through network cannot be promoted: it fails with capability_denied, whose next call is a tape recording.",
+      "type": "object",
+      "required": ["session", "name", "language"],
+      "properties": {
+        "session": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
+        "language": { "const": "typescript" },
+        "path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "SessionPromoteResult": {
+      "description": "Where the test was written, its name as RunItem.name will give it, the run it was promoted from, the code written, and the tape and snapshot it needs (written beside it when the session recorded any).",
+      "type": "object",
+      "required": ["path", "test", "run", "code"],
+      "properties": {
+        "path": { "type": "string" },
+        "test": { "type": "string" },
+        "run": { "type": "string" },
+        "code": { "type": "string" },
+        "tape": { "type": "string" },
+        "snapshot": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
+      },
+      "additionalProperties": false
+    },
+    "GraphGapsParams": {
+      "description": "Lists what a change leaves untested. base is the commit to compare the working tree with (the nearest ancestor with an accepted baseline when absent). lists narrows the reply to some of the lists. max_bytes bounds it.",
+      "type": "object",
+      "properties": {
+        "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "lists": { "type": "array", "items": { "$ref": "#/$defs/GapList" }, "minItems": 1, "uniqueItems": true },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "GapList": {
+      "description": "run: tests the change reaches in the graph, cheapest first. unexercised: new elements or transitions on affected screens that no test drives. unverified: changed code whose output can be corrupted without any selected test failing. blocked: tests not run because an earlier contract or test they depend on failed.",
+      "enum": ["run", "unexercised", "unverified", "blocked"]
+    },
+    "GraphGapsResult": {
+      "description": "Each list's findings, for the lists asked for. bytes and handles as in every bounded reply.",
+      "type": "object",
+      "required": ["base", "bytes", "handles"],
+      "properties": {
+        "base": { "type": "string" },
+        "run": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "unexercised": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "unverified": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "blocked": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
+      },
+      "additionalProperties": false
+    },
+    "GapFinding": {
+      "description": "One finding: a stable id, the graph node it is about (a test, a screen element, a service endpoint, a module), a one-line report, the tests involved, and the calls that would act on it, such as session.fork from the nearest snapshot for an unexercised element.",
+      "type": "object",
+      "required": ["id", "target", "line", "next"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^g:[A-Za-z0-9._-]+$" },
+        "target": { "type": "string", "minLength": 1 },
+        "line": { "type": "string", "minLength": 1 },
+        "tests": { "type": "array", "items": { "type": "string" } },
+        "next": { "type": "array", "items": { "$ref": "#/$defs/NextCall" } }
+      },
       "additionalProperties": false
     },
     "FrameRef": {

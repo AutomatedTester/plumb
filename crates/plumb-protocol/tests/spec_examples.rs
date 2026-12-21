@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use plumb_protocol::{
     protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
-        ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Locator, Node,
+        ContractCheckParams, ContractCheckResult, DivergeParams, GraphGapsParams, GraphGapsResult,
+        HandleReadParams, HandleReadResult, SessionForkParams, SessionForkResult,
+        SessionPromoteParams, SessionPromoteResult, DivergeResult, Locator, Node,
         ProbeClockConfig, ProbeClockState, ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot,
         Request, Response, RunResult, ServiceProbeCommand, ServiceProbeMessage, SessionNewParams,
         SessionNewResult, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
@@ -96,6 +98,14 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "SnapshotRestoredBody" => roundtrip_as::<SnapshotRestoredBody>(value),
         "Origin" => roundtrip_as::<Origin>(value),
         "ContractCheckParams" => roundtrip_as::<ContractCheckParams>(value),
+        "HandleReadParams" => roundtrip_as::<HandleReadParams>(value),
+        "HandleReadResult" => roundtrip_as::<HandleReadResult>(value),
+        "SessionForkParams" => roundtrip_as::<SessionForkParams>(value),
+        "SessionForkResult" => roundtrip_as::<SessionForkResult>(value),
+        "SessionPromoteParams" => roundtrip_as::<SessionPromoteParams>(value),
+        "SessionPromoteResult" => roundtrip_as::<SessionPromoteResult>(value),
+        "GraphGapsParams" => roundtrip_as::<GraphGapsParams>(value),
+        "GraphGapsResult" => roundtrip_as::<GraphGapsResult>(value),
         "ContractCheckResult" => roundtrip_as::<ContractCheckResult>(value),
         "ServiceBody" => roundtrip_as::<ServiceBody>(value),
         "ServiceProbeMessage" => roundtrip_as::<ServiceProbeMessage>(value),
@@ -403,4 +413,64 @@ fn database_inputs_fold_into_a_snapshots_inputs() {
         "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60",
         "databases fold in by name, whatever order they are given in"
     );
+}
+
+/// Every method has exactly one MCP tool and one CLI command, and each maps
+/// back to it. See spec/agents.md.
+#[test]
+fn every_method_has_one_mcp_tool_and_one_cli_command() {
+    use plumb_protocol::protocol::Method;
+    let tool_name = validator("protocol", "McpToolName");
+    let mut tools = std::collections::HashSet::new();
+    let mut commands = std::collections::HashSet::new();
+    for m in Method::ALL {
+        let tool = m.mcp_tool();
+        assert!(tool_name.is_valid(&Value::from(tool.clone())), "{tool}");
+        assert_eq!(Method::from_mcp_tool(&tool), Some(m));
+        assert!(tools.insert(tool));
+        let [noun, verb] = m.cli_command();
+        assert_eq!(format!("{noun}.{verb}"), m.as_str());
+        assert!(commands.insert((noun, verb)));
+    }
+    assert_eq!(Method::SessionNew.mcp_tool(), "session_new");
+    assert_eq!(Method::from_mcp_tool("no_such_tool"), None);
+}
+
+/// Each method whose reply can grow takes max_bytes, and its reply
+/// reports bytes and handles.
+#[test]
+fn bounded_methods_take_a_limit_and_report_size_and_handles() {
+    use plumb_protocol::protocol::Method;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let defs = &schema["$defs"];
+    let bounded: Vec<&str> = defs["BoundedMethods"]["const"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    for m in Method::ALL {
+        assert_eq!(m.is_bounded(), bounded.contains(&m.as_str()), "{}", m.as_str());
+        if !m.is_bounded() {
+            continue;
+        }
+        let name = m.as_str();
+        let params = &defs[m.params_def().unwrap()]["properties"];
+        assert!(params.get("max_bytes").is_some(), "{name} takes no max_bytes");
+        let result = &defs[m.result_def().unwrap()]["properties"];
+        assert!(result.get("bytes").is_some(), "{name} reports no bytes");
+        assert!(result.get("handles").is_some(), "{name} lists no handles");
+    }
+    assert_eq!(bounded.len(), Method::ALL.iter().filter(|m| m.is_bounded()).count());
+}
+
+#[test]
+fn capabilities_match_the_schema() {
+    use plumb_protocol::protocol::Capability;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let names: Vec<Value> = Capability::ALL
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect();
+    assert_eq!(schema["$defs"]["Capability"]["enum"], Value::Array(names));
 }

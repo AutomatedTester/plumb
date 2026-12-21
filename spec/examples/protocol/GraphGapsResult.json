@@ -1,0 +1,16 @@
+{
+  "base": "5eeb30a0f1c3d6e2b9a4c7d8e1f2a3b4c5d6e7f8",
+  "run": [{ "id": "g:run.1", "target": "npm:checkout::shows the total", "line": "reaches pricing/quote.py through POST /quote", "tests": ["npm:checkout::shows the total"], "next": [{ "method": "test.run", "params": { "selection": "affected" } }] }],
+  "unexercised": [
+    {
+      "id": "g:unexercised.1",
+      "target": "screen:cart/button \"Apply\"",
+      "line": "the cart screen gained a button \"Apply\" that no test presses",
+      "next": [{ "method": "session.fork", "params": { "run": "r20", "seq": 41 }, "why": "start from the nearest snapshot with the cart open" }]
+    }
+  ],
+  "unverified": [],
+  "blocked": [{ "id": "g:blocked.1", "target": "contract:pricing POST /quote", "line": "contract.check failed for pricing, so 6 client tests were not run", "tests": ["npm:checkout::shows the total"], "next": [{ "method": "contract.check", "params": { "service": "pricing", "direction": "receiver" } }] }],
+  "bytes": 1300,
+  "handles": []
+}
