@@ -218,7 +218,7 @@ test("Session.fork is one session.fork call, and the session knows where it came
     session: "s2",
     run: "r2",
     from: { run: "r1", seq: 12 },
-    snapshot: "signed-in",
+    snapshot: `sha256:${"a".repeat(64)}`,
     replayed: 3,
     capabilities: ["promote"],
   });
@@ -237,8 +237,11 @@ test("promote is one session.promote call for the session, in TypeScript", async
   assert.deepEqual(await session.promote("pays"), promoted);
   daemon.answers.push(promoted);
   await session.promote("pays", { path: "app/pays.test.ts" });
+  daemon.answers.push(promoted);
+  await session.promote("pays", { path: undefined });
   assert.deepEqual(daemon.calls, [
     { method: "session.promote", params: { session: "s1", name: "pays", language: "typescript" } },
     { method: "session.promote", params: { session: "s1", name: "pays", language: "typescript", path: "app/pays.test.ts" } },
+    { method: "session.promote", params: { session: "s1", name: "pays", language: "typescript" } },
   ]);
 });
