@@ -291,6 +291,7 @@ async fn a_session_starts_while_a_test_run_is_running() {
     .await
     .unwrap();
     let session = plumb_daemon::engine::Session {
+        capabilities: plumb_protocol::protocol::Capability::ALL.to_vec(),
         id: "s-1".into(),
         run: "r-1".into(),
         test: Some("fake:lib-tests".into()),
