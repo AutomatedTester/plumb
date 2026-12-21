@@ -11,7 +11,7 @@ license.workspace = true
 plumb-daemon.workspace = true
 plumb-engine.workspace = true
 plumb-build.workspace = true
-plumb-protocol.workspace = true
+plumb-protocol = { workspace = true, features = ["validate"] }
 plumb-browser.workspace = true
 plumb-world.workspace = true
 clap.workspace = true

@@ -5,12 +5,13 @@
 //! unknown run), 3 Plumb itself failed (a tool error, never a pass or fail).
 
 mod client;
+mod methods;
 mod tapes;
 mod watch;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use client::{Client, Failure};
 use plumb_daemon::Daemon;
 use plumb_engine::Wired;
@@ -28,12 +29,7 @@ const BAD_REQUEST: u8 = 2;
 const TOOL_ERROR: u8 = 3;
 
 #[derive(Parser)]
-#[command(
-    name = "plumb",
-    version,
-    about = "Build and test web and mobile apps",
-    after_help = "Exit codes: 0 pass, 1 fail, 2 bad request, 3 tool error (Plumb itself failed)."
-)]
+#[command(name = "plumb", version, about = "Build and test web and mobile apps")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -257,7 +253,23 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let code = match Cli::parse().command {
+    // `plumb <noun> <verb>` calls a protocol method (spec/agents.md); the
+    // short commands (`plumb test`, `plumb build`) keep their meaning when
+    // no verb follows.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(method) = methods::method_of(&args) {
+        return ExitCode::from(methods::command(method, &args[2..]).await);
+    }
+    let help = format!(
+        "{}\nExit codes: 0 pass, 1 fail, 2 bad request, 3 tool error (Plumb itself failed).",
+        methods::listing()
+    );
+    let matches = Cli::command().after_help(help).get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
+    let code = match cli.command {
         Command::Up {
             listen,
             view,
@@ -468,7 +480,12 @@ async fn run(
     let result: RunResult = serde_json::from_value(value).map_err(|e| {
         Failure::Transport(format!("daemon sent an unreadable {label} result: {e}"))
     })?;
+    Ok(print_run(label, &result))
+}
 
+/// Prints each item of a run and a summary, and returns the exit code for
+/// the run's outcome.
+fn print_run(label: &str, result: &RunResult) -> u8 {
     let mut counts = [0usize; 4];
     for item in &result.items {
         let (index, word) = match item.outcome {
@@ -500,7 +517,7 @@ async fn run(
         Outcome::ToolError => ("tool_error", TOOL_ERROR),
     };
     println!("{label} {}: {word} ({detail})", result.run);
-    Ok(code)
+    code
 }
 
 /// Prints the first divergence of a run from its baseline.
@@ -509,6 +526,11 @@ async fn diverge(client: &mut Client, params: DivergeParams) -> Result<u8, Failu
     let value = client.call(Method::TimelineDiverge, params).await?;
     let result: DivergeResult = serde_json::from_value(value)
         .map_err(|e| Failure::Transport(format!("daemon sent an unreadable divergence: {e}")))?;
+    print_diverge(result)
+}
+
+/// Prints a divergence in one line; 0 when the runs match, 1 when not.
+fn print_diverge(result: DivergeResult) -> Result<u8, Failure> {
     let first = match (result.outcome, result.first) {
         (DivergeOutcome::Same, _) => {
             println!(
