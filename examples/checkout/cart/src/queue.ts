@@ -126,15 +126,25 @@ export class Queue {
 
   async #run(job: { id: string; kind: string; payload: unknown }): Promise<void> {
     const handler = this.#handlers[job.kind];
+    // The row is marked inside the run, so the job is work until it says
+    // done or failed, and a service that looks idle has no job half-way.
+    let marked = false;
     try {
-      await this.#report(NAME, job.kind, String(job.id)).run(() => {
-        if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
-        return handler(job.payload);
+      await this.#report(NAME, job.kind, String(job.id)).run(async () => {
+        try {
+          if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
+          await handler(job.payload);
+          await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await this.#pool.query("UPDATE jobs SET status = 'failed', last_error = $2, updated_at = $3 WHERE id = $1", [job.id, message, this.#now()]);
+          marked = true;
+          throw error;
+        }
       });
-      await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await this.#pool.query("UPDATE jobs SET status = 'failed', last_error = $2, updated_at = $3 WHERE id = $1", [job.id, message, this.#now()]);
+      // A failure the row records is the job's; marking it failed is not.
+      if (!marked) throw error;
     }
   }
 }

@@ -88,7 +88,7 @@ it to the probe by that name, so settling does not wait for it.
 The queue reports each job to the Node.js service probe with
 `job("jobs", kind, id)` (`probe/node`): queued once the transaction that
 made it due commits, or the retry or a restart queues it again, and run
-through it. So under Plumb a receipt is work from the order until it is
+through it, up to marking its row done or failed. So under Plumb a receipt is work from the order until it is
 sent, in the checkout's trace, and settling waits for it, though it runs
 after the response. Without Plumb the report only runs the job. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
@@ -163,3 +163,8 @@ The tests against Postgres start a throwaway server of their own (see
 `scripts/postgres.ts`): Postgres from `PLUMB_POSTGRES_BIN`, `pg_config` or
 `/usr/lib/postgresql/<version>/bin`. Postgres will not run as root. Without
 a usable Postgres those tests skip, unless `PLUMB_REQUIRE_POSTGRES=1`.
+
+`test/probe.test.ts` runs the cart with the Node.js service probe loaded
+(`probe/node/dist/probe.js`, from `npm run build -w @plumb/probe-node`)
+against a small fake daemon, and checks that a paid order's receipt is
+work, in the checkout's trace, until its job is marked done.
