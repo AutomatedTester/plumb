@@ -172,11 +172,16 @@ fn unverified(
         }
     }
     let open = |root: &Path| Driver::for_repo(root);
-    let checked = plumb_gaps::check(root, &changed, reached, BUDGET, &open)?;
+    let checked = plumb_gaps::check(root, &changed, reached, BUDGET, &open);
     let mut found = Vec::new();
     // Functions with one thing in the way of telling share a finding.
     let mut untold: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    // A getter and its setter share a name: the second's id says so.
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
     for c in checked {
+        let nth = seen.entry((c.path.clone(), c.name.clone())).or_default();
+        *nth += 1;
+        let nth = nth.to_string();
         let at = format!("{} ({}:{})", c.name, c.path, c.line);
         let (node, passed, skipped) = match c.verdict {
             Verdict::Noticed => continue,
@@ -203,7 +208,7 @@ fn unverified(
             n => format!("when {at} {wrong}, all {n} tests that run still pass{skipped}"),
         };
         found.push(GapFinding {
-            id: id(base, &["unverified", &c.path, &c.name]),
+            id: id(base, &["unverified", &c.path, &c.name, &nth]),
             target: node,
             line,
             tests: Some(passed),

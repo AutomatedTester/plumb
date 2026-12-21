@@ -2,19 +2,24 @@
 //! it), every cargo, npm and Python command Plumb runs is logged to stderr
 //! with its time, so a slow run says where the time went. With
 //! `PLUMB_LOG_DIR` set, each command's output is also kept there, one file
-//! per command, so CI can show what a test printed after the run.
+//! per command, so CI can show what a test printed after the run. A caller
+//! can also limit how long the commands run in one repository may take.
 
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Runs `cmd` like [`Command::output`], logging its time when
 /// `PLUMB_TIMINGS` is set.
 pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
     let start = Instant::now();
-    let out = cmd.output();
+    let out = match limit_of(cmd) {
+        Some(until) => output_until(cmd, until),
+        None => cmd.output(),
+    };
     if std::env::var_os("PLUMB_TIMINGS").is_some_and(|v| !v.is_empty()) {
         eprintln!("{}", line(tool, cmd.get_args(), start.elapsed()));
     }
@@ -26,6 +31,85 @@ pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
         }
     }
     out
+}
+
+/// The repositories whose commands have a limit, and when it is up.
+static LIMITS: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// Commands run in `root` or below are stopped once `limit` is up, for as
+/// long as the result is kept.
+pub(crate) fn limit(root: &Path, limit: Duration) -> Limited {
+    let entry = (root.to_path_buf(), Instant::now() + limit);
+    limits().push(entry.clone());
+    Limited(entry)
+}
+
+pub(crate) struct Limited((PathBuf, Instant));
+
+impl Drop for Limited {
+    fn drop(&mut self) {
+        limits().retain(|l| *l != self.0);
+    }
+}
+
+fn limits() -> MutexGuard<'static, Vec<(PathBuf, Instant)>> {
+    LIMITS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn limit_of(cmd: &Command) -> Option<Instant> {
+    let dir = cmd.get_current_dir()?;
+    limits()
+        .iter()
+        .filter(|(root, _)| dir.starts_with(root))
+        .map(|(_, until)| *until)
+        .min()
+}
+
+/// [`Command::output`], but at `until` the command and all it started are
+/// killed, and that is an error.
+fn output_until(cmd: &mut Command, until: Instant) -> io::Result<Output> {
+    // A group of its own, so that what it starts can be killed with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= until {
+            #[cfg(unix)]
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stderr(Stdio::null())
+                .status();
+            let _ = child.kill();
+            child.wait()?;
+            let why = "it took longer than it was given";
+            return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let all = |from: mpsc::Receiver<Vec<u8>>| from.recv().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout: all(stdout),
+        stderr: all(stderr),
+    })
+}
+
+/// Reads `from` to its end on a thread of its own, so a full pipe never
+/// holds the command up.
+fn read(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        if let Some(mut from) = from {
+            let _ = from.read_to_end(&mut all);
+        }
+        let _ = tx.send(all);
+    });
+    rx
 }
 
 /// The log line for one command: `plumb: <secs>s <tool> <args>`.
@@ -134,5 +218,28 @@ mod tests {
             line("npm", [OsStr::new("test")], Duration::from_millis(400)),
             "plumb:    0.4s npm test"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_limit_is_killed_with_all_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let limited = limit(dir.path(), Duration::from_millis(300));
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).current_dir(dir.path());
+            output("sh", &mut cmd)
+        };
+        // The one it started would write the file well after the limit.
+        let err = sh("(sleep 1; touch late) & wait").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!dir.path().join("late").exists());
+        drop(limited);
+        assert_eq!(sh("printf ok").unwrap().stdout, b"ok");
+        let _limited = limit(dir.path(), Duration::from_secs(60));
+        assert_eq!(sh("printf ok").unwrap().stdout, b"ok");
     }
 }

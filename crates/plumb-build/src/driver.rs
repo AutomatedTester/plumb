@@ -58,7 +58,7 @@ impl Report {
 pub struct Driver {
     root: PathBuf,
     state_dir: PathBuf,
-    adapters: Vec<Box<dyn BuildAdapter>>,
+    pub(crate) adapters: Vec<Box<dyn BuildAdapter>>,
 }
 
 impl Driver {
@@ -388,7 +388,7 @@ impl Driver {
     }
 
     /// The graph, and which adapter owns each target.
-    fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
+    pub(crate) fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
         let (targets, owner) = self.targets()?;
         Ok((Graph::new(&self.root, &targets)?, owner))
     }

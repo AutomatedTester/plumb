@@ -53,16 +53,22 @@ pub struct Function {
     pub corrupted: String,
 }
 
+/// What changed lines are in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The functions, each with its output corrupted, as they come.
+    pub functions: Vec<Function>,
+    /// The first changed line of code that is in none of them: outside
+    /// functions, or in a constructor. Imports and types are not counted,
+    /// as they do nothing.
+    pub outside: Option<usize>,
+}
+
 /// The named functions of `source` that hold a line of `changed` (first and
-/// last lines, from 1), each with its output corrupted, in the order they
-/// appear. A line in a callback belongs to the named function around it;
+/// last lines, from 1), and the code that is in none. A line in a callback belongs to the named function around it;
 /// blank lines and comments belong to none. `None` when `source` does not
 /// parse.
-pub fn functions(
-    language: Language,
-    source: &str,
-    changed: &[(usize, usize)],
-) -> Option<Vec<Function>> {
+pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -> Option<Found> {
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).ok()?;
     let tree = parser.parse(source, None)?;
@@ -73,6 +79,7 @@ pub fn functions(
     let mut all = Vec::new();
     named_in(root, source, &mut all);
     let mut found: Vec<Node> = Vec::new();
+    let mut outside = None;
     for (i, line) in source.lines().enumerate() {
         let number = i + 1;
         let is_changed = changed.iter().any(|(a, b)| (*a..=*b).contains(&number));
@@ -100,19 +107,55 @@ pub fn functions(
             true => around.copied().into_iter().collect(),
             false => starts,
         };
-        for f in of_line {
+        // A class cannot be made without its constructor, so doing nothing
+        // is not an output it could have.
+        let is_constructor =
+            |f: &Node| f.kind() == "method_definition" && named(*f, source) == Some("constructor");
+        let does_something = of_line.is_empty() && node.is_some_and(|n| runs(n, root));
+        if does_something || of_line.iter().any(is_constructor) {
+            outside = outside.or(Some(number));
+        }
+        for f in of_line.into_iter().filter(|f| !is_constructor(f)) {
             if !found.contains(&f) {
                 found.push(f);
             }
         }
     }
     found.sort_by_key(Node::start_byte);
-    Some(
-        found
+    Some(Found {
+        functions: found
             .into_iter()
             .filter_map(|f| corrupt(language, source, f))
             .collect(),
-    )
+        outside,
+    })
+}
+
+/// Whether the code at `node`, outside any function, does something when it
+/// runs: not an import, a type, a function's or class's own line, or a
+/// closing bracket.
+fn runs(node: Node, root: Node) -> bool {
+    if !node.is_named() && matches!(node.kind(), "}" | ")" | "]" | "};" | ";" | "class" | "@") {
+        return false;
+    }
+    let mut node = Some(node);
+    while let Some(n) = node.filter(|n| *n != root) {
+        if matches!(
+            n.kind(),
+            "import_statement"
+                | "import_from_statement"
+                | "future_import_statement"
+                | "interface_declaration"
+                | "type_alias_declaration"
+                | "ambient_declaration"
+                | "export_clause"
+                | "decorator"
+        ) {
+            return false;
+        }
+        node = n.parent();
+    }
+    true
 }
 
 /// Every named function under `node`, in the order they start.
@@ -165,8 +208,25 @@ fn named<'a>(node: Node, source: &'a str) -> Option<&'a str> {
     }
     let own = node.child_by_field_name("name");
     let name = own.or_else(|| {
-        let parent = node.parent()?;
+        let mut parent = node.parent()?;
+        // `const Cart = memo(() => ...)`.
+        while matches!(parent.kind(), "arguments" | "parenthesized_expression")
+            || (parent.kind() == "call_expression"
+                && matches!(
+                    parent.parent().map(|p| p.kind()),
+                    Some("arguments" | "variable_declarator")
+                ))
+        {
+            parent = parent.parent()?;
+        }
+        if parent.kind() == "export_statement" {
+            // `export default () => ...`: the word names it.
+            let mut cursor = parent.walk();
+            let word = parent.children(&mut cursor).find(|c| c.kind() == "default");
+            return word;
+        }
         let field = match parent.kind() {
+            "assignment_expression" => "left",
             "variable_declarator" | "public_field_definition" => "name",
             "field_definition" => "property",
             "pair" => "key",
@@ -186,11 +246,6 @@ struct Edit {
 
 fn corrupt(language: Language, source: &str, function: Node) -> Option<Function> {
     let name = named(function, source)?;
-    // A class cannot be made without its constructor, so doing nothing is
-    // not an output it could have.
-    if function.kind() == "method_definition" && name == "constructor" {
-        return None;
-    }
     let body = function.child_by_field_name("body")?;
     let mut edits = Vec::new();
     let mut returned = Vec::new();
@@ -210,6 +265,9 @@ fn corrupt(language: Language, source: &str, function: Node) -> Option<Function>
     }
     // What a generator returns is seldom read: what it yields is its output.
     if edits.is_empty() || yields {
+        if is_empty(body) {
+            return None;
+        }
         edits = vec![do_nothing(language, source, body)?];
     }
     let mut corrupted = source.to_owned();
@@ -266,6 +324,20 @@ fn holds_yield(body: Node) -> bool {
     found
 }
 
+/// Whether a function with this body does nothing as it is.
+fn is_empty(body: Node) -> bool {
+    let mut cursor = body.walk();
+    let empty = body.named_children(&mut cursor).all(|n| match n.kind() {
+        "comment" | "pass_statement" | "empty_statement" => true,
+        "return_statement" => n.named_child_count() == 0,
+        "expression_statement" => n
+            .named_child(0)
+            .is_some_and(|c| matches!(c.kind(), "string" | "ellipsis")),
+        _ => false,
+    });
+    empty
+}
+
 /// A `return` before anything else in `body`.
 fn do_nothing(language: Language, source: &str, body: Node) -> Option<Edit> {
     if language != Language::Python {
@@ -306,7 +378,7 @@ fn wrong(language: Language, value: &str) -> String {
         Language::Python => format!(
             "(lambda w: lambda v: w(w, v))(lambda w, v: \
              (not v) if isinstance(v, bool) \
-             else v + 1 if isinstance(v, (int, float)) \
+             else (v + 1 if v == v and v + 1 != v else 0) if isinstance(v, (int, float)) \
              else v + \"~\" if isinstance(v, str) \
              else v + b\"~\" if isinstance(v, bytes) \
              else ({{k: w(w, x) for k, x in v.items()}} or {{\"~\": 1}}) if type(v) is dict \
@@ -315,7 +387,7 @@ fn wrong(language: Language, value: &str) -> String {
         ),
         Language::JavaScript => format!("({})(({value}))", javascript("v", "")),
         Language::TypeScript | Language::Tsx => {
-            format!("(({})(({value})) as never)", javascript("v: any", ": any"))
+            format!("(({})(({value})) as any)", javascript("v: any", ": any"))
         }
     }
 }
@@ -330,7 +402,8 @@ fn javascript(v: &str, any: &str) -> String {
     };
     format!(
         "function w({v}){any} {{ \
-         if (typeof v === \"number\" || typeof v === \"bigint\") return (v{as_any})+(typeof v === \"bigint\" ? BigInt(1){as_any} : 1); \
+         if (typeof v === \"number\") return Object.is(v + 1, v) ? 0 : v + 1; \
+         if (typeof v === \"bigint\") return ~v; \
          if (typeof v === \"string\") return v + \"~\"; \
          if (typeof v === \"boolean\") return !v; \
          if (v == null) return \"~\"; \
@@ -340,6 +413,5 @@ fn javascript(v: &str, any: &str) -> String {
          if (p !== null && Object.getPrototypeOf(p) !== null) return null; \
          const e = Object.entries(v); \
          return e.length ? Object.fromEntries(e.map(({pair}) => [k, w(x)])) : {{ \"~\": 1 }}; }}",
-        as_any = if any.is_empty() { "" } else { " as any" },
     )
 }

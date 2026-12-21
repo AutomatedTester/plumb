@@ -7,8 +7,13 @@
 //! does.
 //!
 //! Only functions are corrupted, in Python, JavaScript and TypeScript: not
-//! code outside functions, and not constructors. Rust is not corrupted yet,
-//! and a caller can say so with [`is_rust`].
+//! code outside functions, and not constructors, which come out as unknown.
+//! Rust is not corrupted yet, and a caller can say so with [`is_rust`].
+//!
+//! The copy is what makes this safe, and what can make it wrong: a test
+//! that reads the original, or an old build, never sees the corruption, and
+//! seems not to notice it. So what the tests read is built again after each
+//! change, and the copy leads nowhere back (see [`copy`]).
 
 pub mod copy;
 pub mod corrupt;
@@ -23,7 +28,7 @@ use copy::Copy;
 use corrupt::{Function, Language};
 use plumb_build::{driver::Driver, impact::Reached};
 use plumb_protocol::{
-    protocol::{ItemOutcome, RunItem, Selection, TestRunParams},
+    protocol::{ItemOutcome, RunItem},
     tool::ToolResult,
 };
 
@@ -72,12 +77,12 @@ pub fn is_rust(path: &str) -> bool {
 fn is_test(path: &str) -> bool {
     let (dirs, file) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = file.split('.').next().unwrap_or(file);
+    let words: Vec<&str> = stem.split(['_', '-']).collect();
     dirs.split('/')
         .any(|d| matches!(d, "test" | "tests" | "__tests__"))
-        || stem.starts_with("test_")
-        || stem.ends_with("_test")
-        || stem == "conftest"
-        || [".test.", ".spec.", ".e2e.", ".component."]
+        || matches!(words.first(), Some(&"test" | &"tests" | &"conftest"))
+        || words.last() == Some(&"test")
+        || [".test.", ".spec.", ".e2e."]
             .iter()
             .any(|m| file.contains(m))
 }
@@ -102,12 +107,11 @@ pub fn check(
     reached: &[Reached],
     budget: Duration,
     open: &dyn Fn(&Path) -> Driver,
-) -> ToolResult<Vec<Checked>> {
-    let start = Instant::now();
+) -> Vec<Checked> {
     let mut out = Vec::new();
-    // Made when first needed, as is each node's run on the code as it is.
-    let mut copy: Option<(Copy, Driver)> = None;
-    let mut sound: BTreeMap<&str, Result<(), String>> = BTreeMap::new();
+    // Made when first needed.
+    let mut bench: Option<Result<Bench, String>> = None;
+    let until = Instant::now() + budget;
     for file in changed {
         let Some(language) = Language::of(&file.path).filter(|_| !is_test(&file.path)) else {
             continue;
@@ -117,44 +121,86 @@ pub fn check(
             .iter()
             .filter(|n| n.changes.contains(&file.path))
             .collect();
-        // No test reaches it, or it is gone.
-        let Ok(source) = std::fs::read_to_string(root.join(&file.path)) else {
+        // With none, no test reaches it.
+        let Some(first) = nodes.first() else {
             continue;
         };
-        if nodes.is_empty() {
-            continue;
-        }
-        let found = corrupt::functions(language, &source, &file.lines).unwrap_or_default();
-        for function in found {
-            let spent = start.elapsed() > budget;
-            let verdict = if let Some(why) = nodes.iter().find_map(|n| unfit(n)) {
-                why
-            } else if spent {
-                Verdict::Unknown {
-                    node: nodes[0].node.clone(),
-                    why: format!("the {} s for checking were up", budget.as_secs()),
-                }
-            } else {
-                if copy.is_none() {
-                    let made = Copy::of(root)?;
-                    let driver = open(made.root());
-                    copy = Some((made, driver));
-                }
-                let (copy, driver) = copy.as_ref().expect("just made");
-                verdict(
-                    copy, driver, &nodes, &mut sound, &file.path, &source, &function,
-                )?
-            };
+        let mut say = |name: &str, line: usize, returns: bool, verdict: Verdict| {
             out.push(Checked {
                 path: file.path.clone(),
-                name: function.name,
-                line: function.line,
-                returns: function.returns,
+                name: name.to_owned(),
+                line,
+                returns,
                 verdict,
             });
+        };
+        let unknown = |why: &str| Verdict::Unknown {
+            node: first.node.clone(),
+            why: why.to_owned(),
+        };
+        let source = match std::fs::read_to_string(root.join(&file.path)) {
+            Ok(source) => source,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                say(
+                    "the file",
+                    1,
+                    true,
+                    unknown(&format!("a file cannot be read: {e}")),
+                );
+                continue;
+            }
+        };
+        let Some(found) = corrupt::functions(language, &source, &file.lines) else {
+            say("the file", 1, true, unknown("a file does not parse"));
+            continue;
+        };
+        for function in found.functions {
+            let unfit = nodes.iter().find_map(|n| unfit(n));
+            let verdict = unfit.unwrap_or_else(|| {
+                if Instant::now() >= until {
+                    return unknown(&format!("the {} s for checking were up", budget.as_secs()));
+                }
+                let bench = bench.get_or_insert_with(|| {
+                    leads_back(root)?;
+                    let copy = Copy::of(root).map_err(|e| e.to_string())?;
+                    Ok(Bench {
+                        driver: open(copy.root()),
+                        copy,
+                        until,
+                        sound: BTreeMap::new(),
+                        stale: None,
+                    })
+                });
+                match bench {
+                    Ok(bench) => bench
+                        .verdict(&nodes, &file.path, &source, &function)
+                        .unwrap_or_else(|e| unknown(&bench.copy.unplaced(&e.to_string()))),
+                    Err(why) => unknown(&format!("the repository cannot be copied: {why}")),
+                }
+            });
+            say(&function.name, function.line, function.returns, verdict);
+        }
+        if let Some(line) = found.outside {
+            let why = "only functions are checked this way, and not constructors";
+            say("the other code that changed", line, true, unknown(why));
         }
     }
-    Ok(out)
+    out
+}
+
+/// An error when the environment sends imports to the original at `root`,
+/// so that tests in the copy would never see it corrupted.
+fn leads_back(root: &Path) -> Result<(), String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    for name in ["PYTHONPATH", "NODE_PATH"] {
+        let paths = std::env::var_os(name).unwrap_or_default();
+        let into = |p: std::path::PathBuf| p.canonicalize().is_ok_and(|p| p.starts_with(&root));
+        if std::env::split_paths(&paths).any(into) {
+            return Err(format!("{name} would lead its tests to the original"));
+        }
+    }
+    Ok(())
 }
 
 /// Why `node`'s tests cannot say whether a function matters.
@@ -172,94 +218,140 @@ fn unfit(node: &Reached) -> Option<Verdict> {
     })
 }
 
-fn verdict<'a>(
-    copy: &Copy,
-    driver: &Driver,
-    nodes: &[&'a Reached],
-    sound: &mut BTreeMap<&'a str, Result<(), String>>,
-    path: &str,
-    source: &str,
-    function: &Function,
-) -> ToolResult<Verdict> {
-    // A test that fails in the copy anyway would seem to notice everything.
-    for node in nodes {
-        let works = sound
-            .entry(&node.node)
-            .or_insert_with(|| match run(driver, node) {
-                Ran::Passed { .. } => Ok(()),
-                Ran::Failed => Err("its tests fail in a copy of the repository".into()),
-                Ran::Broken(why) => Err(format!("in a copy of the repository, {why}")),
-            });
-        if let Err(why) = works {
-            return Ok(Verdict::Unknown {
-                node: node.node.clone(),
-                why: why.clone(),
-            });
-        }
-    }
-    copy.write(path, &function.corrupted)?;
-    let mut all = (Vec::new(), 0);
-    let mut verdict = None;
-    for node in nodes {
-        match run(driver, node) {
-            Ran::Passed { passed, skipped } => {
-                all.0.extend(passed);
-                all.1 += skipped;
-            }
-            Ran::Failed => {
-                verdict = Some(Verdict::Noticed);
-                break;
-            }
-            Ran::Broken(why) => {
-                verdict = Some(Verdict::Unknown {
-                    node: node.node.clone(),
-                    why: format!("with it wrong, {why}"),
-                });
-                break;
-            }
-        }
-    }
-    copy.write(path, source)?;
-    Ok(verdict.unwrap_or_else(|| Verdict::Unnoticed {
-        node: nodes[0].node.clone(),
-        passed: all.0,
-        skipped: all.1,
-    }))
+/// The copy, and what is known of the tests in it.
+struct Bench {
+    copy: Copy,
+    driver: Driver,
+    until: Instant,
+    /// How long each node's tests took on the code as it is, or why they
+    /// cannot be used.
+    sound: BTreeMap<String, Result<Duration, String>>,
+    /// The file last corrupted. It is as it was again, but what was built
+    /// from it is not.
+    stale: Option<String>,
 }
 
-/// Runs `node`'s tests in the copy, whatever they did before.
-fn run(driver: &Driver, node: &Reached) -> Ran {
-    let params = TestRunParams {
-        selection: Selection::All,
-        filter: Some(node.members[0].clone()),
-        max_bytes: None,
-    };
-    let items = match driver.test(&params) {
-        Ok(report) => report.items,
-        Err(e) => return Ran::Broken(format!("its tests did not run: {e}")),
-    };
-    let unbuilt = |i: &&RunItem| {
-        i.outcome == ItemOutcome::Fail
-            && i.reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with("build failed"))
-    };
-    if items.iter().any(|i| i.outcome == ItemOutcome::ToolError) {
-        return Ran::Broken("its tests did not run".into());
+impl Bench {
+    fn verdict(
+        &mut self,
+        nodes: &[&Reached],
+        path: &str,
+        source: &str,
+        function: &Function,
+    ) -> ToolResult<Verdict> {
+        if self.stale.as_deref().is_some_and(|stale| stale != path) {
+            let stale = self.stale.take().expect("just seen");
+            self.build(&stale)?;
+        }
+        // A test that fails in the copy anyway would seem to notice
+        // everything.
+        for node in nodes {
+            if !self.sound.contains_key(&node.node) {
+                // Built from the last corruption of this same file.
+                if let Some(stale) = self.stale.take() {
+                    self.build(&stale)?;
+                }
+                let start = Instant::now();
+                let works = match self.run(node, self.left()) {
+                    Ran::Passed { .. } => Ok(start.elapsed()),
+                    Ran::Failed => Err("its tests fail in a copy of the repository".into()),
+                    Ran::Broken(why) => Err(format!("in a copy of the repository, {why}")),
+                };
+                self.sound.insert(node.node.clone(), works);
+            }
+            if let Err(why) = &self.sound[&node.node] {
+                return Ok(Verdict::Unknown {
+                    node: node.node.clone(),
+                    why: why.clone(),
+                });
+            }
+        }
+        self.stale = Some(path.to_owned());
+        self.copy.write(path, &function.corrupted)?;
+        let verdict = self.noticed(nodes, path);
+        self.copy.write(path, source)?;
+        verdict
     }
-    if items.iter().any(|i| unbuilt(&i)) {
-        return Ran::Broken("it does not build".into());
+
+    /// What `nodes` make of the copy with `path` corrupted.
+    fn noticed(&self, nodes: &[&Reached], path: &str) -> ToolResult<Verdict> {
+        let unknown = |node: &Reached, why: String| Verdict::Unknown {
+            node: node.node.clone(),
+            why,
+        };
+        if !self.build(path)? {
+            return Ok(unknown(nodes[0], "with it wrong, it does not build".into()));
+        }
+        let mut all = (Vec::new(), 0);
+        for node in nodes {
+            // Wrong code can wait for ever; a test that does has noticed.
+            let took = self.sound[&node.node].clone().unwrap_or_default();
+            let limit = took * 3 + Duration::from_secs(10);
+            let start = Instant::now();
+            match self.run(node, limit.min(self.left())) {
+                Ran::Passed { passed, skipped } => {
+                    all.0.extend(passed);
+                    all.1 += skipped;
+                }
+                Ran::Failed => return Ok(Verdict::Noticed),
+                Ran::Broken(_) if start.elapsed() >= limit => return Ok(Verdict::Noticed),
+                Ran::Broken(why) => return Ok(unknown(node, format!("with it wrong, {why}"))),
+            }
+        }
+        Ok(Verdict::Unnoticed {
+            node: nodes[0].node.clone(),
+            passed: all.0,
+            skipped: all.1,
+        })
     }
-    if items.iter().any(|i| i.outcome == ItemOutcome::Fail) {
-        return Ran::Failed;
+
+    /// Builds what the tests a change to `path` reaches read from other
+    /// targets: whether it all built.
+    fn build(&self, path: &str) -> ToolResult<bool> {
+        for target in self.driver.built_between(&[path.into()])? {
+            if !self.driver.build_alone(&target, self.left())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
-    let of = |outcome| items.iter().filter(move |i| i.outcome == outcome);
-    let passed: Vec<String> = of(ItemOutcome::Pass).map(|i| i.name.clone()).collect();
-    if passed.is_empty() {
-        return Ran::Broken("none of its tests ran".into());
+
+    fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
     }
-    Ran::Passed {
-        passed,
-        skipped: of(ItemOutcome::Skipped).count(),
+
+    /// Runs `node`'s tests in the copy.
+    fn run(&self, node: &Reached, limit: Duration) -> Ran {
+        let items = match self.driver.test_alone(&node.node, limit) {
+            Ok(items) => items,
+            Err(e) => {
+                let why = self.copy.unplaced(&e.to_string());
+                return Ran::Broken(format!("its tests did not run ({why})"));
+            }
+        };
+        let unbuilt = |i: &RunItem| {
+            i.outcome == ItemOutcome::Fail
+                && i.reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("build failed"))
+        };
+        if items.iter().any(|i| i.outcome == ItemOutcome::ToolError) {
+            return Ran::Broken("its tests did not run".into());
+        }
+        if items.iter().any(unbuilt) {
+            return Ran::Broken("it does not build".into());
+        }
+        if items.iter().any(|i| i.outcome == ItemOutcome::Fail) {
+            return Ran::Failed;
+        }
+        let of = |outcome| items.iter().filter(move |i| i.outcome == outcome);
+        let passed: Vec<String> = of(ItemOutcome::Pass).map(|i| i.name.clone()).collect();
+        if passed.is_empty() {
+            return Ran::Broken("none of its tests ran".into());
+        }
+        Ran::Passed {
+            passed,
+            skipped: of(ItemOutcome::Skipped).count(),
+        }
     }
 }
