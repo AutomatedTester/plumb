@@ -10,7 +10,7 @@ use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
         ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, ItemOutcome, Method,
-        RunItem,
+        RunItem, Selection, TestRunParams,
     },
     timeline::{RunOutcome, Stream},
     tool::ToolResult,
@@ -164,6 +164,7 @@ impl Repo {
 }
 
 /// Which code a run is of.
+#[derive(Clone, Copy)]
 enum At {
     /// The base commit's.
     Base,
@@ -241,6 +242,7 @@ async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
     ];
     let paid = [button(3, "Coupon", press), button(4, "Print", press)];
     r.record("r2", "shop::pays", At::Now, &[&opened, &paid], &[pay]);
+    r.record("r0", "shop::waits", At::Base, &[&old], &[]);
     r.record("r3", "shop::waits", At::Now, &[&opened], &[]);
     let found = r.unexercised().await;
     assert_eq!(
@@ -257,12 +259,12 @@ async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
         ["shop::pays", "shop::waits"]
     );
     // Before the first action, and at the end of the run.
-    let fork = |f: &GapFinding| (f.next[0].method, f.next[0].params.clone().unwrap());
+    let fork = |f: &GapFinding| (f.next[1].method, f.next[1].params.clone().unwrap());
     let from = |seq: u64| (Method::SessionFork, json!({"run": "r2", "seq": seq}));
     assert_eq!(fork(&found[0]), from(0));
     assert_eq!(fork(&found[1]), from(2));
-    assert_eq!(found[1].next[1].method, Method::SessionNew);
-    assert_eq!(found[1].next[1].params, Some(json!({"test": "shop::pays"})));
+    assert_eq!(found[1].next[0].method, Method::SessionNew);
+    assert_eq!(found[1].next[0].params, Some(json!({"test": "shop::pays"})));
 
     // A test that presses Coupon closes its finding; the other keeps its id.
     r.record("r4", "shop::uses", At::Now, &[&opened, &paid], &["Coupon"]);
@@ -301,7 +303,7 @@ async fn what_cannot_be_told_is_said_rather_than_left_out() {
     let found = r.unexercised().await;
     assert_eq!(
         lines(&found),
-        ["npm:shop: its tests have not run on this code, so what is new on its screens is not known yet"]
+        ["npm:shop: its tests have not run on this code, so whether its screens show anything new is not known yet"]
     );
     assert_eq!(found[0].next[0].method, Method::TestRun);
 
@@ -316,6 +318,132 @@ async fn what_cannot_be_told_is_said_rather_than_left_out() {
             &r.base[..12]
         )]
     );
+}
+
+#[tokio::test]
+async fn a_test_yet_to_run_on_this_code_may_act_on_the_element() {
+    let r = Repo::new();
+    let old = [button(1, "Pay", &["press"])];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.record("r2", "shop::waits", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    let new = [button(2, "Coupon", &["press"])];
+    r.record("r3", "shop::waits", At::Now, &[&new], &[]);
+    assert_eq!(
+        lines(&r.unexercised().await),
+        ["the new button \"Coupon\" in region \"Payment\" is on screen in 1 test and no test acts on it so far; shop::pays has not passed on this code"]
+    );
+}
+
+#[tokio::test]
+async fn a_screen_only_a_new_test_opens_may_not_be_new() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let old = [button(1, "Pay", press)];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::pays", At::Now, &[&old], &[]);
+    r.record(
+        "r3",
+        "shop::settings",
+        At::Now,
+        &[&[button(2, "Theme", press)]],
+        &[],
+    );
+    assert_eq!(
+        lines(&r.unexercised().await),
+        [format!(
+            "the button \"Theme\" in region \"Payment\", new or on a screen no test opened at {}, is on screen in 1 test and no test acts on it",
+            &r.base[..12]
+        )]
+    );
+
+    // Against a later base, the baseline is still the older commit's.
+    git(r.dir.path(), &["commit", "-qam", "edit"]);
+    r.write("shop/main.ts", "edited again");
+    r.record(
+        "r4",
+        "shop::pays",
+        At::Now,
+        &[&[button(3, "Gift", press)]],
+        &[],
+    );
+    let found = r.gaps(against("HEAD", &[GapList::Unexercised])).await;
+    let line = &found.unexercised.unwrap()[0].line;
+    let since = format!("\"Payment\", new since {}, is on", &r.base[..12]);
+    assert!(line.contains(&since), "{line}");
+}
+
+#[tokio::test]
+async fn tests_that_ran_and_recorded_no_screens_say_so_only_if_they_used_to() {
+    let r = Repo::new();
+    r.write("shop/main.ts", "edited");
+    // Never recorded and never run here: it might have screens.
+    assert_eq!(r.unexercised().await.len(), 1);
+    let run = |filter: &str| TestRunParams {
+        selection: Selection::Affected,
+        filter: Some(filter.into()),
+        max_bytes: None,
+    };
+    r.engine.test("t1", run("npm:shop")).await.unwrap();
+    assert_eq!(lines(&r.unexercised().await), [""; 0], "it has none");
+    // A test the code no longer has once drove the app: nothing to say.
+    r.record("r1", "shop::renamed", At::Base, &[&[]], &[]);
+    assert_eq!(lines(&r.unexercised().await), [""; 0]);
+    // Its screens still count as what was there before.
+    let pay = [button(1, "Pay", &["press"])];
+    r.record("r5", "shop::renamed", At::Base, &[&pay], &[]);
+    r.record("r6", "shop::pays", At::Now, &[&pay], &[]);
+    assert_eq!(lines(&r.unexercised().await), [""; 0]);
+    let gone = r.dir.path().join("target/timelines/runs/r6");
+    std::fs::remove_dir_all(gone).unwrap();
+    // One it still has did too, and this time recorded nothing.
+    r.record("r2", "shop::pays", At::Base, &[&[]], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        ["npm:shop: its tests ran on this code but recorded no screens, as they have before, so what is new on them is not known"]
+    );
+    let next = found[0].next[0].params.clone();
+    assert_eq!(
+        next,
+        Some(json!({"selection": "all", "filter": "npm:shop"}))
+    );
+}
+
+#[tokio::test]
+async fn the_nearest_baseline_is_found_across_a_merge() {
+    // base - a - merge(b) - edit; b branches from base.
+    let r = Repo::new();
+    let d = r.dir.path();
+    let commit = |name: &str| {
+        git(d, &["commit", "-q", "--allow-empty", "-m", name]);
+        git(d, &["rev-parse", "HEAD"])
+    };
+    git(d, &["checkout", "-q", "-b", "side"]);
+    let side = commit("b");
+    git(d, &["checkout", "-q", "trunk"]);
+    let main = commit("a");
+    let last = commit("a2");
+    git(d, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    let count = |c: &&String| {
+        let n = git(d, &["rev-list", "--count", &format!("{c}..HEAD")]);
+        n.parse::<u64>().unwrap()
+    };
+    let all = [&r.base, &side, &main, &last];
+    for (n, at) in all.into_iter().enumerate() {
+        let options = RunOptions {
+            started_at: "2026-12-20T10:00:00Z".into(),
+            test: Some("shop::pays".into()),
+            commit: Some(at.clone()),
+            ..RunOptions::default()
+        };
+        let w = r.store.create_run(&format!("r{n}"), options).unwrap();
+        w.finish(RunOutcome::Pass).unwrap();
+        let nearest = all[..=n].iter().copied().min_by_key(count).unwrap();
+        let found = r.gaps(GraphGapsParams::default()).await;
+        assert_eq!(&found.base, nearest, "after {} runs", n + 1);
+    }
 }
 
 #[tokio::test]
@@ -340,7 +468,7 @@ async fn without_a_base_it_is_the_nearest_commit_a_test_passed_at() {
 #[tokio::test]
 async fn a_base_that_names_nothing_lists_the_ones_that_would() {
     let r = Repo::new();
-    for name in ["trnk", "--output=x"] {
+    for name in ["trnk", "--output=x", "^trunk"] {
         let err = r.engine.graph_gaps(against(name, &[])).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotFound, "{name}");
         assert_eq!(err.data.choices.unwrap()[0].value, "trunk");
