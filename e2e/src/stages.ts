@@ -3,7 +3,8 @@
 // daemon's stage names each failing test's first divergence. The run
 // fails at the end if any stage failed.
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 /** One command of the suite, run by the shell from the e2e package. */
 export interface Stage {
@@ -48,7 +49,16 @@ function shell(stage: Stage): Promise<number> {
   });
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+/** Whether this file is the one node was asked to run, through any symlink. */
+function isMain(): boolean {
+  try {
+    return realpathSync(process.argv[1] ?? "") === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const failed = await runStages(STAGES, shell);
   if (failed.length > 0) {
     console.error(`e2e: ${failed.length} of ${STAGES.length} stages failed: ${failed.join(", ")}`);
