@@ -711,17 +711,35 @@ fn changed_timeline(
     infos: &[Run],
     all: Option<&[Run]>,
 ) -> RunItem {
-    let of_test = || {
-        infos
-            .iter()
-            .filter(|r| r.test.as_deref() == Some(&item.name))
-    };
-    let Some(run) = of_test()
-        .rfind(|r| r.outcome == RunOutcome::Pass)
-        .or_else(|| of_test().next_back())
+    let Some(run) = infos
+        .iter()
+        .rfind(|r| r.test.as_deref() == Some(&item.name) && r.outcome == RunOutcome::Pass)
     else {
         return item;
     };
+    // Without a dependency hash no two runs have the same inputs.
+    if run.dep_hash.is_none() {
+        return item;
+    }
+    // The baseline is an earlier invocation's: a test that opens several
+    // sessions makes runs that differ from each other by design.
+    let read;
+    let all = match all {
+        Some(all) => all,
+        None => match store.runs() {
+            Ok(runs) => {
+                read = runs;
+                &read
+            }
+            Err(_) => return item,
+        },
+    };
+    let earlier: Vec<Run> = all
+        .iter()
+        .filter(|r| r.id == run.id || !infos.iter().any(|i| i.id == r.id))
+        .cloned()
+        .collect();
+    let all = Some(earlier.as_slice());
     let params = DivergeParams {
         run: run.id.clone(),
         baseline: None,
