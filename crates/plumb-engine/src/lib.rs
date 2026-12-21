@@ -14,6 +14,7 @@
 //! outlives it.
 
 mod browser;
+mod gate;
 mod snapshots;
 pub mod view;
 pub mod world;
@@ -130,10 +131,10 @@ impl Wired {
         let world = world::load(&root)?;
         world::check(world.as_ref())?;
         Ok(Wired {
-            root,
+            root: root.clone(),
             driver: Arc::new(Mutex::new(driver)),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, world.clone()),
+            browsers: browser::Browsers::new(None, world.clone(), root),
             world,
         })
     }
@@ -156,6 +157,16 @@ impl Wired {
         tokio::task::spawn_blocking(move || first_divergences(&store, &root, items, &runs, None))
             .await
             .unwrap_or(fallback)
+    }
+
+    /// Runs sessions in record mode: requests that no fixture or
+    /// pass-through host answers go to the real network, and each session's
+    /// test gets its tape written when the session ends (`spec/world.md`).
+    pub fn recording_tapes(self) -> Wired {
+        Wired {
+            browsers: self.browsers.recording_tapes(),
+            ..self
+        }
     }
 
     /// `plumb.toml`'s `[world]` table, if it has one.
