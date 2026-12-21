@@ -704,6 +704,7 @@ pub struct Tab {
     browser: Arc<Browser>,
     user_context: String,
     context: String,
+    frames: Frames,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     input: crate::input::Router,
     closed: bool,
@@ -726,12 +727,18 @@ impl Browser {
             .to_owned();
         // From here on, dropping the tab removes the user context.
         let owned = user_context.clone();
+        let frames = Frames::default();
+        // The probe's queue lives as long as the tab and is the first of
+        // its queues, so it follows the tab's frames before any other of
+        // the tab's queues judges an event by them.
+        let following = frames.clone();
         let mut tab = Tab {
             browser: Arc::clone(self),
-            probe: Mutex::new(
-                self.bidi
-                    .events_where(move |e| is_probe_message_from(e, &owned)),
-            ),
+            probe: Mutex::new(self.bidi.events_where(move |e| {
+                following.follow(e);
+                is_probe_message_from(e, &owned)
+            })),
+            frames,
             user_context,
             context: String::new(),
             input: crate::input::Router::default(),
@@ -748,10 +755,18 @@ impl Browser {
             .as_str()
             .ok_or_else(|| internal(format!("browsingContext.create named no context: {opened}")))?
             .to_owned();
+        tab.frames.add(&tab.context);
         self.bidi
             .command(
                 "session.subscribe",
-                json!({"events": ["script.message"], "userContexts": [tab.user_context]}),
+                json!({
+                    "events": [
+                        "script.message",
+                        "browsingContext.contextCreated",
+                        "browsingContext.contextDestroyed",
+                    ],
+                    "userContexts": [tab.user_context],
+                }),
             )
             .await?;
         Ok(tab)
@@ -776,7 +791,13 @@ impl Tab {
         &self,
         keep: impl Fn(&BidiEvent) -> bool + Send + Sync + 'static,
     ) -> mpsc::UnboundedReceiver<BidiEvent> {
-        self.bidi().events_where(keep)
+        let frames = self.frames.clone();
+        self.bidi().events_where(move |e| frames.has(e) && keep(e))
+    }
+
+    /// The browsing contexts of this tab: its page and every frame in it.
+    pub fn frames(&self) -> &Frames {
+        &self.frames
     }
 
     /// The user context this tab owns.
@@ -970,6 +991,63 @@ const DEFAULT_USER_CONTEXT: &str = "default";
 /// Whether an event is a message from the probe in a page of
 /// `user_context`. A browser that does not name the source's user context
 /// is taken to mean the default one.
+/// The browsing contexts of one tab: its page and every frame in it,
+/// followed as frames come and go. Tabs that share a browser share its
+/// BiDi connection, and this tells their events apart.
+#[derive(Debug, Clone, Default)]
+pub struct Frames(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl Frames {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        // A panic while holding the lock leaves the set consistent.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, context: &str) {
+        self.lock().insert(context.to_owned());
+    }
+
+    /// Takes in a frame created in one of these contexts, and lets go of
+    /// a context destroyed with its frames.
+    fn follow(&self, event: &BidiEvent) {
+        match event.method.as_str() {
+            "browsingContext.contextCreated" => {
+                let (Some(context), Some(parent)) = (
+                    event.params["context"].as_str(),
+                    event.params["parent"].as_str(),
+                ) else {
+                    return;
+                };
+                let mut frames = self.lock();
+                if frames.contains(parent) {
+                    frames.insert(context.to_owned());
+                }
+            }
+            "browsingContext.contextDestroyed" => {
+                fn forget(frames: &mut std::collections::HashSet<String>, info: &Value) {
+                    if let Some(context) = info["context"].as_str() {
+                        frames.remove(context);
+                    }
+                    for child in info["children"].as_array().into_iter().flatten() {
+                        forget(frames, child);
+                    }
+                }
+                forget(&mut self.lock(), &event.params);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `event` comes from one of these contexts: its `context`, or
+    /// its source's, names one.
+    pub fn has(&self, event: &BidiEvent) -> bool {
+        let context = event.params["context"]
+            .as_str()
+            .or_else(|| event.params["source"]["context"].as_str());
+        context.is_some_and(|c| self.lock().contains(c))
+    }
+}
+
 fn is_probe_message_from(event: &BidiEvent, user_context: &str) -> bool {
     event.method == "script.message"
         && event.params["channel"] == PROBE_CHANNEL
