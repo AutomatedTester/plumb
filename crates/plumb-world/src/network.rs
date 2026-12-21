@@ -198,6 +198,9 @@ struct State {
     sending: bool,
     /// Whether a released response is still on its way to the page.
     delivering: bool,
+    /// Whether the task has ended (stopped, lost its connection or
+    /// panicked): nothing is sent or delivered any more.
+    ended: bool,
     tool_errors: Vec<String>,
 }
 
@@ -252,7 +255,7 @@ impl Holder {
             progress.as_mut().enable();
             {
                 let state = lock(&self.state);
-                if state.flushing || (!state.sending && !state.delivering) {
+                if state.flushing || state.ended || (!state.sending && !state.delivering) {
                     return;
                 }
             }
@@ -399,7 +402,14 @@ impl Interceptor {
         };
         let (stop, stopped) = oneshot::channel();
         me.stop = Some(stop);
-        me.task = Some(tokio::spawn(task.run(events, stopped)));
+        let ended = Ended {
+            state: me.state.clone(),
+            progress: me.progress.clone(),
+        };
+        me.task = Some(tokio::spawn(async move {
+            let _ended = ended;
+            task.run(events, stopped).await;
+        }));
         Ok(me)
     }
 
@@ -961,6 +971,20 @@ struct Task {
     seen: HashMap<(String, u64), (String, String)>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
+}
+
+/// Marks the task ended when dropped, even by a panic, and wakes whoever
+/// waits on it.
+struct Ended {
+    state: Arc<Mutex<State>>,
+    progress: Arc<Notify>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        lock(&self.state).ended = true;
+        self.progress.notify_waiters();
+    }
 }
 
 impl Task {
