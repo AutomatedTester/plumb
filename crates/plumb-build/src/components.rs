@@ -114,8 +114,13 @@ impl Components {
     }
 
     /// Whether `root`'s `plumb.toml` declares any component.
+    /// A table that does not parse counts, so its error is said rather
+    /// than the components skipped.
     pub fn declared_in(root: &Path) -> bool {
-        Components::new(root).config().is_ok_and(|c| !c.is_empty())
+        std::fs::read_to_string(root.join("plumb.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .is_some_and(|table| table.contains_key("components"))
     }
 
     /// The `[components]` table, by name.
@@ -178,6 +183,12 @@ impl Components {
                 "plumb.toml: the {key} of component {name}, {path}, does not exist"
             )));
         }
+        let real = |p: &Path| std::fs::canonicalize(p).map_err(|e| io(p, e));
+        if !real(&file)?.starts_with(real(&root)?) {
+            return Err(internal(format!(
+                "plumb.toml: the {key} of component {name}, {path}, links outside the repository"
+            )));
+        }
         Ok(file)
     }
 
@@ -195,33 +206,66 @@ impl Components {
             .map(|p| self.file(name, "css", p))
             .collect::<ToolResult<_>>()?;
 
-        let dir = page_dir(&self.root, name);
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(internal(format!("cannot clear {}: {e}", dir.display()))),
-        }
+        // Written beside the page and swapped in whole, so a page being
+        // served never has half its files.
+        let page = page_dir(&self.root, name);
+        let parent = page.parent().expect("a page has a parent directory");
+        std::fs::create_dir_all(parent)
+            .map_err(|e| internal(format!("cannot create {}: {e}", parent.display())))?;
+        let dir = parent.join(format!(".{name}.{}.building", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)
             .map_err(|e| internal(format!("cannot create {}: {e}", dir.display())))?;
+        let written = self.write_page_into(&root, name, c, &module, &harness, &css, &dir);
+        match written {
+            Ok(Ok(())) => {
+                let old = parent.join(format!(".{name}.{}.old", std::process::id()));
+                let _ = std::fs::remove_dir_all(&old);
+                let moved = std::fs::rename(&page, &old).is_ok();
+                let swapped = std::fs::rename(&dir, &page)
+                    .map_err(|e| internal(format!("cannot write {}: {e}", page.display())));
+                if moved {
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+                swapped.map(Ok)
+            }
+            other => {
+                let _ = std::fs::remove_dir_all(&dir);
+                other
+            }
+        }
+    }
 
+    /// Writes component `name`'s harness page into `dir`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_page_into(
+        &self,
+        root: &Path,
+        name: &str,
+        c: &Component,
+        module: &Path,
+        harness: &Path,
+        css: &[PathBuf],
+        dir: &Path,
+    ) -> ToolResult<Result<(), String>> {
         let base = page_url(name);
-        let url_of = |file: &Path| format!("{base}/{}", rel(&root, file));
+        let url_of = |file: &Path| format!("{base}/{}", encode(&rel(root, file)));
         let mut files = BTreeMap::new();
-        let compiled = match compile(&root, &dir, &[&module, &harness])? {
+        let compiled = match compile(root, dir, &[module, harness])? {
             Ok(compiled) => compiled,
             Err(why) => return Ok(Err(why)),
         };
         for r in compiled {
             files.insert(
-                format!("{base}/{r}"),
+                format!("{base}/{}", encode(&r)),
                 Served {
                     file: PathBuf::from(&r),
                     content_type: JS.into(),
                 },
             );
         }
-        for file in &css {
-            let r = rel(&root, file);
+        for file in css {
+            let r = rel(root, file);
             let to = dir.join(&r);
             write(&to, &std::fs::read(file).map_err(|e| io(file, e))?)?;
             files.insert(
@@ -234,14 +278,24 @@ impl Components {
         }
 
         let quote = |s: &str| serde_json::to_string(s).expect("a string serializes");
+        // The modules load lazily, so one that throws as it loads fails
+        // the mount, naming its error, rather than leaving a page with no
+        // way to mount.
         let entry = format!(
             "// Written by Plumb: mounts component {name} when Plumb asks.\n\
-             import * as harness from {harness};\n\
-             import * as exports from {module};\n\
+             const ready = Promise.all([import({harness}), import({module})]);\n\
+             ready.catch(() => {{}});\n\
              const root = document.getElementById({root_id});\n\
-             const component = exports[{export}];\n\
              let mounted = false;\n\
              async function mount(props) {{\n\
+             \x20 let harness, exports;\n\
+             \x20 try {{\n\
+             \x20   [harness, exports] = await ready;\n\
+             \x20 }} catch (e) {{\n\
+             \x20   throw new Error(`the component's modules did not load: ${{e instanceof Error ? e.message : String(e)}}`);\n\
+             \x20 }}\n\
+             \x20 const component = exports[{export}];\n\
+             \x20 if (component === undefined) throw new Error({no_export});\n\
              \x20 if (mounted) {{\n\
              \x20   if (typeof harness.unmount === \"function\") await harness.unmount(root);\n\
              \x20   else root.replaceChildren();\n\
@@ -250,10 +304,15 @@ impl Components {
              \x20 await harness.mount(root, component, props);\n\
              }}\n\
              Object.defineProperty(globalThis, \"__plumbMount\", {{ value: mount }});\n",
-            harness = quote(&url_of(&harness)),
-            module = quote(&url_of(&module)),
+            harness = quote(&url_of(harness)),
+            module = quote(&url_of(module)),
             root_id = quote(ROOT_ID),
             export = quote(c.export_name()),
+            no_export = quote(&format!(
+                "{} has no export {}",
+                rel(root, module),
+                c.export_name()
+            )),
         );
         let entry_file = PathBuf::from("__plumb").join("mount.js");
         write(&dir.join(&entry_file), entry.as_bytes())?;
@@ -477,7 +536,7 @@ impl BuildAdapter for Components {
 const COMPILE: &str = r#"
 import { stripTypeScriptTypes } from "node:module";
 import { SourceTextModule } from "node:vm";
-import { readFileSync, writeFileSync, mkdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 const { root, out, entries } = JSON.parse(readFileSync(0, "utf8"));
 const rel = (file) => relative(root, file).split(sep).join("/");
@@ -522,7 +581,8 @@ while (todo.length > 0) {
     if (!isFile(target)) {
       fail(`${rel(file)} imports ${JSON.stringify(spec)}, which names no file: the harness page serves modules as written, so name the file with its extension`);
     }
-    if (relative(root, target).startsWith("..")) {
+    const real = relative(realpathSync(root), realpathSync(target));
+    if (relative(root, target).startsWith("..") || real.startsWith("..")) {
       fail(`${rel(file)} imports ${JSON.stringify(spec)}, which is outside the repository`);
     }
     if (!/\.([mc]?[jt]sx?)$/.test(target)) {
@@ -580,6 +640,21 @@ fn compile(root: &Path, out: &Path, entries: &[&Path]) -> ToolResult<Result<Vec<
             String::from_utf8_lossy(&done.stderr).trim()
         ))),
     }
+}
+
+/// A path from the repository as a URL path: each segment percent-encoded
+/// but for what a URL path never misreads, so the browser asks for the
+/// file by exactly this path.
+fn encode(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `file` relative to `root`, with `/` separators.
