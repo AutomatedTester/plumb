@@ -15,6 +15,7 @@ import nodeCrypto from "node:crypto";
 import { installClock, installRandom, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
 import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, type RequestBody, type Trace } from "./http.ts";
 import { onModule } from "./modules.ts";
+import { idleJob, jobs, type Job, type JobBody, type JobProbe } from "./jobs.ts";
 import { instrumentPg, type QueryBody, type QueryProbe } from "./pg.ts";
 import { connect as wsConnect, type Socket } from "./ws.ts";
 import { Work, type WorkItem } from "./work.ts";
@@ -42,6 +43,11 @@ export interface ServiceApi {
    * work is periodic.
    */
   declare(id: string, detail?: string): () => void;
+  /**
+   * A job on a queue, which the application reports as it queues and runs
+   * it: work while queued and while running, recorded at each step.
+   */
+  job(queue: string, kind: string, id: string): Job;
   /** Whether the probe is connected to the daemon. */
   readonly connected: boolean;
 }
@@ -50,7 +56,7 @@ const API_KEY = "__plumbService";
 
 /** The API with no daemon: declaring work does nothing. */
 function idleApi(): ServiceApi {
-  return { declare: () => () => {}, connected: false };
+  return { declare: () => () => {}, job: (queue, kind, id) => idleJob(queue, kind, id), connected: false };
 }
 
 export interface StartOptions {
@@ -210,11 +216,11 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
 
   const process_ = `service:${service}`;
   const now = clock ? () => clock.now : () => performance.now();
-  const httpProbe: HttpProbe & QueryProbe = {
+  const httpProbe: HttpProbe & QueryProbe & JobProbe = {
     work,
     trace: new AsyncLocalStorage<Trace | undefined>(),
     now,
-    record(body: RequestBody | QueryBody, trace: Trace | undefined) {
+    record(body: RequestBody | QueryBody | JobBody, trace: Trace | undefined) {
       const origin = trace ? { process: process_, trace_id: trace.trace_id, span_id: trace.span_id } : { process: process_ };
       send({ type: "record", origin, body });
     },
@@ -279,6 +285,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
 
   const api: ServiceApi = {
     declare: (id, detail) => work.declare(id, detail),
+    job: jobs(httpProbe),
     get connected() {
       return open;
     },

@@ -45,9 +45,28 @@ done();
 ```
 
 or, without the package, through `globalThis.__plumbService?.declare(id)`.
-Both do nothing when the service runs without Plumb.
 
-Not yet: job records (`job` in `ServiceBody`), `pg` cursors and streams,
+It reports the jobs it queues and runs with `job(queue, kind, id)`: a job
+is work from when it is queued until it starts, and while it runs, and is
+recorded queued, started, and finished or failed, in the trace it was
+queued in, which it also runs in:
+
+```js
+import { job } from "@plumb/probe-node";
+// After the transaction that queued it commits:
+job("jobs", "order-email", String(id)).queued();
+// In the worker:
+await job("jobs", "order-email", String(id)).run(() => sendEmail(payload));
+```
+
+`run` gives back what its function does, and throws on what it throws
+(recorded as failed, with the error's message). Without the package it is
+`globalThis.__plumbService?.job`. All of these do nothing, or only run
+the job, when the service runs without Plumb. A job queued in one process and
+run in another stays work in the first, so that service never settles:
+call `queued()` only where the same process runs the job.
+
+Not yet: `pg` cursors and streams,
 and `http2` servers.
 
 ```sh
