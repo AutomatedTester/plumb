@@ -60,6 +60,11 @@ test("a code the database does not know is refused", { skip }, async () => {
   assert.deepEqual(r, { status: 422, body: { error: "unknown_code", code: "SAVE99" } });
 });
 
+test("a code whose lowest tier the subtotal misses says how much more is needed", { skip }, async () => {
+  const r = await post("/quote", { lines: [{ sku: "MUG", quantity: 1 }], code: "BULK" });
+  assert.deepEqual(r, { status: 422, body: { error: "code_needs_more", code: "BULK", min_subtotal_cents: 5000 } });
+});
+
 test("healthz answers once the database is reachable", { skip }, async () => {
   const r = await fetch(new URL("/healthz", pricing!.url));
   assert.equal(r.status, 200);

@@ -71,6 +71,11 @@ class AppTest(AioHTTPTestCase):
             self.assertEqual(r.status, 400)
             self.assertEqual(await r.json(), {"error": "bad_json"})
 
+    async def test_a_body_that_is_not_utf8_is_400(self):
+        async with self.client.post("/quote", data=b"\xff", headers={"content-type": "application/json"}) as r:
+            self.assertEqual(r.status, 400)
+            self.assertEqual(await r.json(), {"error": "bad_json"})
+
     async def test_lines_must_be_a_list(self):
         async with self.client.post("/quote", json={"lines": "MUG"}) as r:
             self.assertEqual(r.status, 422)
