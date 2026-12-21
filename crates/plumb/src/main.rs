@@ -205,39 +205,68 @@ fn engine() -> Result<Wired, String> {
 /// (143 or 130). The caller then shuts its daemon down, closing the
 /// browsers it keeps warm, which a process killed outright leaves behind.
 /// A second signal while that runs exits at once.
-async fn stopped() -> u8 {
-    let code = first_signal().await;
-    tokio::spawn(async {
-        let again = first_signal().await;
-        std::process::exit(i32::from(again));
-    });
-    code
+///
+/// The handlers are in place when this returns, before the future is
+/// first polled: a signal that comes as soon as the daemon says it is
+/// listening still stops it cleanly.
+fn stopped() -> impl std::future::Future<Output = u8> {
+    let mut signals = Signals::new();
+    async move {
+        let code = signals.next().await;
+        tokio::spawn(async move {
+            let again = signals.next().await;
+            std::process::exit(i32::from(again));
+        });
+        code
+    }
 }
 
-async fn first_signal() -> u8 {
+/// The signals that stop Plumb, listened for from when it is made.
+struct Signals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            (Ok(mut term), Ok(mut int)) => {
-                tokio::select! {
-                    _ = term.recv() => 143,
-                    _ = int.recv() => 130,
-                }
-            }
-            // Without signal handlers, only an outright kill stops it.
-            _ => std::future::pending().await,
+    both: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let both = match (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                (Ok(term), Ok(int)) => Some((term, int)),
+                _ => None,
+            };
+            Self { both }
         }
+        #[cfg(not(unix))]
+        Self {}
     }
-    #[cfg(not(unix))]
-    {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
+
+    /// The next signal's exit code.
+    async fn next(&mut self) -> u8 {
+        #[cfg(unix)]
+        {
+            match &mut self.both {
+                Some((term, int)) => {
+                    tokio::select! {
+                        _ = term.recv() => 143,
+                        _ = int.recv() => 130,
+                    }
+                }
+                // Without signal handlers, only an outright kill stops it.
+                None => std::future::pending().await,
+            }
         }
-        130
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            130
+        }
     }
 }
 
