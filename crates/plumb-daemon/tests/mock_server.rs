@@ -71,6 +71,10 @@ fn valid_params(method: Method) -> Value {
         Method::SessionPromote => json!({"session": "s1", "name": "t", "language": "typescript"}),
         Method::GraphGaps => json!({}),
         Method::AppLifecycle => json!({"session": "s1", "event": "background"}),
+        Method::HttpSend => {
+            json!({"session": "s1", "service": "cart", "method": "GET", "path": "/"})
+        }
+        Method::ComponentMount => json!({"session": "s1", "component": "badge"}),
         Method::SnapshotRestore => {
             json!({"session": "s1", "id": format!("sha256:{}", "cd".repeat(32))})
         }

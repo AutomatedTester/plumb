@@ -1,7 +1,9 @@
 //! The build driver: adapters to each project's own compiler, joined into one
 //! hashed, acyclic dependency graph.
 //!
-//! - [`cargo::Cargo`] and [`npm::Npm`] wrap each ecosystem's own tools.
+//! - [`cargo::Cargo`] and [`npm::Npm`] wrap each ecosystem's own tools;
+//!   [`components::Components`] builds the harness pages of the components
+//!   `plumb.toml` declares and runs their tests.
 //! - [`graph::Graph`] joins their targets into one acyclic graph, hashing
 //!   each node over its inputs and its dependencies' hashes.
 //! - [`driver::Driver`] builds and tests through the adapters, skipping a
@@ -12,6 +14,7 @@
 //! every call with a tool error.
 
 pub mod cargo;
+pub mod components;
 pub mod driver;
 pub mod files;
 pub mod graph;
