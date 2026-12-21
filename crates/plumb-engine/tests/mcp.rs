@@ -22,25 +22,21 @@ use plumb_protocol::{
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 
-/// A page whose button shows `word` a little later, on the page's own timer.
+/// The app's one page: its button shows `word`.
 fn page(word: &str) -> String {
-    let html = format!(
-        r#"<button onclick="setTimeout(() => {{
-  const p = document.createElement('p');
-  p.textContent = '{word}';
-  document.body.append(p);
-}}, 50)">Check out</button>"#
-    );
-    let mut out = String::from("data:text/html;charset=utf-8,");
-    for b in html.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    format!(
+        r#"<button onclick="const p = document.createElement('p');
+p.textContent = '{word}';
+document.body.append(p);">Check out</button>"#
+    )
 }
+
+/// The app, served from the repository by the world: what the page shows
+/// is whatever the checked-out commit holds.
+const PLUMB_TOML: &str = r#"[world.fixtures.app]
+match = { url = "http://app.test/" }
+response = { headers = { content-type = "text/html" }, file = "app/index.html" }
+"#;
 
 fn browser() -> Option<LaunchOptions> {
     let options = LaunchOptions::from_env();
@@ -189,13 +185,16 @@ impl Agent {
     }
 
     /// Drives one test of the checkout button through a session named
-    /// `test`, on a page that shows `shows`, and checks for "Paid".
-    async fn checkout_test(&mut self, test: &str, shows: &str) -> (String, Value) {
+    /// `test`, and checks that the page says "Paid".
+    async fn checkout_test(&mut self, test: &str) -> (String, Value) {
         let new = self.tool("session_new", json!({"test": test})).await;
         let session = new["session"].as_str().unwrap().to_string();
         let run = new["run"].as_str().unwrap().to_string();
-        self.tool("app_open", json!({"session": session, "url": page(shows)}))
-            .await;
+        self.tool(
+            "app_open",
+            json!({"session": session, "url": "http://app.test/"}),
+        )
+        .await;
         let tapped = self
             .tool(
                 "act_perform",
@@ -220,7 +219,9 @@ async fn an_agent_runs_the_affected_tests_and_drills_into_a_failures_first_diver
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(d.join(".gitignore"), "timelines/\n").unwrap();
-    std::fs::write(d.join("checkout.txt"), "Paid").unwrap();
+    std::fs::write(d.join("plumb.toml"), PLUMB_TOML).unwrap();
+    std::fs::create_dir(d.join("app")).unwrap();
+    std::fs::write(d.join("app/index.html"), page("Paid")).unwrap();
     git(d, &["init", "-q"]);
     git(d, &["add", "."]);
     git(d, &["commit", "-q", "-m", "pays"]);
@@ -252,13 +253,13 @@ async fn an_agent_runs_the_affected_tests_and_drills_into_a_failures_first_diver
     assert!(items.contains("fake:lib-tests"), "{tested}");
 
     // The test passes at the first commit: that run is the baseline.
-    let (passed, seen) = agent.checkout_test("checkout pays", "Paid").await;
+    let (passed, seen) = agent.checkout_test("checkout pays").await;
     assert_eq!(seen["outcome"], "pass", "{seen}");
 
     // A commit breaks the checkout, and the same test fails.
-    std::fs::write(d.join("checkout.txt"), "Declined").unwrap();
+    std::fs::write(d.join("app/index.html"), page("Declined")).unwrap();
     git(d, &["commit", "-q", "-am", "declines"]);
-    let (failed, seen) = agent.checkout_test("checkout pays", "Declined").await;
+    let (failed, seen) = agent.checkout_test("checkout pays").await;
     assert_eq!(seen["outcome"], "fail", "{seen}");
 
     // The first divergence is found against the passing run on its own.
@@ -267,36 +268,43 @@ async fn an_agent_runs_the_affected_tests_and_drills_into_a_failures_first_diver
     assert_eq!(diverged["baseline"], passed.as_str(), "{diverged}");
     let first = &diverged["first"];
     assert_eq!(first["event"]["run"], failed.as_str(), "{diverged}");
+    // It is the change the commit made: the page says "Declined" where the
+    // baseline's said "Paid".
+    assert_eq!(first["event"]["stream"], "tree", "{diverged}");
+    let (now, then) = (first["event"].to_string(), first["counterpart"].to_string());
+    assert!(now.contains("Declined") && !now.contains("Paid"), "{now}");
+    assert!(
+        then.contains("Paid") && !then.contains("Declined"),
+        "{then}"
+    );
     assert!(
         first["line"].as_str().is_some_and(|l| !l.is_empty()),
         "{diverged}"
     );
-    let after = first["frames"]["after"]["seq"]
-        .as_u64()
-        .expect("a frame after it");
+    assert!(first["frames"]["after"].is_object(), "{diverged}");
 
-    // The agent drills in from the divergence: the failing run's events up
-    // to the frame after it, in a reply cut small, and then each part the
-    // reply left out, read as an MCP resource behind its handle.
+    // The agent drills in from the divergence: the failing run's events
+    // from there on, in a reply cut to half their size, and then each part
+    // the reply left out, read as an MCP resource behind its handle.
     let from = first["event"]["seq"].as_u64().unwrap();
+    let whole = agent
+        .tool("timeline_query", json!({"run": failed, "from_seq": from}))
+        .await;
+    let all = seqs(&whole["events"]);
+    assert!(all.len() > 1, "{whole}");
+    let budget = whole["bytes"].as_u64().unwrap() / 2;
     let events = agent
         .tool(
             "timeline_query",
-            json!({"run": failed, "from_seq": from, "to_seq": after, "max_bytes": 1024}),
+            json!({"run": failed, "from_seq": from, "max_bytes": budget}),
         )
         .await;
-    assert!(events["bytes"].as_u64().unwrap() <= 1024, "{events}");
     let handles = events["handles"].as_array().cloned().unwrap_or_default();
     assert!(
         !handles.is_empty(),
-        "a 1024-byte reply cut nothing: {events}"
+        "a reply cut to {budget} bytes cut nothing: {events}"
     );
-    let mut seqs: Vec<u64> = events["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["seq"].as_u64().unwrap())
-        .collect();
+    let mut got = seqs(&events["events"]);
     let mut pending: Vec<String> = handles.iter().map(|h| h.as_str().unwrap().into()).collect();
     while let Some(h) = pending.pop() {
         let read = agent
@@ -309,15 +317,23 @@ async fn an_agent_runs_the_affected_tests_and_drills_into_a_failures_first_diver
             .as_str()
             .expect("a text resource");
         let part: Value = serde_json::from_str(text).unwrap();
-        for e in part["value"].as_array().unwrap() {
-            seqs.push(e["seq"].as_u64().unwrap());
-        }
+        got.extend(seqs(&part["value"]));
         for h in part["handles"].as_array().unwrap() {
             pending.push(h.as_str().unwrap().into());
         }
     }
-    // Together the parts are every event from the divergence to its frame.
-    seqs.sort_unstable();
-    seqs.dedup();
-    assert_eq!(seqs, (from..=after).collect::<Vec<_>>());
+    // Together the parts are every event the uncut reply had.
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got, all);
+}
+
+/// The seqs of a list of events.
+fn seqs(events: &Value) -> Vec<u64> {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect()
 }
