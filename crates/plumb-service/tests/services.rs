@@ -197,8 +197,8 @@ fn a_node_probe_path_with_spaces_is_quoted() {
     let cart = planned.iter().find(|p| p.name == "cart").unwrap();
     let mut env = environment();
     env.inherited.clear();
-    if let Some((load, _, _)) = env.probe.as_mut() {
-        load.node = PathBuf::from("/my plumb/probe.js");
+    if let Some(probes) = env.probe.as_mut() {
+        probes.load.node = PathBuf::from("/my plumb/probe.js");
     }
     assert_eq!(
         env.for_service(cart).unwrap()["NODE_OPTIONS"],
@@ -338,7 +338,13 @@ async fn a_program_that_cannot_start_is_a_tool_error() {
 
 #[test]
 fn env_cannot_set_what_plumb_sets() {
-    for name in ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH", "PLUMB_PROBE_TOKEN"] {
+    for name in [
+        "PORT",
+        "DATABASE_URL",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PLUMB_PROBE_TOKEN",
+    ] {
         let c = config(&format!(
             r#"{{ "services": {{ "x": {{ "start": ["a"], "runtime": "other", "port": 1, "env": {{ "{name}": "v" }} }} }} }}"#
         ));
@@ -350,11 +356,18 @@ fn env_cannot_set_what_plumb_sets() {
 #[test]
 fn a_name_must_be_one_a_variable_can_carry() {
     for name in ["Cart", "plumb", "browser", "9lives"] {
-        let c = config(&format!(r#"{{ "services": {{ "{name}": {{ "start": ["a"], "runtime": "other", "port": 1 }} }} }}"#));
+        let c = config(&format!(
+            r#"{{ "services": {{ "{name}": {{ "start": ["a"], "runtime": "other", "port": 1 }} }} }}"#
+        ));
         assert!(plan(&c, None, Path::new("/")).is_err(), "{name}");
     }
-    let c = config(r#"{ "services": { "x": { "start": ["a"], "runtime": "other", "port": 1, "ready": "/a b\r\n" } } }"#);
-    assert!(plan(&c, None, Path::new("/")).is_err(), "a ready path is one path");
+    let c = config(
+        r#"{ "services": { "x": { "start": ["a"], "runtime": "other", "port": 1, "ready": "/a b\r\n" } } }"#,
+    );
+    assert!(
+        plan(&c, None, Path::new("/")).is_err(),
+        "a ready path is one path"
+    );
 }
 
 #[test]
@@ -373,7 +386,9 @@ async fn a_port_already_taken_is_a_tool_error() {
     let port = taken.local_addr().unwrap().port();
     let (_dir, planned) = python_service(port, None, SERVER);
     let vars = Environment::default().for_service(&planned).unwrap();
-    let e = start(&planned, &vars, Duration::from_secs(5)).await.unwrap_err();
+    let e = start(&planned, &vars, Duration::from_secs(5))
+        .await
+        .unwrap_err();
     assert!(format!("{e:?}").contains("already"), "{e:?}");
 }
 
@@ -385,7 +400,9 @@ async fn output_that_is_not_utf8_is_kept_and_the_service_keeps_writing() {
     );
     let (_dir, planned) = python_service(port, Some("/healthz"), &script);
     let vars = Environment::default().for_service(&planned).unwrap();
-    let running = start(&planned, &vars, Duration::from_secs(20)).await.unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
     let out = running.stop_and_output().await;
     assert!(out.iter().any(|l| l == "after"), "{out:?}");
     assert!(out.iter().any(|l| l.starts_with("bad ")), "{out:?}");
@@ -399,7 +416,9 @@ async fn plumb_s_own_variables_do_not_reach_a_service() {
     let vars = Environment::default().for_service(&planned).unwrap();
     std::env::set_var("PLUMB_LEAK", "yes");
     std::env::set_var("DATABASE_URL", "postgres://elsewhere");
-    let running = start(&planned, &vars, Duration::from_secs(20)).await.unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
     let out = running.stop_and_output().await;
     assert!(out.iter().any(|l| l == "db None None"), "{out:?}");
 }
@@ -416,7 +435,12 @@ async fn stopping_a_service_stops_the_processes_it_started() {
     ));
     let planned = plan(&c, None, dir.path()).unwrap().remove(0);
     let vars = Environment::default().for_service(&planned).unwrap();
-    let running = start(&planned, &vars, Duration::from_secs(20)).await.unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
     running.stop().await.unwrap();
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the server stopped too");
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "the server stopped too"
+    );
 }

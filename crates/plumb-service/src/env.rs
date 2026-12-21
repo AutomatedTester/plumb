@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use plumb_protocol::services::Runtime;
+use plumb_protocol::tool::{ToolError, ToolResult};
 
 use crate::plan::Planned;
 use crate::token::TokenKey;
@@ -24,6 +25,16 @@ pub fn env_name(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// How probes are loaded and admitted in one session.
+#[derive(Debug, Clone)]
+pub struct Probes {
+    pub load: ProbeLoad,
+    /// Signs each service's token.
+    pub key: TokenKey,
+    /// The session the tokens are for.
+    pub session: String,
 }
 
 /// Where the probes are, and where they connect.
@@ -45,7 +56,7 @@ pub struct Environment {
     /// For each database, its URL.
     pub database_urls: BTreeMap<String, String>,
     /// How probes load; `None` loads none.
-    pub probe: Option<(ProbeLoad, TokenKey, String)>,
+    pub probe: Option<Probes>,
     /// The values Plumb's own process has for `NODE_OPTIONS` and
     /// `PYTHONPATH`, which a probe's are added to.
     pub inherited: BTreeMap<String, String>,
@@ -60,27 +71,36 @@ impl Environment {
         key: TokenKey,
         session: impl Into<String>,
     ) -> Self {
-        self.probe = Some((load, key, session.into()));
+        self.probe = Some(Probes {
+            load,
+            key,
+            session: session.into(),
+        });
         self
     }
 
     /// The variables to set in `planned`, on top of Plumb's own
-    /// environment. Plumb's variables win over the service's `env`.
-    pub fn for_service(&self, planned: &Planned) -> BTreeMap<String, String> {
+    /// environment (less what [`crate::run::start`] removes from it). A
+    /// database with no URL here is a tool error.
+    pub fn for_service(&self, planned: &Planned) -> ToolResult<BTreeMap<String, String>> {
         let service = &planned.service;
         let mut vars: BTreeMap<String, String> = service.env.clone().unwrap_or_default();
         vars.insert("PORT".into(), service.port.to_string());
         if let Some(db) = &service.database {
-            if let Some(url) = self.database_urls.get(db) {
-                vars.insert("DATABASE_URL".into(), url.clone());
-            }
+            let url = self.database_urls.get(db).ok_or_else(|| {
+                ToolError::Internal(format!(
+                    "service {} needs database {db}, which has no URL",
+                    planned.name
+                ))
+            })?;
+            vars.insert("DATABASE_URL".into(), url.clone());
         }
         for (name, url) in &self.service_urls {
             if name != &planned.name {
                 vars.insert(format!("PLUMB_SERVICE_{}_URL", env_name(name)), url.clone());
             }
         }
-        if let (true, Some((load, key, session))) = (service.has_probe(), &self.probe) {
+        if let (true, Some(Probes { load, key, session })) = (service.has_probe(), &self.probe) {
             vars.insert("PLUMB_PROBE_URL".into(), load.url.clone());
             vars.insert("PLUMB_PROBE_TOKEN".into(), key.sign(session, &planned.name));
             vars.insert("PLUMB_SERVICE".into(), planned.name.clone());
@@ -108,7 +128,7 @@ impl Environment {
                 Runtime::Other => {}
             }
         }
-        vars
+        Ok(vars)
     }
 }
 

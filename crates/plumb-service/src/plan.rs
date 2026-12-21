@@ -67,14 +67,56 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
         .collect()
 }
 
-/// Checks what the schema cannot: names that collide once upper-cased,
+/// The variables Plumb sets, besides every `PLUMB_` name.
+const RESERVED: [&str; 4] = ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH"];
+
+/// A name of a service, slice or database: lower-case letters, digits, `_`
+/// and `-`, starting with a letter, and not `browser` or `plumb`, which
+/// name Plumb's own processes.
+fn check_name(name: &str) -> ToolResult<()> {
+    let mut chars = name.chars();
+    let ok = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && name != "browser"
+        && name != "plumb";
+    if ok {
+        Ok(())
+    } else {
+        Err(bad(format!("{name:?} cannot name a service, slice or database: use a-z, 0-9, _ and -, starting with a letter, and not browser or plumb")))
+    }
+}
+
+/// Checks what the schema checks too, for tables read without it, and what
+/// it cannot: names that collide once upper-cased,
 /// slices naming undeclared services, and `probe = true` on a runtime with
 /// no probe.
 fn check(config: &ServicesConfig) -> ToolResult<()> {
     let empty = BTreeMap::new();
     let services = config.services.as_ref().unwrap_or(&empty);
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    let names = services
+        .keys()
+        .chain(config.slices.iter().flat_map(|s| s.keys()))
+        .chain(config.databases.iter().flat_map(|d| d.keys()));
+    for name in names {
+        check_name(name)?;
+    }
     for (name, service) in services {
+        for var in service.env.iter().flat_map(|e| e.keys()) {
+            if RESERVED.contains(&var.as_str()) || var.starts_with("PLUMB_") {
+                return Err(bad(format!(
+                    "service {name}: env cannot set {var}, which Plumb sets"
+                )));
+            }
+        }
+        if let Some(ready) = &service.ready {
+            if !ready.starts_with('/') || ready.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(bad(format!(
+                    "service {name}: ready must be one path starting with /, not {ready:?}"
+                )));
+            }
+        }
         if let Some(other) = seen.insert(env_name(name), name) {
             return Err(bad(format!(
                 "services {other} and {name} have the same environment name, PLUMB_SERVICE_{}_URL",
