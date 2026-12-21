@@ -57,7 +57,7 @@ pub struct Daemon {
     ceiling: Vec<Capability>,
     /// What the session that made each run was granted, kept after the
     /// session ends so its run can still be forked.
-    runs: Mutex<Runs>,
+    runs: Arc<Mutex<Runs>>,
 }
 
 /// The most runs whose grant the daemon remembers. Past this the oldest
@@ -111,7 +111,7 @@ impl Daemon {
             epoch: format!("{millis:x}p{:x}", std::process::id()),
             counter: AtomicU64::new(0),
             ceiling: Capability::ALL.to_vec(),
-            runs: Mutex::new(Runs::default()),
+            runs: Arc::new(Mutex::new(Runs::default())),
         }
     }
 
@@ -237,20 +237,7 @@ impl Daemon {
             .expect("session map lock")
             .remove(&params.session)
             .ok_or_else(|| unknown_session(&params.session))?;
-        let engine = self.engine.clone();
-        let ended = entry.clone();
-        detached(async move {
-            let _turn = ended.turn.lock().await;
-            ended.ended.store(true, Ordering::SeqCst);
-            engine.session_ended(&ended.session).await
-        })
-        .await?;
-        let steps = entry.steps.lock().expect("steps lock").clone();
-        let mut runs = self.runs.lock().expect("run map lock");
-        if runs.grants.contains_key(&entry.session.run) {
-            runs.steps
-                .insert(entry.session.run.clone(), Arc::new(steps));
-        }
+        detached(end(self.engine.clone(), self.runs.clone(), entry)).await?;
         Ok(json!({}))
     }
 
@@ -285,8 +272,9 @@ impl Daemon {
     }
 
     /// A fork may do no more than the session that made its run, which
-    /// must have been granted `fork`. A run this daemon did not start (a
-    /// test run, or an earlier daemon's) is held to the ceiling.
+    /// must have been granted `fork`. Only runs whose steps this daemon
+    /// recorded can be forked; any other is checked against the ceiling,
+    /// then not found.
     async fn session_fork(&self, params: SessionForkParams) -> EngineResult<Value> {
         let parent = self
             .runs
@@ -341,12 +329,45 @@ impl Daemon {
                 }
             }
         }
+        // Start from the nearest snapshot at or before the point: what came
+        // before it does not reach the restored state.
+        if let Some(at) = replay
+            .iter()
+            .rposition(|s| s.method == Method::SnapshotRestore)
+        {
+            replay.drain(..at);
+        }
+        let snapshot = replay
+            .first()
+            .filter(|s| s.method == Method::SnapshotRestore)
+            .and_then(|s| s.params.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let (session, _) = self.open(None, granted.clone(), Some(point)).await?;
+        let mut guard = EndUnlessKept {
+            engine: self.engine.clone(),
+            runs: self.runs.clone(),
+            sessions: self.sessions.clone(),
+            id: Some(session.id.clone()),
+        };
         let entry = self.entry(&session.id)?;
-        let mut snapshot = None;
         for (i, step) in replay.iter().enumerate() {
             let mut call = step.params.clone();
             call["session"] = Value::from(session.id.clone());
+            let what = || {
+                let on = step
+                    .params
+                    .get("locator")
+                    .map(|l| format!(" on {l}"))
+                    .unwrap_or_default();
+                format!(
+                    "replaying run {:?} into {:?}, step {} ({}{on})",
+                    params.run,
+                    session.run,
+                    i + 1,
+                    step.method.as_str()
+                )
+            };
             let failed = match self.call_on(entry.clone(), step.method, call).await {
                 Ok(result)
                     if result
@@ -358,33 +379,26 @@ impl Daemon {
                     None
                 }
                 Ok(result) => Some(Error::new(
-                    ErrorKind::NotFound,
-                    format!(
-                        "replaying step {} ({}) of run {:?}: {}",
-                        i + 1,
-                        step.method.as_str(),
-                        params.run,
-                        result.get("outcome").cloned().unwrap_or_default()
-                    ),
+                    ErrorKind::NotActionable,
+                    format!("{}: {}", what(), result),
                 )),
-                Err(e) => Some(e),
+                Err(mut e) => {
+                    e.message = format!("{}: {}", what(), e.message);
+                    Some(e)
+                }
             };
             if let Some(mut e) = failed {
                 // Leave no half-replayed session behind.
+                guard.id = None;
                 let _ = self
                     .session_end(SessionRef {
                         session: session.id.clone(),
                     })
                     .await;
-                if e.data.kind == ErrorKind::NotFound {
-                    e.message = format!(
-                        "replaying run {:?} into {:?} at step {} ({}): {}",
-                        params.run,
-                        session.run,
-                        i + 1,
-                        step.method.as_str(),
-                        e.message
-                    );
+                if matches!(
+                    e.data.kind,
+                    ErrorKind::NotFound | ErrorKind::Ambiguous | ErrorKind::NotActionable
+                ) {
                     e.data.next = vec![NextCall {
                         method: Method::TimelineDiverge,
                         params: Some(json!({"run": session.run, "baseline": params.run})),
@@ -393,14 +407,8 @@ impl Daemon {
                 }
                 return Err(e);
             }
-            if step.method == Method::SnapshotRestore {
-                snapshot = step
-                    .params
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-            }
         }
+        guard.id = None;
         to_value(SessionForkResult {
             session: session.id,
             run: session.run,
@@ -427,7 +435,17 @@ impl Daemon {
             .values()
             .find(|e| e.session.run == run)
             .map(|e| e.session.id.clone());
+        let known = self
+            .runs
+            .lock()
+            .expect("run map lock")
+            .grants
+            .contains_key(run);
         Err(match live {
+            None if known => Error::new(
+                ErrorKind::InvalidParams,
+                format!("run {run:?} is still finishing: fork it once its session.end returns"),
+            ),
             Some(session) => Error::new(
                 ErrorKind::InvalidParams,
                 format!("run {run:?} is still going: only a finished run can be forked"),
@@ -476,7 +494,9 @@ impl Daemon {
         };
         let result = self.dispatch_on(&entry, method, params).await?;
         if promote::kept(method, &result) {
-            step.end = self.last_seq(&entry).await;
+            if step.replayed() {
+                step.end = self.last_seq(&entry).await;
+            }
             entry.steps.lock().expect("steps lock").push(step);
         }
         Ok(result)
@@ -495,12 +515,15 @@ impl Daemon {
             max_bytes: None,
         };
         let events = self.engine.events(&query).await.ok()?;
-        let last = match events.last() {
-            Some(e) => e.seq,
-            None => from.checked_sub(1)?,
-        };
-        *entry.next_seq.lock().expect("seq lock") = last + 1;
-        Some(last)
+        match events.last() {
+            Some(e) => {
+                *entry.next_seq.lock().expect("seq lock") = e.seq + 1;
+                Some(e.seq)
+            }
+            // Nothing new: it ends where the step before it did, or, as
+            // the first, before any event.
+            None => Some(from.saturating_sub(1)),
+        }
     }
 
     async fn dispatch_on(
@@ -628,6 +651,51 @@ fn run_result(run: String, items: Vec<RunItem>) -> RunResult {
         items,
         bytes: None,
         handles: None,
+    }
+}
+
+/// Ends a session the session map no longer holds: once its last call
+/// finishes, keeps its run's steps for `session.fork`, then lets the
+/// engine release it.
+async fn end(
+    engine: Arc<dyn Engine>,
+    runs: Arc<Mutex<Runs>>,
+    entry: Arc<Entry>,
+) -> EngineResult<()> {
+    let _turn = entry.turn.lock().await;
+    entry.ended.store(true, Ordering::SeqCst);
+    let steps = entry.steps.lock().expect("steps lock").clone();
+    {
+        let mut runs = runs.lock().expect("run map lock");
+        if runs.grants.contains_key(&entry.session.run) {
+            runs.steps
+                .insert(entry.session.run.clone(), Arc::new(steps));
+        }
+    }
+    engine.session_ended(&entry.session).await
+}
+
+/// Ends a forked session whose replay did not finish, unless disarmed,
+/// even when the caller went away halfway.
+struct EndUnlessKept {
+    engine: Arc<dyn Engine>,
+    runs: Arc<Mutex<Runs>>,
+    sessions: Sessions,
+    id: Option<String>,
+}
+
+impl Drop for EndUnlessKept {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let entry = self.sessions.lock().expect("session map lock").remove(&id);
+        if let Some(entry) = entry {
+            let (engine, runs) = (self.engine.clone(), self.runs.clone());
+            tokio::spawn(async move {
+                let _ = end(engine, runs, entry).await;
+            });
+        }
     }
 }
 
