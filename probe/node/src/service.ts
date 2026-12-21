@@ -1,0 +1,297 @@
+// The service probe for Node.js: connects to the daemon, says hello, and
+// once welcomed reports the service's work and records, carries the trace
+// and, under a virtual clock, runs the service's clock. See spec/probe.md,
+// "Service probes". `probe.ts` runs `start` when Node.js loads it with
+// `--import`, before the application.
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import http from "node:http";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
+import timers from "node:timers";
+import timersPromises from "node:timers/promises";
+import workerThreads from "node:worker_threads";
+import { installClock, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
+import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, type RequestBody, type Trace } from "./http.ts";
+import { connect as wsConnect, type Socket } from "./ws.ts";
+import { Work, type WorkItem } from "./work.ts";
+
+export const PROBE_NAME = "@plumb/probe-node";
+export const PROBE_VERSION = "0.1.0";
+/** How long the probe waits for the daemon before letting the service run without it. */
+export const CONNECT_TIMEOUT_MS = 10_000;
+
+/** `welcome`, as the daemon sends it. */
+export interface Welcome {
+  type: "welcome";
+  session: string;
+  clock: "virtual" | "real";
+  now_ms: number;
+  seed: number;
+  periodic: Array<{ name: string; every_ms: number }>;
+}
+
+/** What the application can call: `globalThis.__plumbService`. */
+export interface ServiceApi {
+  /**
+   * Declares work the probe cannot see for itself. The function it returns
+   * ends it. Work declared with the name of one of the service's periodic
+   * work is periodic.
+   */
+  declare(id: string, detail?: string): () => void;
+  /** Whether the probe is connected to the daemon. */
+  readonly connected: boolean;
+}
+
+const API_KEY = "__plumbService";
+
+/** The API with no daemon: declaring work does nothing. */
+function idleApi(): ServiceApi {
+  return { declare: () => () => {}, connected: false };
+}
+
+export interface StartOptions {
+  env: NodeJS.ProcessEnv;
+  connect?: typeof wsConnect;
+  natives?: Natives;
+}
+
+/** The connected probe. */
+export interface Probe {
+  api: ServiceApi;
+  welcome: Welcome;
+  clock: VirtualClock | undefined;
+  socket: Socket;
+}
+
+/**
+ * Connects and installs the probe. Resolves to `undefined`, leaving the
+ * service unchanged, when the variables are missing or the daemon does not
+ * welcome the probe.
+ */
+export async function start(options: StartOptions): Promise<Probe | undefined> {
+  const g = globalThis as Record<string, unknown>;
+  g[API_KEY] = idleApi();
+  const url = options.env.PLUMB_PROBE_URL;
+  const token = options.env.PLUMB_PROBE_TOKEN;
+  const service = options.env.PLUMB_SERVICE;
+  if (!url || !token || !service) return undefined;
+  const own = options.natives ?? natives();
+  let socket: Socket;
+  let welcome: Welcome;
+  try {
+    socket = await (options.connect ?? wsConnect)(url, CONNECT_TIMEOUT_MS, own.setTimeout, own.clearTimeout as (t: unknown) => void);
+    welcome = await handshake(socket, own, {
+      type: "hello",
+      protocol: 1,
+      service,
+      runtime_version: `node ${process.versions.node}`,
+      pid: process.pid,
+      token,
+      probe: `${PROBE_NAME} ${PROBE_VERSION}`,
+    });
+  } catch {
+    return undefined;
+  }
+  return install(socket, welcome, service, own);
+}
+
+/** Sends `hello` and waits for `welcome`. */
+function handshake(socket: Socket, own: Natives, hello: object): Promise<Welcome> {
+  return new Promise((resolve, reject) => {
+    const timer = own.setTimeout(() => {
+      socket.close();
+      reject(new Error("no welcome from the daemon"));
+    }, CONNECT_TIMEOUT_MS);
+    socket.onClose = (reason) => {
+      own.clearTimeout(timer);
+      reject(new Error(`the daemon closed the connection: ${reason}`));
+    };
+    socket.onMessage = (text) => {
+      own.clearTimeout(timer);
+      let message: Welcome | undefined;
+      try {
+        message = JSON.parse(text) as Welcome;
+      } catch {
+        message = undefined;
+      }
+      if (message?.type !== "welcome") {
+        socket.close();
+        reject(new Error(`expected welcome, got ${text.slice(0, 200)}`));
+        return;
+      }
+      resolve(message);
+    };
+    socket.send(JSON.stringify(hello));
+  });
+}
+
+function install(socket: Socket, welcome: Welcome, service: string, own: Natives): Probe {
+  let open = true;
+  const send = (message: object) => {
+    if (open) socket.send(JSON.stringify(message));
+  };
+
+  // Work, sent whenever it changes, once per turn of the event loop.
+  let last = "";
+  let flushing = false;
+  let clock: VirtualClock | undefined;
+  const flush = () => {
+    flushing = false;
+    const message = { type: "work", items: work.items(), next_due_ms: clock ? clock.nextDue() : null };
+    const text = JSON.stringify(message);
+    if (text === last) return;
+    last = text;
+    send(message);
+  };
+  const changed = () => {
+    if (flushing) return;
+    flushing = true;
+    queueMicrotask(flush);
+  };
+  const work = new Work(new Set(welcome.periodic.map((p) => p.name)), changed);
+
+  const escapedSeen = new Set<string>();
+  const escaped = (api: string, detail?: string) => {
+    if (escapedSeen.has(api)) return;
+    escapedSeen.add(api);
+    send(detail === undefined ? { type: "escaped", api } : { type: "escaped", api, detail });
+  };
+
+  if (welcome.clock === "virtual") {
+    clock = new VirtualClock(welcome.now_ms, welcome.seed, own, {
+      due: (id) => work.add({ kind: "timer", id }),
+      changed,
+      keepAlive: (on) => socket.ref(on),
+      error: (e) =>
+        process.nextTick(() => {
+          throw e;
+        }),
+    });
+    installClock(clock, own.Date, timers as unknown as Record<string, unknown>);
+    installTimerPromises(clock, escaped);
+    installWorkerEscape(escaped);
+    syncBuiltinESMExports();
+  }
+
+  const process_ = `service:${service}`;
+  const now = clock ? () => clock.now : () => performance.now();
+  const httpProbe: HttpProbe = {
+    work,
+    trace: new AsyncLocalStorage<Trace | undefined>(),
+    now,
+    record(body: RequestBody, trace: Trace | undefined) {
+      const origin = trace ? { process: process_, trace_id: trace.trace_id, span_id: trace.span_id } : { process: process_ };
+      send({ type: "record", origin, body });
+    },
+  };
+  instrumentServer(http.Server as never, httpProbe);
+  instrumentServer(https.Server as never, httpProbe);
+  instrumentClient(http as never, "http", httpProbe);
+  instrumentClient(https as never, "https", httpProbe);
+  instrumentFetch(globalThis as { fetch?: typeof fetch }, httpProbe);
+  syncBuiltinESMExports();
+
+  // Commands, one at a time, in the order they came.
+  let queue = Promise.resolve();
+  const reply = (id: number, run: () => Promise<ClockState> | ClockState) => {
+    queue = queue.then(async () => {
+      try {
+        const result = await run();
+        // Let the work the clock's move changed reach the daemon first.
+        flush();
+        send({ type: "reply", id, result });
+      } catch (e) {
+        send({ type: "reply", id, error: e instanceof Error ? e.message : String(e) || "failed" });
+      }
+    });
+  };
+  socket.onMessage = (text) => {
+    let command: { type?: unknown; id?: unknown; to_ms?: unknown };
+    try {
+      command = JSON.parse(text) as typeof command;
+    } catch {
+      return;
+    }
+    const id = typeof command.id === "number" ? command.id : undefined;
+    if (id === undefined) return;
+    switch (command.type) {
+      case "clock.advance":
+        reply(id, () => {
+          if (!clock) throw new Error("the clock is real: there is nothing to advance");
+          return clock.advance(Number(command.to_ms));
+        });
+        break;
+      case "clock.now":
+        reply(id, () => (clock ? clock.state() : { now_ms: own.Date.now(), fired: 0, pending: 0, next_due_ms: null }));
+        break;
+      default:
+        reply(id, () => {
+          throw new Error(`the Node.js probe has no command ${String(command.type)}`);
+        });
+    }
+  };
+  socket.onClose = () => {
+    open = false;
+  };
+  // The connection does not keep the service running; a waiting virtual
+  // timer refs it again.
+  socket.ref(false);
+
+  const api: ServiceApi = {
+    declare: (id, detail) => work.declare(id, detail),
+    get connected() {
+      return open;
+    },
+  };
+  (globalThis as Record<string, unknown>)[API_KEY] = api;
+  flush();
+  return { api, welcome, clock, socket };
+}
+
+/** `timers/promises`'s `setTimeout` and `setImmediate` on the virtual clock. */
+function installTimerPromises(clock: VirtualClock, escaped: (api: string, detail?: string) => void): void {
+  const target = timersPromises as unknown as Record<string, unknown>;
+  const later =
+    (set: (cb: () => void) => { close(): unknown }) =>
+    <T>(value?: T, options?: { signal?: AbortSignal }) =>
+      new Promise<T | undefined>((resolve, reject) => {
+        const signal = options?.signal;
+        if (signal?.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        const timer = set(() => {
+          signal?.removeEventListener("abort", abort);
+          resolve(value);
+        });
+        const abort = () => {
+          timer.close();
+          reject(signal?.reason);
+        };
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+  target.setTimeout = <T>(ms?: number, value?: T, options?: { signal?: AbortSignal }) =>
+    later((cb) => clock.setTimeout(cb, ms))(value, options);
+  target.setImmediate = <T>(value?: T, options?: { signal?: AbortSignal }) =>
+    later((cb) => clock.setImmediate(cb))(value, options);
+  const interval = target.setInterval as (...args: unknown[]) => unknown;
+  target.setInterval = (...args: unknown[]) => {
+    escaped("timers/promises.setInterval", "runs on real time");
+    return interval(...args);
+  };
+}
+
+/** Worker threads keep their own, real, clock. */
+function installWorkerEscape(escaped: (api: string, detail?: string) => void): void {
+  const target = workerThreads as unknown as Record<string, unknown>;
+  const Worker = target.Worker as new (...args: unknown[]) => object;
+  target.Worker = class extends Worker {
+    constructor(...args: unknown[]) {
+      escaped("worker_threads.Worker", "a worker's timers run on real time");
+      super(...args);
+    }
+  };
+}
+
+export type { WorkItem };
