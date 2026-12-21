@@ -221,6 +221,55 @@ impl Verdicts {
     }
 }
 
+/// Holds and resumes one gate's responses (spec/world.md, "Holding
+/// responses"); from [`Interceptor::holder`].
+#[derive(Clone)]
+pub struct Holder {
+    state: Arc<Mutex<State>>,
+    progress: Arc<Notify>,
+    resume: Arc<Notify>,
+}
+
+impl Holder {
+    /// Holds, or resumes releasing, the responses the gate gives.
+    /// While held, no response is released; on resuming they go one at a
+    /// time in request order. Only replay holds: responses from the real
+    /// network are never held.
+    ///
+    /// Holding returns once nothing is on its way to the page: no response
+    /// is being sent, and the last one released has been delivered (or
+    /// [`RESPONSE_GRACE`] has passed).
+    pub async fn hold_responses(&self, hold: bool) {
+        if !hold {
+            self.resume_responses();
+            return;
+        }
+        lock(&self.state).holding = true;
+        let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let state = lock(&self.state);
+                if state.flushing || (!state.sending && !state.delivering) {
+                    return;
+                }
+            }
+            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Resumes releasing held responses: `hold_responses(false)`, callable
+    /// where nothing can be awaited (a drop guard, say).
+    pub fn resume_responses(&self) {
+        lock(&self.state).holding = false;
+        self.resume.notify_one();
+    }
+}
+
 /// Gates one test's network until [`Interceptor::stop`].
 pub struct Interceptor {
     owner: Arc<dyn HasBidi>,
@@ -365,45 +414,25 @@ impl Interceptor {
         }
     }
 
-    /// Holds, or resumes releasing, the responses the gate gives
-    /// (spec/world.md, "Holding responses").
-    /// While held, no response is released; on resuming they go one at a
-    /// time in request order. Only replay holds: responses from the real
-    /// network are never held.
-    ///
-    /// Holding returns once nothing is on its way to the page: no response
-    /// is being sent, and the last one released has been delivered (or
-    /// [`RESPONSE_GRACE`] has passed).
+    /// Holds, or resumes releasing, the responses the gate gives: see
+    /// [`Holder::hold_responses`].
     pub async fn hold_responses(&self, hold: bool) {
-        if !hold {
-            self.resume_responses();
-            return;
-        }
-        lock(&self.state).holding = true;
-        let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
-        loop {
-            let progress = self.progress.notified();
-            tokio::pin!(progress);
-            progress.as_mut().enable();
-            {
-                let state = lock(&self.state);
-                if !state.sending && !state.delivering {
-                    return;
-                }
-            }
-            if self.task.as_ref().map_or(true, |t| t.is_finished())
-                || tokio::time::timeout_at(deadline, progress).await.is_err()
-            {
-                return;
-            }
-        }
+        self.holder().hold_responses(hold).await;
     }
 
-    /// Resumes releasing held responses: `hold_responses(false)`, callable
-    /// where nothing can be awaited (a drop guard, say).
+    /// Resumes releasing held responses: see [`Holder::resume_responses`].
     pub fn resume_responses(&self) {
-        lock(&self.state).holding = false;
-        self.resume.notify_one();
+        self.holder().resume_responses();
+    }
+
+    /// A handle that holds and resumes this gate's responses, usable
+    /// without the interceptor (while another task stops it, say).
+    pub fn holder(&self) -> Holder {
+        Holder {
+            state: self.state.clone(),
+            progress: self.progress.clone(),
+            resume: self.resume.clone(),
+        }
     }
 
     /// Waits until at least `n` responses are held, waiting their turn.
