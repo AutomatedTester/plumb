@@ -13,6 +13,8 @@ export interface ProbeUnderTest {
   runtime: string;
   /** The program and arguments that start the fixture service. */
   start: string[];
+  /** Whether the fixture answers `/query`, with a Postgres driver the probe records. */
+  queries: boolean;
   /** The variables that load the probe, given the service's own. */
   load(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 }
@@ -23,6 +25,7 @@ const fixtures = new URL("../fixtures/", import.meta.url);
 export const node: ProbeUnderTest = {
   name: "node",
   runtime: "node",
+  queries: true,
   start: [process.execPath, fileURLToPath(new URL("node/app.mjs", fixtures))],
   load(env) {
     const probe = fileURLToPath(import.meta.resolve("@plumb/probe-node/probe"));
@@ -42,6 +45,7 @@ function loadPython(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export const python: ProbeUnderTest = {
   name: "python",
   runtime: "python",
+  queries: false,
   start: [process.env.PLUMB_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
   load: loadPython,
 };
@@ -58,6 +62,7 @@ if (!existsSync(venvPython)) {
 export const pythonAiohttp: ProbeUnderTest = {
   name: "python (aiohttp)",
   runtime: "python",
+  queries: true,
   start: [venvPython, fileURLToPath(new URL("python-aiohttp/app.py", fixtures))],
   load: loadPython,
 };

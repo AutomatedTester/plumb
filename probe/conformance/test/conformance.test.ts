@@ -3,10 +3,11 @@
 // fixture service, the test drives the service over HTTP, and every
 // message the probe sends must match spec/protocol.schema.json.
 
-import { test as nodeTest, describe, type TestContext } from "node:test";
+import { after, before, test as nodeTest, describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import { Connection, FakeDaemon, type Message, type RecordMessage, type Welcome } from "../src/daemon.ts";
+import { findPostgres, startPostgres, type Postgres } from "../src/postgres.ts";
 import { probes, type ProbeUnderTest } from "../src/probes.ts";
 import { Service } from "../src/service.ts";
 
@@ -19,6 +20,23 @@ const TRACE_ID = "e57fce2c132181f13b920beb08962d01";
 const SPAN_ID = "4c379aa17da9771c";
 const TRACEPARENT = `00-${TRACE_ID}-${SPAN_ID}-01`;
 
+// One Postgres server for the query checks, when there is one to start.
+// Without it they are skipped, unless PLUMB_REQUIRE_POSTGRES=1.
+const found = probes.some((p) => p.queries) ? findPostgres() : { missing: "no probe records queries" };
+const noPostgres = "missing" in found && process.env["PLUMB_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
+let postgres: Postgres | undefined;
+
+before(async () => {
+  if (noPostgres || !probes.some((p) => p.queries)) return;
+  if ("missing" in found) throw new Error(found.missing);
+  postgres = await startPostgres(found.bin);
+  postgres.createDatabase(
+    "shop",
+    "CREATE TABLE items (id integer PRIMARY KEY, name text NOT NULL); INSERT INTO items VALUES (1, 'pen'), (2, 'ink'), (3, 'nib');",
+  );
+});
+after(() => postgres?.stop());
+
 interface Launched {
   daemon: FakeDaemon;
   conn: Connection;
@@ -27,10 +45,11 @@ interface Launched {
 }
 
 /** Starts the fixture with its probe, welcomes the probe and waits for the service to listen. */
-async function launch(t: TestContext, probe: ProbeUnderTest, welcome: Welcome = {}): Promise<Launched> {
+async function launch(t: TestContext, probe: ProbeUnderTest, welcome: Welcome = {}, env: Record<string, string> = {}): Promise<Launched> {
   const daemon = await FakeDaemon.start();
   t.after(() => daemon.stop());
   const starting = Service.start(probe, {
+    ...env,
     PLUMB_PROBE_URL: daemon.url,
     PLUMB_PROBE_TOKEN: "token-1",
     PLUMB_SERVICE: "cart",
@@ -194,6 +213,49 @@ for (const probe of probes) {
         const reply = await conn.command({ type: "clock.advance", to_ms: START + 1000 });
         assert.ok(reply.result, `advance: ${JSON.stringify(reply)}`);
         assert.equal((await answer).body, "later 1000");
+        await conn.waitForWork((w) => w.items.filter((i) => !i.periodic).length === 0, "idle again");
+      });
+    });
+
+    describe("database queries", { skip: !probe.queries ? `the ${probe.name} fixture has no Postgres driver` : noPostgres }, () => {
+      test("records each query a request makes, in its trace, before the answer", async (t) => {
+        const { conn, service } = await launch(t, probe, {}, { DATABASE_URL: postgres!.url("shop") });
+        const res = await service.get("/query", { traceparent: TRACEPARENT });
+        assert.deepEqual([res.status, JSON.parse(res.body)], [200, { selected: 2, updated: 2 }], res.body);
+        await conn.waitFor((m) => m.type === "record" && (m as RecordMessage).body.phase === "answered", "the answered record");
+        const records = conn.records();
+        assert.deepEqual(
+          records.map((r) => r.body.kind === "query" ? "query" : r.body.phase),
+          ["received", "query", "query", "answered"],
+          JSON.stringify(records),
+        );
+        const origin = { process: "service:cart", trace_id: TRACE_ID, span_id: SPAN_ID };
+        const queries = records.filter((r) => r.body.kind === "query");
+        for (const q of queries) {
+          assert.deepEqual(q.origin, origin);
+          assert.equal(typeof q.body.duration_ms, "number");
+        }
+        assert.deepEqual(
+          queries.map(({ body: { duration_ms, ...rest } }) => rest),
+          [
+            { kind: "query", database: "shop", statement: "SELECT id, name FROM items WHERE id > $1", rows: 2 },
+            { kind: "query", database: "shop", statement: "UPDATE items SET name = name WHERE id <= $1", rows: 2 },
+          ],
+        );
+      });
+
+      test("a query is work, in its trace, until it is answered", async (t) => {
+        const { conn, service } = await launch(t, probe, {}, { DATABASE_URL: postgres!.url("shop") });
+        const answer = service.get("/sleep?s=1", { traceparent: TRACEPARENT });
+        const busy = await conn.waitForWork(
+          (w) => w.items.some((i) => i.kind === "message"),
+          "the query as work",
+        );
+        assert.deepEqual(
+          busy.items.filter((i) => i.kind === "message"),
+          [{ kind: "message", id: "query shop: SELECT pg_sleep($1)", trace_id: TRACE_ID }],
+        );
+        assert.deepEqual(await answer, { status: 200, body: "slept" });
         await conn.waitForWork((w) => w.items.filter((i) => !i.periodic).length === 0, "idle again");
       });
     });
