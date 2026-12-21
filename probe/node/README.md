@@ -15,7 +15,11 @@ is fixed by `spec/probe.md`, "Service probes"; `probe/conformance` checks it.
   the service has made with `http`, `https` or `fetch` and not had answered,
   each timer due now and each piece of declared work, sent as `work`
   whenever it changes.
-- **Records.** Each request, when received and when answered.
+- **Records.** Each request, when received and when answered, and each
+  query run through `pg` (`Client` and `Pool`), once answered, with its
+  statement, database, rows and duration. A query is work while it runs.
+  `pg` is patched when the service loads it, by `require` or by `import`
+  (an `import` only from Node.js 22.15, which has `module.registerHooks`).
 - **The trace.** A request's `traceparent` is kept in an
   `AsyncLocalStorage` while it is served and added to every call made
   meanwhile that has none of its own.
@@ -43,8 +47,8 @@ done();
 or, without the package, through `globalThis.__plumbService?.declare(id)`.
 Both do nothing when the service runs without Plumb.
 
-Not yet: database queries and job records (`query` and `job` in
-`ServiceBody`), and `http2` servers.
+Not yet: job records (`job` in `ServiceBody`), `pg` cursors and streams,
+and `http2` servers.
 
 ```sh
 npm run build -w probe/node     # dist/probe.js, what Plumb loads

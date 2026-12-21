@@ -20,7 +20,10 @@ probes"; `probe/conformance` checks it.
   of declared work, sent as `work` whenever it changes.
 - **Records.** Each request, when received and when answered. An aiohttp
   response the handler sends itself (a WebSocket, a stream) is answered,
-  and no longer work, once its headers have gone.
+  and no longer work, once its headers have gone. Each query asyncpg runs
+  (`fetch`, `fetchrow`, `fetchval`, `execute`, also through a pool), once
+  answered, with its statement, database, rows and duration; a query is
+  work while it runs. asyncpg is instrumented when it is imported.
 - **The trace.** A request's `traceparent` is kept in a `ContextVar` while
   it is served and added to every `http.client` or aiohttp call made
   meanwhile that has none of its own. aiohttp is instrumented when it is
@@ -55,13 +58,13 @@ done = declare("order-email-retry")
 done()
 ```
 
-Not yet: ASGI servers, and database query and job records (`query` and
-`job` in `ServiceBody`).
+Not yet: ASGI servers, job records (`job` in `ServiceBody`), and asyncpg's
+`executemany`, prepared statements, cursors and `copy_*`.
 
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp), which its tests serve with:
+(aiohttp, asyncpg), which its tests serve with:
 
 ```sh
 python3 -m venv .venv
