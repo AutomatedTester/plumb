@@ -206,7 +206,7 @@ async function cards(deps: Deps): Promise<Reply> {
 
 async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
   const cardId = (body as { card?: unknown } | undefined)?.card;
-  const number = await withOpenCart(deps, id, async (db, cart) => {
+  const { number, email } = await withOpenCart(deps, id, async (db, cart) => {
     // The items are read under the lock, so the order holds exactly the
     // lines the cart had when it was paid for.
     const items = await lines(db, cart.id);
@@ -225,11 +225,14 @@ async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
       [cart.id, card.id, JSON.stringify(quote), quote.total_cents, deps.now()],
     );
     const placed = Number(rows[0].id);
-    await deps.queue.enqueue(db, "order-email", { order: placed });
-    return placed;
+    return { number: placed, email: await deps.queue.enqueue(db, "order-email", { order: placed }) };
   });
-  deps.queue.kick().catch((error: unknown) => console.error("the queue failed:", error));
-  return json(201, { order: await orderView(deps, number) });
+  try {
+    // Read before the job can run, so the reply says the same every time.
+    return json(201, { order: await orderView(deps, number) });
+  } finally {
+    deps.queue.due("order-email", email).catch((error: unknown) => console.error("the queue failed:", error));
+  }
 }
 
 async function orderView(deps: Deps, number: number): Promise<unknown> {

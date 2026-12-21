@@ -8,6 +8,19 @@
 // runs on a schedule (its periodic work), up to MAX_ATTEMPTS attempts.
 import type pg from "pg";
 
+/** What Plumb's service probe offers while it is loaded: a job reported to
+ * it is work until it ends, so a test waits for it, and is recorded at each
+ * step. Without Plumb nothing is reported. */
+interface Reported {
+  queued(): void;
+  run<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+function reported(kind: string, id: string): Reported {
+  const probe = (globalThis as { __plumbService?: { job(queue: string, kind: string, id: string): Reported } }).__plumbService;
+  return probe?.job("jobs", kind, id) ?? { queued: () => {}, run: (fn) => fn() };
+}
+
 export type Handler = (payload: unknown) => Promise<void>;
 
 /** Anything that runs a query: the pool, or a client inside a transaction. */
@@ -30,10 +43,21 @@ export class Queue {
     this.#now = now;
   }
 
-  /** Adds a job; it is due once `db`'s transaction commits. */
-  async enqueue(db: Queryable, kind: string, payload: unknown): Promise<void> {
-    const now = this.#now();
-    await db.query("INSERT INTO jobs (kind, payload, created_at, updated_at) VALUES ($1, $2, $3, $3)", [kind, JSON.stringify(payload), now]);
+  /** Adds a job and returns its id; it is due once `db`'s transaction
+   * commits, which the caller then says with `due`. */
+  async enqueue(db: Queryable, kind: string, payload: unknown): Promise<string> {
+    const { rows } = await db.query(
+      "INSERT INTO jobs (kind, payload, created_at, updated_at) VALUES ($1, $2, $3, $3) RETURNING id",
+      [kind, JSON.stringify(payload), this.#now()],
+    );
+    return rows[0].id;
+  }
+
+  /** Runs what is due, now that the transaction that added job `id` has
+   * committed. */
+  due(kind: string, id: string): Promise<void> {
+    reported(kind, id).queued();
+    return this.kick();
   }
 
   /** Queues again the jobs a crash left running, then runs what is due. */
@@ -70,12 +94,13 @@ export class Queue {
   /** Queues again each failed job with attempts left, runs them, and says
    * how many it queued. */
   async retryFailed(): Promise<number> {
-    const { rowCount } = await this.#pool.query(
-      "UPDATE jobs SET status = 'queued', updated_at = $2 WHERE status = 'failed' AND attempts < $1",
+    const { rows } = await this.#pool.query(
+      "UPDATE jobs SET status = 'queued', updated_at = $2 WHERE status = 'failed' AND attempts < $1 RETURNING id, kind",
       [Queue.MAX_ATTEMPTS, this.#now()],
     );
+    for (const job of rows) reported(job.kind, job.id).queued();
     await this.kick();
-    return rowCount ?? 0;
+    return rows.length;
   }
 
   async #claim(): Promise<{ id: string; kind: string; payload: unknown } | undefined> {
@@ -91,8 +116,10 @@ export class Queue {
   async #run(job: { id: string; kind: string; payload: unknown }): Promise<void> {
     const handler = this.#handlers[job.kind];
     try {
-      if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
-      await handler(job.payload);
+      await reported(job.kind, job.id).run(async () => {
+        if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
+        await handler(job.payload);
+      });
       await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
