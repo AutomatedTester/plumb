@@ -58,23 +58,22 @@ done()
 Not yet: ASGI servers, and database query and job records (`query` and
 `job` in `ServiceBody`).
 
-The tests are plain `unittest`, run with Python. Some of them serve with
-aiohttp, so they run in an environment in `dist/venv` that holds the
-libraries the probe instruments (`test/requirements.txt`).
-`scripts/environment.py` makes it with the `python3` that runs it (which
-needs its `venv` module, `python3-venv` on Debian and Ubuntu, and access
-to PyPI) and, given `test`, runs the tests in it:
+It is a standard Python package (`pyproject.toml`), built and tested the
+way a Python project is. The probe itself needs only the standard
+library; the `test` extra adds the libraries it instruments (aiohttp),
+which its tests serve with:
 
 ```sh
-python3 scripts/environment.py test
-# or, once it is made:
+python3 -m venv dist/venv
+dist/venv/bin/python -m pip install -e '.[test]'
 dist/venv/bin/python -m unittest discover -s test -t .
 ```
 
-`package.json` only names those same commands as the `build` and `test`
-scripts, because `plumb ci` finds what to build and test through the npm
-workspaces. The conformance suite, which checks this probe and the Node.js
-one against the same fake daemon (and serves its aiohttp service from
+`package.json` holds nothing but those same commands, as the `build` and
+`test` scripts, because `plumb ci` finds what to build and test through
+the npm workspaces until the build graph reads `pyproject.toml` itself.
+The conformance suite, which checks this probe and the Node.js one
+against the same fake daemon (and serves its aiohttp service from
 `dist/venv`), is TypeScript:
 
 ```sh

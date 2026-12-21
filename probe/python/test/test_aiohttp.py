@@ -1,8 +1,7 @@
 """The Python probe in an aiohttp service: requests its server answers and
 calls its client makes, and aiohttp's own timers kept off the virtual
 clock's work. Each check runs in a fresh interpreter, as in test_install,
-with aiohttp from the environment ``npm test`` makes (see
-scripts/environment.py)."""
+with aiohttp installed as pyproject.toml's ``test`` extra."""
 
 import os
 import subprocess
