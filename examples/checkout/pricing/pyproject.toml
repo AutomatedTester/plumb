@@ -1,6 +1,6 @@
 # The pricing service runs from this directory (`python -m pricing`); only
-# its dependencies are installed, into ../dist/pricing-venv, by
-# ../scripts/python.ts.
+# its dependencies, and the test extra's, are installed, into
+# ../dist/pricing-venv, by ../scripts/python.ts.
 [project]
 name = "checkout-pricing"
 version = "0.1.0"
@@ -8,3 +8,11 @@ description = "The checkout's pricing service: quotes a cart's lines with discou
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = ["aiohttp>=3.9,<4", "asyncpg>=0.29,<1"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-aiohttp>=1.1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
