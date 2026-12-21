@@ -64,10 +64,56 @@ enum Op {
     Stop(oneshot::Sender<Option<ToolError>>),
 }
 
+/// Where a recorder's events come from: the connection's broadcast, which
+/// a slow reader can fall behind, or a queue of one tab's events, which
+/// never drops any.
+enum Events {
+    All(broadcast::Receiver<BidiEvent>),
+    Queue(mpsc::UnboundedReceiver<BidiEvent>),
+}
+
+/// What reading the next event gave.
+enum Next {
+    Event(BidiEvent),
+    Missed(u64),
+    Closed,
+    /// Nothing yet; only from [`Events::try_next`].
+    Empty,
+}
+
+impl Events {
+    async fn next(&mut self) -> Next {
+        match self {
+            Events::All(rx) => match rx.recv().await {
+                Ok(event) => Next::Event(event),
+                Err(broadcast::error::RecvError::Lagged(n)) => Next::Missed(n),
+                Err(broadcast::error::RecvError::Closed) => Next::Closed,
+            },
+            Events::Queue(rx) => rx.recv().await.map_or(Next::Closed, Next::Event),
+        }
+    }
+
+    fn try_next(&mut self) -> Next {
+        match self {
+            Events::All(rx) => match rx.try_recv() {
+                Ok(event) => Next::Event(event),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => Next::Missed(n),
+                Err(broadcast::error::TryRecvError::Closed) => Next::Closed,
+                Err(broadcast::error::TryRecvError::Empty) => Next::Empty,
+            },
+            Events::Queue(rx) => match rx.try_recv() {
+                Ok(event) => Next::Event(event),
+                Err(mpsc::error::TryRecvError::Disconnected) => Next::Closed,
+                Err(mpsc::error::TryRecvError::Empty) => Next::Empty,
+            },
+        }
+    }
+}
+
 /// The recorder's task state.
 struct Task {
     writer: Arc<dyn TimelineWriter>,
-    events: broadcast::Receiver<BidiEvent>,
+    events: Events,
     cause: Option<String>,
     failure: Option<ToolError>,
 }
@@ -95,10 +141,10 @@ impl Task {
     /// Records every event already received.
     fn catch_up(&mut self) {
         loop {
-            match self.events.try_recv() {
-                Ok(event) => self.record(&event),
-                Err(broadcast::error::TryRecvError::Lagged(n)) => self.missed(n),
-                Err(_) => break,
+            match self.events.try_next() {
+                Next::Event(event) => self.record(&event),
+                Next::Missed(n) => self.missed(n),
+                Next::Closed | Next::Empty => break,
             }
         }
     }
@@ -137,10 +183,10 @@ impl Task {
                         None => return,
                     }
                 }
-                received = self.events.recv(), if events_open => match received {
-                    Ok(event) => self.record(&event),
-                    Err(broadcast::error::RecvError::Lagged(n)) => self.missed(n),
-                    Err(broadcast::error::RecvError::Closed) => events_open = false,
+                received = self.events.next(), if events_open => match received {
+                    Next::Event(event) => self.record(&event),
+                    Next::Missed(n) => self.missed(n),
+                    Next::Closed | Next::Empty => events_open = false,
                 },
             }
         }
@@ -168,6 +214,20 @@ impl Recorder {
     /// Starts recording from `events`. Take the receiver before asking the
     /// remote end to send events, so none are missed.
     pub fn start(events: broadcast::Receiver<BidiEvent>, writer: Arc<dyn TimelineWriter>) -> Self {
+        Self::spawn(Events::All(events), writer)
+    }
+
+    /// Starts recording from a queue of events, such as one tab's from
+    /// [`crate::browser::Tab::events_where`]. Take the queue before asking
+    /// the remote end to send events, so none are missed.
+    pub fn start_queue(
+        events: mpsc::UnboundedReceiver<BidiEvent>,
+        writer: Arc<dyn TimelineWriter>,
+    ) -> Self {
+        Self::spawn(Events::Queue(events), writer)
+    }
+
+    fn spawn(events: Events, writer: Arc<dyn TimelineWriter>) -> Self {
         let (ops, queue) = mpsc::unbounded_channel();
         let task = Task {
             writer,
