@@ -125,25 +125,41 @@ fn big_body() -> Value {
     json!({"rows": (0..800).map(|i| format!("row {i}: ünïcödé {}", "x".repeat(30))).collect::<Vec<_>>()})
 }
 
+/// About 30 KB of text, multibyte characters throughout.
+fn big_text() -> String {
+    (0..1000).map(|i| format!("línea {i} — €✓\n")).collect()
+}
+
 #[async_trait]
 impl Engine for Big {
     async fn http_send(&self, _: &Session, p: HttpSendParams) -> EngineResult<HttpSendResult> {
-        let small = p.path == "/small";
-        Ok(HttpSendResult {
+        let mut result = HttpSendResult {
             outcome: HttpOutcome::Answered,
             status: Some(200),
             headers: Some([("content-type".to_string(), "application/json".to_string())].into()),
-            body: Some(if small {
-                json!({"ok": true})
-            } else {
-                big_body()
-            }),
+            body: Some(big_body()),
             text: None,
             failure: None,
             seq: 3,
             bytes: 0,
             handles: vec![],
-        })
+        };
+        match p.path.as_str() {
+            "/small" => result.body = Some(json!({"ok": true})),
+            "/text" => {
+                result.body = None;
+                result.text = Some(big_text());
+            }
+            "/binary" => {
+                result.body = None;
+                result.handles = vec!["h:b.engine.1".into()];
+            }
+            "/headers" => {
+                result.headers = Some([("x-big".to_string(), "y".repeat(5000))].into());
+            }
+            _ => {}
+        }
+        Ok(result)
     }
 
     async fn tree(&self, _: &Session) -> EngineResult<(u64, Node)> {
@@ -880,4 +896,86 @@ async fn a_cut_response_body_keeps_its_first_part_as_text_and_its_handles_read_t
         pending = handles(&read);
     }
     assert_eq!(text, serde_json::to_string(&big_body()).unwrap());
+}
+
+async fn send(daemon: &Daemon, s: &str, path: &str, budget: u64) -> Response {
+    rpc(
+        daemon,
+        "http.send",
+        json!({"session": s, "service": "cart", "method": "GET", "path": path, "max_bytes": budget}),
+    )
+    .await
+}
+
+/// The text a cut reply keeps, then what its handles read, in order.
+async fn whole_text(daemon: &Daemon, r: &Value, budget: u64) -> String {
+    let mut text = r["text"].as_str().unwrap().to_string();
+    let mut pending: Vec<String> = handles(r)
+        .into_iter()
+        .filter(|h| h.starts_with("h:s."))
+        .collect();
+    while let Some(h) = pending.pop() {
+        let read = ok(rpc(
+            daemon,
+            "handle.read",
+            json!({"handle": h, "max_bytes": budget}),
+        )
+        .await);
+        bounded("HandleReadResult", &read, budget);
+        text.push_str(read["value"].as_str().unwrap());
+        pending = handles(&read);
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_cut_text_body_reads_back_whole_however_small_the_budget() {
+    let daemon = Daemon::new(Big::default());
+    let s = session(&daemon).await;
+    for budget in [700u64, 1_001, 4_096, 20_000] {
+        let r = ok(send(&daemon, &s, "/text", budget).await);
+        bounded("HttpSendResult", &r, budget);
+        assert_eq!(
+            whole_text(&daemon, &r, budget).await,
+            big_text(),
+            "{budget}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handles_the_engine_gave_are_kept_beside_the_daemon_s() {
+    let daemon = Daemon::new(Big::default());
+    let s = session(&daemon).await;
+    let r = ok(send(&daemon, &s, "/binary", 4_096).await);
+    assert_eq!(handles(&r), ["h:b.engine.1"], "{r}");
+}
+
+#[tokio::test]
+async fn a_reply_whose_headers_alone_do_not_fit_is_a_tool_error() {
+    let daemon = Daemon::new(Big::default());
+    let s = session(&daemon).await;
+    let e = err(send(&daemon, &s, "/headers", 2_000).await);
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+    assert!(e.message.contains("2000"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn a_text_handle_at_no_character_boundary_or_past_the_end_is_not_found() {
+    let daemon = Daemon::new(Big::default());
+    let s = session(&daemon).await;
+    let r = ok(send(&daemon, &s, "/text", 4_096).await);
+    let h = handles(&r).pop().unwrap();
+    let (stem, _) = h.rsplit_once('.').unwrap();
+    // "línea": byte 2 is inside "í".
+    for offset in ["2", "99999999"] {
+        let e = err(rpc(
+            &daemon,
+            "handle.read",
+            json!({"handle": format!("{stem}.{offset}")}),
+        )
+        .await);
+        assert_eq!(e.data.kind, ErrorKind::NotFound, "{offset}: {e:?}");
+        assert!(e.data.next.is_empty());
+    }
 }
