@@ -769,6 +769,16 @@ impl Tab {
         &self.browser
     }
 
+    /// Every event sent after this call that `keep` accepts and that comes
+    /// from this tab: its page or a frame in it. See
+    /// [`BidiClient::events_where`] for how the queue behaves.
+    pub fn events_where(
+        &self,
+        keep: impl Fn(&BidiEvent) -> bool + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<BidiEvent> {
+        self.bidi().events_where(keep)
+    }
+
     /// The user context this tab owns.
     pub fn user_context(&self) -> &str {
         &self.user_context

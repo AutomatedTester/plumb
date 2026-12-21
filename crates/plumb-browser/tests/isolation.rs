@@ -238,3 +238,84 @@ async fn a_popup_in_the_tabs_user_context_runs_its_probe_too() {
     within(tab.close()).await.unwrap();
     Arc::into_inner(browser).unwrap().close().await.unwrap();
 }
+
+/// Serves a page holding one frame: `/` (any query) is the page, anything
+/// else the frame.
+async fn serve_framed() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split(' ').nth(1).unwrap_or("/");
+                let html = if path == "/" || path.starts_with("/?") {
+                    "<iframe src=\"/frame\"></iframe>"
+                } else {
+                    "<p>frame</p>"
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+#[tokio::test]
+async fn each_tab_reads_only_the_events_of_its_own_page_and_frames() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    let url = serve_framed().await;
+    let a = within(browser.isolated()).await.unwrap();
+    let b = within(browser.isolated()).await.unwrap();
+    let requests = |e: &plumb_browser::bidi::BidiEvent| e.method == "network.beforeRequestSent";
+    let mut seen_a = a.events_where(requests);
+    let mut seen_b = b.events_where(requests);
+    within(browser.bidi().command(
+        "session.subscribe",
+        json!({"events": ["network.beforeRequestSent"], "contexts": [a.context(), b.context()]}),
+    ))
+    .await
+    .unwrap();
+
+    within(a.navigate(&format!("{url}?a"))).await.unwrap();
+    within(b.navigate(&format!("{url}?b"))).await.unwrap();
+    // A page's load waits for its frame's, so both frames have loaded.
+    // A command's reply is a barrier: every event sent before it is queued.
+    within(browser.bidi().command("browsingContext.getTree", json!({})))
+        .await
+        .unwrap();
+
+    let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<plumb_browser::bidi::BidiEvent>| {
+        let mut urls = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            let url = e.params["request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let path = url.split_once("//").map_or("", |(_, rest)| rest);
+            let path = path.split_once('/').map_or("", |(_, p)| p);
+            // Firefox asks for a favicon on its own.
+            if path != "favicon.ico" {
+                urls.push(path.to_owned());
+            }
+        }
+        urls.sort();
+        urls
+    };
+    assert_eq!(drain(&mut seen_a), ["?a", "frame"]);
+    assert_eq!(drain(&mut seen_b), ["?b", "frame"]);
+
+    within(a.close()).await.unwrap();
+    within(b.close()).await.unwrap();
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}
