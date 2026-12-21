@@ -116,6 +116,8 @@ struct Big {
     version: AtomicU64,
     /// Answer timeline.diverge with a reply far over any budget.
     oversized_diverge: bool,
+    /// Answer act.perform with 300 small added subtrees.
+    many_ops: bool,
 }
 
 #[async_trait]
@@ -126,6 +128,30 @@ impl Engine for Big {
 
     async fn act(&self, _: &Session, _: ActPerformParams) -> EngineResult<ActPerformResult> {
         let to = self.version.load(Ordering::SeqCst);
+        if self.many_ops {
+            return Ok(ActPerformResult {
+                outcome: Outcome::Pass,
+                received_by: "doc".into(),
+                diff: TreeDiff {
+                    from_version: to.saturating_sub(1),
+                    to_version: to,
+                    ops: (0..300)
+                        .map(|i| TreeOp::Add {
+                            parent: "doc".into(),
+                            index: i,
+                            node: node(
+                                &format!("added/{i}"),
+                                "row",
+                                "Added",
+                                vec![node(&format!("added/{i}/cell"), "cell", "x", vec![])],
+                            ),
+                        })
+                        .collect(),
+                },
+                bytes: None,
+                handles: None,
+            });
+        }
         let list = page().children.remove(0);
         Ok(ActPerformResult {
             outcome: Outcome::Pass,
@@ -664,4 +690,105 @@ fn methods_listed_as_bounded_are_the_ones_tested_here() {
             "tree.get",
         ]
     );
+}
+
+#[tokio::test]
+async fn an_action_that_added_many_subtrees_stays_in_budget() {
+    let daemon = Daemon::new(Big {
+        version: AtomicU64::new(5),
+        many_ops: true,
+        ..Big::default()
+    });
+    let s = session(&daemon).await;
+    let r = ok(rpc(
+        &daemon,
+        "act.perform",
+        json!({"session": s, "intent": "tap", "locator": {"role": "list"}, "max_bytes": 3000}),
+    )
+    .await);
+    bounded("ActPerformResult", &r, 3000);
+    let kept = r["diff"]["ops"].as_array().unwrap().clone();
+    assert!(!kept.is_empty() && kept.len() < 300);
+    // Every op is reached once: those kept, then those the last handle
+    // reads, in order.
+    let ops_handle = handles(&r).pop().unwrap();
+    let all = read_all(&daemon, kept, vec![ops_handle], 3000).await;
+    let ids: Vec<String> = all
+        .iter()
+        .map(|op| op["node"]["id"].as_str().unwrap().to_string())
+        .collect();
+    let want: Vec<String> = (0..300).map(|i| format!("added/{i}")).collect();
+    assert_eq!(ids, want);
+}
+
+#[tokio::test]
+async fn a_reply_that_fits_exactly_is_not_cut() {
+    let daemon = Daemon::new(Big::default());
+    let whole = ok(rpc(&daemon, "build.run", json!({})).await);
+    let size = whole["bytes"].as_u64().unwrap();
+    let r = ok(rpc(&daemon, "build.run", json!({"max_bytes": size})).await);
+    assert_eq!(r["items"].as_array().unwrap().len(), 120);
+    assert!(handles(&r).is_empty(), "{:?}", handles(&r));
+    let r = ok(rpc(&daemon, "timeline.query", json!({"run": "r-big"})).await);
+    let size = r["bytes"].as_u64().unwrap();
+    let again = ok(rpc(
+        &daemon,
+        "timeline.query",
+        json!({"run": "r-big", "max_bytes": size}),
+    )
+    .await);
+    assert_eq!(again["events"].as_array().unwrap().len(), 300);
+}
+
+#[tokio::test]
+async fn a_list_handle_reads_the_same_part_every_time() {
+    let daemon = Daemon::new(Big::default());
+    let r = ok(rpc(&daemon, "build.run", json!({"max_bytes": 1500})).await);
+    let h = handles(&r).remove(0);
+    let first = ok(rpc(
+        &daemon,
+        "handle.read",
+        json!({"handle": h, "max_bytes": 1500}),
+    )
+    .await);
+    let second = ok(rpc(
+        &daemon,
+        "handle.read",
+        json!({"handle": h, "max_bytes": 1500}),
+    )
+    .await);
+    assert_eq!(first, second);
+}
+
+#[tokio::test]
+async fn an_events_handle_of_a_run_that_is_gone_is_not_found_with_no_next_call() {
+    let daemon = Daemon::new(Big::default());
+    let r = ok(rpc(
+        &daemon,
+        "timeline.query",
+        json!({"run": "r-big", "max_bytes": 1500}),
+    )
+    .await);
+    let h = handles(&r).remove(0).replace(&hex("r-big"), &hex("r-gone"));
+    let e = err(rpc(&daemon, "handle.read", json!({"handle": h})).await);
+    assert_eq!(e.data.kind, ErrorKind::NotFound);
+    assert!(e.data.next.is_empty());
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn tree_get_takes_only_handles_that_name_their_session_and_version() {
+    let (_, daemon) = daemon();
+    let s = session(&daemon).await;
+    let e = err(rpc(
+        &daemon,
+        "tree.get",
+        json!({"session": s, "handle": "h:list"}),
+    )
+    .await);
+    assert_eq!(e.data.kind, ErrorKind::NotFound);
+    assert_eq!(e.data.next[0].method, Method::TreeGet);
 }

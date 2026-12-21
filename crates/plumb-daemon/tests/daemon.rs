@@ -518,7 +518,9 @@ async fn tree_get_max_bytes_keeps_the_reply_within_budget() {
 async fn tree_get_with_a_handle_drills_into_that_subtree() {
     let daemon = Daemon::new(Fake::default());
     let (s, _) = new_session(&daemon).await;
-    let r = ok(rpc(&daemon, "tree.get", json!({"session": s, "handle": "h:n1"})).await);
+    let top = ok(rpc(&daemon, "tree.get", json!({"session": s, "depth": 1})).await);
+    let h = &top["handles"][0];
+    let r = ok(rpc(&daemon, "tree.get", json!({"session": s, "handle": h})).await);
     assert_eq!(r["root"]["id"], "n1");
     assert_eq!(r["root"]["children"].as_array().unwrap().len(), 2);
 }
@@ -536,19 +538,6 @@ async fn a_stale_handle_is_not_found_and_points_to_a_fresh_tree_get() {
     assert_eq!(e.data.kind, ErrorKind::NotFound);
     assert_eq!(e.data.next[0].method, Method::TreeGet);
     assert_eq!(e.data.next[0].params, Some(json!({"session": s})));
-}
-
-#[test]
-fn handles_survive_node_ids_the_handle_pattern_does_not_allow() {
-    for id in ["n1", "weird id/with:chars", "ünïcode", ""] {
-        let h = plumb_daemon::bound::handle_for(id);
-        schema_valid("Handle", &json!(h));
-        assert_eq!(
-            plumb_daemon::bound::node_for_handle(&h).as_deref(),
-            Some(id)
-        );
-    }
-    assert_eq!(plumb_daemon::bound::node_for_handle("h:x.zz"), None);
 }
 
 #[tokio::test]
@@ -647,7 +636,10 @@ async fn an_encoded_handle_drills_into_its_node() {
         ..Fake::default()
     });
     let (s, _) = new_session(&daemon).await;
-    let h = plumb_daemon::bound::handle_for("row/7");
+    let list = ok(rpc(&daemon, "tree.get", json!({"session": s, "depth": 1})).await);
+    // Row ids hold a slash, which the handle pattern does not allow.
+    let h = list["handles"][7].as_str().unwrap();
+    schema_valid("Handle", &json!(h));
     let r = ok(rpc(&daemon, "tree.get", json!({"session": s, "handle": h})).await);
     assert_eq!(r["root"]["id"], "row/7");
     assert_eq!(r["root"]["children"][0]["id"], "cell/7");
