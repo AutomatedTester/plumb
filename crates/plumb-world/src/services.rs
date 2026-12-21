@@ -1,0 +1,932 @@
+//! The gate between services (`spec/world.md`, "Services in the world"):
+//! every call one service makes to another passes through it, whatever
+//! language either is written in and whether or not either has a probe.
+//!
+//! Each caller has a listener of its own for each service it can call, and
+//! its `PLUMB_SERVICE_<NAME>_URL` names that listener, so the gate knows
+//! who is calling whom. A call to a service in the slice goes on to it. Any
+//! other is answered as a browser's request is ([`crate::gate`]): by a
+//! fixture, a pass-through host or the test's tape, and otherwise refused.
+//!
+//! Calls are named `http://<service>/<path>`, in events, tapes and the
+//! globs of `[world]` alike: ports are the machine's business.
+//!
+//! The gate tells its [`Sink`] each step of each call, in order; writing
+//! them to the timeline is the engine's job. Bodies are read whole before
+//! they go on, so a streamed response reaches its caller only once it is
+//! complete.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::Incoming,
+    header::{HeaderMap, HeaderName, HeaderValue as HttpValue},
+    service::service_fn,
+    Request, Response, StatusCode,
+};
+use hyper_util::rt::TokioIo;
+use plumb_protocol::{
+    timeline::{AnsweredBy, NetworkPhase, Origin, TraceContext},
+    tool::{ToolError, ToolResult},
+    world::{
+        BodyEncoding, Fixture, HeaderValue, Tape, TapeEntry, TapeHeaders, TapeProvenance,
+        TapeRequest, TapeResponse, TapeStatus, World,
+    },
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinHandle,
+};
+
+use crate::gate::{Decision, Gate, Mode};
+
+/// The largest request or response body the gate carries, in bytes.
+pub const MAX_BODY: usize = 16 * 1024 * 1024;
+
+/// The process name of the requests Plumb itself sends in at the edge.
+pub const EDGE: &str = "plumb";
+
+/// Headers that belong to one connection, or that the gate writes itself.
+/// `accept-encoding` goes too, so that bodies are recorded as text.
+const HOP_HEADERS: [&str; 10] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "accept-encoding",
+];
+
+/// A declared service, as the gate sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Service {
+    /// The port it listens on, on the loopback.
+    pub port: u16,
+    /// Whether the test's slice runs it.
+    pub in_slice: bool,
+}
+
+/// What one session's gate needs.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The test's world, after overrides.
+    pub world: World,
+    pub mode: Mode,
+    /// In replay, the test's tape, if it has one.
+    pub tape: Option<Tape>,
+    /// The tape's path from the repository root, as events name it.
+    pub tape_path: Option<String>,
+    /// The directory of `plumb.toml`, which fixture `file`s are relative to.
+    pub root: PathBuf,
+    /// Every declared service, by name.
+    pub services: BTreeMap<String, Service>,
+    /// The dependency hash of the slice's code, for the provenance of what
+    /// is taped.
+    pub code: Option<String>,
+}
+
+/// One step of one call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub phase: NetworkPhase,
+    /// The call's id, the same on each of its steps.
+    pub request: String,
+    /// The caller's process and the call's trace.
+    pub origin: Origin,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub mime_type: Option<String>,
+    /// For [`NetworkPhase::Error`]: what went wrong.
+    pub error: Option<String>,
+    /// What the world answered a response with; `None` when a service did.
+    pub answered_by: Option<AnsweredBy>,
+    /// Whether it matched a declared poll.
+    pub periodic: bool,
+    /// The request's body on its request step and the response's on its
+    /// response step, when not empty.
+    pub body: Option<Bytes>,
+}
+
+/// Hears each step, in order. It is called with the gate's state locked,
+/// so it must not call the gate.
+pub type Sink = Arc<dyn Fn(Step) + Send + Sync>;
+
+/// A call that has not been answered yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCall {
+    pub request: String,
+    /// The calling service, or [`EDGE`].
+    pub from: String,
+    pub to: String,
+    pub method: String,
+    pub url: String,
+    pub periodic: bool,
+}
+
+/// A request Plumb sends in at the edge of the slice (`http.send`).
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    pub service: String,
+    pub method: String,
+    /// The path and query, from `/`.
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub trace: TraceContext,
+}
+
+/// A service's whole answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    /// Names in lower case, in the order they came, repeats included.
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+}
+
+/// How a service could not be asked: its failure, never Plumb's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Nothing accepted the connection.
+    Refused,
+    /// The connection closed before a whole answer came.
+    Reset,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Failure::Refused => "connection refused",
+            Failure::Reset => "connection reset",
+        })
+    }
+}
+
+/// What the gate did, once stopped.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Report {
+    /// Each refused call, named `METHOD url`: each fails the test.
+    pub refused: Vec<String>,
+    /// In record mode, the exchanges in the order their requests came.
+    pub recorded: Vec<TapeEntry>,
+    /// In record mode, calls with no answer when the gate stopped, by
+    /// method and URL.
+    pub incomplete: Vec<(String, String)>,
+    /// Plumb's own failures: each makes the run a tool error.
+    pub tool_errors: Vec<String>,
+}
+
+struct State {
+    gate: Gate,
+    calls: u64,
+    open: BTreeMap<u64, OpenCall>,
+    report: Report,
+    /// Record mode: each taped request by its call's number, with its entry
+    /// once it is answered. One that failed is taken out.
+    slots: BTreeMap<u64, (TapeRequest, Option<TapeEntry>)>,
+}
+
+struct Shared {
+    options: Options,
+    state: Mutex<State>,
+    sink: Sink,
+    changed: watch::Sender<u64>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
+}
+
+/// One session's gate between services. Dropping it stops its listeners.
+pub struct ServiceGate {
+    shared: Arc<Shared>,
+    urls: HashMap<(String, String), String>,
+    listeners: Vec<JoinHandle<()>>,
+}
+
+impl Drop for ServiceGate {
+    fn drop(&mut self) {
+        for listener in &self.listeners {
+            listener.abort();
+        }
+    }
+}
+
+impl ServiceGate {
+    /// Starts a listener for each pair of services, so that every service
+    /// can call every other through the world.
+    pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
+        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
+        let (changed, _) = watch::channel(0);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                gate,
+                calls: 0,
+                open: BTreeMap::new(),
+                report: Report::default(),
+                slots: BTreeMap::new(),
+            }),
+            options,
+            sink,
+            changed,
+        });
+        let mut me = ServiceGate {
+            shared: shared.clone(),
+            urls: HashMap::new(),
+            listeners: Vec::new(),
+        };
+        let names: Vec<&String> = shared.options.services.keys().collect();
+        // Only a service the slice runs calls anything.
+        let callers = shared.options.services.iter().filter(|(_, s)| s.in_slice);
+        for (from, _) in callers {
+            for to in names.iter().filter(|to| **to != from) {
+                let unlistened =
+                    |e: std::io::Error| ToolError::Internal(format!("the service gate: {e}"));
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .map_err(unlistened)?;
+                let port = listener.local_addr().map_err(unlistened)?.port();
+                me.urls.insert(
+                    (from.clone(), (*to).clone()),
+                    format!("http://127.0.0.1:{port}"),
+                );
+                me.listeners.push(tokio::spawn(accept(
+                    shared.clone(),
+                    listener,
+                    from.clone(),
+                    (*to).clone(),
+                )));
+            }
+        }
+        Ok(me)
+    }
+
+    /// The URL `from` reaches `to` at, for its `PLUMB_SERVICE_<TO>_URL`.
+    /// `None` when `from` is not in the slice or `to` is not declared.
+    pub fn url(&self, from: &str, to: &str) -> Option<String> {
+        self.urls.get(&(from.to_owned(), to.to_owned())).cloned()
+    }
+
+    /// Sends one request in at the edge of the slice, straight to its
+    /// service: no fixture or tape answers it, and it is never taped.
+    pub async fn send(&self, out: Outgoing) -> Result<Answer, Failure> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in &out.headers {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HttpValue::from_str(value),
+            ) {
+                headers.append(name, value);
+            }
+        }
+        if let Ok(value) = HttpValue::from_str(&out.trace.traceparent()) {
+            headers.insert("traceparent", value);
+        }
+        let origin = Origin {
+            trace_id: Some(out.trace.trace_id),
+            span_id: Some(out.trace.span_id),
+            ..Origin::process(EDGE)
+        };
+        let asked = Asked {
+            from: EDGE.to_owned(),
+            url: format!("http://{}{}", out.service, out.path),
+            to: out.service,
+            method: out.method,
+            path: out.path,
+            headers,
+            body: out.body.into(),
+            origin,
+        };
+        let (call, _) = Call::begin(&self.shared, &asked, |_| Ok(Decision::Open));
+        match self.shared.forward(&asked).await {
+            Ok(answer) => {
+                call.answered(&answer, None);
+                Ok(answer)
+            }
+            Err(failure) => {
+                call.failed(&failure.to_string());
+                Err(failure)
+            }
+        }
+    }
+
+    /// The calls not answered yet, in the order they came.
+    pub fn open_calls(&self) -> Vec<OpenCall> {
+        self.shared.lock().open.values().cloned().collect()
+    }
+
+    /// Ticks whenever a call opens or ends.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.shared.changed.subscribe()
+    }
+
+    /// The calls refused so far, each named `METHOD url`.
+    pub fn refused(&self) -> Vec<String> {
+        self.shared.lock().report.refused.clone()
+    }
+
+    /// Stops the gate and says what it did. Stop the services first: a
+    /// call made after this finds nothing listening.
+    pub async fn stop(mut self) -> Report {
+        for listener in self.listeners.drain(..) {
+            listener.abort();
+            let _ = listener.await;
+        }
+        let mut state = self.shared.lock();
+        let mut report = std::mem::take(&mut state.report);
+        for (request, entry) in std::mem::take(&mut state.slots).into_values() {
+            match entry {
+                Some(entry) => report.recorded.push(entry),
+                None => report.incomplete.push((request.method, request.url)),
+            }
+        }
+        report
+    }
+}
+
+/// Accepts `from`'s calls to `to` until aborted, and with it the calls
+/// under way.
+async fn accept(shared: Arc<Shared>, listener: TcpListener, from: String, to: String) {
+    let mut calls = tokio::task::JoinSet::new();
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                // Out of file descriptors, say: try again shortly.
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            Some(_) = calls.join_next() => continue,
+        };
+        let (shared, from, to) = (shared.clone(), from.clone(), to.clone());
+        calls.spawn(async move {
+            let service = service_fn(|request: Request<Incoming>| {
+                let (shared, from, to) = (shared.clone(), from.clone(), to.clone());
+                async move { shared.serve(request, from, to).await }
+            });
+            // One call per connection: a client that keeps connections
+            // takes a dropped one for a stale one, and tries again by
+            // itself, so a test would not see the failure.
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+/// One request, as the gate passes it on.
+struct Asked {
+    from: String,
+    to: String,
+    method: String,
+    path: String,
+    url: String,
+    headers: HeaderMap,
+    body: Bytes,
+    origin: Origin,
+}
+
+/// Ends a connection without an answer: to its caller, a reset.
+#[derive(Debug, thiserror::Error)]
+#[error("the gate closed the connection")]
+struct Closed;
+
+impl Shared {
+    async fn serve(
+        &self,
+        request: Request<Incoming>,
+        from: String,
+        to: String,
+    ) -> Result<Response<Full<Bytes>>, Closed> {
+        let (parts, body) = request.into_parts();
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .to_owned();
+        let method = parts.method.as_str().to_owned();
+        let url = format!("http://{to}{path}");
+        let origin = Origin {
+            trace_id: parts.headers.get("traceparent").and_then(trace_id),
+            ..Origin::process(format!("service:{from}"))
+        };
+        let body = match Limited::new(body, MAX_BODY).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(e) => {
+                // A caller that left before its request was whole asked
+                // nothing; one that sent too much is told apart.
+                if e.is::<http_body_util::LengthLimitError>() {
+                    self.lock().report.tool_errors.push(format!(
+                        "{method} {url}: the request's body is over {MAX_BODY} bytes"
+                    ));
+                }
+                return Err(Closed);
+            }
+        };
+        let asked = Asked {
+            from,
+            to,
+            method,
+            path,
+            url,
+            headers: parts.headers,
+            body,
+            origin,
+        };
+        let in_slice = self
+            .options
+            .services
+            .get(&asked.to)
+            .is_some_and(|s| s.in_slice);
+        let recording = self.options.mode == Mode::Record;
+        let (call, decision) = Call::begin(self, &asked, |gate| {
+            if in_slice {
+                // It answers for itself; recording also tapes it.
+                Ok(if recording {
+                    Decision::Record
+                } else {
+                    Decision::Open
+                })
+            } else {
+                gate.decide(&asked.method, &asked.url)
+            }
+        });
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(e) => {
+                call.tool_error(&e.to_string());
+                return Err(Closed);
+            }
+        };
+        let (answer, by) = match decision {
+            Decision::Refused => {
+                call.refused();
+                return Err(Closed);
+            }
+            Decision::Fixture { name, fixture } => {
+                match fixture_answer(&self.options.root, &fixture) {
+                    Ok(answer) => (Ok(answer), Some(AnsweredBy::Fixture { name })),
+                    Err(e) => {
+                        call.tool_error(&e);
+                        return Err(Closed);
+                    }
+                }
+            }
+            Decision::Tape { entry } => {
+                let tape = self.options.tape.as_ref().expect("a tape decision has one");
+                (
+                    Ok(taped_answer(&tape.entries[entry])),
+                    Some(AnsweredBy::Tape {
+                        tape: self.options.tape_path.clone().unwrap_or_default(),
+                        entry: entry as u64,
+                    }),
+                )
+            }
+            Decision::PassThrough { host } => (
+                self.forward(&asked).await,
+                Some(AnsweredBy::PassThrough { host }),
+            ),
+            Decision::Open | Decision::Record => (self.forward(&asked).await, None),
+        };
+        match answer {
+            Ok(answer) => {
+                call.answered(&answer, by);
+                Ok(respond(&asked.method, answer))
+            }
+            Err(failure) => {
+                call.failed(&failure.to_string());
+                Err(Closed)
+            }
+        }
+    }
+
+    /// Asks the real service, on its declared port.
+    async fn forward(&self, asked: &Asked) -> Result<Answer, Failure> {
+        let port = self
+            .options
+            .services
+            .get(&asked.to)
+            .ok_or(Failure::Refused)?
+            .port;
+        let stream = connect(port).await.ok_or(Failure::Refused)?;
+        let reset = |_| Failure::Reset;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(reset)?;
+        // Ends with the call: dropped, it closes the connection.
+        let _connection = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let mut request = Request::builder()
+            .method(asked.method.as_str())
+            .uri(asked.path.as_str())
+            .body(Full::new(asked.body.clone()))
+            .map_err(|_| Failure::Reset)?;
+        let headers = request.headers_mut();
+        for (name, value) in &asked.headers {
+            if !HOP_HEADERS.contains(&name.as_str()) {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        if let Ok(host) = HttpValue::from_str(&format!("localhost:{port}")) {
+            headers.insert("host", host);
+        }
+        headers.insert("connection", HttpValue::from_static("close"));
+        let response = sender.send_request(request).await.map_err(reset)?;
+        let (parts, body) = response.into_parts();
+        let body = match Limited::new(body, MAX_BODY).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(e) => {
+                if e.is::<http_body_util::LengthLimitError>() {
+                    self.lock().report.tool_errors.push(format!(
+                        "{} {}: the response's body is over {MAX_BODY} bytes",
+                        asked.method, asked.url
+                    ));
+                }
+                return Err(Failure::Reset);
+            }
+        };
+        Ok(Answer {
+            status: parts.status.as_u16(),
+            headers: parts
+                .headers
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_owned(),
+                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    )
+                })
+                .collect(),
+            body,
+        })
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A connection to `port` on the loopback, IPv4 or IPv6.
+async fn connect(port: u16) -> Option<TcpStream> {
+    for host in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        if let Ok(stream) = TcpStream::connect((host, port)).await {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+/// A call under way: open until it is ended. Dropped before that, its
+/// caller went away without waiting for the answer.
+struct Call<'a> {
+    shared: &'a Shared,
+    id: u64,
+    /// The step's fields that every step of the call repeats.
+    base: Step,
+    to: String,
+    ended: bool,
+}
+
+impl<'a> Call<'a> {
+    /// Opens a call and decides what answers it, in one step, so that
+    /// calls are numbered, recorded and answered from the tape in one
+    /// order.
+    fn begin(
+        shared: &'a Shared,
+        asked: &Asked,
+        decide: impl FnOnce(&mut Gate) -> Result<Decision, crate::WorldError>,
+    ) -> (Call<'a>, Result<Decision, crate::WorldError>) {
+        let mut state = shared.lock();
+        state.calls += 1;
+        let id = state.calls;
+        let periodic = state.gate.is_poll(&asked.method, &asked.url);
+        let base = Step {
+            phase: NetworkPhase::Request,
+            request: format!("w{id}"),
+            origin: asked.origin.clone(),
+            method: asked.method.clone(),
+            url: asked.url.clone(),
+            status: None,
+            mime_type: None,
+            error: None,
+            answered_by: None,
+            periodic,
+            body: None,
+        };
+        state.open.insert(
+            id,
+            OpenCall {
+                request: base.request.clone(),
+                from: asked.from.clone(),
+                to: asked.to.clone(),
+                method: asked.method.clone(),
+                url: asked.url.clone(),
+                periodic,
+            },
+        );
+        (shared.sink)(Step {
+            body: not_empty(&asked.body),
+            ..base.clone()
+        });
+        let decision = decide(&mut state.gate);
+        if matches!(decision, Ok(Decision::Record)) {
+            state.slots.insert(id, (taped_request(asked), None));
+        }
+        drop(state);
+        shared.notify();
+        let call = Call {
+            shared,
+            id,
+            base,
+            to: asked.to.clone(),
+            ended: false,
+        };
+        (call, decision)
+    }
+
+    fn end(&mut self, step: Step, then: impl FnOnce(&mut State)) {
+        self.ended = true;
+        let mut state = self.shared.lock();
+        state.open.remove(&self.id);
+        (self.shared.sink)(step);
+        then(&mut state);
+        drop(state);
+        self.shared.notify();
+    }
+
+    fn answered(mut self, answer: &Answer, by: Option<AnsweredBy>) {
+        let step = Step {
+            phase: NetworkPhase::Response,
+            status: Some(answer.status),
+            mime_type: answer
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_owned()),
+            answered_by: by,
+            body: not_empty(&answer.body),
+            ..self.base.clone()
+        };
+        let provenance = self
+            .shared
+            .options
+            .code
+            .as_ref()
+            .map(|code| TapeProvenance {
+                service: self.to.clone(),
+                code: code.clone(),
+                status: TapeStatus::Provisional,
+                accepted_by: None,
+            });
+        let id = self.id;
+        self.end(step, |state| {
+            if let Some((request, entry)) = state.slots.get_mut(&id) {
+                *entry = Some(TapeEntry {
+                    provenance,
+                    request: request.clone(),
+                    response: taped_response(answer),
+                });
+            }
+        });
+    }
+
+    fn failed(mut self, why: &str) {
+        let step = Step {
+            phase: NetworkPhase::Error,
+            error: Some(why.to_owned()),
+            ..self.base.clone()
+        };
+        let id = self.id;
+        // Not an exchange a tape can replay.
+        self.end(step, |state| {
+            state.slots.remove(&id);
+        });
+    }
+
+    fn refused(mut self) {
+        let step = Step {
+            phase: NetworkPhase::Refused,
+            ..self.base.clone()
+        };
+        let name = format!("{} {}", self.base.method, self.base.url);
+        self.end(step, |state| state.report.refused.push(name));
+    }
+
+    fn tool_error(mut self, why: &str) {
+        let step = Step {
+            phase: NetworkPhase::Error,
+            error: Some(why.to_owned()),
+            ..self.base.clone()
+        };
+        let error = format!("{} {}: {why}", self.base.method, self.base.url);
+        self.end(step, |state| state.report.tool_errors.push(error));
+    }
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let step = Step {
+                phase: NetworkPhase::Error,
+                error: Some("the caller gave up waiting for the answer".into()),
+                ..self.base.clone()
+            };
+            self.end(step, |_| {});
+        }
+    }
+}
+
+fn not_empty(body: &Bytes) -> Option<Bytes> {
+    (!body.is_empty()).then(|| body.clone())
+}
+
+/// The trace id of a `traceparent` header, when it is a valid one.
+fn trace_id(header: &HttpValue) -> Option<String> {
+    let text = header.to_str().ok()?.trim().to_ascii_lowercase();
+    let mut parts = text.split('-');
+    let (version, trace, span) = (parts.next()?, parts.next()?, parts.next()?);
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid = hex(version, 2)
+        && version != "ff"
+        && hex(trace, 32)
+        && hex(span, 16)
+        && trace.bytes().any(|b| b != b'0');
+    valid.then(|| trace.to_owned())
+}
+
+/// `answer` as the gate gives it to the caller.
+fn respond(method: &str, answer: Answer) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    // These say how long a body would be that is not sent.
+    let bodiless = method == "HEAD" || answer.status == 304;
+    let mut response = Response::new(Full::new(answer.body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    for (name, value) in &answer.headers {
+        let keep = !HOP_HEADERS.contains(&name.as_str()) || (bodiless && name == "content-length");
+        if let (true, Ok(name), Ok(value)) = (
+            keep,
+            HeaderName::from_bytes(name.as_bytes()),
+            HttpValue::from_str(value),
+        ) {
+            headers.append(name, value);
+        }
+    }
+    response
+}
+
+/// A fixture's response.
+fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
+    let r = &fixture.response;
+    let mut headers: Vec<(String, String)> = r
+        .headers
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    let body = if let Some(json) = &r.json {
+        if !headers.iter().any(|(k, _)| k == "content-type") {
+            headers.push(("content-type".into(), "application/json".into()));
+        }
+        Bytes::from(json.to_string())
+    } else if let Some(file) = &r.file {
+        let path = root.join(file);
+        std::fs::read(&path)
+            .map_err(|e| format!("fixture file {}: {e}", path.display()))?
+            .into()
+    } else {
+        Bytes::from(r.body.clone().unwrap_or_default())
+    };
+    Ok(Answer {
+        status: r.status.unwrap_or(200),
+        headers,
+        body,
+    })
+}
+
+/// A tape entry's response.
+fn taped_answer(entry: &TapeEntry) -> Answer {
+    let r = &entry.response;
+    let headers = r
+        .headers
+        .iter()
+        .flatten()
+        .flat_map(|(name, value)| match value {
+            HeaderValue::One(v) => vec![(name.clone(), v.clone())],
+            HeaderValue::Many(vs) => vs.iter().map(|v| (name.clone(), v.clone())).collect(),
+        })
+        .collect();
+    let body = r.body.clone().unwrap_or_default();
+    let body = match r.encoding {
+        Some(BodyEncoding::Base64) => base64::engine::general_purpose::STANDARD
+            .decode(&body)
+            .unwrap_or_default()
+            .into(),
+        _ => Bytes::from(body),
+    };
+    Answer {
+        status: r.status,
+        headers,
+        body,
+    }
+}
+
+/// A request as a tape keeps it: of its headers, only what shapes the
+/// answer.
+fn taped_request(asked: &Asked) -> TapeRequest {
+    let headers = tape_headers(
+        asked
+            .headers
+            .iter()
+            .filter(|(k, _)| *k == "content-type" || *k == "accept")
+            .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?))),
+    );
+    let (body, encoding) = tape_body(&asked.body);
+    TapeRequest {
+        method: asked.method.clone(),
+        url: asked.url.clone(),
+        headers,
+        body,
+        encoding,
+    }
+}
+
+fn taped_response(answer: &Answer) -> TapeResponse {
+    let headers = tape_headers(
+        answer
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .filter(|(k, _)| !HOP_HEADERS.contains(k)),
+    );
+    let (body, encoding) = tape_body(&answer.body);
+    TapeResponse {
+        status: answer.status,
+        headers,
+        body,
+        encoding,
+    }
+}
+
+fn tape_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Option<TapeHeaders> {
+    let mut out = TapeHeaders::new();
+    for (name, value) in headers {
+        let value = value.to_owned();
+        let all = match out.remove(name) {
+            None => HeaderValue::One(value),
+            Some(HeaderValue::One(first)) => HeaderValue::Many(vec![first, value]),
+            Some(HeaderValue::Many(mut all)) => {
+                all.push(value);
+                HeaderValue::Many(all)
+            }
+        };
+        out.insert(name.to_owned(), all);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A body as a tape keeps it: UTF-8 text when it is, else base64.
+fn tape_body(body: &Bytes) -> (Option<String>, Option<BodyEncoding>) {
+    if body.is_empty() {
+        return (None, None);
+    }
+    match std::str::from_utf8(body) {
+        Ok(text) => (Some(text.to_owned()), None),
+        Err(_) => (
+            Some(base64::engine::general_purpose::STANDARD.encode(body)),
+            Some(BodyEncoding::Base64),
+        ),
+    }
+}
