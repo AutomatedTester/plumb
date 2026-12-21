@@ -108,6 +108,45 @@ test("a waiting timer keeps the process alive unless it is unref'd", () => {
   assert.deepEqual(alive, [true, false, true, false]);
 });
 
+test("a timer that has run, or an interval cleared after running, no longer keeps the process alive", async () => {
+  const { c, alive } = clock();
+  c.setTimeout(() => {}, 10);
+  await c.advance(START + 10);
+  assert.deepEqual(alive, [true, false]);
+  const i = c.setInterval(() => {}, 10);
+  await c.advance(START + 35);
+  c.clear(i);
+  assert.deepEqual(alive, [true, false, true, false]);
+});
+
+test("clearing the runtime's own timers still works, by handle or by number", async () => {
+  const { c } = clock();
+  const ran: string[] = [];
+  const own = natives();
+  const immediate = own.setImmediate(() => ran.push("immediate"));
+  const timeout = own.setTimeout(() => ran.push("timeout"), 0);
+  const byNumber = own.setTimeout(() => ran.push("by number"), 0);
+  c.setTimeout(() => ran.push("virtual"), 0);
+  c.clearImmediate(immediate);
+  c.clear(timeout);
+  c.clear(Number(byNumber));
+  await new Promise<void>((resolve) => own.setTimeout(resolve, 5));
+  assert.deepEqual(ran, ["virtual"]);
+});
+
+test("released, the clock hands its waiting timers to real time and runs new ones there", async () => {
+  const { c, alive } = clock();
+  const ran: string[] = [];
+  c.setTimeout(() => ran.push("waiting"), 5);
+  await c.advance(START + 1);
+  c.release();
+  assert.deepEqual(alive, [true, false], "real timers keep the process alive themselves");
+  assert.ok(c.now >= START + 1);
+  c.setTimeout(() => ran.push("new"), 1);
+  await new Promise<void>((resolve) => natives().setTimeout(resolve, 30));
+  assert.deepEqual(ran.sort(), ["new", "waiting"]);
+});
+
 test("a callback that throws is reported, and later timers still run", async () => {
   const { c, errors } = clock();
   let ran = false;
@@ -143,6 +182,8 @@ test("the virtual Date reads the clock, and keeps Date's behaviour otherwise", (
 });
 
 test("random numbers are the page's for the same seed", () => {
+  // probe/web's seededRandom(1234), drawn as its Math.random draws.
+  assert.equal(seededFloat(1234)(), 0.44881061946429535);
   const a = seededFloat(1234);
   const b = seededFloat(1234);
   const xs = [a(), a(), a()];

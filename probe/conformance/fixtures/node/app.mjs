@@ -16,6 +16,25 @@ function send(res, status, body, type = "text/plain") {
   res.end(body);
 }
 
+/** GET `target` with fetch, or with http.get when `via` is `http`, and answer with its body. */
+function call(res, target, via) {
+  if (via === "http") {
+    http
+      .get(target, (up) => {
+        let body = "";
+        up.setEncoding("utf8");
+        up.on("data", (c) => (body += c));
+        up.on("end", () => send(res, 200, body));
+      })
+      .on("error", (e) => send(res, 502, String(e)));
+    return;
+  }
+  fetch(target).then(
+    (up) => up.text().then((body) => send(res, 200, body)),
+    (e) => send(res, 502, String(e)),
+  );
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
   const q = (name) => url.searchParams.get(name) ?? "";
@@ -31,26 +50,16 @@ const server = http.createServer((req, res) => {
       return send(res, 200, JSON.stringify({ now: Date.now(), monotonic: performance.now() }), "application/json");
     case "/random":
       return send(res, 200, JSON.stringify({ random: Math.random() }), "application/json");
-    case "/call": {
-      // fetch for /call, http.get for /call?via=http.
-      const target = q("url");
-      if (q("via") === "http") {
-        http
-          .get(target, (up) => {
-            let body = "";
-            up.setEncoding("utf8");
-            up.on("data", (c) => (body += c));
-            up.on("end", () => send(res, 200, body));
-          })
-          .on("error", (e) => send(res, 502, String(e)));
+    case "/call":
+      if (req.method === "POST") {
+        // The URL comes in the body, so the call starts after the body is read.
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (c) => (body += c));
+        req.on("end", () => call(res, body, q("via")));
         return;
       }
-      fetch(target).then(
-        (up) => up.text().then((body) => send(res, 200, body)),
-        (e) => send(res, 502, String(e)),
-      );
-      return;
-    }
+      return call(res, q("url"), q("via"));
     case "/declare":
       declared.set(q("id"), declare(q("id")));
       return send(res, 200, "declared");

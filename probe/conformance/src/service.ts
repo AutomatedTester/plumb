@@ -51,15 +51,24 @@ export class Service {
 
   /** Sends `GET path`, with `headers`, and reads the whole answer. */
   get(path: string, headers: Record<string, string> = {}): Promise<Response> {
+    return this.send("GET", path, headers);
+  }
+
+  /** Sends `POST path` with `body`. */
+  post(path: string, body: string, headers: Record<string, string> = {}): Promise<Response> {
+    return this.send("POST", path, headers, body);
+  }
+
+  send(method: string, path: string, headers: Record<string, string>, body?: string): Promise<Response> {
     return new Promise((resolve, reject) => {
-      const req = request({ host: "127.0.0.1", port: this.port, path, headers, agent: false }, (res) => {
+      const req = request({ host: "127.0.0.1", port: this.port, method, path, headers, agent: false }, (res) => {
         let body = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => (body += chunk));
         res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
       });
       req.on("error", reject);
-      req.end();
+      req.end(body);
     });
   }
 

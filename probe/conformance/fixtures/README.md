@@ -13,6 +13,7 @@ same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
 | `/now` | JSON `{"now": <the runtime's wall clock in ms>, "monotonic": <its monotonic clock in ms>}` |
 | `/random` | JSON `{"random": <the runtime's random float>}` |
 | `/call?url=U` | 200 with the body of `GET U`, made with the runtime's usual HTTP client (`fetch` in Node.js); `via=http` uses the lower-level one (`http.get`) |
+| `POST /call` | the same, with `U` as the request's body, read in full before the call |
 | `/declare?id=X` | declares work `X` through the probe's API, 200 |
 | `/end?id=X` | ends the work declared as `X`, 200 |
 

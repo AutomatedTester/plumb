@@ -41,18 +41,39 @@ async function launch(t: TestContext, probe: ProbeUnderTest, welcome: Welcome = 
   return { daemon, conn, hello, service };
 }
 
-/** An HTTP server that answers `echo` and keeps each request's headers. */
-async function echoServer(t: TestContext): Promise<{ url: string; seen: IncomingHttpHeaders[] }> {
+interface Echo {
+  url: string;
+  seen: IncomingHttpHeaders[];
+  /** Answers the requests held so far. */
+  release(): void;
+}
+
+/**
+ * An HTTP server that answers `echo` and keeps each request's headers.
+ * With `hold`, it answers only once `release` is called.
+ */
+async function echoServer(t: TestContext, hold = false): Promise<Echo> {
   const seen: IncomingHttpHeaders[] = [];
+  let held: Array<() => void> = [];
+  let released = !hold;
   const server = createServer((req, res) => {
     seen.push(req.headers);
-    res.end("echo");
+    if (released) res.end("echo");
+    else held.push(() => res.end("echo"));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("no address");
-  return { url: `http://127.0.0.1:${address.port}/echo`, seen };
+  return {
+    url: `http://127.0.0.1:${address.port}/echo`,
+    seen,
+    release() {
+      released = true;
+      for (const answer of held) answer();
+      held = [];
+    },
+  };
 }
 
 for (const probe of probes) {
@@ -78,6 +99,22 @@ for (const probe of probes) {
           [],
           "a service that has started and is serving nothing is idle",
         );
+      });
+
+      test("answers a command the daemon sends right after welcome", async (t) => {
+        const daemon = await FakeDaemon.start();
+        t.after(() => daemon.stop());
+        const starting = Service.start(probe, { PLUMB_PROBE_URL: daemon.url, PLUMB_PROBE_TOKEN: "t", PLUMB_SERVICE: "cart" });
+        starting.then((s) => t.after(() => s.stop())).catch(() => {});
+        const conn = await daemon.connection();
+        await conn.waitFor((m) => m.type === "hello", "hello");
+        conn.welcome({ now_ms: START });
+        const reply = await conn.command({ type: "clock.now" });
+        assert.deepEqual(reply.result, { now_ms: START, fired: 0, pending: 0, next_due_ms: null });
+        const service = await starting;
+        await service.get("/hello");
+        await conn.waitFor((m) => m.type === "record", "a record: the connection still works");
+        assert.deepEqual(conn.invalid, []);
       });
 
       test("leaves the service running unchanged without its variables", async (t) => {
@@ -153,7 +190,45 @@ for (const probe of probes) {
       });
     });
 
+    describe("calls the service makes", () => {
+      for (const via of ["", "&via=http"]) {
+        const client = via ? "the lower-level client" : "the usual client";
+        test(`are message work, in their trace, until answered (${client})`, async (t) => {
+          const { conn, service } = await launch(t, probe, { clock: "real" });
+          const echo = await echoServer(t, true);
+          const answer = service.get(`/call?url=${encodeURIComponent(echo.url)}${via}`, { traceparent: TRACEPARENT });
+          const busy = await conn.waitForWork((w) => w.items.some((i) => i.kind === "message"), "the call as work");
+          const item = busy.items.find((i) => i.kind === "message")!;
+          assert.equal(item.trace_id, TRACE_ID);
+          assert.match(item.id, /^GET .*127\.0\.0\.1:\d+\/echo/);
+          echo.release();
+          assert.equal((await answer).body, "echo");
+          await conn.waitForWork((w) => w.items.length === 0, "idle again");
+        });
+      }
+
+      test("leave no timers of the runtime's own on the virtual clock", async (t) => {
+        const { conn, service } = await launch(t, probe);
+        const echo = await echoServer(t);
+        assert.equal((await service.get(`/call?url=${encodeURIComponent(echo.url)}`)).body, "echo");
+        const reply = await conn.command({ type: "clock.now" });
+        assert.deepEqual(reply.result, { now_ms: START, fired: 0, pending: 0, next_due_ms: null });
+        assert.equal(conn.lastWork()?.next_due_ms, null);
+      });
+    });
+
     describe("the trace", () => {
+      for (const via of ["", "&via=http"]) {
+        const client = via ? "the lower-level client" : "the usual client";
+        test(`is kept while the service reads the request's body (${client})`, async (t) => {
+          const { service } = await launch(t, probe, { clock: "real" });
+          const echo = await echoServer(t);
+          const res = await service.post(`/call?x=1${via}`, echo.url, { traceparent: TRACEPARENT });
+          assert.deepEqual(res, { status: 200, body: "echo" });
+          assert.equal(echo.seen[0]?.traceparent, TRACEPARENT);
+        });
+      }
+
       for (const via of ["", "&via=http"]) {
         const client = via ? "the lower-level client" : "the usual client";
         test(`is added to calls the service makes while serving a request (${client})`, async (t) => {
@@ -212,8 +287,19 @@ for (const probe of probes) {
       });
 
       test("a timer due now runs without the clock moving", async (t) => {
-        const { service } = await launch(t, probe);
+        const { conn, service } = await launch(t, probe);
         assert.equal((await service.get("/later?ms=0")).body, "later 0");
+        const reply = await conn.command({ type: "clock.now" });
+        assert.deepEqual(reply.result, { now_ms: START, fired: 0, pending: 0, next_due_ms: null });
+      });
+
+      test("hands its timers to real time when the daemon goes away", async (t) => {
+        const { conn, service } = await launch(t, probe);
+        const answer = service.get("/later?ms=20");
+        await conn.waitForWork((w) => w.next_due_ms === START + 20, "the timer waiting");
+        conn.close("the daemon stopped");
+        assert.equal((await answer).body, "later 20");
+        assert.equal((await service.get("/later?ms=10")).body, "later 10", "new timers run on real time too");
       });
 
       test("clock.advance to before the clock's position is an error", async (t) => {
@@ -235,6 +321,12 @@ for (const probe of probes) {
     });
 
     describe("a real clock", () => {
+      test("cannot be advanced", async (t) => {
+        const { conn } = await launch(t, probe, { clock: "real" });
+        const reply = await conn.command({ type: "clock.advance", to_ms: Date.now() + 1000 });
+        assert.equal(typeof reply.error, "string");
+      });
+
       test("is not taken over", async (t) => {
         const before = Date.now();
         const { service } = await launch(t, probe, { clock: "real", now_ms: START });
