@@ -36,9 +36,15 @@ interface PgClient {
   connectionParameters?: { database?: string };
 }
 
-/** A statement as the record keeps it: each run of whitespace as one space. */
+// A quoted literal or name, which is kept as it is, or a run of whitespace.
+const TOKENS = /'(?:[^']|'')*'|"(?:[^"]|"")*"|[ \t\n\r\f\v]+/g;
+
+/**
+ * A statement as the record keeps it: each run of whitespace outside
+ * quotes as one space, with none at either end.
+ */
 export function statementOf(text: string): string {
-  return text.trim().replace(/\s+/g, " ");
+  return text.replace(TOKENS, (token) => (token[0] === "'" || token[0] === '"' ? token : " ")).replace(/^ | $/g, "");
 }
 
 function rowsOf(res: unknown): number {
@@ -74,6 +80,18 @@ export function instrumentPg(pg: { Client: { prototype: object } }, probe: Query
         // Recording never breaks the service.
       }
     };
+    if (typeof config === "object" && typeof (config as { callback?: unknown }).callback === "function") {
+      // The callback in the config: pg answers through it, and returns nothing.
+      const callback = (config as { callback: (this: unknown, err: unknown, res?: unknown) => unknown }).callback;
+      args[0] = {
+        ...config,
+        callback(this: unknown, err: unknown, res?: unknown) {
+          if (err) end();
+          else done(res);
+          return callback.call(this, err, res);
+        },
+      };
+    }
     const at = typeof args[1] === "function" ? 1 : typeof args[2] === "function" ? 2 : -1;
     if (at >= 0) {
       const callback = args[at] as (this: unknown, err: unknown, res?: unknown) => unknown;
@@ -96,6 +114,7 @@ export function instrumentPg(pg: { Client: { prototype: object } }, probe: Query
       end();
       throw e;
     }
+    if (args[0] !== config) return result;
     if (result && typeof (result as Promise<unknown>).then === "function") {
       return (result as Promise<unknown>).then(
         (res) => {

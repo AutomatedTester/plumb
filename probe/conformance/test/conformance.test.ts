@@ -21,7 +21,7 @@ const SPAN_ID = "4c379aa17da9771c";
 const TRACEPARENT = `00-${TRACE_ID}-${SPAN_ID}-01`;
 
 // One Postgres server for the query checks, when there is one to start.
-// Without it they are skipped, unless PLUMB_REQUIRE_POSTGRES=1 (as in CI).
+// Without it they are skipped, unless PLUMB_REQUIRE_POSTGRES=1.
 const found = probes.some((p) => p.queries) ? findPostgres() : { missing: "no probe records queries" };
 const noPostgres = "missing" in found && process.env["PLUMB_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
 let postgres: Postgres | undefined;

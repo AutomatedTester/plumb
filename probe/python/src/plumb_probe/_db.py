@@ -5,19 +5,21 @@ serves, with its statement as the driver sends it (each run of whitespace
 as one space), the rows it returned or changed, and how long it took.
 asyncpg is instrumented when it is imported (it need not be installed).
 
-``Connection.__execute`` runs every fetch, and every ``execute`` with
-arguments, so it is wrapped to also ask the server for the statement's
+``Connection.__execute`` runs ``fetch``, ``fetchrow``, ``fetchval`` and
+every ``execute`` with arguments, so it is wrapped to also ask the server for the statement's
 status (``UPDATE 2``), which counts the rows a statement changed. An
 ``execute`` without arguments runs a simple query, which answers its
 status.
 
 Each query is work, a message sent and not yet answered, while it runs.
-The queries asyncpg makes for itself (resetting a connection its pool
+Not yet seen: ``executemany``, prepared statements, cursors and
+``copy_*``, which take other paths. The queries asyncpg makes for itself (resetting a connection its pool
 takes back, reading a type's codec) are neither work nor recorded.
 """
 
 import contextvars
 import functools
+import re
 
 from . import _http
 
@@ -25,13 +27,16 @@ from . import _http
 _internal = contextvars.ContextVar("plumb_asyncpg_internal", default=False)
 
 #: The ``Connection`` methods that run asyncpg's own queries.
-_INTERNAL = ("reset", "_introspect_types", "_introspect_type")
+_INTERNAL = ("reset", "_reset", "_introspect_types", "_introspect_type")
+
+#: A quoted literal or name, which is kept as it is, or a run of whitespace.
+_TOKENS = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|[ \t\n\r\f\v]+""")
 
 
 def statement_of(text):
-    """A statement as the record keeps it: each run of whitespace as one
-    space."""
-    return " ".join(text.split())
+    """A statement as the record keeps it: each run of whitespace outside
+    quotes as one space, with none at either end."""
+    return _TOKENS.sub(lambda m: m.group() if m.group()[0] in "'\"" else " ", text).strip(" ")
 
 
 def _rows_of(status, rows=None):

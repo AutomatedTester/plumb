@@ -54,8 +54,20 @@ export interface Postgres {
   stop(): void;
 }
 
-/** Starts a fresh server. Stop it when done; it is deleted with its data. */
+/**
+ * Starts a fresh server. Stop it when done; it is deleted with its data.
+ * The port is free when chosen but could be taken before the server
+ * binds it, so a server that does not start is tried once more.
+ */
 export async function startPostgres(bin: string): Promise<Postgres> {
+  try {
+    return await startOnce(bin);
+  } catch {
+    return startOnce(bin);
+  }
+}
+
+async function startOnce(bin: string): Promise<Postgres> {
   const dir = mkdtempSync(join(tmpdir(), "conformance-pg-"));
   const data = join(dir, "data");
   const port = await freePort();

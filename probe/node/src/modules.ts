@@ -6,8 +6,14 @@
 // asked for it (an import of a CommonJS package shares the require cache)
 // and patches it. Earlier Node.js has no synchronous hook for imports, so
 // there only `require` is seen, through `Module._load`.
+//
+// Only the library's own name is matched, as services and the libraries
+// over them (ORMs, query builders) load it, not a path inside it. The
+// hook loads the library when its name resolves, which can be a little
+// before the service would have run it.
 
 import Module, { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 type Patch = (exports: never) => void;
 
@@ -38,7 +44,7 @@ function install(): void {
         if (!resolving && patches.has(specifier)) {
           resolving = true;
           try {
-            const from = context.parentURL ?? `file://${process.cwd()}/`;
+            const from = context.parentURL ?? pathToFileURL(`${process.cwd()}/`).href;
             apply(specifier, createRequire(from)(specifier));
           } catch {
             // Not loadable by require (an ES module only): left as it is.
