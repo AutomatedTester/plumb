@@ -2,13 +2,15 @@
 //! else (spec/agents.md, "Bounded replies"), and the stash that keeps the
 //! parts of a cut list until they are read.
 //!
-//! Three kinds, each opaque to clients:
+//! Four kinds, each opaque to clients:
 //!
 //! - `h:t.<session>.<version>.<offset>.<node>`: a subtree of a session's
 //!   tree at one version, its children from `offset` on. It names nothing
 //!   once the tree moves to another version or the session ends.
 //! - `h:e.<run>.<from>.<to>.<streams>`: a run's events from seq `from`, as
 //!   `timeline.query` would select them. It lasts as long as the run.
+//! - `h:f.<run>.<seq>`: the image of a run's frame event `seq`, read
+//!   whole. It lasts as long as the run.
 //! - `h:s.<daemon>.<n>.<offset>`: a cut list from `offset` on, kept in
 //!   this daemon's stash. It lasts while the daemon runs, unless the stash
 //!   grows past [`STASH_BYTES`] and drops it as one of its oldest parts.
@@ -40,6 +42,10 @@ pub enum Handle {
         from: u64,
         to: Option<u64>,
         streams: Option<Vec<Stream>>,
+    },
+    Frame {
+        run: String,
+        seq: u64,
     },
     Stash {
         daemon: String,
@@ -115,6 +121,7 @@ impl Handle {
                     .unwrap_or_default();
                 format!("h:e.{}.{from}.{to}.{mask}", hex(run))
             }
+            Handle::Frame { run, seq } => format!("h:f.{}.{seq}", hex(run)),
             Handle::Stash { daemon, n, offset } => format!("h:s.{daemon}.{n}.{offset}"),
         }
     }
@@ -168,6 +175,13 @@ impl Handle {
                     from: number(from)?,
                     to,
                     streams,
+                })
+            }
+            "f" => {
+                let (run, seq) = rest.split_once('.')?;
+                Some(Handle::Frame {
+                    run: unhex(run)?,
+                    seq: number(seq)?,
                 })
             }
             "s" => {

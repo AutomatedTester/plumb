@@ -734,6 +734,31 @@ impl Daemon {
                 })?;
                 Ok(events_reply(all, &query, budget, true))
             }
+            Handle::Frame { run, seq } => {
+                let query = TimelineQueryParams {
+                    run,
+                    streams: Some(vec![plumb_protocol::timeline::Stream::Frame]),
+                    from_seq: Some(seq),
+                    to_seq: Some(seq),
+                    max_bytes: None,
+                };
+                let found = |e: Error| {
+                    if e.data.kind == ErrorKind::NotFound {
+                        gone()
+                    } else {
+                        e
+                    }
+                };
+                let events = self.engine.events(&query).await.map_err(found)?;
+                let frame = events.iter().find(|e| e.seq == seq).ok_or_else(gone)?;
+                let blob = frame.body["blob"].as_str().ok_or_else(gone)?;
+                let media_type = frame.body["media_type"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bytes = self.engine.blob(blob).await.map_err(found)?;
+                stored_bytes(&params.handle, &bytes, media_type, budget)
+            }
             Handle::Stash { daemon, n, offset } => {
                 let part = self.stash.get(&daemon, n).ok_or_else(gone)?;
                 let items = match &*part {
@@ -1070,7 +1095,26 @@ impl Daemon {
             Method::TimelineDiverge => {
                 let params: DivergeParams = decode(params)?;
                 let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-                let mut reply = to_value(self.engine.diverge(&params).await?)?;
+                let mut result = self.engine.diverge(&params).await?;
+                if let Some(first) = result.first.as_mut() {
+                    let f = &mut first.frames;
+                    for frame in [
+                        &mut f.before,
+                        &mut f.after,
+                        &mut f.baseline_before,
+                        &mut f.baseline_after,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let handle = Handle::Frame {
+                            run: frame.run.clone(),
+                            seq: frame.seq,
+                        };
+                        frame.handle = Some(handle.render());
+                    }
+                }
+                let mut reply = to_value(result)?;
                 bound::sized(&mut reply);
                 // The engine left large bodies as blob references; what is
                 // left to cut is the chain of causes, read back by handle.
@@ -1131,6 +1175,34 @@ impl Daemon {
             }
         }
     }
+}
+
+/// Stored bytes, whole, as `handle.read` gives them: in base64 with their
+/// media type. They are never cut, so a budget they do not fit is the
+/// caller's, named with the size that would.
+fn stored_bytes(
+    handle: &str,
+    bytes: &[u8],
+    media_type: String,
+    budget: u64,
+) -> EngineResult<Value> {
+    use base64::Engine as _;
+    let value = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut reply = json!({"value": value, "media_type": media_type, "bytes": 0, "handles": []});
+    bound::sized(&mut reply);
+    let n = reply["bytes"].as_u64().unwrap_or(0);
+    if n <= budget {
+        return Ok(reply);
+    }
+    Err(Error::new(
+        ErrorKind::InvalidParams,
+        format!("max_bytes {budget} is too small: the {media_type} this handle reads is {n} bytes as a reply, and is never cut"),
+    )
+    .with_next(vec![NextCall {
+        method: Method::HandleRead,
+        params: Some(json!({"handle": handle, "max_bytes": n})),
+        why: Some("the same read with room for the whole of it".into()),
+    }]))
 }
 
 /// A run fails if any item failed. Otherwise a tool error in any item makes
