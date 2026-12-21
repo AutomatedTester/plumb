@@ -1,8 +1,8 @@
 //! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
 //! reads it at startup, and the world each session's test runs in: the
-//! table with the overrides that name the test applied. Today only the
-//! clock and the seed are used; the network, device and snapshots are read
-//! but not yet applied.
+//! table with the overrides that name the test applied. The clock, the seed
+//! and the device are used; the network and snapshots are read but not yet
+//! applied.
 
 use std::path::Path;
 
