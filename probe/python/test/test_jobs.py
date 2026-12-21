@@ -88,3 +88,33 @@ def test_without_plumb_job_does_nothing():
     j.queued()
     with j.run():
         pass
+
+
+def test_a_job_queued_again_after_it_has_started_or_finished_here_is_recorded_but_is_not_work(probe):
+    with _jobs.Job(probe, "jobs", "send-receipt", "7").run():
+        _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
+        during = len(probe.work.items())
+    _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
+    assert during == 1
+    assert probe.work.items() == []
+    assert [b["phase"] for b, _ in probe.records] == ["started", "queued", "finished", "queued"]
+
+
+def test_a_job_queued_twice_keeps_the_latest_trace(probe):
+    _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
+    token = _http.trace.set(TRACE)
+    _jobs.Job(probe, "jobs", "send-receipt", "7").queued()
+    _http.trace.reset(token)
+    assert [i.get("trace_id") for i in probe.work.items()] == [TRACE.trace_id]
+    with _jobs.Job(probe, "jobs", "send-receipt", "7").run():
+        pass
+    assert [t for _, t in probe.records] == [None, TRACE.trace_id, TRACE.trace_id, TRACE.trace_id]
+
+
+def test_a_jobs_queue_kind_and_id_are_checked_with_or_without_plumb():
+    import plumb_probe
+
+    with pytest.raises(ValueError):
+        plumb_probe.job("jobs", "", "7")
+    with pytest.raises(TypeError):
+        plumb_probe.job("jobs", "send-receipt", True)

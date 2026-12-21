@@ -37,7 +37,6 @@ except ImportError:
             return contextlib.nullcontext()
 
 
-
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
 declared = {}

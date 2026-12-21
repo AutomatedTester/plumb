@@ -69,3 +69,33 @@ test("a job queued twice is one piece of work", () => {
   assert.equal(work.items().length, 1);
   assert.equal(records.length, 2);
 });
+
+test("a job queued again after it has started or finished here is recorded but is not work", async () => {
+  const { records, work, job } = setup();
+  let during: unknown;
+  await job("jobs", "send-receipt", "7").run(() => {
+    job("jobs", "send-receipt", "7").queued();
+    during = work.items().length;
+  });
+  job("jobs", "send-receipt", "7").queued();
+  assert.equal(during, 1);
+  assert.deepEqual(work.items(), []);
+  assert.deepEqual(records.map((r) => r.body.phase), ["started", "queued", "finished", "queued"]);
+});
+
+test("a job queued twice keeps the latest trace for its work, records and run", async () => {
+  const { records, work, trace, job } = setup();
+  job("jobs", "send-receipt", "7").queued();
+  trace.run(TRACE, () => job("jobs", "send-receipt", "7").queued());
+  assert.deepEqual(work.items().map((i) => i.trace_id), [TRACE.trace_id]);
+  await job("jobs", "send-receipt", "7").run(() => undefined);
+  assert.deepEqual(records.map((r) => r.trace), [undefined, TRACE.trace_id, TRACE.trace_id, TRACE.trace_id]);
+});
+
+test("a job's queue, kind and id are checked with or without Plumb", async () => {
+  const { idleJob, checkJob } = await import("../src/jobs.ts");
+  assert.equal(typeof checkJob, "function");
+  assert.throws(() => checkJob("jobs", "", "7"), TypeError);
+  assert.throws(() => checkJob("jobs", "x", Number.NaN as never), TypeError);
+  assert.equal(typeof idleJob, "function");
+});

@@ -36,7 +36,6 @@ except ImportError:
             return contextlib.nullcontext()
 
 
-
 declared = {}
 pool = None
 
