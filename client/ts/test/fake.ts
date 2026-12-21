@@ -39,6 +39,8 @@ const paramsDef: Record<Method, string> = {
   "session.promote": "SessionPromoteParams",
   "graph.gaps": "GraphGapsParams",
   "app.lifecycle": "AppLifecycleParams",
+  "http.send": "HttpSendParams",
+  "component.mount": "ComponentMountParams",
 };
 
 /** The results a scripted answer is checked against, so a test's

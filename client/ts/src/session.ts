@@ -7,11 +7,13 @@ import type {
   AssertResult,
   Capability,
   EventMatcher,
+  HttpSendParams,
   Locator,
   Method,
   Methods,
   Outcome,
   Platform,
+  SessionClient,
   SessionForkParams,
   SessionPromoteResult,
   Stream,
@@ -186,6 +188,8 @@ export class Session {
   readonly run: string | undefined;
   /** Where the app runs; web when the daemon does not say. */
   readonly platform: Platform;
+  /** What drives the app: none for a browserless session. */
+  readonly client: SessionClient;
   /** What the daemon granted the session; undefined when it does not say. */
   readonly capabilities: Capability[] | undefined;
   /** The run and step a forked session started from. */
@@ -198,6 +202,7 @@ export class Session {
     id: string,
     run: string | undefined,
     platform: Platform,
+    client: SessionClient,
     capabilities: Capability[] | undefined,
     from: { run: string; seq: number } | undefined,
   ) {
@@ -205,6 +210,7 @@ export class Session {
     this.id = id;
     this.run = run;
     this.platform = platform;
+    this.client = client;
     this.capabilities = capabilities;
     this.from = from;
     this.app = new Scope(this);
@@ -212,17 +218,17 @@ export class Session {
   }
 
   static async start(caller: Caller, options: Methods["session.new"]["params"] = {}): Promise<Session> {
-    const { session, run, platform, capabilities } = await caller.call("session.new", options);
-    return new Session(caller, session, run, platform ?? { name: "web" }, capabilities, undefined);
+    const { session, run, platform, client, capabilities } = await caller.call("session.new", options);
+    return new Session(caller, session, run, platform ?? { name: "web" }, client ?? "browser", capabilities, undefined);
   }
 
   /** A new session that replays a finished run up to one of its events,
    * from the nearest snapshot before it. Needs the fork capability.
-   * SessionForkResult does not name a platform; the daemon forks only the
-   * web runs it recorded, so the session is web. */
+   * SessionForkResult names neither platform nor client; the daemon forks
+   * only the browser runs it recorded, so the session is web, in a browser. */
   static async fork(caller: Caller, params: SessionForkParams): Promise<Session> {
     const { session, run, from, capabilities } = await caller.call("session.fork", params);
-    return new Session(caller, session, run, { name: "web" }, capabilities, from);
+    return new Session(caller, session, run, { name: "web" }, "browser", capabilities, from);
   }
 
   /** Writes the session's steps as a test, before the session ends.
@@ -235,6 +241,19 @@ export class Session {
 
   open(url: string): Promise<Methods["app.open"]["result"]> {
     return this.caller.call("app.open", { session: this.id, url });
+  }
+
+  /** Sends one request in at the edge of the session's slice, through the
+   * world, and resolves once the whole slice has settled. See spec/services.md. */
+  send(service: string, request: DistributiveOmit<HttpSendParams, "session" | "service">): Promise<Methods["http.send"]["result"]> {
+    const params: HttpSendParams = { session: this.id, service, ...request };
+    return this.caller.call("http.send", params);
+  }
+
+  /** Mounts one component from the [components] table alone, with props,
+   * and resolves once it has settled. See spec/components.md. */
+  mount(component: string, props?: Record<string, unknown>): Promise<Methods["component.mount"]["result"]> {
+    return this.caller.call("component.mount", props === undefined ? { session: this.id, component } : { session: this.id, component, props });
   }
 
   /** Sends the app a lifecycle event (backgrounding, a deep link, a push)

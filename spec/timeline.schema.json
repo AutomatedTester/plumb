@@ -4,7 +4,7 @@
   "title": "Plumb timeline",
   "description": "One append-only log per run, ordered by the run clock. Without a world, the clock is wall time and the run declares its nondeterminism; under a virtual clock, t is virtual time, with no format change.",
   "$defs": {
-    "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame", "service"] },
+    "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame", "service", "span"] },
     "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "Event": {
       "type": "object",
@@ -17,7 +17,7 @@
         "cause": { "type": "string", "description": "Identifier of the user action this event descends from." },
         "origin": { "$ref": "#/$defs/Origin" },
         "body": {
-          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, and on the service stream a ServiceBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody and one whose event is lifecycle a LifecycleBody.",
+          "description": "The event's body, or a BlobRef when it was too large to keep inline. On the network stream an inline body is a NetworkBody, on the clock stream a ClockBody, on the service stream a ServiceBody, and on the span stream a SpanBody. On the action stream, a body whose event is snapshot.restored is a SnapshotRestoredBody, one whose event is lifecycle a LifecycleBody, http.sent an HttpSentBody and component.mounted a ComponentMountedBody.",
           "oneOf": [{ "type": "object", "not": { "required": ["blob"] } }, { "$ref": "#/$defs/BlobRef" }]
         }
       },
@@ -48,6 +48,30 @@
             "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "lifecycle" } } } }
           },
           "then": { "properties": { "body": { "$ref": "#/$defs/LifecycleBody" } } }
+        },
+        {
+          "if": { "required": ["stream"], "properties": { "stream": { "const": "span" } } },
+          "then": {
+            "required": ["origin"],
+            "properties": {
+              "body": { "$ref": "#/$defs/SpanBody" },
+              "origin": { "required": ["process", "trace_id", "span_id"] }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["stream", "body"],
+            "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "http.sent" } } } }
+          },
+          "then": { "properties": { "body": { "$ref": "#/$defs/HttpSentBody" } } }
+        },
+        {
+          "if": {
+            "required": ["stream", "body"],
+            "properties": { "stream": { "const": "action" }, "body": { "required": ["event"], "properties": { "event": { "const": "component.mounted" } } } }
+          },
+          "then": { "properties": { "body": { "$ref": "#/$defs/ComponentMountedBody" } } }
         }
       ]
     },
@@ -65,7 +89,7 @@
       "additionalProperties": false
     },
     "Process": {
-      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, and service:<name> is a service in [services] (spec/services.md). The kinds are open: other platforms add their own.",
+      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, service:<name> is a service in [services] (spec/services.md), and test is a test runner's own process in a browserless session. The kinds are open: other platforms add their own.",
       "type": "string",
       "pattern": "^[a-z]+(:[a-z][a-z0-9_-]*)?$"
     },
@@ -94,6 +118,7 @@
         "dep_hash": { "$ref": "#/$defs/Hash" },
         "test": { "description": "The test this run checked, as RunItem.name gives it.", "type": "string" },
         "commit": { "description": "The git commit the run was built from: a full SHA-1 or SHA-256 object name.", "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "client": { "description": "What drove the run's app; absent means browser. A fork of the run starts with the same.", "$ref": "protocol.schema.json#/$defs/SessionClient" },
         "platform": { "description": "Where the run's app ran; absent means web. Divergence takes a baseline only from runs on the same platform.", "$ref": "protocol.schema.json#/$defs/Platform" }
       },
       "additionalProperties": false
@@ -251,6 +276,57 @@
           "additionalProperties": false
         }
       ]
+    },
+    "SpanBody": {
+      "description": "An OpenTelemetry span a service in the slice exported to the run's OTLP receiver, imported as detail. Its Event's origin carries the span's trace_id, span_id and parent_span_id and the service's process; t is the run clock when the span arrived, so a span may sit after the events it describes. It belongs under the Plumb event in the same trace whose span is its parent (a root server span under the request that caused it) and, through its parent spans, the rest of its trace. Spans may be sampled and their bounds come from whatever clock the service's SDK reads, so they are shown and never compared: divergence skips the span stream, nothing settles on it, and history assertions cannot match it. name and kind are the span's (OTLP's unspecified kind becomes internal); start_unix_nano and end_unix_nano its bounds as decimal strings (OTLP's fixed64); status its status code with an optional message; attributes its attributes, with arrays, maps, bytes, integers beyond 2^53 and non-finite numbers given as their JSON or decimal text. spec/services.md gives the details.",
+      "type": "object",
+      "required": ["name", "kind", "start_unix_nano", "end_unix_nano"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["internal", "server", "client", "producer", "consumer"] },
+        "start_unix_nano": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+        "end_unix_nano": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+        "status": {
+          "type": "object",
+          "required": ["code"],
+          "properties": { "code": { "enum": ["unset", "ok", "error"] }, "message": { "type": "string" } },
+          "additionalProperties": false
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "number", "boolean"] }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HttpSentBody": {
+      "description": "Plumb's record, on the action stream, of a request it sent in from outside a slice (protocol http.send): the service, method, path, the headers the caller gave, and body or text as given, so replay, session.fork and session.promote can send it again. Written before the request leaves, with the next action id as its Event cause, so the services' events are traced to it. The request and its response are on the network stream like any other.",
+      "type": "object",
+      "required": ["source", "event", "service", "method", "path"],
+      "properties": {
+        "source": { "const": "plumb" },
+        "event": { "const": "http.sent" },
+        "service": { "$ref": "services.schema.json#/$defs/Name" },
+        "method": { "type": "string", "pattern": "^[A-Z]+$" },
+        "path": { "type": "string", "pattern": "^/" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": {},
+        "text": { "type": "string" }
+      },
+      "not": { "required": ["body", "text"] },
+      "additionalProperties": false
+    },
+    "ComponentMountedBody": {
+      "description": "Plumb's record, on the action stream, of a component it mounted (protocol component.mount): the component's name and the props it was given. Written before the harness mounts it, with the next action id as its Event cause.",
+      "type": "object",
+      "required": ["source", "event", "component", "props"],
+      "properties": {
+        "source": { "const": "plumb" },
+        "event": { "const": "component.mounted" },
+        "component": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+        "props": { "type": "object" }
+      },
+      "additionalProperties": false
     },
     "LifecycleBody": {
       "description": "Plumb's record, on the action stream, of a lifecycle event it sent the app (protocol app.lifecycle): kind is the event, url and payload as it was sent, with the same rule as AppLifecycleParams. Written when the event is sent, before the app reacts, so what the app does follows it. Its Event carries the next action id as cause, as an action does, so the app's reaction is traced to it.",

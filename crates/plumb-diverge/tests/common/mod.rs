@@ -13,6 +13,7 @@ pub fn run(id: &str, outcome: RunOutcome) -> Run {
         test: None,
         commit: None,
         platform: None,
+        client: None,
     }
 }
 
