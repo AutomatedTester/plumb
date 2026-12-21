@@ -448,3 +448,317 @@ fn a_real_clock_start_matches_whatever_its_wall_time() {
     let (x, y) = sides(&r, &a, &b, &z);
     assert_eq!(compare(x, y).outcome, DivergeOutcome::Diverged);
 }
+
+// ------------------------------------------------- concurrent network events
+
+/// A run on a virtual clock: its clock starts, then one action fetches
+/// `urls` (with their statuses), all landing at virtual time 0 in this order.
+fn fetches(run: &str, mode: &str, urls: &[(&str, u16)]) -> Log {
+    let mut log = Log::new(run, 0);
+    log.push(
+        Stream::Clock,
+        json!({"kind": "start", "mode": mode, "wall": "2000-01-01T00:00:00Z"}),
+    );
+    log.action("Open");
+    for (i, (url, status)) in urls.iter().enumerate() {
+        log.response(&format!("{run}-{i}"), url, *status);
+    }
+    if mode == "virtual" {
+        for e in log.events.iter_mut().skip(2) {
+            e.t = 0;
+            e.cause = Some(format!("{run}-open"));
+        }
+    }
+    log.action("Close");
+    log
+}
+
+#[test]
+fn concurrent_fetches_on_a_virtual_clock_match_in_any_order() {
+    let (r, b) = pair();
+    let a = fetches(
+        "r9",
+        "virtual",
+        &[("/app.js", 200), ("/dom.js", 200), ("/run.json", 200)],
+    );
+    let z = fetches(
+        "r7",
+        "virtual",
+        &[("/run.json", 200), ("/app.js", 200), ("/dom.js", 200)],
+    );
+    let (x, y) = sides(&r, &a, &b, &z);
+    let result = compare(x, y);
+    assert_eq!(result.outcome, DivergeOutcome::Same, "{:?}", result.first);
+    assert_eq!(result.aligned, 6);
+}
+
+#[test]
+fn a_concurrent_fetch_that_differs_is_named_with_its_own_counterpart() {
+    let (r, b) = pair();
+    let a = fetches(
+        "r9",
+        "virtual",
+        &[("/app.js", 200), ("/run.json", 500), ("/dom.js", 200)],
+    );
+    let z = fetches(
+        "r7",
+        "virtual",
+        &[("/dom.js", 200), ("/app.js", 200), ("/run.json", 200)],
+    );
+    let (x, y) = sides(&r, &a, &b, &z);
+    let result = compare(x, y);
+    // The clock start, the action, and app.js and dom.js in the group.
+    assert_eq!(result.aligned, 4);
+    let first = result.first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Changed);
+    assert_eq!(first.event.as_ref().map(|e| e.seq), Some(3));
+    assert_eq!(first.counterpart.as_ref().map(|e| e.seq), Some(4));
+    assert!(first.line.contains("status is 500"), "{}", first.line);
+}
+
+#[test]
+fn a_concurrent_fetch_only_one_run_made_is_extra_or_missing() {
+    let (r, b) = pair();
+    let three = fetches(
+        "r9",
+        "virtual",
+        &[("/app.js", 200), ("/run.json", 200), ("/dom.js", 200)],
+    );
+    let two = fetches("r7", "virtual", &[("/dom.js", 200), ("/app.js", 200)]);
+    let (x, y) = sides(&r, &three, &b, &two);
+    let result = compare(x, y);
+    assert_eq!(result.aligned, 4);
+    let first = result.first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Extra);
+    assert_eq!(first.event.as_ref().map(|e| e.seq), Some(3));
+
+    let three = fetches(
+        "r7",
+        "virtual",
+        &[("/app.js", 200), ("/run.json", 200), ("/dom.js", 200)],
+    );
+    let two = fetches("r9", "virtual", &[("/dom.js", 200), ("/app.js", 200)]);
+    let (x, y) = sides(&r, &two, &b, &three);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Missing);
+    assert_eq!(first.counterpart.as_ref().map(|e| e.seq), Some(3));
+}
+
+#[test]
+fn on_a_real_clock_order_still_counts() {
+    let (r, b) = pair();
+    let a = fetches("r9", "real", &[("/app.js", 200), ("/dom.js", 200)]);
+    let z = fetches("r7", "real", &[("/dom.js", 200), ("/app.js", 200)]);
+    let (x, y) = sides(&r, &a, &b, &z);
+    assert_eq!(compare(x, y).outcome, DivergeOutcome::Diverged);
+}
+
+// ---------------------------------------------------------- the app origin
+
+/// A run that opens the app at `origin`, then fetches `paths` from it and
+/// `other` from elsewhere.
+fn opens(run: &str, origin: &str, paths: &[&str], other: &str) -> Log {
+    let mut log = Log::new(run, 0);
+    log.push(
+        Stream::Network,
+        json!({"phase": "request", "request": "0", "method": "GET", "url": format!("{origin}/")}),
+    );
+    for (i, p) in paths.iter().enumerate() {
+        log.response(&i.to_string(), &format!("{origin}{p}"), 200);
+    }
+    log.response("x", other, 200);
+    log
+}
+
+#[test]
+fn each_runs_app_origin_reads_as_the_same() {
+    let (r, b) = pair();
+    let a = opens(
+        "r9",
+        "http://127.0.0.1:4001",
+        &["/app.js", "/run.json"],
+        "https://cdn.test/x.js",
+    );
+    let z = opens(
+        "r7",
+        "http://127.0.0.1:4777",
+        &["/app.js", "/run.json"],
+        "https://cdn.test/x.js",
+    );
+    let (x, y) = sides(&r, &a, &b, &z);
+    let result = compare(x, y);
+    assert_eq!(result.outcome, DivergeOutcome::Same, "{:?}", result.first);
+}
+
+#[test]
+fn only_the_app_origin_is_replaced() {
+    let (r, b) = pair();
+    // Another host at another port is still a different request.
+    let a = opens(
+        "r9",
+        "http://127.0.0.1:4001",
+        &["/app.js"],
+        "http://127.0.0.1:9001/x.js",
+    );
+    let z = opens(
+        "r7",
+        "http://127.0.0.1:4777",
+        &["/app.js"],
+        "http://127.0.0.1:9002/x.js",
+    );
+    let (x, y) = sides(&r, &a, &b, &z);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.event.map(|e| e.seq), Some(2));
+    // A path that merely starts like the origin is not the origin.
+    let a = opens(
+        "r9",
+        "http://127.0.0.1:4001",
+        &["/app.js"],
+        "http://127.0.0.1:40011/x.js",
+    );
+    let z = opens(
+        "r7",
+        "http://127.0.0.1:4777",
+        &["/app.js"],
+        "http://127.0.0.1:47771/x.js",
+    );
+    let (x, y) = sides(&r, &a, &b, &z);
+    assert_eq!(compare(x, y).outcome, DivergeOutcome::Diverged);
+}
+
+// ------------------------------------------------------- from the review
+
+/// Sets `t` and `cause` on events `from..` of `log`.
+fn at(log: &mut Log, from: usize, t: u64, cause: Option<&str>) {
+    for e in log.events.iter_mut().skip(from) {
+        e.t = t;
+        e.cause = cause.map(str::to_string);
+    }
+}
+
+fn virtual_start(log: &mut Log) {
+    log.push(
+        Stream::Clock,
+        json!({"kind": "start", "mode": "virtual", "wall": "2000-01-01T00:00:00Z"}),
+    );
+}
+
+#[test]
+fn a_log_line_between_concurrent_fetches_does_not_split_them() {
+    let (r, b) = pair();
+    let mut a = Log::new("r9", 0);
+    virtual_start(&mut a);
+    a.response("1", "/a", 200)
+        .push(Stream::Log, json!({"text": "loaded"}))
+        .response("2", "/b", 200);
+    at(&mut a, 1, 0, Some("r9-open"));
+    let mut z = Log::new("r7", 0);
+    virtual_start(&mut z);
+    z.response("1", "/b", 200)
+        .response("2", "/a", 200)
+        .push(Stream::Log, json!({"text": "loaded"}));
+    at(&mut z, 1, 0, Some("r7-open"));
+    let (x, y) = sides(&r, &a, &b, &z);
+    let result = compare(x, y);
+    assert_eq!(result.outcome, DivergeOutcome::Same, "{:?}", result.first);
+}
+
+#[test]
+fn concurrent_fetches_with_no_cause_group_too() {
+    let (r, b) = pair();
+    let mut a = Log::new("r9", 0);
+    virtual_start(&mut a);
+    a.response("1", "/a", 200).response("2", "/b", 200);
+    at(&mut a, 1, 5, None);
+    let mut z = Log::new("r7", 0);
+    virtual_start(&mut z);
+    z.response("1", "/b", 200).response("2", "/a", 200);
+    at(&mut z, 1, 5, None);
+    let (x, y) = sides(&r, &a, &b, &z);
+    assert_eq!(compare(x, y).outcome, DivergeOutcome::Same);
+}
+
+#[test]
+fn only_one_run_on_a_virtual_clock_groups_nothing() {
+    let (r, b) = pair();
+    let a = fetches("r9", "virtual", &[("/a", 200), ("/b", 200)]);
+    let mut z = fetches("r7", "virtual", &[("/b", 200), ("/a", 200)]);
+    z.events[0].body["mode"] = json!("real");
+    let (x, y) = sides(&r, &a, &b, &z);
+    assert_eq!(compare(x, y).outcome, DivergeOutcome::Diverged);
+}
+
+#[test]
+fn two_equal_fetches_in_a_group_where_one_differs() {
+    let (r, b) = pair();
+    let a = fetches("r9", "virtual", &[("/a", 200), ("/a", 500), ("/b", 200)]);
+    let z = fetches("r7", "virtual", &[("/b", 200), ("/a", 200), ("/a", 200)]);
+    let (x, y) = sides(&r, &a, &b, &z);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Changed);
+    assert_eq!(first.event.map(|e| e.seq), Some(3));
+}
+
+#[test]
+fn the_app_origin_is_the_first_web_request_without_its_userinfo() {
+    let (r, b) = pair();
+    let run = |id: &str, origin: &str| {
+        let mut log = Log::new(id, 0);
+        log.response("0", "data:text/plain,hi", 200)
+            .response("1", &format!("http://user:pw@{origin}/"), 200)
+            .response("2", &format!("http://{origin}/app.js"), 200)
+            .response("3", &format!("http://{origin}?q=1"), 200);
+        log
+    };
+    let (a, z) = (run("r9", "127.0.0.1:4001"), run("r7", "127.0.0.1:4777"));
+    let (x, y) = sides(&r, &a, &b, &z);
+    let result = compare(x, y);
+    assert_eq!(result.outcome, DivergeOutcome::Same, "{:?}", result.first);
+}
+
+#[test]
+fn a_changed_app_url_is_reported_as_the_app() {
+    let (r, b) = pair();
+    let a = opens(
+        "r9",
+        "http://127.0.0.1:4001",
+        &["/app.js"],
+        "https://cdn.test/x.js",
+    );
+    let z = opens(
+        "r7",
+        "http://127.0.0.1:4777",
+        &["/main.js"],
+        "https://cdn.test/x.js",
+    );
+    let (x, y) = sides(&r, &a, &b, &z);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.event.as_ref().map(|e| e.seq), Some(1));
+    assert!(
+        first.line.contains("url is \"{app}/app.js\""),
+        "{}",
+        first.line
+    );
+}
+
+#[test]
+fn frames_around_a_difference_inside_a_group_come_after_the_whole_group() {
+    let (r, b) = pair();
+    let a = fetches("r9", "virtual", &[("/a", 200), ("/b", 200), ("/c", 200)]);
+    let mut z = Log::new("r7", 0);
+    virtual_start(&mut z);
+    z.action("Open")
+        .response("r7-0", "/a", 200)
+        .frame(&hash('2'))
+        .response("r7-1", "/c", 200);
+    at(&mut z, 2, 0, Some("r7-open"));
+    z.action("Close");
+    let (x, y) = sides(&r, &a, &b, &z);
+    let first = compare(x, y).first.expect("a divergence");
+    assert_eq!(first.kind, DivergenceKind::Extra);
+    // The baseline has no event there; its whole group matched, so its
+    // difference sits after the group, past the frame taken inside it.
+    let frame = z.events.iter().find(|e| e.stream == Stream::Frame).unwrap();
+    assert_eq!(first.frames.baseline_before.map(|f| f.seq), Some(frame.seq));
+    assert_eq!(first.frames.baseline_after, None);
+}
