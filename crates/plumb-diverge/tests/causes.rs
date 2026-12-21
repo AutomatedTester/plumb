@@ -442,3 +442,175 @@ fn a_browser_event_that_differs_first_is_reported_as_before() {
     assert_eq!(first.causes, None);
     assert!(!first.line.contains("because"), "{}", first.line);
 }
+
+/// Taps `name` and shows `total`, with the query the pricing service runs.
+fn step(t: &mut Trace, name: &str, statement: &str, total: &str) {
+    t.tap(name).query(statement, 1).screen(total);
+}
+
+#[test]
+fn an_action_only_one_run_has_is_reported_itself() {
+    let mut a = Trace::new("r9");
+    step(&mut a, "A", "SELECT a", "a");
+    step(&mut a, "B", "SELECT b", "b");
+    step(&mut a, "C", "SELECT c", "c");
+    let mut z = Trace::new("r7");
+    step(&mut z, "A", "SELECT a", "a");
+    step(&mut z, "C", "SELECT c", "c");
+    let first = check(&a, &z).first.unwrap();
+    assert_eq!(first.kind, DivergenceKind::Extra, "{}", first.line);
+    assert_eq!(first.event.unwrap().body["name"], "B");
+    assert_eq!((first.counterpart, first.causes), (None, None));
+    let first = check(&z, &a).first.unwrap();
+    assert_eq!(first.kind, DivergenceKind::Missing, "{}", first.line);
+    assert_eq!(first.counterpart.unwrap().body["name"], "B");
+    assert_eq!((first.event, first.causes), (None, None));
+}
+
+#[test]
+fn a_query_that_never_happened_is_followed_from_the_run_that_lacks_it() {
+    let build = |run: &str, queried: bool, body: &str, total: &str| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        if queried {
+            t.query(RULES, 1);
+        }
+        t.answer("browser", "PUT", "http://shop.test/api/code", body)
+            .screen(total);
+        t
+    };
+    let (with, without) = (
+        build("r7", true, "sha256:b", "40"),
+        build("r9", false, "sha256:a", "42"),
+    );
+    for (run, baseline) in [(&without, &with), (&with, &without)] {
+        let first = check(run, baseline).first.unwrap();
+        assert_eq!(first.kind, DivergenceKind::Changed, "{}", first.line);
+        let causes = first.causes.unwrap();
+        assert_eq!(causes.len(), 2, "{causes:?}");
+        assert_eq!(causes[1].process, "service:pricing");
+    }
+}
+
+#[test]
+fn a_query_recorded_after_the_answer_it_led_to_is_still_a_cause() {
+    let build = |run: &str, rows, body: &str, screen: Option<&str>| {
+        let mut t = Trace::new(run);
+        t.tap("Apply")
+            .answer("browser", "PUT", "http://shop.test/api/code", body);
+        t.query(RULES, rows);
+        if let Some(total) = screen {
+            t.screen(total);
+        }
+        t
+    };
+    for (now, before, seqs) in [
+        (Some("42"), Some("40"), vec![Some(3), Some(2)]),
+        (None, None, vec![Some(3)]),
+    ] {
+        let first = check(
+            &build("r9", 2, "sha256:a", now),
+            &build("r7", 1, "sha256:b", before),
+        )
+        .first
+        .unwrap();
+        let causes = first.causes.unwrap();
+        assert_eq!(causes.iter().map(|c| c.seq).collect::<Vec<_>>(), seqs);
+    }
+}
+
+#[test]
+fn a_service_event_between_two_trees_of_a_moment_does_not_count() {
+    let mut a = Trace::new("r9");
+    a.tap("Apply")
+        .screen("Loading")
+        .query(RULES, 1)
+        .screen("40");
+    let mut z = Trace::new("r7");
+    z.tap("Apply")
+        .query(RULES, 1)
+        .screen("Loading")
+        .screen("40");
+    let result = check(&a, &z);
+    assert_eq!(result.outcome, DivergeOutcome::Same, "{:?}", result.first);
+}
+
+#[test]
+fn frames_are_those_around_the_reported_event_in_both_runs() {
+    let build = |run: &str, rows, toast: bool| {
+        let mut t = Trace::new(run);
+        t.tap("Apply").query(RULES, rows);
+        t.push(
+            "browser",
+            Stream::Frame,
+            json!({"blob": "sha256:early", "media_type": "image/png"}),
+        );
+        t.t += 5;
+        t.answer("browser", "GET", "http://shop.test/api/toast", "sha256:x");
+        t.push(
+            "browser",
+            Stream::Frame,
+            json!({"blob": "sha256:late", "media_type": "image/png"}),
+        );
+        if toast {
+            t.screen("Saved");
+        }
+        t
+    };
+    let first = check(&build("r9", 2, false), &build("r7", 1, true))
+        .first
+        .unwrap();
+    assert_eq!(first.kind, DivergenceKind::Missing);
+    let blob = |f: Option<plumb_protocol::protocol::FrameRef>| f.map(|f| f.blob);
+    assert_eq!(blob(first.frames.after).as_deref(), Some("sha256:late"));
+    assert_eq!(
+        blob(first.frames.baseline_before).as_deref(),
+        Some("sha256:late")
+    );
+}
+
+#[test]
+fn a_long_trace_that_differs_throughout_is_followed_quickly() {
+    let build = |run: &str, rows| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        for i in 0..20_000 {
+            t.query(&format!("SELECT {i}"), rows);
+        }
+        t.screen(run);
+        t
+    };
+    let (a, z) = (build("r9", 2), build("r7", 1));
+    let started = std::time::Instant::now();
+    let first = check(&a, &z).first.unwrap();
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(first.line.contains(" and 19"), "{}", first.line);
+}
+
+#[test]
+fn a_node_that_changed_is_named_by_what_it_is_before_where_it_is() {
+    let build = |run: &str, name: &str, width: f64| {
+        let mut t = Trace::new(run);
+        t.tap("Pay").screen(name);
+        let node = &mut t.log.events[2].body["diff"]["ops"][0]["node"]["children"][0];
+        node["bounds"]["width"] = json!(width);
+        t
+    };
+    let line = |a: &Trace, z: &Trace| check(a, z).first.unwrap().line;
+    let paid = build("r7", "Paid", 28.5);
+    assert_eq!(
+        line(&build("r9", "Declined", 57.75), &paid),
+        "event 2 (tree): tree.children[0].name is \"Declined\"; \
+         the baseline r7 had \"Paid\" at event 2"
+    );
+    // Only its place changed.
+    assert_eq!(
+        line(&build("r9", "Paid", 30.0), &paid),
+        "event 2 (tree): tree.children[0].bounds.width is 30.0; \
+         the baseline r7 had 28.5 at event 2"
+    );
+}
