@@ -357,6 +357,8 @@ mod held_input_tests {
         fail: bool,
         /// The input waits for a held response: it ends once released.
         waits: bool,
+        /// Holding waits for ever (a response still on its way).
+        slow_hold: bool,
         resumed: tokio::sync::Notify,
     }
 
@@ -374,6 +376,9 @@ mod held_input_tests {
         async fn hold_responses(&self, hold: bool) {
             if hold {
                 self.push("hold true");
+                if self.slow_hold {
+                    std::future::pending::<()>().await;
+                }
             } else {
                 self.resume_responses();
             }
@@ -479,5 +484,24 @@ mod held_input_tests {
             _ = tokio::task::yield_now() => {}
         }
         assert_eq!(calls.log(), ["hold true", "input", "hold false"]);
+    }
+
+    /// Cancelled while it waits to hold: release is not left paused.
+    #[tokio::test]
+    async fn an_input_cancelled_before_dispatch_resumes_responses() {
+        let calls = Calls {
+            slow_hold: true,
+            ..Calls::default()
+        };
+        let held = HeldInput {
+            browser: &calls,
+            gate: Some(&calls),
+        };
+        let input = held.perform_input(json!([]));
+        tokio::select! {
+            _ = input => unreachable!("holding waits"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(calls.log(), ["hold true", "hold false"]);
     }
 }
