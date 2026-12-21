@@ -127,7 +127,6 @@ export class SimDaemon implements Caller {
     const run = this.#state.runs.find((r) => r.id === id);
     if (!run) {
       this.#state = { ...this.#state, error: `No run named ${id}` };
-      if (this.#storage.get(REMEMBERED_RUN) === id) this.#storage.delete(REMEMBERED_RUN);
       return;
     }
     const diverge = join(this.#timelines, id, "diverge.json");
