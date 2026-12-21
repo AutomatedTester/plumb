@@ -305,11 +305,14 @@ impl Browsers {
             })
     }
 
+    /// Starts the session's browser and run. `tape` names the test whose
+    /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        tape: Option<&str>,
     ) -> EngineResult<()> {
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
@@ -360,7 +363,7 @@ impl Browsers {
                         browser.clone(),
                         world,
                         &self.root,
-                        session.test.as_deref(),
+                        tape,
                         self.tapes,
                         &started_at,
                     )
