@@ -294,6 +294,7 @@ async fn a_session_starts_while_a_test_run_is_running() {
         capabilities: plumb_protocol::protocol::Capability::ALL.to_vec(),
         id: "s-1".into(),
         run: "r-1".into(),
+        client: plumb_protocol::protocol::SessionClient::Browser,
         test: Some("fake:lib-tests".into()),
         fork: None,
     };
