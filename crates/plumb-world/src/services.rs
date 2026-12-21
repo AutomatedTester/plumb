@@ -134,6 +134,8 @@ pub struct OpenCall {
     pub method: String,
     pub url: String,
     pub periodic: bool,
+    /// The trace it belongs to, when its caller said.
+    pub trace_id: Option<String>,
 }
 
 /// A request Plumb sends in at the edge of the slice (`http.send`).
@@ -699,6 +701,7 @@ impl<'a> Call<'a> {
             method: method.to_owned(),
             url,
             periodic: base.periodic,
+            trace_id: base.origin.trace_id.clone(),
         };
         state.open.insert(id, open);
         drop(state);

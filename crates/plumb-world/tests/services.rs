@@ -425,7 +425,9 @@ async fn a_call_is_open_until_it_is_answered_or_its_caller_goes_away() {
     let (gate, steps) = gate(World::default(), Mode::Replay, None, live).await;
     let mut changes = gate.changes();
     let url = gate.url(CART, PRICING).unwrap();
-    let calling = tokio::spawn(async move { call(&url, "GET", "/quote", "", "").await });
+    let trace = trace_context(0, "a1");
+    let header = format!("traceparent: {}\r\n", trace.traceparent());
+    let calling = tokio::spawn(async move { call(&url, "GET", "/quote", &header, "").await });
     let open = loop {
         let open = gate.open_calls();
         if !open.is_empty() {
@@ -438,6 +440,7 @@ async fn a_call_is_open_until_it_is_answered_or_its_caller_goes_away() {
         (CART, PRICING)
     );
     assert_eq!(open[0].url, "http://pricing/quote");
+    assert_eq!(open[0].trace_id, Some(trace.trace_id));
     calling.abort();
     while !gate.open_calls().is_empty() {
         changes.changed().await.unwrap();
