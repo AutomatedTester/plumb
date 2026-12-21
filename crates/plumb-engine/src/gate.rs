@@ -8,6 +8,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use plumb_browser::chromium::Chromium;
@@ -19,7 +20,7 @@ use plumb_protocol::{
 };
 use plumb_world::{
     gate::{fits, Mode},
-    network::{Interceptor, Options, Verdict, Verdicts},
+    network::{Holder, Interceptor, Options, Verdict, Verdicts},
     tape,
 };
 use serde_json::{json, Value};
@@ -246,17 +247,45 @@ impl Annotator {
     }
 }
 
-/// Holds the gate's responses while it is paused (spec/world.md,
+/// Holds the gate's responses while input is dispatched (spec/world.md,
 /// "Holding responses").
 #[async_trait::async_trait]
 pub(crate) trait Holds: Send + Sync {
     async fn hold_responses(&self, hold: bool);
+    /// `hold_responses(false)` without awaiting, for a drop guard.
+    fn resume_responses(&self);
 }
 
 #[async_trait::async_trait]
-impl Holds for SessionGate {
+impl Holds for Holder {
     async fn hold_responses(&self, hold: bool) {
-        self.interceptor.hold_responses(hold).await;
+        Holder::hold_responses(self, hold).await;
+    }
+    fn resume_responses(&self) {
+        Holder::resume_responses(self);
+    }
+}
+
+impl SessionGate {
+    /// Holds and resumes this gate's responses without borrowing it.
+    pub(crate) fn holder(&self) -> Holder {
+        self.interceptor.holder()
+    }
+}
+
+/// How long an input may run with responses held. A page that waits for a
+/// response while it handles input (a synchronous request, say) would
+/// otherwise wait for ever: after this the gate releases again while the
+/// input goes on.
+pub(crate) const INPUT_HOLD: Duration = Duration::from_secs(1);
+
+/// Resumes the gate's responses when dropped: an input that fails or is
+/// cancelled does not leave them held.
+struct Resume<'a>(&'a dyn Holds);
+
+impl Drop for Resume<'_> {
+    fn drop(&mut self) {
+        self.0.resume_responses();
     }
 }
 
@@ -295,9 +324,16 @@ impl plumb_browser::BrowserSession for HeldInput<'_> {
             return self.browser.perform_input(actions).await;
         };
         gate.hold_responses(true).await;
-        let result = self.browser.perform_input(actions).await;
-        gate.hold_responses(false).await;
-        result
+        let _resume = Resume(gate);
+        let input = self.browser.perform_input(actions);
+        tokio::pin!(input);
+        tokio::select! {
+            result = &mut input => result,
+            () = tokio::time::sleep(INPUT_HOLD) => {
+                gate.resume_responses();
+                input.await
+            }
+        }
     }
     async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
         self.browser.capture_frame().await
@@ -388,7 +424,10 @@ mod held_input_tests {
         };
         held.perform_input(json!([])).await.unwrap();
         held.navigate("http://app.test/").await.unwrap();
-        assert_eq!(calls.log(), ["hold true", "input", "hold false", "navigate"]);
+        assert_eq!(
+            calls.log(),
+            ["hold true", "input", "hold false", "navigate"]
+        );
     }
 
     #[tokio::test]
