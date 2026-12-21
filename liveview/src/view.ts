@@ -18,6 +18,7 @@ import {
   type TimelineEvent,
 } from "./model.ts";
 import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
+import { OutcomeBadge } from "./badge.ts";
 
 export const TITLE = "Plumb live view";
 
@@ -167,7 +168,7 @@ function runHeader(run: Run, events: TimelineEvent[]): ChildArg[] {
   const note_ = OUTCOME_NOTES[run.outcome];
   return [
     h("h2", {}, `Run ${run.id}`),
-    h("p", { role: "status", "aria-label": `Outcome: ${run.outcome}`, class: `outcome ${run.outcome}` }, `Outcome: ${run.outcome}`),
+    OutcomeBadge({ outcome: run.outcome }),
     note_ ? note(note_) : null,
     h("p", {}, `Started ${run.started_at}`),
     h("h3", { id: "nondeterminism-heading" }, "Declared nondeterminism"),

@@ -9,11 +9,13 @@
 //! `timeline.diverge` through plumb-diverge, and the virtual clock
 //! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
-//! browser state.
+//! browser state, and `component.mount`, which mounts a component from
+//! `plumb.toml`'s `[components]` alone in its harness page.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
+mod components;
 mod gate;
 mod snapshots;
 pub mod view;
@@ -35,9 +37,10 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, DivergeParams, DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall,
-        Node, Outcome, RunItem, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        ClockState, ComponentMountParams, ComponentMountResult, DivergeParams, DivergeResult,
+        Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem, SessionSnapshot,
+        SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams, TestRunParams,
+        TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -71,6 +74,8 @@ pub struct Wired {
     /// The inputs the tests that open sessions run on, when the build
     /// driver said (see [`Wired::with_dep_hash`]).
     dep_hash: Option<Hash>,
+    /// The harness pages `component.mount` has built.
+    pages: Arc<components::Pages>,
 }
 
 impl Wired {
@@ -161,9 +166,10 @@ impl Wired {
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, world.clone(), root),
+            browsers: browser::Browsers::new(None, world.clone(), root.clone()),
             world,
             dep_hash: None,
+            pages: Arc::new(components::Pages::new(&root)),
         })
     }
 
@@ -178,7 +184,9 @@ impl Wired {
 
     /// `items` with each failing item's reason followed by the first
     /// divergence of its test's run among `runs` (the runs its test run
-    /// made) from that run's accepted baseline, or why there is none.
+    /// made) from that run's accepted baseline, or why there is none. A
+    /// passing item gains a reason only when its run's timeline differs
+    /// from its baseline's on the same inputs: undeclared nondeterminism.
     pub async fn first_divergences(&self, items: Vec<RunItem>, runs: &[String]) -> Vec<RunItem> {
         let (store, root, runs) = (self.store.clone(), self.root.clone(), runs.to_vec());
         let fallback = items.clone();
@@ -332,6 +340,36 @@ impl Wired {
         }
     }
 
+    /// Remounts each component a build rebuilt in the sessions whose page
+    /// holds it from an older build, with the props it was mounted with,
+    /// so a save under `plumb watch` shows there at once. Best effort: a
+    /// remount that fails is its session's, and says so in its run.
+    async fn remount_built(&self, items: &[RunItem]) {
+        let rebuilt = items.iter().filter_map(|i| {
+            let name = i.name.strip_prefix(plumb_build::components::PREFIX)?;
+            (i.outcome == ItemOutcome::Pass).then(|| name.to_owned())
+        });
+        for name in rebuilt {
+            // The build just wrote the page: take it as built at the
+            // node's hash rather than build it again.
+            let (pages, driver, adopted) = (self.pages.clone(), self.driver.clone(), name.clone());
+            let _ = tokio::task::spawn_blocking(move || pages.adopt(&driver, &adopted)).await;
+            let built = match components::built(
+                self.pages.clone(),
+                self.driver.clone(),
+                name.clone(),
+            )
+            .await
+            {
+                Ok(built) => built,
+                Err(_) => continue,
+            };
+            for (session, props) in self.browsers.stale_mounts(&name, &built.hash).await {
+                let _ = self.browsers.remount(&session, props, &built).await;
+            }
+        }
+    }
+
     /// Refuses a build of targets the repository does not have, naming the
     /// ones it does: that is the caller's mistake, not the tool's.
     async fn check_targets(&self, params: &BuildRunParams) -> EngineResult<()> {
@@ -463,6 +501,21 @@ impl Engine for Wired {
         self.browsers.clock_now(session).await
     }
 
+    async fn component_mount(
+        &self,
+        session: &Session,
+        params: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        self.browsers.mountable(session).await?;
+        let built = components::built(
+            self.pages.clone(),
+            self.driver.clone(),
+            params.component.clone(),
+        )
+        .await?;
+        self.browsers.component_mount(session, params, built).await
+    }
+
     async fn snapshot_save(
         &self,
         session: &Session,
@@ -513,7 +566,9 @@ impl Engine for Wired {
 
     async fn build(&self, run: &str, params: BuildRunParams) -> EngineResult<Vec<RunItem>> {
         self.check_targets(&params).await?;
-        self.recorded(run, false, move |d| d.build(&params)).await
+        let items = self.recorded(run, false, move |d| d.build(&params)).await?;
+        self.remount_built(&items).await;
+        Ok(items)
     }
 
     async fn test(&self, run: &str, params: TestRunParams) -> EngineResult<Vec<RunItem>> {
@@ -623,9 +678,23 @@ fn first_divergences(
         .iter()
         .filter_map(|id| store.run_info(id).ok())
         .collect();
+    // A suite that runs in stages reports a test once per stage; its
+    // timeline changed only once.
+    let mut told = std::collections::HashSet::new();
     items
         .into_iter()
         .map(|mut item| {
+            if item.outcome == ItemOutcome::Pass {
+                if told.contains(&item.name) {
+                    return item;
+                }
+                let before = item.reason.clone();
+                let item = changed_timeline(store, root, item, &infos, all);
+                if item.reason != before {
+                    told.insert(item.name.clone());
+                }
+                return item;
+            }
             if item.outcome != ItemOutcome::Fail {
                 return item;
             }
@@ -682,6 +751,70 @@ fn first_divergences(
             item
         })
         .collect()
+}
+
+/// `item`, a passing test, with a reason when its run's timeline differs
+/// from its accepted baseline's on the same inputs: undeclared
+/// nondeterminism that the outcome alone would hide. Left as it was when
+/// there is no run, no baseline, other inputs or no difference.
+fn changed_timeline(
+    store: &Store,
+    root: &Path,
+    mut item: RunItem,
+    infos: &[Run],
+    all: Option<&[Run]>,
+) -> RunItem {
+    let Some(run) = infos
+        .iter()
+        .rfind(|r| r.test.as_deref() == Some(&item.name) && r.outcome == RunOutcome::Pass)
+    else {
+        return item;
+    };
+    // Without a dependency hash no two runs have the same inputs.
+    if run.dep_hash.is_none() {
+        return item;
+    }
+    // The baseline is an earlier invocation's: a test that opens several
+    // sessions makes runs that differ from each other by design.
+    let read;
+    let all = match all {
+        Some(all) => all,
+        None => match store.runs() {
+            Ok(runs) => {
+                read = runs;
+                &read
+            }
+            Err(_) => return item,
+        },
+    };
+    let earlier: Vec<Run> = all
+        .iter()
+        .filter(|r| r.id == run.id || !infos.iter().any(|i| i.id == r.id))
+        .cloned()
+        .collect();
+    let all = Some(earlier.as_slice());
+    let params = DivergeParams {
+        run: run.id.clone(),
+        baseline: None,
+        max_bytes: None,
+    };
+    let Ok(result) = diverge_among(store, root, &params, all) else {
+        return item;
+    };
+    let (true, Some(first)) = (result.same_inputs, result.first) else {
+        return item;
+    };
+    let note = format!(
+        "undeclared nondeterminism: same inputs, another timeline; \
+         first divergence from {} in run {}: {}",
+        result.baseline, run.id, first.line
+    );
+    let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    item.reason = Some(match item.reason.take() {
+        Some(reason) => format!("{reason}; {note}"),
+        None => note,
+    });
+    item
 }
 
 /// The current UTC time as RFC 3339, to the second.

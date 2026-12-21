@@ -61,6 +61,12 @@ class Work:
             item["periodic"] = True
         return self.add(item)
 
+    def waiting_on_calls(self):
+        """Whether a call the service made is still out: what a library's
+        own timer (a client's timeout) may be what ends."""
+        with self._lock:
+            return any(item["kind"] == "message" for item in self._items.values())
+
     def items(self):
         with self._lock:
             return [dict(i) for i in self._items.values()]
@@ -261,6 +267,7 @@ def _install(probe):
     delegate = _Delegate()
     _http.instrument_server(delegate)
     _http.instrument_client(delegate)
+    _http.instrument_aiohttp(delegate)
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(before=_count_fork, after_in_child=_after_fork)
 
@@ -275,6 +282,9 @@ def _reconnect(probe):
 class _ClockHooks:
     def due(self, id):
         return current.work.add({"kind": "timer", "id": id}) if current else (lambda: None)
+
+    def busy(self):
+        return current is not None and current.work.waiting_on_calls()
 
     def changed(self):
         if current is not None:

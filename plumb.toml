@@ -60,6 +60,26 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 [build.targets."cargo:plumb-engine"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
+# The [components] table names the components a test can mount alone in a
+# real browser, with props (spec/components.md). Each is a node of the build
+# graph, component:<name>, over its module, harness and tests and what they
+# import: it builds the component's harness page and runs its tests, which
+# reach a daemon through PLUMB_BIN, as the e2e suite's do.
+[components.outcome-badge]
+module = "liveview/src/badge.ts"
+export = "OutcomeBadge"
+harness = "liveview/test/harness.ts"
+tests = ["liveview/test/badge.component.ts"]
+
+[build.targets."component:outcome-badge"]
+deps = ["cargo:plumb"]
+world = true
+env = [
+  "PLUMB_BIN", "PLUMB_BROWSER",
+  "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS",
+  "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS",
+]
+
 # The [world] table declares the world each test runs in: fixtures, tapes,
 # pass-through hosts, periodic polls, the clock, the random seed, device
 # settings and snapshots, with per-test overrides. spec/world.md says what
@@ -98,6 +118,10 @@ response = { file = "liveview/dist/index.html", headers = { content-type = "text
 [world.overrides.fixtures.liveview-app]
 match = { method = "GET", url = "http://*/app.js" }
 response = { file = "liveview/dist/app.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+
+[world.overrides.fixtures.liveview-badge]
+match = { method = "GET", url = "http://*/badge.js" }
+response = { file = "liveview/dist/badge.js", headers = { content-type = "text/javascript; charset=utf-8" } }
 
 [world.overrides.fixtures.liveview-dom]
 match = { method = "GET", url = "http://*/dom.js" }

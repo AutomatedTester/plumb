@@ -68,12 +68,25 @@ fn record(
     status: &str,
     outcome: RunOutcome,
 ) {
+    record_on('d', store, id, test, commit, status, outcome)
+}
+
+/// [`record`], on the inputs whose hash is `inputs` repeated.
+fn record_on(
+    inputs: char,
+    store: &Store,
+    id: &str,
+    test: Option<&str>,
+    commit: Option<&str>,
+    status: &str,
+    outcome: RunOutcome,
+) {
     let w = store
         .create_run(
             id,
             RunOptions {
                 started_at: "2026-12-20T10:00:00Z".into(),
-                dep_hash: Some(Hash(format!("sha256:{}", "d".repeat(64)))),
+                dep_hash: Some(Hash(format!("sha256:{}", inputs.to_string().repeat(64)))),
                 test: test.map(str::to_string),
                 commit: commit.map(str::to_string),
                 ..RunOptions::default()
@@ -382,4 +395,60 @@ async fn a_failing_test_names_its_first_divergence_from_its_baseline() {
     );
     // A passing item is left as it was.
     assert_eq!(items[2].reason.as_deref(), Some("it broke"));
+}
+
+#[tokio::test]
+async fn a_passing_test_whose_timeline_changed_on_the_same_inputs_says_so() {
+    use plumb_protocol::protocol::ItemOutcome;
+    let r = repo();
+    let (c0, c1) = (r.commits[0].as_str(), r.commits[1].as_str());
+    let pass = RunOutcome::Pass;
+    for t in ["t", "u", "v"] {
+        record(&r.store, &format!("{t}0"), Some(t), Some(c0), "shown", pass);
+    }
+    // t ends elsewhere on the same inputs; u on other inputs; v as before.
+    record(&r.store, "t1", Some("t"), Some(c1), "hidden", pass);
+    record_on('e', &r.store, "u1", Some("u"), Some(c1), "hidden", pass);
+    record(&r.store, "v1", Some("v"), Some(c1), "shown", pass);
+    // w has no baseline: nothing to say.
+    record(&r.store, "w1", Some("w"), Some(c1), "shown", pass);
+    let passed = |name: &str| plumb_protocol::protocol::RunItem {
+        name: name.into(),
+        outcome: ItemOutcome::Pass,
+        reason: None,
+    };
+    let items = ["t", "u", "v", "w"].map(passed).to_vec();
+    let runs = ["t1", "u1", "v1", "w1"].map(String::from);
+    let items = r.engine.first_divergences(items, &runs).await;
+    assert!(items.iter().all(|i| i.outcome == ItemOutcome::Pass));
+    assert_eq!(
+        items[0].reason.as_deref(),
+        Some(
+            "undeclared nondeterminism: same inputs, another timeline; \
+             first divergence from t0 in run t1: event 2 (tree): \
+             diff.ops[0].fields.name is \"hidden\"; the baseline t0 had \"shown\" at event 2"
+        )
+    );
+    assert_eq!(
+        items[1].reason, None,
+        "other inputs may change the timeline"
+    );
+    assert_eq!(items[2].reason, None, "the same timeline");
+    assert_eq!(items[3].reason, None, "no baseline");
+
+    // A suite that runs its tests in several stages reports each name
+    // once per stage: only the first says so.
+    let items = ["t", "t"].map(passed).to_vec();
+    let items = r.engine.first_divergences(items, &runs).await;
+    assert!(items[0].reason.is_some());
+    assert_eq!(items[1].reason, None, "said once");
+
+    // A test that opens two sessions makes two runs that differ: neither
+    // is the other's baseline, and both match the earlier one in turn.
+    record(&r.store, "x0", Some("x"), Some(c0), "shown", pass);
+    record(&r.store, "x1", Some("x"), Some(c1), "hidden", pass);
+    record(&r.store, "x2", Some("x"), Some(c1), "shown", pass);
+    let runs = ["x1", "x2"].map(String::from);
+    let items = r.engine.first_divergences(vec![passed("x")], &runs).await;
+    assert_eq!(items[0].reason, None, "compared with x0, not with x1");
 }
