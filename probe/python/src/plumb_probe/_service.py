@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import random
 import threading
 import time
 import warnings
@@ -101,9 +102,10 @@ class Probe:
             self.send(message)
 
     def escaped(self, api, detail=None):
-        if api in self._escaped:
-            return
-        self._escaped.add(api)
+        with self._send_lock:
+            if api in self._escaped:
+                return
+            self._escaped.add(api)
         message = {"type": "escaped", "api": api}
         if detail is not None:
             message["detail"] = detail
@@ -260,7 +262,7 @@ def _install(probe):
     _http.instrument_server(delegate)
     _http.instrument_client(delegate)
     if hasattr(os, "register_at_fork"):
-        os.register_at_fork(after_in_child=_after_fork)
+        os.register_at_fork(before=_count_fork, after_in_child=_after_fork)
 
 
 def _reconnect(probe):
@@ -279,9 +281,33 @@ class _ClockHooks:
             current.flush()
 
 
+_forks = 0
+
+
+def _count_fork():
+    """Counts forks in the parent, so each child knows which it is."""
+    global _forks
+    _forks += 1
+
+
+def _reseed_child():
+    """A forked child draws its own random numbers: seeded from the world's
+    seed and which fork it is, so they repeat from run to run and differ
+    between workers."""
+    clock = current.clock if current is not None else None
+    if clock is None:
+        return
+    seed = "%d:%d" % (clock.seed, _forks)
+    random.seed(seed)
+    clock.random = random.Random(seed + ":uuid")
+
+
 def _after_fork():
     """A process forked after its parent connected connects on its own."""
     parent = current
+    if parent is not None and parent.clock is not None:
+        parent.clock.after_fork()
+    _reseed_child()
     if parent is not None:
         parent.socket.drop()
     if start() is None and parent is not None and parent.clock is not None:

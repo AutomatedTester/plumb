@@ -26,8 +26,14 @@ probes"; `probe/conformance` checks it.
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
   `utcnow` and `today`, `datetime.date.today`, the asyncio loop's clock and
   timers (`asyncio.sleep`, `call_later`, `call_at`, timeouts), and the
-  `random` module and `uuid.uuid4`, seeded. `time.sleep` and
-  `threading.Timer` keep real time and are reported as `escaped`. If the
+  `random` module and `uuid.uuid4`, seeded (a forked worker reseeds from
+  the seed and which fork it is). `time.localtime`, `gmtime`, `ctime` and
+  `strftime` read it when given no time. `time.sleep`, `threading.Timer`
+  and uvloop keep real time and are reported as `escaped`. The standard
+  library's timed waits (`queue`, `subprocess`, `selectors`,
+  `socketserver`, `concurrent.futures`) keep real time, so they still end;
+  an application's own loop that waits for `time.monotonic()` to pass a
+  deadline does not, as nothing moves the clock but the daemon. If the
   daemon goes away, the clock is handed to real time.
 
 An application declares work the probe cannot see with `declare`:

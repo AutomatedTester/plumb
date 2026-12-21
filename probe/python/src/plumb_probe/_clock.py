@@ -20,6 +20,8 @@ moves only when the daemon sends ``clock.advance``. See spec/probe.md,
 import asyncio
 import asyncio.base_events
 import datetime as _datetime
+import importlib.abc
+import sys
 import heapq
 import itertools
 import random as _random
@@ -191,6 +193,12 @@ class VirtualClock:
         """Runs a timer on its loop's thread, then lets that loop turn once,
         so what the callback woke (tasks, futures) runs at this time too."""
         loop = timer._loop
+        if loop.is_closed():
+            return  # Its timers will never run.
+        if not loop.is_running():
+            with self._lock:
+                heapq.heappush(self._pending, (timer.due, timer.seq, timer))
+            raise RuntimeError("the event loop of a timer due at %r is not running" % timer.due)
         done = threading.Event()
 
         def run():
@@ -226,12 +234,61 @@ class VirtualClock:
 
     @staticmethod
     def _rearm(timer):
+        # The runtime's handle runs the timer only if it is still not
+        # cancelled when it falls due.
         if not timer.cancelled():
-            _real_call_at(timer._loop, timer._when, timer._run)
+            _real_call_at(timer._loop, timer._when, lambda: timer.cancelled() or timer._run())
+
+    def after_fork(self):
+        """In a forked child: fresh locks (another thread may have held them
+        at the fork), and no waiting timers, whose loops' threads stayed in
+        the parent."""
+        self._lock = threading.RLock()
+        self._pending = []
+        self._queued = 0
+
+
+#: Standard library modules that bind ``time.monotonic`` when imported, to
+#: wait on deadlines with their threads: imported before the clock is
+#: installed, they keep real time, so a timed wait still ends.
+_REAL_TIME_MODULES = ("queue", "socketserver", "subprocess", "selectors", "concurrent.futures", "multiprocessing.connection")
+
+
+class _RealInstanceCheck(type):
+    """Lets ``isinstance`` and ``issubclass`` against the virtual ``datetime``
+    and ``date`` answer as against the real ones, whose instances the
+    standard library and C code go on making."""
+
+    def __instancecheck__(cls, obj):
+        return isinstance(obj, cls._real)
+
+    def __subclasscheck__(cls, sub):
+        return issubclass(sub, cls._real)
+
+
+class _ReportImport(importlib.abc.MetaPathFinder):
+    """Reports, when imported, event loops that bring their own clock."""
+
+    def __init__(self, escaped):
+        self._escaped = escaped
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "uvloop":
+            self._escaped("uvloop", "its event loop keeps its own, real, clock")
+        return None
 
 
 def install(clock, escaped):
     """Puts the clock in place of the runtime's."""
+    for name in _REAL_TIME_MODULES:
+        try:
+            __import__(name)
+        except ImportError:
+            pass
+    if "uvloop" in sys.modules:
+        escaped("uvloop", "its event loop keeps its own, real, clock")
+    sys.meta_path.insert(0, _ReportImport(escaped))
+
     _time.time = lambda: clock.now / 1000.0
     _time.time_ns = lambda: int(round(clock.now * 1_000_000))
     _time.monotonic = clock.monotonic
@@ -247,7 +304,21 @@ def install(clock, escaped):
 
     _time.sleep = sleep
 
-    class datetime(_datetime.datetime):
+    # Called with no time, these read the clock.
+    def on_clock(real):
+        def read(secs=None):
+            return real(clock.now / 1000.0 if secs is None else secs)
+
+        return read
+
+    for name in ("localtime", "gmtime", "ctime"):
+        setattr(_time, name, on_clock(getattr(_time, name)))
+    real_strftime = _time.strftime
+    _time.strftime = lambda format, t=None: real_strftime(format, _time.localtime() if t is None else t)
+
+    class datetime(_datetime.datetime, metaclass=_RealInstanceCheck):
+        _real = _datetime.datetime
+
         @classmethod
         def now(cls, tz=None):
             return cls.fromtimestamp(clock.now / 1000.0, tz)
@@ -260,7 +331,9 @@ def install(clock, escaped):
         def today(cls):
             return cls.fromtimestamp(clock.now / 1000.0)
 
-    class date(_datetime.date):
+    class date(_datetime.date, metaclass=_RealInstanceCheck):
+        _real = _datetime.date
+
         @classmethod
         def today(cls):
             return cls.fromtimestamp(clock.now / 1000.0)

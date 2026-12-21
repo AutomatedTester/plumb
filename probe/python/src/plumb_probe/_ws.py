@@ -126,7 +126,7 @@ class Socket:
         mask = self._read_exact(4) if b1 & 0x80 else None
         payload = self._read_exact(length)
         if mask:
-            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            payload = _mask(payload, mask)
         return bool(b0 & 0x80), b0 & 0x0F, payload
 
     def _finish(self, reason):
@@ -191,4 +191,13 @@ def _frame(opcode, payload):
     else:
         head = struct.pack(">BBQ", 0x80 | opcode, 0x80 | 127, length)
     mask = os.urandom(4)
-    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return head + mask + _mask(payload, mask)
+
+
+def _mask(payload, mask):
+    """XORs ``payload`` with the repeated 4-byte ``mask``, as one integer."""
+    n = len(payload)
+    if not n:
+        return b""
+    key = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")

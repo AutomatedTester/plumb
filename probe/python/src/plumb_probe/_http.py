@@ -12,7 +12,7 @@ import contextvars
 import http.client
 import http.server
 import re
-import threading
+import wsgiref.simple_server
 
 _TRACEPARENT = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?$")
 
@@ -91,29 +91,60 @@ def instrument_server(probe):
             state["status"] = code
         return send_response_only(self, code, message)
 
+    def finish_request(self):
+        """Ends the request's work, and records it answered if it was."""
+        state, self._plumb = getattr(self, "_plumb", None), None
+        if state is None:
+            return
+        trace.reset(state["token"])
+        status = state["status"]
+        if status is not None:
+            probe.record(
+                {
+                    "kind": "request",
+                    "phase": "answered",
+                    "method": state["method"],
+                    "path": state["path"],
+                    "status": min(599, max(100, int(status))),
+                    "duration_ms": max(0.0, probe.now() - state["started"]),
+                },
+                state["trace"],
+            )
+        state["end"]()
+
     def handle_one(self):
         self._plumb = None
         try:
             return handle_one_request(self)
         finally:
-            state, self._plumb = self._plumb, None
-            if state is not None:
-                trace.reset(state["token"])
-                status = state["status"]
-                if status is not None:
-                    probe.record(
-                        {
-                            "kind": "request",
-                            "phase": "answered",
-                            "method": state["method"],
-                            "path": state["path"],
-                            "status": min(599, max(100, int(status))),
-                            "duration_ms": max(0.0, probe.now() - state["started"]),
-                        },
-                        state["trace"],
-                    )
-                state["end"]()
+            finish_request(self)
 
+    # wsgiref's handler parses the request itself in handle(), and its
+    # status goes out through its ServerHandler.
+    WSGIHandler = wsgiref.simple_server.WSGIRequestHandler
+    wsgi_handle = WSGIHandler.handle
+
+    def handle_wsgi(self):
+        self._plumb = None
+        try:
+            return wsgi_handle(self)
+        finally:
+            finish_request(self)
+
+    ServerHandler = wsgiref.simple_server.ServerHandler
+    send_preamble = ServerHandler.send_preamble
+
+    def preamble(self):
+        state = getattr(getattr(self, "request_handler", None), "_plumb", None)
+        if state is not None and state["status"] is None and self.status:
+            try:
+                state["status"] = int(str(self.status).split(" ", 1)[0])
+            except ValueError:
+                pass
+        return send_preamble(self)
+
+    WSGIHandler.handle = handle_wsgi
+    ServerHandler.send_preamble = preamble
     Handler.parse_request = parse
     Handler.send_response_only = send_only
     Handler.handle_one_request = handle_one
@@ -129,12 +160,12 @@ def instrument_client(probe):
     endheaders = Conn.endheaders
     getresponse = Conn.getresponse
     close = Conn.close
-    lock = threading.Lock()
 
     def finish(self):
-        with lock:
-            end = getattr(self, "_plumb_end", None)
-            self._plumb_end = None
+        # One connection serves one call at a time, so no lock: a lock would
+        # be copied, perhaps held, into a forked child.
+        end = getattr(self, "_plumb_end", None)
+        self._plumb_end = None
         if end:
             end()
 
@@ -158,13 +189,13 @@ def instrument_client(probe):
             url = call["url"]
             if not url.startswith(("http://", "https://")):
                 scheme = "https" if isinstance(self, getattr(http.client, "HTTPSConnection", ())) else "http"
-                url = "%s://%s:%s%s" % (scheme, self.host, self.port, url)
+                host = "[%s]" % self.host if ":" in self.host else self.host
+                url = "%s://%s:%s%s" % (scheme, host, self.port, url)
             item = {"kind": "message", "id": "%s %s" % (call["method"], url)}
             if t is not None:
                 item["trace_id"] = t.trace_id
             self._plumb_call = None
-            with lock:
-                self._plumb_end = probe.work.add(item)
+            self._plumb_end = probe.work.add(item)
         try:
             return endheaders(self, *args, **kwargs)
         except BaseException:
