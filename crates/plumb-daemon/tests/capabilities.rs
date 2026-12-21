@@ -313,3 +313,119 @@ fn engines_build_the_same_denial_for_what_a_world_needs() {
         json!(["pass_through", "promote"])
     );
 }
+
+#[tokio::test]
+async fn a_denial_never_suggests_a_session_the_ceiling_would_not_grant() {
+    let daemon = Daemon::new(Recorder::default())
+        .with_ceiling(vec![Capability::Record, Capability::Promote]);
+    let reply = call(
+        &daemon,
+        Method::SessionNew,
+        json!({"capabilities": ["record"]}),
+    )
+    .await
+    .unwrap();
+    let session = reply["session"].as_str().unwrap();
+    let run = reply["run"].as_str().unwrap();
+
+    // promote is under the ceiling: a new session would get it.
+    let e = call(
+        &daemon,
+        Method::SessionPromote,
+        json!({"session": session, "name": "pays", "language": "typescript"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.next[0].method, Method::SessionNew);
+
+    // fork is not: no session this daemon starts could fork, so the error
+    // says why and suggests nothing.
+    let e = call(&daemon, Method::SessionFork, json!({"run": run, "seq": 0}))
+        .await
+        .unwrap_err();
+    assert_denied(&e, &["fork"]);
+    assert!(e.data.next.is_empty(), "{:?}", e.data.next);
+    assert!(
+        e.message.contains("plumb up --capabilities"),
+        "{}",
+        e.message
+    );
+}
+
+/// Grants anything, then refuses the world for lacking pass_through, as
+/// an engine does when a world declares a pass-through host.
+struct NeedsPassThrough;
+
+#[async_trait]
+impl Engine for NeedsPassThrough {
+    async fn session_started(
+        &self,
+        session: &Session,
+    ) -> EngineResult<Option<plumb_protocol::protocol::SessionSnapshot>> {
+        Err(plumb_daemon::capability_denied(
+            &[Capability::PassThrough],
+            &session.capabilities,
+            "the world declares pass-through host api.example.com",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_engine_s_denial_is_held_to_the_ceiling_too() {
+    let daemon = Daemon::new(NeedsPassThrough).with_ceiling(vec![Capability::Promote]);
+    let e = call(&daemon, Method::SessionNew, json!({}))
+        .await
+        .unwrap_err();
+    assert_denied(&e, &["pass_through"]);
+    assert!(e.data.next.is_empty(), "{:?}", e.data.next);
+}
+
+#[tokio::test]
+async fn a_fork_of_a_fork_is_held_to_the_fork_s_grant() {
+    let daemon = Daemon::new(Recorder::default());
+    let reply = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let run = reply["run"].as_str().unwrap();
+    let forked = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": run, "seq": 1, "capabilities": ["promote"]}),
+    )
+    .await
+    .unwrap();
+    assert_schema_valid("SessionForkResult", &forked);
+    assert_eq!(granted(&forked), ["promote"]);
+    let e = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": forked["run"], "seq": 0}),
+    )
+    .await
+    .unwrap_err();
+    assert_denied(&e, &["fork"]);
+}
+
+/// Fails to start every session.
+struct Refuses;
+
+#[async_trait]
+impl Engine for Refuses {
+    async fn session_started(
+        &self,
+        _: &Session,
+    ) -> EngineResult<Option<plumb_protocol::protocol::SessionSnapshot>> {
+        Err(plumb_protocol::tool::ToolError::Internal("no browser".into()).into())
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_never_started_leaves_no_run_to_fork() {
+    let daemon = Daemon::new(Refuses).with_ceiling(vec![Capability::Promote]);
+    call(
+        &daemon,
+        Method::SessionNew,
+        json!({"capabilities": ["promote"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(daemon.known_runs(), 0);
+}

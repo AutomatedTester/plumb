@@ -284,6 +284,28 @@ fn up_refuses_a_capability_it_does_not_know() {
     );
 }
 
+#[tokio::test]
+async fn up_can_grant_no_capabilities_at_all() {
+    let (child, _repo, url) = up(&["--capabilities", "none"]);
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "session.fork",
+                         "params": {"run": "r-none", "seq": 0}});
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    let reply = loop {
+        if let Message::Text(t) = socket.next().await.unwrap().unwrap() {
+            break serde_json::from_str::<Value>(&t).unwrap();
+        }
+    };
+    drop(child);
+    assert_eq!(
+        reply["error"]["data"]["kind"], "capability_denied",
+        "{reply}"
+    );
+}
+
 /// Stops a child process even when the test fails first.
 struct KillOnDrop(std::process::Child);
 
