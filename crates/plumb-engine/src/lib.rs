@@ -19,6 +19,7 @@ mod components;
 mod gate;
 mod promote;
 mod snapshots;
+mod trace;
 pub mod view;
 pub mod world;
 

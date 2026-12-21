@@ -334,3 +334,79 @@ async fn a_warm_browser_keeps_nothing_of_the_session_before() {
     assert_eq!(launches.count(), 1);
     c.daemon.shutdown().await;
 }
+
+/// The run's events, whole.
+async fn events(c: &Client, run: &str) -> Vec<Value> {
+    c.ok(Method::TimelineQuery, json!({"run": run})).await["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn what_an_action_leads_to_carries_its_trace() {
+    let Some(options) = browser() else { return };
+    let html = r#"<button onclick="fetch('/api/data').then(r => r.json()).then(
+        j => { document.getElementById('out').textContent = 'Got ' + j.value; })">Load</button>
+        <p id="out">waiting</p>"#;
+    let dir = repo(&format!(
+        "seed = 1234\n{}{}",
+        page_fixture("page", "http://app.test/", html),
+        "[world.fixtures.data]\nmatch = { url = \"http://app.test/api/data\" }\n\
+         response = { body = '{\"value\":42}' }\n"
+    ));
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::loads", "http://app.test/").await;
+    c.ok(
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Load"}}),
+    )
+    .await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = events(&c, &run).await;
+    let find = |what: &str, is: &dyn Fn(&Value) -> bool| -> Value {
+        let found = events.iter().find(|e| is(e));
+        found
+            .unwrap_or_else(|| panic!("no {what} in {events:#?}"))
+            .clone()
+    };
+    let trace = |cause: &str| {
+        let t = plumb_protocol::timeline::trace_context(1234, cause);
+        (json!(t.trace_id), json!(t.span_id))
+    };
+    // Opening the app is a cause of its own.
+    let page = find("page request", &|e| e["body"]["url"] == "http://app.test/");
+    assert_eq!(page["cause"], "open-1");
+    assert_eq!(page["origin"]["process"], "browser");
+    assert_eq!(page["origin"]["trace_id"], trace("open-1").0);
+
+    let tap = find("tap", &|e| e["body"]["intent"] == "tap");
+    let cause = tap["seq"].to_string();
+    let (trace_id, span_id) = trace(&cause);
+    assert_eq!(
+        tap["origin"],
+        json!({"process": "browser", "trace_id": trace_id, "span_id": span_id})
+    );
+    for phase in ["request", "response"] {
+        let e = find(phase, &|e| {
+            e["body"]["url"] == "http://app.test/api/data" && e["body"]["phase"] == phase
+        });
+        assert_eq!(e["cause"], json!(cause), "{e}");
+        assert_eq!(e["origin"], tap["origin"], "{e}");
+    }
+    let tree = find("tree", &|e| {
+        e["stream"] == "tree" && e["cause"] == json!(cause)
+    });
+    assert_eq!(tree["origin"]["trace_id"], trace_id);
+    // Plumb's own records say so.
+    let frame = find("frame", &|e| e["stream"] == "frame");
+    assert_eq!(frame["origin"]["process"], "plumb");
+    // Every event says where it happened.
+    for e in &events {
+        let e: plumb_protocol::timeline::Event = serde_json::from_value(e.clone()).unwrap();
+        assert!(e.origin.is_some(), "{e:?}");
+    }
+}
