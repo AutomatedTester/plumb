@@ -1,0 +1,1 @@
+{"session":"s3","predicate":"once","subject":{"stream":"service","process":"service:cart","kind":"job","phase":"queued","job":"send-order-email"}}

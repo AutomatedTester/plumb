@@ -91,6 +91,16 @@ impl Gate {
         self.app = Some(origin.to_owned());
     }
 
+    /// Adds a fixture, or replaces the one of the same name: it answers
+    /// the requests decided after this, as any of the world's fixtures
+    /// does.
+    pub fn add_fixture(&mut self, name: String, fixture: Fixture) {
+        match self.fixtures.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = fixture,
+            None => self.fixtures.push((name, fixture)),
+        }
+    }
+
     /// The app's origin, once set.
     pub fn app_origin(&self) -> Option<&str> {
         self.app.as_deref()
@@ -419,5 +429,30 @@ mod tests {
         assert!(gate.is_poll("get", "http://127.0.0.1:9/timelines/r1/events.json?from=3"));
         assert!(!gate.is_poll("POST", "http://127.0.0.1:9/timelines/r1/events.json?from=3"));
         assert!(!gate.is_poll("GET", "http://127.0.0.1:9/timelines/index.json"));
+    }
+
+    #[test]
+    fn an_added_fixture_answers_and_replaces_one_of_its_name() {
+        let mut gate = Gate::new(&world(), Mode::Replay, None).unwrap();
+        let url = "http://127.0.0.1:1/__plumb/components/badge";
+        assert!(matches!(
+            gate.decide("GET", url).unwrap(),
+            Decision::Fixture { name, .. } if name == "any-local"
+        ));
+        gate.add_fixture("badge".into(), fixture(None, "*/__plumb/components/badge"));
+        let Decision::Fixture { name, fixture: f } = gate.decide("GET", url).unwrap() else {
+            panic!("no fixture answered");
+        };
+        assert_eq!(name, "badge");
+        assert_eq!(f.matches.method, None);
+        gate.add_fixture(
+            "badge".into(),
+            fixture(Some("GET"), "*/__plumb/components/badge"),
+        );
+        let Decision::Fixture { name, fixture: f } = gate.decide("GET", url).unwrap() else {
+            panic!("no fixture answered");
+        };
+        assert_eq!(name, "badge");
+        assert_eq!(f.matches.method.as_deref(), Some("GET"), "replaced");
     }
 }
