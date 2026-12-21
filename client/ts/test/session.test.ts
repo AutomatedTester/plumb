@@ -95,6 +95,25 @@ test("Session.start makes one session.new call and keeps its session and run", a
   assert.deepEqual(daemon.calls, [{ method: "session.new", params: { capabilities: ["promote"] } }]);
 });
 
+test("Session.start keeps the snapshot its test starts from, and saveSnapshot saves under its key", async () => {
+  const daemon = new FakeDaemon();
+  const key = { name: "chosen-run", setup: "e2e/snapshots/runs.ts#chosenRun", inputs: "sha256:" + "a".repeat(64) };
+  const snapshot = { ...key, id: "sha256:" + "b".repeat(64), restored: false };
+  const saved = { id: snapshot.id, name: key.name, blob: "sha256:" + "c".repeat(64), bytes: 10 };
+  daemon.answers.push({ session: "s1", run: "r1", snapshot }, saved);
+  const session = await Session.start(daemon, { test: "@plumb/e2e::x" });
+  assert.deepEqual(session.snapshot, snapshot);
+  assert.deepEqual(await session.saveSnapshot(), saved);
+  assert.deepEqual(daemon.calls[1], { method: "snapshot.save", params: { session: "s1", ...key } });
+});
+
+test("saveSnapshot refuses a session whose test names no snapshot, without a call", async () => {
+  const { daemon, session } = await started();
+  assert.equal(session.snapshot, undefined);
+  await assert.rejects(session.saveSnapshot(), /names no snapshot/);
+  assert.deepEqual(daemon.calls, []);
+});
+
 test("open and end are one call each", async () => {
   const { daemon, session } = await started();
   daemon.answers.push({ version: 1 }, {});
