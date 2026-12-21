@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
     protocol::{
-        ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        ActPerformResult, AssertHistoryParams, ContractCheckParams, ContractCheckResult, ClockAdvanceParams, ClockAdvanceResult, ClockState,
         DivergeParams, DivergeResult, Locator, Node, ProbeClockConfig, ProbeClockState,
         ProbeCommand, ProbeHitTest, ProbeMessage, ProbeSnapshot, Request, Response, RunResult,
         ServiceProbeCommand, ServiceProbeMessage, SessionNewParams, SessionNewResult, SnapshotInfo,
@@ -95,6 +95,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ClockBody" => roundtrip_as::<ClockBody>(value),
         "SnapshotRestoredBody" => roundtrip_as::<SnapshotRestoredBody>(value),
         "Origin" => roundtrip_as::<Origin>(value),
+        "ContractCheckParams" => roundtrip_as::<ContractCheckParams>(value),
+        "ContractCheckResult" => roundtrip_as::<ContractCheckResult>(value),
         "ServiceBody" => roundtrip_as::<ServiceBody>(value),
         "ServiceProbeMessage" => roundtrip_as::<ServiceProbeMessage>(value),
         "ServiceProbeCommand" => roundtrip_as::<ServiceProbeCommand>(value),
@@ -367,5 +369,35 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
     assert_eq!(
         snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
         "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac"
+    );
+}
+
+/// A database's inputs hash its migrations and seed, and a snapshot that
+/// captures databases folds theirs into its own, the same in every
+/// language. The vectors are also in spec/world.md.
+#[test]
+fn database_inputs_fold_into_a_snapshots_inputs() {
+    use plumb_protocol::world::{database_inputs, fold_databases};
+    let migrations = format!("sha256:{}", "ab".repeat(32));
+    let seed = format!("sha256:{}", "cd".repeat(32));
+    let checkout = database_inputs(&migrations, Some(&seed));
+    assert_eq!(
+        checkout,
+        "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414"
+    );
+    let audit = database_inputs(&migrations, None);
+    assert_eq!(
+        audit,
+        "sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03"
+    );
+    let inputs = "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28";
+    assert_eq!(
+        fold_databases(inputs, &[("checkout", checkout.as_str())]),
+        "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39"
+    );
+    assert_eq!(
+        fold_databases(inputs, &[("checkout", checkout.as_str()), ("audit", audit.as_str())]),
+        "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60",
+        "databases fold in by name, whatever order they are given in"
     );
 }

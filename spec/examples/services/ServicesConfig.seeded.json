@@ -1,0 +1,1 @@
+{"databases":{"checkout":{"engine":"postgres","migrations":"examples/checkout/db/migrations","seed":"examples/checkout/db/seed.py#seed"}}}

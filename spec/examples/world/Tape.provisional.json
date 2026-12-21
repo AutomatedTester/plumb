@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "test": "npm:checkout::shows the total",
+  "recorded_at": "2026-12-21T10:00:00Z",
+  "provenance": { "service": "pricing", "code": "sha256:abababababababababababababababababababababababababababababababab", "status": "provisional" },
+  "entries": [
+    {
+      "request": { "method": "POST", "url": "http://pricing/quote", "headers": { "authorization": "plumb:redacted" }, "body": "{\"items\":[\"sku-1\"]}" },
+      "response": { "status": 200, "body": "{\"total\":\"40.00\"}" }
+    }
+  ]
+}

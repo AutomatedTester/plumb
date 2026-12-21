@@ -1,0 +1,9 @@
+{
+  "source": "plumb",
+  "event": "snapshot.restored",
+  "name": "cart-with-3-items",
+  "id": "sha256:abababababababababababababababababababababababababababababababab",
+  "state": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "bytes": 2,
+  "databases": [{ "name": "checkout", "inputs": "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414", "template": "plumb_checkout_69d0fe22d662" }]
+}

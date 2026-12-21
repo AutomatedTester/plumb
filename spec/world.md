@@ -29,6 +29,9 @@ field has a default that controls its part of the world:
 | `device` | the browser's | Locale, time zone and viewport. |
 | `snapshots` | none | Named snapshots and the setup functions that build them. |
 | `snapshot` | none | The snapshot each test starts from. |
+| `slice` | none | The slice whose services run for real ([`services.md`](services.md)). |
+| `faults` | none | Faults the world injects into calls. |
+| `redact` | none | Header values and body fields that are never written. |
 | `overrides` | none | Per-test changes. |
 
 Times are RFC 3339 strings. In TOML, quote them: a bare TOML datetime is
@@ -113,8 +116,59 @@ whose shape changed.
 `overrides` is a list of per-test changes (`WorldOverride`). Each applies to
 the tests whose names match its `tests` glob, in the order listed, on top of
 the table: a later value wins field by field, `fixtures` merge by name, and
-`pass_through` and `polls` replace the list. `network` and `snapshots` hold
-for the whole repository and cannot be overridden.
+`pass_through`, `polls` and `faults` replace the list. `network`,
+`snapshots` and `redact` hold for the whole repository and cannot be
+overridden.
+
+### Services in the world
+
+`slice` names the slice whose services run for real in a test
+([`services.md`](services.md)). Every call to a service, from the client or
+from another service, passes through the world as a client's request does:
+a service in the slice answers it; any other is answered by a fixture or
+the test's tape, or refused. A call a service makes to the outside world
+is gated the same way.
+
+### Faults
+
+`faults` (`Fault`) declares what goes wrong, for every call it matches
+(`FaultMatch`: a method and URL glob, and `from` to narrow it to calls made
+by `browser` or one service):
+
+- `latency`: the call is answered `ms` later on the world's clock, so a
+  virtual clock reaches it with `clock.advance` and no test waits;
+- `drop`: the first `times` matching calls (all of them without `times`)
+  fail as a reset connection;
+- `reorder`: up to `window` matching calls in flight together are answered
+  in an order drawn from the seed, not the order they finished;
+- `partition`: the two sides in `between` (`browser` or service names)
+  cannot reach each other, and every call between them fails as
+  unreachable.
+
+A faulted call's network event names the fault (`FaultRef`: its kind and
+its index in the test's list). A fault is part of the world, so the same
+seed and faults replay the same timeline.
+
+### Redaction
+
+`redact` (`Redact`) names what Plumb never writes: header values by name,
+without regard to case, and JSON body fields, either by name anywhere in a
+body or by a dotted path from its root (`card.number`). Plumb replaces each
+value with `plumb:redacted` (`RedactedValue`) when it captures it, before a
+tape, a timeline body or a log line is written. Replay and divergence
+compare a redacted value as that text, so a tape stays usable and a secret
+never reaches disk. `redact` holds for the whole repository.
+
+### Tape provenance
+
+A tape of a service's traffic carries its provenance (`TapeProvenance`):
+the service that answered it, the dependency hash the build graph gave that
+service's code when it was recorded, and its `status`. When the code's hash
+moves, the tape is stale: Plumb re-records it from a slice run before any
+client-only test uses it, writes it as `provisional`, and the change shows
+in the same pull request. A person accepting it in review sets `accepted`
+and `accepted_by`. A client-only test that replays a provisional tape
+passes or fails as usual, and its run declares the tape as provisional.
 
 ### Snapshots
 
@@ -171,8 +225,49 @@ Session storage belongs to a tab, so writing it in the test's tab makes it
 the app's. A cookie keeps the time it had left when the snapshot was saved
 (`expires_in`, in whole seconds), so a snapshot restored a year later still
 has its cookies, each for the time it had left. `snapshot.restore` answers
-`not_found` (next: `snapshot.save`) for an id nothing has saved. Snapshots
-hold browser state only; server state comes from tapes.
+`not_found` (next: `snapshot.save`) for an id nothing has saved.
+
+### Database snapshots
+
+A snapshot can capture databases too: `databases` in its `SnapshotDecl`
+lists keys of `[databases]` ([`services.md`](services.md)). A database's
+inputs are the hashes the build graph gives its migrations directory and
+its seed module: `sha256:` and the hex SHA-256 of
+
+```
+plumb.database-inputs.v1
+migrations=<the migrations' dependency hash>
+seed=<the seed module's dependency hash, or empty>
+```
+
+joined by `\n`. When a snapshot captures databases, its key's `inputs`
+folds theirs into the inputs above: `sha256:` and the hex SHA-256 of
+
+```
+plumb.snapshot-databases.v1
+inputs=<the snapshot's inputs, as above>
+<name>=<that database's inputs>               (one line per database, by name)
+```
+
+So with migrations `sha256:abab…ab` and seed `sha256:cdcd…cd`, a database's
+inputs are
+`sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414`
+(`sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03`
+with no seed). Folding that database as `checkout` into the first inputs
+example above gives
+`sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39`;
+adding a seedless `audit` database as well gives
+`sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60`.
+`world::database_inputs` and `world::fold_databases` in Rust, and
+`databaseInputs` and `foldDatabases` in `client/ts`, compute them.
+
+`snapshot.save` with `databases` (`DatabaseKey`) saves each database as a
+template database, and `SnapshotInfo.databases` names them
+(`DatabaseSnapshot`). `snapshot.restore` clones each into a fresh database
+(`CREATE DATABASE … TEMPLATE`) before the services start, inside the reset
+budget of under a second, and the restored record lists them. A snapshot
+without `databases` holds browser state only, and server state comes from
+tapes.
 
 The `[world]` table's `snapshot`, after the test's overrides, names the
 snapshot a session's test starts from. `session.new` computes its key from

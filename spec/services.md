@@ -146,6 +146,26 @@ events in the same trace that differ too, down to the deepest, such as the
 call to the pricing service and then the query behind it. See
 [`diverge.md`](diverge.md).
 
+## Contracts between services
+
+`contract.check` (`ContractCheckParams`, `ContractCheckResult`) checks a
+service's contracts without running any client test, in either direction:
+
+- `receiver`: every request recorded to the service (the tapes whose
+  provenance names it) is replayed against the service as it is now, and
+  each response is compared with the recording;
+- `sender`: the service's calls, as it makes them now in its slice runs,
+  are fed to each service it calls, or to that service's tape when it is
+  not in the slice.
+
+A response keeps its contract when its status is the same and its body has
+the same shape: the same keys, each holding the same JSON type, with an
+array's items compared by the shape of the first. Values may differ, and
+redacted values compare as equal. Each exchange that breaks its contract is
+a `ContractFinding` naming its tape and entry, the side that changed and
+the first place the shapes differ, with both bodies by blob hash. A failed
+check is a fail, reported before any client test runs.
+
 ## Changing it
 
 The tables, the variables Plumb sets and the trace id rule change only in a

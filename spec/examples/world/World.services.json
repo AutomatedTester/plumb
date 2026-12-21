@@ -1,0 +1,14 @@
+{
+  "slice": "checkout",
+  "snapshots": {
+    "cart-with-3-items": { "setup": "examples/checkout/snapshots/cart.ts#cartWith3Items", "databases": ["checkout"] }
+  },
+  "faults": [
+    { "kind": "latency", "match": { "url": "http://pricing/*", "from": "cart" }, "ms": 1500 },
+    { "kind": "drop", "match": { "method": "POST", "url": "http://emails/*" }, "times": 1 },
+    { "kind": "reorder", "match": { "url": "http://pricing/quote*" }, "window": 3 },
+    { "kind": "partition", "between": ["cart", "pricing"] }
+  ],
+  "redact": { "headers": ["Authorization", "cookie"], "fields": ["password", "card.number"] },
+  "overrides": [{ "tests": "npm:checkout::pricing is down*", "slice": "cart-only", "faults": [] }]
+}

@@ -1,0 +1,1 @@
+{"overrides":[{"tests":"*","redact":{"headers":["authorization"]}}]}

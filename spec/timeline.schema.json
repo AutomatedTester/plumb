@@ -114,6 +114,7 @@
         "duration_ms": { "description": "From the request step to this one.", "type": "number", "minimum": 0 },
         "answered_by": { "$ref": "#/$defs/AnsweredBy" },
         "periodic": { "description": "True when the request matched a declared poll.", "type": "boolean" },
+        "fault": { "$ref": "#/$defs/FaultRef" },
         "request_body": { "$ref": "#/$defs/Hash" },
         "response_body": { "$ref": "#/$defs/Hash" }
       },
@@ -127,6 +128,13 @@
           }
         }
       ],
+      "additionalProperties": false
+    },
+    "FaultRef": {
+      "description": "The declared fault (world.schema.json Fault) the world applied to this call: its kind and its index in the test's faults list, after overrides.",
+      "type": "object",
+      "required": ["kind", "index"],
+      "properties": { "kind": { "enum": ["latency", "drop", "reorder", "partition"] }, "index": { "type": "integer", "minimum": 0 } },
       "additionalProperties": false
     },
     "AnsweredBy": {
@@ -246,7 +254,12 @@
         "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
         "id": { "$ref": "#/$defs/Hash" },
         "state": { "$ref": "#/$defs/Hash" },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 },
+        "databases": {
+          "description": "The databases restored with it, each cloned from its template database (protocol DatabaseSnapshot).",
+          "type": "array",
+          "items": { "$ref": "protocol.schema.json#/$defs/DatabaseSnapshot" }
+        }
       },
       "additionalProperties": false
     },

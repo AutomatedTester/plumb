@@ -100,12 +100,13 @@
       "additionalProperties": { "$ref": "#/$defs/Database" }
     },
     "Database": {
-      "description": "A database Plumb runs for the services that name it. migrations is a directory, relative to plumb.toml, of files applied in name order.",
+      "description": "A database Plumb runs for the services that name it. migrations is a directory, relative to plumb.toml, of files applied in name order. seed names the function that fills it after the migrations, as a module path relative to plumb.toml and optionally # and a function name, in the language of the module. The build graph hashes both: they are the database's inputs (spec/world.md).",
       "type": "object",
       "required": ["engine", "migrations"],
       "properties": {
         "engine": { "const": "postgres" },
-        "migrations": { "type": "string", "minLength": 1 }
+        "migrations": { "type": "string", "minLength": 1 },
+        "seed": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" }
       },
       "additionalProperties": false
     }
