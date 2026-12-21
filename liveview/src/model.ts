@@ -183,8 +183,9 @@ export function frameAt(events: readonly TimelineEvent[], seq: number): Timeline
   return frame;
 }
 
-/** Processes that are not services: the client, and Plumb itself. */
-const CLIENT = new Set(["browser", "plumb"]);
+/** Processes that are not services: the client (a browser, or the test
+ * itself in a browserless run), and Plumb. */
+const CLIENT = new Set(["browser", "test", "plumb"]);
 
 /** The process an event happened in. Events recorded before they had an
  * origin are the browser's, but for the clock and frames, which are Plumb's
@@ -199,7 +200,7 @@ export interface Lane {
   events: TimelineEvent[];
 }
 
-/** A lane per process, the browser's first and then in the order they first
+/** A lane per process, the client's first and then in the order they first
  * did something, with Plumb's own last; none for a run with no services,
  * whose one client is all there is. */
 export function lanesOf(events: readonly TimelineEvent[]): Lane[] {
@@ -211,7 +212,7 @@ export function lanesOf(events: readonly TimelineEvent[]): Lane[] {
     else lanes.set(process, { process, events: [event] });
   }
   if ([...lanes.keys()].every((p) => CLIENT.has(p))) return [];
-  const rank = (lane: Lane): number => (lane.process === "browser" ? 0 : lane.process === "plumb" ? 2 : 1);
+  const rank = (lane: Lane): number => (lane.process === "plumb" ? 2 : CLIENT.has(lane.process) ? 0 : 1);
   return [...lanes.values()].sort((a, b) => rank(a) - rank(b));
 }
 
@@ -221,14 +222,30 @@ export interface TraceStep {
   under: TraceStep[];
 }
 
-/** Whether a span describes this request, as far as its attributes say. */
-function describes(span: TimelineEvent, request: TimelineEvent): boolean {
+/** What a span says of the request it served, in OpenTelemetry's current
+ * attribute names or its older ones. */
+interface Served {
+  path: string | undefined;
+  method: string | undefined;
+  host: string | undefined;
+}
+
+/** The host and path of a URL, or of a bare path. */
+function urlParts(url: string): { host: string | undefined; path: string } {
+  const [, host, rest] = /^(?:[a-z]+:\/\/([^/?#]*))?([^?#]*)/i.exec(url) ?? [];
+  return { host, path: rest || "/" };
+}
+
+function servedBy(span: TimelineEvent): Served {
   const attributes = (span.body["attributes"] as Record<string, unknown> | undefined) ?? {};
-  const path = attributes["url.path"] ?? attributes["http.target"];
-  if (typeof path !== "string") return false;
-  const url = String(request.body["url"] ?? "");
-  const own = url.replace(/^[a-z]+:\/\/[^/?#]*/i, "").replace(/[?#].*$/, "") || "/";
-  return own === path.replace(/[?#].*$/, "");
+  const text = (...names: string[]): string | undefined => names.map((n) => attributes[n]).find((v): v is string => typeof v === "string");
+  const url = text("url.full", "http.url", "url.path", "http.target");
+  const parts = url === undefined ? undefined : urlParts(url);
+  return {
+    path: parts?.path,
+    method: text("http.request.method", "http.method")?.toUpperCase(),
+    host: parts?.host ?? text("server.address", "http.host", "net.host.name"),
+  };
 }
 
 /** Everything the selected event's action led to, in order: the events of
@@ -241,14 +258,7 @@ export function traceAt(events: readonly TimelineEvent[], seq: number): TraceSte
   const steps = events.filter((e) => e.origin?.trace_id === id).map((event): TraceStep => ({ event, under: [] }));
   const spans = new Map<string, TraceStep>();
   for (const s of steps) if (s.event.stream === "span" && s.event.origin?.span_id) spans.set(s.event.origin.span_id, s);
-  /** The request a root span answers: of those its parent span sent, the one
-   * the span's own attributes name, else the last sent. */
-  const requestOf = (span: TimelineEvent): TraceStep | undefined => {
-    const sent = steps.filter(
-      (s) => s.event.stream === "network" && s.event.body["phase"] === "request" && s.event.origin?.span_id === span.origin?.parent_span_id,
-    );
-    return sent.find((s) => describes(span, s.event)) ?? sent.at(-1);
-  };
+  const requests = requestsOf(steps);
   const roots: TraceStep[] = [];
   for (const step of steps) {
     if (step.event.stream !== "span") {
@@ -256,10 +266,44 @@ export function traceAt(events: readonly TimelineEvent[], seq: number): TraceSte
       continue;
     }
     const parent = spans.get(step.event.origin?.parent_span_id ?? "");
-    const under = parent && !leadsTo(step, parent, spans) ? parent : step.event.origin?.parent_span_id === undefined ? undefined : requestOf(step.event);
+    const under = parent && !leadsTo(step, parent, spans) ? parent : requests.get(step);
     (under ? under.under : roots).push(step);
   }
   return roots;
+}
+
+/** The request each root span answers: one its parent span sent, from another
+ * process, that the span's own attributes name. Calls to the same place go
+ * to their spans in the order the spans started. A span that names none has
+ * none: every request of an action has the action's span, so a guess would
+ * often be wrong. */
+function requestsOf(steps: readonly TraceStep[]): Map<TraceStep, TraceStep> {
+  const found = new Map<TraceStep, TraceStep>();
+  const answered = new Set<TraceStep>();
+  const started = (s: TraceStep): bigint => BigInt(String(s.event.body["start_unix_nano"] ?? "0"));
+  const spans = steps.filter((s) => s.event.stream === "span").sort((a, b) => (started(a) < started(b) ? -1 : started(a) > started(b) ? 1 : 0));
+  const sent = steps.filter((s) => s.event.stream === "network" && s.event.body["phase"] === "request");
+  for (const span of spans) {
+    const { path, method, host } = servedBy(span.event);
+    if (path === undefined) continue;
+    const named = sent.filter(
+      ({ event }) =>
+        event.origin?.span_id !== undefined &&
+        event.origin.span_id === span.event.origin?.parent_span_id &&
+        event.origin.process !== span.event.origin.process &&
+        urlParts(String(event.body["url"] ?? "")).path === path &&
+        (method === undefined || String(event.body["method"]).toUpperCase() === method),
+    );
+    // A service may know itself by another host than its callers do, so the
+    // host only chooses between calls that fit.
+    const sameHost = named.filter((s) => host !== undefined && urlParts(String(s.event.body["url"])).host === host);
+    const fit = sameHost.length > 0 ? sameHost : named;
+    const request = fit.find((s) => !answered.has(s)) ?? fit.at(-1);
+    if (!request) continue;
+    answered.add(request);
+    found.set(span, request);
+  }
+  return found;
 }
 
 /** Whether `from` is `to` or above it, so putting `from` under `to` would

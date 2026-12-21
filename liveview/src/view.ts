@@ -478,10 +478,12 @@ function tracePanel(events: TimelineEvent[], seq: number): VNode | null {
   if (lanesOf(events).length === 0) return null;
   const steps = traceAt(events, seq);
   const item = (step: TraceStep): VNode => {
-    const label = `${processOf(step.event)}: ${summary(step.event)}`;
+    // The seq tells apart two events that did the same thing.
+    const label = `${step.event.seq}: ${processOf(step.event)}: ${summary(step.event)}`;
+    const chosen = step.event.seq === seq;
     return h(
       "li",
-      { "aria-label": label, class: step.event.seq === seq ? "selected" : undefined },
+      { "aria-label": label, class: chosen ? "selected" : undefined, "aria-current": chosen ? "true" : undefined },
       label,
       step.under.length > 0 ? h("ul", {}, step.under.map(item)) : null,
     );
@@ -490,7 +492,7 @@ function tracePanel(events: TimelineEvent[], seq: number): VNode | null {
     "section",
     { "aria-labelledby": "trace-heading", class: "trace" },
     h("h3", { id: "trace-heading" }, `Trace of event ${seq}`),
-    steps ? h("ol", { "aria-label": "Trace" }, steps.map(item)) : note(`Event ${seq} belongs to no action.`),
+    steps ? h("ol", { "aria-label": "Trace" }, steps.map(item)) : note(`Event ${seq} has no trace.`),
   );
 }
 

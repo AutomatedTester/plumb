@@ -15,7 +15,7 @@ const STYLE = `
 body { margin: 0; }
 header { padding: 0.5rem 1rem; border-bottom: 1px solid #8884; }
 h1 { font-size: 1.25rem; margin: 0; }
-.layout { display: grid; grid-template-columns: 14rem 1fr; gap: 1rem; padding: 1rem; }
+.layout { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: 1rem; padding: 1rem; }
 .runs ul { list-style: none; padding: 0; margin: 0; }
 .runs li { margin-bottom: 0.25rem; }
 button { font: inherit; cursor: pointer; }
