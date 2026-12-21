@@ -307,3 +307,30 @@ async fn record_mode_writes_the_tests_tape() {
     c.ok(Method::SessionEnd, json!({"session": s})).await;
     assert_eq!(c.outcome(&run), RunOutcome::Pass);
 }
+
+#[tokio::test]
+async fn a_warm_browser_keeps_nothing_of_the_session_before() {
+    let Some(options) = browser() else { return };
+    let page = "<p id=\"o\"></p><script>\
+        o.textContent = 'Saw ' + (localStorage.getItem('k') ?? 'nothing') + ' and ' + (document.cookie || 'no cookie');\
+        localStorage.setItem('k', 'storage'); document.cookie = 'c=cookie';</script>";
+    let dir = repo(&page_fixture("page", "http://app.test/", page));
+    let timelines = dir.path().join("timelines");
+    let engine = Wired::new(Driver::new(dir.path()), &timelines)
+        .unwrap()
+        .with_browser(Some(options))
+        .keeping_browsers_warm();
+    let launches = engine.launches();
+    let c = Client {
+        daemon: Daemon::new(engine),
+        timelines,
+    };
+    for _ in 0..2 {
+        let (s, _) = c.open("@x/app::remembers", "http://app.test/").await;
+        let seen = c.says(&s, "Saw nothing and no cookie").await;
+        assert_eq!(seen["outcome"], "pass", "{seen}");
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    }
+    assert_eq!(launches.count(), 1);
+    c.daemon.shutdown().await;
+}
