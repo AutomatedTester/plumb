@@ -3,12 +3,19 @@
 //   unset or "sim"   the simulated daemon over testdata/timelines (default)
 //   "mock"           the Rust mock protocol server (needs PLUMB_BIN); its
 //                    canned answers check that every call is well formed
-//   "plumb"          a real daemon, `$PLUMB_BIN up`, started in a scratch
-//                    directory; it drives Chrome over BiDi with
+//   "plumb"          a real daemon, `$PLUMB_BIN up`, started in this
+//                    repository, so it runs each test in the [world] the
+//                    repository's plumb.toml declares and records into its
+//                    target/plumb/timelines; it drives Chrome over BiDi with
 //                    PLUMB_CHROMEDRIVER (or chromedriver on PATH), like
 //                    Plumb's own browser tests
 //   ws://host:port   a running daemon; the live view URL
 //                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
+//
+// With "plumb", the live view's data comes from the tapes in e2e/tapes: no
+// live view server runs, and the view is opened at an origin nothing
+// serves. PLUMB_E2E_RECORD=1 records them instead: the daemon runs with
+// --record-tapes and a local live view server answers.
 //
 // Each test gets its own session, named after the test, and opens the live
 // view at a deep link.
@@ -19,8 +26,6 @@ import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { PlumbClient, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
@@ -29,6 +34,9 @@ import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
 
 const target = process.env["PLUMB_E2E_DAEMON"] ?? "sim";
 const bin = process.env["PLUMB_BIN"];
+const recording = target === "plumb" && process.env["PLUMB_E2E_RECORD"] === "1";
+/** Where the view opens when tapes answer it: an origin nothing serves. */
+const TAPED_VIEW = "http://liveview.test/";
 
 const skip =
   (target === "mock" || target === "plumb") && !bin ? `set PLUMB_BIN to run the suite against ${target}` : false;
@@ -66,29 +74,20 @@ export function sessionOptions(): { test?: string } {
   return title === undefined ? {} : { test: `@plumb/e2e::${title}` };
 }
 
-/** The session the running test opened, and its daemon's kept directory. */
+/** The session the running test opened, and the repository its daemon
+ * records in, when the suite started that daemon. */
 let current: { session: Session; dir: string | undefined } | undefined;
 const openedNow = () => current;
 
-/** Scratch directories of real daemons, removed when the suite ends unless
- * PLUMB_E2E_KEEP names a directory to keep them in (their recorded runs are
- * under target/plumb/timelines). CI keeps them as evidence. */
-const scratch: string[] = [];
-const keep = process.env["PLUMB_E2E_KEEP"] ? resolve(process.env["PLUMB_E2E_KEEP"]) : undefined;
+/** The repository a real daemon runs in: its plumb.toml declares the
+ * world, and its timelines are where `plumb ci` and `plumb view` look. */
+const repo = resolve(import.meta.dirname, "../..");
 
 /** Starts `plumb <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
 async function startPlumb(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
-  // A real daemon records its sessions; keep them out of the repo's runs.
-  let cwd: string | undefined;
-  if (command === "up") {
-    mkdirSync(keep ?? tmpdir(), { recursive: true });
-    cwd = mkdtempSync(join(keep ?? tmpdir(), "plumb-e2e-"));
-    // Its own plumb.toml makes the scratch directory the daemon's repo, even
-    // inside this one, so its runs stay here.
-    writeFileSync(join(cwd, "plumb.toml"), "");
-    scratch.push(cwd);
-  }
-  const child = spawn(path, [command, "--listen", "127.0.0.1:0"], { cwd, stdio: ["ignore", "pipe", "inherit"] });
+  const cwd = command === "up" ? repo : undefined;
+  const args = [command, "--listen", "127.0.0.1:0", ...(command === "up" && recording ? ["--record-tapes"] : [])];
+  const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
@@ -137,6 +136,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
     caller = client;
     const given = process.env["PLUMB_LIVEVIEW_URL"];
     if (given) base = given;
+    else if (target === "plumb" && !recording) base = TAPED_VIEW;
     else {
       const assets = join(import.meta.dirname, "../../liveview/dist");
       server = await startServer({ timelines: TIMELINES, assets, host: "127.0.0.1", port: 0 });
@@ -151,14 +151,13 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       await server?.close();
     } finally {
       for (const child of children) child.kill();
-      if (!keep) for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
     }
   });
 
   return async (link = {}) => {
     const session = await Session.start(caller!, sessionOptions());
     sessions.push(session);
-    current = { session, dir: target === "plumb" && keep ? scratch.at(-1) : undefined };
+    current = { session, dir: target === "plumb" ? repo : undefined };
     const params = new URLSearchParams();
     if (link.run) params.set("run", link.run);
     if (link.event !== undefined) params.set("event", String(link.event));

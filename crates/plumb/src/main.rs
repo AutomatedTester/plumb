@@ -49,6 +49,11 @@ enum Command {
         /// Also serve the live view on this address, as `plumb view` does.
         #[arg(long, value_name = "ADDR")]
         view: Option<SocketAddr>,
+        /// Record each test's tape: requests no fixture or pass-through
+        /// host answers go to the real network and are written to the
+        /// test's tape when its session ends (spec/world.md, "Tapes").
+        #[arg(long)]
+        record_tapes: bool,
     },
     /// Serve the live view of this repo's runs, including runs still going.
     View {
@@ -253,8 +258,17 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
 #[tokio::main]
 async fn main() -> ExitCode {
     let code = match Cli::parse().command {
-        Command::Up { listen, view } => match engine() {
+        Command::Up {
+            listen,
+            view,
+            record_tapes,
+        } => match engine() {
             Ok(engine) => {
+                let engine = if record_tapes {
+                    engine.recording_tapes()
+                } else {
+                    engine
+                };
                 if let Some(addr) = view {
                     let root = here_root();
                     match start_view(addr, &root, None).await {
