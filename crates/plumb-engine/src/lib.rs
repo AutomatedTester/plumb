@@ -178,7 +178,9 @@ impl Wired {
 
     /// `items` with each failing item's reason followed by the first
     /// divergence of its test's run among `runs` (the runs its test run
-    /// made) from that run's accepted baseline, or why there is none.
+    /// made) from that run's accepted baseline, or why there is none. A
+    /// passing item gains a reason only when its run's timeline differs
+    /// from its baseline's on the same inputs: undeclared nondeterminism.
     pub async fn first_divergences(&self, items: Vec<RunItem>, runs: &[String]) -> Vec<RunItem> {
         let (store, root, runs) = (self.store.clone(), self.root.clone(), runs.to_vec());
         let fallback = items.clone();
@@ -626,6 +628,9 @@ fn first_divergences(
     items
         .into_iter()
         .map(|mut item| {
+            if item.outcome == ItemOutcome::Pass {
+                return changed_timeline(store, root, item, &infos, all);
+            }
             if item.outcome != ItemOutcome::Fail {
                 return item;
             }
@@ -682,6 +687,52 @@ fn first_divergences(
             item
         })
         .collect()
+}
+
+/// `item`, a passing test, with a reason when its run's timeline differs
+/// from its accepted baseline's on the same inputs: undeclared
+/// nondeterminism that the outcome alone would hide. Left as it was when
+/// there is no run, no baseline, other inputs or no difference.
+fn changed_timeline(
+    store: &Store,
+    root: &Path,
+    mut item: RunItem,
+    infos: &[Run],
+    all: Option<&[Run]>,
+) -> RunItem {
+    let of_test = || {
+        infos
+            .iter()
+            .filter(|r| r.test.as_deref() == Some(&item.name))
+    };
+    let Some(run) = of_test()
+        .rfind(|r| r.outcome == RunOutcome::Pass)
+        .or_else(|| of_test().next_back())
+    else {
+        return item;
+    };
+    let params = DivergeParams {
+        run: run.id.clone(),
+        baseline: None,
+        max_bytes: None,
+    };
+    let Ok(result) = diverge_among(store, root, &params, all) else {
+        return item;
+    };
+    let (true, Some(first)) = (result.same_inputs, result.first) else {
+        return item;
+    };
+    let note = format!(
+        "undeclared nondeterminism: same inputs, another timeline; \
+         first divergence from {} in run {}: {}",
+        result.baseline, run.id, first.line
+    );
+    let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    item.reason = Some(match item.reason.take() {
+        Some(reason) => format!("{reason}; {note}"),
+        None => note,
+    });
+    item
 }
 
 /// The current UTC time as RFC 3339, to the second.
