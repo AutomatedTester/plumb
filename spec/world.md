@@ -95,7 +95,10 @@ responses at the same points:
    response released last has been delivered (or that second has passed).
    Release resumes once the dispatch returns, so a response never lands
    between an input's events, and the page handles the input before any
-   response that was waiting. Navigation (`app.open`) and
+   response that was waiting. A dispatch still running after one second
+   (its page waits for a response while it handles the input, with a
+   synchronous request, say) gets release resumed while it goes on.
+   Navigation (`app.open`) and
    `clock.advance` do not hold: the requests they cause are what the page
    is waiting for.
 
