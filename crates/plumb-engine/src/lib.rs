@@ -633,17 +633,56 @@ impl Engine for Wired {
 
     async fn write_test(
         &self,
-        _session: &Session,
+        session: &Session,
         target: &PromoteTarget,
         code: &str,
     ) -> EngineResult<Written> {
-        let (root, target, code) = (self.root.clone(), target.clone(), code.to_owned());
-        tokio::task::spawn_blocking(move || promote::write(&root, &target, &code))
-            .await
-            .unwrap_or_else(|e| {
-                Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
-            })?;
-        Ok(Written::default())
+        // The entries the session's requests were answered from, which
+        // the promoted test replays under its own name. A run the store
+        // does not hold answered nothing from a tape.
+        let events = match self.store.run_info(&session.run) {
+            Ok(_) => {
+                let query = Query {
+                    streams: Some(vec![Stream::Network]),
+                    ..Query::default()
+                };
+                self.store.query(&session.run, &query)?.events
+            }
+            Err(_) => Vec::new(),
+        };
+        let (root, world, target, code) = (
+            self.root.clone(),
+            self.world.clone(),
+            target.clone(),
+            code.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let tape = promote::tape(&root, world.as_ref(), &events, &target.test)?;
+            // Refuse before writing anything, so a refusal leaves no half.
+            if let Some(tape) = &tape {
+                if tape.path.exists() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidParams,
+                        format!(
+                            "{} already exists: promote under another name or path",
+                            tape.name
+                        ),
+                    ));
+                }
+            }
+            promote::write(&root, &target, &code)?;
+            if let Some(tape) = &tape {
+                promote::write_tape(tape)?;
+            }
+            Ok(Written {
+                tape: tape.map(|t| t.name),
+                snapshot: None,
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
+        })
     }
 }
 

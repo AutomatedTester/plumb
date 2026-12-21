@@ -9,8 +9,13 @@ use plumb_build::npm::Npm;
 use plumb_daemon::engine::{EngineResult, PromoteTarget, Session};
 use plumb_protocol::{
     protocol::{Error, ErrorKind, Method, NextCall, SessionPromoteParams},
+    timeline::{AnsweredBy, Event},
     tool::ToolError,
+    world::{Tape, World},
 };
+use plumb_world::tape;
+
+use crate::world;
 use serde_json::{json, Value};
 
 /// Where the client lives in the Plumb repository itself; a promoted
@@ -269,4 +274,102 @@ fn manifest(dir: &Path) -> Option<Value> {
 
 fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// The tape a promoted test replays: the entries of the tapes that
+/// answered the session's requests (its run's `answered_by` network
+/// events), once each in the order first used, at the promoted test's
+/// tape path. `None` when no tape answered anything.
+pub(crate) struct PromotedTape {
+    pub path: PathBuf,
+    /// From the repository root, as events and results name it.
+    pub name: String,
+    pub tape: Tape,
+}
+
+pub(crate) fn tape(
+    root: &Path,
+    world: Option<&World>,
+    events: &[Event],
+    test: &str,
+) -> EngineResult<Option<PromotedTape>> {
+    let mut used: Vec<(String, u64)> = Vec::new();
+    for event in events {
+        let Ok(AnsweredBy::Tape { tape, entry }) =
+            serde_json::from_value::<AnsweredBy>(event.body["answered_by"].clone())
+        else {
+            continue;
+        };
+        if !used.contains(&(tape.clone(), entry)) {
+            used.push((tape, entry));
+        }
+    }
+    if used.is_empty() {
+        return Ok(None);
+    }
+    let mut sources: Vec<(String, Tape)> = Vec::new();
+    let mut entries = Vec::new();
+    for (name, index) in used {
+        if !sources.iter().any(|(n, _)| *n == name) {
+            let path = root.join(inside(&name)?);
+            let read = tape::read(&path).map_err(|e| ToolError::Internal(e.to_string()))?;
+            let Some(read) = read else {
+                return Err(ToolError::Internal(format!(
+                    "the tape {name} that answered the session is gone"
+                ))
+                .into());
+            };
+            sources.push((name.clone(), read));
+        }
+        let (_, source) = sources
+            .iter()
+            .find(|(n, _)| *n == name)
+            .expect("read above");
+        let Some(entry) = source.entries.get(index as usize) else {
+            return Err(ToolError::Internal(format!(
+                "the tape {name} has no entry {index}: it changed while the session ran"
+            ))
+            .into());
+        };
+        entries.push(entry.clone());
+    }
+    let package = test.split_once("::").map_or(test, |(p, _)| p);
+    let Some(dir) = Npm::new(root).package_dir(package)? else {
+        return Err(ToolError::Internal(format!(
+            "the promoted test {test:?} names the package {package:?}, which is not an npm \
+             workspace package here"
+        ))
+        .into());
+    };
+    let world = world::for_session(world, Some(test));
+    let tapes_dir = world
+        .as_ref()
+        .and_then(|w| w.tapes.as_ref())
+        .and_then(|t| t.dir.as_deref());
+    let path = tape::tape_path_by_name(&dir, tapes_dir, test)
+        .map_err(|e| ToolError::Internal(e.to_string()))?;
+    let name = slashed(path.strip_prefix(root).unwrap_or(&path));
+    Ok(Some(PromotedTape {
+        path,
+        name,
+        tape: Tape {
+            version: 1,
+            test: test.to_owned(),
+            recorded_at: sources[0].1.recorded_at.clone(),
+            entries,
+        },
+    }))
+}
+
+/// Writes a promoted test's tape, never over one already there.
+pub(crate) fn write_tape(promoted: &PromotedTape) -> EngineResult<()> {
+    if promoted.path.exists() {
+        return Err(exists(&promoted.name));
+    }
+    if let Some(dir) = promoted.path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| ToolError::Internal(format!("cannot make {}: {e}", dir.display())))?;
+    }
+    tape::write(&promoted.path, &promoted.tape)
+        .map_err(|e| ToolError::Internal(e.to_string()).into())
 }
