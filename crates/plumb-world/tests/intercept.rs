@@ -414,6 +414,7 @@ fn entry(url: &str, kind: &str, body: &str) -> TapeEntry {
             body: Some(body.into()),
             encoding: None,
         },
+        provenance: None,
     }
 }
 
@@ -430,7 +431,6 @@ async fn a_tape_answers_in_replay() {
             entry("http://app.test/", "text/html", "<p>taped</p>"),
             entry("http://app.test/api", "application/json", "[1]"),
         ],
-        provenance: None,
     };
     let gate = within(Interceptor::start(
         browser.clone(),
@@ -568,7 +568,6 @@ async fn a_tape_replays_the_app_on_any_origin() {
         test: "t".into(),
         recorded_at: "2026-12-20T15:00:00Z".into(),
         entries: report.recorded,
-        provenance: None,
     };
     // A host nothing serves: only the tape can answer.
     let elsewhere = "http://replayed.test:8123";
@@ -647,7 +646,6 @@ async fn record_mode_writes_a_tape_that_replays_without_the_server() {
         test: "t".into(),
         recorded_at: "2026-12-20T15:00:00Z".into(),
         entries: report.recorded,
-        provenance: None,
     };
     let served = hits.load(std::sync::atomic::Ordering::SeqCst);
     let gate = within(Interceptor::start(
@@ -945,7 +943,6 @@ async fn record_mode_tapes_redirects_and_compressed_bodies() {
         test: "t".into(),
         recorded_at: "2026-12-20T15:00:00Z".into(),
         entries: report.recorded,
-        provenance: None,
     };
     let served = hits.load(std::sync::atomic::Ordering::SeqCst);
     let gate = within(Interceptor::start(

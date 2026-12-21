@@ -151,20 +151,27 @@ call to the pricing service and then the query behind it. See
 `contract.check` (`ContractCheckParams`, `ContractCheckResult`) checks a
 service's contracts without running any client test, in either direction:
 
-- `receiver`: every request recorded to the service (the tapes whose
-  provenance names it) is replayed against the service as it is now, and
-  each response is compared with the recording;
-- `sender`: the service's calls, as it makes them now in its slice runs,
-  are fed to each service it calls, or to that service's tape when it is
-  not in the slice.
+- `receiver`: each recorded request the service answered (tape entries
+  whose provenance names it) is replayed against the service as it is
+  now, starting from the world of the test that recorded it (its snapshot,
+  databases included), with the service's own calls answered from that
+  test's tape. Redacted headers are filled from `redact.fill`, or left out.
+  Each response is compared with the recording.
+- `sender`: the tests whose tapes hold calls the service made are rerun in
+  their slices, and each call the service makes now is compared with the
+  recorded one.
 
-A response keeps its contract when its status is the same and its body has
-the same shape: the same keys, each holding the same JSON type, with an
-array's items compared by the shape of the first. Values may differ, and
-redacted values compare as equal. Each exchange that breaks its contract is
-a `ContractFinding` naming its tape and entry, the side that changed and
-the first place the shapes differ, with both bodies by blob hash. A failed
-check is a fail, reported before any client test runs.
+An exchange keeps its contract when the status is the same and the new
+body keeps the recorded body's shape: every key the recorded JSON had is
+still there with the same JSON type, and new keys are allowed. `null` on
+either side matches any type; an array's items are compared with the
+shape of the recorded array's first item, and an empty array on either
+side matches any array. Values may differ, and redacted values compare as
+equal. A body that is not JSON keeps its contract when its media type is
+the same. Each exchange that breaks its contract is a `ContractFinding`
+naming its tape and entry, the side that changed and the first place the
+shapes differ, with both bodies by blob hash where they are not empty. A
+failed check is a fail, reported before any client test runs.
 
 ## Changing it
 

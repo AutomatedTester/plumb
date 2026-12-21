@@ -63,9 +63,16 @@ export type Fault =
   | { kind: "reorder"; match: FaultMatch; window: number }
   | { kind: "partition"; between: [string, string] };
 
-/** Header values by name and JSON body fields (a name, or a dotted path) that are never written. */
+/**
+ * Values replaced with REDACTED at capture: header values and URL query
+ * parameters by name, and JSON and form body fields (a name anywhere, or a
+ * dotted path from the root). fill maps a redacted request header to the
+ * environment variable contract.check sends in its place. See spec/world.md.
+ */
 export interface Redact {
   headers?: string[];
+  query?: string[];
+  fill?: Record<string, string>;
   fields?: string[];
 }
 
@@ -112,6 +119,8 @@ export type BodyEncoding = "utf8" | "base64";
 export type TapeHeaders = Record<string, string | string[]>;
 
 export interface TapeEntry {
+  /** For an entry a service answered: where it came from. */
+  provenance?: TapeProvenance;
   request: { method: string; url: string; headers?: TapeHeaders; body?: string; encoding?: BodyEncoding };
   response: { status: number; headers?: TapeHeaders; body?: string; encoding?: BodyEncoding };
 }
@@ -121,12 +130,10 @@ export interface Tape {
   version: 1;
   test: string;
   recorded_at: string;
-  /** For a tape of a service's traffic: where it came from. */
-  provenance?: TapeProvenance;
   entries: TapeEntry[];
 }
 
-/** The service that answered a tape, its code's dependency hash when recorded, and whether a person accepted it. */
+/** The service that answered a tape entry, the dependency hash of its slice's code when recorded, and whether a person accepted it. */
 export type TapeProvenance = { service: string; code: string } & (
   | { status: "provisional"; accepted_by?: never }
   | { status: "accepted"; accepted_by: string }

@@ -261,6 +261,14 @@ export type ServiceProbeCommand =
   | { type: "clock.advance"; id: number; to_ms: number }
   | { type: "clock.now"; id: number };
 
+export type FaultKind = "latency" | "drop" | "reorder" | "partition";
+
+/** A declared fault, by its kind and its index in the test's faults list. */
+export interface FaultRef {
+  kind: FaultKind;
+  index: number;
+}
+
 /** What answered a request in a gated world. */
 export type AnsweredBy =
   | { kind: "fixture"; name: string }
@@ -285,8 +293,8 @@ export interface NetworkBody {
   /** Never on a refused request. */
   answered_by?: AnsweredBy;
   periodic?: boolean;
-  /** The declared fault the world applied: its kind and index in the test's faults. */
-  fault?: { kind: "latency" | "drop" | "reorder" | "partition"; index: number };
+  /** The declared faults the world applied, in list order. */
+  faults?: FaultRef[];
   request_body?: string;
   response_body?: string;
 }
@@ -474,6 +482,14 @@ export interface ContractFinding {
   actual?: string;
 }
 
+export interface ContractCheckParams {
+  service: string;
+  direction: "receiver" | "sender";
+  /** Narrows the tapes checked, by path from the repository root. */
+  tapes?: string[];
+  max_bytes?: number;
+}
+
 export interface ContractCheckResult {
   outcome: Outcome;
   run: string;
@@ -583,7 +599,7 @@ export interface Methods {
   "snapshot.restore": { params: { session: string; id: string }; result: SnapshotInfo };
   "timeline.diverge": { params: { run: string; baseline?: string; max_bytes?: number }; result: DivergeResult };
   "contract.check": {
-    params: { service: string; direction: "receiver" | "sender"; tapes?: string[]; max_bytes?: number };
+    params: ContractCheckParams;
     result: ContractCheckResult;
   };
 }

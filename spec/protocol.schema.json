@@ -746,7 +746,7 @@
       "additionalProperties": false
     },
     "SnapshotSaveParams": {
-      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id. databases lists the databases to capture with it, each as a template database; inputs then already folds in their inputs (spec/world.md).",
+      "description": "Saves the browser state of the session's user context (cookies, local and session storage, IndexedDB) as the snapshot for this key, replacing any earlier one with the same id. databases lists the databases to capture with it, each as a template database; inputs must then be the snapshot's inputs with theirs folded in (spec/world.md), or the call fails with invalid_params.",
       "type": "object",
       "required": ["session", "name", "setup", "inputs"],
       "properties": {
@@ -789,18 +789,18 @@
       "additionalProperties": false
     },
     "DatabaseSnapshot": {
-      "description": "A database saved in a snapshot: its name, its inputs, and the template database restore clones it from (CREATE DATABASE ... TEMPLATE).",
+      "description": "A database saved in a snapshot: its name, its inputs, and the template database restore clones it from (CREATE DATABASE ... TEMPLATE). template is plumb_, the first 16 hex digits of the snapshot's id, _ and the database's position among the snapshot's databases sorted by name, from 0, so each snapshot has its own templates whatever its databases are called.",
       "type": "object",
       "required": ["name", "inputs", "template"],
       "properties": {
         "name": { "$ref": "services.schema.json#/$defs/Name" },
         "inputs": { "$ref": "timeline.schema.json#/$defs/Hash" },
-        "template": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" }
+        "template": { "type": "string", "pattern": "^plumb_[0-9a-f]{16}_[0-9]+$" }
       },
       "additionalProperties": false
     },
     "ContractCheckParams": {
-      "description": "Checks a service's contracts with the services around it, without running any client test. direction receiver: replays every recorded request to the service (from tapes whose provenance names it) against the service as it is now, and compares each response with the recording. direction sender: runs the service's slice runs' calls as it makes them now, and feeds each to the receiver it calls, or to the receiver's tape when the receiver is not in the slice. tapes narrows the tapes checked, by path from the repository root. max_bytes bounds the reply as in tree.get.",
+      "description": "Checks a service's contracts with the services around it, without running any client test. direction receiver: replays each recorded request the service answered (tape entries whose provenance names it) against the service as it is now, and compares each response with the recording. direction sender: reruns, in their slices, the tests whose tapes hold calls the service made, and compares each call it makes now with the recorded one. tapes narrows the tapes checked, by path from the repository root. max_bytes bounds the reply as in tree.get. spec/services.md gives the details.",
       "type": "object",
       "required": ["service", "direction"],
       "properties": {
@@ -812,7 +812,7 @@
       "additionalProperties": false
     },
     "ContractCheckResult": {
-      "description": "outcome pass: every exchange kept its contract. fail: findings lists each that broke it. tool_error: Plumb could not run the check. checked counts the exchanges compared. A response keeps its contract when its status is the same and its body has the same shape: the same keys, each holding the same JSON type, with an array's items compared by the shape of the first. Values may differ. Redacted values compare as equal.",
+      "description": "outcome pass: every exchange kept its contract. fail: findings lists each that broke it. tool_error: Plumb could not run the check. checked counts the exchanges compared. spec/services.md says when an exchange keeps its contract.",
       "type": "object",
       "required": ["outcome", "run", "checked", "findings", "bytes"],
       "properties": {
@@ -825,7 +825,7 @@
       "additionalProperties": false
     },
     "ContractFinding": {
-      "description": "One exchange that broke its contract: the tape and entry it came from, which side changed (the receiver's response or the sender's request), a one-line report naming the first place the shapes differ, and the blobs holding the recorded and the new body.",
+      "description": "One exchange that broke its contract: the tape and entry it came from, which side changed (the receiver's response or the sender's request), a one-line report naming the first place the shapes differ, and the blobs holding the recorded and the new body, each absent when that body is empty.",
       "type": "object",
       "required": ["tape", "entry", "side", "line"],
       "properties": {

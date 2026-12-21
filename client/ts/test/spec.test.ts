@@ -329,7 +329,7 @@ test("contract.check and the world for services are schema-valid", () => {
       { kind: "latency", match: { url: "http://pricing/*", from: "cart" }, ms: 10 },
       { kind: "partition", between: ["browser", "cart"] },
     ],
-    redact: { headers: ["authorization"], fields: ["card.number"] },
+    redact: { headers: ["authorization"], query: ["token"], fields: ["card.number"], fill: { authorization: "TOKEN" } },
     snapshots: { cart: { setup: "s.ts", databases: ["checkout"] } },
   };
   assert.ok(validate("world", "World", world));

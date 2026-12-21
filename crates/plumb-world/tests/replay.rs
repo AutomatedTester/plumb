@@ -130,6 +130,7 @@ fn entry(method: &str, url: String, body: Option<&str>, response: &str) -> TapeE
             body: Some(response.into()),
             encoding: None,
         },
+        provenance: None,
     }
 }
 
@@ -157,7 +158,6 @@ async fn a_tape_whose_source_still_answers_the_same_shape_has_no_drift() {
                 r#"{"got":"before"}"#,
             ),
         ],
-        provenance: None,
     };
     let drifted = within(replay(browser.clone(), browser.context(), &tape))
         .await
@@ -189,7 +189,6 @@ async fn a_changed_shape_or_a_dead_source_is_drift() {
             entry("GET", format!("{origin}/gone"), None, r#"{"error":"x"}"#),
             entry("GET", format!("{dead}/runs"), None, "{}"),
         ],
-        provenance: None,
     };
     let drifted = within(replay(browser.clone(), browser.context(), &tape))
         .await
@@ -266,7 +265,6 @@ async fn taped_request_headers_and_url_forms_are_replayed() {
         test: "t".into(),
         recorded_at: "2026-12-20T15:00:00Z".into(),
         entries: vec![json_post, odd],
-        provenance: None,
     };
     let drifted = within(replay(browser.clone(), browser.context(), &tape))
         .await

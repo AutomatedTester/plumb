@@ -196,8 +196,8 @@ mod tests {
                     body: Some("{\"runs\":[]}".into()),
                     encoding: None,
                 },
+                provenance: None,
             }],
-            provenance: None,
         }
     }
 

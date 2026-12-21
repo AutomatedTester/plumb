@@ -1,1 +1,1 @@
-{"version":1,"test":"t","recorded_at":"2026-12-21T10:00:00Z","provenance":{"service":"pricing","code":"sha256:abababababababababababababababababababababababababababababababab","status":"accepted"},"entries":[]}
+{"version": 1, "test": "t", "recorded_at": "2026-12-21T10:00:00Z", "entries": [{"provenance": {"service": "pricing", "code": "sha256:abababababababababababababababababababababababababababababababab", "status": "accepted"}, "request": {"method": "GET", "url": "http://pricing/"}, "response": {"status": 200}}]}

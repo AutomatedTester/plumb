@@ -136,7 +136,6 @@ impl SessionGate {
                         test: file.test.clone(),
                         recorded_at: self.recorded_at.clone(),
                         entries: report.recorded,
-                        provenance: None,
                     };
                     if let Err(e) = tape::write(&file.path, &tape) {
                         tool_errors.push(e.to_string());

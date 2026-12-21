@@ -113,18 +113,24 @@ pub enum Fault {
         matches: FaultMatch,
         window: u64,
     },
-    /// The two sides cannot reach each other.
-    Partition { between: Vec<String> },
+    /// The two sides (`browser` or service names) cannot reach each other.
+    Partition { between: [String; 2] },
 }
 
-/// Header values by name and JSON body fields (a name anywhere, or a
-/// dotted path from the root) that Plumb replaces with [`REDACTED`] at
-/// capture.
+/// Values Plumb replaces with [`REDACTED`] at capture: header values by
+/// name, URL query parameters by name, and JSON and form body fields (a
+/// name anywhere, or a dotted path from the root). See `spec/world.md`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Redact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<Vec<String>>,
+    /// For a redacted request header, the environment variable whose
+    /// value `contract.check` sends in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
 }
@@ -241,15 +247,13 @@ pub struct Tape {
     pub version: u32,
     pub test: String,
     pub recorded_at: String,
-    /// For a tape of a service's traffic: where it came from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<TapeProvenance>,
     pub entries: Vec<TapeEntry>,
 }
 
-/// The service that answered a tape, its code's dependency hash when
-/// recorded, and whether a person has accepted it. `accepted_by` is present
-/// exactly when the status is accepted.
+/// The service that answered a tape entry, the dependency hash of the code
+/// of the slice it was recorded in, and whether a person has accepted it.
+/// The schema requires `accepted_by` exactly when the status is accepted;
+/// that is not checked here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TapeProvenance {
@@ -271,6 +275,9 @@ pub enum TapeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TapeEntry {
+    /// For an entry a service answered: where it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TapeProvenance>,
     pub request: TapeRequest,
     pub response: TapeResponse,
 }
@@ -389,7 +396,7 @@ pub fn database_inputs(migrations_hash: &str, seed_hash: Option<&str>) -> String
 /// A snapshot's inputs with the databases it captures folded in:
 /// `sha256:<hex>` of `plumb.snapshot-databases.v1`, `inputs=<inputs>`, then
 /// `<name>=<database inputs>` for each database by name, joined by
-/// newlines. See `spec/world.md`.
+/// newlines. Names must be distinct. See `spec/world.md`.
 pub fn fold_databases(inputs: &str, databases: &[(&str, &str)]) -> String {
     let mut databases = databases.to_vec();
     databases.sort();

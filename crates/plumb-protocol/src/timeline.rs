@@ -169,9 +169,9 @@ pub struct NetworkBody {
     /// True when the request matched a declared poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic: Option<bool>,
-    /// The declared fault the world applied to this call.
+    /// The declared faults the world applied to this call, in list order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fault: Option<FaultRef>,
+    pub faults: Option<Vec<FaultRef>>,
     /// The blob hash of the request body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,

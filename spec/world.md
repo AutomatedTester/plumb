@@ -135,40 +135,63 @@ is gated the same way.
 (`FaultMatch`: a method and URL glob, and `from` to narrow it to calls made
 by `browser` or one service):
 
-- `latency`: the call is answered `ms` later on the world's clock, so a
-  virtual clock reaches it with `clock.advance` and no test waits;
-- `drop`: the first `times` matching calls (all of them without `times`)
-  fail as a reset connection;
-- `reorder`: up to `window` matching calls in flight together are answered
-  in an order drawn from the seed, not the order they finished;
+- `latency`: the response is held and released `ms` later on the world's
+  clock. While it is held it counts as a timer due at that time, not as a
+  request in flight, so the app settles and a virtual clock reaches it with
+  `clock.advance`; no test waits on real time. A service without a probe
+  keeps its own timeouts on real time, so one may fire first, as declared
+  nondeterminism.
+- `drop`: the call fails as a reset connection before it reaches the
+  receiver, so a `POST` it drops never ran. `times` counts calls in one
+  test; without it every matching call is dropped.
+- `reorder`: matching responses are held until `window` of them are held
+  or the world is otherwise settled, then released in an order drawn from
+  the seed. A lone matching call is released when the world settles.
 - `partition`: the two sides in `between` (`browser` or service names)
   cannot reach each other, and every call between them fails as
-  unreachable.
+  unreachable before it reaches the receiver.
 
-A faulted call's network event names the fault (`FaultRef`: its kind and
-its index in the test's list). A fault is part of the world, so the same
-seed and faults replay the same timeline.
+Several faults can apply to one call, in list order: the first `partition`
+or `drop` that applies ends it; otherwise each `latency` adds its delay and
+a `reorder` then holds the response. A faulted call's network event lists
+every fault applied to it (`FaultRef`: its kind and its index in the test's
+list). A faulted call is never written to a tape. A fault is part of the
+world, so the same seed and faults replay the same timeline.
 
 ### Redaction
 
-`redact` (`Redact`) names what Plumb never writes: header values by name,
-without regard to case, and JSON body fields, either by name anywhere in a
-body or by a dotted path from its root (`card.number`). Plumb replaces each
-value with `plumb:redacted` (`RedactedValue`) when it captures it, before a
-tape, a timeline body or a log line is written. Replay and divergence
-compare a redacted value as that text, so a tape stays usable and a secret
-never reaches disk. `redact` holds for the whole repository.
+`redact` (`Redact`) names values Plumb replaces with `plumb:redacted`
+(`RedactedValue`) when it captures them, before a tape or a timeline body is
+written:
+
+- `headers`: header values by name, without regard to case, including
+  `cookie` and `set-cookie` as a whole;
+- `query`: URL query parameters by name, in every URL Plumb writes;
+- `fields`: fields of JSON and form-urlencoded bodies. A name with no dot
+  matches that field anywhere in the body; a dotted path (`card.number`)
+  matches from the root, crossing arrays item by item. A redacted value of
+  any type becomes that string, so an app that replays it sees a string.
+
+Other bodies (multipart, binary, plain text) and free-text log lines are
+written as they are: keep secrets out of them, or declare the request with
+a fixture. Replay and divergence compare a redacted value as its text, so a
+tape stays usable. `fill` maps a redacted request header to an environment
+variable whose value `contract.check` sends in its place when it replays a
+request to a real service; a redacted header with no `fill` is left out of
+the replayed request. `redact` holds for the whole repository.
 
 ### Tape provenance
 
-A tape of a service's traffic carries its provenance (`TapeProvenance`):
-the service that answered it, the dependency hash the build graph gave that
-service's code when it was recorded, and its `status`. When the code's hash
-moves, the tape is stale: Plumb re-records it from a slice run before any
-client-only test uses it, writes it as `provisional`, and the change shows
-in the same pull request. A person accepting it in review sets `accepted`
-and `accepted_by`. A client-only test that replays a provisional tape
-passes or fails as usual, and its run declares the tape as provisional.
+A tape entry answered by a service carries its provenance
+(`TapeProvenance`): the service that answered it, the dependency hash the
+build graph gave the code of the slice it was recorded in (every service
+in it, since an answer can depend on each), and its `status`. When that
+hash moves, the entry is stale: Plumb re-records the test's tape from a
+slice run before any client-only test uses it, writes its service entries
+as `provisional`, and the change shows in the same pull request. A person
+accepting it in review sets `accepted` and `accepted_by`. A client-only
+test that replays a provisional entry passes or fails as usual, and its
+run lists `tape <path> is provisional` in `nondeterminism`.
 
 ### Snapshots
 
@@ -230,9 +253,12 @@ has its cookies, each for the time it had left. `snapshot.restore` answers
 ### Database snapshots
 
 A snapshot can capture databases too: `databases` in its `SnapshotDecl`
-lists keys of `[databases]` ([`services.md`](services.md)). A database's
-inputs are the hashes the build graph gives its migrations directory and
-its seed module: `sha256:` and the hex SHA-256 of
+lists keys of `[databases]` ([`services.md`](services.md)). Its setup
+function then runs in a session whose slice's services are up, on
+databases fresh from their migrations and seed, so it can build server
+state through the app as a user would. A database's inputs are the hashes
+the build graph gives its migrations directory and its seed module:
+`sha256:` and the hex SHA-256 of
 
 ```
 plumb.database-inputs.v1
@@ -249,8 +275,8 @@ inputs=<the snapshot's inputs, as above>
 <name>=<that database's inputs>               (one line per database, by name)
 ```
 
-So with migrations `sha256:abab…ab` and seed `sha256:cdcd…cd`, a database's
-inputs are
+Names are distinct. So with migrations `sha256:abab…ab` and seed
+`sha256:cdcd…cd`, a database's inputs are
 `sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414`
 (`sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03`
 with no seed). Folding that database as `checkout` into the first inputs
@@ -259,15 +285,22 @@ example above gives
 adding a seedless `audit` database as well gives
 `sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60`.
 `world::database_inputs` and `world::fold_databases` in Rust, and
-`databaseInputs` and `foldDatabases` in `client/ts`, compute them.
+`databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
+snapshot with no `databases` is not folded.
 
-`snapshot.save` with `databases` (`DatabaseKey`) saves each database as a
-template database, and `SnapshotInfo.databases` names them
-(`DatabaseSnapshot`). `snapshot.restore` clones each into a fresh database
-(`CREATE DATABASE … TEMPLATE`) before the services start, inside the reset
-budget of under a second, and the restored record lists them. A snapshot
-without `databases` holds browser state only, and server state comes from
-tapes.
+`snapshot.save` with `databases` (`DatabaseKey`) checks that `inputs` is
+the folded hash (`invalid_params` otherwise), then copies each database
+into a template database named `plumb_`, the first 16 hex digits of the
+snapshot's id, `_` and the database's position among the snapshot's
+databases by name (`DatabaseSnapshot`), so two snapshots never share a
+template. `snapshot.restore` closes the services' connections, replaces
+each database with a clone of its template under its own name
+(`CREATE DATABASE … TEMPLATE`), so `DATABASE_URL` does not change and the
+services reconnect, and the restored record lists the templates. Cloning
+needs no open connection to the template, and stays inside the reset
+budget of under a second on Postgres 15 and later with
+`STRATEGY FILE_COPY` for small databases. A snapshot without `databases`
+holds browser state only, and server state comes from tapes.
 
 The `[world]` table's `snapshot`, after the test's overrides, names the
 snapshot a session's test starts from. `session.new` computes its key from

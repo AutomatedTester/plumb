@@ -202,6 +202,7 @@
           "description": "The databases (keys of [databases], spec/services.md) the snapshot captures with the browser state, each as a template database built from its migrations and seed. Without it, the snapshot holds browser state only.",
           "type": "array",
           "items": { "$ref": "services.schema.json#/$defs/Name" },
+          "minItems": 1,
           "uniqueItems": true
         }
       },
@@ -212,7 +213,7 @@
       "$ref": "services.schema.json#/$defs/Name"
     },
     "Faults": {
-      "description": "Faults the world injects, in order. A fault applies to every call it matches, client or service; each faulted call records the fault's index in this list (after overrides, which replace the list) on its network event.",
+      "description": "Faults the world injects. A fault applies to every call it matches, client or service, and several can apply to one call, in list order (spec/world.md). Each faulted call records every fault applied to it by its index in this list (after overrides, which replace the list) on its network event.",
       "type": "array",
       "items": { "$ref": "#/$defs/Fault" }
     },
@@ -228,7 +229,7 @@
       "additionalProperties": false
     },
     "Fault": {
-      "description": "One declared fault. latency: each matching call is answered ms later on the world's clock. drop: the first times matching calls (all of them without times) fail as a reset connection. reorder: up to window matching calls in flight at once are answered in an order drawn from the seed, not the order they finished. partition: the two sides (browser, or service names) cannot reach each other, and every call between them fails as unreachable.",
+      "description": "One declared fault. latency: each matching call is answered ms later on the world's clock. drop: the first times matching calls in a test (all of them without times) fail as a reset connection without reaching the receiver. reorder: matching responses are held until window of them are held or the world is otherwise settled, then released in an order drawn from the seed. partition: the two sides (browser, or service names) cannot reach each other, and every call between them fails as unreachable without reaching the receiver. spec/world.md gives the details.",
       "oneOf": [
         {
           "type": "object",
@@ -266,10 +267,16 @@
       ]
     },
     "Redact": {
-      "description": "What Plumb never writes: header values by name (compared without regard to case) and JSON body fields, by name anywhere in the body or by a dotted path from its root (card.number). Values are replaced by RedactedValue at capture, before a tape, a timeline body or a log is written, so a secret never reaches disk.",
+      "description": "Values Plumb replaces with RedactedValue at capture, before a tape or a timeline body is written: header values by name (compared without regard to case, cookies included), URL query parameters by name, and fields of JSON and form-urlencoded bodies. A field with no dot matches that name anywhere in the body; a dotted path (card.number) matches from the root, crossing arrays item by item. fill names, for a redacted request header, the environment variable whose value contract.check sends in its place when it replays the request to a real service. spec/world.md says what is not covered.",
       "type": "object",
       "properties": {
         "headers": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$" } },
+        "query": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "fill": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$" },
+          "additionalProperties": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+        },
         "fields": { "type": "array", "items": { "type": "string", "pattern": "^[^.\\s]+(\\.[^.\\s]+)*$" } }
       },
       "additionalProperties": false
@@ -286,13 +293,12 @@
         "version": { "const": 1 },
         "test": { "description": "The test's name, as RunItem.name gives it.", "type": "string" },
         "recorded_at": { "type": "string", "format": "date-time" },
-        "provenance": { "$ref": "#/$defs/TapeProvenance" },
         "entries": { "type": "array", "items": { "$ref": "#/$defs/TapeEntry" } }
       },
       "additionalProperties": false
     },
     "TapeProvenance": {
-      "description": "Where a tape of a service's traffic came from: the service that answered it, the dependency hash of that service's code when it was recorded, and whether a person has accepted it. A change to the code makes the tape stale: Plumb re-records it from a slice run, and the new tape is provisional until accepted in review. Tapes of other sources have no provenance.",
+      "description": "Where a tape entry answered by a service came from: the service that answered it, the dependency hash of the code of the slice it was recorded in (every service in it, since the answer can depend on each), and whether a person has accepted it. A change to that code makes the entry stale: Plumb re-records the test's tape from a slice run, and its new service entries are provisional until accepted in review. Entries from other sources have no provenance.",
       "type": "object",
       "required": ["service", "code", "status"],
       "properties": {
@@ -310,6 +316,7 @@
       "type": "object",
       "required": ["request", "response"],
       "properties": {
+        "provenance": { "$ref": "#/$defs/TapeProvenance" },
         "request": {
           "type": "object",
           "required": ["method", "url"],

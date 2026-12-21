@@ -9,6 +9,11 @@
     { "kind": "reorder", "match": { "url": "http://pricing/quote*" }, "window": 3 },
     { "kind": "partition", "between": ["cart", "pricing"] }
   ],
-  "redact": { "headers": ["Authorization", "cookie"], "fields": ["password", "card.number"] },
+  "redact": {
+    "headers": ["Authorization", "cookie"],
+    "query": ["token"],
+    "fields": ["password", "card.number"],
+    "fill": { "authorization": "CHECKOUT_TOKEN" }
+  },
   "overrides": [{ "tests": "npm:checkout::pricing is down*", "slice": "cart-only", "faults": [] }]
 }

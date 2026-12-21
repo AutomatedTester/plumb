@@ -114,7 +114,7 @@
         "duration_ms": { "description": "From the request step to this one.", "type": "number", "minimum": 0 },
         "answered_by": { "$ref": "#/$defs/AnsweredBy" },
         "periodic": { "description": "True when the request matched a declared poll.", "type": "boolean" },
-        "fault": { "$ref": "#/$defs/FaultRef" },
+        "faults": { "description": "The declared faults the world applied to this call, in list order.", "type": "array", "items": { "$ref": "#/$defs/FaultRef" }, "minItems": 1 },
         "request_body": { "$ref": "#/$defs/Hash" },
         "response_body": { "$ref": "#/$defs/Hash" }
       },
