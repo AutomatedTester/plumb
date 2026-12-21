@@ -1,9 +1,10 @@
 //! What `graph.gaps` asks of the repository's git: which commit a revision
-//! names, and how the working tree differs from it.
+//! names, how the working tree differs from it, and what lies behind it.
 
-use std::{path::Path, process::Command};
+use std::{cell::RefCell, collections::HashMap, path::Path, process::Command};
 
 use plumb_build::impact::Edits;
+use plumb_diverge::baseline::Ancestry;
 use plumb_protocol::tool::{ToolError, ToolResult};
 
 /// `git <args>` at `root`: its output, or `None` when it failed.
@@ -25,7 +26,79 @@ pub(crate) fn resolve(root: &Path, name: &str) -> ToolResult<Option<String>> {
     let out = git(root, &args)?;
     Ok(out
         .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
-        .filter(|id| !id.is_empty()))
+        // `^trunk` verifies too, as a commit to leave out.
+        .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// The history behind one commit, read in one go, so how far back many
+/// commits lie costs git nothing more.
+pub(crate) struct History {
+    /// Each commit's place in `parents`.
+    at: HashMap<String, usize>,
+    parents: Vec<Vec<usize>>,
+    distances: RefCell<HashMap<usize, u64>>,
+}
+
+impl History {
+    /// The history behind `commit`, a full commit id, itself included.
+    pub(crate) fn behind(root: &Path, commit: &str) -> ToolResult<History> {
+        let out = git(root, &["rev-list", "--parents", commit, "--"])?
+            .ok_or_else(|| ToolError::Internal(format!("git rev-list {commit} failed")))?;
+        let text = String::from_utf8_lossy(&out);
+        let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(' ').collect()).collect();
+        let at: HashMap<String, usize> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, ids)| (ids[0].to_owned(), i))
+            .collect();
+        let parents = lines
+            .iter()
+            .map(|ids| {
+                ids[1..]
+                    .iter()
+                    .filter_map(|p| at.get(*p).copied())
+                    .collect()
+            })
+            .collect();
+        Ok(History {
+            at,
+            parents,
+            distances: RefCell::default(),
+        })
+    }
+
+    /// How many commits `ancestor` lies behind, as `git rev-list --count
+    /// <ancestor>..<commit>` counts them; `None` when it is not behind it.
+    pub(crate) fn back_to(&self, ancestor: &str) -> Option<u64> {
+        let from = *self.at.get(ancestor)?;
+        if let Some(known) = self.distances.borrow().get(&from) {
+            return Some(*known);
+        }
+        let mut seen = vec![false; self.parents.len()];
+        seen[from] = true;
+        let (mut todo, mut shared) = (vec![from], 0);
+        while let Some(i) = todo.pop() {
+            shared += 1;
+            for &p in &self.parents[i] {
+                if !std::mem::replace(&mut seen[p], true) {
+                    todo.push(p);
+                }
+            }
+        }
+        let distance = self.parents.len() as u64 - shared;
+        self.distances.borrow_mut().insert(from, distance);
+        Some(distance)
+    }
+}
+
+/// Distances to the commit whose history this is; any other is not known.
+impl Ancestry for History {
+    fn distance(&self, ancestor: &str, commit: &str) -> ToolResult<Option<u64>> {
+        // git lists the commit asked about first.
+        Ok((self.at.get(commit) == Some(&0))
+            .then(|| self.back_to(ancestor))
+            .flatten())
+    }
 }
 
 /// The repository's branches and tags.

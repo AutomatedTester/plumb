@@ -9,7 +9,10 @@
 //!   base, are what the change added, and the ones no test acts on are the
 //!   findings. Nothing is run to answer, so a node whose tests have not
 //!   run on this code yet is itself a finding that says so, never a
-//!   silently shorter list.
+//!   silently shorter list. An element is told by its role and name, as
+//!   tests find it, so two of one name on different screens count as one. A
+//!   transition is recorded only when a test drives it, so an undriven one
+//!   shows as the element nothing acts on.
 //! - `blocked` is empty: `test.run` runs every test it selects, whatever
 //!   failed before it.
 //! - `unverified` is not worked out yet: asked for by name it is
@@ -17,14 +20,13 @@
 //!   is not the same as finding nothing.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
 use plumb_build::{driver::Driver, impact::Reached};
 use plumb_daemon::engine::EngineResult;
-use plumb_diverge::baseline::{self, Ancestry, Git};
+use plumb_diverge::baseline::{self, Git};
 use plumb_protocol::{
     protocol::{
         Error, ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, Method, NextCall,
@@ -36,7 +38,10 @@ use plumb_protocol::{
 use plumb_timeline::{Hash, Query, Store};
 use serde_json::{json, Value};
 
-use crate::{components::closest, git};
+use crate::{
+    components::closest,
+    git::{self, History},
+};
 
 /// `graph.gaps`. Blocks: call it off the async threads.
 pub(crate) fn gaps(
@@ -57,13 +62,12 @@ pub(crate) fn gaps(
             why: Some("ask for the lists it does".into()),
         }]));
     }
-    let ancestry = Git::new(root);
-    let history = Cached::new(&ancestry);
     let runs = store.runs()?;
     let base = match &params.base {
         Some(name) => git::resolve(root, name)?.ok_or_else(|| no_revision(root, name))?,
-        None => nearest_baseline(&ancestry, &history, &runs)?,
+        None => nearest_baseline(root, &runs)?,
     };
+    let history = History::behind(root, &base)?;
     let reached = driver.reached(&git::edits(root, &base)?)?;
     let mut unexercised = Vec::new();
     if asked(GapList::Unexercised) {
@@ -88,15 +92,14 @@ pub(crate) fn gaps(
 
 /// The commit nearest the one checked out, itself included, at which a
 /// test has a passing run.
-fn nearest_baseline(git: &Git, history: &Cached, runs: &[Run]) -> EngineResult<String> {
+fn nearest_baseline(root: &Path, runs: &[Run]) -> EngineResult<String> {
     let mut best: Option<(u64, &str)> = None;
-    if let Some(head) = git.head() {
-        for run in runs {
-            let (Some(_), Some(commit), RunOutcome::Pass) = (&run.test, &run.commit, run.outcome)
-            else {
-                continue;
-            };
-            if let Some(distance) = history.distance(commit, &head)? {
+    let head = Git::new(root).head();
+    if let Some(head) = &head {
+        let history = History::behind(root, head)?;
+        let passed = |r: &&Run| r.test.is_some() && r.outcome == RunOutcome::Pass;
+        for commit in runs.iter().filter(passed).filter_map(|r| r.commit.as_ref()) {
+            if let Some(distance) = history.back_to(commit) {
                 if best.map_or(true, |(d, _)| distance < d) {
                     best = Some((distance, commit));
                 }
@@ -104,16 +107,19 @@ fn nearest_baseline(git: &Git, history: &Cached, runs: &[Run]) -> EngineResult<S
         }
     }
     best.map(|(_, commit)| commit.to_owned()).ok_or_else(|| {
-        Error::new(
+        let e = Error::new(
             ErrorKind::NotFound,
             "no test has a passing run recorded at the commit checked out or an ancestor, \
              so there is no baseline to compare with: name a base",
-        )
-        .with_next(vec![NextCall {
-            method: Method::GraphGaps,
-            params: Some(json!({"base": "HEAD"})),
-            why: Some("compare the working tree with the commit checked out".into()),
-        }])
+        );
+        match head {
+            None => e,
+            Some(_) => e.with_next(vec![NextCall {
+                method: Method::GraphGaps,
+                params: Some(json!({"base": "HEAD"})),
+                why: Some("compare the working tree with the commit checked out".into()),
+            }]),
+        }
     })
 }
 
@@ -125,33 +131,6 @@ fn no_revision(root: &Path, name: &str) -> Error {
     );
     e.data.choices = Some(closest(name, git::names(root)));
     e
-}
-
-/// Commit distances, asked of git once each.
-struct Cached<'a> {
-    git: &'a Git,
-    seen: RefCell<HashMap<(String, String), Option<u64>>>,
-}
-
-impl<'a> Cached<'a> {
-    fn new(git: &'a Git) -> Cached<'a> {
-        Cached {
-            git,
-            seen: RefCell::default(),
-        }
-    }
-}
-
-impl Ancestry for Cached<'_> {
-    fn distance(&self, ancestor: &str, commit: &str) -> ToolResult<Option<u64>> {
-        let key = (ancestor.to_owned(), commit.to_owned());
-        if let Some(known) = self.seen.borrow().get(&key) {
-            return Ok(*known);
-        }
-        let distance = self.git.distance(ancestor, commit)?;
-        self.seen.borrow_mut().insert(key, distance);
-        Ok(distance)
-    }
 }
 
 /// A finding's id: the same whenever `about` is, for one base.
@@ -226,7 +205,7 @@ fn unexercised_in(
     node: &Reached,
     store: &Store,
     runs: &[Run],
-    history: &Cached,
+    history: &History,
     base: &str,
 ) -> EngineResult<Vec<(bool, GapFinding)>> {
     let mine = |test: &str| {
@@ -240,14 +219,19 @@ fn unexercised_in(
             })
         })
     };
-    let recorded: BTreeSet<&str> = runs
+    let mut recorded: BTreeSet<&str> = runs
         .iter()
         .filter_map(|r| r.test.as_deref())
         .filter(|t| mine(t))
         .collect();
-    if recorded.is_empty() {
-        // None of its tests has ever driven an app.
-        return Ok(vec![]);
+    // What a test this code no longer has showed was there before, too.
+    let before = recorded.clone();
+    if let (true, Some(tests)) = (node.ran, &node.tests) {
+        recorded.retain(|r| tests.iter().any(|t| t == r));
+        if recorded.is_empty() {
+            // They all ran, and none has ever driven an app.
+            return Ok(vec![]);
+        }
     }
 
     // Each test's last run on the code as it is. Only a run the build
@@ -275,20 +259,47 @@ fn unexercised_in(
         };
         Ok(vec![(false, finding)])
     };
-    if current.is_empty() {
+    if current.is_empty() && !node.ran {
         return unknown(
             format!(
-                "{}: its tests have not run on this code, so what is new on its screens is \
-                 not known yet",
+                "{}: its tests have not run on this code, so whether its screens show \
+                 anything new is not known yet",
                 node.node
             ),
             vec![run_node(node, "record its screens as they are now")],
         );
     }
+    if current.is_empty() {
+        return unknown(
+            format!(
+                "{}: its tests ran on this code but recorded no screens, as they have \
+                 before, so what is new on them is not known",
+                node.node
+            ),
+            // `affected` would skip them: they passed, or were skipped.
+            vec![NextCall {
+                method: Method::TestRun,
+                params: Some(json!({"selection": "all", "filter": node.members[0]})),
+                why: Some("run them again where a browser is set up".into()),
+            }],
+        );
+    }
+    // A test that has not run on this code, or stopped at a failure, may
+    // act on more than was seen.
+    let missing: Vec<&str> = recorded
+        .iter()
+        .copied()
+        .filter(|t| {
+            !current
+                .get(t)
+                .is_some_and(|r| r.outcome == RunOutcome::Pass)
+        })
+        .collect();
 
     let mut known: HashMap<Element, BTreeSet<String>> = HashMap::new();
-    let mut baselines = 0;
-    for test in &recorded {
+    // The commit each test's baseline ran at.
+    let mut baselines: HashMap<&str, &str> = HashMap::new();
+    for test in &before {
         // Asked as if the test ran at the base.
         let at_base = Run {
             test: Some((*test).to_owned()),
@@ -299,7 +310,7 @@ fn unexercised_in(
         let Some(run) = baseline::accepted(&at_base, runs, history)? else {
             continue;
         };
-        baselines += 1;
+        baselines.insert(test, run.commit.as_deref().unwrap_or(base));
         let (screens, _) = read(store, run)?;
         for screen in screens {
             visit(&screen.root, None, &mut |n, _| {
@@ -310,7 +321,7 @@ fn unexercised_in(
             });
         }
     }
-    if baselines == 0 {
+    if baselines.is_empty() {
         return unknown(
             format!(
                 "{}: its screens have no passing run recorded at {} or an ancestor, so what \
@@ -359,21 +370,49 @@ fn unexercised_in(
         shows.sort_by_key(|s| s.order);
     }
     found.sort_by_key(|(_, shows)| shows[0].order);
+    // The first test to show the element that can tell whether it is new.
+    let baseline_of = |shows: &[Shown]| {
+        shows
+            .iter()
+            .find_map(|s| baselines.get(s.run.test.as_deref()?).copied())
+    };
     Ok(found
         .into_iter()
         .map(|(element, shows)| {
-            let is_new = !known.contains_key(&element);
-            (true, unexercised(node, base, &element, is_new, &shows))
+            let new = match (known.contains_key(&element), baseline_of(&shows)) {
+                (true, _) => New::Action,
+                (false, Some(at)) if at == base => New::Element,
+                (false, Some(at)) => New::Since(at),
+                (false, None) => New::Unsure,
+            };
+            (
+                true,
+                unexercised(node, base, &element, new, &shows, &missing),
+            )
         })
         .collect())
+}
+
+/// How an element compares with the baselines.
+enum New<'a> {
+    /// It was there, without an action it takes now.
+    Action,
+    /// The base did not have it.
+    Element,
+    /// The last baseline, at this commit before the base, did not have it.
+    Since(&'a str),
+    /// Only tests with no baseline show it: it is new, or on a screen no
+    /// test opened before.
+    Unsure,
 }
 
 fn unexercised(
     node: &Reached,
     base: &str,
     (role, name): &Element,
-    is_new: bool,
+    new: New,
     shows: &[Shown],
+    missing: &[&str],
 ) -> GapFinding {
     let first = &shows[0];
     let what = match name.as_str() {
@@ -385,30 +424,46 @@ fn unexercised(
         None => String::new(),
     };
     let tests: Vec<String> = shows.iter().filter_map(|s| s.run.test.clone()).collect();
-    let news = match is_new {
-        true => format!("the new {what}{inside}"),
-        false => format!(
+    let news = match new {
+        New::Element => format!("the new {what}{inside}"),
+        New::Since(at) => format!("the {what}{inside}, new since {},", &at[..12]),
+        New::Unsure => format!(
+            "the {what}{inside}, new or on a screen no test opened at {},",
+            &base[..12]
+        ),
+        New::Action => format!(
             "the {what}{inside}, which now takes {},",
             first.actions.join(" and ")
         ),
     };
-    let mut next = vec![NextCall {
-        method: Method::SessionFork,
-        params: Some(json!({"run": first.run.id, "seq": first.seq})),
-        why: Some("start where it is on screen".into()),
-    }];
+    let unseen = match missing {
+        [] => String::new(),
+        [one] => format!(" so far; {one} has not passed on this code"),
+        [one, rest @ ..] => format!(
+            " so far; {one} and {} more have not passed on this code",
+            rest.len()
+        ),
+    };
+    // The new session first: a fork needs the daemon that ran the test,
+    // and a suite run by `test.run` starts its own.
+    let mut next = Vec::new();
     if let Some(test) = &first.run.test {
         next.push(NextCall {
             method: Method::SessionNew,
             params: Some(json!({ "test": test })),
-            why: Some("or start over in the world of a test that shows it".into()),
+            why: Some("start in the world of a test that shows it".into()),
         });
     }
+    next.push(NextCall {
+        method: Method::SessionFork,
+        params: Some(json!({"run": first.run.id, "seq": first.seq})),
+        why: Some("or where it is on screen, on the daemon that ran that test".into()),
+    });
     GapFinding {
         id: id(base, &["unexercised", &node.node, role, name]),
         target: what,
         line: format!(
-            "{news} is on screen in {} and no test acts on it",
+            "{news} is on screen in {} and no test acts on it{unseen}",
             count(tests.len(), "test")
         ),
         tests: Some(tests),
