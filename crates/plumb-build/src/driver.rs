@@ -16,6 +16,7 @@ use plumb_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::cargo::Cargo;
+use crate::components::Components;
 use crate::graph::Graph;
 use crate::npm::Npm;
 use crate::{files, world, BuildAdapter, Target};
@@ -71,7 +72,8 @@ impl Driver {
     }
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
-    /// for a `Cargo.toml`, npm for a `package.json` with workspaces.
+    /// for a `Cargo.toml`, npm for a `package.json` with workspaces, and
+    /// components for a `plumb.toml` with a `[components]` table.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
         let root = driver.root.clone();
@@ -84,6 +86,9 @@ impl Driver {
             .is_some_and(|v| v.get("workspaces").is_some());
         if has_workspaces {
             driver = driver.with_adapter(Npm::new(&root));
+        }
+        if Components::declared_in(&root) {
+            driver = driver.with_adapter(Components::new(&root));
         }
         driver
     }
