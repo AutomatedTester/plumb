@@ -100,6 +100,21 @@ A test that failed reruns on every change until it passes. A build that
 fails, or that Plumb could not run (a tool error), skips the tests until the
 next edit. Stop watch with Ctrl-C.
 
+### Every method from the command line
+
+`plumb <noun> <verb>` calls any protocol method: `plumb session new`,
+`plumb tree get --session s-1 --max-bytes 4096`, `plumb timeline diverge
+--run r-1`. Each top-level param is an option with `_` read as `-`; text
+params take the text, numbers and objects or arrays take JSON
+(`--capabilities '["fork"]'`). `--json` prints the result, or the
+protocol's error, as JSON on stdout, for agents and scripts; `--help`
+lists a method's options from the schema. An error report lists the
+values that would have worked (`choices`), the elements a locator matched
+(`candidate`) and each next call as a command to run, with why. The short
+commands (`plumb test`, `plumb build`, `plumb diverge`) keep their meaning
+when no verb follows, so `plumb build run` is `build.run`, not a build of a
+target named `run`.
+
 ### Plumb for agents: `plumb mcp`
 
 `plumb mcp` serves MCP on stdin and stdout, for an agent host to start as a

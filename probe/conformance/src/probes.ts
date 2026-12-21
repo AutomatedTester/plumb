@@ -27,4 +27,18 @@ export const node: ProbeUnderTest = {
   },
 };
 
-export const probes: ProbeUnderTest[] = [node];
+/**
+ * The Python probe: its directory, holding `sitecustomize.py`, first on
+ * `PYTHONPATH`.
+ */
+export const python: ProbeUnderTest = {
+  runtime: "python",
+  start: [process.env.PLUMB_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
+  load(env) {
+    const probe = fileURLToPath(new URL("../../python/src", import.meta.url));
+    const path = [probe, env.PYTHONPATH].filter(Boolean).join(":");
+    return { ...env, PYTHONPATH: path };
+  },
+};
+
+export const probes: ProbeUnderTest[] = [node, python];

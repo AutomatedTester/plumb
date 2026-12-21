@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plumb.dev/spec/components.schema.json",
+  "title": "Plumb components",
+  "description": "The [components] table of plumb.toml: the components a test can mount alone in a harness page with component.mount. See spec/components.md.",
+  "$defs": {
+    "ComponentsConfig": {
+      "description": "The table this schema covers, as it sits in plumb.toml.",
+      "type": "object",
+      "properties": {
+        "components": {
+          "description": "The [components] table: each component by name.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/Name" },
+          "additionalProperties": { "$ref": "#/$defs/Component" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Name": {
+      "description": "A component's name, as component.mount takes it and as it appears in the harness page's URL.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "Path": {
+      "description": "A file relative to plumb.toml.",
+      "type": "string",
+      "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\]+$"
+    },
+    "Component": {
+      "description": "One component. module is the file that exports it and export the export's name (default when absent). harness is a module whose mount(root, component, props) puts the component into the root element, and whose optional unmount(root) takes it out; it is how a framework's components are mounted, written once per project. css lists stylesheets the harness page loads before mounting. tests lists the test files that mount this component. The build graph has a node for the component, whose hash covers the module, the harness, the css, the tests and everything they import; its tests run, and rerun, as that node, so an unchanged component skips them.",
+      "type": "object",
+      "required": ["module", "harness"],
+      "properties": {
+        "module": { "$ref": "#/$defs/Path" },
+        "export": { "type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$" },
+        "harness": { "$ref": "#/$defs/Path" },
+        "css": { "type": "array", "items": { "$ref": "#/$defs/Path" } },
+        "tests": { "type": "array", "items": { "$ref": "#/$defs/Path" }, "uniqueItems": true }
+      },
+      "additionalProperties": false
+    }
+  }
+}
