@@ -532,8 +532,14 @@ impl Browsers {
                 why,
             ));
         }
-        // Without a world nothing is gated, so nothing is recorded.
-        let recording = self.tapes == plumb_world::gate::Mode::Record && world.is_some();
+        // Without a world nothing is gated, so nothing is recorded. A fork
+        // only replays its test's tape: it never writes it.
+        let tapes = if session.fork.is_some() {
+            plumb_world::gate::Mode::Replay
+        } else {
+            self.tapes
+        };
+        let recording = tapes == plumb_world::gate::Mode::Record && world.is_some();
         if recording && !granted(Capability::Record) {
             return Err(capability_denied(
                 &[Capability::Record],
@@ -639,7 +645,7 @@ impl Browsers {
                         world,
                         &self.root,
                         tape,
-                        self.tapes,
+                        tapes,
                         &started_at,
                     )
                     .await?;
