@@ -3,6 +3,7 @@ fresh interpreter, as in test_install, against a stand-in for
 ``asyncpg.connection`` that keeps asyncpg's own method names: the
 conformance suite runs the real driver against a real Postgres."""
 
+import json
 import os
 import subprocess
 import sys
@@ -13,12 +14,14 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 PRELUDE = """
 import asyncio, collections, json, sys, types
 sys.path.insert(0, %r)
-from plumb_probe import _db, _http
+from plumb_probe import _db, _http, _service
 
 class Probe:
     def __init__(self):
         self.records = []
         self.clock = 0.0
+        self.work = _service.Work([], lambda: None)
+        self.busy = []
     def record(self, body, t):
         self.records.append((body, t.trace_id if t else None))
     def now(self):
@@ -40,14 +43,20 @@ class Connection:
         result, _ = await self.__execute(query, args, limit, timeout, return_status=return_status)
         return result
     async def __execute(self, query, args, limit, timeout, *, return_status=False, ignore_custom_codec=False, record_class=None):
+        probe.busy.append(probe.work.items())
         probe.clock += 3
         if self.fail:
             raise self.fail
         if return_status:
             return (self.rows, self.status, True), None
         return self.rows, None
+    async def reset(self, *, timeout=None):
+        await self.execute("RESET ALL")
+    async def _introspect_types(self, typeoids, timeout):
+        return await self.__execute("SELECT typname FROM pg_type WHERE oid = any($1)", [typeoids], 0, timeout)
     async def execute(self, query, *args, timeout=None):
         if not args:
+            probe.busy.append(probe.work.items())
             probe.clock += 2
             return self.status.decode()
         _, status, _ = await self._execute(query, args, 0, timeout, return_status=True)
@@ -155,6 +164,58 @@ def test_a_query_that_fails_is_not_recorded_and_its_error_reaches_the_caller():
         """
     )
     assert json.loads(out) == ["no such table", []]
+
+
+def test_a_query_is_work_while_it_runs_in_the_trace_it_serves():
+    out = run(
+        """
+        async def main():
+            _http.trace.set(_http.parse_traceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"))
+            await Connection(status=b"SELECT 1")._execute("SELECT  1", [], 0, None)
+            await Connection(status=b"SELECT 1").execute("SELECT 2")
+            print(json.dumps([probe.busy, probe.work.items()]))
+        asyncio.run(main())
+        """
+    )
+    busy, after = json.loads(out)
+    trace = "e57fce2c132181f13b920beb08962d01"
+    assert busy == [
+        [{"kind": "message", "id": "query shop: SELECT 1", "trace_id": trace}],
+        [{"kind": "message", "id": "query shop: SELECT 2", "trace_id": trace}],
+    ]
+    assert after == []
+
+
+def test_a_query_that_fails_is_no_longer_work():
+    out = run(
+        """
+        async def main():
+            try:
+                await Connection(fail=ValueError("gone"))._execute("SELECT 1", [], 0, None)
+            except ValueError:
+                pass
+            print(json.dumps(probe.work.items()))
+        asyncio.run(main())
+        """
+    )
+    assert json.loads(out) == []
+
+
+def test_the_queries_asyncpg_runs_for_itself_are_neither_work_nor_recorded():
+    out = run(
+        """
+        async def main():
+            conn = Connection(status=b"RESET")
+            await conn.reset()
+            await conn._introspect_types([23], None)
+            await conn.execute("SELECT 1")
+            print(json.dumps([probe.busy, [b["statement"] for b, _ in probe.records]]))
+        asyncio.run(main())
+        """
+    )
+    busy, statements = json.loads(out)
+    assert busy == [[], [], [{"kind": "message", "id": "query shop: SELECT 1"}]]
+    assert statements == ["SELECT 1"]
 
 
 def test_asyncpg_is_instrumented_when_it_is_imported():

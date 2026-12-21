@@ -87,6 +87,13 @@ const server = http.createServer((req, res) => {
     case "/query":
       query(res).catch((e) => send(res, 500, String(e)));
       return;
+    case "/sleep":
+      pool ??= new pg.Pool({ connectionString: process.env.DATABASE_URL });
+      pool.query("SELECT pg_sleep($1)", [Number(q("s"))]).then(
+        () => send(res, 200, "slept"),
+        (e) => send(res, 500, String(e)),
+      );
+      return;
     case "/end":
       declared.get(q("id"))?.();
       declared.delete(q("id"));

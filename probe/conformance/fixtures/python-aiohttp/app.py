@@ -89,10 +89,15 @@ async def end_work(request):
     return web.Response(text="ended")
 
 
-async def query(request):
+async def database():
     global pool
     if pool is None:
         pool = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+    return pool
+
+
+async def query(request):
+    pool = await database()
     selected = await pool.fetch(
         """SELECT id, name
              FROM items
@@ -108,6 +113,11 @@ async def query(request):
     return web.json_response({"selected": len(selected), "updated": int(status.split()[-1])})
 
 
+async def sleep(request):
+    await (await database()).fetchval("SELECT pg_sleep($1)", float(request.query["s"]))
+    return web.Response(text="slept")
+
+
 async def main():
     app = web.Application()
     app.router.add_get("/hello", hello)
@@ -120,6 +130,7 @@ async def main():
     app.router.add_get("/declare", declare_work)
     app.router.add_get("/end", end_work)
     app.router.add_get("/query", query)
+    app.router.add_get("/sleep", sleep)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", int(os.environ.get("PORT", "0")))

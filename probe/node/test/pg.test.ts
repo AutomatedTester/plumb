@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parseTraceparent, type Trace } from "../src/http.ts";
 import { instrumentPg, type QueryBody } from "../src/pg.ts";
+import { Work } from "../src/work.ts";
 
 interface Result {
   rowCount: number | null;
@@ -35,14 +36,16 @@ function setup() {
   const records: Array<{ body: QueryBody; trace: Trace | undefined }> = [];
   let clock = 0;
   const trace = new AsyncLocalStorage<Trace | undefined>();
+  const work = new Work(new Set(), () => {});
   const probe = {
+    work,
     trace,
     now: () => clock,
     record: (body: QueryBody, t: Trace | undefined) => records.push({ body, trace: t }),
   };
   const Patched = class extends Client {};
   instrumentPg({ Client: Patched }, probe);
-  return { records, trace, Patched, tick: (ms: number) => (clock += ms) };
+  return { records, trace, work, Patched, tick: (ms: number) => (clock += ms) };
 }
 
 const TRACE = parseTraceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01")!;
@@ -92,7 +95,7 @@ test("a query that fails is not recorded, and its error reaches the caller", asy
   const { records, Patched } = setup();
   const client = new Patched();
   client.fail = new Error("no such table");
-  await assert.rejects(client.query("SELECT * FROM nothing"), /no such table/);
+  await assert.rejects(client.query("SELECT * FROM nothing") as Promise<unknown>, /no such table/);
   const err = await new Promise((resolve) => client.query("SELECT * FROM nothing", resolve));
   assert.equal((err as Error).message, "no such table");
   assert.deepEqual(records, []);
@@ -103,4 +106,26 @@ test("a submittable (a cursor, a stream) is passed on as it is", () => {
   const cursor = { submit() {} };
   assert.equal(new Patched().query(cursor), cursor);
   assert.deepEqual(records, []);
+});
+
+test("a query is work, in its trace, until it is answered", async () => {
+  const { work, trace, Patched } = setup();
+  const client = new Patched();
+  const answer = trace.run(TRACE, () => client.query("SELECT  1") as Promise<unknown>);
+  assert.deepEqual(work.items(), [{ kind: "message", id: "query shop: SELECT 1", trace_id: TRACE.trace_id }]);
+  await answer;
+  assert.deepEqual(work.items(), []);
+  const called = new Promise((resolve) => client.query("SELECT 2", [], resolve));
+  assert.deepEqual(work.items(), [{ kind: "message", id: "query shop: SELECT 2" }]);
+  await called;
+  assert.deepEqual(work.items(), []);
+});
+
+test("a query that fails is no longer work", async () => {
+  const { work, Patched } = setup();
+  const client = new Patched();
+  client.fail = new Error("gone");
+  await assert.rejects(client.query("SELECT 1") as Promise<unknown>);
+  await new Promise((resolve) => client.query("SELECT 1", resolve));
+  assert.deepEqual(work.items(), []);
 });
