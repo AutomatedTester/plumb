@@ -472,7 +472,10 @@ async fn tree_get_depth_cuts_deeper_nodes_and_hands_back_a_handle() {
     let dialog = &r["root"]["children"][0];
     assert_eq!(dialog["id"], "n1");
     assert_eq!(dialog["children"], json!([]));
-    assert_eq!(r["handles"], json!(["h:n1"]));
+    let h = r["handles"].as_array().unwrap();
+    assert_eq!(h.len(), 1);
+    let drilled = ok(rpc(&daemon, "tree.get", json!({"session": s, "handle": h[0]})).await);
+    assert_eq!(drilled["root"]["id"], "n1");
     assert_eq!(r["bytes"], r.to_string().len());
 }
 
@@ -482,7 +485,11 @@ async fn tree_get_depth_zero_is_the_root_alone() {
     let (s, _) = new_session(&daemon).await;
     let r = ok(rpc(&daemon, "tree.get", json!({"session": s, "depth": 0})).await);
     assert_eq!(r["root"]["children"], json!([]));
-    assert_eq!(r["handles"], json!(["h:n0"]));
+    let h = r["handles"].as_array().unwrap();
+    assert_eq!(h.len(), 1);
+    let drilled = ok(rpc(&daemon, "tree.get", json!({"session": s, "handle": h[0]})).await);
+    assert_eq!(drilled["root"]["id"], "n0");
+    assert_eq!(drilled["root"]["children"][0]["id"], "n1");
 }
 
 #[tokio::test]
