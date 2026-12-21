@@ -57,13 +57,21 @@ impl BuildAdapter for Fake {
     fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
         Ok(vec![])
     }
+    /// One test each, which fails while the target's file says `broken`.
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
         Ok(targets
             .iter()
-            .map(|t| RunItem {
-                name: format!("{}::pays", t.trim_start_matches("npm:")),
-                outcome: ItemOutcome::Pass,
-                reason: None,
+            .map(|t| {
+                let name = t.trim_start_matches("npm:");
+                let main = std::fs::read_to_string(self.0.join(name).join("main.ts")).unwrap();
+                RunItem {
+                    name: format!("{name}::pays"),
+                    outcome: match main.as_str() {
+                        "broken" => ItemOutcome::Fail,
+                        _ => ItemOutcome::Pass,
+                    },
+                    reason: None,
+                }
             })
             .collect())
     }
@@ -444,6 +452,43 @@ async fn the_nearest_baseline_is_found_across_a_merge() {
         let found = r.gaps(GraphGapsParams::default()).await;
         assert_eq!(&found.base, nearest, "after {} runs", n + 1);
     }
+}
+
+#[tokio::test]
+async fn one_failure_is_one_blocked_finding_however_many_tests_it_kept() {
+    let r = Repo::new();
+    let affected = || TestRunParams {
+        selection: Selection::Affected,
+        filter: None,
+        max_bytes: None,
+    };
+    let world = ["shop", "tool"]
+        .map(|n| format!("[build.targets.\"npm:{n}\"]\nworld = true\ndeps = [\"npm:lib\"]\n"));
+    r.write("plumb.toml", &world.concat());
+    r.engine.test("t1", affected()).await.unwrap();
+    r.write("lib/main.ts", "broken");
+    r.engine.test("t2", affected()).await.unwrap();
+    let found = r
+        .gaps(against("trunk", &[GapList::Run, GapList::Blocked]))
+        .await;
+    let run = lines(found.run.as_deref().unwrap());
+    let kept = |line: &&&str| line.ends_with("not run, as npm:lib failed");
+    assert_eq!(run.iter().filter(kept).count(), 2, "{run:?}");
+    let blocked = found.blocked.unwrap();
+    assert_eq!(
+        lines(&blocked),
+        ["lib::pays failed, so 2 tests of npm:shop and npm:tool did not run"]
+    );
+    assert_eq!(blocked[0].target, "npm:lib");
+    assert_eq!(
+        blocked[0].tests.as_deref().unwrap(),
+        ["shop::pays", "tool::pays"]
+    );
+
+    r.write("lib/main.ts", "fixed");
+    r.engine.test("t3", affected()).await.unwrap();
+    let found = r.gaps(against("trunk", &[GapList::Blocked])).await;
+    assert_eq!(found.blocked.as_deref(), Some(&[][..]));
 }
 
 #[tokio::test]
