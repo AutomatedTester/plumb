@@ -14,10 +14,10 @@ use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
-        HandleReadParams, HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node,
-        Outcome, RunItem, RunPoint, RunResult, SessionClient, SessionForkParams, SessionForkResult,
-        SessionNewParams, SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef,
-        SessionSnapshot, TimelineQueryParams, TreeGetParams, TreeOp,
+        HandleReadParams, HttpSendParams, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
+        RunPoint, RunResult, SessionClient, SessionForkParams, SessionForkResult, SessionNewParams,
+        SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef, SessionSnapshot,
+        TimelineQueryParams, TreeGetParams, TreeOp,
     },
     timeline::Event,
 };
@@ -795,8 +795,7 @@ impl Daemon {
     /// An `http.send` reply within `budget`. A response body that does not
     /// fit keeps its first part in `text`, JSON given as text, and a handle
     /// reads the rest (spec/protocol.schema.json, `HttpSendResult`).
-    fn http_reply(&self, result: HttpSendResult, budget: u64) -> EngineResult<Value> {
-        let mut reply = to_value(result)?;
+    fn http_reply(&self, mut reply: Value, budget: u64) -> EngineResult<Value> {
         reply["bytes"] = json!(0);
         bound::sized(&mut reply);
         if fits(&reply, budget) {
@@ -896,12 +895,23 @@ impl Daemon {
             params: params.clone(),
             end: None,
         };
+        // How much of a reply this caller reads is no part of the step.
+        let budget = match step.params.as_object_mut() {
+            Some(p) if method == Method::HttpSend => p.remove("max_bytes"),
+            _ => None,
+        };
         let result = self.dispatch_on(&entry, method, params).await?;
         if promote::kept(method, &result) {
             if step.replayed() {
                 step.end = self.last_seq(&entry).await;
             }
             entry.steps.lock().expect("steps lock").push(step);
+        }
+        if method == Method::HttpSend {
+            // Only now: a request that was sent is a step of the session,
+            // even when its reply does not fit.
+            let budget = budget.as_ref().and_then(Value::as_u64);
+            return self.http_reply(result, budget.unwrap_or(DEFAULT_MAX_BYTES));
         }
         Ok(result)
     }
@@ -1001,9 +1011,7 @@ impl Daemon {
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
             Method::HttpSend => {
                 let params: HttpSendParams = decode(params)?;
-                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-                let result = engine.http_send(session, params).await?;
-                self.http_reply(result, budget)
+                to_value(engine.http_send(session, params).await?)
             }
             Method::ComponentMount => {
                 to_value(engine.component_mount(session, decode(params)?).await?)

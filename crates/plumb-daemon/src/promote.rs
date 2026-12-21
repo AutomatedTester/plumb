@@ -230,8 +230,6 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
         Method::HttpSend => {
             let mut request = rest(p);
             request.remove("service");
-            // How much of the reply this session read, not what it sent.
-            request.remove("max_bytes");
             vec![format!(
                 "await session.send({}, {});",
                 lit(text("service")),
