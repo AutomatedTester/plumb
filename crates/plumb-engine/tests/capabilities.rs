@@ -1,0 +1,354 @@
+//! What a session may do beyond driving its app, as the wired engine
+//! enforces it (spec/agents.md, "Capabilities"), and where it writes a
+//! promoted test.
+//!
+//! The pass-through test needs chromedriver and a Chrome of the same
+//! major version (`PLUMB_CHROMEDRIVER`, `PLUMB_CHROME`,
+//! `PLUMB_CHROME_ARGS`). Without them it says so and passes, unless
+//! `PLUMB_REQUIRE_BROWSER` is set, as in CI. The others start no browser.
+
+use std::{path::Path, time::Duration};
+
+use plumb_browser::chromium::LaunchOptions;
+use plumb_build::driver::Driver;
+use plumb_daemon::{
+    engine::{Engine, Session},
+    Daemon, Dispatch,
+};
+use plumb_engine::Wired;
+use plumb_protocol::protocol::{
+    Capability, Error, ErrorKind, Method, SessionPromoteParams, TestLanguage,
+};
+use serde_json::{json, Value};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+/// A workspace with one npm package, `@x/app` in `app/`, and `toml` as
+/// its plumb.toml.
+fn repo(toml: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["app"]}"#,
+    );
+    write("app/package.json", r#"{"name":"@x/app"}"#);
+    write("plumb.toml", toml);
+    dir
+}
+
+const VIRTUAL: &str = "[world]\n";
+const REAL: &str = "[world]\nclock = { mode = \"real\" }\n";
+
+fn engine(dir: &Path, browser: Option<LaunchOptions>) -> Wired {
+    Wired::new(Driver::new(dir), dir.join("timelines"))
+        .unwrap()
+        .with_browser(browser)
+}
+
+async fn new_session(daemon: &Daemon, params: Value) -> Result<Value, Error> {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        daemon.call(Method::SessionNew, params),
+    )
+    .await
+    .expect("timed out")
+}
+
+#[track_caller]
+fn denied(e: &Error, needed: &str) {
+    assert_eq!(e.data.kind, ErrorKind::CapabilityDenied, "{e:?}");
+    let choices: Vec<&str> = e
+        .data
+        .choices
+        .iter()
+        .flatten()
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(choices, [needed], "{e:?}");
+}
+
+#[tokio::test]
+async fn a_world_on_a_real_clock_needs_real_clock() {
+    let dir = repo(REAL);
+    let daemon = Daemon::new(engine(dir.path(), None));
+    let e = new_session(&daemon, json!({"capabilities": ["promote"]}))
+        .await
+        .unwrap_err();
+    denied(&e, "real_clock");
+    assert!(e.message.contains("real clock"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn no_world_at_all_runs_on_a_real_clock() {
+    let dir = repo("");
+    let daemon = Daemon::new(engine(dir.path(), None));
+    let e = new_session(&daemon, json!({"capabilities": []}))
+        .await
+        .unwrap_err();
+    denied(&e, "real_clock");
+}
+
+#[tokio::test]
+async fn a_virtual_clock_needs_no_capability() {
+    // Past the capability check, the session needs a browser this engine
+    // was not given: Plumb's failure, not a denial.
+    let dir = repo(VIRTUAL);
+    let daemon = Daemon::new(engine(dir.path(), None));
+    let e = new_session(&daemon, json!({"capabilities": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+}
+
+#[tokio::test]
+async fn recording_tapes_needs_record() {
+    let dir = repo(VIRTUAL);
+    let daemon = Daemon::new(engine(dir.path(), None).recording_tapes());
+    let e = new_session(&daemon, json!({"capabilities": ["fork"]}))
+        .await
+        .unwrap_err();
+    denied(&e, "record");
+}
+
+// ---------------------------------------------------------------- promotion
+
+fn session(test: Option<&str>) -> Session {
+    Session {
+        id: "s-1".into(),
+        run: "r-1".into(),
+        test: test.map(str::to_string),
+        capabilities: Capability::ALL.to_vec(),
+        fork: None,
+    }
+}
+
+fn promote(name: &str, path: Option<&str>) -> SessionPromoteParams {
+    SessionPromoteParams {
+        session: "s-1".into(),
+        name: name.into(),
+        language: TestLanguage::Typescript,
+        path: path.map(str::to_string),
+    }
+}
+
+#[tokio::test]
+async fn a_promoted_test_goes_where_it_was_asked_and_is_named_by_its_package() {
+    let dir = repo(VIRTUAL);
+    let engine = engine(dir.path(), None);
+    let target = engine
+        .promote_to(
+            &session(None),
+            &promote("pays", Some("app/suite/pays.test.ts")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(target.path, "app/suite/pays.test.ts");
+    assert_eq!(target.test, "@x/app::pays");
+    assert_eq!(target.client, "@plumb/client");
+    engine.write_test(&target, "// code\n").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("app/suite/pays.test.ts")).unwrap(),
+        "// code\n"
+    );
+}
+
+#[tokio::test]
+async fn without_a_path_a_promoted_test_goes_beside_its_package_s_other_tests() {
+    let dir = repo(VIRTUAL);
+    let engine = engine(dir.path(), None);
+    let target = engine
+        .promote_to(
+            &session(Some("@x/app::shows data")),
+            &promote("pays by card", None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(target.path, "app/promoted/pays-by-card.test.ts");
+    assert_eq!(target.test, "@x/app::pays by card");
+}
+
+#[tokio::test]
+async fn a_promoted_test_in_the_plumb_repository_imports_the_client_by_path() {
+    let dir = repo(VIRTUAL);
+    std::fs::create_dir_all(dir.path().join("client/ts/src")).unwrap();
+    std::fs::write(dir.path().join("client/ts/src/index.ts"), "").unwrap();
+    let engine = engine(dir.path(), None);
+    let target = engine
+        .promote_to(
+            &session(None),
+            &promote("pays", Some("app/suite/pays.test.ts")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(target.client, "../../client/ts/src/index.ts");
+}
+
+#[tokio::test]
+async fn a_promoted_test_needs_a_path_when_its_package_is_unknown() {
+    let dir = repo(VIRTUAL);
+    let engine = engine(dir.path(), None);
+    let e = engine
+        .promote_to(&session(None), &promote("pays", None))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams);
+    assert_eq!(e.data.next[0].method, Method::SessionPromote);
+    assert!(e.data.next[0].params.as_ref().unwrap()["path"].is_string());
+}
+
+#[tokio::test]
+async fn a_promoted_test_stays_inside_the_repository() {
+    let dir = repo(VIRTUAL);
+    let engine = engine(dir.path(), None);
+    for path in [
+        "../out.test.ts",
+        "/tmp/out.test.ts",
+        "app/../../out.test.ts",
+    ] {
+        let e = engine
+            .promote_to(&session(None), &promote("pays", Some(path)))
+            .await
+            .unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{path}");
+    }
+}
+
+// ---------------------------------------------------------------- pass-through, in a browser
+
+fn browser() -> Option<LaunchOptions> {
+    let options = LaunchOptions::from_env();
+    if options.is_none() {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
+    }
+    options
+}
+
+/// Serves `{"value": 7}` at `/api/data` to any origin.
+async fn serve() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tokio::io::AsyncReadExt::read(&mut socket, &mut buf[read..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read += n,
+                    }
+                }
+                let body = r#"{"value":7}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     access-control-allow-origin: *\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+async fn ok(daemon: &Daemon, method: Method, params: Value) -> Value {
+    tokio::time::timeout(Duration::from_secs(60), daemon.call(method, params.clone()))
+        .await
+        .expect("timed out")
+        .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
+}
+
+#[tokio::test]
+async fn a_pass_through_request_from_a_session_without_pass_through_is_refused_by_name() {
+    let Some(options) = browser() else { return };
+    let origin = serve().await;
+    // The page is a fixture on the pass-through host's own origin (Chrome
+    // keeps a public page from reaching a loopback address); only its
+    // fetch goes to the host.
+    let page = r#"<p id="out">waiting</p><script>
+fetch("/api/data").then(r => r.json()).then(
+  j => { document.getElementById('out').textContent = 'Got ' + j.value; },
+  () => { document.getElementById('out').textContent = 'Failed'; });
+</script>"#;
+    let dir = repo(&format!(
+        "{REAL}pass_through = [\"127.0.0.1:*\"]\n\
+         [world.fixtures.page]\nmatch = {{ url = \"{origin}/\" }}\n\
+         response = {{ headers = {{ content-type = \"text/html\" }}, body = {page:?} }}\n"
+    ));
+    let daemon = Daemon::new(engine(dir.path(), Some(options)));
+
+    for (granted, text, outcome) in [
+        (
+            json!(["real_clock", "pass_through", "promote"]),
+            "Got 7",
+            "pass",
+        ),
+        (json!(["real_clock"]), "Failed", "fail"),
+    ] {
+        let new = ok(
+            &daemon,
+            Method::SessionNew,
+            json!({"test": "@x/app::reads", "capabilities": granted}),
+        )
+        .await;
+        let s = new["session"].as_str().unwrap();
+        ok(
+            &daemon,
+            Method::AppOpen,
+            json!({"session": s, "url": format!("{origin}/")}),
+        )
+        .await;
+        let seen = ok(
+            &daemon,
+            Method::AssertState,
+            json!({"session": s, "locator": {"role": "text", "name": text}, "expect": {"visible": true}}),
+        )
+        .await;
+        assert_eq!(seen["outcome"], outcome, "{granted}: {seen}");
+        if outcome == "pass" {
+            // Its test would need the real network, which no tape replays.
+            let e = daemon
+                .call(
+                    Method::SessionPromote,
+                    json!({"session": s, "name": "reads", "language": "typescript",
+                           "path": "app/reads.test.ts"}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+            assert!(e.message.contains("pass-through"), "{}", e.message);
+            assert!(!dir.path().join("app/reads.test.ts").exists());
+        }
+        if outcome == "fail" {
+            let detail = seen["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(&format!("GET {origin}/api/data")),
+                "{detail}"
+            );
+            let logs = ok(
+                &daemon,
+                Method::TimelineQuery,
+                json!({"run": new["run"], "streams": ["log"]}),
+            )
+            .await;
+            assert!(
+                logs.to_string().contains("pass_through"),
+                "the run says why its pass-through hosts were closed: {logs}"
+            );
+        }
+        ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
+    }
+}
