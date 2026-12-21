@@ -486,6 +486,8 @@ pub fn compare(run: Side<'_>, baseline: Side<'_>) -> DivergeResult {
             baseline_before,
             baseline_after,
         },
+        process: None,
+        causes: None,
     });
     result
 }

@@ -87,6 +87,7 @@ impl Engine for Shared {
                 stream: Stream::Log,
                 run: "r1".into(),
                 cause: None,
+                origin: None,
                 body: json!({"text": format!("event number {seq}")}),
             })
             .collect())

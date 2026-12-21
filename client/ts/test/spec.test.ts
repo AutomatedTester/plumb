@@ -288,4 +288,22 @@ test("the services types describe schema-valid tables, probe messages and events
   const body: ServiceBody = { kind: "request", phase: "answered", method: "GET", path: "/cart", status: 200 };
   const event: Event = { seq: 0, t: 0, stream: "service", run: "r1", cause: "a1", origin: { process: "service:cart", trace_id }, body };
   assert.ok(validate("timeline", "Event", event));
+  const diverged: DivergeResult = {
+    run: "r9",
+    baseline: "r7",
+    outcome: "diverged",
+    aligned: 3,
+    same_inputs: false,
+    bytes: 400,
+    first: {
+      kind: "changed",
+      line: "the total differed",
+      process: "browser",
+      event,
+      counterpart: { ...event, run: "r7" },
+      causes: [{ process: "service:pricing", line: "a query returned 2 rows where it returned 1", seq: 2, baseline_seq: 2 }],
+      frames: {},
+    },
+  };
+  assert.ok(validate("protocol", "DivergeResult", diverged));
 });

@@ -12,6 +12,8 @@ pub enum Stream {
     Log,
     Clock,
     Frame,
+    /// What a service did, as its probe records it: [`ServiceBody`].
+    Service,
 }
 
 /// One thing that happened during a run. Large bodies are stored once in
@@ -26,7 +28,72 @@ pub struct Event {
     pub run: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// The process the event happened in and the trace it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     pub body: Value,
+}
+
+/// Where an event happened and which trace it belongs to. The ids are W3C
+/// Trace Context ids in lowercase hex. Divergence compares `process` and
+/// leaves the ids out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    /// `browser`, `plumb` or `service:<name>`.
+    pub process: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+}
+
+impl Origin {
+    /// An origin with a process and no trace.
+    pub fn process(process: impl Into<String>) -> Self {
+        Origin {
+            process: process.into(),
+            trace_id: None,
+            span_id: None,
+            parent_span_id: None,
+        }
+    }
+}
+
+/// The trace ids of one user action, derived from the world's seed and the
+/// action's cause so that replays carry the same ids. See
+/// `spec/services.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceContext {
+    /// 32 lowercase hex digits.
+    pub trace_id: String,
+    /// The action's own span: 16 lowercase hex digits.
+    pub span_id: String,
+}
+
+impl TraceContext {
+    /// The `traceparent` header the world adds to the action's requests.
+    pub fn traceparent(&self) -> String {
+        format!("00-{}-{}-01", self.trace_id, self.span_id)
+    }
+}
+
+/// The trace ids of the action `cause` in a world seeded with `seed`: the
+/// first 32 and 16 hex digits of the SHA-256 of
+/// `plumb.trace.v1\n<seed>\n<cause>` and `plumb.span.v1\n<seed>\n<cause>`.
+pub fn trace_context(seed: u32, cause: &str) -> TraceContext {
+    use sha2::{Digest, Sha256};
+    let hex = |tag: &str, len: usize| -> String {
+        let digest = Sha256::digest(format!("{tag}\n{seed}\n{cause}").as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        hex[..len].to_string()
+    };
+    TraceContext {
+        trace_id: hex("plumb.trace.v1", 32),
+        span_id: hex("plumb.span.v1", 16),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +234,65 @@ pub enum ClockBody {
         api: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+}
+
+/// Which step of a request a service handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPhase {
+    Received,
+    Answered,
+}
+
+/// Which step of a job a [`ServiceBody::Job`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPhase {
+    Queued,
+    Started,
+    Finished,
+    Failed,
+}
+
+/// The body of an event on the service stream: one thing a service did, as
+/// its probe records it. A call from one service to another is on the
+/// network stream instead, where the world sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServiceBody {
+    /// A request the service received or answered. `status` is present
+    /// exactly when it was answered.
+    Request {
+        phase: RequestPhase,
+        method: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<f64>,
+    },
+    /// A database query. `statement` has each literal replaced by `$1`,
+    /// `$2` and so on; `rows` counts the rows returned or changed.
+    Query {
+        database: String,
+        statement: String,
+        rows: u64,
+        /// The blob holding the rows returned, when the probe keeps them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<f64>,
+    },
+    /// A step of a job on a queue. `error` is present exactly when it
+    /// failed.
+    Job {
+        phase: JobPhase,
+        queue: String,
+        job: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

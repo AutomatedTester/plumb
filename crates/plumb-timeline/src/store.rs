@@ -421,6 +421,7 @@ impl TimelineWriter for RunWriter {
             stream,
             run: self.run.clone(),
             cause: cause.map(str::to_string),
+            origin: None,
             body,
         };
         let mut line = serde_json::to_vec(&event).map_err(internal("encode event"))?;
