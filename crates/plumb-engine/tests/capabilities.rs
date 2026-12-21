@@ -525,6 +525,37 @@ async fn what_forking_a_run_needs_is_kept_beside_it_in_the_store() {
     let other = engine(dir.path(), None);
     assert_eq!(other.kept_run("r-1").await.unwrap(), Some(kept));
     assert_eq!(other.kept_run("r-2").await.unwrap(), None);
-    // A run id is never a path.
-    assert!(other.kept_run("../r-1").await.is_err());
+    // A run id is never a path, and no run has one.
+    assert_eq!(other.kept_run("../r-1").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_run_still_running_elsewhere_cannot_be_forked_yet() {
+    let dir = repo(VIRTUAL);
+    let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
+    let _running = store
+        .create_run("r-live", plumb_timeline::RunOptions::default())
+        .unwrap();
+    let e = engine(dir.path(), None)
+        .kept_run("r-live")
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+}
+
+#[tokio::test]
+async fn pruning_forgets_what_runs_no_longer_in_the_store_kept() {
+    use plumb_daemon::engine::KeptRun;
+    let dir = repo(VIRTUAL);
+    let kept = KeptRun {
+        test: None,
+        start: None,
+        capabilities: vec![Capability::Fork],
+        steps: vec![],
+    };
+    let wired = engine(dir.path(), None);
+    // Kept by a daemon whose store lost the run before it could forget it.
+    wired.keep_run("r-gone", &kept).await.unwrap();
+    wired.prune(Duration::from_secs(3600)).unwrap();
+    assert_eq!(wired.kept_run("r-gone").await.unwrap(), None);
 }
