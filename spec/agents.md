@@ -149,7 +149,11 @@ the `// @live` header, elements by role and name only, no sleeps, and a
 comment that links the session's run. It needs `promote` and must come
 before `session.end`, which forgets the session. A session that used
 pass-through network cannot be promoted, since its test could not
-replay: it fails with `invalid_params`. A forked session's test starts
+replay: it fails with `invalid_params`, as does a session on a daemon
+that records tapes. The promoted test gets its own tape beside it,
+named in the result's `tape`: the entries that answered the session's
+requests, each tape's in its order, and promote never writes over an
+existing test or tape. A forked session's test starts
 from the snapshot it was forked from, named in the result's `snapshot`
 for the test's `[world]` override, and replays the parent's actions after
 it.
