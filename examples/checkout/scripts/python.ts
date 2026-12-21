@@ -1,8 +1,9 @@
 // Builds and tests the pricing service, which is Python.
 //
 //   node scripts/python.ts        makes dist/pricing-venv and installs the
-//                                 dependencies pricing/pyproject.toml lists
-//   node scripts/python.ts test   then runs the service's unit tests
+//                                 dependencies pricing/pyproject.toml lists,
+//                                 with its test extra (pytest)
+//   node scripts/python.ts test   then runs the service's unit tests with pytest
 //
 // The environment is rebuilt only when pyproject.toml or the interpreter
 // changes. PLUMB_PYTHON
@@ -40,10 +41,11 @@ export function ensureVenv(): void {
   if (existsSync(stamp) && readFileSync(stamp, "utf8") === hash && existsSync(VENV_PYTHON)) return;
   rmSync(VENV, { recursive: true, force: true });
   run(python, ["-m", "venv", VENV]);
-  // The dependencies only: the service runs from its source directory.
+  // The dependencies only (and the test extra's): the service runs from
+  // its source directory.
   const listed = spawnSync(
     VENV_PYTHON,
-    ["-c", "import json, tomllib; print(json.dumps(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))"],
+    ["-c", "import json, tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; print(json.dumps(p['dependencies'] + p['optional-dependencies']['test']))"],
     { cwd: PRICING, encoding: "utf8" },
   );
   if (listed.status !== 0) throw new Error(`cannot read pyproject.toml's dependencies: ${listed.stderr}`);
@@ -54,5 +56,5 @@ export function ensureVenv(): void {
 
 if (import.meta.main) {
   ensureVenv();
-  if (process.argv[2] === "test") run(VENV_PYTHON, ["-m", "unittest", "discover", "--start-directory", "tests", "--top-level-directory", "."]);
+  if (process.argv[2] === "test") run(VENV_PYTHON, ["-m", "pytest", "--quiet", "-p", "no:cacheprovider"]);
 }
