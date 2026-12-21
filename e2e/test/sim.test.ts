@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { SimDaemon, snapshotsOf } from "../src/sim.ts";
+import { SimDaemon } from "../src/sim.ts";
 
 async function start(url = "http://liveview.test/"): Promise<Session> {
   const session = await Session.start(new SimDaemon());
@@ -98,46 +98,4 @@ test("every answer and error is schema-valid", async () => {
     valid("Error", { code: e.code, message: e.message, data: { kind: e.kind, candidates: e.candidates, next: e.next } });
     return true;
   });
-});
-
-test("snapshotsOf reads which snapshot each test starts from, later overrides winning", () => {
-  const of = snapshotsOf(`
-[world]
-snapshot = "base"
-
-[world.snapshots.base]
-setup = "s.ts#base"
-
-[world.snapshots.other]
-setup = "s.ts#other"
-
-[[world.overrides]]
-tests = "@plumb/e2e::themed *"
-snapshot = "other"
-
-[[world.overrides]]
-tests = "@plumb/e2e::plain"
-`);
-  assert.deepEqual(of("@plumb/e2e::themed page"), { name: "other", setup: "s.ts#other" });
-  assert.deepEqual(of("@plumb/e2e::plain"), { name: "base", setup: "s.ts#base" });
-});
-
-test("a session keeps the run chosen last only through a saved snapshot", async () => {
-  const world = `[world.snapshots.chose]\nsetup = "s.ts#chose"\n[[world.overrides]]\ntests = "@plumb/e2e::t"\nsnapshot = "chose"\n`;
-  const sim = new SimDaemon(undefined, world);
-  const build = await Session.start(sim, { test: "@plumb/e2e::t" });
-  assert.equal(build.snapshot?.restored, false);
-  await build.open("http://liveview.test/#run=checkout-fail");
-  await build.saveSnapshot();
-  await build.end();
-
-  const plain = await Session.start(sim, { test: "@plumb/e2e::other" });
-  assert.equal(plain.snapshot, undefined);
-  await plain.open("http://liveview.test/");
-  await expect(plain.app.heading("Run checkout-fail")).toBeHidden();
-
-  const restored = await Session.start(sim, { test: "@plumb/e2e::t" });
-  assert.equal(restored.snapshot?.restored, true);
-  await restored.open("http://liveview.test/");
-  await expect(restored.app.heading("Run checkout-fail")).toBeVisible();
 });

@@ -20,7 +20,10 @@ take part:
 - network events marked `periodic` (declared polls);
 - `clock` events of kind `escaped`, which are reported as nondeterminism;
 - service events that belong to declared periodic work (a job or request
-  whose name is a service's `periodic` entry).
+  whose name is a service's `periodic` entry);
+- `span` events, spans imported over OTLP, which run on real time and may
+  be sampled: they are detail under the events they hang from, never
+  compared ([services.md](services.md)).
 
 Two events match when their `stream` is the same and their bodies are equal
 after leaving out the fields that differ between any two runs:
