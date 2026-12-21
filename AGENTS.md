@@ -63,6 +63,7 @@ CONTRIBUTING.md; change both together.
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
+| `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
 
 ## End-to-end suite (`e2e/`)
