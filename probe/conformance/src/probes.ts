@@ -3,6 +3,7 @@
 // loaded the way Plumb loads it (spec/services.md, "What Plumb sets in a
 // service").
 
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export interface ProbeUnderTest {
@@ -49,13 +50,15 @@ export const python: ProbeUnderTest = {
  * The Python probe in a service on aiohttp, run by the interpreter of the
  * environment the Python probe's build makes (probe/python/dist/venv).
  */
+const venvPython = fileURLToPath(new URL("../../python/dist/venv/bin/python", import.meta.url));
+if (!existsSync(venvPython)) {
+  throw new Error(`no ${venvPython}: run \`npm run build -w probe/python\` to make the environment the aiohttp service runs in`);
+}
+
 export const pythonAiohttp: ProbeUnderTest = {
   name: "python (aiohttp)",
   runtime: "python",
-  start: [
-    fileURLToPath(new URL("../../python/dist/venv/bin/python", import.meta.url)),
-    fileURLToPath(new URL("python-aiohttp/app.py", fixtures)),
-  ],
+  start: [venvPython, fileURLToPath(new URL("python-aiohttp/app.py", fixtures))],
   load: loadPython,
 };
 

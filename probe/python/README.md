@@ -18,7 +18,9 @@ probes"; `probe/conformance` checks it.
   an aiohttp server is serving, each `http.client` call (`urllib.request`,
   `urllib3`, `requests`) or aiohttp `ClientSession` call not yet answered, each asyncio timer due now and each piece
   of declared work, sent as `work` whenever it changes.
-- **Records.** Each request, when received and when answered.
+- **Records.** Each request, when received and when answered. An aiohttp
+  response the handler sends itself (a WebSocket, a stream) is answered,
+  and no longer work, once its headers have gone.
 - **The trace.** A request's `traceparent` is kept in a `ContextVar` while
   it is served and added to every `http.client` or aiohttp call made
   meanwhile that has none of its own. aiohttp is instrumented when it is
@@ -58,7 +60,9 @@ Not yet: ASGI servers, and database query and job records (`query` and
 
 The tests run in an environment in `dist/venv` that holds the libraries
 the probe instruments (`test/requirements.txt`); `npm run build` makes it
-with `python3`, and the conformance suite serves with it too.
+with `python3` (which needs its `venv` module, `python3-venv` on Debian
+and Ubuntu, and access to PyPI), and the conformance suite serves with it
+too.
 
 ```sh
 npm test -w probe/python        # unit tests (python3 -m unittest, in dist/venv)

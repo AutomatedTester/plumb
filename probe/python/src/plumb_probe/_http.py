@@ -238,44 +238,96 @@ def instrument_aiohttp(probe):
     after_import("aiohttp.client", lambda module: _instrument_aiohttp_client(probe, module))
 
 
-def _instrument_aiohttp_server(probe, web_protocol):
-    """Wraps ``RequestHandler._handle_request``, which runs one request's
-    handler and writes its response, in the request's own task."""
-    Handler = web_protocol.RequestHandler
-    handle_request = Handler._handle_request
+class _Served:
+    """One request an aiohttp server is serving: work until it is answered."""
 
-    async def handle(self, request, *args, **kwargs):
-        t = parse_traceparent(request.headers.get("traceparent"))
-        method = request.method or "GET"
-        path = _path(request.raw_path or "/")
+    __slots__ = ("probe", "trace", "method", "path", "started", "end", "in_handler")
+
+    def __init__(self, probe, t, method, path):
+        self.probe = probe
+        self.trace = t
+        self.method = method
+        self.path = path
+        self.started = probe.now()
         item = {"kind": "request", "id": "%s %s" % (method, path)}
         if t:
             item["trace_id"] = t.trace_id
-        token = trace.set(t)
-        started = probe.now()
-        end = probe.work.add(item)
+        self.end = probe.work.add(item)
+        self.in_handler = True
         probe.record({"kind": "request", "phase": "received", "method": method, "path": path}, t)
+
+    def answered(self, status):
+        """Records it answered with ``status`` (or not, for ``None``) and
+        ends its work, once."""
+        end, self.end = self.end, None
+        if end is None:
+            return
+        if status is not None:
+            self.probe.record(
+                {
+                    "kind": "request",
+                    "phase": "answered",
+                    "method": self.method,
+                    "path": self.path,
+                    "status": min(599, max(100, int(status))),
+                    "duration_ms": max(0.0, self.probe.now() - self.started),
+                },
+                self.trace,
+            )
+        end()
+
+
+def _instrument_aiohttp_server(probe, web_protocol):
+    """Wraps ``RequestHandler._handle_request``, which runs one request's
+    handler and writes its response, in the request's own task. A response
+    the handler sends itself (a WebSocket, a stream) is answered once its
+    headers have gone: the service is not busy for as long as it stays
+    open."""
+    import aiohttp.web_response
+
+    Handler = web_protocol.RequestHandler
+    handle_request = Handler._handle_request
+    StreamResponse = aiohttp.web_response.StreamResponse
+    prepare = StreamResponse.prepare
+
+    async def handle(self, request, *args, **kwargs):
+        t = parse_traceparent(request.headers.get("traceparent"))
+        served = _Served(probe, t, request.method or "GET", _path(request.raw_path or "/"))
+        token = trace.set(t)
+        args = list(args)
+        if len(args) >= 2 and callable(args[1]):
+            # (start_time, request_handler): notes when the handler returns.
+            request_handler = args[1]
+
+            async def run_handler(req):
+                try:
+                    return await request_handler(req)
+                finally:
+                    served.in_handler = False
+
+            args[1] = run_handler
+        try:
+            request._plumb = served
+        except AttributeError:
+            pass
+        status = None
         try:
             result = await handle_request(self, request, *args, **kwargs)
             status = getattr(result[0], "status", None)
-            if status is not None:
-                probe.record(
-                    {
-                        "kind": "request",
-                        "phase": "answered",
-                        "method": method,
-                        "path": path,
-                        "status": min(599, max(100, int(status))),
-                        "duration_ms": max(0.0, probe.now() - started),
-                    },
-                    t,
-                )
             return result
         finally:
             trace.reset(token)
-            end()
+            served.answered(status)
+
+    async def prepare_(self, request):
+        result = await prepare(self, request)
+        served = getattr(request, "_plumb", None)
+        if served is not None and (served.in_handler or self.status == 101):
+            served.answered(self.status)
+        return result
 
     Handler._handle_request = handle
+    StreamResponse.prepare = prepare_
 
 
 def _has_traceparent(headers):
@@ -297,9 +349,12 @@ def _instrument_aiohttp_client(probe, client):
 
     async def call(self, method, str_or_url, *args, **kwargs):
         t = trace.get()
-        if t is not None and not _has_traceparent(kwargs.get("headers")) and not _has_traceparent(self.headers):
-            headers = multidict.CIMultiDict(kwargs.get("headers") or {})
-            headers["traceparent"] = t.header
+        if t is not None and not _has_traceparent(self.headers):
+            given = kwargs.get("headers")
+            # Read once: the headers may be an iterator.
+            headers = multidict.CIMultiDict(given) if given else multidict.CIMultiDict()
+            if "traceparent" not in headers:
+                headers["traceparent"] = t.header
             kwargs["headers"] = headers
         try:
             url = self._build_url(str_or_url) if hasattr(self, "_build_url") else yarl.URL(str_or_url)
@@ -325,8 +380,10 @@ class _AfterImport(importlib.abc.MetaPathFinder):
         self.hooks = {}
 
     def find_spec(self, name, path=None, target=None):
-        hook = self.hooks.pop(name, None)
-        if hook is None:
+        # The hook stays until the module has run: looking for a module
+        # does not import it, and an import can fail and be tried again.
+        hook = self.hooks.get(name)
+        if hook is None or name in sys.modules:
             return None
         for finder in sys.meta_path:
             find = getattr(finder, "find_spec", None)
@@ -356,7 +413,9 @@ class _HookedLoader(importlib.abc.Loader):
 
     def exec_module(self, module):
         self._loader.exec_module(module)
-        _run_hook(self._hook, module)
+        if _after_import is not None and _after_import.hooks.get(module.__name__) is self._hook:
+            del _after_import.hooks[module.__name__]
+            _run_hook(self._hook, module)
 
 
 _after_import = None
@@ -366,7 +425,10 @@ def _run_hook(hook, module):
     try:
         hook(module)
     except Exception as e:  # noqa: BLE001 - the service runs on uninstrumented
-        warnings.warn("the Plumb service probe could not instrument %s: %s" % (module.__name__, e))
+        try:
+            warnings.warn("the Plumb service probe could not instrument %s: %s" % (module.__name__, e))
+        except Exception:  # noqa: BLE001 - warnings may be errors
+            pass
 
 
 def after_import(name, hook):

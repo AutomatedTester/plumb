@@ -15,8 +15,10 @@ moves only when the daemon sends ``clock.advance``. See spec/probe.md,
   the loop turn after each, then leaves the clock at ``to_ms``.
 - A timer a library sets for itself (aiohttp's keep-alive and timeouts,
   say: see ``LIBRARIES``) is on the virtual clock too, and runs when the
-  clock passes it, but is not work, and not counted in ``pending`` or
-  ``next_due_ms``: the service is not waiting on it.
+  clock passes it, but is never work or ``pending``. It counts in
+  ``next_due_ms`` only while the service has work (``hooks.busy()``), when
+  it may be the timeout that ends that work; an idle service is not
+  waiting on its keep-alive.
 - ``time.sleep`` and ``threading.Timer`` keep real time, and are reported
   as escaped.
 """
@@ -77,6 +79,8 @@ class VirtualClock:
         self._hooks = hooks
         self._lock = threading.RLock()
         self._pending = []  # heap of (due, seq, timer)
+        self._library = []  # the same, for libraries' own timers
+        self._cancels = 0  # timers cancelled since the heaps were compacted
         self._queued = 0
         self._seq = itertools.count()
         self.seed = seed
@@ -102,36 +106,57 @@ class VirtualClock:
         """Seconds since the clock started: ``time.monotonic`` and the loop's."""
         return (self.now - self.start) / 1000.0
 
-    def next_due(self):
-        with self._lock:
-            return self._next_due()
+    def _busy(self):
+        busy = getattr(self._hooks, "busy", None)
+        return bool(busy and busy())
 
-    def _next_due(self):
+    def next_due(self):
+        busy = self._busy()  # outside the lock: it takes the work's
+        with self._lock:
+            return self._next_due(busy)
+
+    def _next_due(self, busy):
         self._drop_cancelled()
-        return min((due for due, _, t in self._pending if not t.internal and not t.cancelled()), default=None)
+        dues = [heap[0][0] for heap in ((self._pending, self._library) if busy else (self._pending,)) if heap]
+        return min(dues, default=None)
 
     def state(self, fired=0):
+        busy = self._busy()
         with self._lock:
+            next_due = self._next_due(busy)
             return {
                 "now_ms": self.now,
                 "fired": fired,
-                "pending": sum(1 for _, _, t in self._pending if not t.internal and not t.cancelled()) + self._queued,
-                "next_due_ms": self._next_due(),
+                "pending": len(self._pending) + self._queued,
+                "next_due_ms": next_due,
             }
 
     def _compact(self):
         """Drops cancelled timers once they are most of those waiting, so a
         service that sets and cancels timeouts while the clock stands still
         does not keep them all."""
-        if len(self._pending) > 64:
-            live = [entry for entry in self._pending if not entry[2].cancelled()]
-            if len(live) * 2 < len(self._pending):
+        self._cancels += 1
+        size = len(self._pending) + len(self._library)
+        if size > 64 and self._cancels * 2 > size:
+            for name in ("_pending", "_library"):
+                live = [entry for entry in getattr(self, name) if not entry[2].cancelled()]
                 heapq.heapify(live)
-                self._pending = live
+                setattr(self, name, live)
+            self._cancels = 0
 
     def _drop_cancelled(self):
-        while self._pending and self._pending[0][2].cancelled():
-            heapq.heappop(self._pending)
+        for heap in (self._pending, self._library):
+            while heap and heap[0][2].cancelled():
+                heapq.heappop(heap)
+
+    def _earliest(self, to):
+        """Takes the earliest live timer due at or before ``to``, from either
+        heap, or returns ``None``."""
+        self._drop_cancelled()
+        heaps = [heap for heap in (self._pending, self._library) if heap and heap[0][0] <= to]
+        if not heaps:
+            return None
+        return heapq.heappop(min(heaps, key=lambda heap: heap[0][:2]))[2]
 
     # -- asyncio -------------------------------------------------------------
 
@@ -145,10 +170,12 @@ class VirtualClock:
             timer = _Timer(self, due, next(self._seq), when, callback, args, loop, context, internal)
             now = due <= self._now
             if not now:
-                heapq.heappush(self._pending, (due, timer.seq, timer))
+                heapq.heappush(self._library if internal else self._pending, (due, timer.seq, timer))
         if internal:
             if now:
                 loop.call_soon(lambda: timer.cancelled() or timer._run())
+            else:
+                self._hooks.changed()  # It may be next due, while busy.
             return timer
         # Hooks run outside the lock: they take the probe's own.
         if now:
@@ -182,6 +209,7 @@ class VirtualClock:
         with self._lock:
             self._compact()
         if timer.internal:
+            self._hooks.changed()
             return
         end = None
         with self._lock:
@@ -205,23 +233,29 @@ class VirtualClock:
             if to < self._now:
                 raise ValueError("clock.advance to %r is before the clock's position, %r" % (to, self._now))
         fired = 0
-        while True:
+        waiting = []  # libraries' timers whose loops are not running
+        try:
+            while True:
+                with self._lock:
+                    timer = self._earliest(to)
+                    if timer is None:
+                        break
+                    self._now = max(self._now, timer.due)
+                if timer.internal:
+                    # Not the service's: it runs if its loop can, and never
+                    # holds the clock up.
+                    if not self._run_internal(timer):
+                        waiting.append(timer)
+                    continue
+                fired += 1
+                self._run_on_loop(timer)
+                self._hooks.changed()
             with self._lock:
-                self._drop_cancelled()
-                if not self._pending or self._pending[0][0] > to:
-                    break
-                due, _, timer = heapq.heappop(self._pending)
-                self._now = max(self._now, due)
-            if timer.internal:
-                # Not the service's: it runs if its loop can, and never
-                # holds the clock up.
-                self._run_internal(timer)
-                continue
-            fired += 1
-            self._run_on_loop(timer)
-            self._hooks.changed()
-        with self._lock:
-            self._now = to
+                self._now = to
+        finally:
+            with self._lock:
+                for timer in waiting:
+                    heapq.heappush(self._library, (timer.due, timer.seq, timer))
         self._hooks.changed()
         return self.state(fired)
 
@@ -252,13 +286,18 @@ class VirtualClock:
             raise RuntimeError("the event loop did not run a timer due at %r within %ss" % (timer.due, RUN_TIMEOUT_S))
 
     def _run_internal(self, timer):
+        """Runs a library's timer. Returns ``False`` when its loop is not
+        running, so it waits for the loop; a closed loop's never run."""
         loop = timer._loop
-        if loop.is_closed() or not loop.is_running():
-            return
+        if loop.is_closed():
+            return True
+        if not loop.is_running():
+            return False
         try:
             self._run_on_loop(timer)
         except RuntimeError:
             pass
+        return True
 
     def release(self):
         """Hands the clock to real time, for when the daemon has gone: it runs
@@ -267,7 +306,7 @@ class VirtualClock:
             if self.released:
                 return
             self._released_at = _real_monotonic()
-            waiting, self._pending = self._pending, []
+            waiting, self._pending, self._library = self._pending + self._library, [], []
         for _, _, timer in waiting:
             if timer.cancelled():
                 continue
@@ -290,6 +329,7 @@ class VirtualClock:
         the parent."""
         self._lock = threading.RLock()
         self._pending = []
+        self._library = []
         self._queued = 0
 
 

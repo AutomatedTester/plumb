@@ -61,6 +61,11 @@ class Work:
             item["periodic"] = True
         return self.add(item)
 
+    def busy(self):
+        """Whether there is work other than periodic work."""
+        with self._lock:
+            return any(not item.get("periodic") for item in self._items.values())
+
     def items(self):
         with self._lock:
             return [dict(i) for i in self._items.values()]
@@ -276,6 +281,9 @@ def _reconnect(probe):
 class _ClockHooks:
     def due(self, id):
         return current.work.add({"kind": "timer", "id": id}) if current else (lambda: None)
+
+    def busy(self):
+        return current is not None and current.work.busy()
 
     def changed(self):
         if current is not None:

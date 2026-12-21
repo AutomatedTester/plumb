@@ -35,14 +35,26 @@ def ensure():
                 return
     except OSError:
         pass
-    shutil.rmtree(VENV, ignore_errors=True)
-    subprocess.run([sys.executable, "-m", "venv", VENV], check=True)
+    # Made beside the old one and swapped in, so a test still running on
+    # the old one is not left without it half way.
+    fresh = VENV + ".new"
+    shutil.rmtree(fresh, ignore_errors=True)
+    made = subprocess.run([sys.executable, "-m", "venv", fresh])
+    if made.returncode != 0:
+        sys.exit("cannot make a virtual environment with %s: install its venv module (python3-venv on Debian and Ubuntu)" % sys.executable)
+    python = os.path.join(fresh, os.path.relpath(PYTHON, VENV))
     subprocess.run(
-        [PYTHON, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", REQUIREMENTS],
+        [python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", REQUIREMENTS],
         check=True,
     )
-    with open(stamp, "w") as f:
+    with open(os.path.join(fresh, os.path.basename(stamp)), "w") as f:
         f.write(digest)
+    old = VENV + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(VENV):
+        os.rename(VENV, old)
+    os.rename(fresh, VENV)
+    shutil.rmtree(old, ignore_errors=True)
 
 
 if __name__ == "__main__":
