@@ -37,6 +37,22 @@ class TestWork:
             work.declare("")
 
 
+def test_the_service_waits_on_a_library_timer_only_while_a_call_is_out():
+    # A library's own timers (a client's timeout) are what can end a call
+    # the service made; a request it is still answering waits on nothing of
+    # the library's, and its keep-alive timers must not show as next due.
+    work = Work(["sweep"], lambda: None)
+    assert not work.waiting_on_calls()
+    work.declare("sweep")
+    end_request = work.add({"kind": "request", "id": "GET /now"})
+    assert not work.waiting_on_calls()
+    end_call = work.add({"kind": "message", "id": "GET http://127.0.0.1:1/"})
+    assert work.waiting_on_calls()
+    end_call()
+    end_request()
+    assert not work.waiting_on_calls()
+
+
 class TestTraceparent:
     def test_reads_w3c_trace_context(self):
         t = parse_traceparent(HEADER)
