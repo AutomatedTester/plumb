@@ -820,7 +820,7 @@ fn compile(
 }
 
 /// The lockfiles that pin the packages a bundle takes.
-const LOCKFILES: &[&str] = &[
+pub(crate) const LOCKFILES: &[&str] = &[
     "package-lock.json",
     "npm-shrinkwrap.json",
     "yarn.lock",

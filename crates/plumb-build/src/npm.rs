@@ -174,7 +174,7 @@ impl BuildAdapter for Npm {
     }
 }
 
-const PREFIX: &str = "npm:";
+pub(crate) const PREFIX: &str = "npm:";
 
 struct Package {
     name: String,

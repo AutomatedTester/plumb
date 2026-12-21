@@ -11,10 +11,9 @@ use std::time::Duration;
 
 use plumb_protocol::{protocol::ItemOutcome, tool::ToolResult};
 
-use crate::components;
 use crate::driver::{Config, Driver};
 use crate::graph::Graph;
-use crate::{world, Target};
+use crate::{cargo, components, npm, world, Target};
 
 /// How the working tree differs from a base commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,7 +43,9 @@ pub struct Reached {
     pub tests: Option<Vec<String>>,
     /// How long those tests took, where the adapter could tell.
     pub took: Option<Duration>,
-    /// Whether every one of them passed on the working tree as it is.
+    /// Whether they have run on the working tree as it is.
+    pub ran: bool,
+    /// Whether every one of them passed, or was skipped, when they did.
     pub passed: bool,
 }
 
@@ -90,7 +91,8 @@ impl Driver {
             }
             let last = results.nodes.get(&node.id);
             let has_tests = node.members.iter().any(|m| owner.contains_key(m))
-                && last.map_or(true, |r| !r.items.is_empty());
+                // A run on other inputs says nothing of tests added since.
+                && last.map_or(true, |r| r.hash != node.hash || !r.items.is_empty());
             if has_tests {
                 out.push((
                     in_world.contains(node.id.as_str()),
@@ -101,6 +103,7 @@ impl Driver {
                         changes: changes.iter().map(|c| c.to_string()).collect(),
                         tests: last.map(|r| r.items.iter().map(|i| i.name.clone()).collect()),
                         took: last.and_then(|r| r.millis).map(Duration::from_millis),
+                        ran: last.is_some_and(|r| r.hash == node.hash),
                         passed: last.is_some_and(|r| {
                             r.hash == node.hash
                                 && r.items.iter().any(|i| i.outcome == ItemOutcome::Pass)
@@ -119,50 +122,87 @@ impl Driver {
     }
 }
 
-/// The targets each changed file feeds, with the files. A removed file
-/// feeds no target now, so it counts against every target that still has
-/// inputs in the nearest directory above it; that can name a target too
-/// many, never one too few, unless its whole target went with it.
+/// The targets each changed file feeds, with the files.
+///
+/// A removed file feeds no target now. One the adapters read at the root,
+/// such as a lockfile, counts against every target of its ecosystem; any
+/// other against every target that still has inputs in the nearest
+/// directory above it below the root. That can name a target too many, not
+/// one too few, unless its whole target went with it.
+///
+/// A changed path that is a directory (git names a submodule, or a
+/// repository inside this one, as a whole) feeds every target with inputs
+/// in it. Inputs that are links count where they lead, too.
 fn changed_by_files(
     root: &Path,
     targets: &[Target],
     files: &[PathBuf],
 ) -> BTreeMap<String, BTreeSet<String>> {
+    let real_root = root.canonicalize().ok();
     let root = world::normalize(root);
     let inputs: Vec<(&Target, BTreeSet<PathBuf>)> = targets
         .iter()
-        .map(|t| (t, t.inputs.iter().map(|p| world::normalize(p)).collect()))
+        .map(|t| {
+            let real = t.inputs.iter().filter_map(|p| p.canonicalize().ok());
+            let named = t.inputs.iter().map(|p| world::normalize(p));
+            (t, named.chain(real).collect())
+        })
         .collect();
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for file in files {
+        let name = file.to_string_lossy().replace('\\', "/");
         let path = world::normalize(&root.join(file));
-        let mut fed: Vec<&Target> = having(&inputs, |i| i.contains(&path));
+        let real = real_root.as_ref().map(|r| world::normalize(&r.join(file)));
+        let is = |p: &Path| p == path || Some(p) == real.as_deref();
+        let within = |p: &Path, dir: &Path| {
+            p.starts_with(root.join(dir))
+                || real_root
+                    .as_ref()
+                    .is_some_and(|r| p.starts_with(r.join(dir)))
+        };
+        let mut fed = if path.is_dir() {
+            having(&inputs, |p| within(p, file))
+        } else {
+            having(&inputs, is)
+        };
         if fed.is_empty() && !path.exists() {
-            let mut dir = path.parent();
-            while let Some(d) = dir.filter(|d| d.starts_with(&root) && *d != root) {
-                fed = having(&inputs, |i| i.iter().any(|p| p.starts_with(d)));
-                if !fed.is_empty() {
-                    break;
-                }
+            fed = read_at_the_root(targets, &name);
+            let mut dir = file.parent();
+            while let Some(d) = dir.filter(|d| fed.is_empty() && !d.as_os_str().is_empty()) {
+                fed = having(&inputs, |p| within(p, d));
                 dir = d.parent();
             }
         }
         for t in fed {
-            out.entry(t.id.clone())
-                .or_default()
-                .insert(file.to_string_lossy().replace('\\', "/"));
+            out.entry(t.id.clone()).or_default().insert(name.clone());
         }
     }
     out
 }
 
+/// The targets whose adapter reads `name` at the repository root when it
+/// is there.
+fn read_at_the_root<'a>(targets: &'a [Target], name: &str) -> Vec<&'a Target> {
+    let readers = [
+        (cargo::PREFIX, cargo::ROOT_INPUTS),
+        (npm::PREFIX, npm::ROOT_INPUTS),
+        (components::PREFIX, components::LOCKFILES),
+    ];
+    let reads = |t: &Target| {
+        readers
+            .iter()
+            .any(|(prefix, files)| t.id.starts_with(prefix) && files.contains(&name))
+    };
+    targets.iter().filter(|t| reads(t)).collect()
+}
+
 fn having<'a>(
     inputs: &[(&'a Target, BTreeSet<PathBuf>)],
-    fits: impl Fn(&BTreeSet<PathBuf>) -> bool,
+    fits: impl Fn(&Path) -> bool,
 ) -> Vec<&'a Target> {
     inputs
         .iter()
-        .filter(|(_, i)| fits(i))
+        .filter(|(_, i)| i.iter().any(|p| fits(p)))
         .map(|(t, _)| *t)
         .collect()
 }
