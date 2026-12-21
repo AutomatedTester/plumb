@@ -5,7 +5,7 @@
   "description": "What a test's world is made of: the [world] table of plumb.toml (fixtures, tapes, pass-through hosts, periodic polls, the clock, the random seed, device settings and snapshots, with per-test overrides) and the tape file format. See spec/world.md. Unstable draft.",
   "$defs": {
     "World": {
-      "description": "The [world] table of plumb.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2).",
+      "description": "The [world] table of plumb.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2): its session needs the pass_through and real_clock capabilities.",
       "type": "object",
       "properties": {
         "network": {
