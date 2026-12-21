@@ -1041,7 +1041,10 @@ fn longest_prefix(
 
 #[async_trait]
 impl Dispatch for Daemon {
+    /// Checks `params` against the schema here as well as on the wire, as
+    /// in-process callers (plumb mcp, plumb test) never pass the wire.
     async fn call(&self, method: Method, params: Value) -> Result<Value, Error> {
+        crate::check_params(method, &params)?;
         self.route(method, params)
             .await
             .map_err(|e| self.held_to_ceiling(e))
