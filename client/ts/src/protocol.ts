@@ -44,6 +44,7 @@ export function cliCommand(method: Method): [string, string] {
 
 /** Methods whose replies can grow: they take max_bytes and report bytes and handles. */
 export const BOUNDED_METHODS = [
+  "act.perform",
   "tree.get",
   "timeline.query",
   "timeline.diverge",
@@ -651,8 +652,9 @@ export interface Methods {
       intent: "tap" | "type" | "choose" | "scroll" | "hover";
       locator: Locator;
       text?: string;
+      max_bytes?: number;
     };
-    result: { outcome: Outcome; received_by: string; diff: TreeDiff };
+    result: ActPerformResult;
   };
   "tree.get": {
     params: { session: string; handle?: string; depth?: number; max_bytes?: number };
@@ -695,13 +697,52 @@ export interface Methods {
     params: ContractCheckParams;
     result: ContractCheckResult;
   };
-  "handle.read": { params: { handle: string; max_bytes?: number }; result: { value: unknown; bytes: number; handles: string[] } };
-  "session.fork": { params: { run: string; seq: number; capabilities?: Capability[] }; result: SessionForkResult };
-  "session.promote": {
-    params: { session: string; name: string; language: "typescript"; path?: string };
-    result: SessionPromoteResult;
-  };
-  "graph.gaps": { params: { base?: string; lists?: GapList[]; max_bytes?: number }; result: GraphGapsResult };
+  "handle.read": { params: HandleReadParams; result: HandleReadResult };
+  "session.fork": { params: SessionForkParams; result: SessionForkResult };
+  "session.promote": { params: SessionPromoteParams; result: SessionPromoteResult };
+  "graph.gaps": { params: GraphGapsParams; result: GraphGapsResult };
+}
+
+export interface ActPerformResult {
+  outcome: Outcome;
+  received_by: string;
+  /** Cut like tree.get when it would pass max_bytes. */
+  diff: TreeDiff;
+  bytes?: number;
+  /** When the diff was cut to fit max_bytes: handles for the rest. */
+  handles?: string[];
+}
+
+export interface HandleReadParams {
+  handle: string;
+  max_bytes?: number;
+}
+
+/** The part a bounded reply cut, in the shape it would have had in place. */
+export interface HandleReadResult {
+  value: unknown;
+  bytes: number;
+  handles: string[];
+}
+
+export interface SessionForkParams {
+  run: string;
+  seq: number;
+  capabilities?: Capability[];
+}
+
+export interface SessionPromoteParams {
+  session: string;
+  name: string;
+  language: "typescript";
+  path?: string;
+}
+
+export interface GraphGapsParams {
+  /** A full or short hash, a branch or a tag; the reply gives the full hash. */
+  base?: string;
+  lists?: GapList[];
+  max_bytes?: number;
 }
 
 export interface Request<M extends Method = Method> {

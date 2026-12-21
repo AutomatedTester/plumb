@@ -201,7 +201,8 @@ impl Method {
     pub fn is_bounded(self) -> bool {
         matches!(
             self,
-            Method::TreeGet
+            Method::ActPerform
+                | Method::TreeGet
                 | Method::TimelineQuery
                 | Method::TimelineDiverge
                 | Method::ContractCheck
@@ -826,6 +827,8 @@ pub struct ActPerformParams {
     pub locator: Locator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -834,6 +837,11 @@ pub struct ActPerformResult {
     pub outcome: Outcome,
     pub received_by: String,
     pub diff: TreeDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// When the diff was cut to fit `max_bytes`: handles for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

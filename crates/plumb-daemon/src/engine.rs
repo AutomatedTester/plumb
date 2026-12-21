@@ -143,7 +143,11 @@ pub trait Engine: Send + Sync + 'static {
     }
 
     /// A session's actions and assertions written as a test.
-    async fn session_promote(&self, _: SessionPromoteParams) -> EngineResult<SessionPromoteResult> {
+    async fn session_promote(
+        &self,
+        _: &Session,
+        _: SessionPromoteParams,
+    ) -> EngineResult<SessionPromoteResult> {
         ni("session.promote")
     }
 

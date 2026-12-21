@@ -11,6 +11,6 @@
   ],
   "unverified": [],
   "blocked": [{ "id": "g:blocked.1", "target": "contract:pricing POST /quote", "line": "contract.check failed for pricing, so 6 client tests were not run", "tests": ["npm:checkout::shows the total"], "next": [{ "method": "contract.check", "params": { "service": "pricing", "direction": "receiver" } }] }],
-  "bytes": 1300,
+  "bytes": 880,
   "handles": []
 }

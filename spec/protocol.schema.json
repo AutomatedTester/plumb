@@ -69,8 +69,8 @@
       "pattern": "^[a-z]+(_[a-z]+)+$"
     },
     "BoundedMethods": {
-      "description": "The methods whose replies can grow. Each takes max_bytes (65536 when absent) and its reply reports bytes and lists handles for the parts it cut, which handle.read returns. See spec/agents.md.",
-      "const": ["tree.get", "timeline.query", "timeline.diverge", "contract.check", "build.run", "test.run", "handle.read", "graph.gaps"]
+      "description": "The methods whose replies can grow. Each takes max_bytes (262144 when absent) and its reply reports bytes and lists handles for the parts it cut, which handle.read returns. See spec/agents.md.",
+      "const": ["act.perform", "tree.get", "timeline.query", "timeline.diverge", "contract.check", "build.run", "test.run", "handle.read", "graph.gaps"]
     },
     "Error": {
       "description": "Every error is actionable: it says what kind of failure it is, lists candidates where a choice was ambiguous, and lists the valid next calls.",
@@ -86,7 +86,7 @@
             "kind": { "$ref": "#/$defs/ErrorKind" },
             "candidates": { "type": "array", "items": { "$ref": "#/$defs/Candidate" } },
             "choices": {
-              "description": "For a value that named nothing, such as a test, run, service or capability: the values that would have, closest first.",
+              "description": "For a value that named nothing, such as a test, run or service: the values that would have, closest first. For capability_denied: the capabilities the call needed and the session was not granted.",
               "type": "array",
               "items": { "$ref": "#/$defs/Choice" }
             },
@@ -548,7 +548,7 @@
       "properties": {
         "session": { "type": "string" },
         "run": { "type": "string" },
-        "capabilities": { "description": "The capabilities granted.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
+        "capabilities": { "description": "The capabilities granted. A daemon that does not enforce capabilities yet leaves this out, and the session can do everything.", "type": "array", "items": { "$ref": "#/$defs/Capability" } },
         "snapshot": { "$ref": "#/$defs/SessionSnapshot" }
       },
       "additionalProperties": false
@@ -591,7 +591,8 @@
         "session": { "type": "string" },
         "intent": { "enum": ["tap", "type", "choose", "scroll", "hover"] },
         "locator": { "$ref": "#/$defs/Locator" },
-        "text": { "type": "string" }
+        "text": { "type": "string" },
+        "max_bytes": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false
     },
@@ -601,7 +602,9 @@
       "properties": {
         "outcome": { "$ref": "#/$defs/Outcome" },
         "received_by": { "type": "string" },
-        "diff": { "$ref": "#/$defs/TreeDiff" }
+        "diff": { "description": "Cut like tree.get when it would pass max_bytes: a replaced subtree keeps its smaller form and the rest is in handles.", "$ref": "#/$defs/TreeDiff" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
       "additionalProperties": false
     },
@@ -1048,7 +1051,7 @@
       "additionalProperties": false
     },
     "HandleReadParams": {
-      "description": "Reads a part a bounded reply cut, by the handle it gave. A handle lasts as long as the run or session it came from; an unknown or expired one fails with not_found, whose next call is the method that gave it.",
+      "description": "Reads a part a bounded reply cut, by the handle it gave. A handle is opaque and names its own origin (run, session, tree version). It lasts as long as the run it came from; a tree.get handle lasts only while the tree keeps that version. An unknown or expired one fails with not_found and no next call.",
       "type": "object",
       "required": ["handle"],
       "properties": { "handle": { "$ref": "#/$defs/Handle" }, "max_bytes": { "type": "integer", "minimum": 1 } },
@@ -1096,7 +1099,7 @@
       "additionalProperties": false
     },
     "SessionPromoteParams": {
-      "description": "Writes a session's actions and assertions so far as a test: name is the test's name, language the test code's (typescript, against client/ts), path the file to write relative to plumb.toml (the daemon picks one beside the package's other suites when absent). The code finds elements by role and name only, opens with a comment linking the session's run, and contains no sleeps. Needs the promote capability. A session that used pass-through network cannot be promoted: it fails with capability_denied, whose next call is a tape recording.",
+      "description": "Writes a session's actions and assertions so far as a test: name is the test's name, language the test code's (typescript, against client/ts), path the file to write relative to plumb.toml (the daemon picks one beside the package's other suites when absent). The code finds elements by role and name only, opens with a comment linking the session's run, and contains no sleeps. Needs the promote capability. Promote before session.end, which forgets the session. A session that used pass-through network cannot be promoted, since its test could not replay: it fails with invalid_params. A forked session's test starts from the snapshot it was forked from, restored by name, and replays the parent's actions after it.",
       "type": "object",
       "required": ["session", "name", "language"],
       "properties": {
@@ -1122,10 +1125,10 @@
       "additionalProperties": false
     },
     "GraphGapsParams": {
-      "description": "Lists what a change leaves untested. base is the commit to compare the working tree with (the nearest ancestor with an accepted baseline when absent). lists narrows the reply to some of the lists. max_bytes bounds it.",
+      "description": "Lists what a change leaves untested. base is the revision to compare the working tree with (a full or short hash, a branch or tag), which the reply gives back as a full hash (the nearest ancestor with an accepted baseline when absent). lists narrows the reply to some of the lists. max_bytes bounds it.",
       "type": "object",
       "properties": {
-        "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "base": { "type": "string", "minLength": 1 },
         "lists": { "type": "array", "items": { "$ref": "#/$defs/GapList" }, "minItems": 1, "uniqueItems": true },
         "max_bytes": { "type": "integer", "minimum": 1 }
       },
@@ -1136,11 +1139,11 @@
       "enum": ["run", "unexercised", "unverified", "blocked"]
     },
     "GraphGapsResult": {
-      "description": "Each list's findings, for the lists asked for. bytes and handles as in every bounded reply.",
+      "description": "The resolved base commit and each list's findings: every list when lists was absent, otherwise the lists asked for. bytes and handles as in every bounded reply.",
       "type": "object",
       "required": ["base", "bytes", "handles"],
       "properties": {
-        "base": { "type": "string" },
+        "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
         "run": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
         "unexercised": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
         "unverified": { "type": "array", "items": { "$ref": "#/$defs/GapFinding" } },
@@ -1151,7 +1154,7 @@
       "additionalProperties": false
     },
     "GapFinding": {
-      "description": "One finding: a stable id, the graph node it is about (a test, a screen element, a service endpoint, a module), a one-line report, the tests involved, and the calls that would act on it, such as session.fork from the nearest snapshot for an unexercised element.",
+      "description": "One finding: an id stable across runs for the same base and change, the graph node it is about (a test, a screen element, a service endpoint, a module), a one-line report, the tests involved, and the calls that would act on it, such as session.fork from the nearest snapshot for an unexercised element.",
       "type": "object",
       "required": ["id", "target", "line", "next"],
       "properties": {

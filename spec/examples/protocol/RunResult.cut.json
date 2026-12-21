@@ -1,1 +1,1 @@
-{"outcome":"fail","run":"r21","items":[{"name":"npm:checkout::pays with a saved card","outcome":"fail","reason":"event 12 (tree): the total read 42.00 where the baseline read 40.00"}],"bytes":4096,"handles":["h:r21.items.1-212"]}
+{"outcome":"fail","run":"r21","items":[{"name":"npm:checkout::pays with a saved card","outcome":"fail","reason":"event 12 (tree): the total read 42.00 where the baseline read 40.00"}],"bytes":187,"handles":["h:r21.items.2-212"]}

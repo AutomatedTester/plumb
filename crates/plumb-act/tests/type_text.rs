@@ -118,6 +118,7 @@ async fn type_into(browser: &Chromium, tree: &WebTree, role: &str, name: &str, t
             ..Locator::default()
         },
         text: Some(text.into()),
+        max_bytes: None,
     }))
     .await
     .unwrap();

@@ -475,6 +475,33 @@ fn bounded_methods_take_a_limit_and_report_size_and_handles() {
     );
 }
 
+/// Each method's params are an object, so its MCP tool's input schema is one,
+/// and no param takes a name the CLI keeps for itself.
+#[test]
+fn every_method_takes_an_object_the_cli_can_spell() {
+    use plumb_protocol::protocol::Method;
+    let schema = read_json(&spec_dir().join("protocol.schema.json"));
+    let defs = &schema["$defs"];
+    for m in Method::ALL {
+        let name = m.as_str();
+        let [noun, verb] = m.cli_command();
+        for word in [noun, verb] {
+            assert!(
+                !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()),
+                "{name}: {word}"
+            );
+        }
+        let Some(def) = m.params_def() else { continue };
+        assert_eq!(defs[def]["type"], "object", "{name}");
+        for reserved in ["json", "daemon", "help"] {
+            assert!(
+                defs[def]["properties"].get(reserved).is_none(),
+                "{name} has a param named {reserved}"
+            );
+        }
+    }
+}
+
 #[test]
 fn capabilities_match_the_schema() {
     use plumb_protocol::protocol::Capability;

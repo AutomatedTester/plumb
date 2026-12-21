@@ -186,6 +186,8 @@ pub(crate) async fn perform(
         outcome: Outcome::Pass,
         received_by: aim.target,
         diff,
+        bytes: None,
+        handles: None,
     })
 }
 
@@ -580,6 +582,7 @@ mod tests {
             intent,
             locator,
             text: None,
+            max_bytes: None,
         }
     }
 
