@@ -1574,6 +1574,42 @@ mod tests {
     }
 
     #[test]
+    fn a_test_that_could_not_be_run_is_not_remembered_as_passed() {
+        let last = |reason: Option<&str>| NodeResult {
+            hash: "h".into(),
+            items: vec![RunItem {
+                name: "fake:app::pays".into(),
+                outcome: ItemOutcome::Skipped,
+                reason: reason.map(str::to_owned),
+            }],
+            millis: None,
+        };
+        // A suite reports a tool error as a TODO, which reads as skipped.
+        assert!(!last(Some("tool_error: capability_denied: needs real_clock")).stands());
+        assert!(last(Some("set PLUMB_BIN to run it")).stands());
+        assert!(last(None).stands());
+    }
+
+    #[test]
+    fn a_target_in_the_world_that_records_is_not_the_one_that_replays() {
+        let repo = world_repo();
+        let config = repo.driver().config().unwrap();
+        let hash = |recording: bool| {
+            let mut targets = repo.fake.targets.clone();
+            config
+                .apply(repo.dir.path(), &mut targets, recording)
+                .unwrap();
+            let of = |id: &str| targets.iter().find(|t| t.id == id).unwrap().stamps.clone();
+            (of("fake:app"), of("fake:lib"))
+        };
+        let (app, lib) = hash(false);
+        let (recording_app, recording_lib) = hash(true);
+        assert_ne!(app, recording_app);
+        // Its tests open no session.
+        assert_eq!(lib, recording_lib);
+    }
+
+    #[test]
     fn a_setup_change_reruns_exactly_the_targets_that_can_use_its_snapshot() {
         let repo = world_repo();
         let root = repo.dir.path();
