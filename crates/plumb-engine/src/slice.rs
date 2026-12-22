@@ -315,8 +315,9 @@ impl Scribe {
     }
 
     /// A span a service exported. One of a ready poll can come once the
-    /// slice is ready, since a span leaves after what it describes: none
-    /// of them is part of the run.
+    /// slice is ready, since a span leaves after what it describes, so
+    /// none of that trace is kept. That leaves out, too, what a worker that
+    /// a poll started does later, which its probe still records.
     fn span(&self, span: otlp::Span) {
         if self.closed.load(Ordering::SeqCst) || polls_ready(&span.origin) {
             return;
@@ -358,7 +359,8 @@ fn of(service: &str) -> Origin {
 /// What the probes report, written in the order it came, whether a call
 /// or the background task gets to it first.
 struct Reports {
-    /// The spans the services export.
+    /// The spans the services export, which come when they come: a span's
+    /// place is given by its trace.
     spans: Mutex<UnboundedReceiver<otlp::Span>>,
     rx: Mutex<UnboundedReceiver<HubEvent>>,
     scribe: Arc<Scribe>,
