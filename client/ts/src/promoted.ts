@@ -4,7 +4,7 @@
 // TODO, never a pass or a fail of the app.
 import { test as nodeTest } from "node:test";
 import { PlumbClient, PlumbError } from "./client.ts";
-import type { ErrorKind, Methods } from "./protocol.ts";
+import type { ErrorKind, Methods, SessionClient } from "./protocol.ts";
 import { PlumbToolError, Session, type Caller } from "./session.ts";
 
 /** Daemon error kinds that are not the app's failure. */
@@ -26,6 +26,8 @@ export interface Reporter {
 export interface PromotedOptions {
   /** The test's name as Plumb records its result (RunItem.name). */
   test?: string;
+  /** What drives the test's app; a browser when absent. */
+  client?: SessionClient;
   /** The dependency hash of the code the test runs on, recorded as its
    * run's: PLUMB_DEP_HASH, which test.run sets for the script. */
   depHash?: string;
@@ -42,6 +44,7 @@ export async function runPromoted(
   try {
     const params: Methods["session.new"]["params"] = {};
     if (options.test !== undefined) params.test = options.test;
+    if (options.client !== undefined) params.client = options.client;
     if (options.depHash !== undefined) params.dep_hash = options.depHash;
     const session = await Session.start(caller, params);
     let failed: { error: unknown } | undefined;
