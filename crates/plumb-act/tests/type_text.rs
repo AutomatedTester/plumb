@@ -19,7 +19,7 @@ use plumb_browser::{
 };
 use plumb_protocol::{
     protocol::{ActPerformParams, Intent, Locator, Node},
-    timeline::{RunOutcome, Stream},
+    timeline::{Origin, RunOutcome, Stream},
     tool::ToolResult,
 };
 use plumb_semantic::{web::WebTree, TreeSource};
@@ -39,7 +39,13 @@ impl TimelineWriter for Discard {
     fn run(&self) -> &str {
         "type-text"
     }
-    fn append(&self, _: Stream, _: Option<&str>, _: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        _: Stream,
+        _: Option<&str>,
+        _: Option<&Origin>,
+        _: Value,
+    ) -> ToolResult<u64> {
         Ok(0)
     }
     fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
