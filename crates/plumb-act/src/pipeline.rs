@@ -97,13 +97,9 @@ pub(crate) async fn perform(
         }
 
         let point = pick_point(actor, &root, target, session).await?;
-        actor
-            .browser
-            .perform_input(pointer(vec![json!({
-                "type": "pointerMove", "x": point.0, "y": point.1
-            })]))
-            .await?;
         if params.intent == Intent::Hover {
+            // The move is the hover itself: it waits for the action event,
+            // so all it sets off comes after that event and names it.
             break Aim {
                 target: target.id.clone(),
                 ancestors: ancestors(&root, &target.id),
@@ -112,6 +108,7 @@ pub(crate) async fn perform(
                 point: Some(point),
             };
         }
+        move_to(actor, point).await?;
 
         // Press only if nothing changed since aiming.
         let (now, _) = actor.tree.snapshot().await?;
@@ -154,6 +151,9 @@ pub(crate) async fn perform(
             settle_and_log(actor, presses, &cause).await? || pressed_to_new_page
         }
         Intent::Hover => {
+            if let Some(point) = aim.point {
+                move_to(actor, point).await?;
+            }
             // The probe marks no pointer move, and the browser sends none
             // when the pointer is already there: ask it to mark this one.
             let mark =
@@ -189,6 +189,12 @@ pub(crate) async fn perform(
         bytes: None,
         handles: None,
     })
+}
+
+async fn move_to(actor: &Actor<'_>, (x, y): (f64, f64)) -> ActResult<()> {
+    let to = json!({"type": "pointerMove", "x": x, "y": y});
+    actor.browser.perform_input(pointer(vec![to])).await?;
+    Ok(())
 }
 
 async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<bool> {

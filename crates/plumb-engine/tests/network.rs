@@ -498,7 +498,11 @@ async fn each_request_arrives_with_the_trace_its_event_has() {
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 
     let mut checked = 0;
+    let mut hover = Value::Null;
     for e in events(&c, &run).await {
+        if e["body"]["intent"] == "hover" {
+            hover = e["seq"].to_string().into();
+        }
         if e["stream"] != "network" || e["body"]["phase"] != "request" {
             continue;
         }
@@ -513,6 +517,9 @@ async fn each_request_arrives_with_the_trace_its_event_has() {
             of["span_id"].as_str().unwrap_or("none")
         );
         assert_eq!(*parent, named, "{e}");
+        if url.ends_with("/hovered") {
+            assert_eq!(e["cause"], hover, "a hover's requests name the hover");
+        }
         checked += 1;
     }
     assert_eq!(checked, 34);
