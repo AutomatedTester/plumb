@@ -215,8 +215,9 @@ async fn up_reports_its_address_and_answers_the_protocol() {
 #[tokio::test]
 async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
     // Shutting down closes the browsers the daemon keeps warm, which a
-    // process killed outright leaves running, with their profiles.
-    for signal in ["TERM", "INT"] {
+    // process killed outright leaves running, with their profiles. A
+    // closed terminal (HUP) stops it the same way.
+    for signal in ["TERM", "INT", "HUP"] {
         let repo = tempfile::tempdir().unwrap();
         let mut child = plumb()
             .current_dir(repo.path())
