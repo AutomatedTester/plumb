@@ -60,6 +60,7 @@ globalThis.__plumbProbe = {
   | `mark` | `null` |
   | `clock.advance` | `ProbeClockState`: `{ now_ms, fired, pending, next_due_ms }` |
   | `clock.now` | `ProbeClockState` |
+  | `navigation.ended` | `null` |
 
   `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
   `Node`'s `bounds`. `register` declares app work: periodic work is never
@@ -67,6 +68,9 @@ globalThis.__plumbProbe = {
   work registered through it keeps the page busy until the page unloads;
   the daemon sends `register` only for periodic work. Non-periodic work is
   declared by the app in the page, where it gets a function that ends it.
+
+- `navigation.ended` tells the top-level document that its navigation to
+  `url` is over and brought no new page (see "Leaving the page").
 
 - A missing hook, a missing handler, a thrown error or a rejected promise
   is a tool error, never a pass or a fail.
@@ -111,6 +115,21 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   the page's own handlers run. The daemon settles on the idle after it,
   as it does after an input's mark. A push runs in a service worker,
   which has no probe; platforms.md says how Plumb settles after one.
+
+## Leaving the page
+
+When the page sets off for another one (a link, a form, `location.href`),
+the top-level document's probe reports `busy` with the reason `navigation`
+from that moment, before the browser asks the server for anything. It stays
+busy until the new page's probe takes over, so the old page is never taken
+for settled while the new one is on its way. A change within the document
+(a fragment, `history.pushState`) is not a navigation here.
+
+A page is not told of a navigation that brings no page: a download, an
+answer with no content (204 or 205), or a failure. The browser tells the
+daemon, which sends `navigation.ended` with the URL the page set off for.
+The probe then stops waiting, unless it has since set off for another URL.
+A navigation the page itself hears was aborted needs no command.
 
 ## The clock probe
 
