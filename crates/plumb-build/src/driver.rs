@@ -599,7 +599,7 @@ impl Config {
         self.world.is_some() || self.build.targets.values().any(|t| t.world)
     }
 
-    fn services(&self) -> ServicesConfig {
+    pub(crate) fn services(&self) -> ServicesConfig {
         ServicesConfig {
             services: self.services.clone(),
             slices: self.slices.clone(),

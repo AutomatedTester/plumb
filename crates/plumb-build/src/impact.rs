@@ -13,7 +13,7 @@ use plumb_protocol::{protocol::ItemOutcome, tool::ToolResult};
 
 use crate::driver::{Config, Driver};
 use crate::graph::Graph;
-use crate::{cargo, components, npm, world, Target};
+use crate::{cargo, components, npm, services, world, Target};
 
 /// How the working tree differs from a base commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -192,6 +192,7 @@ fn read_at_the_root<'a>(targets: &'a [Target], name: &str) -> Vec<&'a Target> {
         readers
             .iter()
             .any(|(prefix, files)| t.id.starts_with(prefix) && files.contains(&name))
+            || (t.id.starts_with(services::SERVICE) && services::is_lockfile(name))
     };
     targets.iter().filter(|t| reads(t)).collect()
 }
@@ -226,6 +227,8 @@ fn changed_by_config(
             out.push((t.id.clone(), table));
         }
     }
+
+    out.extend(services::changed(&now.services(), &then.services()));
 
     let known = owner.keys().cloned().collect();
     let base = world::targets(root, &then.world.unwrap_or_default(), &known).unwrap_or_default();
