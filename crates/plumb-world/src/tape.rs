@@ -40,7 +40,9 @@ pub fn tape_path(
 /// The path of the tape of a test whose name does not say which suite
 /// file it is in, such as `@plumb/e2e::runs > lists them`:
 /// `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of the
-/// name after the first `::` (spec/world.md, "Tapes").
+/// name after the first `::` (spec/world.md, "Tapes"). The test of a
+/// component, `component:<name>::...`, keeps its whole name: a package can
+/// have several components.
 pub fn tape_path_by_name(
     package: &Path,
     tapes_dir: Option<&str>,
@@ -54,7 +56,10 @@ pub fn tape_path_by_name(
         return Err(WorldError::BadTapePath(dir.to_owned()));
     }
     // Package names hold no ':', so the first `::` ends the package.
-    let test = test.split_once("::").map_or(test, |(_, t)| t);
+    let test = match test.split_once("::") {
+        Some((of, title)) if !of.starts_with("component:") => title,
+        _ => test,
+    };
     Ok(package.join(dir).join(format!("{}.json", file_name(test))))
 }
 

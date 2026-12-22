@@ -280,7 +280,7 @@ async fn a_components_fetches_are_answered_from_its_tests_tape() {
             "tapes"
         };
         let test = "component:badge::shows what the api says";
-        let tape = json!({"test": test, "recorded_at": "2026-01-01T00:00:00Z", "entries": [{
+        let tape = json!({"version": 1, "test": test, "recorded_at": "2026-01-01T00:00:00Z", "entries": [{
             "request": {"method": "GET", "url": "http://components.test/api/outcome"},
             "response": {"status": 200, "headers": {"content-type": "text/plain"}, "body": "taped"},
         }]});
@@ -304,19 +304,18 @@ async fn a_components_fetches_are_answered_from_its_tests_tape() {
 async fn a_component_test_records_its_tape_in_its_package() {
     let Some(options) = browser() else { return };
     let real = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/outcome", real.local_addr().unwrap());
+    let app = format!("http://{}/", real.local_addr().unwrap());
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut stream, _)) = real.accept().await {
             let _ = stream.read(&mut [0; 4096]).await;
-            let answer = "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\n\
-                          content-type: text/plain\r\ncontent-length: 4\r\n\
+            let answer = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 4\r\n\
                           connection: close\r\n\r\nreal";
             let _ = stream.write_all(answer.as_bytes()).await;
         }
     });
     let dir = repo("");
-    write(dir.path(), "web/badge.ts", &fetching(&url));
+    write(dir.path(), "web/badge.ts", &fetching("/outcome"));
     let driver = Driver::new(dir.path()).with_adapter(Components::new(dir.path()));
     let engine = Wired::new(driver, dir.path().join("timelines"))
         .unwrap()
@@ -326,13 +325,19 @@ async fn a_component_test_records_its_tape_in_its_package() {
         daemon: Daemon::new(engine),
     };
     let (s, _) = c.session("component:badge::records").await;
+    // The component's page is on the origin of the app open before it.
+    c.ok(Method::AppOpen, json!({"session": s, "url": app}))
+        .await;
     c.mount(&s, json!({})).await.unwrap();
     assert!(c.shows(&s, "status", "Outcome: real").await);
     c.ok(Method::SessionEnd, json!({"session": s})).await;
     let tape = std::fs::read_to_string(dir.path().join("tapes/component-badge--records.json"));
     let tape: Value = serde_json::from_str(&tape.unwrap()).unwrap();
-    assert_eq!(tape["entries"][0]["request"]["url"], url, "{tape:#}");
-    assert_eq!(tape["entries"].as_array().unwrap().len(), 1);
+    let entries = tape["entries"].as_array().unwrap().iter();
+    let urls: Vec<_> = entries.map(|e| &e["request"]["url"]).collect();
+    assert!(urls.contains(&&json!("{app}/outcome")), "{tape:#}");
+    // The harness page is Plumb's own.
+    assert!(!tape.to_string().contains("__plumb"), "{tape:#}");
 }
 
 #[tokio::test]
