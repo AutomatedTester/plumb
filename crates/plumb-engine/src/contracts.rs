@@ -24,7 +24,7 @@ use std::{
     },
 };
 
-use plumb_build::files;
+use plumb_build::{components::is_root_tape, files};
 use plumb_daemon::engine::{EngineResult, Session};
 use plumb_protocol::{
     protocol::{
@@ -144,7 +144,7 @@ fn answers(entry: &TapeEntry, service: &str) -> bool {
 }
 
 /// The tapes at `paths`, or else every tape: the files of each npm
-/// package's tapes directory.
+/// package's tapes directory, and those of components at the root.
 fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineResult<Vec<Held>> {
     let mut found = BTreeSet::new();
     if let Some(paths) = paths {
@@ -171,6 +171,10 @@ fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineR
         let most = dir(world.and_then(|w| w.tapes.as_ref()));
         let most = most.unwrap_or_else(|| "tapes".into());
         let dirs: BTreeSet<String> = overridden.chain([most]).collect();
+        let in_dir = |dir: PathBuf| {
+            let files = std::fs::read_dir(dir).into_iter().flatten();
+            files.flatten().map(|f| f.path())
+        };
         for manifest in files::walk_code(root)? {
             let Some(package) = manifest
                 .parent()
@@ -179,12 +183,12 @@ fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineR
                 continue;
             };
             for dir in &dirs {
-                let Ok(tapes) = std::fs::read_dir(package.join(dir)) else {
-                    continue;
-                };
-                let tapes = tapes.flatten().map(|f| f.path());
+                let tapes = in_dir(package.join(dir));
                 found.extend(tapes.filter(|f| f.extension().is_some_and(|e| e == "json")));
             }
+        }
+        for dir in &dirs {
+            found.extend(in_dir(root.join(dir)).filter(|f| is_root_tape(f)));
         }
     }
     let read = |path: PathBuf| {
