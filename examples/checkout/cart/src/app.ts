@@ -227,11 +227,13 @@ async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
     const placed = Number(rows[0].id);
     return { number: placed, email: await deps.queue.enqueue(db, "order-email", { order: placed }) };
   });
+  deps.queue.queued("order-email", email);
   try {
-    // Read before the job can run, so the reply says the same every time.
+    // Read before this payment runs the queue, so one payment on its own
+    // replies the same every time.
     return json(201, { order: await orderView(deps, number) });
   } finally {
-    deps.queue.due("order-email", email).catch((error: unknown) => console.error("the queue failed:", error));
+    deps.queue.kick().catch((error: unknown) => console.error("the queue failed:", error));
   }
 }
 

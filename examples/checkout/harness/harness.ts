@@ -2,7 +2,8 @@
 // started at the repository's root, so the root plumb.toml's [world]
 // applies: the network is gated, the web client's page and script come
 // from fixtures over dist/web, and everything it asks the cart service
-// for comes from the test's tape in tapes/. No service runs.
+// for comes from the test's tape in tapes/. No service runs, except for the
+// API's tests (apiSuite), which run both and no browser.
 //
 // PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
 // fresh Postgres, the pricing and cart services, and the daemon runs with

@@ -101,7 +101,9 @@ recorded is not sent again), and a failed job waits for the service's
 periodic work, `order-email-retry`, every 10 minutes
 (`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. The queue reports each job to
 Plumb's probe when it is loaded, so a request settles once the receipt it
-queued is sent. Times come from the service's
+queued is sent. The retry is still a plain `setInterval`, which the cart
+does not yet tell the probe is its periodic work, so advancing the clock to
+the next timer can stop at it. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa

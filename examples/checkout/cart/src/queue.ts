@@ -44,7 +44,7 @@ export class Queue {
   }
 
   /** Adds a job and returns its id; it is due once `db`'s transaction
-   * commits, which the caller then says with `due`. */
+   * commits, which the caller then says at once with `queued`. */
   async enqueue(db: Queryable, kind: string, payload: unknown): Promise<string> {
     const { rows } = await db.query(
       "INSERT INTO jobs (kind, payload, created_at, updated_at) VALUES ($1, $2, $3, $3) RETURNING id",
@@ -53,11 +53,11 @@ export class Queue {
     return rows[0].id;
   }
 
-  /** Runs what is due, now that the transaction that added job `id` has
-   * committed. */
-  due(kind: string, id: string): Promise<void> {
+  /** Tells Plumb that the transaction that added job `id` has committed.
+   * Call it before awaiting anything else: from the commit on, a drain
+   * already under way can claim the job. */
+  queued(kind: string, id: string): void {
     reported(kind, id).queued();
-    return this.kick();
   }
 
   /** Queues again the jobs a crash left running, then runs what is due. */
@@ -119,8 +119,8 @@ export class Queue {
       await reported(job.kind, job.id).run(async () => {
         if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
         await handler(job.payload);
+        await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
       });
-      await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await this.#pool.query("UPDATE jobs SET status = 'failed', last_error = $2, updated_at = $3 WHERE id = $1", [job.id, message, this.#now()]);
