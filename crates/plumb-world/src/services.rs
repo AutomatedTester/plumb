@@ -60,6 +60,9 @@ pub const MAX_BODY: usize = 16 * 1024 * 1024;
 /// The process name of the requests Plumb itself sends in at the edge.
 pub const EDGE: &str = "plumb";
 
+/// The process name of the page a slice runs behind.
+pub const BROWSER: &str = "browser";
+
 /// Headers that belong to one connection, or that the gate writes itself.
 const HOP_HEADERS: [&str; 9] = [
     "connection",
@@ -160,7 +163,7 @@ pub type Sink = Arc<dyn Observer>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCall {
     pub request: String,
-    /// The calling service, or [`EDGE`].
+    /// The calling service, [`BROWSER`] or [`EDGE`].
     pub from: String,
     pub to: String,
     pub method: String,
@@ -191,6 +194,18 @@ pub struct Outgoing {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub trace: TraceContext,
+}
+
+/// A request a page in the browser makes to a service of the slice.
+#[derive(Debug, Clone)]
+pub struct PageRequest {
+    pub service: String,
+    pub method: String,
+    /// The path and query, from `/`.
+    pub path: String,
+    /// As the browser sends them, `host` included.
+    pub headers: HeaderMap,
+    pub body: Bytes,
 }
 
 /// A service's whole answer.
@@ -313,6 +328,13 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Tells the sink a step, unless the browser records it itself.
+    fn tell(&self, step: Step) {
+        if step.origin.process != BROWSER {
+            self.sink.step(step);
+        }
+    }
+
     fn notify(&self) {
         self.changed.send_modify(|n| *n += 1);
     }
@@ -414,7 +436,7 @@ impl ServiceGate {
             span_id: Some(out.trace.span_id),
             ..Origin::process(EDGE)
         };
-        let mut call = Call::open(
+        let call = Call::open(
             &self.shared,
             EDGE,
             &out.service,
@@ -423,12 +445,18 @@ impl ServiceGate {
             origin,
         );
         let asked = Asked {
+            host: None,
             to: out.service,
             method: out.method,
             path: out.path,
             headers,
             body: out.body.into(),
         };
+        self.ended(call, asked).await
+    }
+
+    /// Asks the service itself, and ends the call with what came of it.
+    async fn ended(&self, mut call: Call<'_>, asked: Asked) -> Result<Answer, SendError> {
         let _ = call.asked(&asked, |_| Ok(Decision::Open));
         let answer = self.shared.forward(&asked).await;
         self.shared.answering(&asked.to).await;
@@ -446,6 +474,60 @@ impl ServiceGate {
                 Err(SendError::Plumb(why))
             }
         }
+    }
+
+    /// The service of the slice that `url` names, and the path asked of it:
+    /// `http://<service>/...`, as services know each other, or its declared
+    /// port on this machine.
+    pub fn names(&self, url: &str) -> Option<(String, String)> {
+        let uri: hyper::Uri = url.split('#').next()?.parse().ok()?;
+        if uri.scheme_str() != Some("http") {
+            return None;
+        }
+        let (host, port) = (uri.host()?, uri.port_u16().unwrap_or(80));
+        let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        let mut services = self.shared.options.services.iter();
+        let (name, _) = services.find(|(name, service)| {
+            let named = port == 80 && name.eq_ignore_ascii_case(host);
+            service.in_slice && (named || (local && service.port == port))
+        })?;
+        let path = uri.path_and_query().map_or("/", |p| p.as_str());
+        Some((name.clone(), path.to_owned()))
+    }
+
+    /// Passes a page's request to its service, and gives its answer. The
+    /// call is open from when this is first polled. Its steps are not told:
+    /// the browser reports its own requests. Dropped before it ends, it
+    /// closes the service's connection, as a browser that gives up does.
+    pub async fn ask(&self, request: PageRequest) -> Result<Answer, SendError> {
+        let (method, path) = (&request.method, &request.path);
+        let traced = request.headers.get("traceparent");
+        let (trace_id, span_id) = traced.and_then(trace_and_span).unzip();
+        let origin = Origin {
+            trace_id,
+            span_id,
+            ..Origin::process(BROWSER)
+        };
+        let call = Call::open(
+            &self.shared,
+            BROWSER,
+            &request.service,
+            method,
+            path,
+            origin,
+        );
+        let mut headers = request.headers;
+        // So that answers come as text.
+        headers.remove("accept-encoding");
+        let asked = Asked {
+            host: headers.get("host").cloned(),
+            to: request.service,
+            method: request.method,
+            path: request.path,
+            headers,
+            body: request.body,
+        };
+        self.ended(call, asked).await
     }
 
     /// The calls not answered yet, in the order they came.
@@ -578,7 +660,7 @@ fn check_faults(options: &Options) -> ToolResult<()> {
             | Fault::Drop { matches, .. }
             | Fault::Reorder { matches, .. } => matches.from.iter().collect(),
         };
-        let known = |side: &str| side == "browser" || options.services.contains_key(side);
+        let known = |side: &str| side == BROWSER || options.services.contains_key(side);
         if let Some(side) = sides.into_iter().find(|side| !known(side)) {
             return Err(ToolError::Internal(format!(
                 "plumb.toml: fault {index} of the test's world names {side:?}, which is neither \
@@ -661,6 +743,8 @@ async fn accept(
 
 /// One request, as the gate passes it on.
 struct Asked {
+    /// The `Host` its service hears; its own address when `None`.
+    host: Option<HttpValue>,
     to: String,
     method: String,
     path: String,
@@ -716,6 +800,7 @@ impl Shared {
         // So that answers are recorded, and taped, as text.
         headers.remove("accept-encoding");
         let asked = Asked {
+            host: None,
             to,
             method,
             path,
@@ -837,7 +922,8 @@ impl Shared {
                 headers.append(name.clone(), value.clone());
             }
         }
-        if let Ok(host) = HttpValue::from_str(&format!("localhost:{port}")) {
+        let own = || HttpValue::from_str(&format!("localhost:{port}")).ok();
+        if let Some(host) = asked.host.clone().or_else(own) {
             headers.insert("host", host);
         }
         headers.insert("connection", HttpValue::from_static("close"));
@@ -964,7 +1050,7 @@ impl<'a> Call<'a> {
             self.faults = state.faults.apply(&from, &self.to, method, url);
             self.base.faults.clone_from(&self.faults.refs);
         }
-        self.shared.sink.step(Step {
+        self.shared.tell(Step {
             body: not_empty(&asked.body),
             ..self.base.clone()
         });
@@ -1018,7 +1104,7 @@ impl<'a> Call<'a> {
         let mut state = self.shared.lock();
         state.open.remove(&self.id);
         state.holding.remove(&self.id);
-        self.shared.sink.step(step);
+        self.shared.tell(step);
         then(&mut state);
         drop(state);
         self.shared.notify();
