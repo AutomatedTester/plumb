@@ -278,9 +278,11 @@ service's contracts without running any client test, in either direction:
   `receiver`, and what is compared is each call it makes to another service
   as it starts and as it answers them. The tape answers each call with the
   first entry not yet used with the same method and URL, and the call is
-  compared with that entry's request. It keeps its contract if it keeps
-  that of any entry on the tape with the same method and URL: a tape does
-  not say who called, and calls can change order.
+  compared with that entry's request. A call that breaks the contract with
+  that entry still keeps it if another entry on the tape with the same
+  method and URL shows its whole shape: a tape does not say who called, and
+  calls can change order. An entry shows nothing of a key it lacks, of a
+  null, or of the items of an array it has empty.
   - The service's own responses are not compared.
   - A call the tape has no entry left for breaks the contract, since
     nothing says its receiver accepts it, and ends the check of that tape.
