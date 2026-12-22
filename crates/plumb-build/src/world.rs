@@ -607,6 +607,20 @@ mod tests {
     }
 
     #[test]
+    fn an_override_reaches_a_target_by_the_name_its_tests_go_by() {
+        let w = world(
+            r#"[world.snapshots.mobile]
+               setup = "s/mobile.ts"
+               [[world.overrides]]
+               tests = "@plumb/e2e::mobile *"
+               snapshot = "mobile""#,
+        );
+        let mobile = ["world:snapshot:mobile", "world:table"];
+        assert_eq!(used_by(&w, "npm:@plumb/e2e"), mobile);
+        assert_eq!(used_by(&w, "npm:@plumb/client"), ["world:table"]);
+    }
+
+    #[test]
     fn prefix_matching() {
         assert!(could_match_prefix("*", "npm:a::"));
         assert!(could_match_prefix("npm:a::x*", "npm:a::"));
