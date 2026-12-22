@@ -1,0 +1,142 @@
+//! What `graph.gaps` asks of the repository's git: which commit a revision
+//! names, how the working tree differs from it, and what lies behind it.
+
+use std::{cell::RefCell, collections::HashMap, path::Path, process::Command};
+
+use plumb_build::impact::Edits;
+use plumb_diverge::baseline::Ancestry;
+use plumb_protocol::tool::{ToolError, ToolResult};
+
+/// `git <args>` at `root`: its output, or `None` when it failed.
+fn git(root: &Path, args: &[&str]) -> ToolResult<Option<Vec<u8>>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| ToolError::Internal(format!("run git: {e}")))?;
+    Ok(out.status.success().then_some(out.stdout))
+}
+
+/// The commit `name` (a hash, a branch, a tag) names, in full; `None` when
+/// it names none.
+pub(crate) fn resolve(root: &Path, name: &str) -> ToolResult<Option<String>> {
+    let commit = format!("{name}^{{commit}}");
+    let args = ["rev-parse", "--verify", "-q", "--end-of-options", &commit];
+    let out = git(root, &args)?;
+    Ok(out
+        .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+        // `^trunk` verifies too, as a commit to leave out.
+        .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// The history behind one commit, read in one go, so how far back many
+/// commits lie costs git nothing more.
+pub(crate) struct History {
+    /// Each commit's place in `parents`.
+    at: HashMap<String, usize>,
+    parents: Vec<Vec<usize>>,
+    distances: RefCell<HashMap<usize, u64>>,
+}
+
+impl History {
+    /// The history behind `commit`, a full commit id, itself included.
+    pub(crate) fn behind(root: &Path, commit: &str) -> ToolResult<History> {
+        let out = git(root, &["rev-list", "--parents", commit, "--"])?
+            .ok_or_else(|| ToolError::Internal(format!("git rev-list {commit} failed")))?;
+        let text = String::from_utf8_lossy(&out);
+        let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(' ').collect()).collect();
+        let at: HashMap<String, usize> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, ids)| (ids[0].to_owned(), i))
+            .collect();
+        let parents = lines
+            .iter()
+            .map(|ids| {
+                ids[1..]
+                    .iter()
+                    .filter_map(|p| at.get(*p).copied())
+                    .collect()
+            })
+            .collect();
+        Ok(History {
+            at,
+            parents,
+            distances: RefCell::default(),
+        })
+    }
+
+    /// How many commits `ancestor` lies behind, as `git rev-list --count
+    /// <ancestor>..<commit>` counts them; `None` when it is not behind it.
+    pub(crate) fn back_to(&self, ancestor: &str) -> Option<u64> {
+        let from = *self.at.get(ancestor)?;
+        if let Some(known) = self.distances.borrow().get(&from) {
+            return Some(*known);
+        }
+        let mut seen = vec![false; self.parents.len()];
+        seen[from] = true;
+        let (mut todo, mut shared) = (vec![from], 0);
+        while let Some(i) = todo.pop() {
+            shared += 1;
+            for &p in &self.parents[i] {
+                if !std::mem::replace(&mut seen[p], true) {
+                    todo.push(p);
+                }
+            }
+        }
+        let distance = self.parents.len() as u64 - shared;
+        self.distances.borrow_mut().insert(from, distance);
+        Some(distance)
+    }
+}
+
+/// Distances to the commit whose history this is; any other is not known.
+impl Ancestry for History {
+    fn distance(&self, ancestor: &str, commit: &str) -> ToolResult<Option<u64>> {
+        // git lists the commit asked about first.
+        Ok((self.at.get(commit) == Some(&0))
+            .then(|| self.back_to(ancestor))
+            .flatten())
+    }
+}
+
+/// The repository's branches and tags.
+pub(crate) fn names(root: &Path) -> Vec<String> {
+    let args = ["for-each-ref", "--format=%(refname:short)"];
+    let out = git(root, &args).ok().flatten().unwrap_or_default();
+    String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// How the working tree at `root` differs from `base`, a full commit id:
+/// committed, staged, unstaged and untracked changes alike, less what
+/// `.gitignore` leaves out.
+pub(crate) fn edits(root: &Path, base: &str) -> ToolResult<Edits> {
+    let must = |args: &[&str]| {
+        git(root, args)?
+            .ok_or_else(|| ToolError::Internal(format!("git {} failed", args.join(" "))))
+    };
+    // A rename is a removal and an addition: both places changed.
+    let changed = must(&[
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--relative",
+        "-z",
+        base,
+        "--",
+    ])?;
+    let untracked = must(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let files = [changed, untracked]
+        .iter()
+        .flat_map(|out| out.split(|b| *b == 0))
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned().into())
+        .collect();
+    let config = git(root, &["show", &format!("{base}:./plumb.toml")])?
+        .map(|text| String::from_utf8_lossy(&text).into_owned());
+    Ok(Edits { files, config })
+}
