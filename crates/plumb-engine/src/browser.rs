@@ -9,10 +9,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,15 +21,12 @@ use plumb_browser::{
     BrowserSession,
 };
 use plumb_build::components::page_url;
-use plumb_daemon::{
-    capability_denied,
-    engine::{EngineResult, Session},
-};
+use plumb_daemon::engine::{EngineResult, Session};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, Capability, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, ComponentMountParams, ComponentMountResult, Error, ErrorKind, Node, Outcome,
+        AssertResult, AssertStateParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        ComponentMountParams, ComponentMountResult, Error, ErrorKind, Node, Outcome,
         ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
     },
     timeline::{
@@ -49,7 +43,8 @@ use serde_json::{json, Value};
 use crate::{
     components::Built,
     gate::{self, SessionGate},
-    world::{self, SessionClock},
+    verdict::{self, Verdict},
+    world::{self, Admitted, SessionClock},
 };
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
@@ -100,12 +95,6 @@ const LOAD_CEILING: Duration = Duration::from_secs(30);
 
 /// How long a frame may take before the call goes on without it.
 const FRAME_CEILING: Duration = Duration::from_secs(5);
-
-/// Worst outcome so far, as a number so it can be raised without a lock.
-/// Ranked so the worst is the largest: a fail outranks a tool error.
-const PASS: u8 = 0;
-const TOOL_ERROR: u8 = 1;
-const FAIL: u8 = 2;
 
 /// The session's run, remembering the last action appended to it so the
 /// frame taken once that action settles can name it as its cause.
@@ -167,7 +156,7 @@ struct Live {
     tree: WebTree,
     writer: Arc<Tracked>,
     recorder: Recorder,
-    worst: AtomicU8,
+    verdict: Verdict,
     /// When the session started, for a real clock's `t`.
     started: Instant,
     /// Whether `app.open` has been called: a snapshot is restored only
@@ -281,27 +270,9 @@ impl Live {
         }
     }
 
-    /// Notes how a call went, so the run's outcome is the worst of them. A
-    /// failed check fails the run; an error that is the tool's makes it a
-    /// tool error, unless something already failed.
+    /// Notes how a call went, so the run's outcome is the worst of them.
     fn note<T>(&self, result: &EngineResult<T>, outcome: impl Fn(&T) -> Outcome) {
-        let seen = match result {
-            Ok(value) => match outcome(value) {
-                Outcome::Pass => return,
-                Outcome::Fail => FAIL,
-                Outcome::ToolError => TOOL_ERROR,
-            },
-            Err(e) => match e.data.kind {
-                // The app's: the element is not there, or not usable.
-                ErrorKind::NotFound | ErrorKind::Ambiguous | ErrorKind::NotActionable => FAIL,
-                // Plumb's: it could not tell.
-                ErrorKind::ToolError | ErrorKind::NotImplemented | ErrorKind::NotIdle => TOOL_ERROR,
-                // The caller's mistake says nothing about the app.
-                _ => return,
-            },
-        };
-        // Fail outranks a tool error: the app was shown to be wrong.
-        self.worst.fetch_max(seen, Ordering::SeqCst);
+        self.verdict.note(result, outcome);
     }
 }
 
@@ -452,7 +423,7 @@ impl Browsers {
                 None,
                 json!({"tool_error": "the engine shut down before the session ended"}),
             );
-            live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+            live.verdict.tool_error();
             let _ = self.finish(live).await;
         }
         while closing.join_next().await.is_some() {}
@@ -522,75 +493,14 @@ impl Browsers {
         run: RunOptions,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        // What the session was granted, before anything starts: a denial
-        // is the caller's to fix, not Plumb's failure.
         let world = world::for_session(self.world.as_ref(), session.test.as_deref());
-        let session_clock = world::clock(world.as_ref())?;
-        let granted = |c: Capability| session.capabilities.contains(&c);
-        let open = world
-            .as_ref()
-            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
-        let uncontrolled = open || world.is_none();
-        let real_clock = !matches!(session_clock, SessionClock::Virtual(_));
-        // Without a world nothing is gated, so nothing is recorded.
-        let recording = self.tapes == plumb_world::gate::Mode::Record && world.is_some();
-        // One denial names every capability the session lacks, in
-        // Capability::ALL order, each with its reason.
-        let needs = [
-            (
-                Capability::PassThrough,
-                uncontrolled,
-                if world.is_none() {
-                    "the repository's plumb.toml has no [world], so every request goes to the \
-                     real network"
-                } else {
-                    "the session's world is open (network = \"open\"), so every request goes \
-                     to the real network"
-                },
-            ),
-            (
-                Capability::Record,
-                recording,
-                "this daemon records tapes from the real network",
-            ),
-            (
-                Capability::RealClock,
-                real_clock,
-                if world.is_none() {
-                    "the repository's plumb.toml has no [world], so the session runs on a real \
-                     clock"
-                } else {
-                    "the session's world runs on a real clock"
-                },
-            ),
-        ];
-        let lacking: Vec<(Capability, &str)> = needs
-            .into_iter()
-            .filter(|&(c, needed, _)| needed && !granted(c))
-            .map(|(c, _, why)| (c, why))
-            .collect();
-        if !lacking.is_empty() {
-            let capabilities: Vec<Capability> = lacking.iter().map(|&(c, _)| c).collect();
-            let why = lacking
-                .iter()
-                .map(|&(_, why)| why)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(capability_denied(
-                &capabilities,
-                &session.capabilities,
-                &why,
-            ));
-        }
-        // Without pass_through, the world's pass-through hosts are closed:
-        // their requests are refused by name, like any undeclared request.
-        let mut closed = Vec::new();
-        let world = world.map(|mut w| {
-            if !granted(Capability::PassThrough) {
-                closed = w.pass_through.take().unwrap_or_default();
-            }
-            w
-        });
+        let Admitted {
+            world,
+            clock: session_clock,
+            closed,
+            recording,
+            open,
+        } = world::admit(session, world, self.tapes)?;
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
                 "no browser: set PLUMB_CHROMEDRIVER to a chromedriver matching your Chrome \
@@ -646,20 +556,7 @@ impl Browsers {
         let probes = async {
             record::subscribe(tab.bidi(), tab.context()).await?;
             if !closed.is_empty() {
-                writer.append(
-                    Stream::Log,
-                    None,
-                    json!({
-                        "level": "info",
-                        "source": "plumb",
-                        "text": format!(
-                            "pass-through hosts {} are closed, so their requests are {}: the \
-                             session was not granted the pass_through capability",
-                            closed.join(", "),
-                            if recording { "recorded to the tape" } else { "refused by name" },
-                        ),
-                    }),
-                )?;
+                writer.append(Stream::Log, None, world::closed_hosts(&closed, recording))?;
             }
             // Before any page loads: every request of the test is gated.
             let gate = match &world {
@@ -727,7 +624,7 @@ impl Browsers {
             tree,
             writer,
             recorder,
-            worst: AtomicU8::new(PASS),
+            verdict: Verdict::default(),
             opened: std::sync::atomic::AtomicBool::new(false),
             idle_preload: tokio::sync::Mutex::new(idle),
             started,
@@ -771,7 +668,7 @@ impl Browsers {
         if let Some(gate) = gate {
             let finished = gate.finish().await;
             if !finished.refused.is_empty() {
-                live.worst.fetch_max(FAIL, Ordering::SeqCst);
+                live.verdict.fail();
             }
             for e in &finished.tool_errors {
                 let _ = live
@@ -779,19 +676,17 @@ impl Browsers {
                     .append(Stream::Log, None, json!({"tool_error": e}));
             }
             if !finished.tool_errors.is_empty() {
-                live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+                live.verdict.tool_error();
                 // Its intercept or data collector may still be in the
                 // browser, which would hold up the next session's requests.
                 clean = false;
             }
         }
         let stopped = live.recorder.stop().await;
-        let outcome = match live.worst.load(Ordering::SeqCst) {
-            FAIL => RunOutcome::Fail,
-            TOOL_ERROR => RunOutcome::ToolError,
-            _ if stopped.is_err() => RunOutcome::ToolError,
-            _ => RunOutcome::Pass,
-        };
+        if stopped.is_err() {
+            live.verdict.tool_error();
+        }
+        let outcome = live.verdict.outcome();
         clean &= stopped.is_ok() && outcome != RunOutcome::ToolError;
         let finished = live.writer.finish(outcome);
         // The tree source holds the tab too; once it is gone this is the
@@ -928,7 +823,15 @@ impl Browsers {
         params: AssertHistoryParams,
     ) -> EngineResult<AssertResult> {
         let live = self.get(session).await?;
-        let result = plumb_act::assert_history(store, &session.run, &params);
+        let mut matchers = std::iter::once(&params.subject).chain(&params.other);
+        let result = if matchers.any(|m| m.stream == Stream::Service) {
+            // Its `never` would pass whatever a service did.
+            let what = "checks on the service stream in a session with a browser, whose run \
+                        records no services";
+            Err(ToolError::NotImplemented(what).into())
+        } else {
+            plumb_act::assert_history(store, &session.run, &params)
+        };
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
         with_evidence(&live, result).await
@@ -1445,15 +1348,7 @@ impl Live {
         };
         let told = self.refusals_told.swap(refused.len(), Ordering::SeqCst);
         let new = refused.get(told..).unwrap_or_default();
-        if !new.is_empty() {
-            let names = new.join(", ");
-            assert.detail = if assert.outcome != Outcome::Pass {
-                format!("{}; and nothing in [world] answers {names}", assert.detail)
-            } else {
-                format!("nothing in [world] answers {names}")
-            };
-            assert.outcome = Outcome::Fail;
-        }
+        verdict::with_refusals(&mut assert, new);
         Ok(assert)
     }
 }

@@ -889,6 +889,7 @@ dependencies = [
  "plumb-gaps",
  "plumb-protocol",
  "plumb-semantic",
+ "plumb-service",
  "plumb-timeline",
  "plumb-world",
  "serde",
