@@ -2055,3 +2055,76 @@ async fn a_session_that_records_its_services_cannot_be_promoted() {
     assert!(error.message.contains("records its tape"), "{error:?}");
     api.end().await;
 }
+
+/// Has the tape of the tests' one test say that pricing was asked for
+/// `lines`.
+fn retape(dir: &Path, lines: Value) {
+    let path = dir.join("web/tapes/orders.json");
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let request = &mut tape["entries"][0]["request"];
+    assert_eq!(request["url"], "http://pricing/quote");
+    request["body"] = json!(json!({"lines": lines}).to_string());
+    std::fs::write(&path, tape.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_run_says_how_a_service_s_call_differs_from_the_taped_one() {
+    let dir = taped_shop("slice = \"shop\"").await;
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let declared = api.end().await.nondeterminism;
+    let said = "tape web/tapes/orders.json answered a request it did not record".to_owned();
+    assert!(!declared.contains(&said), "{declared:?}");
+
+    retape(dir.path(), json!([1, 2]));
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let error = api.call(Method::SessionPromote, promote).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    let how = "$.lines[1] is missing, was 2";
+    assert!(error.message.contains(how), "{error:?}");
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    assert!(
+        run.nondeterminism.contains(&said),
+        "{:?}",
+        run.nondeterminism
+    );
+    let calls = api.events(Stream::Network);
+    let steps: Vec<_> = calls
+        .iter()
+        .filter(|e| e.body["url"] == "http://pricing/quote")
+        .map(|e| (e.body["phase"].as_str().unwrap(), e.body["differs"].clone()))
+        .collect();
+    assert_eq!(steps, [("request", Value::Null), ("response", json!(how))]);
+}
+
+#[tokio::test]
+async fn a_service_s_call_its_tape_did_not_record_can_fail_the_test() {
+    let world = "slice = \"shop\"\ntapes = { slice = \"both\", requests = \"fail\" }";
+    let dir = taped_shop(world).await;
+    retape(dir.path(), json!([2]));
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let received = json!({"stream": "service", "process": "service:shop", "phase": "received"});
+    let checked = api.once(received).await;
+    assert_eq!(checked["outcome"], "fail", "{checked}");
+    let detail = checked["detail"].as_str().unwrap();
+    let named = "POST http://pricing/quote ($.lines[0] is 1, was 2)";
+    assert!(detail.contains(named), "{detail}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_contract_holds_whatever_values_a_call_has() {
+    let world = "slice = \"both\"\ntapes = { requests = \"fail\" }";
+    let dir = repo(world, "");
+    ordered(dir.path()).await;
+    let path = dir.path().join("web/tapes/orders.json");
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    tape["entries"][1]["request"]["body"] = json!(r#"{"lines":[2]}"#);
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let checked = check(dir.path(), shop()).await.unwrap();
+    assert_eq!(checked["outcome"], "pass", "{checked}");
+}
