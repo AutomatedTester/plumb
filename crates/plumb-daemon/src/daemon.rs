@@ -468,6 +468,10 @@ impl Daemon {
         for (i, step) in replay.iter().enumerate() {
             let mut call = step.params.clone();
             call["session"] = Value::from(session.id.clone());
+            // How much of an answer the run read is nothing a replay needs.
+            if let Some(call) = call.as_object_mut() {
+                call.remove("max_bytes");
+            }
             let what = || {
                 let on = step
                     .params
