@@ -108,17 +108,7 @@ impl Pages {
                     format!("no component {name:?} in plumb.toml's [components] table")
                 },
             );
-            let mut names: Vec<&String> = declared.keys().collect();
-            names.sort_by_key(|n| distance(n, name));
-            e.data.choices = Some(
-                names
-                    .into_iter()
-                    .map(|n| Choice {
-                        value: n.clone(),
-                        detail: None,
-                    })
-                    .collect(),
-            );
+            e.data.choices = Some(closest(name, declared.into_keys().collect()));
             return Err(e);
         }
         let id = format!("{PREFIX}{name}");
@@ -161,6 +151,18 @@ impl Pages {
             dir,
         })
     }
+}
+
+/// `names` as an error's choices for `name`, the closest first.
+pub(crate) fn closest(name: &str, mut names: Vec<String>) -> Vec<Choice> {
+    names.sort_by_key(|n| distance(n, name));
+    names
+        .into_iter()
+        .map(|value| Choice {
+            value,
+            detail: None,
+        })
+        .collect()
 }
 
 /// The edit distance between two names, to list the closest first.
