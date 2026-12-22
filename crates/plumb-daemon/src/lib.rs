@@ -229,23 +229,29 @@ pub async fn handle(text: &str, dispatch: &dyn Dispatch) -> Response {
     let params = request
         .params
         .unwrap_or_else(|| Value::Object(Default::default()));
-    if let Some(def) = request.method.params_def() {
-        let problems = errors(Schema::Protocol, def, &params);
-        if !problems.is_empty() {
-            let message = format!(
-                "invalid params for {}: {}",
-                request.method.as_str(),
-                problems.join("; ")
-            );
-            return Response::err(
-                Some(request.id),
-                Error::new(ErrorKind::InvalidParams, message),
-            );
-        }
+    if let Err(error) = check_params(request.method, &params) {
+        return Response::err(Some(request.id), error);
     }
 
     match dispatch.call(request.method, params).await {
         Ok(result) => Response::ok(request.id, result),
         Err(error) => Response::err(Some(request.id), error),
     }
+}
+
+/// `invalid_params` naming every way `params` breaks `method`'s schema.
+pub(crate) fn check_params(method: Method, params: &Value) -> Result<(), Error> {
+    let Some(def) = method.params_def() else {
+        return Ok(());
+    };
+    let problems = errors(Schema::Protocol, def, params);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let message = format!(
+        "invalid params for {}: {}",
+        method.as_str(),
+        problems.join("; ")
+    );
+    Err(Error::new(ErrorKind::InvalidParams, message))
 }
