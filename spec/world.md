@@ -21,6 +21,7 @@ field has a default that controls its part of the world:
 | `network` | `gated` | Every request is answered by a fixture, a tape or a pass-through host. |
 | `fixtures` | none | Canned answers, by name. |
 | `tapes.dir` | `tapes` | Where a package keeps its tapes. |
+| `tapes.slice` | `slice` | The slice whose services answer while a test's tape is recorded. |
 | `pass_through` | none | Hosts that reach the real network. |
 | `polls` | none | Requests that are periodic work. |
 | `clock.mode` | `virtual` | Time moves only on `clock.advance`. |
@@ -164,7 +165,8 @@ mode restores the other's.
 
 `overrides` is a list of per-test changes (`WorldOverride`). Each applies to
 the tests whose names match its `tests` glob, in the order listed, on top of
-the table: a later value wins field by field, `fixtures` merge by name, and
+the table: a later value wins field by field (`tapes` field by field too),
+`fixtures` merge by name, and
 `pass_through`, `polls` and `faults` replace the list. `network`,
 `snapshots` and `redact` hold for the whole repository and cannot be
 overridden.
@@ -177,6 +179,13 @@ from another service, passes through the world as a client's request does:
 a service in the slice answers it; any other is answered by a fixture or
 the test's tape, or refused. A call a service makes to the outside world
 is gated the same way.
+
+A test that replays what services answered runs without them, so its `slice`
+does not say where its tape came from. `tapes.slice` does: record mode runs
+that slice for the test, in place of `slice`, with a browser in front or
+none, and replay runs `slice` as ever. A test of the client alone names no
+`slice` and `tapes = { slice = "checkout" }`; a test of one service with
+its neighbours taped names both.
 
 ### Faults
 
@@ -234,13 +243,16 @@ the replayed request. `redact` holds for the whole repository.
 A tape entry answered by a service carries its provenance
 (`TapeProvenance`): the service that answered it, the dependency hash the
 build graph gave the code of the slice it was recorded in (every service
-in it, since an answer can depend on each), and its `status`. When that
-hash moves, the entry is stale: Plumb re-records the test's tape from a
+in it, since an answer can depend on each), and its `status`. The slice is
+the one the test's world names now: `tapes.slice`, or else `slice`. When its
+hash is no longer the entry's, the entry is stale: Plumb re-records the test's tape from a
 slice run before any client-only test uses it, writes its service entries
 as `provisional`, and the change shows in the same pull request. A person
 accepting it in review sets `accepted` and `accepted_by`. A client-only
 test that replays a provisional entry passes or fails as usual, and its
-run lists `tape <path> is provisional` in `nondeterminism`.
+run lists `tape <path> is provisional` in `nondeterminism`. One that
+replays a stale entry, because nothing re-recorded it yet, lists `tape
+<path> is stale` as well.
 
 ### Snapshots
 

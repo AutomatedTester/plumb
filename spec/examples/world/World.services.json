@@ -15,5 +15,5 @@
     "fields": ["password", "card.number"],
     "fill": { "authorization": "CHECKOUT_TOKEN" }
   },
-  "overrides": [{ "tests": "npm:checkout::pricing is down*", "slice": "cart-only", "faults": [] }]
+  "overrides": [{ "tests": "npm:checkout::pricing is down*", "slice": "cart-only", "faults": [] }, { "tests": "npm:checkout::client: *", "tapes": { "slice": "checkout" } }]
 }
