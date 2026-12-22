@@ -1,0 +1,1 @@
+{ "phase": "response", "request": "1", "method": "GET", "url": "https://x.test/", "status": 200, "answered_by": { "kind": "fixture", "name": "x" }, "differs": "$.a is 2, was 1" }

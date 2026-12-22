@@ -164,7 +164,10 @@ replay: it fails with `invalid_params`, as does a session on a daemon
 that records tapes. So does a session with a `component.mount` that
 failed, since its test could not repeat the session; the error's next
 call is `session.fork`, to replay it against the fixed code and promote
-the fork. The promoted test gets its own tape beside it,
+the fork. A session that sent a request its tape did not record
+("Requests that differ from the tape" in [world.md](world.md)) cannot be
+promoted either (`invalid_params`): the answer it got was to another
+request. The promoted test gets its own tape beside it,
 named in the result's `tape`: the entries that answered the session's
 requests, each tape's in its order, and promote never writes over an
 existing test or tape. A promoted test runs on the daemon at

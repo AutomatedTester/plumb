@@ -14,7 +14,7 @@
       "response": { "file": "e2e/fixtures/logo.png", "headers": { "content-type": "image/png" } }
     }
   },
-  "tapes": { "dir": "tapes" },
+  "tapes": { "dir": "tapes", "requests": "fail", "varies": ["sent_at", "card.nonce"] },
   "pass_through": ["localhost:*", "127.0.0.1:7778", "*.googleapis.com"],
   "polls": [{ "method": "GET", "url": "http://127.0.0.1:*/timelines/*/events.json?from=*" }],
   "clock": { "mode": "virtual", "start": "2026-01-01T09:00:00Z" },
