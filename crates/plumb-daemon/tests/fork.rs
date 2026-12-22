@@ -34,6 +34,8 @@ struct App {
     ended: Arc<Mutex<Vec<String>>>,
     /// Beside the runs, as an engine's store keeps it.
     kept: Arc<Mutex<HashMap<String, KeptRun>>>,
+    /// The world of every test, and of none, names a snapshot.
+    all_from_snapshot: bool,
 }
 
 impl App {
@@ -50,20 +52,30 @@ impl App {
 #[async_trait]
 impl Engine for App {
     /// The test "@x/app::cart" starts from a saved snapshot, which the
-    /// engine restores itself; a fork leaves it to the daemon's replay.
+    /// engine restores itself; a fork leaves it to the daemon's replay. That
+    /// of "@x/app::new cart" is not saved yet.
     async fn session_started(&self, s: &Session) -> EngineResult<Option<SessionSnapshot>> {
         self.started.lock().unwrap().push(s.clone());
-        if s.test.as_deref() != Some("@x/app::cart") || s.fork.is_some() {
-            return Ok(None);
+        let restored = match s.test.as_deref() {
+            _ if s.fork.is_some() => return Ok(None),
+            Some("@x/app::cart") => true,
+            Some("@x/app::new cart") => false,
+            _ => return Ok(None),
+        };
+        if restored {
+            self.log(s, format!("restore {}", snapshot_id()));
         }
-        self.log(s, format!("restore {}", snapshot_id()));
         Ok(Some(SessionSnapshot {
             name: "cart".into(),
             setup: "setup".into(),
             inputs: format!("sha256:{}", "c".repeat(64)),
             id: snapshot_id(),
-            restored: true,
+            restored,
         }))
+    }
+
+    fn starts_empty(&self, test: Option<&str>) -> bool {
+        !self.all_from_snapshot && !test.is_some_and(|t| t.ends_with("cart"))
     }
 
     async fn session_ended(&self, s: &Session) -> EngineResult<()> {
@@ -371,7 +383,124 @@ async fn a_session_restored_from_a_snapshot_is_not_promoted() {
             next.params.as_ref().unwrap()["capabilities"],
             r["capabilities"]
         );
+        // The session for "@x/app::cart" would only be restored again.
+        assert_eq!(next.params.as_ref().unwrap().get("test"), None);
     }
+}
+
+async fn promote(daemon: &Daemon, session: &Value, name: &str) -> Result<Value, Error> {
+    let params = json!({"session": session, "name": name, "language": "typescript"});
+    call(daemon, Method::SessionPromote, params).await
+}
+
+async fn restore(daemon: &Daemon, session: &Value) {
+    let params = json!({"session": session, "id": snapshot_id()});
+    call(daemon, Method::SnapshotRestore, params).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_session_to_start_instead_keeps_a_test_that_starts_empty() {
+    let daemon = Daemon::new(App::default());
+    let r = call(&daemon, Method::SessionNew, json!({"test": "@x/app::pays"}))
+        .await
+        .unwrap();
+    restore(&daemon, &r["session"]).await;
+    let e = promote(&daemon, &r["session"], "checks out")
+        .await
+        .unwrap_err();
+    let next = e.data.next[0].params.as_ref().unwrap();
+    assert_eq!(next["test"], "@x/app::pays");
+}
+
+#[tokio::test]
+async fn no_session_is_suggested_where_all_start_from_a_snapshot() {
+    let daemon = Daemon::new(App {
+        all_from_snapshot: true,
+        ..App::default()
+    });
+    let r = call(&daemon, Method::SessionNew, json!({"test": "@x/app::cart"}))
+        .await
+        .unwrap();
+    let e = promote(&daemon, &r["session"], "checks out")
+        .await
+        .unwrap_err();
+    assert!(e.data.next.is_empty(), "{e:?}");
+    assert!(e.message.contains("by hand"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn a_restored_session_with_a_failed_mount_is_not_sent_to_a_fork() {
+    // A fork replays the restore too, so it could not be promoted either.
+    let daemon = Daemon::new(App::default());
+    let r = call(&daemon, Method::SessionNew, json!({"test": "@x/app::cart"}))
+        .await
+        .unwrap();
+    call(
+        &daemon,
+        Method::ComponentMount,
+        json!({"session": r["session"], "component": "Broken"}),
+    )
+    .await
+    .unwrap_err();
+    let e = promote(&daemon, &r["session"], "checks out")
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.next[0].method, Method::SessionNew, "{e:?}");
+}
+
+#[tokio::test]
+async fn a_session_that_builds_a_snapshot_is_promoted_to_a_test_that_starts_empty() {
+    let daemon = Daemon::new(App::default());
+    let r = call(
+        &daemon,
+        Method::SessionNew,
+        json!({"test": "@x/app::new cart"}),
+    )
+    .await
+    .unwrap();
+    // The test would start from the snapshot and repeat the steps on it.
+    let e = promote(&daemon, &r["session"], "fills the cart")
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("fills the cart"), "{}", e.message);
+    promote(&daemon, &r["session"], "checks out").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fork_from_before_a_restore_is_promoted() {
+    let daemon = Daemon::new(App::default());
+    let r = call(
+        &daemon,
+        Method::SessionNew,
+        json!({"capabilities": ["fork", "promote"]}),
+    )
+    .await
+    .unwrap();
+    call(
+        &daemon,
+        Method::AppOpen,
+        json!({"session": r["session"], "url": "http://shop.test/"}),
+    )
+    .await
+    .unwrap();
+    restore(&daemon, &r["session"]).await;
+    call(
+        &daemon,
+        Method::SessionEnd,
+        json!({"session": r["session"]}),
+    )
+    .await
+    .unwrap();
+    let f = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f["replayed"], 1, "{f}");
+    promote(&daemon, &f["session"], "opens").await.unwrap();
 }
 
 #[tokio::test]
