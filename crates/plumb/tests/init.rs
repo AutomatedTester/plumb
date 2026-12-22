@@ -222,6 +222,90 @@ fn markers_that_do_not_pair_are_an_error_and_nothing_is_written() {
     }
 }
 
+/// Added to as UTF-8, one of these would be neither.
+#[test]
+fn a_file_that_is_not_utf_8_shaped_is_an_error() {
+    let utf16: Vec<u8> = "# Mine\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for bytes in [utf16.clone(), [&[0xff, 0xfe][..], &utf16].concat()] {
+        let repo = repo(&[]);
+        let path = repo.path().join("AGENTS.md");
+        fs::write(&path, &bytes).unwrap();
+        let (code, said) = init(repo.path(), &[]);
+        assert_eq!(code, 2, "{said}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!repo.path().join(SKILL).exists());
+    }
+}
+
+#[test]
+fn a_marker_with_spaces_after_it_is_still_one() {
+    let repo = repo(&[(
+        "AGENTS.md",
+        "<!-- plumb:begin -->  \nold\n<!-- plumb:end -->\t\nmine\n",
+    )]);
+    passes(repo.path(), &[]);
+    assert_eq!(read(repo.path(), "AGENTS.md"), format!("{}mine\n", block()));
+}
+
+/// Another name for the file outside the repository keeps what it had, and
+/// two names inside it settle at once.
+#[test]
+fn a_hard_link_is_not_written_through() {
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "shared.md", "# Shared\n");
+    let repo = repo(&[]);
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        fs::hard_link(outside.path().join("shared.md"), repo.path().join(name)).unwrap();
+    }
+    passes(repo.path(), &["--agents", "claude"]);
+    assert_eq!(read(outside.path(), "shared.md"), "# Shared\n");
+    assert_eq!(
+        read(repo.path(), "AGENTS.md"),
+        format!("# Shared\n\n{}", block())
+    );
+    assert_eq!(
+        read(repo.path(), "CLAUDE.md"),
+        format!("# Shared\n\n{POINTER}")
+    );
+    passes(repo.path(), &["--agents", "claude", "--check"]);
+}
+
+#[test]
+fn git_changing_line_endings_is_no_change() {
+    let repo = repo(&[]);
+    passes(repo.path(), &[]);
+    let crlf = read(repo.path(), SKILL).replace('\n', "\r\n");
+    write(repo.path(), SKILL, &crlf);
+    passes(repo.path(), &["--check"]);
+    passes(repo.path(), &[]);
+    assert_eq!(read(repo.path(), SKILL), crlf);
+}
+
+#[test]
+fn what_cannot_be_read_stops_it_before_it_writes() {
+    let repo = repo(&[(".agents", "a file")]);
+    let (code, said) = init(repo.path(), &[]);
+    assert_eq!(code, 3, "{said}");
+    assert!(!repo.path().join("AGENTS.md").exists());
+}
+
+#[test]
+fn it_says_where_it_writes_and_leaves_no_other_file() {
+    let repo = repo(&[("src/a.txt", "a")]);
+    let said = passes(&repo.path().join("src"), &[]);
+    let root = repo.path().canonicalize().unwrap();
+    assert!(said.contains(root.to_str().unwrap()), "{said}");
+    let files = all(repo.path());
+    assert_eq!(
+        files.len(),
+        2 + Library::shipped().skills.len(),
+        "{files:?}"
+    );
+}
+
 /// A file a person changed or wrote is kept, and that is no error.
 #[test]
 fn a_persons_file_is_kept_and_named() {
@@ -255,6 +339,9 @@ fn an_upgrade_rewrites_plumbs_files_and_removes_those_no_longer_shipped() {
         (".agents/skills/other/SKILL.md", &old("other")),
         (".claude/agents/plumb-gone.md", &old("plumb-gone")),
         (".claude/agents/reviewer.md", "---\nname: reviewer\n---\n"),
+        // Neither is a skill or a subagent, whatever it is called.
+        (".agents/skills/plumb-notes.md", "notes"),
+        (".claude/agents/plumb-dir.md/a.txt", "a"),
     ]);
     let (code, said) = init(repo.path(), &["--check"]);
     assert_eq!(code, 1, "{said}");
@@ -264,7 +351,12 @@ fn an_upgrade_rewrites_plumbs_files_and_removes_those_no_longer_shipped() {
     );
     assert!(repo.path().join(".agents/skills/plumb-gone").exists());
 
-    passes(repo.path(), &[]);
+    let said = passes(repo.path(), &[]);
+    assert!(
+        said.contains("kept .agents/skills/plumb-mine/SKILL.md"),
+        "{said}"
+    );
+    assert!(!said.contains("other"), "{said}");
     let there = |path: &str| repo.path().join(path).exists();
     assert!(is_ours(&read(repo.path(), SKILL)));
     assert!(!read(repo.path(), SKILL).contains("old"));
@@ -315,8 +407,34 @@ mod links {
     }
 
     #[test]
+    fn a_link_to_an_agents_md_not_there_yet_is_that_file() {
+        let repo = repo(&[]);
+        symlink("AGENTS.md", repo.path().join("CLAUDE.md")).unwrap();
+        passes(repo.path(), &["--agents", "claude"]);
+        assert_eq!(read(repo.path(), "CLAUDE.md"), block());
+        assert!(repo.path().join("CLAUDE.md").is_symlink());
+    }
+
+    #[test]
+    fn a_retired_skill_behind_a_persons_link_is_theirs() {
+        let old = mark("---\nname: plumb-gone\n---\n\nold\n");
+        let repo = repo(&[
+            ("mine/SKILL.md", &old),
+            (".agents/skills/plumb-file/a.txt", "a"),
+        ]);
+        let skills = repo.path().join(".agents/skills");
+        symlink("../../mine", skills.join("plumb-gone")).unwrap();
+        symlink("../../../mine/SKILL.md", skills.join("plumb-file/SKILL.md")).unwrap();
+        passes(repo.path(), &[]);
+        assert_eq!(read(repo.path(), "mine/SKILL.md"), old);
+        assert!(skills.join("plumb-gone").is_symlink());
+        assert!(skills.join("plumb-file/SKILL.md").is_symlink());
+    }
+
+    #[test]
     fn one_skills_folder_under_two_names_is_written_once() {
-        let repo = repo(&[(".agents/skills/mine/SKILL.md", "mine")]);
+        let old = mark("---\nname: plumb-gone\n---\n\nold\n");
+        let repo = repo(&[(".agents/skills/plumb-gone/SKILL.md", &old)]);
         fs::create_dir(repo.path().join(".claude")).unwrap();
         symlink("../.agents/skills", repo.path().join(".claude/skills")).unwrap();
         let said = passes(repo.path(), &[]);
@@ -325,7 +443,9 @@ mod links {
             1,
             "{said}"
         );
+        assert_eq!(said.matches("plumb-gone").count(), 1, "{said}");
         assert!(repo.path().join(SKILL).exists());
+        assert!(!repo.path().join(".agents/skills/plumb-gone").exists());
         passes(repo.path(), &["--check"]);
     }
 
