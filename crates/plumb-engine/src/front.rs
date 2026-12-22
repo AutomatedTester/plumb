@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 
 use plumb_act::{ActResult, Beside};
-use plumb_browser::BrowserSession;
+use plumb_browser::{record::Recorder, BrowserSession};
 use plumb_protocol::{
     protocol::{Error, ErrorKind, ProbeMessage},
     tool::{ToolError, ToolResult},
@@ -25,6 +25,7 @@ pub(crate) struct Front<'a> {
     page: &'a dyn BrowserSession,
     slice: Arc<slice::Live>,
     holder: Holder,
+    recorder: &'a Recorder,
     seen: Mutex<Seen>,
 }
 
@@ -42,11 +43,13 @@ impl<'a> Front<'a> {
         page: &'a dyn BrowserSession,
         slice: Arc<slice::Live>,
         holder: Holder,
+        recorder: &'a Recorder,
     ) -> Front<'a> {
         Front {
             page,
             slice,
             holder,
+            recorder,
             seen: Mutex::default(),
         }
     }
@@ -224,7 +227,12 @@ impl BrowserSession for Front<'_> {
 #[async_trait::async_trait]
 impl Beside for Front<'_> {
     async fn settle(&self) -> ActResult<()> {
-        self.slice.settle().await
+        self.slice.settle().await?;
+        // The clock moves next. What the page was answered until now is on
+        // the timeline before it does, at the time it was answered.
+        self.holder.delivered().await;
+        self.recorder.set_cause(None).await;
+        Ok(())
     }
     async fn timers(&self) -> ActResult<(u64, Option<f64>)> {
         self.slice.timers().await
