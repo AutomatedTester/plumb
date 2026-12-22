@@ -1,0 +1,10 @@
+{
+  "phase": "response",
+  "request": "21",
+  "method": "PUT",
+  "url": "http://checkout.test/api/carts/1/items/MUG",
+  "status": 200,
+  "mime_type": "application/json",
+  "answered_by": { "kind": "tape", "tape": "examples/checkout/tapes/adds-a-mug.json", "entry": 3 },
+  "differs": "$.quantity is 5, was 1"
+}

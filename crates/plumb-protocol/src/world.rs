@@ -201,6 +201,24 @@ pub struct TapesDecl {
     /// to the world's `slice`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<String>,
+    /// What a replayed request that differs from the taped one does.
+    /// Defaults to [`TapedRequests::Report`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<TapedRequests>,
+    /// Body fields that are not compared with the tape's, named as in
+    /// [`Redact::fields`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varies: Option<Vec<String>>,
+}
+
+/// What a replayed request that differs from the taped one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapedRequests {
+    /// The run says so.
+    Report,
+    /// The test fails.
+    Fail,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
