@@ -4,6 +4,8 @@
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
+// Its openSeeded starts a second daemon, on a copy of the repository made
+// of links, for a database with a bug in it.
 //
 // PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
 // fresh Postgres, the pricing and cart services, and the daemon runs with
@@ -15,7 +17,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { resolve } from "node:path";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
@@ -62,9 +66,9 @@ function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => P
   });
 }
 
-async function startDaemon(path: string, children: ChildProcess[]): Promise<string> {
+async function startDaemon(path: string, children: ChildProcess[], cwd = repo): Promise<string> {
   const args = ["up", "--listen", "127.0.0.1:0", ...(recording ? ["--record-tapes"] : [])];
-  const child = spawn(path, args, { cwd: repo, stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
@@ -83,6 +87,24 @@ async function startDaemon(path: string, children: ChildProcess[]): Promise<stri
     throw new Error("plumb up closed its output before listening");
   })();
   return Promise.race([listening, exited]);
+}
+
+/** The migration `openSeeded` adds: last, as they apply in name order. */
+const SEEDED = "999_seeded.sql";
+
+/** Makes the empty directory `dir` a repository like this one, but for
+ * `sql` as pricing's last migration: everything else is a link to the real
+ * thing, its recorded runs included. */
+function seedRepo(dir: string, sql: string): void {
+  for (const entry of readdirSync(repo)) {
+    if (entry !== "plumb.toml") symlinkSync(join(repo, entry), join(dir, entry));
+  }
+  const migrations = "examples/checkout/db/pricing/migrations";
+  cpSync(join(repo, migrations), join(dir, "seeded-migrations"), { recursive: true });
+  writeFileSync(join(dir, "seeded-migrations", SEEDED), sql);
+  const config = readFileSync(join(repo, "plumb.toml"), "utf8");
+  if (!config.includes(`"${migrations}"`)) throw new Error(`plumb.toml does not name ${migrations}`);
+  writeFileSync(join(dir, "plumb.toml"), config.replace(`"${migrations}"`, '"seeded-migrations"'));
 }
 
 /** A caller that remembers the snapshot each new session reports. */
@@ -174,6 +196,9 @@ export interface ApiSuite {
   /** Starts the running test's session in a browser, with the services its
    * world names behind the page, and opens the client the cart serves. */
   open(): Promise<Checkout>;
+  /** The same, with `sql` applied to pricing's database after its
+   * migrations: a bug the test puts there on purpose. */
+  openSeeded(sql: string): Promise<Checkout>;
   /** Whether `service` still answers what the tapes say it answered. */
   contract(service: string): Promise<Methods["contract.check"]["result"]>;
   /** Ends the running session, before the test does. */
@@ -185,6 +210,9 @@ export interface ApiSuite {
 /** Registers setup and teardown for tests of the services' API. */
 export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
+  /** What `openSeeded` made: its repositories, and clients of their daemons. */
+  const dirs: string[] = [];
+  const clients: PlumbClient[] = [];
   let client: PlumbClient | undefined;
   let session: Session | undefined;
 
@@ -199,23 +227,40 @@ export function apiSuite(): ApiSuite {
   afterEach(finish);
   after(() => {
     client?.close();
+    for (const client of clients) client.close();
     for (const child of children) child.kill();
+    for (const dir of dirs) rmSync(dir, { recursive: true });
   });
 
-  const begin = async (browserless: boolean) => {
+  const begin = async (browserless: boolean, caller = client!) => {
     const title = running.getStore();
     if (title === undefined) throw new Error("start the session inside a suite test");
     const options = { test: `@plumb/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
-    session = await Session.start(client!, options);
+    session = await Session.start(caller, options);
     opened = session;
     return session;
   };
+  const inBrowser = async (caller?: PlumbClient) => {
+    const session = await begin(false, caller);
+    await session.open("http://cart/");
+    return new Checkout(session);
+  };
   return {
     start: () => begin(true),
-    async open() {
-      const session = await begin(false);
-      await session.open("http://cart/");
-      return new Checkout(session);
+    open: () => inBrowser(),
+    async openSeeded(sql) {
+      const dir = mkdtempSync(join(tmpdir(), "checkout-seeded-"));
+      dirs.push(dir);
+      seedRepo(dir, sql);
+      const client = await PlumbClient.connect(await startDaemon(bin!, children, dir));
+      clients.push(client);
+      return inBrowser(client).catch((error: unknown) => {
+        // The test's own SQL is wrong, so the test fails: as a tool error it
+        // would only be a TODO, and stop checking anything unnoticed.
+        const detail = toolErrorOf(error);
+        if (detail?.includes(SEEDED)) throw new Error(`the seeded SQL did not apply: ${detail}`);
+        throw error;
+      });
     },
     contract: (service) => client!.call("contract.check", { service, direction: "receiver" }),
     finish,

@@ -263,7 +263,14 @@ async fn an_agent_runs_the_affected_tests_and_drills_into_a_failures_first_diver
     assert_eq!(seen["outcome"], "fail", "{seen}");
 
     // The first divergence is found against the passing run on its own.
-    let diverged = agent.tool("timeline_diverge", json!({"run": failed})).await;
+    let reply = agent
+        .request(
+            "tools/call",
+            json!({"name": "timeline_diverge", "arguments": {"run": failed}}),
+        )
+        .await;
+    assert_eq!(reply["isError"], false, "{reply}");
+    let diverged = reply["structuredContent"].clone();
     assert_eq!(diverged["outcome"], "diverged", "{diverged}");
     assert_eq!(diverged["baseline"], passed.as_str(), "{diverged}");
     let first = &diverged["first"];
@@ -282,6 +289,32 @@ async fn an_agent_runs_the_affected_tests_and_drills_into_a_failures_first_diver
         "{diverged}"
     );
     assert!(first["frames"]["after"].is_object(), "{diverged}");
+
+    // The agent sees the page as it failed: the frame after the
+    // difference is linked from the reply and reads as a PNG.
+    let frame = format!(
+        "{}{}",
+        plumb_mcp::HANDLE_URI,
+        first["frames"]["after"]["handle"]
+            .as_str()
+            .expect("the frame has a handle")
+    );
+    let linked = reply["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["type"] == "resource_link" && c["uri"] == frame.as_str());
+    assert!(linked, "the frame is not linked: {reply}");
+    let image = agent.request("resources/read", json!({"uri": frame})).await;
+    let image = &image["contents"][0];
+    assert_eq!(image["mimeType"], "image/png", "{image}");
+    // A PNG's signature, in base64.
+    assert!(
+        image["blob"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("iVBORw0KGgo")),
+        "not a PNG: {image}"
+    );
 
     // The agent drills in from the divergence: the failing run's events
     // from there on, in a reply cut to half their size, and then each part
