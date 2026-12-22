@@ -20,8 +20,8 @@ use plumb_daemon::Daemon;
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
-        Capability, DivergeOutcome, DivergeParams, DivergeResult, GraphGapsParams, ItemOutcome,
-        Method, Outcome, RunResult, TimelineQueryResult,
+        Capability, DivergeOutcome, DivergeParams, DivergeResult, Error, ErrorKind,
+        GraphGapsParams, ItemOutcome, Method, Outcome, RunResult, TimelineQueryResult,
     },
     timeline::Stream,
 };
@@ -48,17 +48,8 @@ enum Command {
         /// Also serve the live view on this address, as `plumb view` does.
         #[arg(long, value_name = "ADDR")]
         view: Option<SocketAddr>,
-        /// Record each test's tape: requests no fixture or pass-through
-        /// host answers go to the real network and are written to the
-        /// test's tape when its session ends (spec/world.md, "Tapes").
-        #[arg(long)]
-        record_tapes: bool,
-        /// The most any session may be granted, comma-separated
-        /// (pass_through, record, real_clock, promote, fork), or `none`.
-        /// Default: all. `session.new` and `session.fork` grant no more
-        /// than this (spec/agents.md, "Capabilities").
-        #[arg(long, value_name = "LIST", value_parser = parse_ceiling)]
-        capabilities: Option<Ceiling>,
+        #[command(flatten)]
+        limits: Limits,
     },
     /// Serve the live view of this repo's runs, including runs still going.
     View {
@@ -168,10 +159,13 @@ enum Command {
         daemon: DaemonArg,
     },
     /// Serve MCP on stdin and stdout: one tool per protocol method, each
-    /// call forwarded to the daemon (spec/agents.md). For agents.
+    /// call forwarded to the daemon (spec/agents.md). For agents. The
+    /// other options are for the daemon it starts without `--daemon`.
     Mcp {
         #[command(flatten)]
         daemon: DaemonArg,
+        #[command(flatten)]
+        limits: Limits,
     },
     /// Serve canned, schema-valid protocol replies for building clients.
     MockServer {
@@ -191,6 +185,62 @@ enum TapesCommand {
         /// Default: the whole repository.
         paths: Vec<std::path::PathBuf>,
     },
+}
+
+/// What the daemon a command starts may do.
+#[derive(Args, Default)]
+struct Limits {
+    /// Record each test's tape: requests no fixture or pass-through
+    /// host answers go to the real network and are written to the
+    /// test's tape when its session ends (spec/world.md, "Tapes").
+    #[arg(long)]
+    record_tapes: bool,
+    /// The most any session may be granted, comma-separated
+    /// (pass_through, record, real_clock, promote, fork), or `none`.
+    /// Default: all. `session.new` and `session.fork` grant no more
+    /// than this (spec/agents.md, "Capabilities").
+    #[arg(long, value_name = "LIST", value_parser = parse_ceiling)]
+    capabilities: Option<Ceiling>,
+}
+
+/// Where a daemon tells the commands it runs its ceiling, so a daemon that
+/// a test script starts is held to it too.
+const CAPABILITIES: &str = "PLUMB_CAPABILITIES";
+/// Where a recording daemon tells them it records, as `1`.
+const RECORD_TAPES: &str = "PLUMB_RECORD_TAPES";
+
+impl Limits {
+    /// These, held to what the daemon that ran this command allows.
+    fn inherited(self) -> Result<Limits, String> {
+        let above = match std::env::var_os(CAPABILITIES) {
+            Some(list) => Some(
+                parse_ceiling(&list.to_string_lossy())
+                    .map_err(|e| format!("{CAPABILITIES}: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Limits {
+            record_tapes: self.record_tapes
+                || std::env::var_os(RECORD_TAPES).is_some_and(|v| v == "1"),
+            capabilities: match (self.capabilities, above) {
+                (Some(Ceiling(own)), Some(Ceiling(above))) => Some(Ceiling(
+                    own.into_iter().filter(|c| above.contains(c)).collect(),
+                )),
+                (own, above) => own.or(above),
+            },
+        })
+    }
+
+    /// Tells the commands this process will run. Call it before the daemon
+    /// serves, so none is being started meanwhile.
+    fn pass_on(&self) {
+        if let Some(ceiling) = &self.capabilities {
+            std::env::set_var(CAPABILITIES, ceiling.to_string());
+        }
+        if self.record_tapes {
+            std::env::set_var(RECORD_TAPES, "1");
+        }
+    }
 }
 
 #[derive(Args)]
@@ -225,6 +275,43 @@ fn engine() -> Result<Wired, String> {
     Wired::for_repo(&root)
         .map(Wired::keeping_browsers_warm)
         .map_err(|e| format!("cannot open {}: {e}", root.display()))
+}
+
+/// The daemon over [`engine`], held to `limits` and to those of the daemon
+/// whose script runs this command, if one does; the commands it runs are
+/// told both. Every daemon this binary starts is made here.
+fn daemon(limits: Limits) -> Result<Arc<Daemon>, Failure> {
+    let limits = limits
+        .inherited()
+        .map_err(|e| Failure::Rpc(Error::new(ErrorKind::InvalidParams, e)))?;
+    let engine = engine().map_err(cannot_start)?;
+    limits.pass_on();
+    let daemon = Daemon::new(if limits.record_tapes {
+        engine.recording_tapes()
+    } else {
+        engine
+    });
+    Ok(Arc::new(match limits.capabilities {
+        Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
+        None => daemon,
+    }))
+}
+
+fn cannot_start(why: impl std::fmt::Display) -> Failure {
+    Failure::Transport(format!("cannot start a daemon: {why}"))
+}
+
+/// Prints why no daemon started, and gives the exit code.
+fn not_started(failure: Failure) -> u8 {
+    eprintln!("{}", failure.report());
+    failure.exit_code()
+}
+
+/// Tells the test scripts the daemon's `test.run` starts where it listens,
+/// so a promoted test in them opens its session on this daemon. Call it
+/// before any call is served, so no command is being spawned meanwhile.
+fn tell_scripts(addr: SocketAddr) {
+    std::env::set_var("PLUMB_URL", format!("ws://{addr}"));
 }
 
 /// Resolves when the process is asked to stop, by SIGTERM, SIGINT
@@ -397,6 +484,18 @@ fn repo_root(here: &std::path::Path) -> &std::path::Path {
 #[derive(Clone, Debug)]
 struct Ceiling(Vec<Capability>);
 
+impl std::fmt::Display for Ceiling {
+    /// As [`parse_ceiling`] reads it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        let names: Vec<Value> = self.0.iter().map(|c| json!(c)).collect();
+        let names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
+        f.write_str(&names.join(","))
+    }
+}
+
 /// Capabilities by their protocol names, comma-separated, such as
 /// `pass_through,record`; `none` or nothing grants none.
 fn parse_ceiling(list: &str) -> Result<Ceiling, String> {
@@ -444,15 +543,9 @@ async fn main() -> ExitCode {
         Command::Up {
             listen,
             view,
-            record_tapes,
-            capabilities,
-        } => match engine() {
-            Ok(engine) => {
-                let engine = if record_tapes {
-                    engine.recording_tapes()
-                } else {
-                    engine
-                };
+            limits,
+        } => match daemon(limits) {
+            Ok(daemon) => {
                 if let Some(addr) = view {
                     let root = here_root();
                     match start_view(addr, &root, None).await {
@@ -464,11 +557,6 @@ async fn main() -> ExitCode {
                         Err(code) => return ExitCode::from(code),
                     }
                 }
-                let daemon = Daemon::new(engine);
-                let daemon = Arc::new(match capabilities {
-                    Some(Ceiling(ceiling)) => daemon.with_ceiling(ceiling),
-                    None => daemon,
-                });
                 // A signal is how a daemon is stopped: a clean stop, 0.
                 let code = tokio::select! {
                     code = serve(listen, DAEMON, daemon.clone()) => code,
@@ -477,10 +565,7 @@ async fn main() -> ExitCode {
                 daemon.shutdown().await;
                 code
             }
-            Err(e) => {
-                eprintln!("plumb: {e}");
-                TOOL_ERROR
-            }
+            Err(failure) => not_started(failure),
         },
         Command::View { listen, assets } => match start_view(listen, &here_root(), assets).await {
             Ok(serving) => match serving.await {
@@ -495,15 +580,28 @@ async fn main() -> ExitCode {
         Command::Tapes {
             action: TapesCommand::Check { paths },
         } => tapes::check(&here_root(), paths).await,
-        Command::Mcp { daemon } => {
+        Command::Mcp { daemon, limits } => {
             let (url, ours) = match daemon.daemon {
-                Some(url) => (url, None),
-                None => match in_process().await {
-                    Ok((url, daemon)) => (url, Some(daemon)),
-                    Err(e) => {
-                        eprintln!("plumb: cannot start a daemon: {e}");
-                        return ExitCode::from(TOOL_ERROR);
+                Some(url) => {
+                    // That daemon has its limits already, and would not
+                    // hear of these.
+                    let given = [
+                        (limits.capabilities.is_some(), "--capabilities"),
+                        (limits.record_tapes, "--record-tapes"),
+                    ];
+                    if let Some((_, option)) = given.iter().find(|(given, _)| *given) {
+                        let why = format!(
+                            "{option} is for the daemon plumb mcp starts, and cannot be used with --daemon"
+                        );
+                        Cli::command()
+                            .error(clap::error::ErrorKind::ArgumentConflict, why)
+                            .exit();
                     }
+                    (url, None)
+                }
+                None => match in_process(limits).await {
+                    Ok((url, daemon)) => (url, Some(daemon)),
+                    Err(failure) => return ExitCode::from(not_started(failure)),
                 },
             };
             let code = tokio::select! {
@@ -645,10 +743,7 @@ async fn serve(listen: SocketAddr, what: &str, dispatch: Arc<dyn plumb_daemon::D
         .expect("bound listener has an address");
     println!("{what} listening on ws://{addr}");
     if what == DAEMON {
-        // The test scripts its test.run starts inherit this, so a promoted
-        // test in them opens its session on this daemon. Set before any
-        // call is served, so no command is being spawned meanwhile.
-        std::env::set_var("PLUMB_URL", format!("ws://{addr}"));
+        tell_scripts(addr);
     }
     match plumb_daemon::serve(listener, dispatch).await {
         Ok(()) => 0,
@@ -668,12 +763,9 @@ where
 {
     let (url, ours) = match daemon.daemon {
         Some(url) => (url, None),
-        None => match in_process().await {
+        None => match in_process(Limits::default()).await {
             Ok((url, daemon)) => (url, Some(daemon)),
-            Err(e) => {
-                eprintln!("plumb: cannot start a daemon: {e}");
-                return TOOL_ERROR;
-            }
+            Err(failure) => return not_started(failure),
         },
     };
     let work = async {
@@ -704,13 +796,13 @@ where
 
 /// Starts a daemon on a free local port for the life of this process.
 /// Gives its URL, and the daemon to shut down before the process exits.
-async fn in_process() -> Result<(String, Arc<Daemon>), String> {
-    let engine = engine()?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+async fn in_process(limits: Limits) -> Result<(String, Arc<Daemon>), Failure> {
+    let daemon = daemon(limits)?;
+    let bound = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .map_err(|e| e.to_string())?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let daemon = Arc::new(Daemon::new(engine));
+        .and_then(|listener| Ok((listener.local_addr()?, listener)));
+    let (addr, listener) = bound.map_err(cannot_start)?;
+    tell_scripts(addr);
     tokio::spawn(plumb_daemon::serve(listener, daemon.clone()));
     Ok((format!("ws://{addr}"), daemon))
 }
