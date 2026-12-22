@@ -275,6 +275,12 @@ async fn a_failed_check_names_the_frame_and_tree_it_failed_on() {
         )
         .await;
     assert_eq!(once["outcome"], "pass", "{once}");
+
+    // No service runs behind it, so what one never did says nothing.
+    let subject = json!({"stream": "service", "path": "/quote"});
+    let params = json!({"session": s, "predicate": "never", "subject": subject});
+    let error = c.call(Method::AssertHistory, params).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotImplemented, "{error:?}");
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
