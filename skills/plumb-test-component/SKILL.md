@@ -12,14 +12,16 @@ page around it does, test the page.
 
 {{only cli}}
 A session lives in a daemon, and a command without `--daemon` starts one that
-ends with it. So first run `{{command up}}` in the background, and add
-`--daemon ws://127.0.0.1:7777` to every command below.
+ends with it. So first run `{{command up --listen 127.0.0.1:0}}` in the
+background, and add `--daemon` with the address it prints to every command
+below. Stop it when you are done.
 
 {{end}}
 ## Steps
 
 1. **Declare it.** Skip this if `plumb.toml` already names the component under
-   `[components]`. Otherwise add it, with paths relative to `plumb.toml`:
+   `[components]`. Otherwise add it, with paths relative to `plumb.toml`. The
+   file also needs a `[world]` table whose network is not `"open"`:
 
    ```toml
    [components.quantity]
@@ -29,12 +31,11 @@ ends with it. So first run `{{command up}}` in the background, and add
    css = ["web/src/style.css"]          # optional
 
    [build.targets."component:quantity"]
-   world = true                         # its fetches meet [world]'s fixtures
+   world = true                         # test it again when [world] changes
    ```
 
    The harness is one module for the whole project. Use the one the other
-   components name. If there is none, write it, calling your framework's own
-   render function:
+   components name. If there is none, write one, such as this for plain DOM:
 
    ```ts
    export function mount(root: HTMLElement, component: unknown, props: Record<string, unknown>): void {
@@ -42,8 +43,9 @@ ends with it. So first run `{{command up}}` in the background, and add
    }
    ```
 
-   A component that imports packages, JSX or CSS needs `esbuild` installed at
-   the root of the repository.
+   With a framework, call its render function, and also export `unmount(root)`
+   that calls its unmount, or old effects and timers outlive the next mount.
+   Packages, JSX and CSS imports need `esbuild` installed at the root.
 
 2. **Mount it.** Start a session, mount the component with props that put it in
    the state the change is about, and read what is there:
@@ -54,15 +56,16 @@ ends with it. So first run `{{command up}}` in the background, and add
    {{call tree.get {"session": "<session>"}}}
    ```
 
-   If mounting fails, the error's `{{field Error data.kind}}` says whose
-   failure it is:
+   If mounting fails, read the message. By `{{field Error data.kind}}`:
 
    - `{{value ErrorKind not_found}}`: the name is not in `[components]`.
      `{{field Error data.choices}}` lists those that are.
-   - `{{value ErrorKind tool_error}}`: the page did not build. The message
-     names the import or file. Fix that. It says nothing about the component.
-   - `{{value ErrorKind not_actionable}}`: the component threw. That is a bug
-     in it, or props it cannot take.
+   - `{{value ErrorKind tool_error}}`: there is no page to mount in: a file did
+     not compile, an import was not found, or `[world]` or the browser is
+     missing. Fix what it names, or report it.
+   - `{{value ErrorKind not_actionable}}`: no such `export`, which is a mistake
+     in `plumb.toml`, or the harness or the component threw. If it was the
+     component, that is a bug in it, or props it cannot take.
 
 3. **Drive it.** Act by role and name, and assert what the component is for:
 
@@ -73,13 +76,8 @@ ends with it. So first run `{{command up}}` in the background, and add
 
    For another state, `{{tool component.mount}}` again in the same session with
    other props: the component starts afresh. If an element has no role or name
-   to find it by, a person using a screen reader cannot find it either: fix the
-   component.
-   End the session when you know the steps:
-
-   ```sh
-   {{call session.end {"session": "<session>"}}}
-   ```
+   to find it by, neither can a person using a screen reader: fix the component.
+   Call `{{tool session.end}}` when you know the steps.
 
 4. **Write the test.** Write the same steps in a file of its own, one test for
    each thing the component does:
@@ -109,16 +107,18 @@ ends with it. So first run `{{command up}}` in the background, and add
    `{{tool session.promote}}` here: it writes tests for a package's suite, not
    for a component.
 
-5. **Run it.** Only this component's tests run, and they are skipped while
-   nothing they use has changed:
+5. **Run it.** Tests are skipped while nothing they use has changed:
 
    ```sh
    {{call test.run {"selection": "affected", "filter": "component:quantity"}}}
    ```
 
+   The filter also picks any other target whose name holds that text.
    Every test you wrote must be in `{{field test.run items}}` with the outcome
    `{{value test.run items.outcome pass}}`. One that is missing is not listed in
-   `tests`. One that is skipped with a tool error as its reason has not run.
+   `tests`. One that is skipped with a tool error as its reason has not run: fix
+   the cause and run once with `{{value test.run selection all}}`, as
+   `{{value test.run selection affected}}` would now skip it as unchanged.
 
 6. **See it fail.** Break what the test is about in the component, such as its
    limit, and call `{{tool test.run}}` as in step 5. The test must be
@@ -130,10 +130,12 @@ ends with it. So first run `{{command up}}` in the background, and add
 - Props go over the wire as JSON, so a callback cannot be passed. Assert what
   the component shows or requests. Test what its parent does with a callback
   on the page.
-- A request the component makes is answered by [world]'s fixtures and the
-  test's tape, and refused if neither has it. Declare a fixture for it. For
-  a session to have a test's own overrides and tape, start it with
-  `{{param session.new test}}` set to the test's name.
+- Only [world]'s fixtures answer a request the component makes; it has no tape.
+  Declare one for each, and start the daemon again: it reads `[world]` only when
+  it starts. Overrides go by the test's name, so to have them, start the session
+  with `{{param session.new test}}` set to that.
+- If you cannot edit files, do steps 2 and 3 with a component that is declared,
+  and report the steps and the test to add.
 
 ## Never
 
