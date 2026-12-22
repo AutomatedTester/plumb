@@ -1,7 +1,7 @@
 // @live plumb-daemon: a real Plumb daemon runs both of the checkout's services behind its web client.
-// Two runs, each followed back to the cause: a wrong total on the
-// screen, which a row in pricing's database put there, and a run that passes
-// but is not the same twice.
+// Three runs, each followed back to the cause: a wrong total on the
+// screen, which a row in pricing's database put there, a request that the
+// page no longer sends, and a run that passes but is not the same twice.
 import assert from "node:assert/strict";
 import { expect, Session, type Methods, type RunResult } from "../../../client/ts/src/index.ts";
 import { Checkout } from "../harness/checkout.ts";
@@ -12,6 +12,7 @@ import type { Agent } from "../harness/skill.ts";
 const RUN = { selection: "affected", filter: "npm:@plumb/checkout" } as const;
 const NAME = "@plumb/checkout::whole: a code takes its percentage off the total";
 const TIERS = "examples/checkout/db/pricing/migrations/002_products.sql";
+const PAGE = "examples/checkout/web/src/main.ts";
 const QUOTE = "examples/checkout/pricing/pricing/quote.py";
 
 const SUITE = `// @live plumb-daemon: a real Plumb daemon runs both services behind the web client.
@@ -52,7 +53,7 @@ interface Cause {
   seq?: number | undefined;
 }
 
-// Two steps are the same in both scenarios.
+// These steps are the same in each scenario.
 
 const compare = async (agent: Agent): Promise<void> => {
   agent.keep("divergence", await agent.call("timeline.diverge", { run: agent.kept("run") }));
@@ -100,7 +101,8 @@ scenario("plumb-read-divergence", "a wrong total on the screen is a row in prici
     },
     "Try the fix from there": async (agent) => {
       const { first } = agent.kept<Diverged>("divergence");
-      const fork = await Session.fork(agent, { run: agent.kept("run"), seq: first!.event!.seq, capabilities: ["fork"] });
+      await agent.call("build.run", { targets: ["npm:@plumb/checkout"] });
+      const fork = await Session.fork(agent, { run: agent.kept("run"), seq: first!.event!.seq });
       const checkout = new Checkout(fork);
       await checkout.applyCode().tap();
       await expect(checkout.pay("£12.96")).toBeVisible();
@@ -163,4 +165,54 @@ scenario("plumb-read-divergence", "a passing run that is not the same twice drew
     assert.deepEqual(agent.kept("last"), { name: NAME, outcome: "pass" });
   },
   needed: ["Fix the cause"],
+});
+
+scenario("plumb-read-divergence", "a code that does nothing is a request the page does not send", {
+  project: { suites: ["discount.e2e.ts"] },
+  seed: async (project) => {
+    const { outcome } = await (await project.client()).call("test.run", RUN);
+    if (outcome !== "pass") throw new Error("the suite does not pass before the scenario");
+    project.edit(PAGE, "    event.preventDefault();\n", "    event.preventDefault();\n    if (!/^[A-Z0-9]+$/.test(input.value)) return;\n");
+    project.commit("Send only what can be a code");
+  },
+  moves: (project) => ({
+    "Find the run": async (agent) => {
+      const { items } = await agent.call("test.run", RUN);
+      const failed = items.filter((i) => i.outcome === "fail");
+      assert.deepEqual(failed.map((i) => i.name), ["@plumb/checkout::client: a discount code takes its percentage off before VAT"]);
+      agent.keep("run", runIn(failed[0]!.reason));
+    },
+    "Find what to compare it with": "the change was committed, and the suite passed before it",
+    "Ask where they part": compare,
+    "Go to the deepest cause": deepest,
+    "Look at what led to it": async (agent) => {
+      const { baseline, first } = agent.kept<Diverged>("divergence");
+      // The page's next event stands where the request was.
+      assert.deepEqual([first!.event?.stream, first!.counterpart?.stream], ["tree", "network"]);
+      const seq = first!.causes?.at(-1)?.baseline_seq ?? first!.counterpart!.seq;
+      const { events } = await agent.call("timeline.query", { run: baseline, from_seq: seq, to_seq: seq });
+      agent.keep("missing", (events[0]!.body as { url?: string }).url);
+    },
+    "Fix the cause": async (agent) => {
+      if (!agent.kept<string>("missing").endsWith("/code")) return;
+      project.edit(PAGE, "    if (!/^[A-Z0-9]+$/.test(input.value)) return;\n", "");
+    },
+    "Try the fix from there": async (agent) => {
+      await agent.call("build.run", { targets: ["npm:@plumb/checkout"] });
+      const { event, frames } = agent.kept<Diverged>("divergence").first!;
+      const fork = await Session.fork(agent, { run: agent.kept("run"), seq: event?.seq ?? frames.before!.seq });
+      const checkout = new Checkout(fork);
+      await checkout.applyCode().tap();
+      await expect(checkout.note("WELCOME10 applied.")).toBeVisible();
+      await fork.end();
+    },
+    "Run the tests again": async (agent) => {
+      agent.keep("last", await agent.call("test.run", RUN));
+    },
+  }),
+  reached: async (agent) => {
+    assert.equal(agent.kept<RunResult>("last").outcome, "pass");
+  },
+  // The first scenario shows which steps matter.
+  needed: [],
 });
