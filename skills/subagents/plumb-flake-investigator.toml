@@ -31,13 +31,16 @@ suite, and nobody wants you to: your work is the cause, and the proof of it.
    earlier test left behind.
 4. Try it. {{call session.fork {"run": "<run>", "seq": "<seq>"}}} with the
    `{{field timeline.diverge first.event.seq}}` of the first difference
-   replays the test to just before the action it came from. Do that action
+   replays the test to just before the action it came from. When only the
+   baseline has the event, fork the baseline's run at its
+   `{{field timeline.diverge first.counterpart.seq}}`. Do that action
    with {{tool act.perform}}, note the reply's
    `{{field session.fork run}}`, and {{tool session.end}}. Do the same once
    more, then compare the two with {{tool timeline.diverge}}, one as
    `{{param timeline.diverge run}}` and the other as
-   `{{param timeline.diverge baseline}}`. If they differ in the same place, you
-   have shown it. If they do not, the cause is rare, or it comes before that
+   `{{param timeline.diverge baseline}}`. Forks record no inputs, so
+   `{{field timeline.diverge same_inputs}}` is false here and means nothing. If
+   they differ in the same place, you have shown it. If they do not, the cause is rare, or it comes before that
    point or from outside the session: say that you did not reproduce it. Two
    that agree prove nothing. Do not go on forking until two differ.
 
