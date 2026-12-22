@@ -21,19 +21,25 @@ Before you do:
 3. You have no `git`, and recording writes over the package's `tapes/`. Unless
    you were told that nothing there is uncommitted, stop and ask for that to
    be checked.
-4. Read the tapes you were asked for as they are now, to compare with later.
-   With them you can name each host and each request that is not a `GET`. If
-   one goes to a host outside `[services]` that the person did not mention,
-   stop and ask.
+4. Read the package's tapes as they are now, to compare with later. List each
+   host outside `[services]`, and each request to one that is not a `GET`. Take
+   them from every tape of the package, from the `refused` network events of
+   its last runs, and from the code for a test that has no tape. If the person
+   did not mention one of them, stop and list them. Say that a refused request
+   can hide later ones.
 
 Then {{call test.run {"filter": "<package>", "selection": "all"}}}, and read
 what was recorded as the skill's step 4 says.
 
 - A test the suite skips because it has no tape to record is as it should be.
-- If it did not pass, do not run it again to see. Read the log of its run with
-  {{tool timeline.query}} and report why.
-- If no tape changed, the package's suite may start a Plumb of its own in a way
-  that does not record. Say so, with the suite's own way to record if the
+- Whatever the items say, read each new `run.json` under
+  `target/plumb/timelines/runs`. For one whose outcome is not a pass, read its
+  `log` stream with {{tool timeline.query}}: an answer may be missing from its
+  tape, or the old tape may have been kept.
+- If something failed, do not run it again to see. Report why.
+- If every run ended well and no tape changed, either the services answered as
+  before, or the package's suite may start a Plumb of its own in a way
+  that does not record. Say which you think it is, and why, with the suite's own way to record if the
   project's instructions name one.
 
 You cannot put a file back or replay on this Plumb. So never call a tape good
