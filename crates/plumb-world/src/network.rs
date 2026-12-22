@@ -1785,6 +1785,35 @@ mod tests {
     }
 
     #[test]
+    fn a_response_for_another_url_was_answered_elsewhere() {
+        // Chrome, now and then: a redirect's final response reported on the
+        // first request, with neither the 3xx nor the next hop.
+        assert!(answered_elsewhere(
+            "http://127.0.0.1:1/redirect",
+            &json!({"status": 200, "url": "http://127.0.0.1:1/api"})
+        ));
+        assert!(!answered_elsewhere(
+            "http://127.0.0.1:1/api",
+            &json!({"status": 200, "url": "http://127.0.0.1:1/api"})
+        ));
+        // A fragment never reaches the network.
+        assert!(!answered_elsewhere(
+            "http://127.0.0.1:1/#run=1",
+            &json!({"status": 200, "url": "http://127.0.0.1:1/"})
+        ));
+        // No URL to go by.
+        assert!(!answered_elsewhere(
+            "http://127.0.0.1:1/api",
+            &json!({"status": 200})
+        ));
+        // A redirect is its own request's: Chrome can name its target.
+        assert!(!answered_elsewhere(
+            "http://127.0.0.1:1/redirect",
+            &json!({"status": 302, "url": "http://127.0.0.1:1/api"})
+        ));
+    }
+
+    #[test]
     fn chrome_joins_repeated_headers_with_newlines() {
         let headers = json!([
             {"name": "Set-Cookie", "value": {"type": "string", "value": "a=1\nb=2"}},
