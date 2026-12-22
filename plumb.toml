@@ -33,12 +33,14 @@ env = [
 # plumb binary's daemon, in the world below, with the services answered
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
 # own server (PLUMB_POSTGRES_BIN, or one found on the machine) and run the
-# pricing service from the environment py:checkout-pricing builds.
+# pricing service from the environment py:checkout-pricing builds. Its API
+# tests run both services with their probes.
 [build.targets."npm:@plumb/checkout"]
-deps = ["cargo:plumb", "py:checkout-pricing"]
+deps = ["cargo:plumb", "py:checkout-pricing", "npm:@plumb/probe-node", "py:plumb-probe"]
 world = true
 env = [
   "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES",
+  "PLUMB_PROBE_NODE", "PLUMB_PROBE_PYTHON",
   "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
   "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
 ]
@@ -211,32 +213,45 @@ snapshot = "chose-checkout-fail"
 # tests = "@plumb/e2e::network log*"
 # device = { viewport = { width = 390, height = 844 } }
 
+# The checkout's API tests run both services for real, with no browser.
+[[world.overrides]]
+tests = "@plumb/checkout::API: *"
+slice = "checkout"
+
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Plumb starts each one, what it runs
 # on, its port, its database, its declared periodic work and whether it
 # carries a probe, and named slices of them for a test to run against.
 # spec/services.md says what each field means and what Plumb sets in each
-# service; spec/services.schema.json fixes their shape. They stay commented
-# out until the engine reads them.
+# service; spec/services.schema.json fixes their shape.
 #
-# [services.cart]
-# start = ["node", "src/server.js"]     # a program and its arguments, no shell
-# dir = "examples/checkout/cart"
-# runtime = "node"                      # node, python or other (no probe)
-# port = 4001
-# database = "checkout"
-# periodic = [{ name = "order-email-retry", every_ms = 600000 }]
-#
-# [services.pricing]
-# start = ["python", "-m", "pricing"]
-# dir = "examples/checkout/pricing"
-# runtime = "python"
-# port = 4002
-# ready = "/healthz"                    # polled until 2xx when there is no probe
-#
-# [slices.checkout]
-# services = ["cart", "pricing"]        # calls to any other service are taped
-#
-# [databases.checkout]
-# engine = "postgres"
-# migrations = "examples/checkout/db/migrations"
+# The checkout's cart runs with Plumb's Node.js probe (npm run build -w
+# probe/node), and its pricing with the Python one, in the environment
+# `plumb build py:checkout-pricing` makes.
+[services.cart]
+start = ["node", "src/server.ts"]
+dir = "examples/checkout/cart"
+runtime = "node"
+port = 4001
+database = "cart"
+ready = "/healthz"
+periodic = [{ name = "order-email-retry", every_ms = 600000 }]
+
+[services.pricing]
+start = [".venv/bin/python", "-m", "pricing"]
+dir = "examples/checkout/pricing"
+runtime = "python"
+port = 4002
+database = "pricing"
+ready = "/healthz"
+
+[slices.checkout]
+services = ["cart", "pricing"]
+
+[databases.cart]
+engine = "postgres"
+migrations = "examples/checkout/db/cart/migrations"
+
+[databases.pricing]
+engine = "postgres"
+migrations = "examples/checkout/db/pricing/migrations"

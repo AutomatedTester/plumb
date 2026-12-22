@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::npm::{Npm, Reports};
 use crate::world::{closure, normalize};
-use crate::{junit, BuildAdapter, Commands, Target, TargetKind};
+use crate::{junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// The id prefix of a component's node.
 pub const PREFIX: &str = "component:";
@@ -568,11 +568,16 @@ impl BuildAdapter for Components {
         nodes: &[&[String]],
         hashes: &[&str],
     ) -> Vec<ToolResult<Vec<RunItem>>> {
-        nodes
-            .iter()
-            .zip(hashes)
-            .map(|(targets, hash)| self.test_at(targets, Some(hash)))
+        self.test_timed_nodes(nodes, hashes)
+            .into_iter()
+            .map(|(ran, _)| ran)
             .collect()
+    }
+
+    fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        one_by_one(nodes, hashes, |targets, hash| {
+            self.test_at(targets, Some(hash))
+        })
     }
 }
 
@@ -813,7 +818,7 @@ fn compile(
 }
 
 /// The lockfiles that pin the packages a bundle takes.
-const LOCKFILES: &[&str] = &[
+pub(crate) const LOCKFILES: &[&str] = &[
     "package-lock.json",
     "npm-shrinkwrap.json",
     "yarn.lock",
