@@ -3,8 +3,35 @@
 // nothing of Plumb beyond the probe's optional `__plumbService` global.
 
 import http from "node:http";
+import pg from "pg";
 
 const declared = new Map();
+
+/** A job on a queue, through the probe's API where it is loaded. */
+function job(queue, kind, id) {
+  const api = globalThis.__plumbService;
+  return api?.job ? api.job(queue, kind, id) : { queued() {}, run: async (fn) => fn() };
+}
+
+let pool;
+
+/** Runs the two statements every fixture's `/query` runs, each written over several lines. */
+async function query(res) {
+  pool ??= new pg.Pool({ connectionString: process.env.DATABASE_URL });
+  const selected = await pool.query(
+    `SELECT id, name
+       FROM items
+      WHERE id > $1`,
+    [1],
+  );
+  const updated = await pool.query(
+    `UPDATE items
+        SET name = name
+      WHERE id <= $1`,
+    [2],
+  );
+  send(res, 200, JSON.stringify({ selected: selected.rowCount, updated: updated.rowCount }), "application/json");
+}
 
 function declare(id) {
   const api = globalThis.__plumbService;
@@ -63,6 +90,27 @@ const server = http.createServer((req, res) => {
     case "/declare":
       declared.set(q("id"), declare(q("id")));
       return send(res, 200, "declared");
+    case "/query":
+      query(res).catch((e) => send(res, 500, String(e)));
+      return;
+    case "/job": {
+      const j = job("jobs", "send-receipt", q("id"));
+      j.queued();
+      send(res, 202, "queued");
+      setTimeout(() => {
+        j.run(async () => {
+          if (q("fail")) throw new Error("boom");
+        }).catch(() => {});
+      }, Number(q("ms")));
+      return;
+    }
+    case "/sleep":
+      pool ??= new pg.Pool({ connectionString: process.env.DATABASE_URL });
+      pool.query("SELECT pg_sleep($1)", [Number(q("s"))]).then(
+        () => send(res, 200, "slept"),
+        (e) => send(res, 500, String(e)),
+      );
+      return;
     case "/end":
       declared.get(q("id"))?.();
       declared.delete(q("id"));

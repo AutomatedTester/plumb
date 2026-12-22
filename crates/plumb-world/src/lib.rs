@@ -11,6 +11,9 @@
 //!
 //! The parts that drive a test's BiDi user context: its device
 //! ([`device`]) and the snapshots of its browser state ([`snapshot`]).
+//!
+//! The part between services: the gate each of their calls to one another
+//! passes through ([`services`]).
 
 pub mod device;
 pub mod drift;
@@ -19,6 +22,7 @@ pub mod glob;
 pub mod host;
 pub mod network;
 pub mod overrides;
+pub mod services;
 pub mod snapshot;
 pub mod tape;
 

@@ -192,6 +192,7 @@ async fn recording_tapes_needs_record() {
 
 fn session(test: Option<&str>) -> Session {
     Session {
+        client: plumb_protocol::protocol::SessionClient::Browser,
         id: "s-1".into(),
         run: "r-1".into(),
         test: test.map(str::to_string),
