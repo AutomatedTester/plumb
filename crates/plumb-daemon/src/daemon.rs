@@ -624,6 +624,80 @@ impl Daemon {
         bound::sized(reply);
     }
 
+    /// A `timeline.diverge` reply within budget. The engine replaces large
+    /// bodies with blob references to fit the budget it is given; then
+    /// each frame gets its handle and the chain of causes is cut. As the
+    /// handles add bytes the engine did not count, a reply still over
+    /// budget asks the engine again for that much less.
+    async fn diverge_reply(&self, params: DivergeParams) -> EngineResult<Value> {
+        let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        let mut asked = budget;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            // The caller's params first; less only once that missed.
+            let ask = DivergeParams {
+                max_bytes: if attempts == 1 {
+                    params.max_bytes
+                } else {
+                    Some(asked)
+                },
+                ..params.clone()
+            };
+            let mut result = self.engine.diverge(&ask).await?;
+            if let Some(first) = result.first.as_mut() {
+                let f = &mut first.frames;
+                for frame in [
+                    &mut f.before,
+                    &mut f.after,
+                    &mut f.baseline_before,
+                    &mut f.baseline_after,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let handle = Handle::Frame {
+                        run: frame.run.clone(),
+                        seq: frame.seq,
+                    };
+                    frame.handle = Some(handle.render());
+                }
+            }
+            let mut reply = to_value(result)?;
+            bound::sized(&mut reply);
+            if reply["bytes"].as_u64().unwrap_or(0) > budget {
+                let engines = serde_json::from_value(reply["handles"].take()).unwrap_or_default();
+                self.cut_lists(&mut reply, &["/first/causes"], engines, budget);
+            }
+            let n = reply["bytes"].as_u64().unwrap_or(0);
+            if n <= budget {
+                return Ok(reply);
+            }
+            let less = asked.saturating_sub(n - budget).max(1);
+            if attempts < 4 && less < asked {
+                asked = less;
+                continue;
+            }
+            // Cut as far as it goes, the reply is still n bytes: the call
+            // asked for less than any reply can be. Room for a stash handle
+            // a few digits longer than this one, as other cuts may come
+            // between the calls.
+            let mut retry = to_value(&params)?;
+            retry["max_bytes"] = Value::from(n + 8);
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "max_bytes {budget} is too small: the smallest timeline.diverge reply for this run is {n} bytes"
+                ),
+            )
+            .with_next(vec![NextCall {
+                method: Method::TimelineDiverge,
+                params: Some(retry),
+                why: Some("the same call with room for the smallest reply".into()),
+            }]));
+        }
+    }
+
     /// A reply whose lists are cut to fit `budget`.
     fn bounded(
         &self,
@@ -818,6 +892,32 @@ impl Daemon {
                     }
                 })?;
                 Ok(events_reply(all, &query, budget, true))
+            }
+            Handle::Frame { run, seq } => {
+                let query = TimelineQueryParams {
+                    run,
+                    streams: Some(vec![plumb_protocol::timeline::Stream::Frame]),
+                    from_seq: Some(seq),
+                    to_seq: Some(seq),
+                    max_bytes: None,
+                };
+                let found = |e: Error| {
+                    if e.data.kind == ErrorKind::NotFound {
+                        gone()
+                    } else {
+                        e
+                    }
+                };
+                let events = self.engine.events(&query).await.map_err(found)?;
+                let frame = events.iter().find(|e| e.seq == seq).ok_or_else(gone)?;
+                let blob = frame.body["blob"].as_str().ok_or_else(gone)?;
+                let media_type = frame.body["media_type"]
+                    .as_str()
+                    // Every frame recorder writes PNG.
+                    .unwrap_or("image/png")
+                    .to_string();
+                let bytes = self.engine.blob(blob).await.map_err(found)?;
+                stored_bytes(&params.handle, &bytes, media_type, budget)
             }
             Handle::Stash { daemon, n, offset } => {
                 let part = self.stash.get(&daemon, n).ok_or_else(gone)?;
@@ -1207,40 +1307,7 @@ impl Daemon {
             | Method::HttpSend
             | Method::ComponentMount => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(method, params)?).await,
-            Method::TimelineDiverge => {
-                let params: DivergeParams = decode(method, params)?;
-                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-                let mut reply = to_value(self.engine.diverge(&params).await?)?;
-                bound::sized(&mut reply);
-                // The engine left large bodies as blob references; what is
-                // left to cut is the chain of causes, read back by handle.
-                if reply["bytes"].as_u64().unwrap_or(0) > budget {
-                    let engines =
-                        serde_json::from_value(reply["handles"].take()).unwrap_or_default();
-                    self.cut_lists(&mut reply, &["/first/causes"], engines, budget);
-                }
-                let n = reply["bytes"].as_u64().unwrap_or(0);
-                if n > budget {
-                    // Cut as far as it goes, the reply is still n bytes:
-                    // the call asked for less than any reply can be.
-                    // Room for a stash handle a few digits longer than
-                    // this one, as other cuts may come between the calls.
-                    let mut retry = to_value(&params)?;
-                    retry["max_bytes"] = Value::from(n + 8);
-                    return Err(Error::new(
-                        ErrorKind::InvalidParams,
-                        format!(
-                            "max_bytes {budget} is too small: the smallest timeline.diverge reply for this run is {n} bytes"
-                        ),
-                    )
-                    .with_next(vec![NextCall {
-                        method: Method::TimelineDiverge,
-                        params: Some(retry),
-                        why: Some("the same call with room for the smallest reply".into()),
-                    }]));
-                }
-                Ok(reply)
-            }
+            Method::TimelineDiverge => self.diverge_reply(decode(method, params)?).await,
             Method::BuildRun => {
                 let params: plumb_protocol::protocol::BuildRunParams = decode(method, params)?;
                 let budget = params.max_bytes;
@@ -1275,6 +1342,34 @@ impl Daemon {
             }
         }
     }
+}
+
+/// Stored bytes, whole, as `handle.read` gives them: in base64 with their
+/// media type. They are never cut, so a budget they do not fit is the
+/// caller's, named with the size that would.
+fn stored_bytes(
+    handle: &str,
+    bytes: &[u8],
+    media_type: String,
+    budget: u64,
+) -> EngineResult<Value> {
+    use base64::Engine as _;
+    let value = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut reply = json!({"value": value, "media_type": media_type, "bytes": 0, "handles": []});
+    bound::sized(&mut reply);
+    let n = reply["bytes"].as_u64().unwrap_or(0);
+    if n <= budget {
+        return Ok(reply);
+    }
+    Err(Error::new(
+        ErrorKind::InvalidParams,
+        format!("max_bytes {budget} is too small: the {media_type} this handle reads is {n} bytes as a reply, and is never cut"),
+    )
+    .with_next(vec![NextCall {
+        method: Method::HandleRead,
+        params: Some(json!({"handle": handle, "max_bytes": n})),
+        why: Some("the same read with room for the whole of it".into()),
+    }]))
 }
 
 /// A run fails if any item failed. Otherwise a tool error in any item makes
