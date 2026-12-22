@@ -72,15 +72,17 @@ and stop it at the end.
 
    `{{tool assert.history}}` checks how often a request was sent. On a failure:
 
-   - its `{{field assert.state detail}}` says nothing in [world] answers a
-     request: this test's tape lacks it. `{{tool session.end}}`, then
-     `{{tool session.new}}` as another of the finding's
-     `{{field GapFinding tests}}`, one that makes the same request. In it,
-     `{{tool app.open}}` and `{{tool act.perform}}` as that test does, then use
-     the element and assert again. If no test makes the request, it is new:
-     write the test file by hand, as step 6 would, and have its tape recorded
-     with {{skill plumb-refresh-tapes}}, or report the gap as open.
-   - the app is wrong: you found a bug. End the session, fix the app and go
+   - this test's tape lacks the request. Either the
+     `{{field assert.state detail}}` says nothing in [world] answers it, or the
+     test sends it with another body: a tape ignores bodies, so it gave the
+     answer to that one. `{{tool session.end}}`, then `{{tool session.new}}` as
+     another of the finding's `{{field GapFinding tests}}`, one that sends the
+     same request and body. In it, `{{tool app.open}}` and
+     `{{tool act.perform}}` as that test does, then use the element and assert
+     again. If no test sends it, it is new: write the test file by hand, as step
+     6 would, and have its tape recorded with {{skill plumb-refresh-tapes}}, or
+     report the gap as open.
+   - else the app is wrong: you found a bug. End the session, fix the app and go
      back to step 1. Never change the assertion to match the bug.
 
 6. **Promote it to a test.** Name what a person would see happen. The world's
@@ -93,10 +95,10 @@ and stop it at the end.
    ```
 
    The reply's `{{field session.promote code}}` holds only the assertions that
-   passed: check that yours is there. If it restores a snapshot, the test works
-   on this machine only: delete it, and start again with `{{tool session.new}}`
-   as a test that has none. Keep the files at `{{field session.promote path}}`
-   and `{{field session.promote tape}}`.
+   passed: check that yours is there. Keep the files at
+   `{{field session.promote path}}` and `{{field session.promote tape}}`. A
+   session restored from a snapshot is refused: end it, and start again with
+   `{{tool session.new}}` as a test that has none.
 
 7. **See it fail.** Break the code the test is about: make the function do
    nothing, or return the wrong thing. Then `{{tool build.run}}` and

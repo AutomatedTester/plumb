@@ -64,10 +64,11 @@ scenario("plumb-close-gap", "a button no test presses gets a test that fails wit
       await agent.kept<Session>("session").app.button("Empty cart").tap();
     },
     "Assert what it is for": async (agent) => {
-      // The test it was forked from never takes a line away, so its tape has
-      // no answer to that. One that does has.
+      // The test it was forked from only ever adds, so its tape answers the
+      // request to take a line away as one to add. One that does both has it.
       const forked = agent.kept<Session>("session");
-      await assert.rejects(emptied(forked), /nothing in \[world\] answers PUT/);
+      await assert.rejects(emptied(forked), /nothing matches .*Your cart is empty/);
+      await expect(forked.app.role("listitem", "2 × Enamel mug, £24.00")).toBeVisible();
       await forked.end();
       const test = agent.kept<GapFinding>("finding").tests?.find((t) => t.includes("removing the last of a product"));
       assert.ok(test);
