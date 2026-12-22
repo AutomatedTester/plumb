@@ -6,8 +6,10 @@ See spec/probe.md, "Service probes".
 
 A launcher that puts its own directory first on ``PYTHONPATH`` and execs
 the program (``opentelemetry-instrument`` does) would hide this module
-from the program, so every ``exec`` keeps this directory first: the probe
-loads in the program, then the launcher's ``sitecustomize`` after it.
+from the program, so every ``exec`` keeps this directory first, and so
+does the environment once the ``sitecustomize`` chained to has run: the
+probe loads in the program and its children, then the launcher's
+``sitecustomize`` after it.
 """
 
 import importlib
@@ -40,7 +42,7 @@ def _keep_first_across_exec():
     def keep(env):
         try:
             path = env.get("PYTHONPATH")
-            if path:
+            if path and _first(path, here) != path:
                 env["PYTHONPATH"] = _first(path, here)
         except Exception:  # noqa: BLE001 - never stop the exec
             pass
@@ -75,6 +77,17 @@ def _chain():
         sys.path[:] = saved
 
 
+def _keep_first_now():
+    """A sitecustomize chained to may have put its own directory first
+    again (opentelemetry-instrument's does): the service's children, by
+    ``subprocess`` or ``multiprocessing``, load the probe first too."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.environ.get("PYTHONPATH")
+    if path and _first(path, here) != path:
+        os.environ["PYTHONPATH"] = _first(path, here)
+
+
 _start()
 _keep_first_across_exec()
 _chain()
+_keep_first_now()
