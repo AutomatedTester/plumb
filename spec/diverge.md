@@ -140,7 +140,8 @@ least one run. An event with no trace has no `causes`.
 
 `line` is the one-line report CI prints for a failing test. When there are
 `causes`, it goes on to say them, each after `because`, from the nearest to
-the deepest; where they do not all fit, it keeps the deepest and says how
+the deepest, saying once what several say in the same words; where they do
+not all fit, it keeps the deepest and says how
 many it left out, those past 32 included. A body stored as a blob
 (`request_body`, `response_body`, a query's `result`) that is JSON in both
 runs is read, so the line names the first place the two bodies differ and

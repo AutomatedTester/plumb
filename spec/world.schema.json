@@ -5,11 +5,11 @@
   "description": "What a test's world is made of: the [world] table of plumb.toml (fixtures, tapes, pass-through hosts, periodic polls, the clock, the random seed, device settings and snapshots, with per-test overrides) and the tape file format. See spec/world.md. Unstable draft.",
   "$defs": {
     "World": {
-      "description": "The [world] table of plumb.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2).",
+      "description": "The [world] table of plumb.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2): its session needs the pass_through and real_clock capabilities.",
       "type": "object",
       "properties": {
         "network": {
-          "description": "gated (the default): every request must be answered by a fixture, a tape or a declared pass-through, and any other request is refused and fails the test by name. open: requests reach the network uncontrolled, and the run declares network nondeterminism.",
+          "description": "gated (the default): every request must be answered by a fixture, a tape or a declared pass-through, and any other request is refused and fails the test by name. open: requests reach the network uncontrolled, and the run declares network nondeterminism; a session needs the pass_through capability to start in an open world.",
           "enum": ["gated", "open"]
         },
         "fixtures": { "$ref": "#/$defs/Fixtures" },
