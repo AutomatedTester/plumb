@@ -67,8 +67,26 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
         .collect()
 }
 
-/// The variables Plumb sets, besides every `PLUMB_` name.
-const RESERVED: [&str; 4] = ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH"];
+/// The variables Plumb sets, besides every `PLUMB_` name, and those that
+/// would undo them.
+const RESERVED: [&str; 16] = [
+    "PORT",
+    "DATABASE_URL",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_TRACES_EXPORTER",
+    "OTEL_TRACES_SAMPLER",
+    "OTEL_TRACES_SAMPLER_ARG",
+    "OTEL_SDK_DISABLED",
+    "OTEL_BSP_SCHEDULE_DELAY",
+    "OTEL_BSP_MAX_EXPORT_BATCH_SIZE",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_LOGS_EXPORTER",
+];
 
 /// A name of a service, slice or database: lower-case letters, digits, `_`
 /// and `-`, starting with a letter, and not `browser` or `plumb`, which
@@ -105,7 +123,7 @@ fn check(config: &ServicesConfig) -> ToolResult<()> {
         for var in service.env.iter().flat_map(|e| e.keys()) {
             if RESERVED.contains(&var.as_str()) || var.starts_with("PLUMB_") {
                 return Err(bad(format!(
-                    "service {name}: env cannot set {var}, which Plumb sets"
+                    "service {name}: env cannot set {var}, which is Plumb's to set"
                 )));
             }
         }
