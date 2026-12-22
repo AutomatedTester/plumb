@@ -191,6 +191,7 @@ nondeterministic, so its report shows the case for adding the probe.
 
 `session.new` with `client: "none"` (`SessionClient`) and a `test` starts a
 browserless session: no browser starts, the slice its test's world names
+(`slice`, or in record mode the test's recording slice, [`world.md`](world.md))
 runs as it would behind a browser, and the session's run records the same
 streams except `tree` and `frame` (`Run.client` says so, and a fork starts
 browserless too). Without a `test` it fails with `invalid_params`, since
@@ -251,11 +252,11 @@ service's contracts without running any client test, in either direction:
 - `receiver`: each recorded request the service answered (tape entries
   whose provenance names it) is replayed against the service as it is
   now, starting from the world of the test that recorded it (its snapshot,
-  databases included), with the service's own calls answered from that
-  test's tape. Redacted headers are filled from `redact.fill`, or left out.
+  databases included), with only that service running, whatever slice the
+  test names, and its own calls answered from that test's tape. Redacted headers are filled from `redact.fill`, or left out.
   Each response is compared with the recording.
 - `sender`: the tests whose tapes hold calls the service made are rerun in
-  their slices, and each call the service makes now is compared with the
+  their recording slices ([`world.md`](world.md)), and each call the service makes now is compared with the
   recorded one.
 
 An exchange keeps its contract when the status is the same and the new

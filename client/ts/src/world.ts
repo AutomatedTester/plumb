@@ -21,6 +21,9 @@ export interface Fixture {
 export interface TapesDecl {
   /** Defaults to "tapes". */
   dir?: string;
+  /** The slice whose services answer while a tape is recorded. Defaults to
+   * the world's `slice`. */
+  slice?: string;
 }
 
 export interface ClockDecl {
