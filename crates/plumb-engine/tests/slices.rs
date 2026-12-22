@@ -1136,6 +1136,63 @@ async fn a_service_that_calls_another_with_another_shape_breaks_its_contract() {
     }
 }
 
+/// Replaces text of a file of the repository, which holds it.
+fn rewrite(dir: &Path, file: &str, was: &str, now: &str) {
+    let text = std::fs::read_to_string(dir.join(file)).unwrap();
+    assert!(text.contains(was), "{file} has no {was}");
+    std::fs::write(dir.join(file), text.replace(was, now)).unwrap();
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_contract_of_any_recorded_call_like_it() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    // The shop used to ask for another quote first, and no longer does: its
+    // one call is answered as that one was.
+    let path = dir.path().join("web/tapes/orders.json");
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut other = tape["entries"][1].clone();
+    other["request"]["body"] = json!("{\"code\": \"X\", \"customer\": 1}");
+    tape["entries"].as_array_mut().unwrap().insert(1, other);
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let result = check(dir.path(), shop()).await.unwrap();
+    assert_eq!(
+        (&result["outcome"], &result["checked"]),
+        (&json!("pass"), &json!(1)),
+        "{result:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_a_service_makes_as_it_starts_is_not_blamed_on_a_request() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    let ready = "        if self.path == \"/healthz\":\n";
+    let asks = "            try: self.pricing(\"/up\")\n            except Exception: pass\n";
+    rewrite(dir.path(), "app.py", ready, &format!("{ready}{asks}"));
+    let result = check(dir.path(), shop()).await.unwrap();
+    assert_eq!(result["outcome"], "fail", "{result:#}");
+    let line =
+        "as it starts: it calls GET http://pricing/up, which the tape has no answer left for";
+    assert_eq!(result["findings"][0]["line"], line);
+    assert_eq!(result["findings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_call_a_fault_kept_off_the_tape_breaks_no_contract() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    let path = dir.path().join("web/tapes/orders.json");
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    tape["entries"].as_array_mut().unwrap().pop();
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let late = "faults = [{ kind = \"latency\", ms = 50, match = { url = \"http://pricing/*\" } }]";
+    rewrite(dir.path(), "plumb.toml", BOTH, &format!("{BOTH}\n{late}"));
+    let error = check(dir.path(), shop()).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("faults"), "{}", error.message);
+}
+
 #[tokio::test]
 async fn a_service_that_no_longer_answers_cannot_have_its_calls_checked() {
     let dir = repo(BOTH, "");
