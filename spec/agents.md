@@ -177,9 +177,13 @@ started, by its fork or by `snapshot.restore`, cannot be promoted: it fails
 with `invalid_params`. A snapshot is kept only on the machine that saved it
 and is built by a setup function of the project's own harness, so on any
 other machine the test would find none. The error's next call is
-`session.new`, to repeat the steps from an empty browser. A session that
+`session.new`, to repeat the steps from an empty browser: for the same
+test when its world names no snapshot, else for none. There is no next
+call when `[world]` starts every session from a snapshot. A session that
 only builds its test's snapshot (`restored` is false) was restored from
-nothing, so it can be promoted.
+nothing, so it can be promoted, but only to a test whose own world, by its
+new name, names no snapshot: any other would repeat the steps on top of
+one, and fails with `invalid_params` too.
 
 ## Gaps
 
