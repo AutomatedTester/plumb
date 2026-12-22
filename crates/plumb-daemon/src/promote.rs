@@ -3,7 +3,7 @@
 //! and promoting"): a `// @live` header, elements by role and name only,
 //! no sleeps, and a comment that links the session's run.
 
-use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method};
+use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method, SessionClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -30,6 +30,7 @@ impl Step {
                 | Method::ClockAdvance
                 | Method::SnapshotRestore
                 | Method::AppLifecycle
+                | Method::HttpSend
         )
     }
 }
@@ -45,6 +46,8 @@ pub fn kept(method: Method, result: &Value) -> bool {
         Method::AppOpen | Method::ClockAdvance | Method::SnapshotRestore | Method::AppLifecycle => {
             true
         }
+        // One still pending passed: it waits for a later clock.advance.
+        Method::HttpSend => result.get("outcome").and_then(Value::as_str) != Some("failed"),
         _ => false,
     }
 }
@@ -225,6 +228,15 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
                 js(&Value::Object(rest(p)))
             )]
         }
+        Method::HttpSend => {
+            let mut request = rest(p);
+            request.remove("service");
+            vec![format!(
+                "await session.send({}, {});",
+                lit(text("service")),
+                js(&Value::Object(request))
+            )]
+        }
         method => vec![format!(
             "await session.caller.call({}, {});",
             lit(method.as_str()),
@@ -243,6 +255,8 @@ pub struct Header<'a> {
     pub run: &'a str,
     /// How the test imports client/ts.
     pub client: &'a str,
+    /// What drives the session's app, and so the test's.
+    pub session: SessionClient,
 }
 
 /// The test code for `steps`.
@@ -276,6 +290,13 @@ pub fn typescript(header: &Header, steps: &[Step]) -> Result<String, Error> {
         code.push_str(l);
         code.push('\n');
     }
-    code.push_str(&format!("  }},\n  {{ test: {} }},\n);\n", lit(header.test)));
+    let client = match header.session {
+        SessionClient::Browser => "",
+        SessionClient::None => ", client: \"none\"",
+    };
+    code.push_str(&format!(
+        "  }},\n  {{ test: {}{client} }},\n);\n",
+        lit(header.test)
+    ));
     Ok(code)
 }
