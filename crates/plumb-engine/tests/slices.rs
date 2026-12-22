@@ -95,7 +95,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         _, trace, parent, _ = self.headers["traceparent"].split("-")
         endpoint = os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"]
         span = {"traceId": trace, "spanId": "00f067aa0ba902b7", "parentSpanId": parent,
-                "name": "GET " + self.path, "kind": 2,
+                "name": self.command + " " + self.path, "kind": 2,
                 "startTimeUnixNano": "1", "endTimeUnixNano": "2",
                 "attributes": [{"key": "sent.to", "value": {"stringValue": endpoint}}]}
         body = json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}).encode()
@@ -187,6 +187,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
     def do_POST(self):
+        if "EXPORTS" in os.environ:
+            self.export()
         body = self.rfile.read(int(self.headers["content-length"]))
         if self.path == "/orders":
             try:
@@ -1325,7 +1327,7 @@ const TIMED: &str = "slice = \"both\"\nclock = { start = \"2026-01-01T00:00:00Z\
 
 #[tokio::test]
 async fn a_tap_reaches_every_service_behind_the_page_in_one_trace() {
-    let dir = repo(TIMED, "");
+    let dir = repo(TIMED, "env = { EXPORTS = \"1\" }");
     let Some(api) = behind(dir.path()).await else {
         return;
     };
@@ -1351,6 +1353,10 @@ async fn a_tap_reaches_every_service_behind_the_page_in_one_trace() {
     let shop = ("service:shop".to_owned(), json!("/orders"));
     let pricing = ("service:pricing".to_owned(), json!("/quote"));
     assert_eq!(steps, [shop.clone(), pricing.clone(), pricing, shop]);
+    let spans = api.events(Stream::Span);
+    let of_span = |e: &Event| (e.cause.clone(), e.body["name"].clone());
+    let spans: Vec<_> = spans.iter().map(of_span).collect();
+    assert_eq!(spans, [(Some(cause.clone()), json!("POST /quote"))]);
     // The page's own request is told once, by the browser.
     let calls = api.events(Stream::Network);
     let calls: Vec<_> = calls

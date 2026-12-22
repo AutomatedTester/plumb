@@ -338,13 +338,13 @@ async fn a_program_that_cannot_start_is_a_tool_error() {
 
 #[test]
 fn env_cannot_set_what_plumb_sets() {
-    for name in [
-        "PORT",
-        "DATABASE_URL",
-        "NODE_OPTIONS",
-        "PYTHONPATH",
-        "PLUMB_PROBE_TOKEN",
-    ] {
+    // What the schema refuses, for a table that was never checked by it.
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/services.schema.json")).unwrap();
+    let names = &schema["$defs"]["Service"]["properties"]["env"]["propertyNames"];
+    let names = names["not"]["anyOf"][0]["enum"].as_array().unwrap();
+    let names = names.iter().map(|n| n.as_str().unwrap());
+    for name in names.chain(["PLUMB_PROBE_TOKEN"]) {
         let c = config(&format!(
             r#"{{ "services": {{ "x": {{ "start": ["a"], "runtime": "other", "port": 1, "env": {{ "{name}": "v" }} }} }} }}"#
         ));
