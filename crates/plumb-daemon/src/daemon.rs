@@ -44,6 +44,8 @@ struct Entry {
     ended: AtomicBool,
     /// The calls a promoted test repeats, in order ([`promote::kept`]).
     steps: Mutex<Vec<Step>>,
+    /// The snapshot the engine restored as the session started.
+    start: Option<String>,
     /// The seq after the last event a step was seen to end on.
     next_seq: Mutex<u64>,
 }
@@ -79,9 +81,19 @@ struct Runs {
     grants: HashMap<String, Vec<Capability>>,
     /// The runs of browserless sessions: their forks are browserless too.
     browserless: HashSet<String>,
-    /// Each finished run's steps, set when its session ends.
-    steps: HashMap<String, Arc<Vec<Step>>>,
+    /// Each finished run's test and steps, set when its session ends.
+    steps: HashMap<String, Arc<Finished>>,
     order: std::collections::VecDeque<String>,
+}
+
+/// What forking a finished run needs: the test it ran, whose world and
+/// tape a fork starts in, and the steps a fork replays.
+struct Finished {
+    test: Option<String>,
+    /// The snapshot the engine restored when the session started, which
+    /// no step records.
+    start: Option<String>,
+    steps: Vec<Step>,
 }
 
 impl Runs {
@@ -214,6 +226,10 @@ impl Daemon {
                 turn: tokio::sync::Mutex::new(()),
                 ended: AtomicBool::new(false),
                 steps: Mutex::new(Vec::new()),
+                start: snapshot
+                    .as_ref()
+                    .filter(|s| s.restored)
+                    .map(|s| s.id.clone()),
                 next_seq: Mutex::new(0),
             });
             sessions
@@ -357,13 +373,13 @@ impl Daemon {
             ));
         }
         let granted = grant(Some(wanted), &parent);
-        let steps = self.finished_steps(&params.run)?;
+        let finished = self.finished_steps(&params.run)?;
         let point = ForkPoint {
             run: params.run.clone(),
             seq: params.seq,
         };
         let mut replay = Vec::new();
-        for step in steps.iter().filter(|s| s.replayed()) {
+        for step in finished.steps.iter().filter(|s| s.replayed()) {
             match step.end {
                 Some(end) if end <= params.seq => replay.push(step.clone()),
                 Some(_) => break,
@@ -378,6 +394,17 @@ impl Daemon {
                     ))
                 }
             }
+        }
+        // A run that started from its test's snapshot replays from it.
+        if let Some(id) = &finished.start {
+            replay.insert(
+                0,
+                Step {
+                    method: Method::SnapshotRestore,
+                    params: json!({ "id": id }),
+                    end: Some(0),
+                },
+            );
         }
         // Start from the nearest snapshot at or before the point: what came
         // before it does not reach the restored state.
@@ -403,7 +430,13 @@ impl Daemon {
             SessionClient::Browser
         };
         let (session, _) = self
-            .open(None, client, granted.clone(), Some(point), None)
+            .open(
+                finished.test.clone(),
+                client,
+                granted.clone(),
+                Some(point),
+                None,
+            )
             .await?;
         let mut guard = EndUnlessKept {
             engine: self.engine.clone(),
@@ -477,7 +510,7 @@ impl Daemon {
 
     /// The steps of a finished run: `not_found` for a run this daemon does
     /// not know, `invalid_params` for one whose session is still open.
-    fn finished_steps(&self, run: &str) -> EngineResult<Arc<Vec<Step>>> {
+    fn finished_steps(&self, run: &str) -> EngineResult<Arc<Finished>> {
         if let Some(steps) = self.runs.lock().expect("run map lock").steps.get(run) {
             return Ok(steps.clone());
         }
@@ -1310,8 +1343,13 @@ async fn end(
     {
         let mut runs = runs.lock().expect("run map lock");
         if runs.grants.contains_key(&entry.session.run) {
+            let finished = Finished {
+                test: entry.session.test.clone(),
+                start: entry.start.clone(),
+                steps,
+            };
             runs.steps
-                .insert(entry.session.run.clone(), Arc::new(steps));
+                .insert(entry.session.run.clone(), Arc::new(finished));
         }
     }
     engine.session_ended(&entry.session).await
