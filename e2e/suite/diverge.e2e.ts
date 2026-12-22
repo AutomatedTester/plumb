@@ -10,7 +10,7 @@ test("a failing run leads with its first difference from the baseline", async ()
   const { view } = await open({ run: "checkout-fail" });
   await expect(view.divergence("checkout-pass")).toBeVisible();
   await expect(
-    view.divergenceNote("checkout-pass", "event 12 (network): POST /api/pay answered 502; the baseline checkout-pass answered 200 at event 12"),
+    view.divergenceNote("checkout-pass", "event 12 (network): POST /api/pay: status is 502; the baseline checkout-pass had 200 at event 12"),
   ).toBeVisible();
   await expect(view.divergenceNote("checkout-pass", "This run, event 12: POST /api/pay 502 (31 ms)")).toBeVisible();
   await expect(view.divergenceNote("checkout-pass", "Baseline checkout-pass, event 12: POST /api/pay 200 (27 ms)")).toBeVisible();
