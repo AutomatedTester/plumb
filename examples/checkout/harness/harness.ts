@@ -28,7 +28,7 @@ const TAPED = "http://checkout.test/";
 /** The repository whose plumb.toml declares the world. */
 const repo = resolve(import.meta.dirname, "../../..");
 const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
-const skipWhole = skip || (recording && "a browser in front of the services has no tape to record");
+const skipTapeless = skip || (recording && "it has no tape to record");
 
 const running = new AsyncLocalStorage<string>();
 let opened: Session | undefined;
@@ -38,9 +38,10 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   suiteTest(skip, name, fn);
 }
 
-/** The same, of a browser in front of the services: it has no tape. */
-export function wholeTest(name: string, fn: (t: TestContext) => Promise<void>): void {
-  suiteTest(skipWhole, name, fn);
+/** The same, of what records no tape: a browser in front of the services,
+ * and a service's contracts. */
+export function tapelessTest(name: string, fn: (t: TestContext) => Promise<void>): void {
+  suiteTest(skipTapeless, name, fn);
 }
 
 function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => Promise<void>): void {
@@ -173,6 +174,8 @@ export interface ApiSuite {
   /** Starts the running test's session in a browser, with the services its
    * world names behind the page, and opens the client the cart serves. */
   open(): Promise<Checkout>;
+  /** Whether `service` still answers what the tapes say it answered. */
+  contract(service: string): Promise<Methods["contract.check"]["result"]>;
   /** Ends the running session, before the test does. */
   finish(): Promise<void>;
   /** Where two finished runs first differ, if they do. */
@@ -214,6 +217,7 @@ export function apiSuite(): ApiSuite {
       await session.open("http://cart/");
       return new Checkout(session);
     },
+    contract: (service) => client!.call("contract.check", { service, direction: "receiver" }),
     finish,
     compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
   };
