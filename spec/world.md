@@ -22,6 +22,8 @@ field has a default that controls its part of the world:
 | `fixtures` | none | Canned answers, by name. |
 | `tapes.dir` | `tapes` | Where a package keeps its tapes. |
 | `tapes.slice` | `slice` | The slice whose services answer while a test's tape is recorded. |
+| `tapes.requests` | `report` | What a request that differs from the taped one does: `report` or `fail`. |
+| `tapes.varies` | none | Body fields that are not compared with the tape's. |
 | `pass_through` | none | Hosts that reach the real network. |
 | `polls` | none | Requests that are periodic work. |
 | `clock.mode` | `virtual` | Time moves only on `clock.advance`. |
@@ -54,7 +56,8 @@ order:
    `pass_through` capability ([agents.md](agents.md)) these hosts are
    closed: the request is refused as in step 4, in record mode too.
 3. The test's tape, in replay: the first entry not yet used with the same
-   method and URL.
+   method and URL. The request's body does not choose the entry, but it is
+   compared with the entry's (see "Requests that differ from the tape").
 4. Otherwise the request is refused. It is recorded as one `refused`
    network event naming its method and URL (the browser's own fetch error
    for it is not recorded as a second, `error`, step), and the test fails
@@ -164,6 +167,38 @@ setup saw the live network, and often the app at another origin, so neither
 mode restores the other's. The slice it is recorded from is the one the
 world of the test `<package>::snapshot <name>` names, not that of the test
 that happened to build it.
+
+### Requests that differ from the tape
+
+A tape gives its recorded answer whatever the request's body says, so an
+app that sends the wrong quantity is told what the right one was answered.
+Replay therefore compares each request a tape answers with the entry's:
+
+- JSON bodies are compared as values: the order of keys does not matter,
+  and a key only one of them has is a difference. Form-urlencoded bodies are
+  compared field by field, any other by its bytes. A multipart body is not
+  compared, since its boundary is random.
+- A body on one side only is a difference. Headers are not compared.
+- `redact` applies to the request first, as it did to the taped one.
+- `tapes.varies` names body fields that are not compared, written as in
+  `redact.fields`: `sent_at` anywhere in the body, `card.nonce` from the
+  root. Few need naming: the page's and the probed services' clocks and
+  random numbers are the world's, so an id or a time they make is the same
+  in each run. One made elsewhere is not, such as in a service without a
+  probe, or with `clock.mode = "real"`.
+
+The event of the response says how the request differs, in `differs`: the
+path of the first difference, what it is now and what it was, as in
+`$.quantity is 5, was 1`. `request_body` on the request's event is the whole
+body. What follows is up to `tapes.requests`:
+
+- `report`: the test passes or fails as usual, and its run lists in
+  `nondeterminism`, once for each tape, `tape <path> answered a request it
+  did not record`.
+- `fail`: the test fails and names the request, as for a refused one.
+
+A test meant to catch a wrong request says `tapes = { requests = "fail" }`,
+in the table or an override. Record mode compares nothing.
 
 ### Overrides
 

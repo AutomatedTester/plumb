@@ -129,11 +129,13 @@
       "additionalProperties": { "type": "string" }
     },
     "TapesDecl": {
-      "description": "Where a package keeps its tapes. A test's tape is <package>/<dir>/<suite>/<test>.json, where <package> is the directory of the package that owns the test. dir defaults to tapes. slice names the slice whose services answer while a test's tape is recorded; it defaults to the world's slice.",
+      "description": "Where a package keeps its tapes. A test's tape is <package>/<dir>/<suite>/<test>.json, where <package> is the directory of the package that owns the test. dir defaults to tapes. slice names the slice whose services answer while a test's tape is recorded; it defaults to the world's slice. requests says what a replayed request that differs from the taped one does: the run reports it (report, the default) or the test fails (fail). varies names body fields that are not compared, as redact.fields names fields.",
       "type": "object",
       "properties": {
         "dir": { "type": "string", "minLength": 1 },
-        "slice": { "$ref": "#/$defs/SliceName" }
+        "slice": { "$ref": "#/$defs/SliceName" },
+        "requests": { "enum": ["report", "fail"] },
+        "varies": { "type": "array", "items": { "type": "string", "pattern": "^[^.\\s]+(\\.[^.\\s]+)*$" } }
       },
       "additionalProperties": false
     },

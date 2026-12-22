@@ -253,6 +253,7 @@ impl Scribe {
             answered_by: step.answered_by,
             periodic: step.periodic.then_some(true),
             faults: (!step.faults.is_empty()).then_some(step.faults),
+            differs: None,
             request_body: request_body.map(|h| h.0),
             response_body: response_body.map(|h| h.0),
         };

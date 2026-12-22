@@ -148,12 +148,20 @@
         "answered_by": { "$ref": "#/$defs/AnsweredBy" },
         "periodic": { "description": "True when the request matched a declared poll.", "type": "boolean" },
         "faults": { "description": "The declared faults the world applied to this call, in list order.", "type": "array", "items": { "$ref": "#/$defs/FaultRef" }, "minItems": 1 },
+        "differs": { "description": "On a response from a tape: the first way the request differs from the taped one, as in $.quantity is 5, was 1. Absent when it does not.", "type": "string", "minLength": 1 },
         "request_body": { "$ref": "#/$defs/Hash" },
         "response_body": { "$ref": "#/$defs/Hash" }
       },
       "allOf": [
         { "if": { "properties": { "phase": { "const": "response" } } }, "then": { "required": ["status"] } },
         { "if": { "properties": { "phase": { "const": "error" } } }, "then": { "required": ["error"] } },
+        {
+          "if": { "required": ["differs"] },
+          "then": {
+            "required": ["answered_by"],
+            "properties": { "phase": { "const": "response" }, "answered_by": { "properties": { "kind": { "const": "tape" } } } }
+          }
+        },
         {
           "if": { "properties": { "phase": { "const": "refused" } } },
           "then": {
