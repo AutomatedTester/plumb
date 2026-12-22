@@ -363,7 +363,6 @@ fn a_repo_with_components_gets_the_adapter() {
         .unwrap();
     assert_eq!(report.items.len(), 1);
     assert_eq!(report.items[0].outcome, ItemOutcome::Pass);
-
 }
 
 #[test]
