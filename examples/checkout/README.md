@@ -69,16 +69,19 @@ stale`: record again, and review what changed on the tapes with the change
 that caused it. Record when the client asks for something new, too.
 
 Those answers are also the services' contracts: pricing's with the cart, and
-the cart's with the page. Check one before the tests when the service
-changes:
+the cart's with the page. `npm run e2e` checks them first
+(`suite/contracts.e2e.ts`) and runs no client test if one is broken. Check
+one by itself with:
 
 ```sh
 $PLUMB_BIN contract check --service pricing --direction receiver
+$PLUMB_BIN contract check --service cart --direction sender
 ```
 
-It starts pricing alone, asks it each recorded request again and compares
-the shapes. Rename a key of its quote and this fails, naming the key, while
-the browser tests still pass from their tapes.
+The first starts pricing alone, asks it each recorded request again and
+compares the shapes of its answers. Rename a key of its quote and it fails,
+naming the key, while the browser tests still pass from their tapes. The
+second does the same with the cart, and compares what the cart asks pricing.
 
 ## The tests across both services
 
@@ -93,7 +96,12 @@ instead, in front of the same two services: a tap settles once the page and
 both services have, and the run holds what each did, in one trace. One of
 them puts a wrong discount tier in pricing's database and checks that the
 run's first divergence names the call to pricing and the query behind the
-wrong total. The root
+wrong total. Two run the same slice with pricing's probe switched off
+(`probe = false`): the call to pricing still goes through Plumb, in the
+payment's trace and subject to the world's faults, and the run declares
+`service:pricing has no probe` instead of failing. A third starts that
+pricing with OpenTelemetry's `opentelemetry-instrument`, and checks that the
+spans it exports are under the cart's calls that led to them. The root
 `plumb.toml` declares the services (`[services]`, `[databases]`) and gives
 both sets of tests the `checkout` slice.
 

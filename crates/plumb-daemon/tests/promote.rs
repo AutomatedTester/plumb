@@ -15,7 +15,7 @@ use plumb_protocol::{
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, ClockAdvanceParams,
         ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, Error,
         ErrorKind, HttpOutcome, HttpSendParams, HttpSendResult, Method, Outcome,
-        SessionPromoteParams, SnapshotInfo, SnapshotRestoreParams, TreeDiff,
+        SessionPromoteParams, TreeDiff,
     },
     validate::{errors, Schema},
 };
@@ -131,20 +131,6 @@ impl Engine for App {
         })
     }
 
-    async fn snapshot_restore(
-        &self,
-        _: &Session,
-        p: SnapshotRestoreParams,
-    ) -> EngineResult<SnapshotInfo> {
-        Ok(SnapshotInfo {
-            id: p.id,
-            name: "cart-with-3-items".into(),
-            blob: format!("sha256:{}", "b".repeat(64)),
-            bytes: 10,
-            databases: None,
-        })
-    }
-
     async fn promote_to(
         &self,
         _: &Session,
@@ -172,7 +158,7 @@ impl Engine for App {
             .push((target.path.clone(), code.to_string()));
         Ok(Written {
             tape: Some("suite/pays by card.tape.json".into()),
-            snapshot: Some("cart-with-3-items".into()),
+            snapshot: None,
         })
     }
 }
@@ -194,10 +180,6 @@ async fn checkout(daemon: &Daemon, s: &str) {
     let pay =
         json!({"role": "button", "name": "Pay", "within": {"role": "dialog", "name": "Payment"}});
     let calls = [
-        (
-            Method::SnapshotRestore,
-            json!({"session": s, "id": format!("sha256:{}", "a".repeat(64))}),
-        ),
         (
             Method::ActPerform,
             json!({"session": s, "intent": "choose", "locator": {"role": "combobox", "name": "Saved card"}, "text": "Visa \\ 4242"}),
@@ -295,10 +277,6 @@ async fn a_session_s_passing_calls_become_a_client_ts_test() {
     assert_eq!(
         r["tape"], "suite/pays by card.tape.json",
         "the engine's tape is named"
-    );
-    assert_eq!(
-        r["snapshot"], "cart-with-3-items",
-        "the engine's snapshot is named"
     );
     let code = r["code"].as_str().unwrap();
     let written = engine.written.lock().unwrap().clone();

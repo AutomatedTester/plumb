@@ -137,6 +137,34 @@ fn the_hash_moves_with_what_the_component_imports_and_nothing_else() {
 }
 
 #[test]
+fn a_components_tapes_are_its_inputs() {
+    let t = repo();
+    let r = t.path();
+    write(r, "package.json", r#"{"workspaces":["web"]}"#);
+    write(r, "web/package.json", r#"{"name":"@x/web"}"#);
+    let before = hash(r);
+    // Another test's tapes are not.
+    write(r, "web/tapes/shows-it.json", "{}");
+    write(r, "web/tapes/component-other--shows-it.json", "{}");
+    assert_eq!(hash(r), before);
+    write(r, "web/tapes/component-badge--shows-it.json", "{}");
+    let recorded = hash(r);
+    assert_ne!(recorded, before);
+    write(r, "web/tapes/component-badge--shows-it.json", "{ }");
+    assert_ne!(hash(r), recorded);
+    // Any test of the package can be the one to build a snapshot.
+    let before = hash(r);
+    write(r, "web/tapes/snapshot-signed-in.json", "{}");
+    assert_ne!(hash(r), before);
+    // An override can keep some tests' tapes elsewhere.
+    let world = "[[world.overrides]]\ntests = \"component:badge::*\"\ntapes = { dir = \"kept\" }\n";
+    write(r, "plumb.toml", &format!("{TOML}{world}"));
+    let before = hash(r);
+    write(r, "web/kept/component-badge--shows-it.json", "{}");
+    assert_ne!(hash(r), before);
+}
+
+#[test]
 fn a_changed_entry_in_the_table_changes_the_hash() {
     let t = repo();
     let r = t.path();
@@ -363,11 +391,19 @@ fn a_repo_with_components_gets_the_adapter() {
         .unwrap();
     assert_eq!(report.items.len(), 1);
     assert_eq!(report.items[0].outcome, ItemOutcome::Pass);
+}
 
-    let bare = tempfile::tempdir().unwrap();
-    assert!(!Driver::for_repo(bare.path())
-        .adapters()
-        .contains(&"components"));
+#[test]
+fn the_first_component_declared_is_seen_by_a_driver_already_there() {
+    let t = repo();
+    let r = t.path();
+    fs::remove_file(r.join("plumb.toml")).unwrap();
+    // As a daemon has one: made when it starts, before anyone writes the table.
+    let driver = Driver::for_repo(r);
+    assert!(driver.graph().unwrap().node_of("component:badge").is_none());
+    let table = format!("{TOML}\n[build.targets.\"component:badge\"]\nworld = true\n");
+    write(r, "plumb.toml", &table);
+    assert!(driver.graph().unwrap().node_of("component:badge").is_some());
 }
 
 #[test]

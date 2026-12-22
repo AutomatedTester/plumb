@@ -6,7 +6,8 @@
 //! the service starts alone, in the world of the tape's test and on fresh
 //! databases, is sent each request it answered, in order, and has its own
 //! calls answered from the same tape. That makes a run of its own, which
-//! names no test; the check's run lists them.
+//! names no test; the check's run lists them. What is compared is what the
+//! service answers (direction receiver) or what it calls to answer (sender).
 //!
 //! A tape holds only what one service answered another. So an answer that
 //! came from state it does not show can differ although the contract is
@@ -23,7 +24,7 @@ use std::{
     },
 };
 
-use plumb_build::files;
+use plumb_build::{components::is_root_tape, files};
 use plumb_daemon::engine::{EngineResult, Session};
 use plumb_protocol::{
     protocol::{
@@ -32,10 +33,7 @@ use plumb_protocol::{
     },
     timeline::{RunOutcome, Stream},
     tool::ToolError,
-    world::{
-        BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapeResponse, TapesDecl, World,
-        REDACTED,
-    },
+    world::{BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapesDecl, World, REDACTED},
 };
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use plumb_world::{
@@ -66,6 +64,7 @@ struct Check {
     store: Store,
     world: Option<World>,
     service: String,
+    direction: ContractDirection,
     /// The check's own run.
     run: String,
     options: RunOptions,
@@ -91,13 +90,10 @@ pub(crate) async fn check(
         error.data.choices = Some(choices.collect());
         return Err(error);
     }
-    if params.direction == ContractDirection::Sender {
-        let what = "contract.check of the calls a service makes (direction sender)";
-        return Err(ToolError::NotImplemented(what).into());
-    }
-    let (root, world) = (engine.root.clone(), engine.world.clone());
+    let (root, world) = (engine.root.clone(), engine.world.now()?);
     let named = params.tapes.is_some();
-    let find = move || find(&root, world.as_ref(), params.tapes.as_deref());
+    let here = world.clone();
+    let find = move || find(&root, here.as_ref(), params.tapes.as_deref());
     let found = tokio::task::spawn_blocking(find)
         .await
         .map_err(|e| internal(format!("looking for tapes: {e}")))??;
@@ -119,8 +115,9 @@ pub(crate) async fn check(
     let check = Check {
         slices: engine.slices.clone(),
         store: engine.store.clone(),
-        world: engine.world.clone(),
+        world,
         service,
+        direction: params.direction,
         run: run_id(),
         options: engine.run_options().await,
         asked: Arc::downgrade(&asked),
@@ -147,7 +144,7 @@ fn answers(entry: &TapeEntry, service: &str) -> bool {
 }
 
 /// The tapes at `paths`, or else every tape: the files of each npm
-/// package's tapes directory.
+/// package's tapes directory, and those of components at the root.
 fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineResult<Vec<Held>> {
     let mut found = BTreeSet::new();
     if let Some(paths) = paths {
@@ -174,6 +171,10 @@ fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineR
         let most = dir(world.and_then(|w| w.tapes.as_ref()));
         let most = most.unwrap_or_else(|| "tapes".into());
         let dirs: BTreeSet<String> = overridden.chain([most]).collect();
+        let in_dir = |dir: PathBuf| {
+            let files = std::fs::read_dir(dir).into_iter().flatten();
+            files.flatten().map(|f| f.path())
+        };
         for manifest in files::walk_code(root)? {
             let Some(package) = manifest
                 .parent()
@@ -182,12 +183,12 @@ fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineR
                 continue;
             };
             for dir in &dirs {
-                let Ok(tapes) = std::fs::read_dir(package.join(dir)) else {
-                    continue;
-                };
-                let tapes = tapes.flatten().map(|f| f.path());
+                let tapes = in_dir(package.join(dir));
                 found.extend(tapes.filter(|f| f.extension().is_some_and(|e| e == "json")));
             }
+        }
+        for dir in &dirs {
+            found.extend(in_dir(root.join(dir)).filter(|f| is_root_tape(f)));
         }
     }
     let read = |path: PathBuf| {
@@ -228,11 +229,15 @@ impl Check {
             }
             let run = format!("{}-{}", self.run, n + 1);
             let checked = self.one(&run, held).await;
+            let nothing = "it made no call that the tape answers";
             let (outcome, reason) = match &checked {
                 Err(e) => (Outcome::ToolError, Some(e.message.clone())),
                 Ok(checked) => match checked.findings.first() {
                     Some(first) => (Outcome::Fail, Some(first.line.clone())),
-                    None => (Outcome::Pass, None),
+                    None => (
+                        Outcome::Pass,
+                        (checked.exchanges == 0).then(|| nothing.to_owned()),
+                    ),
                 },
             };
             let mut item = json!({"item": held.path, "outcome": outcome, "reason": reason});
@@ -252,6 +257,13 @@ impl Check {
                     failed.get_or_insert(e);
                 }
             }
+        }
+        if all.exchanges == 0 && all.findings.is_empty() {
+            let why = format!(
+                "{} made no call that a tape answers, so there is nothing to compare",
+                self.service
+            );
+            failed.get_or_insert(internal(why).into());
         }
         let outcome = match (all.findings.is_empty(), &failed) {
             (false, _) => (Outcome::Fail, RunOutcome::Fail),
@@ -315,7 +327,7 @@ impl Check {
         let ended = self.store.run_info(run)?.outcome;
         if checked.findings.is_empty() && ended != RunOutcome::Pass {
             let why = format!(
-                "{} answered as its contract says, but its run {run} did not pass: see its log",
+                "{} kept its contract, but its run {run} did not pass: see its log",
                 self.service
             );
             return Err(internal(why).into());
@@ -323,7 +335,8 @@ impl Check {
         Ok(checked)
     }
 
-    /// Sends the service each request it answered, and compares.
+    /// Sends the service each request it answered, and compares its answer
+    /// or, for a sender, the calls it makes.
     async fn replay(
         &self,
         session: &Session,
@@ -331,10 +344,15 @@ impl Check {
         fill: &BTreeMap<String, String>,
     ) -> EngineResult<Checked> {
         let mut checked = Checked::default();
-        for (at, entry) in held.tape.entries.iter().enumerate() {
-            if !answers(entry, &self.service) {
-                continue;
+        let entries = || held.tape.entries.iter().enumerate();
+        let asked = entries().filter(|(_, e)| answers(e, &self.service));
+        if self.direction == ContractDirection::Sender {
+            let first = asked.clone().next().map_or(0, |(at, _)| at);
+            if !self.calls(session, held, first, "as it starts", &mut checked)? {
+                return Ok(checked);
             }
+        }
+        for (at, entry) in asked {
             let request = &entry.request;
             let path = path_of(&request.url);
             let body = decoded(request.body.as_deref(), request.encoding)?;
@@ -350,6 +368,30 @@ impl Check {
             };
             let headers = headers(request, fill, |var| std::env::var(var).ok())?;
             let answer = self.slices.exchange(session, sent, headers, body).await?;
+            if self.direction == ContractDirection::Sender {
+                let asked = format!("{} {path}", request.method);
+                if !self.calls(session, held, at, &asked, &mut checked)? {
+                    break;
+                }
+                if matches!(answer, Some(Ok(_))) {
+                    continue;
+                }
+                if checked.findings.is_empty() {
+                    let why = format!(
+                        "{} did not answer {asked}, so its calls from there on cannot be checked",
+                        self.service
+                    );
+                    return Err(internal(why).into());
+                }
+                break;
+            }
+            if let Some(call) = self.slices.refused(session)? {
+                let why = format!(
+                    "the tape has no answer for the service's own call {call}: record the test \
+                     again"
+                );
+                return Err(internal(why).into());
+            }
             checked.exchanges += 1;
             let (broken, now) = match answer {
                 Some(Ok(answer)) => {
@@ -368,8 +410,11 @@ impl Check {
                     entry: at as u64,
                     side: ExchangeSide::Response,
                     line: format!("{} {path}: {broken}", request.method),
-                    recorded: self.kept(Some(&entry.response))?,
-                    actual: self.kept(now.as_ref())?,
+                    recorded: self.kept(&entry.response.body, entry.response.encoding)?,
+                    actual: match &now {
+                        Some(now) => self.kept(&now.body, now.encoding)?,
+                        None => None,
+                    },
                 });
             }
             if hangs {
@@ -381,12 +426,72 @@ impl Check {
         Ok(checked)
     }
 
-    /// Keeps a response's body as a blob, if it has one.
-    fn kept(&self, response: Option<&TapeResponse>) -> EngineResult<Option<String>> {
-        let Some(response) = response else {
-            return Ok(None);
-        };
-        let body = decoded(response.body.as_deref(), response.encoding)?;
+    /// Compares the calls the service made since the last time, the ones
+    /// `checked` does not count yet, with the entries that answered them.
+    /// `asked` is the request at `at` that it was sent, or says that it
+    /// starts. `false` when it made one the tape does not answer: it goes on
+    /// as no recording did.
+    fn calls(
+        &self,
+        session: &Session,
+        held: &Held,
+        at: usize,
+        asked: &str,
+        checked: &mut Checked,
+    ) -> EngineResult<bool> {
+        let made = self
+            .slices
+            .asked_of_tape(session, checked.exchanges as usize)?;
+        for (entry, now) in made {
+            checked.exchanges += 1;
+            let recorded = &held.tape.entries[entry].request;
+            let Some(broken) = drift::broken_request(recorded, &now) else {
+                continue;
+            };
+            // The tape does not say who called, and calls can come in another
+            // order than they did, or without one that came before.
+            let like = held.tape.entries.iter().map(|e| &e.request);
+            let mut like = like.filter(|r| r.method == recorded.method && r.url == recorded.url);
+            if !like.any(|r| drift::shows(r, &now)) {
+                checked.findings.push(ContractFinding {
+                    tape: held.path.clone(),
+                    entry: entry as u64,
+                    side: ExchangeSide::Request,
+                    line: format!("{} {}: {broken}", now.method, now.url),
+                    recorded: self.kept(&recorded.body, recorded.encoding)?,
+                    actual: self.kept(&now.body, now.encoding)?,
+                });
+            }
+        }
+        let refused = self.slices.refused(session)?;
+        if let Some(call) = &refused {
+            let world = world::for_session(self.world.as_ref(), Some(&held.tape.test));
+            if world.is_some_and(|w| w.faults.is_some_and(|f| !f.is_empty())) {
+                let why = format!(
+                    "the tape has no answer for the service's own call {call}, which can be for \
+                     the faults its test declares: a call with a fault is not recorded"
+                );
+                return Err(internal(why).into());
+            }
+            checked.findings.push(ContractFinding {
+                tape: held.path.clone(),
+                entry: at as u64,
+                side: ExchangeSide::Request,
+                line: format!("{asked}: it calls {call}, which the tape has no answer left for"),
+                recorded: None,
+                actual: None,
+            });
+        }
+        Ok(refused.is_none())
+    }
+
+    /// Keeps a body as a blob, unless it is empty.
+    fn kept(
+        &self,
+        body: &Option<String>,
+        encoding: Option<BodyEncoding>,
+    ) -> EngineResult<Option<String>> {
+        let body = decoded(body.as_deref(), encoding)?;
         if body.is_empty() {
             return Ok(None);
         }
