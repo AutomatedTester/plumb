@@ -120,9 +120,11 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
 When the page sets off for another one (a link, a form, `location.href`),
 the top-level document's probe counts it as pending work, `navigation`,
-from that moment until the new page's probe takes over. The old page is
-then never taken for settled while the new one is on its way. A change within the document
-(a fragment, `history.pushState`) is not a navigation here.
+from that moment until the new page's probe takes over, so the old page is
+not taken for settled while the new one is on its way. A change within the
+document (a fragment, `history.pushState`) and a navigation the page
+handles itself (`NavigateEvent.intercept`) are not leaving. Going back in
+the history is seen only once the page goes.
 
 A page is not told of a navigation that brings no page: a download, an
 answer with no content (204 or 205), or a failure. The browser tells the
