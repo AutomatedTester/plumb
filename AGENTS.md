@@ -65,6 +65,7 @@ CONTRIBUTING.md; change both together.
 | `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
+| `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
 
 ## End-to-end suite (`e2e/`)
 

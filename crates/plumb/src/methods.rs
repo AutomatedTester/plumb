@@ -230,6 +230,13 @@ fn parse(method: Method, args: &[String]) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
+/// The params a command line gives, for the tests that hold what Plumb's
+/// skills write to what this reads.
+#[cfg(all(test, unix))]
+pub fn params_of(method: Method, args: &[String]) -> Result<Map<String, Value>, String> {
+    parse(method, args).map(|parsed| parsed.params)
+}
+
 fn to_value(text: String, kind: Kind, name: &str) -> Result<Value, String> {
     match kind {
         Kind::Text => Ok(Value::String(text)),
