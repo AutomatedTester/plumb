@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 
 use plumb_protocol::{
-    protocol::{DivergeResult, Error, ErrorKind, Method, RunResult},
+    protocol::{DivergeResult, Error, ErrorKind, GraphGapsResult, Method, RunResult},
     validate::{PROTOCOL_SCHEMA, SERVICES_SCHEMA, TIMELINE_SCHEMA, WORLD_SCHEMA},
 };
 use serde_json::{Map, Value};
@@ -307,13 +307,14 @@ pub async fn command(method: Method, args: &[String]) -> u8 {
         print!("{}", help(method));
         return 0;
     }
-    let answer = call(method, parsed.daemon, Value::Object(parsed.params)).await;
+    let params = Value::Object(parsed.params);
+    let answer = call(method, parsed.daemon.clone(), params.clone()).await;
     match (answer, parsed.json) {
         (Ok(result), true) => {
             println!("{result}");
             outcome_code(&result)
         }
-        (Ok(result), false) => show(method, result),
+        (Ok(result), false) => show(method, &params, parsed.daemon.as_deref(), result),
         (Err(failure), true) => {
             let error = match &failure {
                 Failure::Rpc(e) => e.clone(),
@@ -360,8 +361,9 @@ fn outcome_code(result: &Value) -> u8 {
 }
 
 /// Prints a result for people: a run as the short commands print it, a
-/// divergence in one line, anything else as indented JSON.
-fn show(method: Method, result: Value) -> u8 {
+/// divergence in one line, gaps as lists, anything else as indented JSON.
+/// `params` and `daemon` are what was asked, and of which daemon.
+fn show(method: Method, params: &Value, daemon: Option<&str>, result: Value) -> u8 {
     let unreadable = |e: serde_json::Error| {
         eprintln!(
             "plumb: daemon sent an unreadable {} result: {e}",
@@ -379,6 +381,13 @@ fn show(method: Method, result: Value) -> u8 {
                 eprintln!("{}", f.report());
                 f.exit_code()
             }),
+            Err(e) => unreadable(e),
+        },
+        Method::GraphGaps => match serde_json::from_value::<GraphGapsResult>(result) {
+            Ok(found) => {
+                print!("{}", crate::gaps::report(&found, &params["lists"], daemon));
+                0
+            }
             Err(e) => unreadable(e),
         },
         _ => {

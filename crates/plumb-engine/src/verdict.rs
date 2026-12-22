@@ -1,0 +1,80 @@
+//! How a session's run is going: the worst of what its calls found, which
+//! is the run's outcome when the session ends.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use plumb_daemon::engine::EngineResult;
+use plumb_protocol::{
+    protocol::{ErrorKind, Outcome},
+    timeline::RunOutcome,
+};
+
+/// 0 is a pass. Ranked so the worst is the largest: a fail outranks a tool
+/// error, since the app was shown to be wrong.
+const TOOL_ERROR: u8 = 1;
+const FAIL: u8 = 2;
+
+/// The worst outcome so far, raised without a lock.
+#[derive(Debug, Default)]
+pub(crate) struct Verdict(AtomicU8);
+
+impl Verdict {
+    /// The app was shown to be wrong.
+    pub(crate) fn fail(&self) {
+        self.0.fetch_max(FAIL, Ordering::SeqCst);
+    }
+
+    /// Plumb failed, so it could not tell.
+    pub(crate) fn tool_error(&self) {
+        self.0.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+    }
+
+    /// Notes how a call went. A failed check fails the run; an error that
+    /// is the tool's makes it a tool error, unless something already
+    /// failed.
+    pub(crate) fn note<T>(&self, result: &EngineResult<T>, outcome: impl Fn(&T) -> Outcome) {
+        match result {
+            Ok(value) => match outcome(value) {
+                Outcome::Pass => {}
+                Outcome::Fail => self.fail(),
+                Outcome::ToolError => self.tool_error(),
+            },
+            Err(e) => match e.data.kind {
+                // The app's: the element is not there, or not usable.
+                ErrorKind::NotFound | ErrorKind::Ambiguous | ErrorKind::NotActionable => {
+                    self.fail()
+                }
+                // Plumb's: it could not tell.
+                ErrorKind::ToolError | ErrorKind::NotImplemented | ErrorKind::NotIdle => {
+                    self.tool_error()
+                }
+                // The caller's mistake says nothing about the app.
+                _ => {}
+            },
+        }
+    }
+
+    /// The outcome of a run that ended now.
+    pub(crate) fn outcome(&self) -> RunOutcome {
+        match self.0.load(Ordering::SeqCst) {
+            FAIL => RunOutcome::Fail,
+            TOOL_ERROR => RunOutcome::ToolError,
+            _ => RunOutcome::Pass,
+        }
+    }
+}
+
+/// Fails a passing check when a request was refused since the last check
+/// that said so: `new` are their names (`spec/world.md`).
+pub(crate) fn with_refusals(assert: &mut plumb_protocol::protocol::AssertResult, new: &[String]) {
+    if new.is_empty() {
+        return;
+    }
+    let names = new.join(", ");
+    assert.detail = if assert.outcome != Outcome::Pass {
+        format!("{}; and nothing in [world] answers {names}", assert.detail)
+    } else {
+        format!("nothing in [world] answers {names}")
+    };
+    assert.outcome = Outcome::Fail;
+}
