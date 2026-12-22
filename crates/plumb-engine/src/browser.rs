@@ -277,7 +277,24 @@ impl Live {
     async fn settle(&self, from: SettleFrom) -> EngineResult<()> {
         let front = self.front().await;
         let page = page_of(&front, &self.tab);
-        settle_recording(page, from, LOAD_CEILING, self.writer.as_ref()).await?;
+        let settled = settle_recording(page, from, LOAD_CEILING, self.writer.as_ref()).await;
+        settled.map_err(|e| explain(&front, e))?;
+        self.settle_slice().await
+    }
+
+    /// Settles the page, then the services behind it, when neither an
+    /// action nor the clock set them going. On real time nothing marks when
+    /// the page has heard, so it is not waited for.
+    async fn settle_here(&self) -> EngineResult<()> {
+        let (true, Some(clock)) = (self.opened.load(Ordering::SeqCst), &self.clock) else {
+            return Ok(());
+        };
+        let front = self.front().await;
+        let page = page_of(&front, &self.tab);
+        let settled = clock
+            .clock
+            .settle_page(page, self.writer.as_ref(), LOAD_CEILING);
+        settled.await.map_err(|e| explain(&front, e))?;
         self.settle_slice().await
     }
 
@@ -343,6 +360,15 @@ fn page_of<'a>(front: &'a Option<Front<'_>>, tab: &'a Tab) -> &'a dyn BrowserSes
     match front {
         Some(front) => front,
         None => tab,
+    }
+}
+
+/// `error`, with what the services behind the page were at when it did not
+/// settle.
+fn explain(front: &Option<Front<'_>>, error: Error) -> Error {
+    match front {
+        Some(front) => front.explain(error),
+        None => error,
     }
 }
 
@@ -754,10 +780,25 @@ impl Browsers {
             turn: Arc::new(tokio::sync::Mutex::new(())),
             served,
         });
-        self.live
-            .lock()
-            .expect("session map lock")
-            .insert(session.id.clone(), live);
+        let late = {
+            let mut all = self.live.lock().expect("session map lock");
+            // Looked at again under the lock shutdown takes its sessions
+            // under: one it did not see is ended here.
+            let late = self.stopping.load(Ordering::SeqCst);
+            if !late {
+                all.insert(session.id.clone(), live.clone());
+            }
+            late
+        };
+        if late {
+            let why = "the engine shut down as the session started";
+            live.verdict.tool_error();
+            let _ = live
+                .writer
+                .append(Stream::Log, None, json!({"tool_error": why}));
+            let _ = self.finish(live).await;
+            return Err(Error::new(ErrorKind::ToolError, why));
+        }
         Ok(())
     }
 
@@ -912,7 +953,7 @@ impl Browsers {
                 .await;
             match done {
                 Ok(done) => live.settle_slice().await.map(|()| done),
-                Err(e) => Err(e),
+                Err(e) => Err(explain(&front, e)),
             }
         };
         live.end_trace().await;
@@ -993,7 +1034,15 @@ impl Browsers {
                  none: set slice in [world] or in one of its overrides",
             )
         })?;
-        let result = slice.http_send(params).await;
+        live.writer.trace(|t| t.calling_as(slice.next_send()));
+        let mut result = slice.http_send(params).await;
+        if result.is_ok() {
+            // A page that waits for news may have had it.
+            let settled = live.settle_here().await;
+            live.note(&settled, |_| Outcome::Pass);
+            result = settled.and(result);
+        }
+        live.end_trace().await;
         // It is no action of the page's, for a frame to be the end of.
         live.writer
             .last_action
@@ -1012,6 +1061,9 @@ impl Browsers {
         params: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
         let live = self.get(session).await?;
+        if live.slice().is_some() {
+            return Err(slice::SNAPSHOTS.into());
+        }
         let result = async {
             let state =
                 plumb_world::snapshot::capture(live.tab.bidi(), live.tab.user_context()).await?;
@@ -1044,6 +1096,9 @@ impl Browsers {
         params: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
         let live = self.get(session).await?;
+        if live.slice().is_some() {
+            return Err(slice::SNAPSHOTS.into());
+        }
         if live.opened.load(Ordering::SeqCst) {
             return Err(Error::new(
                 ErrorKind::InvalidParams,
@@ -1128,7 +1183,8 @@ impl Browsers {
                 LOAD_CEILING,
                 front.as_ref().map(|f| f as &dyn Beside),
             )
-            .await;
+            .await
+            .map_err(|e| explain(&front, e));
         drop(front);
         live.end_trace().await;
         let replaced = replace_preload(

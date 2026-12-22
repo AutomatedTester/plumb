@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use plumb_act::{ActResult, Beside};
 use plumb_browser::BrowserSession;
-use plumb_protocol::{protocol::ProbeMessage, tool::ToolResult};
-use plumb_world::network::Holder;
+use plumb_protocol::{
+    protocol::{Error, ErrorKind, ProbeMessage},
+    tool::{ToolError, ToolResult},
+};
+use plumb_world::{network::Holder, services::OpenCall};
 use serde_json::Value;
 
 use crate::slice::{self, Standing};
@@ -62,21 +65,54 @@ impl<'a> Front<'a> {
         }
     }
 
+    /// Whether the page is busy, and only with requests its services have
+    /// yet to answer. There may be more of those than it waits for: the
+    /// settle has no part in a background image, say.
+    fn at_services(&self) -> bool {
+        let seen = self.seen.lock().expect("seen lock");
+        let mut open = self.slice.asked_by_page();
+        !seen.reasons.is_empty()
+            && seen.reasons.iter().all(|reason| {
+                // Its own if it is there, else one a redirect led to.
+                let its = |c: &OpenCall| is_for(reason, c);
+                let at = open.iter().position(its).or_else(|| {
+                    let led = open.iter().position(|c| c.redirected);
+                    led.filter(|_| is_request(reason))
+                });
+                at.map(|at| open.swap_remove(at)).is_some()
+            })
+    }
+
+    /// Whether the services settle. That they do not is for the page's own
+    /// settle to say, with [`Front::explain`].
+    async fn settled(&self) -> ToolResult<bool> {
+        match self.slice.settle().await {
+            Ok(()) => Ok(true),
+            Err(e) if e.data.kind == ErrorKind::NotIdle => Ok(false),
+            Err(e) => Err(ToolError::Internal(e.message)),
+        }
+    }
+
+    /// Names what the services were at when the page did not settle.
+    pub(crate) fn explain(&self, mut error: Error) -> Error {
+        if let (ErrorKind::NotIdle, Standing::Busy(what)) = (error.data.kind, self.slice.standing())
+        {
+            let services = format!("; its services were at {}", what.join(", "));
+            error.message.push_str(&services);
+        }
+        error
+    }
+
     /// Ends once all the page waits for is answers that wait for the clock
     /// (or that a declared poll waits for), and never otherwise. Gives its
-    /// tree's version.
-    async fn waits(&self) -> u64 {
+    /// tree's version, or why Plumb lost the services.
+    async fn waits(&self) -> ToolResult<u64> {
         let gate = self.slice.gate();
         let mut changes = gate.changes();
         loop {
             changes.borrow_and_update();
-            let waiting = {
-                let seen = self.seen.lock().expect("seen lock");
-                let all = seen.reasons.iter().all(|r| is_request(r));
-                seen.reasons.len() * usize::from(all)
-            };
             // One the slice has no part in is the page's own to wait for.
-            if waiting > 0 && self.slice.asked_by_page() > 0 && self.slice.settle().await.is_ok() {
+            if self.at_services() && self.settled().await? {
                 // What was asked after them has its answer: the page may go
                 // on with that, and say so.
                 self.holder.let_by().await;
@@ -84,8 +120,8 @@ impl<'a> Front<'a> {
                     continue;
                 }
                 let settled = !matches!(self.slice.standing(), Standing::Busy(_));
-                if settled && self.slice.asked_by_page() == waiting {
-                    return self.seen.lock().expect("seen lock").version;
+                if settled && self.at_services() {
+                    return Ok(self.seen.lock().expect("seen lock").version);
                 }
             }
             if changes.changed().await.is_err() {
@@ -95,11 +131,47 @@ impl<'a> Front<'a> {
     }
 }
 
-/// Whether a busy reason is a request that waits for its response
-/// (`probe/web/src/idle.ts`), in the page or in a frame.
-fn is_request(reason: &str) -> bool {
+/// The method and URL of a busy reason that is a request waiting for its
+/// response (`probe/web/src/idle.ts`), in the page or in a frame. The URL
+/// is as the page wrote it, and a long one of an image is cut, with `…`.
+fn request(reason: &str) -> Option<(&str, &str)> {
     let reason = reason.trim_start_matches("frame ");
-    reason.starts_with("fetch ") || reason.starts_with("xhr ")
+    if let Some(url) = reason.strip_prefix("image ") {
+        return Some(("GET", url));
+    }
+    let asked = reason.strip_prefix("fetch ");
+    asked
+        .or_else(|| reason.strip_prefix("xhr "))?
+        .split_once(' ')
+}
+
+fn is_request(reason: &str) -> bool {
+    request(reason).is_some()
+}
+
+/// Whether a busy reason is this request.
+fn is_for(reason: &str, call: &OpenCall) -> bool {
+    let Some((method, url)) = request(reason) else {
+        return false;
+    };
+    let url = url.split('#').next().unwrap_or_default();
+    // Past the origin: a service has more than one name.
+    let path = |url: &str| {
+        let after = url.split_once("://").map(|(_, rest)| rest.to_owned());
+        after.map(|rest| {
+            rest.find('/')
+                .map_or("/".into(), |at| rest[at..].to_owned())
+        })
+    };
+    let asked = path(&call.url).unwrap_or_default();
+    let same = match (path(url), url.strip_suffix('…')) {
+        (Some(_), Some(cut)) => path(cut).is_some_and(|cut| asked.starts_with(&cut)),
+        (Some(whole), None) => asked == whole,
+        // Relative to a page Plumb does not know the place of: the part
+        // that goes up from there says nothing.
+        (None, _) => asked.ends_with(url.trim_start_matches("../").trim_start_matches("./")),
+    };
+    method == call.method && same
 }
 
 #[async_trait::async_trait]
@@ -137,7 +209,7 @@ impl BrowserSession for Front<'_> {
                 self.note(&message);
                 Ok(message)
             }
-            version = self.waits() => Ok(ProbeMessage::Idle { version }),
+            version = self.waits() => Ok(ProbeMessage::Idle { version: version? }),
         }
     }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
@@ -169,5 +241,46 @@ impl Drop for Front<'_> {
     /// Whatever became of the advance, the page hears its answers again.
     fn drop(&mut self) {
         self.holder.resume_responses();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_reason_names_its_request() {
+        let call = |method: &str, url: &str| OpenCall {
+            request: "w1".into(),
+            from: "browser".into(),
+            to: "shop".into(),
+            method: method.into(),
+            url: url.into(),
+            periodic: false,
+            trace_id: None,
+            held: None,
+            queued: false,
+            redirected: false,
+        };
+        let slow = call("GET", "http://shop/a/slow?n=1");
+        for reason in [
+            "fetch GET /a/slow?n=1",
+            "fetch GET http://shop/a/slow?n=1#part",
+            "xhr GET http://localhost:4001/a/slow?n=1",
+            "fetch GET ../slow?n=1",
+            "frame image http://shop/a/slow?n=1",
+            "image http://shop/a/sl…",
+        ] {
+            assert!(is_for(reason, &slow), "{reason}");
+        }
+        for reason in [
+            "fetch POST /a/slow?n=1",
+            "fetch GET /a/slow",
+            "fetch GET http://shop/slow?n=1",
+            "read GET /a/slow?n=1",
+            "load",
+        ] {
+            assert!(!is_for(reason, &slow), "{reason}");
+        }
     }
 }
