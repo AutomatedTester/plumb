@@ -25,6 +25,7 @@ const BUILT = ["probe/node/dist", "probe/python/.venv", "examples/checkout/prici
 const LEFT_OUT = /^\[(build\.targets\."(cargo:|component:|npm:@plumb\/(client|e2e|probe-conformance)")|components\.|world\.snapshots\.chose-checkout-fail\])/;
 
 const CHECKOUT = "examples/checkout/package.json";
+const SUITE_SCRIPT = 'node --test --test-timeout=300000 --test-force-exit "suite/**/*.e2e.ts"';
 
 export interface ProjectOptions {
   /** The suite files it keeps, such as `discount.e2e.ts`; all when absent.
@@ -103,8 +104,9 @@ export class Project {
     this.write("plumb.toml", config(readFileSync(join(repo, "plumb.toml"), "utf8")));
     this.write("package.json", json({ ...JSON.parse(this.read("package.json")), workspaces: WORKSPACES }));
     const checkout = JSON.parse(this.read(CHECKOUT));
-    // In full, not `npm run e2e`: a promoted test goes where its globs look.
-    this.write(CHECKOUT, json({ ...checkout, scripts: { ...checkout.scripts, test: checkout.scripts.e2e } }));
+    // Not the checkout's own script, which names suite files a project may
+    // leave out. A promoted test goes where the glob looks.
+    this.write(CHECKOUT, json({ ...checkout, scripts: { ...checkout.scripts, test: SUITE_SCRIPT } }));
     if (options.suites) this.#keep(options.suites);
 
     this.git("init", "--quiet", "--initial-branch=trunk");

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { after } from "node:test";
-import { PlumbFailure, Session } from "../../../client/ts/src/index.ts";
+import { PlumbError, PlumbFailure, Session, type ErrorKind } from "../../../client/ts/src/index.ts";
 import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { tapelessTest } from "./harness.ts";
 import { Project, type ProjectOptions } from "./project.ts";
@@ -31,7 +31,7 @@ export interface Scenario {
   moves: (project: Project) => Moves;
   /** Checks the end state: what the agent kept, and the project. */
   reached: (agent: Agent, project: Project) => Promise<void>;
-  /** The steps the end state cannot be reached without. */
+  /** Steps the end state cannot be reached without. Each costs a play. */
   needed: [string, ...string[]];
 }
 
@@ -72,7 +72,8 @@ export function scenario(skill: string, what: string, script: Scenario): void {
   const source = () => readFileSync(resolve(script.skills ?? SKILLS, skill, "SKILL.md"), "utf8");
 
   tapelessTest(`skill ${skill}: ${what}`, () => follow(source()));
-  for (const step of script.needed) {
+  // Which steps matter does not depend on the browser, so one is enough.
+  for (const step of process.env["PLUMB_BROWSER"] === "firefox" ? [] : script.needed) {
     tapelessTest(`skill ${skill}: ${what}, not without "${step}"`, async () => {
       const failed = await follow(withoutStep(source(), step), step).then(() => undefined, (error: unknown) => error);
       fellShort(step, failed);
@@ -87,10 +88,14 @@ export function ledTo(error: unknown): unknown {
   return detail === undefined ? error : new Error(`the skill led the agent to a tool error: ${detail}`, { cause: error });
 }
 
+/** The errors that say what was asked for is not there or cannot be used. */
+const NOT_THERE: ReadonlySet<ErrorKind> = new Set(["not_found", "ambiguous", "not_actionable"]);
+
 /** Checks that a play without `step` ended in `failed` for want of it.
  * Anything but the agent stuck or short of the end state is a mistake in the
  * script, or Plumb's own trouble, and is thrown as it is. */
 export function fellShort(step: string, failed: unknown): void {
   assert.ok(failed !== undefined, `the agent got there without the step "${step}"`);
-  if (!(failed instanceof Stuck || failed instanceof assert.AssertionError || failed instanceof PlumbFailure)) throw failed;
+  const short = failed instanceof Stuck || failed instanceof assert.AssertionError || failed instanceof PlumbFailure;
+  if (!short && !(failed instanceof PlumbError && NOT_THERE.has(failed.kind))) throw failed;
 }
