@@ -40,8 +40,8 @@ use plumb_protocol::{
         AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
         ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
         DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
-        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        SessionClient, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -426,6 +426,9 @@ impl Engine for Wired {
     /// itself, and the fork's partial run must never stand as the test's
     /// baseline nor overwrite its tape.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        if session.client == SessionClient::None {
+            return Err(ToolError::NotImplemented("browserless sessions").into());
+        }
         let forked = session.fork.is_some();
         let key = if forked {
             None

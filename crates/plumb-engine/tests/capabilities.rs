@@ -201,6 +201,7 @@ fn fork(test: &str, capabilities: &[Capability]) -> Session {
             seq: 3,
         }),
         dep_hash: None,
+        client: plumb_protocol::protocol::SessionClient::Browser,
     }
 }
 
@@ -238,6 +239,7 @@ async fn a_fork_cannot_save_over_its_test_s_snapshot() {
 
 fn session(test: Option<&str>) -> Session {
     Session {
+        client: plumb_protocol::protocol::SessionClient::Browser,
         id: "s-1".into(),
         run: "r-1".into(),
         test: test.map(str::to_string),

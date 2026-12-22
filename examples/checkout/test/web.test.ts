@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { findPostgres, startPostgres, type Postgres } from "../scripts/postgres.ts";
-import { ensureVenv } from "../scripts/python.ts";
+import { venvPython } from "../scripts/pricing.ts";
 import { startCart, startPricing, type Running } from "../scripts/services.ts";
 
 const found = findPostgres();
@@ -16,7 +16,7 @@ let cart: Running | undefined;
 before(async () => {
   if (skip) return;
   if ("missing" in found) throw new Error(found.missing);
-  ensureVenv();
+  venvPython();
   pg = await startPostgres(found.bin);
   pg.createDatabase("pricing");
   pg.createDatabase("cart");

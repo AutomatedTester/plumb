@@ -36,8 +36,8 @@ use plumb_protocol::{
         ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
     },
     timeline::{
-        ClockBody, ClockMode, ComponentMountedBody, ComponentMountedEvent, PlumbSource, RunOutcome,
-        SnapshotRestoredBody, Stream,
+        ClockBody, ClockMode, ComponentMountedBody, ComponentMountedEvent, Origin, PlumbSource,
+        RunOutcome, SnapshotRestoredBody, Stream,
     },
     tool::{ToolError, ToolResult},
     world::World,
@@ -125,7 +125,13 @@ impl TimelineWriter for Tracked {
     fn run(&self) -> &str {
         self.inner.run()
     }
-    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        origin: Option<&Origin>,
+        body: Value,
+    ) -> ToolResult<u64> {
         if matches!(stream, Stream::Network | Stream::Log) && self.quiet.load(Ordering::SeqCst) {
             // Not written, so no sequence number; the recorder ignores it.
             return Ok(0);
@@ -136,7 +142,7 @@ impl TimelineWriter for Tracked {
                 annotator.annotate(&mut body);
             }
         }
-        let seq = self.inner.append(stream, cause, body)?;
+        let seq = self.inner.append_from(stream, cause, origin, body)?;
         if stream == Stream::Action {
             *self.last_action.lock().expect("last action lock") = Some(seq);
         }
