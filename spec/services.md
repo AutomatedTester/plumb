@@ -277,8 +277,9 @@ service's contracts without running any client test, in either direction:
 - `sender`: the service is started and sent its recorded requests as for
   `receiver`, and what is compared is each call it makes to another service
   as it starts and as it answers them. The tape answers each call with the
-  first entry not yet used with the same method and URL, and the call is
-  compared with that entry's request. A call that breaks the contract with
+  entry it would in a test (step 3 of "Answering a request" in
+  [world.md](world.md)), and the call is compared with that entry's
+  request. A call that breaks the contract with
   that entry still keeps it if another entry on the tape with the same
   method and URL shows its whole shape: a tape does not say who called, and
   calls can change order. An entry shows nothing of a key it lacks, of a

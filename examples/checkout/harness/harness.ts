@@ -4,8 +4,9 @@
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
-// Its openSeeded starts a second daemon, on a copy of the repository made
-// of links, for a database with a bug in it.
+// Its openSeeded and startUnprobed start another daemon, on a copy of the
+// repository made of links: with a bug in a database, or without pricing's
+// probe.
 //
 // PLUMB_RECORD_TAPES=1 (npm run record) records the tapes instead. A daemon
 // that records sets it for the scripts its test.run runs, so those record
@@ -72,12 +73,21 @@ function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => P
   });
 }
 
+/** What a finished run says of itself. */
+export interface RunInfo {
+  outcome: string;
+  nondeterminism?: string[];
+}
+
+function runInfo(run: string): RunInfo {
+  return JSON.parse(readFileSync(resolve(repo, "target/plumb/timelines/runs", run, "run.json"), "utf8")) as RunInfo;
+}
+
 /** Ends a session that records, and fails its test if its tape could not be
  * written: only the session's run says so. */
 async function recorded(session: Session): Promise<void> {
   await session.end();
-  const run = JSON.parse(readFileSync(resolve(repo, "target/plumb/timelines/runs", session.run!, "run.json"), "utf8")) as { outcome: string };
-  if (run.outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
+  if (runInfo(session.run!).outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
 }
 
 async function startDaemon(path: string, children: ChildProcess[], cwd = repo): Promise<string> {
@@ -107,18 +117,23 @@ async function startDaemon(path: string, children: ChildProcess[], cwd = repo): 
 const SEEDED = "999_seeded.sql";
 
 /** Makes the empty directory `dir` a repository like this one, but for
- * `sql` as pricing's last migration: everything else is a link to the real
- * thing, its recorded runs included. */
-function seedRepo(dir: string, sql: string): void {
+ * `now` in place of `was` in its plumb.toml: everything else is a link to
+ * the real thing, its recorded runs included. */
+function linkRepo(dir: string, was: string, now: string): void {
   for (const entry of readdirSync(repo)) {
     if (entry !== "plumb.toml") symlinkSync(join(repo, entry), join(dir, entry));
   }
+  const config = readFileSync(join(repo, "plumb.toml"), "utf8");
+  if (!config.includes(was)) throw new Error(`plumb.toml does not say ${was}`);
+  writeFileSync(join(dir, "plumb.toml"), config.replace(was, () => now));
+}
+
+/** The same with `sql` as pricing's last migration. */
+function seedRepo(dir: string, sql: string): void {
   const migrations = "examples/checkout/db/pricing/migrations";
   cpSync(join(repo, migrations), join(dir, "seeded-migrations"), { recursive: true });
   writeFileSync(join(dir, "seeded-migrations", SEEDED), sql);
-  const config = readFileSync(join(repo, "plumb.toml"), "utf8");
-  if (!config.includes(`"${migrations}"`)) throw new Error(`plumb.toml does not name ${migrations}`);
-  writeFileSync(join(dir, "plumb.toml"), config.replace(`"${migrations}"`, '"seeded-migrations"'));
+  linkRepo(dir, `"${migrations}"`, '"seeded-migrations"');
 }
 
 /** A caller that remembers the snapshot each new session reports. */
@@ -222,10 +237,15 @@ export interface ApiSuite {
   /** The same, with `sql` applied to pricing's database after its
    * migrations: a bug the test puts there on purpose. */
   openSeeded(sql: string): Promise<Checkout>;
-  /** Whether `service` still answers what the tapes say it answered. */
-  contract(service: string): Promise<Methods["contract.check"]["result"]>;
+  /** `start`, with pricing run without its probe (`probe = false`). */
+  startUnprobed(): Promise<Session>;
+  /** Whether what `service` answers (receiver), or asks other services
+   * (sender), still has the shape the tapes hold. */
+  contract(service: string, direction: Methods["contract.check"]["params"]["direction"]): Promise<Methods["contract.check"]["result"]>;
   /** Ends the running session, before the test does. */
   finish(): Promise<void>;
+  /** The same, and gives what its run says. */
+  finished(): Promise<RunInfo>;
   /** Where two finished runs first differ, if they do. */
   compare(run: string, baseline: string): Promise<Methods["timeline.diverge"]["result"]>;
 }
@@ -233,7 +253,7 @@ export interface ApiSuite {
 /** Registers setup and teardown for tests of the services' API. */
 export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
-  /** What `openSeeded` made: its repositories, and clients of their daemons. */
+  /** The repositories made of links, and clients of their daemons. */
   const dirs: string[] = [];
   const clients: PlumbClient[] = [];
   let client: PlumbClient | undefined;
@@ -268,16 +288,25 @@ export function apiSuite(): ApiSuite {
     await session.open(SERVED);
     return new Checkout(session);
   };
+  /** A client of a new daemon, on a repository that `make` fills. */
+  const elsewhere = async (make: (dir: string) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), "checkout-linked-"));
+    dirs.push(dir);
+    make(dir);
+    const client = await PlumbClient.connect(await startDaemon(bin!, children, dir));
+    clients.push(client);
+    return client;
+  };
+  let unprobed: Promise<PlumbClient> | undefined;
   return {
     start: () => begin(true),
+    async startUnprobed() {
+      unprobed ??= elsewhere((dir) => linkRepo(dir, "[services.pricing]\n", "[services.pricing]\nprobe = false\n"));
+      return begin(true, await unprobed);
+    },
     open: () => inBrowser(),
     async openSeeded(sql) {
-      const dir = mkdtempSync(join(tmpdir(), "checkout-seeded-"));
-      dirs.push(dir);
-      seedRepo(dir, sql);
-      const client = await PlumbClient.connect(await startDaemon(bin!, children, dir));
-      clients.push(client);
-      return inBrowser(client).catch((error: unknown) => {
+      return inBrowser(await elsewhere((dir) => seedRepo(dir, sql))).catch((error: unknown) => {
         // The test's own SQL is wrong, so the test fails: as a tool error it
         // would only be a TODO, and stop checking anything unnoticed.
         const detail = toolErrorOf(error);
@@ -285,8 +314,13 @@ export function apiSuite(): ApiSuite {
         throw error;
       });
     },
-    contract: (service) => client!.call("contract.check", { service, direction: "receiver" }),
+    contract: (service, direction) => client!.call("contract.check", { service, direction }),
     finish,
+    async finished() {
+      const { run } = session!;
+      await finish();
+      return runInfo(run!);
+    },
     compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
   };
 }

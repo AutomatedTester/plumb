@@ -1260,7 +1260,7 @@
       "additionalProperties": false
     },
     "SessionPromoteParams": {
-      "description": "Writes a session's actions and assertions so far as a test: name is the test's name, language the test code's (typescript, against client/ts), path the file to write relative to plumb.toml (the daemon picks one beside the package's other suites when absent). The code finds elements by role and name only, opens with a comment linking the session's run, and contains no sleeps. Needs the promote capability. Promote before session.end, which forgets the session. A session that used pass-through network cannot be promoted, since its test could not replay: it fails with invalid_params. A forked session's test starts from the snapshot it was forked from, restored by name, and replays the parent's actions after it.",
+      "description": "Writes a session's actions and assertions so far as a test: name is the test's name, language the test code's (typescript, against client/ts), path the file to write relative to plumb.toml (the daemon picks one beside the package's other suites when absent). The code finds elements by role and name only, opens with a comment linking the session's run, and contains no sleeps. Needs the promote capability. Promote before session.end, which forgets the session. A session that used pass-through network cannot be promoted, since its test could not replay: it fails with invalid_params. So does a session whose browser was restored from a snapshot, since only the machine that saved it has it, and a new test whose own world names a snapshot, since it would repeat the steps on top of it. A forked session's test replays the parent's actions, then the fork's own.",
       "type": "object",
       "required": ["session", "name", "language"],
       "properties": {
@@ -1272,7 +1272,7 @@
       "additionalProperties": false
     },
     "SessionPromoteResult": {
-      "description": "Where the test was written, its name as RunItem.name will give it, the run it was promoted from, the code written, and the tape and snapshot it needs (written beside it when the session recorded any).",
+      "description": "Where the test was written, its name as RunItem.name will give it, the run it was promoted from, the code written, and the tape it needs (written beside it when the session's requests were answered from one). snapshot is reserved and always absent: a session restored from one is not promoted.",
       "type": "object",
       "required": ["path", "test", "run", "code"],
       "properties": {
@@ -1315,7 +1315,7 @@
       "additionalProperties": false
     },
     "GapFinding": {
-      "description": "One finding: an id stable across runs for the same base and change, the graph node it is about (a test, a screen element, a service endpoint, a module), a one-line report, the tests involved, and the calls that would act on it, such as session.fork from the nearest snapshot for an unexercised element.",
+      "description": "One finding: an id stable across runs for the same base and change, the graph node it is about (a test, a screen element, a service endpoint, a module), a one-line report, the tests involved, and the calls that would act on it, such as session.fork of a run that has an unexercised element on screen.",
       "type": "object",
       "required": ["id", "target", "line", "next"],
       "properties": {

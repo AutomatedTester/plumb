@@ -92,3 +92,16 @@ Do not fall back to a live address when the variable is missing: with its name
 misspelt on the command, the tests would use that address without a word. A
 `.env` file is such a fallback too, so name only services there that broken
 code may reach.
+
+## Agents that work on your project
+
+`plumb init` writes what a coding agent needs to use Plumb well: skills in
+`.agents/skills/`, which most agents read, and a short block of rules in
+`AGENTS.md`. Where there is a `.claude/` directory it writes skills and
+subagents there too, and points `CLAUDE.md` at `AGENTS.md`. `--agents` picks
+which. Commit what it writes.
+
+Run it again after you upgrade Plumb. It rewrites only its own block in
+`AGENTS.md` and the files it wrote. A skill you changed is yours: it is kept
+and named, and deleting it brings Plumb's back. `plumb init --check` writes
+nothing and exits 1 when something is out of date, for CI.

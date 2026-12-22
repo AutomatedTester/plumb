@@ -255,6 +255,91 @@ async fn the_harness_page_opens_on_the_apps_origin() {
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
+/// The badge, saying the status that what it fetches from `url` answered.
+fn fetching(url: &str) -> String {
+    format!(
+        "const status = await fetch({url:?}).then((r) => r.text(), () => \"no answer\");\n\
+         export const Badge = (): string[] => [`Outcome: ${{status}}`, \"\"];\n"
+    )
+}
+
+#[tokio::test]
+async fn a_components_fetches_are_answered_from_its_tests_tape() {
+    let Some(options) = browser() else { return };
+    // With the package's directory, and in a repository without one.
+    for package in [Some("web/package.json"), None] {
+        let dir = repo("");
+        if let Some(package) = package {
+            write(dir.path(), "package.json", r#"{"workspaces":["web"]}"#);
+            write(dir.path(), package, r#"{"name":"@x/web"}"#);
+        }
+        write(dir.path(), "web/badge.ts", &fetching("/api/outcome"));
+        let tapes = if package.is_some() {
+            "web/tapes"
+        } else {
+            "tapes"
+        };
+        let test = "component:badge::shows what the api says";
+        let tape = json!({"version": 1, "test": test, "recorded_at": "2026-01-01T00:00:00Z", "entries": [{
+            "request": {"method": "GET", "url": "http://components.test/api/outcome"},
+            "response": {"status": 200, "headers": {"content-type": "text/plain"}, "body": "taped"},
+        }]});
+        let path = format!("{tapes}/component-badge--shows-what-the-api-says.json");
+        write(dir.path(), &path, &tape.to_string());
+        let c = Client::new(dir.path(), options.clone());
+        let (s, run) = c.session(test).await;
+        c.mount(&s, json!({})).await.unwrap();
+        assert!(c.shows(&s, "status", "Outcome: taped").await);
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        let network = c.events(&run, "network").await;
+        let by = json!({"kind": "tape", "tape": path, "entry": 0});
+        assert!(
+            network.iter().any(|e| e["body"]["answered_by"] == by),
+            "{network:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_component_test_records_its_tape_in_its_package() {
+    let Some(options) = browser() else { return };
+    let real = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = format!("http://{}/", real.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut stream, _)) = real.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let answer = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 4\r\n\
+                          connection: close\r\n\r\nreal";
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    let dir = repo("");
+    write(dir.path(), "web/badge.ts", &fetching("/outcome"));
+    let driver = Driver::new(dir.path()).with_adapter(Components::new(dir.path()));
+    let engine = Wired::new(driver, dir.path().join("timelines"))
+        .unwrap()
+        .with_browser(Some(options))
+        .recording_tapes();
+    let c = Client {
+        daemon: Daemon::new(engine),
+    };
+    let (s, _) = c.session("component:badge::records").await;
+    // The component's page is on the origin of the app open before it.
+    c.ok(Method::AppOpen, json!({"session": s, "url": app}))
+        .await;
+    c.mount(&s, json!({})).await.unwrap();
+    assert!(c.shows(&s, "status", "Outcome: real").await);
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let tape = std::fs::read_to_string(dir.path().join("tapes/component-badge--records.json"));
+    let tape: Value = serde_json::from_str(&tape.unwrap()).unwrap();
+    let entries = tape["entries"].as_array().unwrap().iter();
+    let urls: Vec<_> = entries.map(|e| &e["request"]["url"]).collect();
+    assert!(urls.contains(&&json!("{app}/outcome")), "{tape:#}");
+    // The harness page is Plumb's own.
+    assert!(!tape.to_string().contains("__plumb"), "{tape:#}");
+}
+
 #[tokio::test]
 async fn a_component_the_table_does_not_name_is_not_found_with_the_choices() {
     let Some(options) = browser() else { return };
