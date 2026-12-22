@@ -217,6 +217,12 @@ snapshot = "chose-checkout-fail"
 # tests = "@plumb/e2e::network log*"
 # device = { viewport = { width = 390, height = 844 } }
 
+# These drive the web client the cart serves, with both services running
+# for real behind it.
+[[world.overrides]]
+tests = "@plumb/checkout::whole: *"
+slice = "checkout"
+
 # The checkout's API tests run both services for real, with no browser.
 [[world.overrides]]
 tests = "@plumb/checkout::API: *"

@@ -3,7 +3,7 @@
 // applies: the network is gated, the web client's page and script come
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
-// API's tests (apiSuite), which run both and no browser.
+// tests of apiSuite, which run both: with no browser, or behind the page.
 //
 // PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
 // fresh Postgres, the pricing and cart services, and the daemon runs with
@@ -170,6 +170,9 @@ export interface ApiSuite {
    * listen on their declared ports, so a test that starts a second one
    * finishes the first. */
   start(): Promise<Session>;
+  /** Starts the running test's session in a browser, with the services its
+   * world names behind the page, and opens the client the cart serves. */
+  open(): Promise<Checkout>;
   /** Ends the running session, before the test does. */
   finish(): Promise<void>;
   /** Where two finished runs first differ, if they do. */
@@ -196,13 +199,20 @@ export function apiSuite(): ApiSuite {
     for (const child of children) child.kill();
   });
 
+  const begin = async (browserless: boolean) => {
+    const title = running.getStore();
+    if (title === undefined) throw new Error("start the session inside a suite test");
+    const options = { test: `@plumb/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
+    session = await Session.start(client!, options);
+    opened = session;
+    return session;
+  };
   return {
-    async start() {
-      const title = running.getStore();
-      if (title === undefined) throw new Error("start the API's session inside a suite test");
-      session = await Session.start(client!, { client: "none", test: `@plumb/checkout::${title}` });
-      opened = session;
-      return session;
+    start: () => begin(true),
+    async open() {
+      const session = await begin(false);
+      await session.open("http://cart/");
+      return new Checkout(session);
     },
     finish,
     compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
