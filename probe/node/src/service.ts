@@ -79,6 +79,10 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
   const token = options.env.PLUMB_PROBE_TOKEN;
   const service = options.env.PLUMB_SERVICE;
   if (!url || !token || !service) return undefined;
+  // A worker thread shares its process's pid, and Node.js runs --import in
+  // it too; the main thread's probe is the process's, and covers its
+  // workers (their clocks are reported as escaped).
+  if (!workerThreads.isMainThread) return undefined;
   const own = options.natives ?? natives();
   // Node.js loads fetch's HTTP client on first use; load it now, so the
   // timers it keeps for itself are the runtime's, not the virtual clock's.

@@ -31,6 +31,7 @@ cargo build -p plumb
 npm ci
 npm run typecheck
 npm run build
+./target/debug/plumb build py:checkout-pricing   # the checkout's pricing service, which its npm tests run
 PLUMB_BIN=$PWD/target/debug/plumb npm test
 ```
 
