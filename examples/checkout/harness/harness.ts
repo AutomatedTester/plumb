@@ -5,9 +5,11 @@
 // for comes from the test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
 //
-// PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
-// fresh Postgres, the pricing and cart services, and the daemon runs with
-// --record-tapes, so each test's session writes its tape when it ends.
+// PLUMB_CHECKOUT_RECORD=1 (npm run record) records the tapes instead: the
+// daemon runs with --record-tapes, starts the services of the slice each
+// test's world names behind it, and writes its tape when its session ends.
+// A slice cannot hold a snapshot's databases yet, so for the test that
+// starts from one the harness runs the services itself.
 //
 // Without PLUMB_BIN the suite is skipped. A tool error is reported as a
 // TODO naming it, never as a pass or a fail of the checkout.
@@ -25,6 +27,8 @@ const bin = process.env["PLUMB_BIN"];
 const recording = process.env["PLUMB_CHECKOUT_RECORD"] === "1";
 /** Where the client opens when tapes answer it: an origin nothing serves. */
 const TAPED = "http://checkout.test/";
+/** Where it opens when the cart serves it, running behind the page. */
+const SERVED = "http://cart/";
 /** The repository whose plumb.toml declares the world. */
 const repo = resolve(import.meta.dirname, "../../..");
 const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
@@ -108,7 +112,7 @@ export type Setup = (checkout: Checkout, base: string) => Promise<void>;
 export function checkoutSuite(): () => Promise<Checkout> {
   const children: ChildProcess[] = [];
   const sessions: Session[] = [];
-  /** The running test's services, when recording. */
+  /** The services the harness runs for the running test, when recording. */
   let app: App | undefined;
   const stopApp = async () => {
     const stopping = app;
@@ -124,8 +128,12 @@ export function checkoutSuite(): () => Promise<Checkout> {
     caller = new Watching(client);
   });
 
-  // Each recorded test gets fresh services, stopped when it ends.
-  afterEach(stopApp);
+  // Each recorded test gets fresh services, stopped when it ends. Those
+  // Plumb starts have fixed ports, so they make way for the next test's.
+  afterEach(async () => {
+    if (recording) await opened?.end();
+    await stopApp();
+  });
 
   after(async () => {
     try {
@@ -142,7 +150,9 @@ export function checkoutSuite(): () => Promise<Checkout> {
     if (title === undefined) throw new Error("open the checkout inside a suite test");
     const options = { test: `@plumb/checkout::${title}` };
     let base = TAPED;
-    if (recording) {
+    if (recording && title.startsWith("client: ")) {
+      base = SERVED;
+    } else if (recording) {
       app = await startApp();
       base = app.url;
     }
@@ -214,7 +224,7 @@ export function apiSuite(): ApiSuite {
     start: () => begin(true),
     async open() {
       const session = await begin(false);
-      await session.open("http://cart/");
+      await session.open(SERVED);
       return new Checkout(session);
     },
     contract: (service) => client!.call("contract.check", { service, direction: "receiver" }),

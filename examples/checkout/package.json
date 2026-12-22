@@ -10,7 +10,8 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json --noEmit",
     "lint": "node ../../e2e/src/lint.ts suite harness/harness.ts harness/checkout.ts snapshots",
     "test": "npm run lint && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e",
-    "e2e": "node --test --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\""
+    "e2e": "node --test --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\"",
+    "record": "PLUMB_CHECKOUT_RECORD=1 node --test --test-concurrency=1 --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\""
   },
   "dependencies": {
     "pg": "^8.23.1"

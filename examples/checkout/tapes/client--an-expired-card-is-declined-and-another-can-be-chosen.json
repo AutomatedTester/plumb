@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "test": "@plumb/checkout::client: an expired card is declined and another can be chosen",
+  "recorded_at": "2026-12-22T02:06:47Z",
+  "entries": [
+    {
+      "provenance": {
+        "service": "cart",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/products",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Tue, 22 Dec 2026 02:06:49 GMT"
+        },
+        "body": "{\"products\":[{\"sku\":\"BEANS-250\",\"name\":\"House blend beans, 250 g\",\"unit_cents\":850},{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"unit_cents\":1200},{\"sku\":\"FILTERS-100\",\"name\":\"Paper filters, pack of 100\",\"unit_cents\":450},{\"sku\":\"GRINDER\",\"name\":\"Hand grinder\",\"unit_cents\":3995}]}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "cart",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "GET",
+        "url": "{app}/api/cards",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Tue, 22 Dec 2026 02:06:49 GMT"
+        },
+        "body": "{\"cards\":[{\"id\":1,\"brand\":\"Visa\",\"last4\":\"4242\",\"expiry\":\"12/2030\",\"expired\":false},{\"id\":2,\"brand\":\"Mastercard\",\"last4\":\"4444\",\"expiry\":\"08/2028\",\"expired\":false},{\"id\":3,\"brand\":\"Visa\",\"last4\":\"0005\",\"expiry\":\"11/2025\",\"expired\":true}]}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "GET",
+        "url": "http://pricing/products",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"products\": [{\"sku\": \"BEANS-250\", \"name\": \"House blend beans, 250 g\", \"unit_cents\": 850}, {\"sku\": \"MUG\", \"name\": \"Enamel mug\", \"unit_cents\": 1200}, {\"sku\": \"FILTERS-100\", \"name\": \"Paper filters, pack of 100\", \"unit_cents\": 450}, {\"sku\": \"GRINDER\", \"name\": \"Hand grinder\", \"unit_cents\": 3995}]}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "cart",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "{app}/api/carts",
+        "headers": {
+          "accept": "*/*"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Tue, 22 Dec 2026 02:06:51 GMT"
+        },
+        "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[],\"subtotal_cents\":0,\"discount\":null,\"tax_cents\":0,\"total_cents\":0,\"currency\":\"GBP\"},\"code_refused\":null}}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [], \"subtotal_cents\": 0, \"discount\": null, \"tax_cents\": 0, \"total_cents\": 0, \"currency\": \"GBP\"}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "cart",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "PUT",
+        "url": "{app}/api/carts/1/items/MUG",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"quantity\":1}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Tue, 22 Dec 2026 02:06:53 GMT"
+        },
+        "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"quantity\":1,\"unit_cents\":1200,\"line_cents\":1200}],\"subtotal_cents\":1200,\"discount\":null,\"tax_cents\":240,\"total_cents\":1440,\"currency\":\"GBP\"},\"code_refused\":null}}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[{\"sku\":\"MUG\",\"quantity\":1}]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [{\"sku\": \"MUG\", \"name\": \"Enamel mug\", \"quantity\": 1, \"unit_cents\": 1200, \"line_cents\": 1200}], \"subtotal_cents\": 1200, \"discount\": null, \"tax_cents\": 240, \"total_cents\": 1440, \"currency\": \"GBP\"}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[{\"sku\":\"MUG\",\"quantity\":1}]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [{\"sku\": \"MUG\", \"name\": \"Enamel mug\", \"quantity\": 1, \"unit_cents\": 1200, \"line_cents\": 1200}], \"subtotal_cents\": 1200, \"discount\": null, \"tax_cents\": 240, \"total_cents\": 1440, \"currency\": \"GBP\"}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "cart",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "{app}/api/carts/1/checkout",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"card\":3}"
+      },
+      "response": {
+        "status": 402,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Tue, 22 Dec 2026 02:06:54 GMT"
+        },
+        "body": "{\"error\":\"card_expired\",\"card\":{\"brand\":\"Visa\",\"last4\":\"0005\",\"expiry\":\"11/2025\"}}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "cart",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "{app}/api/carts/1/checkout",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"card\":2}"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Tue, 22 Dec 2026 02:06:55 GMT"
+        },
+        "body": "{\"order\":{\"number\":1001,\"placed_at\":\"2026-01-01T09:00:00.000Z\",\"lines\":[{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"quantity\":1,\"line_cents\":1200,\"unit_cents\":1200}],\"currency\":\"GBP\",\"discount\":null,\"tax_cents\":240,\"total_cents\":1440,\"subtotal_cents\":1200,\"card\":{\"brand\":\"Mastercard\",\"last4\":\"4444\"},\"email\":{\"to\":\"sam@example.com\",\"status\":\"queued\"}}}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[{\"sku\":\"MUG\",\"quantity\":1}]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [{\"sku\": \"MUG\", \"name\": \"Enamel mug\", \"quantity\": 1, \"unit_cents\": 1200, \"line_cents\": 1200}], \"subtotal_cents\": 1200, \"discount\": null, \"tax_cents\": 240, \"total_cents\": 1440, \"currency\": \"GBP\"}"
+      }
+    }
+  ]
+}
