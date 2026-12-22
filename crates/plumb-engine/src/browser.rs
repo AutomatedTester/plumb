@@ -269,7 +269,7 @@ impl Live {
     async fn front(&self) -> Option<Front<'_>> {
         let slice = self.slice()?;
         let holder = self.gate.lock().await.as_ref().map(SessionGate::holder)?;
-        Some(Front::new(self.tab.as_ref(), slice, holder))
+        Some(Front::new(self.tab.as_ref(), slice, holder, &self.recorder))
     }
 
     /// Settles the page, then the services behind it: what a request

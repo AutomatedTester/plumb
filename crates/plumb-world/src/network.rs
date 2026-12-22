@@ -283,6 +283,13 @@ impl Holder {
             return;
         }
         lock(&self.state).holding = true;
+        self.delivered().await;
+    }
+
+    /// Returns once nothing is on its way to the page, as
+    /// [`Holder::hold_responses`] does. The page can have read an answer
+    /// before the browser says that it arrived.
+    pub async fn delivered(&self) {
         let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
         loop {
             let progress = self.progress.notified();
