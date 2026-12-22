@@ -42,8 +42,9 @@ env = [
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
 # own server (PLUMB_POSTGRES_BIN, or one found on the machine) and run the
 # pricing service from the environment py:checkout-pricing builds. Its API
-# tests run both services with their probes.
+# tests run both services with their probes, and its scenarios play the skills.
 [build.targets."npm:@plumb/checkout"]
+inputs = ["skills"]
 deps = ["cargo:plumb", "py:checkout-pricing", "npm:@plumb/probe-node", "py:plumb-probe"]
 world = true
 env = [
