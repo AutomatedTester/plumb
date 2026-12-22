@@ -4,10 +4,7 @@
 
 use std::{
     path::Path,
-    sync::{
-        atomic::{AtomicU16, Ordering},
-        Mutex,
-    },
+    sync::atomic::{AtomicU16, Ordering},
     time::Duration,
 };
 
@@ -755,15 +752,20 @@ async fn answers_a_world_reorders_come_in_the_order_its_seed_draws() {
             ),
             "",
         );
-        let got = Mutex::new(Vec::new());
-        same_twice(|| async {
+        // The shop asks from three threads at once, so its requests may
+        // come in any order; what the seed fixes is the answers'.
+        let mut got = Vec::new();
+        for _ in 0..2 {
             let api = start(dir.path()).await.unwrap();
             let reply = api.send("shop", "GET", "/both").await;
-            got.lock().unwrap().push(reply["body"].to_string());
-            api
-        })
-        .await;
-        let mut got = got.into_inner().unwrap();
+            let answered = api.events(Stream::Network).into_iter().filter(|e| {
+                e.body["phase"] == "response" && e.origin.as_ref().unwrap().process != "plumb"
+            });
+            let urls: Vec<_> = answered.map(|e| e.body["url"].clone()).collect();
+            got.push(format!("{} {urls:?}", reply["body"]));
+            api.end().await;
+        }
+        assert_eq!(got[0], got[1], "seed {seed}");
         orders.insert(got.remove(0));
     }
     assert!(orders.len() > 1, "{orders:?}");

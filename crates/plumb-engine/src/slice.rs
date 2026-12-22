@@ -444,10 +444,10 @@ impl Live {
         let (polls, calls): (Vec<_>, Vec<_>) =
             self.gate.open_calls().into_iter().partition(|c| c.periodic);
         for poll in &polls {
-            for (service, kind) in [
-                (&poll.from, WorkKind::Message),
-                (&poll.to, WorkKind::Request),
-            ] {
+            // One whose answer a fault holds is no work at its service.
+            let asked = poll.held.is_none().then_some((&poll.to, WorkKind::Request));
+            let ends = [(&poll.from, WorkKind::Message)];
+            for (service, kind) in ends.into_iter().chain(asked) {
                 let its = |(s, w): &(String, ServiceWork)| s == service && w.kind == kind;
                 if let Some(at) = busy.iter().position(its) {
                     busy.remove(at);
@@ -1496,6 +1496,7 @@ impl Live {
         }
         self.settle().await?;
         self.scribe.ready.store(true, Ordering::SeqCst);
+        self.gate.begin_faults();
         Ok(())
     }
 }

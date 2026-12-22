@@ -39,7 +39,7 @@ use plumb_protocol::{
     timeline::{AnsweredBy, FaultRef, NetworkPhase, Origin, TraceContext},
     tool::{ToolError, ToolResult},
     world::{
-        BodyEncoding, Fixture, HeaderValue, Tape, TapeEntry, TapeHeaders, TapeProvenance,
+        BodyEncoding, Fault, Fixture, HeaderValue, Tape, TapeEntry, TapeHeaders, TapeProvenance,
         TapeRequest, TapeResponse, TapeStatus, World,
     },
 };
@@ -339,6 +339,7 @@ impl ServiceGate {
     /// Starts a listener for each pair of services, so that every service
     /// can call every other through the world.
     pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
+        check_faults(&options)?;
         let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
         let (changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
@@ -348,7 +349,7 @@ impl ServiceGate {
                 open: BTreeMap::new(),
                 report: Report::default(),
                 slots: BTreeMap::new(),
-                faults: Faults::new(options.world.faults.clone().unwrap_or_default()),
+                faults: Faults::new(Vec::new()),
                 now_ms: options.now_ms,
                 holding: BTreeMap::new(),
                 releasing: Vec::new(),
@@ -452,6 +453,14 @@ impl ServiceGate {
         self.shared.lock().open.values().cloned().collect()
     }
 
+    /// Injects the world's faults from here on: call it once the slice is
+    /// ready. Until then its services start as they do without them, and use
+    /// up none of what a fault counts.
+    pub fn begin_faults(&self) {
+        let faults = self.shared.options.world.faults.clone();
+        self.shared.lock().faults = Faults::new(faults.unwrap_or_default());
+    }
+
     /// Says where the virtual clock now stands, before anything happens
     /// there: an answer that comes from then on is late from then on.
     pub fn set_now(&self, now_ms: f64) {
@@ -488,9 +497,9 @@ impl ServiceGate {
     }
 
     /// Lets the next answer a `reorder` holds go, if there is one. Call it
-    /// once the world has otherwise settled: of each `reorder` in turn, the
-    /// calls that came first, up to its window, go in an order drawn from
-    /// the seed.
+    /// once the world has otherwise settled: of each `reorder` in turn, up
+    /// to its window go, in an order drawn from the seed. Which go first is
+    /// drawn too, never which came first.
     pub fn release_reordered(&self) -> bool {
         let seed = self.shared.options.world.seed.unwrap_or(0);
         let mut state = self.shared.lock();
@@ -512,13 +521,14 @@ impl ServiceGate {
             };
             let its = turns.iter().filter(|(i, _)| *i == index);
             let window = state.faults.window(index);
-            let mut batch: Vec<u64> = its.map(|(_, id)| *id).take(window).collect();
+            let mut batch: Vec<u64> = its.map(|(_, id)| *id).collect();
             let round = state.rounds;
             state.rounds += 1;
             batch.sort_by_cached_key(|id| {
                 let call = state.holding.get(id).map_or("", |(call, _)| call);
                 (faults::draw(seed, index, round, call), *id)
             });
+            batch.truncate(window);
             batch.reverse();
             state.releasing = batch;
         };
@@ -556,6 +566,27 @@ impl ServiceGate {
         }
         report
     }
+}
+
+/// Refuses a fault that names a side nothing declares: it would never
+/// happen, and the test would pass without it.
+fn check_faults(options: &Options) -> ToolResult<()> {
+    for (index, fault) in options.world.faults.iter().flatten().enumerate() {
+        let sides: Vec<&String> = match fault {
+            Fault::Partition { between } => between.iter().collect(),
+            Fault::Latency { matches, .. }
+            | Fault::Drop { matches, .. }
+            | Fault::Reorder { matches, .. } => matches.from.iter().collect(),
+        };
+        let known = |side: &str| side == "browser" || options.services.contains_key(side);
+        if let Some(side) = sides.into_iter().find(|side| !known(side)) {
+            return Err(ToolError::Internal(format!(
+                "plumb.toml: fault {index} of the test's world names {side:?}, which is neither \
+                 browser nor a service in [services]"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that HTTP can carry a request, and returns its headers as it
@@ -772,7 +803,9 @@ impl Shared {
     async fn answering(&self, service: &str) {
         let open = {
             let state = self.lock();
-            state.open.values().filter(|c| c.to == service).count()
+            // One held was answered already.
+            let open = state.open.values().filter(|c| c.held.is_none());
+            open.filter(|c| c.to == service).count()
         };
         self.sink.answering(service, open).await;
     }
@@ -967,7 +1000,8 @@ impl<'a> Call<'a> {
     async fn wait(&self, asked: &Asked, held: Held) {
         let (go, going) = oneshot::channel();
         let body = base64::engine::general_purpose::STANDARD.encode(&asked.body);
-        let what = format!("{} {} {body}", self.base.method, self.base.url);
+        let from = &self.base.origin.process;
+        let what = format!("{from} {} {} {body}", self.base.method, self.base.url);
         {
             let mut state = self.shared.lock();
             state.holding.insert(self.id, (what, go));
