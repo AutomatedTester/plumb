@@ -430,6 +430,8 @@ export interface FrameRef {
   run: string;
   seq: number;
   blob: string;
+  /** Reads the image through handle.read, where the daemon gives one. */
+  handle?: string;
 }
 
 /**
@@ -768,8 +770,10 @@ export interface AssertResult {
 /** Params and result for each method. */
 export interface Methods {
   "session.new": {
-    /** capabilities: those to grant; all of them when absent. */
-    params: { capabilities?: Capability[]; test?: string; client?: SessionClient };
+    /** capabilities: those to grant; all of them when absent. dep_hash:
+     * the dependency hash of the code the session's test runs on
+     * (PLUMB_DEP_HASH in a test script test.run starts). */
+    params: { capabilities?: Capability[]; test?: string; client?: SessionClient; dep_hash?: string };
     result: {
       session: string;
       run?: string;
@@ -860,7 +864,10 @@ export interface HandleReadParams {
 
 /** The part a bounded reply cut, in the shape it would have had in place. */
 export interface HandleReadResult {
+  /** The part; for stored bytes (a frame's image), the bytes in base64. */
   value: unknown;
+  /** The format of stored bytes the handle read, such as image/png. */
+  media_type?: string;
   bytes: number;
   handles: string[];
 }
