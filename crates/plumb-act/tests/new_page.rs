@@ -10,7 +10,13 @@
 //! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as it
 //! is in CI.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use plumb_act::{settle, ActResult, Actor, SettleFrom};
@@ -23,7 +29,7 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, ErrorKind, Intent, Locator, Node, ProbeMessage, TreeOp,
     },
     timeline::{Origin, RunOutcome, Stream},
-    tool::ToolResult,
+    tool::{ToolError, ToolResult},
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, TimelineWriter};
@@ -76,6 +82,8 @@ enum Arrives {
     /// Loaded by the pointer moving over the button, before the pipeline
     /// looks again.
     AfterTheMove,
+    /// Loaded by the page itself during that look, which then fails.
+    DuringTheLook,
     /// Loaded by the page itself after that look, right before the press.
     BeforeThePress,
 }
@@ -104,6 +112,28 @@ impl Slow {
     }
 }
 
+/// The page's tree, read through [`Slow`]'s browser.
+struct Looks<'a> {
+    tree: &'a WebTree,
+    slow: &'a Slow,
+    taken: AtomicUsize,
+}
+
+#[async_trait]
+impl TreeSource for Looks<'_> {
+    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
+        let look = self.taken.fetch_add(1, Ordering::Relaxed);
+        if look == 1 && self.slow.arrives == Arrives::DuringTheLook {
+            self.slow.browser.navigate(&self.slow.next).await?;
+            return Err(ToolError::Internal("the page went".into()));
+        }
+        self.tree.snapshot().await
+    }
+    async fn hit_test(&self, x: f64, y: f64) -> ToolResult<Option<String>> {
+        self.tree.hit_test(x, y).await
+    }
+}
+
 #[async_trait]
 impl BrowserSession for Slow {
     async fn navigate(&self, url: &str) -> ToolResult<()> {
@@ -117,6 +147,12 @@ impl BrowserSession for Slow {
     }
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
         self.browser.next_probe_message().await
+    }
+    async fn document(&self) -> ToolResult<Option<String>> {
+        self.browser.document().await
+    }
+    async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
+        self.browser.next_probe_message_from().await
     }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         let kind = actions[0]["actions"][0]["type"].clone();
@@ -213,7 +249,7 @@ async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Tapped> {
     let site = serve(next).await;
     let first = match arrives {
         Arrives::AfterTheMove => format!("{site}leaves"),
-        Arrives::BeforeThePress => site.clone(),
+        Arrives::DuringTheLook | Arrives::BeforeThePress => site.clone(),
     };
     within(browser.navigate(&first)).await.unwrap();
     within(settle(browser.as_ref(), SettleFrom::Load, CEILING))
@@ -225,8 +261,13 @@ async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Tapped> {
         arrives,
         next: format!("{site}next"),
     };
+    let looks = Looks {
+        tree: &tree,
+        slow: &slow,
+        taken: AtomicUsize::new(0),
+    };
     let reply = within(
-        Actor::new(&slow, &tree, &Discard).perform(&ActPerformParams {
+        Actor::new(&slow, &looks, &Discard).perform(&ActPerformParams {
             session: "s".into(),
             intent: Intent::Tap,
             locator: Locator {
@@ -258,6 +299,16 @@ fn heading(node: &Node) -> Option<String> {
 #[tokio::test]
 async fn a_page_that_arrives_after_the_move_is_not_pressed_in_the_old_ones_place() {
     let Some(tapped) = tap_pay("Delete account", Arrives::AfterTheMove).await else {
+        return;
+    };
+    assert_eq!(tapped.heading, "Untouched");
+    let err = tapped.reply.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+}
+
+#[tokio::test]
+async fn a_page_that_arrives_while_the_last_one_is_read_is_not_a_tool_error() {
+    let Some(tapped) = tap_pay("Delete account", Arrives::DuringTheLook).await else {
         return;
     };
     assert_eq!(tapped.heading, "Untouched");
