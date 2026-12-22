@@ -182,7 +182,7 @@ pub struct NetworkBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faults: Option<Vec<FaultRef>>,
     /// The first way the request differs from the taped one that answered
-    /// it. Only on a response from a tape.
+    /// it. Only on the last step of a request a tape answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub differs: Option<String>,
     /// The blob hash of the request body.

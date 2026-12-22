@@ -289,7 +289,7 @@
       "const": "plumb:redacted"
     },
     "Tape": {
-      "description": "One test's recorded traffic, in <package>/<tapes.dir>/<suite>/<test>.json. In replay, each request is answered by the first unused entry with the same method and URL.",
+      "description": "One test's recorded traffic, in <package>/<tapes.dir>/<suite>/<test>.json. In replay, each request is answered by the first unused entry with the same method, URL and body, or else the first with the same method and URL.",
       "type": "object",
       "required": ["version", "test", "recorded_at", "entries"],
       "properties": {

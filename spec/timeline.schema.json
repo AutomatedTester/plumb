@@ -148,7 +148,7 @@
         "answered_by": { "$ref": "#/$defs/AnsweredBy" },
         "periodic": { "description": "True when the request matched a declared poll.", "type": "boolean" },
         "faults": { "description": "The declared faults the world applied to this call, in list order.", "type": "array", "items": { "$ref": "#/$defs/FaultRef" }, "minItems": 1 },
-        "differs": { "description": "On a response from a tape: the first way the request differs from the taped one, as in $.quantity is 5, was 1. Absent when it does not.", "type": "string", "minLength": 1 },
+        "differs": { "description": "On a request a tape answered: the first way it differs from the taped one, as in $.quantity is 5, was 1. Absent when it does not. On its response step, or its error step when the page did not wait for the answer.", "type": "string", "minLength": 1, "maxLength": 1000 },
         "request_body": { "$ref": "#/$defs/Hash" },
         "response_body": { "$ref": "#/$defs/Hash" }
       },
@@ -159,7 +159,7 @@
           "if": { "required": ["differs"] },
           "then": {
             "required": ["answered_by"],
-            "properties": { "phase": { "const": "response" }, "answered_by": { "properties": { "kind": { "const": "tape" } } } }
+            "properties": { "phase": { "enum": ["response", "error"] }, "answered_by": { "properties": { "kind": { "const": "tape" } } } }
           }
         },
         {

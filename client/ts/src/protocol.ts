@@ -388,7 +388,7 @@ export interface NetworkBody {
   /** The declared faults the world applied, in list order. */
   faults?: FaultRef[];
   /** The first way the request differs from the taped one that answered
-   * it. Only on a response from a tape. */
+   * it. Only on the last step of a request a tape answered. */
   differs?: string;
   request_body?: string;
   response_body?: string;
