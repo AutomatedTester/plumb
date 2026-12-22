@@ -13,10 +13,11 @@
 //! ([`device`]) and the snapshots of its browser state ([`snapshot`]).
 //!
 //! The part between services: the gate each of their calls to one another
-//! passes through ([`services`]).
+//! passes through ([`services`]), and the faults it injects ([`faults`]).
 
 pub mod device;
 pub mod drift;
+pub mod faults;
 pub mod gate;
 pub mod glob;
 pub mod host;

@@ -15,6 +15,7 @@
 //! every call with a tool error.
 
 pub mod cargo;
+mod commands;
 pub mod components;
 pub mod driver;
 pub mod files;
@@ -29,6 +30,7 @@ pub mod world;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub use commands::Commands;
 use plumb_protocol::{
     protocol::RunItem,
     tool::{ToolError, ToolResult},
@@ -106,6 +108,11 @@ pub trait BuildAdapter: Send + Sync {
     ) -> Vec<ToolResult<Vec<RunItem>>> {
         let _ = hashes;
         self.test_nodes(nodes)
+    }
+    /// Hands the adapter the commands to run its own among, so that
+    /// [`Driver::stop`](driver::Driver::stop) stops them. By default they are not stopped.
+    fn run_among(&mut self, commands: Commands) {
+        let _ = commands;
     }
     /// [`test_hashed_nodes`](Self::test_hashed_nodes), with how long each
     /// node's tests took where the adapter can tell, so tests can be
