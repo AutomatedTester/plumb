@@ -146,7 +146,9 @@ since a page's first requests and a timer's have causes too. Their cause
 is `open-<n>` and `clock-<n>`, the run's `n`th such call; an action's is
 its event's `seq`. Scrolling to an action's target and moving the pointer to
 it come before that event is written, so what they lead to has the cause
-`aim-<n>`, for the run's `n`th action call. A request keeps the cause it was
+`aim-<n>`, for the run's `n`th action call. A hover's pointer move is the
+action itself, so it comes after the event and what it leads to has the
+hover's own cause. A request keeps the cause it was
 sent with through every redirect. In a world with `network = "open"` the
 world does not see the client's requests before they leave, so they carry no
 `traceparent`; their events name the trace all the same.
