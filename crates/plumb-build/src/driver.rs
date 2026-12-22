@@ -58,9 +58,30 @@ impl Report {
 pub struct Driver {
     root: PathBuf,
     state_dir: PathBuf,
-    adapters: Vec<Box<dyn BuildAdapter>>,
+    pub(crate) adapters: Vec<Box<dyn BuildAdapter>>,
     /// The commands the adapters run.
-    commands: Commands,
+    pub(crate) commands: Commands,
+}
+
+/// The `PLUMB_URL` tests in a copy get: nothing listens there.
+pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
+
+/// Where `path` is in `copy`, if it is in `root` and was copied.
+fn led(path: PathBuf, root: &Path, copy: &Path) -> PathBuf {
+    // A relative one is read from where a command runs, in the copy.
+    if !path.is_absolute() {
+        return path;
+    }
+    let real = |p: &Path| p.canonicalize().ok();
+    let named = path.strip_prefix(root).ok().map(Path::to_path_buf);
+    let rest = named.or_else(|| {
+        let real = real(&path)?.strip_prefix(real(root)?).ok()?.to_path_buf();
+        Some(real)
+    });
+    match rest.map(|rest| copy.join(rest)) {
+        Some(at) if at.exists() => at,
+        _ => path,
+    }
 }
 
 impl Driver {
@@ -80,7 +101,31 @@ impl Driver {
     /// for any `pyproject.toml` project under the root, and components for
     /// a `plumb.toml` with a `[components]` table.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
+        Driver::new(root).with_adapters_found()
+    }
+
+    /// A driver for a copy of this one's repository at `root`. Stopping
+    /// this one stops what that one runs too. What that one runs is led to
+    /// the copy where the environment names this repository, and to no
+    /// daemon: one that serves this repository would not show it the copy.
+    pub fn for_copy(&self, root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
+        let mut env = vec![("PLUMB_URL".into(), NO_DAEMON.into())];
+        for name in ["PATH", "VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"] {
+            let Some(paths) = std::env::var_os(name) else {
+                continue;
+            };
+            let led = std::env::split_paths(&paths).map(|p| led(p, &self.root, &driver.root));
+            if let Ok(led) = std::env::join_paths(led) {
+                env.push((name.into(), led));
+            }
+        }
+        driver.commands = self.commands.apart(env);
+        driver.with_adapters_found()
+    }
+
+    fn with_adapters_found(self) -> Driver {
+        let mut driver = self;
         let root = driver.root.clone();
         if root.join("Cargo.toml").is_file() {
             driver = driver.with_adapter(Cargo::new(&root));
@@ -400,7 +445,7 @@ impl Driver {
     }
 
     /// The graph, and which adapter owns each target.
-    fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
+    pub(crate) fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
         let (targets, owner) = self.targets()?;
         Ok((Graph::new(&self.root, &targets)?, owner))
     }
@@ -1713,5 +1758,20 @@ mod tests {
             Driver::for_repo(t.path()).adapters(),
             ["cargo", "npm", "python"]
         );
+    }
+
+    #[test]
+    fn a_path_into_the_repository_leads_to_what_was_copied_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, copy) = (dir.path().join("app"), dir.path().join("copy"));
+        for d in ["app/.venv/bin", "app/target", "copy/.venv/bin", "app-2/bin"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let led = |path: PathBuf| led(path, &root, &copy);
+        assert_eq!(led(root.join(".venv/bin")), copy.join(".venv/bin"));
+        assert_eq!(led(root.join("target")), root.join("target"), "not copied");
+        let other = dir.path().join("app-2/bin");
+        assert_eq!(led(other.clone()), other);
+        assert_eq!(led("src".into()), PathBuf::from("src"));
     }
 }
