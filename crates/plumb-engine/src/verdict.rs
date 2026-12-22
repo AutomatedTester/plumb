@@ -29,6 +29,15 @@ impl Verdict {
         self.0.fetch_max(TOOL_ERROR, Ordering::SeqCst);
     }
 
+    /// Counts in how another part of the run went.
+    pub(crate) fn and(&self, other: RunOutcome) {
+        match other {
+            RunOutcome::Pass => {}
+            RunOutcome::Fail => self.fail(),
+            _ => self.tool_error(),
+        }
+    }
+
     /// Notes how a call went. A failed check fails the run; an error that
     /// is the tool's makes it a tool error, unless something already
     /// failed.

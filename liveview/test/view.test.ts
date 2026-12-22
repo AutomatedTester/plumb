@@ -233,7 +233,7 @@ test("a running run whose app has not opened does not yet say how it started", (
 test("a run that diverged from its baseline leads with the first difference", () => {
   const ax = view(open("checkout-fail"));
   const region = one(ax, { role: "region", name: "First divergence from checkout-pass" });
-  one(region, { role: "note", name: "event 12 (network): POST /api/pay answered 502; the baseline checkout-pass answered 200 at event 12" });
+  one(region, { role: "note", name: "event 12 (network): POST /api/pay: status is 502; the baseline checkout-pass had 200 at event 12" });
   one(region, { role: "note", name: "This run, event 12: POST /api/pay 502 (31 ms)" });
   one(region, { role: "note", name: "Baseline checkout-pass, event 12: POST /api/pay 200 (27 ms)" });
   one(region, { role: "note", name: "10 events matched before it." });

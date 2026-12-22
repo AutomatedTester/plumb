@@ -19,6 +19,7 @@
 
 mod browser;
 mod components;
+mod front;
 mod gaps;
 mod gate;
 mod git;
@@ -548,7 +549,7 @@ impl Engine for Wired {
         params: HttpSendParams,
     ) -> EngineResult<HttpSendResult> {
         if session.client == SessionClient::Browser {
-            return Err(ToolError::NotImplemented("http.send in a session with a browser").into());
+            return self.browsers.http_send(session, params).await;
         }
         self.slices.http_send(session, params).await
     }
