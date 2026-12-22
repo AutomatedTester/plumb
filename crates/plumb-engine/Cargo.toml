@@ -16,6 +16,7 @@ plumb-browser.workspace = true
 plumb-semantic.workspace = true
 plumb-act.workspace = true
 plumb-diverge.workspace = true
+plumb-gaps.workspace = true
 plumb-service.workspace = true
 plumb-world.workspace = true
 async-trait.workspace = true
