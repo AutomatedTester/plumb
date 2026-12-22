@@ -73,7 +73,8 @@ for (const [what, error] of [
       throw error;
     });
     assert.equal(todos.length, 1);
-    assert.match(todos[0] ?? "", new RegExp(error.message));
+    // The build driver knows by this that the test has yet to run.
+    assert.match(todos[0] ?? "", new RegExp(`^tool_error: .*${error.message}`));
     assert.equal(caller.calls.at(-1)?.method, "session.end");
   });
 }
