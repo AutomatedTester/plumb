@@ -564,7 +564,9 @@ mod tests {
     use crate::fake::{self, by_role_name, node, page, FakePage, FakeTimeline};
     use crate::ActConfig;
     use plumb_protocol::{
-        protocol::{ErrorKind, Intent, Locator, Method, Node, Outcome, ProbeMessage, TreeOp},
+        protocol::{
+            ErrorKind, Intent, Locator, LogLevel, Method, Node, Outcome, ProbeMessage, TreeOp,
+        },
         timeline::Stream,
     };
     use plumb_timeline::TimelineWriter;
@@ -1249,6 +1251,38 @@ mod tests {
             .unwrap();
         let streams: Vec<Stream> = t.events.lock().unwrap().iter().map(|e| e.stream).collect();
         assert_eq!(streams, [Stream::Action, Stream::Network, Stream::Tree]);
+    }
+
+    #[tokio::test]
+    async fn a_tap_waits_for_what_its_pointer_move_set_off_before_it_is_recorded() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        // The move starts a fetch that never ends.
+        p.state.lock().unwrap().stuck = Some(vec!["fetch GET /api/menu".into()]);
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert_eq!(kinds(&p), ["pointerMove"]);
+        assert!(t.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_taps_pointer_move_logs_is_recorded_under_the_tap() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.on_input(|s| {
+            s.messages.push_back(ProbeMessage::Log {
+                level: LogLevel::Info,
+                text: "menu opened".into(),
+            });
+        });
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        let events = t.events.lock().unwrap();
+        let log = events.iter().find(|e| e.stream == Stream::Log).unwrap();
+        assert_eq!(log.body["text"], "menu opened");
+        assert_eq!(log.cause.as_deref(), Some("0"));
     }
 
     #[tokio::test]
