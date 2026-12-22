@@ -539,6 +539,77 @@ impl Daemon {
         bound::sized(reply);
     }
 
+    /// A `timeline.diverge` reply within budget. The engine replaces large
+    /// bodies with blob references to fit the budget it is given; then
+    /// each frame gets its handle and the chain of causes is cut. As the
+    /// handles add bytes the engine did not count, a reply still over
+    /// budget asks the engine again for that much less.
+    async fn diverge_reply(&self, params: DivergeParams) -> EngineResult<Value> {
+        let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        let mut asked = budget;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let mut result = self
+                .engine
+                .diverge(&DivergeParams {
+                    max_bytes: Some(asked),
+                    ..params.clone()
+                })
+                .await?;
+            if let Some(first) = result.first.as_mut() {
+                let f = &mut first.frames;
+                for frame in [
+                    &mut f.before,
+                    &mut f.after,
+                    &mut f.baseline_before,
+                    &mut f.baseline_after,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let handle = Handle::Frame {
+                        run: frame.run.clone(),
+                        seq: frame.seq,
+                    };
+                    frame.handle = Some(handle.render());
+                }
+            }
+            let mut reply = to_value(result)?;
+            bound::sized(&mut reply);
+            if reply["bytes"].as_u64().unwrap_or(0) > budget {
+                let engines = serde_json::from_value(reply["handles"].take()).unwrap_or_default();
+                self.cut_lists(&mut reply, &["/first/causes"], engines, budget);
+            }
+            let n = reply["bytes"].as_u64().unwrap_or(0);
+            if n <= budget {
+                return Ok(reply);
+            }
+            let less = asked.saturating_sub(n - budget).max(1);
+            if attempts < 4 && less < asked {
+                asked = less;
+                continue;
+            }
+            // Cut as far as it goes, the reply is still n bytes: the call
+            // asked for less than any reply can be. Room for a stash handle
+            // a few digits longer than this one, as other cuts may come
+            // between the calls.
+            let mut retry = to_value(&params)?;
+            retry["max_bytes"] = Value::from(n + 8);
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "max_bytes {budget} is too small: the smallest timeline.diverge reply for this run is {n} bytes"
+                ),
+            )
+            .with_next(vec![NextCall {
+                method: Method::TimelineDiverge,
+                params: Some(retry),
+                why: Some("the same call with room for the smallest reply".into()),
+            }]));
+        }
+    }
+
     /// A reply whose lists are cut to fit `budget`.
     fn bounded(
         &self,
@@ -754,7 +825,8 @@ impl Daemon {
                 let blob = frame.body["blob"].as_str().ok_or_else(gone)?;
                 let media_type = frame.body["media_type"]
                     .as_str()
-                    .unwrap_or("application/octet-stream")
+                    // Every frame recorder writes PNG.
+                    .unwrap_or("image/png")
                     .to_string();
                 let bytes = self.engine.blob(blob).await.map_err(found)?;
                 stored_bytes(&params.handle, &bytes, media_type, budget)
@@ -1092,55 +1164,7 @@ impl Daemon {
             | Method::HttpSend
             | Method::ComponentMount => self.in_session(method, params).await,
             Method::TimelineQuery => self.timeline_query(decode(params)?).await,
-            Method::TimelineDiverge => {
-                let params: DivergeParams = decode(params)?;
-                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-                let mut result = self.engine.diverge(&params).await?;
-                if let Some(first) = result.first.as_mut() {
-                    let f = &mut first.frames;
-                    for frame in [
-                        &mut f.before,
-                        &mut f.after,
-                        &mut f.baseline_before,
-                        &mut f.baseline_after,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        let handle = Handle::Frame {
-                            run: frame.run.clone(),
-                            seq: frame.seq,
-                        };
-                        frame.handle = Some(handle.render());
-                    }
-                }
-                let mut reply = to_value(result)?;
-                bound::sized(&mut reply);
-                // The engine left large bodies as blob references; what is
-                // left to cut is the chain of causes, read back by handle.
-                if reply["bytes"].as_u64().unwrap_or(0) > budget {
-                    self.cut_lists(&mut reply, &["/first/causes"], Vec::new(), budget);
-                }
-                let n = reply["bytes"].as_u64().unwrap_or(0);
-                if n > budget {
-                    // Cut as far as it goes, the reply is still n bytes:
-                    // the call asked for less than any reply can be.
-                    let mut retry = to_value(&params)?;
-                    retry["max_bytes"] = Value::from(n);
-                    return Err(Error::new(
-                        ErrorKind::InvalidParams,
-                        format!(
-                            "max_bytes {budget} is too small: the smallest timeline.diverge reply for this run is {n} bytes"
-                        ),
-                    )
-                    .with_next(vec![NextCall {
-                        method: Method::TimelineDiverge,
-                        params: Some(retry),
-                        why: Some("the same call with room for the smallest reply".into()),
-                    }]));
-                }
-                Ok(reply)
-            }
+            Method::TimelineDiverge => self.diverge_reply(decode(params)?).await,
             Method::BuildRun => {
                 let params: plumb_protocol::protocol::BuildRunParams = decode(params)?;
                 let budget = params.max_bytes;

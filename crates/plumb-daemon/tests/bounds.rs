@@ -329,7 +329,19 @@ impl Engine for Big {
         let first = (self.many_causes || self.framed).then(|| Divergence {
             kind: DivergenceKind::Changed,
             line: "tree: the page says Declined where it said Paid".into(),
-            event: Some(event(1)),
+            // As the engine fits a reply: below 870 bytes, the event's
+            // body is a blob reference.
+            event: Some(if p.max_bytes.unwrap_or(u64::MAX) < 870 {
+                Event {
+                    body: json!({"blob": PNG_BLOB, "media_type": "application/json"}),
+                    ..event(1)
+                }
+            } else {
+                Event {
+                    body: json!({"text": "a body of about 300 bytes ".repeat(12)}),
+                    ..event(1)
+                }
+            }),
             counterpart: Some(event(1)),
             process: Some("browser".into()),
             causes: Some(
@@ -1117,4 +1129,28 @@ async fn a_divergence_s_frames_are_read_by_handle_as_images() {
     let fits = next["max_bytes"].as_u64().unwrap();
     let read = ok(rpc(&daemon, "handle.read", next).await);
     bounded("HandleReadResult", &read, fits);
+}
+
+#[tokio::test]
+async fn frame_handles_the_engine_did_not_count_still_fit_the_budget() {
+    let daemon = Daemon::new(Big {
+        framed: true,
+        ..Big::default()
+    });
+    let whole = ok(rpc(&daemon, "timeline.diverge", json!({"run": "r-1"})).await);
+    assert!(
+        whole["first"]["event"]["body"]["text"].is_string(),
+        "{whole}"
+    );
+    // The engine, asked for 880, would keep the body and miss by the
+    // frame's handle: the daemon asks it for less, and the body goes.
+    let r = ok(rpc(
+        &daemon,
+        "timeline.diverge",
+        json!({"run": "r-1", "max_bytes": 880}),
+    )
+    .await);
+    bounded("DivergeResult", &r, 880);
+    assert!(r["first"]["event"]["body"]["blob"].is_string(), "{r}");
+    assert!(r["first"]["frames"]["after"]["handle"].is_string(), "{r}");
 }

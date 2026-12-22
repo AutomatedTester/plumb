@@ -327,6 +327,10 @@ mod tests {
                 to: None,
                 streams: None,
             },
+            Handle::Frame {
+                run: "r-18f.p1-3".into(),
+                seq: 7,
+            },
             Handle::Stash {
                 daemon: "18fp1a".into(),
                 n: 3,
