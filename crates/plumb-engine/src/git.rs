@@ -155,7 +155,10 @@ pub(crate) fn changed_lines(
         return Ok(vec![(1, usize::MAX)]);
     }
     let args = [
+        // Not a pattern: a path can hold `[id]`.
+        "--literal-pathspecs",
         "diff",
+        "--text",
         "-U0",
         "--no-color",
         "--no-ext-diff",
@@ -167,20 +170,79 @@ pub(crate) fn changed_lines(
     ];
     let out = git(root, &args)?
         .ok_or_else(|| ToolError::Internal(format!("git diff {base} {path} failed")))?;
+    Ok(hunks(&String::from_utf8_lossy(&out)))
+}
+
+/// Where the lines a diff without context adds are, and where it takes some
+/// away and adds none.
+fn hunks(diff: &str) -> Vec<(usize, usize)> {
     // `@@ -12,3 +14,2 @@`: two lines from 14.
     let hunk = |line: &str| {
         let new = line.strip_prefix("@@ ")?.split(' ').nth(1)?;
         let new = new.strip_prefix('+')?;
         let (start, count) = new.split_once(',').unwrap_or((new, "1"));
-        let (start, count): (usize, usize) = (start.parse().ok()?, count.parse().ok()?);
-        Some(match count {
-            // Git gives the line before.
-            0 => (start + 1, start),
-            _ => (start, start + count - 1),
-        })
+        Some((start.parse::<usize>().ok()?, count.parse::<usize>().ok()?))
     };
-    Ok(String::from_utf8_lossy(&out)
-        .lines()
-        .filter_map(hunk)
-        .collect())
+    let is_code = |line: &str| {
+        let line = line.trim();
+        let comment = ["#", "//", "/*", "*", "<!--"];
+        !line.is_empty() && !comment.iter().any(|c| line.starts_with(c))
+    };
+    let mut out = Vec::new();
+    let mut lines = diff.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((start, count)) = hunk(line) else {
+            continue;
+        };
+        let (mut had, mut has, mut decorator) = (false, false, false);
+        while let Some(line) = lines.next_if(|l| hunk(l).is_none()) {
+            if let Some(old) = line.strip_prefix('-') {
+                had |= is_code(old);
+                decorator |= old.trim().starts_with('@');
+            } else if let Some(new) = line.strip_prefix('+') {
+                has |= is_code(new);
+            }
+        }
+        if count > 0 {
+            out.push((start, start + count - 1));
+        }
+        // Git gives the line before when none is left.
+        let (before, after) = match count {
+            0 => (start, start + 1),
+            _ => (start - 1, start + count),
+        };
+        // Code that became a comment went as well.
+        if count == 0 || had && !has {
+            out.push((after, before));
+        }
+        // What one was on comes next.
+        if decorator && !has {
+            out.push((after, after));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_made_a_comment_went() {
+        assert_eq!(
+            hunks("--- a\n+++ b\n@@ -3 +3,2 @@ f\n-a\n+b\n+c\n"),
+            [(3, 4)]
+        );
+        assert_eq!(hunks("@@ -3,2 +2,0 @@\n-a\n-b\n"), [(3, 2)]);
+        assert_eq!(
+            hunks("@@ -3 +3 @@\n-  a();\n+  // a();\n"),
+            [(3, 3), (4, 2)]
+        );
+        assert_eq!(hunks("@@ -3 +3 @@\n-# one\n+# two\n"), [(3, 3)]);
+        assert_eq!(hunks("@@ -3 +2,0 @@\n-@cached\n"), [(3, 2), (3, 3)]);
+        assert_eq!(
+            hunks("@@ -3 +3 @@\n-@cached\n+@kept\n@@ -9 +9 @@\n-a\n+b\n"),
+            [(3, 3), (9, 9)]
+        );
+    }
 }
