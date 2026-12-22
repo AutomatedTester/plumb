@@ -21,6 +21,8 @@ export interface Script {
   /** The test a session is started for when the finding names no session
    * call to start from. */
   test?: string;
+  /** Which tests test.run runs after promoting, as test.run takes it. */
+  filter?: string;
 }
 
 export interface Closed {
@@ -61,7 +63,7 @@ export async function closeFinding(caller: Caller, script: Script): Promise<Clos
   // The test is written: a failure to end the session does not undo it.
   await session.end().catch(() => {});
 
-  const run = await caller.call("test.run", { selection: "affected" });
+  const run = await caller.call("test.run", script.filter === undefined ? { selection: "affected" } : { selection: "affected", filter: script.filter });
   const items = [...run.items, ...(await readAll<RunResult["items"][number]>(caller, run.handles ?? []))];
   const test = items.find((item) => item.name === promoted.test);
   // The same base the first answer resolved to, so the two lists compare.
