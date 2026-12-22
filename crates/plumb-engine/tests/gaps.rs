@@ -842,7 +842,8 @@ async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
 }
 
 /// What a promoted test does: a session of its own on the daemon at
-/// `PLUMB_URL`, and a TODO if there is none. `$BODY` is what it does there.
+/// `PLUMB_URL`, and a TODO if there is none. `$CLIENT` is what drives its
+/// app and `$BODY` is what it does there.
 #[cfg(unix)]
 const PROMOTED: &str = r#"import { test } from "node:test";
 import assert from "node:assert";
@@ -860,11 +861,8 @@ test("promoted", async (t) => {
     };
     socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
   });
-  const { session, capabilities } = await call("session.new", { test: "shop::promoted" });
+  const { session, capabilities } = await call("session.new", { test: "shop::promoted", client: "$CLIENT" });
   try {
-    await call("app.open", { session, url: "http://shop.test/" });
-    const seen = JSON.stringify(await call("tree.get", { session }));
-    assert.match(seen, /Tax 1\b/);
     $BODY
   } finally {
     await call("session.end", { session });
@@ -923,10 +921,14 @@ response = { file = "shop/main.js", headers = { content-type = "text/javascript;
         "import { test } from \"node:test\";\nimport \"./main.js\";\ntest(\"loads\", () => {});\n",
     );
     let grants = d.join("target/grants");
-    let note = format!(
-        "(await import(\"node:fs\")).writeFileSync({grants:?}, JSON.stringify(capabilities));"
+    let body = format!(
+        r#"await call("app.open", {{ session, url: "http://shop.test/" }});
+    const seen = JSON.stringify(await call("tree.get", {{ session }}));
+    assert.match(seen, /Tax 1\b/);
+    (await import("node:fs")).writeFileSync({grants:?}, JSON.stringify(capabilities));"#
     );
-    write("shop/promoted.test.js", &PROMOTED.replace("$BODY", &note));
+    let test = PROMOTED.replace("$CLIENT", "browser");
+    write("shop/promoted.test.js", &test.replace("$BODY", &body));
     git(d, &["init", "-q", "-b", "trunk"]);
     git(d, &["add", "."]);
     git(d, &["commit", "-q", "-m", "base"]);
@@ -967,4 +969,96 @@ response = { file = "shop/main.js", headers = { content-type = "text/javascript;
     let again = engine.graph_gaps(params, &ceiling).await.unwrap();
     assert_eq!(lines(&again.unverified.unwrap()), lines(&found));
     assert_eq!(granted(), "[\"fork\"]");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn services_behind_a_promoted_test_run_in_the_copy_and_go_with_a_test_that_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node --test"}}"#,
+    );
+    write(".gitignore", "/target\n/calls\n");
+    let port = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    write(
+        "plumb.toml",
+        &format!(
+            r#"
+[services.shop]
+start = ["node", "serve.js"]
+dir = "shop"
+runtime = "other"
+port = {port}
+
+[slices.shop]
+services = ["shop"]
+
+[world]
+slice = "shop"
+network = "open"
+clock = {{ mode = "real" }}
+"#
+        ),
+    );
+    let app = "export function ready() {\n  return true;\n}\n\n\
+               export function tax(n) {\n  return n / 5;\n}\n\n\
+               export function log(n) {\n  return n;\n}\n";
+    write("shop/main.js", app);
+    // It finds its code and its data by variables that name the repository.
+    write(
+        "shop/serve.js",
+        "import { createServer } from \"node:http\";\n\
+         import { appendFileSync } from \"node:fs\";\n\
+         const { tax, log } = await import(process.env.PLUMBTEST_SHOP + \"/main.js\");\n\
+         createServer((request, response) => {\n\
+         \x20 appendFileSync(process.env.PLUMBTEST_CALLS, request.url + \"\\n\");\n\
+         \x20 log(5);\n\
+         \x20 response.end(`tax ${tax(5)}`);\n\
+         }).listen(process.env.PORT, \"127.0.0.1\");\n",
+    );
+    std::env::set_var("PLUMBTEST_SHOP", d.join("shop"));
+    std::env::set_var("PLUMBTEST_CALLS", d.join("calls"));
+    let body = r#"const { ready } = await import("./main.js");
+    if (ready() !== true) await new Promise(() => setInterval(() => {}, 1000));
+    const sent = await call("http.send", { session, service: "shop", method: "GET", path: "/tax" });
+    assert.match(JSON.stringify(sent), /tax 1\b/);"#;
+    let test = PROMOTED.replace("$CLIENT", "none");
+    write("shop/promoted.test.js", &test.replace("$BODY", body));
+    write(
+        "shop/plain.test.js",
+        "import { test } from \"node:test\";\nimport \"./main.js\";\ntest(\"loads\", () => {});\n",
+    );
+    git(d, &["init", "-q", "-b", "trunk"]);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "base"]);
+    let edited = app
+        .replace("return true;", "return !false;")
+        .replace("n / 5", "n * 0.2")
+        .replace("return n;", "return n + 0;");
+    write("shop/main.js", &edited);
+
+    let engine = Wired::for_repo(d).unwrap();
+    let all = TestRunParams {
+        selection: Selection::All,
+        filter: None,
+        max_bytes: None,
+    };
+    engine.test("t1", all).await.unwrap();
+    let params = against("trunk", &[GapList::Unverified]);
+    let found = engine.graph_gaps(params, &Capability::ALL).await.unwrap();
+    assert_eq!(
+        lines(&found.unverified.unwrap()),
+        ["when log (shop/main.js:9) does nothing, all 2 tests that run still pass"]
+    );
+    assert!(!d.join("calls").exists(), "written in the copy only");
 }

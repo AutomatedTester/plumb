@@ -513,6 +513,18 @@ fn a_test_that_can_no_longer_tell_is_not_one_that_passes() {
     let said = "with it wrong, app::shown could not tell (not_idle: the app is busy)";
     assert_eq!(why(&found[0].1), said);
 
+    // Another test of that name that never runs is not it.
+    let test_of_two = npm_test("import { tax } from \"./main.js\";", "tax();");
+    let project = app(NODE_TEST, TAX, &test_of_two);
+    let later =
+        "import { test } from \"node:test\";\ntest(\"works\", { skip: \"later\" }, () => {});\n";
+    fs::write(project.0.path().join("app/two.test.js"), later).unwrap();
+    let found = project.check("app/main.js");
+    assert!(
+        matches!(found[0].1, Verdict::Unnoticed { skipped: 1, .. }),
+        "{found:?}"
+    );
+
     // Plumb cannot do in a copy what it could in the original.
     let project = app(NODE_TEST, TAX, &test("!fs.existsSync(\"../target/here\")"));
     fs::create_dir_all(project.0.path().join("target")).unwrap();

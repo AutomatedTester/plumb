@@ -74,6 +74,8 @@ for (const [what, error] of [
     });
     assert.equal(todos.length, 1);
     assert.match(todos[0] ?? "", new RegExp(error.message));
+    // How graph.gaps knows that Plumb failed the test, not the app.
+    assert.match(todos[0] ?? "", /^(tool_error|not_implemented|not_idle|capability_denied): /);
     assert.equal(caller.calls.at(-1)?.method, "session.end");
   });
 }
