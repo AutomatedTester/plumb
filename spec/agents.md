@@ -171,10 +171,15 @@ existing test or tape. A promoted test runs on the daemon at
 `PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
 starts (replacing any it inherited), and opens its session with
 `dep_hash` set from `PLUMB_DEP_HASH`, so its run records the inputs it
-checked. A forked session's test starts
-from the snapshot it was forked from, named in the result's `snapshot`
-for the test's `[world]` override, and replays the parent's actions after
-it.
+checked. A forked session's test replays the parent's actions, then the
+fork's own. A session whose browser was restored from a snapshot, as it
+started, by its fork or by `snapshot.restore`, cannot be promoted: it fails
+with `invalid_params`. A snapshot is kept only on the machine that saved it
+and is built by a setup function of the project's own harness, so on any
+other machine the test would find none. The error's next call is
+`session.new`, to repeat the steps from an empty browser. A session that
+only builds its test's snapshot (`restored` is false) was restored from
+nothing, so it can be promoted.
 
 ## Gaps
 
@@ -192,8 +197,9 @@ leaves untested, against a base commit:
 The base is any revision (a full or short hash, a branch, a tag); the
 reply gives the commit it resolved to. Each `GapFinding` has an id that
 stays the same across runs for the same base and change, the graph node it is about, a one-line
-report and the next calls that act on it, such as `session.fork` from the
-nearest snapshot for an unexercised element.
+report and the next calls that act on it, such as `session.fork` of a
+run that has an unexercised element on screen, where that fork could be
+promoted.
 
 ## Teaching an agent
 
