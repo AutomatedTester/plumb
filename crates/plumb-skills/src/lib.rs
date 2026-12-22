@@ -134,7 +134,11 @@ impl Library {
         // Each skill's body for MCP, for the subagents that carry it.
         let mut bodies: Vec<(String, String)> = Vec::new();
 
+        // Git may have checked the sources out with CRLF.
+        let lf = |text: &str| text.replace("\r\n", "\n");
+
         for (path, text) in sources.skills {
+            let text = &lf(text);
             let mut page = Page::new(path, &mut problems, &mut library.commands);
             let Some((header, body, first)) = page.front_matter(text) else {
                 continue;
@@ -144,7 +148,8 @@ impl Library {
                 page.problem(1, format!("name is {:?}, not its folder's", header.name));
             }
             page.valid(1, "SkillHeader", &json!(header));
-            page.description(&context, &header.description);
+            let line = line_of(text, "description");
+            page.description(&context, line, &header.description);
             let cli = page.render(&context, body, first, Target::Cli).text;
             let mcp = page.render(&context, body, first, Target::Mcp).text;
             let file = mark::add(&format!(
@@ -165,6 +170,7 @@ impl Library {
         }
 
         for (path, text) in sources.subagents {
+            let text = &lf(text);
             let mut page = Page::new(path, &mut problems, &mut library.commands);
             let Some(source) = page.subagent(text) else {
                 continue;
@@ -173,13 +179,12 @@ impl Library {
             if file != format!("{}.toml", source.name) {
                 page.problem(1, format!("name is {:?}, not its file's", source.name));
             }
-            page.description(&context, &source.description);
+            let line = line_of(text, "description");
+            page.description(&context, line, &source.description);
             // Lines count from the prompt's first.
-            let first = 1 + text
-                .lines()
-                .position(|l| l.trim_start().starts_with("prompt"))
-                .unwrap_or(0);
-            let first = first + usize::from(text.contains("prompt = \"\"\"\n"));
+            let key = line_of(text, "prompt");
+            let opens = text.lines().nth(key - 1).unwrap_or_default().trim_end();
+            let first = key + usize::from(opens.ends_with("\"\"\"") || opens.ends_with("'''"));
             let prompt = page.render(&context, &source.prompt, first, Target::Mcp);
             for method in &prompt.tools {
                 if !source.methods.iter().any(|m| m.as_str() == method) {
@@ -204,6 +209,7 @@ impl Library {
         }
 
         let (path, text) = sources.block;
+        let text = &lf(text);
         let mut page = Page::new(path, &mut problems, &mut library.commands);
         let body = page.render(&context, text, 1, Target::Cli).text;
         if body.lines().any(|l| BLOCK_MARKERS.contains(&l)) {
@@ -219,6 +225,18 @@ impl Library {
             Err(problems.into_iter().collect())
         }
     }
+}
+
+/// The line, from 1, that `key` starts in front matter or TOML.
+fn line_of(text: &str, key: &str) -> usize {
+    1 + text
+        .lines()
+        .position(|line| {
+            line.trim_start()
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with([':', '=']))
+        })
+        .unwrap_or(0)
 }
 
 /// `text` as a YAML string: JSON's are.
@@ -263,6 +281,12 @@ fn claude(source: &Source, prompt: &str, skills: &[&(String, String)]) -> String
         json!(args),
         prompt.trim(),
     );
+    if !skills.is_empty() {
+        file.push_str(
+            "\nThese skills say how. A tool they name that you do not have is not yours to\nuse: say \
+             what you could not do.\n",
+        );
+    }
     for (name, body) in skills {
         file.push_str(&format!("\n<skill name=\"{name}\">\n\n{body}\n</skill>\n"));
     }
@@ -356,12 +380,12 @@ impl<'a> Page<'a> {
 
     /// A description is read before anything is written out for a target,
     /// so it takes no references.
-    fn description(&mut self, context: &Context, text: &str) {
+    fn description(&mut self, context: &Context, line: usize, text: &str) {
         if text.contains("{{") {
-            self.problem(1, "a description takes no references".into());
+            self.problem(line, "a description takes no references".into());
             return;
         }
-        self.render(context, text, 1, Target::Cli);
+        self.render(context, text, line, Target::Cli);
     }
 
     fn render(&mut self, context: &Context, text: &str, first: usize, target: Target) -> Rendered {
