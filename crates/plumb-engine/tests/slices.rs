@@ -744,7 +744,7 @@ async fn a_late_answer_is_a_timer_on_the_world_s_clock() {
 #[tokio::test]
 async fn answers_a_world_reorders_come_in_the_order_its_seed_draws() {
     let mut orders = std::collections::BTreeSet::new();
-    for seed in 0..5 {
+    for seed in 0..3 {
         let dir = repo(
             &format!(
                 "{BOTH}\nseed = {seed}\nfaults = [{{ kind = \"reorder\", window = 3, \

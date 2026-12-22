@@ -17,7 +17,7 @@ use plumb_protocol::{
     services::ServicesConfig,
     timeline::ClockMode,
     tool::{ToolError, ToolResult},
-    world::{NetworkMode, World, DEFAULT_CLOCK_START},
+    world::{Fault, NetworkMode, World, DEFAULT_CLOCK_START},
 };
 use plumb_world::gate::Mode;
 use serde::Deserialize;
@@ -198,6 +198,19 @@ pub(crate) struct Admitted {
     pub open: bool,
 }
 
+/// Whether a declared fault could meet a request the browser makes.
+fn faults_a_browser(world: &World) -> bool {
+    const BROWSER: &str = "browser";
+    world.faults.iter().flatten().any(|fault| match fault {
+        Fault::Latency { matches, .. }
+        | Fault::Drop { matches, .. }
+        | Fault::Reorder { matches, .. } => {
+            matches.from.as_deref().map_or(true, |from| from == BROWSER)
+        }
+        Fault::Partition { between } => between.iter().any(|side| side == BROWSER),
+    })
+}
+
 /// Checks what `session` was granted against `world`, before anything
 /// starts: a denial is the caller's to fix, not Plumb's failure.
 pub(crate) fn admit(
@@ -206,6 +219,11 @@ pub(crate) fn admit(
     tapes: Mode,
 ) -> EngineResult<Admitted> {
     let clock = clock(world.as_ref())?;
+    // Better no run than one that passes without the faults it names.
+    let browser = session.client == plumb_protocol::protocol::SessionClient::Browser;
+    if browser && world.as_ref().is_some_and(faults_a_browser) {
+        return Err(ToolError::NotImplemented("faults on the requests a browser makes").into());
+    }
     let granted = |c: Capability| session.capabilities.contains(&c);
     let denied = |needed, why: &str| Err(capability_denied(&[needed], &session.capabilities, why));
     if !matches!(clock, SessionClock::Virtual(_)) && !granted(Capability::RealClock) {

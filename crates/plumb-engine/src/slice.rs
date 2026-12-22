@@ -219,7 +219,7 @@ impl Scribe {
             duration_ms: None,
             answered_by: step.answered_by,
             periodic: step.periodic.then_some(true),
-            faults: None,
+            faults: (!step.faults.is_empty()).then_some(step.faults),
             request_body: request_body.map(|h| h.0),
             response_body: response_body.map(|h| h.0),
         };
@@ -489,11 +489,12 @@ impl Live {
                 .map(|c| format!("{} {} from {}", c.method, c.url, c.from));
             work.chain(open).collect()
         };
-        let due = self.hub.next_due(&self.session);
-        let later = match (&self.clock, due) {
+        let later = match (&self.clock, self.next_due()) {
             (Some(clock), Some(due)) => due > clock.now(),
             _ => false,
         };
+        // An answer a fault holds is Plumb's to release, now or later.
+        let held = calls.iter().any(|c| c.held.is_some());
         // Work that real time ends, not the clock: a query, a call that
         // left the gate's sight, or one to a service that has no probe or
         // has not yet said it received it.
@@ -508,19 +509,27 @@ impl Live {
             }
             WorkKind::Other => w.id == "first work report",
             WorkKind::Request | WorkKind::Job => false,
-        }) || calls.iter().any(|c| {
+        }) || calls.iter().filter(|c| c.held.is_none()).any(|c| {
             !busy
                 .iter()
                 .any(|(service, w)| *service == c.to && w.kind == WorkKind::Request)
         });
-        if later && !real {
+        if (later || held) && !real {
             Standing::Waiting
         } else {
             Standing::Busy(names())
         }
     }
 
+    /// When the next timer in a service, or answer a fault holds, is due.
+    fn next_due(&self) -> Option<f64> {
+        let timers = self.hub.next_due(&self.session).into_iter();
+        timers.chain(self.gate.next_due()).reduce(f64::min)
+    }
+
     /// Waits until the slice is idle, or waits for nothing but the clock.
+    /// Each answer a `reorder` holds goes out on the way, one at a time,
+    /// whenever the rest has settled.
     async fn settle(&self) -> EngineResult<()> {
         let deadline = tokio::time::Instant::now() + SETTLE_CEILING;
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
@@ -560,6 +569,9 @@ impl Live {
                 continue;
             }
             self.reports.drain();
+            if self.gate.release_reordered() {
+                continue;
+            }
             if standing == Standing::Idle {
                 let timers = states.into_iter().map(|(s, pid, c)| ((s, pid), c.pending));
                 *self.idle_timers.lock().expect("timers lock") = timers.collect();
@@ -571,8 +583,9 @@ impl Live {
     /// Reads the clock of every process, as one.
     fn combined(&self, states: &[(String, u64, ProbeClockState)]) -> (u64, u64, Option<f64>) {
         let fired = states.iter().map(|(_, _, s)| s.fired).sum();
-        let pending = states.iter().map(|(_, _, s)| s.pending).sum();
-        (fired, pending, self.hub.next_due(&self.session))
+        let pending: u64 = states.iter().map(|(_, _, s)| s.pending).sum();
+        // An answer a fault holds is a timer of the world's own.
+        (fired, pending + self.gate.held() as u64, self.next_due())
     }
 
     async fn clock_now(&self) -> EngineResult<ClockState> {
@@ -611,7 +624,7 @@ impl Live {
         // The next timer is the one that is next once the slice settled.
         self.settle().await?;
         let from_ms = clock.now();
-        let due = || self.hub.next_due(&self.session);
+        let due = || self.next_due();
         let (to_ms, reason) = match (params.ms, params.to) {
             (Some(ms), None) if ms.is_finite() && ms >= 0.0 => {
                 (from_ms + ms, AdvanceReason::Duration)
@@ -645,6 +658,7 @@ impl Live {
             }
             // Before the probes: what their timers do happens at `stop`.
             clock.set(stop);
+            self.gate.set_now(stop);
             match self.hub.advance(&self.session, stop).await {
                 Ok(states) => fired += self.combined(&states).0,
                 Err(e) => {
@@ -652,7 +666,16 @@ impl Live {
                     break;
                 }
             }
-            if let Err(e) = self.settle().await {
+            // Then each answer due by now, once what came before it settled.
+            let settled = async {
+                self.settle().await?;
+                while self.gate.release_due(stop) {
+                    fired += 1;
+                    self.settle().await?;
+                }
+                Ok(())
+            };
+            if let Err(e) = settled.await {
                 moved = Err(e);
                 break;
             }
@@ -1364,6 +1387,7 @@ async fn begin(
                 root: root.to_path_buf(),
                 services: services.collect(),
                 code: None,
+                now_ms: clock.as_ref().map(|c| c.now()),
             },
             Arc::new(steps),
         )
