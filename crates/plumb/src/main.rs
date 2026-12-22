@@ -417,7 +417,7 @@ async fn main() -> ExitCode {
                 });
                 // A signal is how a daemon is stopped: a clean stop, 0.
                 let code = tokio::select! {
-                    code = serve(listen, "plumb daemon", daemon.clone()) => code,
+                    code = serve(listen, DAEMON, daemon.clone()) => code,
                     _ = stopped() => 0,
                 };
                 daemon.shutdown().await;
@@ -558,6 +558,9 @@ async fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
+/// What `plumb up` calls itself when it says where it listens.
+const DAEMON: &str = "plumb daemon";
+
 async fn serve(listen: SocketAddr, what: &str, dispatch: Arc<dyn plumb_daemon::Dispatch>) -> u8 {
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(l) => l,
@@ -570,6 +573,12 @@ async fn serve(listen: SocketAddr, what: &str, dispatch: Arc<dyn plumb_daemon::D
         .local_addr()
         .expect("bound listener has an address");
     println!("{what} listening on ws://{addr}");
+    if what == DAEMON {
+        // The test scripts its test.run starts inherit this, so a promoted
+        // test in them opens its session on this daemon. Set before any
+        // call is served, so no command is being spawned meanwhile.
+        std::env::set_var("PLUMB_URL", format!("ws://{addr}"));
+    }
     match plumb_daemon::serve(listener, dispatch).await {
         Ok(()) => 0,
         Err(e) => {
