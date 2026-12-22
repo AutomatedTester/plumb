@@ -762,6 +762,10 @@ impl Engine for Wired {
 
     /// A session whose app reached a pass-through host cannot be promoted:
     /// its test would need the real network, which no tape replays.
+    fn starts_empty(&self, test: Option<&str>) -> bool {
+        world::for_session(self.world.as_ref(), test).map_or(true, |w| w.snapshot.is_none())
+    }
+
     async fn promote_to(
         &self,
         session: &Session,
