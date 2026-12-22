@@ -289,6 +289,28 @@ async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, E
         .expect("timed out")
 }
 
+#[tokio::test]
+async fn a_running_daemon_sees_a_changed_world() {
+    let dir = repo(BOTH, "");
+    let config = dir.path().join("plumb.toml");
+    let whole = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, whole.replace(BOTH, "")).unwrap();
+    let daemon = daemon(dir.path());
+    let params = json!({"test": "@acme/shop::orders", "client": "none"});
+    let started = || call(&daemon, Method::SessionNew, params.clone());
+    let error = started().await.unwrap_err();
+    assert!(error.message.contains("names none"), "{}", error.message);
+    // Saved half way.
+    std::fs::write(&config, format!("{whole}\n[world")).unwrap();
+    let error = started().await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("plumb.toml"), "{}", error.message);
+    std::fs::write(&config, &whole).unwrap();
+    let new = started().await.unwrap();
+    let params = json!({"session": new["session"]});
+    call(&daemon, Method::SessionEnd, params).await.unwrap();
+}
+
 async fn start(dir: &Path) -> Result<Api, Error> {
     start_on(daemon(dir), dir).await
 }
