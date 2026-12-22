@@ -3,13 +3,17 @@
 //!
 //! A command in a group of its own is in the background of the terminal
 //! Plumb runs in: it cannot ask anything there, and Ctrl-C reaches only
-//! Plumb.
+//! Plumb. A caller can limit how long they may take.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     io::{self, Read, Write},
-    process::{Child, Command, Output, Stdio},
-    sync::{mpsc, Arc, Mutex, MutexGuard},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::{Duration, Instant},
 };
 
@@ -21,9 +25,19 @@ const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How often to look whether something has ended.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
+/// How long after a command with a limit ends what it wrote is waited for.
+const DRAIN: Duration = Duration::from_secs(2);
+/// How often to look for what a command with a limit has started.
+const LOOK_FOR_STARTED: Duration = Duration::from_millis(100);
+
 /// The commands running now. Clones are handles to the same ones.
 #[derive(Debug, Clone, Default)]
-pub struct Commands(Arc<Mutex<Running>>);
+pub struct Commands {
+    running: Arc<Mutex<Running>>,
+    limit: Arc<Mutex<Option<Limit>>>,
+    /// Variables each one gets, over those it was given.
+    env: Arc<Vec<(OsString, OsString)>>,
+}
 
 #[derive(Debug, Default)]
 struct Running {
@@ -33,16 +47,76 @@ struct Running {
     stopped: bool,
 }
 
+/// When commands have to be done.
+#[derive(Debug, Clone)]
+struct Limit {
+    until: Instant,
+    /// Whether a command was stopped for it.
+    stopped: Arc<AtomicBool>,
+}
+
+/// The commands have a limit for as long as this is kept.
+pub(crate) struct Limited {
+    commands: Commands,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Limited {
+    /// Whether a command was stopped because the limit was up.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Limited {
+    fn drop(&mut self) {
+        *self.commands.limited() = None;
+    }
+}
+
 impl Commands {
     fn lock(&self) -> MutexGuard<'_, Running> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn limited(&self) -> MutexGuard<'_, Option<Limit>> {
+        self.limit.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The same commands to stop, with a limit of their own and these
+    /// variables.
+    pub(crate) fn apart(&self, env: Vec<(OsString, OsString)>) -> Commands {
+        Commands {
+            running: self.running.clone(),
+            limit: Arc::default(),
+            env: Arc::new(env),
+        }
+    }
+
+    /// Commands started from now on are stopped once `limit` is up, for as
+    /// long as the result is kept; there is one limit at a time. What one
+    /// of them started does not outlive it either: a server a test leaves
+    /// running would answer the next one. Only what leaves both its group
+    /// and its parent within [`LOOK_FOR_STARTED`] gets away.
+    pub(crate) fn limit(&self, limit: Duration) -> Limited {
+        let stopped = Arc::<AtomicBool>::default();
+        *self.limited() = Some(Limit {
+            until: Instant::now() + limit,
+            stopped: stopped.clone(),
+        });
+        Limited {
+            commands: self.clone(),
+            stopped,
+        }
     }
 
     /// Runs `cmd` like [`Command::output`], with `input` on its stdin. An
     /// error once [`Commands::stop`] was called, however far it got: what a
-    /// command that was cut off says is no result.
+    /// command that was cut off says is no result. The same once the limit
+    /// is up.
     pub(crate) fn output(&self, cmd: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
         cmd.stdin(match input {
             Some(_) => Stdio::piped(),
             None => Stdio::null(),
@@ -61,7 +135,8 @@ impl Commands {
             child
         };
         let group = child.id();
-        let out = self.finish(&mut child, input);
+        let limit = self.limited().clone();
+        let out = self.finish(&mut child, input, limit.as_ref());
         let mut running = self.lock();
         running.groups.remove(&group);
         if running.stopped {
@@ -73,23 +148,40 @@ impl Commands {
     /// Reads all `child` says until it has ended and nothing else can write
     /// there. After a stop its end is enough: something it started that got
     /// away may hold its output open for ever.
-    fn finish(&self, child: &mut Child, input: Option<&[u8]>) -> io::Result<Output> {
+    fn finish(
+        &self,
+        child: &mut Child,
+        input: Option<&[u8]>,
+        limit: Option<&Limit>,
+    ) -> io::Result<Output> {
         let stdout = read(child.stdout.take());
         let stderr = read(child.stderr.take());
-        let written = match (input, child.stdin.take()) {
-            (Some(input), Some(mut stdin)) => stdin.write_all(input),
-            _ => Ok(()),
+        // On a thread of its own, as one that never reads would hold it up.
+        let written = child.stdin.take().zip(input).map(|(mut stdin, input)| {
+            let input = input.to_vec();
+            std::thread::spawn(move || stdin.write_all(&input))
+        });
+        let status = match limit {
+            Some(limit) => wait_until(child, limit)?,
+            None => child.wait()?,
         };
-        let status = child.wait()?;
-        let all = |said: mpsc::Receiver<io::Result<Vec<u8>>>| loop {
-            match said.recv_timeout(LOOK_EVERY) {
-                Ok(said) => return said,
-                Err(mpsc::RecvTimeoutError::Timeout) if !self.lock().stopped => {}
+        let ended = Instant::now();
+        let all = |said: Said| loop {
+            match said.done.recv_timeout(LOOK_EVERY) {
+                Ok(done) => return done.map(|()| said.so_far()),
+                Err(mpsc::RecvTimeoutError::Timeout) if !self.lock().stopped => {
+                    // What left the group can still hold the pipes open.
+                    if limit.is_some() && ended.elapsed() >= DRAIN {
+                        return Ok(said.so_far());
+                    }
+                }
                 Err(_) => return Err(stopped()),
             }
         };
         let (stdout, stderr) = (all(stdout)?, all(stderr)?);
-        written?;
+        if let Some(written) = written {
+            written.join().unwrap_or(Ok(()))?;
+        }
         Ok(Output {
             status,
             stdout,
@@ -146,19 +238,79 @@ impl Commands {
     }
 }
 
+/// Waits for `child` to end, and kills it when `limit` is up, which is an
+/// error. Either way what it started is killed too.
+fn wait_until(child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
+    let mut groups = BTreeSet::from([child.id()]);
+    let mut looked = Instant::now();
+    loop {
+        if looked.elapsed() >= LOOK_FOR_STARTED {
+            // While each still has its parent. Those that have gone are
+            // forgotten: another process can get their number.
+            groups = find_started(&mut groups);
+            groups.insert(child.id());
+            looked = Instant::now();
+        }
+        if let Some(status) = child.try_wait()? {
+            signal(&groups, "KILL");
+            return Ok(status);
+        }
+        if Instant::now() >= limit.until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    limit.stopped.store(true, Ordering::SeqCst);
+    find_started(&mut groups);
+    signal(&groups, "KILL");
+    let _ = child.kill();
+    child.wait()?;
+    let why = "it took longer than it was given";
+    Err(io::Error::new(io::ErrorKind::TimedOut, why))
+}
+
 fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Plumb is shutting down")
 }
 
+/// What a command says on one of its outputs.
+struct Said {
+    text: Arc<Mutex<Vec<u8>>>,
+    /// Told once nothing can write there any more.
+    done: mpsc::Receiver<io::Result<()>>,
+}
+
+impl Said {
+    fn so_far(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.text.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 /// Reads `from` to its end on a thread of its own.
-fn read(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    let (tell, said) = mpsc::channel();
+fn read(from: Option<impl Read + Send + 'static>) -> Said {
+    let (tell, done) = mpsc::channel();
+    let text = Arc::<Mutex<Vec<u8>>>::default();
+    let to = text.clone();
     std::thread::spawn(move || {
-        let mut all = Vec::new();
-        let done = from.map_or(Ok(0), |mut from| from.read_to_end(&mut all));
-        let _ = tell.send(done.map(|_| all));
+        let mut part = [0; 8192];
+        let mut from = from;
+        let read = loop {
+            let Some(from) = from.as_mut() else {
+                break Ok(());
+            };
+            match from.read(&mut part) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+                    to.extend_from_slice(&part[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tell.send(read);
     });
-    said
+    Said { text, done }
 }
 
 /// Adds to `groups` those of every process that one in them started.
@@ -249,6 +401,78 @@ mod tests {
         assert!(commands.output(&mut sh("true"), None).is_err());
         // A second stop has nothing to wait for.
         commands.stop();
+    }
+
+    #[test]
+    fn a_command_past_its_limit_is_killed_with_all_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let run = |script: &str| commands.output(sh(script).current_dir(dir.path()), None);
+        let start = Instant::now();
+        let limited = commands.limit(Duration::from_millis(300));
+        // Those it started would write the files well after the limit; the
+        // second has a group of its own.
+        let err = run(&format!(
+            "(sleep 2; touch late) & {} & wait",
+            alone("sleep 2; touch later")
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(2200));
+        assert!(!dir.path().join("late").exists());
+        assert!(!dir.path().join("later").exists());
+        assert!(limited.stopped());
+        drop(limited);
+        assert_eq!(run("printf ok").unwrap().stdout, b"ok");
+        let limited = commands.limit(Duration::from_secs(60));
+        // What it leaves running is stopped too, and is not waited for.
+        let start = Instant::now();
+        let out = run("(sleep 2; touch left) & printf ok").unwrap();
+        assert_eq!(out.stdout, b"ok");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(2200));
+        assert!(!dir.path().join("left").exists());
+        assert!(!limited.stopped());
+    }
+
+    /// A command that runs `script` in a group of its own.
+    fn alone(script: &str) -> String {
+        let python = "import os, sys; os.setpgid(0, 0); os.execvp('sh', ['sh', '-c', sys.argv[1]])";
+        format!("python3 -c \"{python}\" '{script}'")
+    }
+
+    #[test]
+    fn what_left_the_group_of_a_command_with_a_limit_is_killed_as_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let _limited = commands.limit(Duration::from_secs(60));
+        let script = format!("{} & sleep 1; printf ok", alone("sleep 3; touch left"));
+        let out = commands.output(sh(&script).current_dir(dir.path()), None);
+        assert_eq!(out.unwrap().stdout, b"ok");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!dir.path().join("left").exists());
+    }
+
+    #[test]
+    fn what_a_command_with_a_limit_said_is_kept_though_something_holds_its_output() {
+        let commands = Commands::default();
+        let _limited = commands.limit(Duration::from_secs(60));
+        // Gone from its group and its parent at once, so nothing finds it.
+        let script = format!("({} &); echo said; sleep 0.05; exit 3", alone("sleep 4"));
+        let out = commands.output(&mut sh(&script), None).unwrap();
+        assert_eq!((&*out.stdout, out.status.code()), (&b"said\n"[..], Some(3)));
+    }
+
+    #[test]
+    fn a_limit_holds_for_a_command_that_never_reads_its_input() {
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_millis(300));
+        let start = Instant::now();
+        let input = vec![b'x'; 1 << 20];
+        let err = commands.output(&mut sh("sleep 4"), Some(&input));
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(limited.stopped() && start.elapsed() < Duration::from_secs(3));
     }
 
     /// Whether the process a script named in the file `at` still runs.
