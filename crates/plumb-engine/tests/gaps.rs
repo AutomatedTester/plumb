@@ -174,9 +174,13 @@ impl Repo {
     /// Keeps what forking run `id` takes, as the daemon does once its
     /// session, granted `capabilities`, ends.
     async fn keep(&self, id: &str, capabilities: &[Capability]) {
+        self.keep_from(id, capabilities, None).await;
+    }
+    /// The same of a session that started from the snapshot `start`.
+    async fn keep_from(&self, id: &str, capabilities: &[Capability], start: Option<&str>) {
         let kept = KeptRun {
             test: None,
-            start: None,
+            start: start.map(str::to_owned),
             capabilities: capabilities.to_vec(),
             steps: vec![],
             browserless: false,
@@ -292,9 +296,12 @@ async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
     let start = (Method::SessionNew, json!({"test": "shop::pays"}));
     let started = std::slice::from_ref(&start);
     assert_eq!(calls(&found[1]), started);
-    // Its session could not fork, so nothing can fork its run.
-    r.keep("r2", &[Capability::Promote]).await;
-    assert_eq!(calls(&r.unexercised().await[1]), started);
+    // Its session could not fork, so nothing can fork its run; or what a
+    // fork does there could not be made a test.
+    for alone in [Capability::Promote, Capability::Fork] {
+        r.keep("r2", &[alone]).await;
+        assert_eq!(calls(&r.unexercised().await[1]), started);
+    }
     // Another test's can, where that one shows the element.
     r.keep("r3", &Capability::ALL).await;
     let from = |run: &str, seq: u64| (Method::SessionFork, json!({"run": run, "seq": seq}));
@@ -349,6 +356,27 @@ snapshot = "full"
     let (test, why) = next(r.unexercised().await);
     assert_eq!(test, "shop::waits");
     assert!(!why.contains("snapshot"), "{why}");
+}
+
+#[tokio::test]
+async fn a_run_from_a_snapshot_not_saved_here_is_not_one_to_fork() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let (old, new) = ([button(1, "Pay", press)], [button(2, "Coupon", press)]);
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::pays", At::Now, &[&new], &[]);
+    let snapshot = format!("sha256:{}", "a".repeat(64));
+    r.keep_from("r2", &Capability::ALL, Some(&snapshot)).await;
+    let first = |found: Vec<GapFinding>| found[0].next[0].method;
+    assert_eq!(first(r.unexercised().await), Method::SessionNew);
+
+    let blob = r.store.blobs().put(b"{}").unwrap();
+    let info = json!({"id": snapshot, "name": "full", "blob": blob.0, "bytes": 2});
+    let saved = format!("target/timelines/snapshots/{}.json", "a".repeat(64));
+    std::fs::create_dir_all(r.dir.path().join("target/timelines/snapshots")).unwrap();
+    r.write(&saved, &info.to_string());
+    assert_eq!(first(r.unexercised().await), Method::SessionFork);
 }
 
 #[tokio::test]
