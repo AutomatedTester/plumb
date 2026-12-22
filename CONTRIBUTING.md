@@ -141,6 +141,10 @@ the daemon `--daemon` names (without it, one it starts for itself), which
 checks params and capabilities and cuts replies to `max_bytes`; an error
 comes back whole as a tool error, with its next calls. What a reply cut is
 the resource `plumb://handle/<handle>`, read through `handle.read`.
+For the daemon it starts itself, `--capabilities` caps what any session may
+be granted and `--record-tapes` records tapes, as for `plumb up`; the daemons
+that daemon's test scripts start inherit both (spec/agents.md,
+"Capabilities").
 
 ### Browser tests
 
