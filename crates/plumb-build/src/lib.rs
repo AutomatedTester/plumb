@@ -87,7 +87,7 @@ pub trait BuildAdapter: Send + Sync {
         self.test_nodes(nodes)
     }
     /// Hands the adapter the commands to run its own among, so that
-    /// [`Commands::stop`] stops them. By default they are not stopped.
+    /// [`Driver::stop`](driver::Driver::stop) stops them. By default they are not stopped.
     fn run_among(&mut self, commands: Commands) {
         let _ = commands;
     }

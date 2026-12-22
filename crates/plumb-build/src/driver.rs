@@ -115,7 +115,8 @@ impl Driver {
 
     /// Stops the commands its adapters run, with all they started, and runs
     /// no more. A build or test they were part of ends as a tool error.
-    /// Returns once they have gone, up to ten seconds later.
+    /// Returns once they have gone, or have been killed: after six seconds
+    /// or so at most.
     pub fn stop(&self) {
         self.commands.stop();
     }

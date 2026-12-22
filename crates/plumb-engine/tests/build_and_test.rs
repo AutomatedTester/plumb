@@ -338,13 +338,13 @@ async fn a_shutdown_stops_the_tests_it_interrupts_and_all_they_started() {
         "app/package.json",
         r#"{"name": "app", "version": "1.0.0", "scripts": {"test": "node hang.js"}}"#,
     );
-    // The child it starts does not stop when it is asked to.
+    // The child it starts is in a group of its own.
     write(
         "app/hang.js",
         r#"const { spawn } = require("node:child_process");
 const { writeFileSync } = require("node:fs");
-const child = "process.on('SIGTERM', () => {}); console.log('up'); setInterval(() => {}, 1000)";
-const started = spawn(process.execPath, ["-e", child], { stdio: ["ignore", "pipe", "inherit"] });
+const child = "console.log('up'); setInterval(() => {}, 1000)";
+const started = spawn(process.execPath, ["-e", child], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
 started.stdout.once("data", () => writeFileSync("pids", `${process.pid} ${started.pid} .`));
 "#,
     );

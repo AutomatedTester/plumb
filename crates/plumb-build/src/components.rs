@@ -475,10 +475,11 @@ impl BuildAdapter for Components {
         }
         let root = normalize(&self.root);
         let npm = Npm::new(&self.root);
-        let node = Command::new("node")
-            .arg("--version")
-            .current_dir(&self.root)
-            .output()
+        let mut node = Command::new("node");
+        node.arg("--version").current_dir(&self.root);
+        let node = self
+            .commands
+            .output(&mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let bundler = bundler(&root);

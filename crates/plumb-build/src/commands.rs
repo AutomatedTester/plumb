@@ -1,17 +1,25 @@
 //! The commands a driver's adapters run: each in a process group of its
 //! own, so that stopping the driver stops everything they started too.
+//!
+//! A command in a group of its own is in the background of the terminal
+//! Plumb runs in: it cannot ask anything there, and Ctrl-C reaches only
+//! Plumb.
 
 use std::{
-    collections::BTreeSet,
-    io::{self, Write},
-    process::{Command, Output, Stdio},
-    sync::{Arc, Mutex, MutexGuard},
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
+    process::{Child, Command, Output, Stdio},
+    sync::{mpsc, Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 /// How long a stopped command has to end by itself: it may be a Plumb with
 /// services and browsers of its own to stop.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait for what was killed to be gone.
+const KILL_GRACE: Duration = Duration::from_secs(1);
+/// How often to look whether something has ended.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// The commands running now. Clones are handles to the same ones.
 #[derive(Debug, Clone, Default)]
@@ -53,41 +61,87 @@ impl Commands {
             child
         };
         let group = child.id();
-        let written = match (input, child.stdin.take()) {
-            (Some(input), Some(mut stdin)) => stdin.write_all(input),
-            _ => Ok(()),
-        };
-        let out = child.wait_with_output();
+        let out = self.finish(&mut child, input);
         let mut running = self.lock();
         running.groups.remove(&group);
         if running.stopped {
             return Err(stopped());
         }
-        drop(running);
-        written?;
         out
     }
 
+    /// Reads all `child` says until it has ended and nothing else can write
+    /// there. After a stop its end is enough: something it started that got
+    /// away may hold its output open for ever.
+    fn finish(&self, child: &mut Child, input: Option<&[u8]>) -> io::Result<Output> {
+        let stdout = read(child.stdout.take());
+        let stderr = read(child.stderr.take());
+        let written = match (input, child.stdin.take()) {
+            (Some(input), Some(mut stdin)) => stdin.write_all(input),
+            _ => Ok(()),
+        };
+        let status = child.wait()?;
+        let all = |said: mpsc::Receiver<io::Result<Vec<u8>>>| loop {
+            match said.recv_timeout(LOOK_EVERY) {
+                Ok(said) => return said,
+                Err(mpsc::RecvTimeoutError::Timeout) if !self.lock().stopped => {}
+                Err(_) => return Err(stopped()),
+            }
+        };
+        let (stdout, stderr) = (all(stdout)?, all(stderr)?);
+        written?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
     /// Stops the commands that run, with all they started, and lets no more
-    /// start. Returns once they have gone.
+    /// start. Returns once they have gone, or have been killed. On Windows
+    /// it only lets no more start.
     pub fn stop(&self) {
-        let groups = {
+        self.stop_within(STOP_GRACE);
+    }
+
+    fn stop_within(&self, grace: Duration) {
+        let asked = {
             let mut running = self.lock();
             running.stopped = true;
             running.groups.clone()
         };
-        let signal_all = |name: &str| {
-            let reached = groups.iter().filter(|group| signal(**group, name));
-            reached.count() > 0
-        };
-        for (name, grace) in [("TERM", STOP_GRACE), ("KILL", STOP_GRACE)] {
-            if !signal_all(name) {
+        if cfg!(not(unix)) || asked.is_empty() {
+            return;
+        }
+        // What they started may be in groups of its own, and may outlive
+        // whatever would have stopped it: a test runner, or a Plumb. Look
+        // before asking, while each process still has its parent.
+        let mut groups = asked.clone();
+        find_started(&mut groups);
+        signal(&asked, "TERM");
+        // One stopped at the terminal has to go on to hear it.
+        signal(&asked, "CONT");
+        let deadline = Instant::now() + grace;
+        let mut told = asked.clone();
+        loop {
+            let left = find_started(&mut groups);
+            if left.is_empty() {
                 return;
             }
-            let deadline = Instant::now() + grace;
-            while signal_all("0") && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
+            if told.is_disjoint(&left) {
+                // Whoever would have stopped these has gone.
+                signal(&left, "TERM");
+                told.extend(left);
             }
+            if Instant::now() >= deadline {
+                signal(&groups, "KILL");
+                let deadline = Instant::now() + KILL_GRACE;
+                while !find_started(&mut groups).is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(LOOK_EVERY);
+                }
+                return;
+            }
+            std::thread::sleep(LOOK_EVERY);
         }
     }
 }
@@ -96,18 +150,69 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Plumb is shutting down")
 }
 
-/// Sends a signal to a process group, on Unix, with the system's `kill`
-/// (the workspace allows no `unsafe`). `0` sends none and only asks whether
-/// the group has a process left. Whether it reached one.
-fn signal(group: u32, name: &str) -> bool {
-    cfg!(unix)
-        && Command::new("kill")
-            .args([&format!("-{name}"), "--", &format!("-{group}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+/// Reads `from` to its end on a thread of its own.
+fn read(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (tell, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let done = from.map_or(Ok(0), |mut from| from.read_to_end(&mut all));
+        let _ = tell.send(done.map(|_| all));
+    });
+    said
+}
+
+/// Adds to `groups` those of every process that one in them started.
+/// Gives those of them in which a process still runs; one that ended and
+/// that its parent has not asked after does not.
+fn find_started(groups: &mut BTreeSet<u32>) -> BTreeSet<u32> {
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
+        .stdin(Stdio::null())
+        .output();
+    let Some(ps) = ps.ok().filter(|ps| ps.status.success()) else {
+        // Some containers have no `ps`.
+        let reached = |g: &&u32| signal(&BTreeSet::from([**g]), "0");
+        return groups.iter().filter(reached).copied().collect();
+    };
+    let mut running = Vec::new();
+    for line in String::from_utf8_lossy(&ps.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let mut number = || fields.next()?.parse::<u32>().ok();
+        let (Some(pid), Some(parent), Some(group)) = (number(), number(), number()) else {
+            continue;
+        };
+        if !fields.next().is_some_and(|stat| stat.starts_with('Z')) {
+            running.push((pid, parent, group));
+        }
+    }
+    let group_of: BTreeMap<u32, u32> = running.iter().map(|(pid, _, g)| (*pid, *g)).collect();
+    loop {
+        let before = groups.len();
+        for (_, parent, group) in &running {
+            if group_of.get(parent).is_some_and(|g| groups.contains(g)) {
+                groups.insert(*group);
+            }
+        }
+        if groups.len() == before {
+            break;
+        }
+    }
+    let left = running.iter().map(|(_, _, group)| *group);
+    left.filter(|group| groups.contains(group)).collect()
+}
+
+/// Sends a signal to process groups with the shell's `kill` (the workspace
+/// allows no `unsafe`, and some containers have no other `kill`). `0` sends
+/// none and only asks. Whether it reached every one of them.
+fn signal(groups: &BTreeSet<u32>, name: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", r#"kill -s "$0" -- "$@""#, name])
+        .args(groups.iter().map(|group| format!("-{group}")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(all(test, unix))]
@@ -144,5 +249,38 @@ mod tests {
         assert!(commands.output(&mut sh("true"), None).is_err());
         // A second stop has nothing to wait for.
         commands.stop();
+    }
+
+    /// Whether the process a script named in the file `at` still runs.
+    fn runs(at: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(at).unwrap();
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    #[test]
+    fn a_stop_reaches_what_a_command_started_in_another_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("pid");
+        let commands = Commands::default();
+        let running = commands.clone();
+        // Under `set -m` a background job has a group of its own. This one
+        // ignores being asked, and holds the output open.
+        let script = format!(
+            "set -m; sh -c 'trap \"\" TERM; echo $$ > {0}.new; mv {0}.new {0}; while :; do sleep 1; done' & wait",
+            at.display()
+        );
+        let run = std::thread::spawn(move || running.output(&mut sh(&script), None));
+        while !at.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(runs(&at));
+        commands.stop_within(Duration::from_millis(200));
+        assert!(!runs(&at));
+        assert!(run.join().unwrap().is_err());
     }
 }

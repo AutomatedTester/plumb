@@ -56,10 +56,11 @@ impl BuildAdapter for Npm {
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
         let packages = self.packages()?;
-        let node = Command::new("node")
-            .arg("--version")
-            .current_dir(&self.root)
-            .output()
+        let mut node = Command::new("node");
+        node.arg("--version").current_dir(&self.root);
+        let node = self
+            .commands
+            .output(&mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
