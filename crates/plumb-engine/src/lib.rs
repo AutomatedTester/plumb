@@ -687,6 +687,25 @@ impl Engine for Wired {
             .await
     }
 
+    async fn blob(&self, hash: &str) -> EngineResult<Vec<u8>> {
+        let none = Error::new(ErrorKind::NotFound, format!("no stored bytes {hash:?}"));
+        let hash = plumb_timeline::Hash(hash.to_owned());
+        if hash.hex().is_err() {
+            return Err(none);
+        }
+        let blobs = self.store.blobs().clone();
+        tokio::task::spawn_blocking(move || {
+            if !blobs.contains(&hash)? {
+                return Err(none);
+            }
+            Ok(blobs.get(&hash)?)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ToolError::Internal(format!("reading stored bytes panicked: {e}")).into())
+        })
+    }
+
     async fn events(&self, params: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
         if self.store.run_info(&params.run).is_err() {
             return Err(
