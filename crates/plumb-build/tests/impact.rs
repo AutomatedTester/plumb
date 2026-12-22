@@ -289,11 +289,16 @@ runtime = "python"
 dir = "search"
 start = ["python", "search.py"]
 port = 4002
+[services.mail]
+runtime = "python"
+dir = "search"
+start = ["python", "mail.py"]
+port = 4003
 [databases.pricing]
 engine = "postgres"
 migrations = "db"
 [slices.checkout]
-services = ["pricing"]
+services = ["pricing", "mail"]
 [slices.wide]
 services = ["pricing", "search"]
 "#;
@@ -323,39 +328,50 @@ services = ["pricing", "search"]
         ["plumb.toml [databases.pricing]"]
     );
     assert_eq!(
-        changes(
-            "services = [\"pricing\"]",
-            "services = [\"pricing\", \"search\"]"
-        ),
+        changes("[\"pricing\", \"mail\"]", "[\"pricing\"]"),
         ["plumb.toml [slices.checkout]"]
     );
     // One that no test's slice runs, and what changes no answer.
     let none: [&str; 0] = [];
+    assert_eq!(
+        changes("[\"pricing\", \"mail\"]", "[\"mail\", \"pricing\"]"),
+        none
+    );
     assert_eq!(changes("search.py", "find.py"), none);
     assert_eq!(changes("port = 4001", "port = 4003"), none);
 }
 
 #[test]
-fn a_removed_lockfile_at_the_root_counts_against_the_services_it_pinned() {
+fn a_file_removed_at_the_root_counts_against_the_services_it_was_part_of() {
     let repo = Repo::new();
     repo.write("cart/main.js", "");
-    repo.write(
-        "plumb.toml",
-        r#"
+    let with = |dir: &str| {
+        let text = format!(
+            r#"
 [build.targets."x:app"]
 world = true
 [world]
 slice = "checkout"
 [services.cart]
 runtime = "node"
-dir = "cart"
+dir = "{dir}"
 start = ["node", "main.js"]
 port = 4001
 [slices.checkout]
 services = ["cart"]
-"#,
-    );
-    let driver = repo.driver(&[("app", &[]), ("other", &[])]);
-    let found = driver.reached(&edited(&["package-lock.json"])).unwrap();
-    assert_eq!(ids(&found), ["x:app"]);
+"#
+        );
+        repo.write("plumb.toml", &text);
+        let driver = repo.driver(&[("app", &[]), ("other", &[])]);
+        move |file: &str| {
+            let found = driver.reached(&edited(&[file])).unwrap();
+            ids(&found).join(" ")
+        }
+    };
+    let removed = with("cart");
+    assert_eq!(removed("package-lock.json"), "x:app");
+    assert_eq!(removed("package.json"), "x:app");
+    assert_eq!(removed("server.js"), "", "its code is elsewhere");
+    repo.write("main.js", "");
+    assert_eq!(with(".")("server.js"), "x:app");
 }
