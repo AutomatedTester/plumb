@@ -52,6 +52,12 @@ export async function closeFinding(caller: Caller, script: Script): Promise<Clos
           "so its test could not be written: grant promote to the session that recorded the run",
       );
     }
+    if (session.snapshot?.restored) {
+      throw new PlumbToolError(
+        `the session for ${finding.id} was restored from snapshot ${session.snapshot.name}, which only this machine has, ` +
+          "so its test could not be written: start it for a test whose world names no snapshot",
+      );
+    }
     await script.exercise(session, finding);
     promoted = await session.promote(script.name(finding), { path: script.path });
   } catch (error) {
