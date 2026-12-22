@@ -604,13 +604,19 @@ impl Browsers {
         tape: Option<&str>,
     ) -> EngineResult<()> {
         let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        // A fork only replays its test's tape: it never writes it.
+        let tapes = if session.fork.is_some() {
+            plumb_world::gate::Mode::Replay
+        } else {
+            self.tapes
+        };
         let Admitted {
             world,
             clock: session_clock,
             closed,
             recording,
             open,
-        } = world::admit(session, world, self.tapes)?;
+        } = world::admit(session, world, tapes)?;
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
                 "no browser: set PLUMB_CHROMEDRIVER to a chromedriver matching your Chrome \
@@ -723,7 +729,7 @@ impl Browsers {
                         world,
                         &self.root,
                         tape,
-                        self.tapes,
+                        tapes,
                         &started_at,
                         services,
                     )

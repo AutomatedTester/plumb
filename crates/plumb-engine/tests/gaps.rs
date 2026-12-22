@@ -1,0 +1,582 @@
+//! `graph.gaps` through the wired engine: what a change to a real git
+//! repository reaches, and which new elements its tests' recorded screens
+//! show that none of them acts on.
+
+use std::{path::Path, process::Command};
+
+use plumb_build::{driver::Driver, files, BuildAdapter, Target, TargetKind};
+use plumb_daemon::engine::Engine;
+use plumb_engine::Wired;
+use plumb_protocol::{
+    protocol::{
+        ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, ItemOutcome, Method,
+        RunItem, Selection, TestRunParams,
+    },
+    timeline::{RunOutcome, Stream},
+    tool::ToolResult,
+};
+use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
+use serde_json::{json, Value};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// `npm:lib` over `lib/`, `npm:shop` over `shop/`, which depends on it,
+/// and `npm:tool` over `tool/`, on its own.
+struct Fake(std::path::PathBuf);
+
+impl BuildAdapter for Fake {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn targets(&self) -> ToolResult<Vec<Target>> {
+        [("lib", vec![]), ("shop", vec!["npm:lib"]), ("tool", vec![])]
+            .into_iter()
+            .map(|(name, deps)| {
+                Ok(Target {
+                    id: format!("npm:{name}"),
+                    kind: TargetKind::Library,
+                    inputs: files::walk(&self.0.join(name), &[])?,
+                    deps: deps.into_iter().map(str::to_string).collect(),
+                    stamps: vec![],
+                })
+            })
+            .collect()
+    }
+    fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+        Ok(vec![])
+    }
+    /// One test each, which fails while the target's file says `broken`.
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        Ok(targets
+            .iter()
+            .map(|t| {
+                let name = t.trim_start_matches("npm:");
+                let main = std::fs::read_to_string(self.0.join(name).join("main.ts")).unwrap();
+                RunItem {
+                    name: format!("{name}::pays"),
+                    outcome: match main.as_str() {
+                        "broken" => ItemOutcome::Fail,
+                        _ => ItemOutcome::Pass,
+                    },
+                    reason: None,
+                }
+            })
+            .collect())
+    }
+}
+
+/// A repository of one commit, and the engine for it.
+struct Repo {
+    dir: tempfile::TempDir,
+    base: String,
+    engine: Wired,
+    store: Store,
+}
+
+impl Repo {
+    fn new() -> Repo {
+        Repo::with_config("")
+    }
+
+    /// One whose `plumb.toml` is `config`.
+    fn with_config(config: &str) -> Repo {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "trunk"]);
+        for name in ["lib", "shop", "tool"] {
+            std::fs::create_dir(d.join(name)).unwrap();
+            std::fs::write(d.join(name).join("main.ts"), name).unwrap();
+        }
+        std::fs::write(d.join("plumb.toml"), config).unwrap();
+        std::fs::write(d.join(".gitignore"), "/target\n").unwrap();
+        git(d, &["add", "."]);
+        git(d, &["commit", "-q", "-m", "base"]);
+        let base = git(d, &["rev-parse", "HEAD"]);
+        let timelines = d.join("target/timelines");
+        let driver = Driver::new(d).with_adapter(Fake(d.to_path_buf()));
+        let engine = Wired::new(driver, &timelines).unwrap();
+        let store = Store::open(&timelines).unwrap();
+        Repo {
+            dir,
+            base,
+            engine,
+            store,
+        }
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        std::fs::write(self.dir.path().join(path), text).unwrap();
+    }
+
+    /// `node`'s hash in the working tree.
+    fn hash(&self, node: &str) -> Hash {
+        let d = self.dir.path();
+        let driver = Driver::new(d).with_adapter(Fake(d.to_path_buf()));
+        Hash(driver.graph().unwrap().node(node).unwrap().hash.clone())
+    }
+
+    /// Records a passing run of `test`: what was on screen after opening
+    /// the app and after each action, with the name of the button pressed
+    /// between them.
+    fn record(&self, id: &str, test: &str, at: At, screens: &[&[Value]], pressed: &[&str]) {
+        let (commit, dep_hash) = match at {
+            At::Base => (Some(self.base.clone()), None),
+            At::Now => (None, Some(self.hash("npm:shop"))),
+            At::Stale => (None, Some(Hash(format!("sha256:{}", "0".repeat(64))))),
+        };
+        let w = self
+            .store
+            .create_run(
+                id,
+                RunOptions {
+                    started_at: "2026-12-20T10:00:00Z".into(),
+                    test: Some(test.into()),
+                    commit,
+                    dep_hash,
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+        for (i, screen) in screens.iter().enumerate() {
+            if i > 0 {
+                let act = json!({"intent": "tap", "role": "button", "name": pressed[i - 1]});
+                w.append(Stream::Action, None, act).unwrap();
+            }
+            let root = json!({
+                "id": "n0", "role": "document", "name": "Shop", "states": [], "actions": [],
+                "bounds": bounds(), "children": [{
+                    "id": "n1", "role": "region", "name": "Payment", "states": [], "actions": [],
+                    "bounds": bounds(), "children": screen,
+                }],
+            });
+            let tree = json!({"root": root, "version": i + 1});
+            w.append(Stream::Tree, None, tree).unwrap();
+        }
+        w.finish(RunOutcome::Pass).unwrap();
+    }
+
+    async fn gaps(&self, params: GraphGapsParams) -> GraphGapsResult {
+        self.engine.graph_gaps(params).await.unwrap()
+    }
+
+    async fn unexercised(&self) -> Vec<GapFinding> {
+        let params = against(&self.base, &[GapList::Unexercised]);
+        self.gaps(params).await.unexercised.unwrap()
+    }
+}
+
+/// Which code a run is of.
+#[derive(Clone, Copy)]
+enum At {
+    /// The base commit's.
+    Base,
+    /// The working tree's.
+    Now,
+    /// An earlier edit's.
+    Stale,
+}
+
+fn bounds() -> Value {
+    json!({"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0})
+}
+
+fn button(id: u32, name: &str, actions: &[&str]) -> Value {
+    json!({"id": format!("b{id}"), "role": "button", "name": name, "states": [],
+        "actions": actions, "bounds": bounds(), "children": []})
+}
+
+fn against(base: &str, lists: &[GapList]) -> GraphGapsParams {
+    GraphGapsParams {
+        base: Some(base.into()),
+        lists: (!lists.is_empty()).then(|| lists.to_vec()),
+        max_bytes: None,
+    }
+}
+
+fn lines(found: &[GapFinding]) -> Vec<&str> {
+    found.iter().map(|f| f.line.as_str()).collect()
+}
+
+#[tokio::test]
+async fn the_run_list_is_what_the_working_tree_s_changes_reach() {
+    let r = Repo::new();
+    let none = r.gaps(against("trunk", &[])).await;
+    assert_eq!(none.base, r.base, "a branch resolves to its commit");
+    assert_eq!(none.run.as_deref(), Some(&[][..]));
+    assert_eq!(none.unexercised.as_deref(), Some(&[][..]));
+    assert_eq!(none.blocked.as_deref(), Some(&[][..]));
+    assert!(none.unverified.is_none(), "left out, not claimed empty");
+
+    // One edit, one new file nobody has added to git.
+    r.write("lib/main.ts", "edited");
+    r.write("lib/new.ts", "new");
+    let found = r.gaps(against(&r.base[..10], &[GapList::Run])).await;
+    assert!(found.unexercised.is_none() && found.blocked.is_none());
+    let run = found.run.unwrap();
+    assert_eq!(
+        lines(&run),
+        [
+            "npm:lib: not run here yet, so its tests are not known; lib/main.ts and 1 more changed",
+            "npm:shop: not run here yet, so its tests are not known; lib/main.ts and 1 more changed",
+        ]
+    );
+    let next = &run[1].next[0];
+    assert_eq!(next.method, Method::TestRun);
+    assert_eq!(
+        next.params,
+        Some(json!({"selection": "affected", "filter": "npm:shop"}))
+    );
+}
+
+#[tokio::test]
+async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
+    let r = Repo::new();
+    let (pay, press) = ("Pay", &["press"][..]);
+    let old = [button(1, pay, press), button(2, "Help", press)];
+    r.record("r1", "shop::pays", At::Base, &[&old, &old], &[pay]);
+    r.write("shop/main.ts", "edited");
+
+    // Coupon is there from the start; Print once the test has paid.
+    let opened = [
+        button(1, pay, press),
+        button(2, "Help", press),
+        button(3, "Coupon", press),
+    ];
+    let paid = [button(3, "Coupon", press), button(4, "Print", press)];
+    r.record("r2", "shop::pays", At::Now, &[&opened, &paid], &[pay]);
+    r.record("r0", "shop::waits", At::Base, &[&old], &[]);
+    r.record("r3", "shop::waits", At::Now, &[&opened], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        [
+            "the new button \"Coupon\" in region \"Payment\" is on screen in 2 tests and no test acts on it",
+            "the new button \"Print\" in region \"Payment\" is on screen in 1 test and no test acts on it",
+        ],
+        "Help was there before the change, though nothing presses it"
+    );
+    assert_eq!(found[0].target, "button \"Coupon\"");
+    assert_eq!(
+        found[0].tests.as_deref().unwrap(),
+        ["shop::pays", "shop::waits"]
+    );
+    // Before the first action, and at the end of the run.
+    let fork = |f: &GapFinding| (f.next[1].method, f.next[1].params.clone().unwrap());
+    let from = |seq: u64| (Method::SessionFork, json!({"run": "r2", "seq": seq}));
+    assert_eq!(fork(&found[0]), from(0));
+    assert_eq!(fork(&found[1]), from(2));
+    assert_eq!(found[1].next[0].method, Method::SessionNew);
+    assert_eq!(found[1].next[0].params, Some(json!({"test": "shop::pays"})));
+
+    // A test that presses Coupon closes its finding; the other keeps its id.
+    r.record("r4", "shop::uses", At::Now, &[&opened, &paid], &["Coupon"]);
+    let after = r.unexercised().await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, found[1].id);
+}
+
+#[tokio::test]
+async fn the_session_suggested_is_the_one_likeliest_to_show_the_element() {
+    let r = Repo::with_config(
+        r#"
+[world.snapshots.full]
+setup = "shop/main.ts"
+[[world.overrides]]
+tests = "shop::a*"
+snapshot = "full"
+"#,
+    );
+    let press = &["press"][..];
+    let (old, new) = ([button(1, "Pay", press)], [button(2, "Coupon", press)]);
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    let next = |found: Vec<GapFinding>| {
+        let call = found[0].next[0].clone();
+        assert_eq!(call.method, Method::SessionNew);
+        let test = call.params.unwrap()["test"].as_str().unwrap().to_owned();
+        (test, call.why.unwrap())
+    };
+
+    // After an action, then from a snapshot, then as the app opens.
+    r.record("r2", "shop::pays", At::Now, &[&old, &new], &["Pay"]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::pays");
+    assert!(why.contains("after 1 action"), "{why}");
+    r.record("r3", "shop::adds", At::Now, &[&new], &[]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::adds");
+    assert!(why.contains("snapshot full"), "{why}");
+    r.record("r4", "shop::waits", At::Now, &[&new], &[]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::waits");
+    assert!(!why.contains("snapshot"), "{why}");
+}
+
+#[tokio::test]
+async fn an_element_that_starts_taking_an_action_is_new_too() {
+    let r = Repo::new();
+    let old = [button(1, "Save", &[])];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record(
+        "r2",
+        "shop::pays",
+        At::Now,
+        &[&[button(1, "Save", &["press"])]],
+        &[],
+    );
+    assert_eq!(
+        lines(&r.unexercised().await),
+        ["the button \"Save\" in region \"Payment\", which now takes press, is on screen in 1 test and no test acts on it"]
+    );
+}
+
+#[tokio::test]
+async fn what_cannot_be_told_is_said_rather_than_left_out() {
+    let r = Repo::new();
+    let old = [button(1, "Pay", &["press"])];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    // Runs of other code say nothing about this one.
+    r.record("r2", "shop::pays", At::Stale, &[&old], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        ["npm:shop: its tests have not run on this code, so whether its screens show anything new is not known yet"]
+    );
+    assert_eq!(found[0].next[0].method, Method::TestRun);
+
+    let r = Repo::new();
+    r.write("shop/main.ts", "edited");
+    r.record("r1", "shop::pays", At::Now, &[&old], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        [format!(
+            "npm:shop: its screens have no passing run recorded at {} or an ancestor, so what is new on them cannot be told",
+            &r.base[..12]
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_test_yet_to_run_on_this_code_may_act_on_the_element() {
+    let r = Repo::new();
+    let old = [button(1, "Pay", &["press"])];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.record("r2", "shop::waits", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    let new = [button(2, "Coupon", &["press"])];
+    r.record("r3", "shop::waits", At::Now, &[&new], &[]);
+    assert_eq!(
+        lines(&r.unexercised().await),
+        ["the new button \"Coupon\" in region \"Payment\" is on screen in 1 test and no test acts on it so far; shop::pays has not passed on this code"]
+    );
+}
+
+#[tokio::test]
+async fn a_screen_only_a_new_test_opens_may_not_be_new() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let old = [button(1, "Pay", press)];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::pays", At::Now, &[&old], &[]);
+    r.record(
+        "r3",
+        "shop::settings",
+        At::Now,
+        &[&[button(2, "Theme", press)]],
+        &[],
+    );
+    assert_eq!(
+        lines(&r.unexercised().await),
+        [format!(
+            "the button \"Theme\" in region \"Payment\", new or on a screen no test opened at {}, is on screen in 1 test and no test acts on it",
+            &r.base[..12]
+        )]
+    );
+
+    // Against a later base, the baseline is still the older commit's.
+    git(r.dir.path(), &["commit", "-qam", "edit"]);
+    r.write("shop/main.ts", "edited again");
+    r.record(
+        "r4",
+        "shop::pays",
+        At::Now,
+        &[&[button(3, "Gift", press)]],
+        &[],
+    );
+    let found = r.gaps(against("HEAD", &[GapList::Unexercised])).await;
+    let line = &found.unexercised.unwrap()[0].line;
+    let since = format!("\"Payment\", new since {}, is on", &r.base[..12]);
+    assert!(line.contains(&since), "{line}");
+}
+
+#[tokio::test]
+async fn tests_that_ran_and_recorded_no_screens_say_so_only_if_they_used_to() {
+    let r = Repo::new();
+    r.write("shop/main.ts", "edited");
+    // Never recorded and never run here: it might have screens.
+    assert_eq!(r.unexercised().await.len(), 1);
+    let run = |filter: &str| TestRunParams {
+        selection: Selection::Affected,
+        filter: Some(filter.into()),
+        max_bytes: None,
+    };
+    r.engine.test("t1", run("npm:shop")).await.unwrap();
+    assert_eq!(lines(&r.unexercised().await), [""; 0], "it has none");
+    // A test the code no longer has once drove the app: nothing to say.
+    r.record("r1", "shop::renamed", At::Base, &[&[]], &[]);
+    assert_eq!(lines(&r.unexercised().await), [""; 0]);
+    // Its screens still count as what was there before.
+    let pay = [button(1, "Pay", &["press"])];
+    r.record("r5", "shop::renamed", At::Base, &[&pay], &[]);
+    r.record("r6", "shop::pays", At::Now, &[&pay], &[]);
+    assert_eq!(lines(&r.unexercised().await), [""; 0]);
+    let gone = r.dir.path().join("target/timelines/runs/r6");
+    std::fs::remove_dir_all(gone).unwrap();
+    // One it still has did too, and this time recorded nothing.
+    r.record("r2", "shop::pays", At::Base, &[&[]], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        ["npm:shop: its tests ran on this code but recorded no screens, as they have before, so what is new on them is not known"]
+    );
+    let next = found[0].next[0].params.clone();
+    assert_eq!(
+        next,
+        Some(json!({"selection": "all", "filter": "npm:shop"}))
+    );
+}
+
+#[tokio::test]
+async fn the_nearest_baseline_is_found_across_a_merge() {
+    // base - a - merge(b) - edit; b branches from base.
+    let r = Repo::new();
+    let d = r.dir.path();
+    let commit = |name: &str| {
+        git(d, &["commit", "-q", "--allow-empty", "-m", name]);
+        git(d, &["rev-parse", "HEAD"])
+    };
+    git(d, &["checkout", "-q", "-b", "side"]);
+    let side = commit("b");
+    git(d, &["checkout", "-q", "trunk"]);
+    let main = commit("a");
+    let last = commit("a2");
+    git(d, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    let count = |c: &&String| {
+        let n = git(d, &["rev-list", "--count", &format!("{c}..HEAD")]);
+        n.parse::<u64>().unwrap()
+    };
+    let all = [&r.base, &side, &main, &last];
+    for (n, at) in all.into_iter().enumerate() {
+        let options = RunOptions {
+            started_at: "2026-12-20T10:00:00Z".into(),
+            test: Some("shop::pays".into()),
+            commit: Some(at.clone()),
+            ..RunOptions::default()
+        };
+        let w = r.store.create_run(&format!("r{n}"), options).unwrap();
+        w.finish(RunOutcome::Pass).unwrap();
+        let nearest = all[..=n].iter().copied().min_by_key(count).unwrap();
+        let found = r.gaps(GraphGapsParams::default()).await;
+        assert_eq!(&found.base, nearest, "after {} runs", n + 1);
+    }
+}
+
+#[tokio::test]
+async fn one_failure_is_one_blocked_finding_however_many_tests_it_kept() {
+    let r = Repo::new();
+    let affected = || TestRunParams {
+        selection: Selection::Affected,
+        filter: None,
+        max_bytes: None,
+    };
+    let world = ["shop", "tool"]
+        .map(|n| format!("[build.targets.\"npm:{n}\"]\nworld = true\ndeps = [\"npm:lib\"]\n"));
+    r.write("plumb.toml", &world.concat());
+    r.engine.test("t1", affected()).await.unwrap();
+    r.write("lib/main.ts", "broken");
+    r.engine.test("t2", affected()).await.unwrap();
+    let found = r
+        .gaps(against("trunk", &[GapList::Run, GapList::Blocked]))
+        .await;
+    let run = lines(found.run.as_deref().unwrap());
+    let kept = |line: &&&str| line.ends_with("not run, as npm:lib failed");
+    assert_eq!(run.iter().filter(kept).count(), 2, "{run:?}");
+    // Run alone, they would run over the failure.
+    for finding in &found.run.as_deref().unwrap()[1..] {
+        assert_eq!(
+            finding.next[0].params,
+            Some(json!({"selection": "affected"}))
+        );
+    }
+    let blocked = found.blocked.unwrap();
+    assert_eq!(
+        lines(&blocked),
+        ["lib::pays failed, so not run: 1 test of npm:shop, 1 test of npm:tool"]
+    );
+    assert_eq!(blocked[0].target, "npm:lib");
+    assert_eq!(
+        blocked[0].tests.as_deref().unwrap(),
+        ["shop::pays", "tool::pays"]
+    );
+
+    r.write("lib/main.ts", "fixed");
+    r.engine.test("t3", affected()).await.unwrap();
+    let found = r.gaps(against("trunk", &[GapList::Blocked])).await;
+    assert_eq!(found.blocked.as_deref(), Some(&[][..]));
+}
+
+#[tokio::test]
+async fn without_a_base_it_is_the_nearest_commit_a_test_passed_at() {
+    let r = Repo::new();
+    let err = r
+        .engine
+        .graph_gaps(GraphGapsParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound);
+    assert_eq!(err.data.next[0].method, Method::GraphGaps);
+
+    r.record("r1", "shop::pays", At::Base, &[&[]], &[]);
+    r.write("shop/main.ts", "edited");
+    git(r.dir.path(), &["commit", "-qam", "edit"]);
+    let found = r.gaps(GraphGapsParams::default()).await;
+    assert_eq!(found.base, r.base);
+    assert_eq!(found.run.unwrap().len(), 1, "a committed change counts");
+}
+
+#[tokio::test]
+async fn a_base_that_names_nothing_lists_the_ones_that_would() {
+    let r = Repo::new();
+    for name in ["trnk", "--output=x", "^trunk"] {
+        let err = r.engine.graph_gaps(against(name, &[])).await.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotFound, "{name}");
+        assert_eq!(err.data.choices.unwrap()[0].value, "trunk");
+    }
+}
+
+#[tokio::test]
+async fn the_unverified_list_asked_for_by_name_is_not_implemented() {
+    let r = Repo::new();
+    let err = r
+        .engine
+        .graph_gaps(against("trunk", &[GapList::Unverified]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotImplemented);
+}
