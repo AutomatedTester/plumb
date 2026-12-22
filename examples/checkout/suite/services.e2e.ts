@@ -119,8 +119,9 @@ tapelessTest("API: with pricing's probe switched off, its own OpenTelemetry span
   assert.equal(paid.status, 201);
   await session.history.once({ ...receipt, phase: "finished" });
 
-  // A span leaves pricing after the answer it describes. The order is asked
-  // for once the receipt is sent, so the payment's have long arrived.
+  // pricing exports its spans in the background, and with no probe Plumb
+  // cannot wait for that. Reading after the receipt and one more request
+  // gives the payment's spans time to come; nothing makes them.
   assert.equal((await ask(session, "GET", `/api/orders/${paid.body.order.number}`)).status, 200);
 
   const { events } = await session.timeline();
@@ -145,7 +146,7 @@ tapelessTest("API: with pricing's probe switched off, its own OpenTelemetry span
   // And the query for the prices is under each quote.
   const queries = spans.filter((e) => {
     const { attributes } = e.body as { attributes?: Record<string, unknown> };
-    return /FROM products/.test(String(attributes?.["db.statement"]));
+    return /FROM products/.test(String(attributes?.["db.query.text"] ?? attributes?.["db.statement"]));
   });
   assert.deepEqual(queries.map((e) => place(e)), quotes.map((e) => place(e, e.origin!.span_id)));
 
