@@ -44,13 +44,12 @@ use plumb_protocol::{
     world::World,
 };
 use plumb_timeline::{Hash, Query, Store};
-use plumb_world::gate::Mode;
 use serde_json::{json, Value};
 
 use crate::{
     components::closest,
     git::{self, History},
-    kept, snapshots, world,
+    kept, world,
 };
 
 /// How long the unverified list may take before the functions left are only
@@ -61,32 +60,23 @@ const BUDGET: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy)]
 pub(crate) struct Recorded<'a> {
     pub store: &'a Store,
-    /// Which of its snapshots this engine restores.
-    pub tapes: Mode,
 }
 
 impl Recorded<'_> {
-    /// Whether a fork of the run from there works: what it takes was kept,
-    /// the session that made the run could fork and promote, which no fork
-    /// can unless it could, and the snapshot it starts from is saved. The
-    /// daemon may still grant less.
+    /// Whether a fork of the run from there could be made a test: what a
+    /// fork takes was kept, the session that made the run could fork and
+    /// promote, which no fork can unless it could, and it would start from
+    /// no snapshot, as a test cannot. The daemon may still grant less.
     fn can_fork(&self, shown: &Shown) -> bool {
         let Some(kept) = kept::kept(self.store, &shown.run.id).ok().flatten() else {
             return false;
         };
         let granted = |c: Capability| kept.capabilities.contains(&c);
-        let restored = kept.steps.iter().rfind(|s| {
-            s.method == Method::SnapshotRestore && s.end.is_some_and(|end| end <= shown.seq)
-        });
-        let snapshot = match restored {
-            Some(step) => step.params.get("id").and_then(Value::as_str),
-            None => kept.start.as_deref(),
-        };
-        granted(Capability::Fork)
-            && granted(Capability::Promote)
-            && snapshot.map_or(true, |id| {
-                snapshots::get(self.store, self.tapes, id).is_ok()
-            })
+        let restored = kept.start.is_some()
+            || kept.steps.iter().any(|s| {
+                s.method == Method::SnapshotRestore && s.end.is_some_and(|end| end <= shown.seq)
+            });
+        granted(Capability::Fork) && granted(Capability::Promote) && !restored
     }
 }
 
@@ -703,8 +693,8 @@ fn fork(shown: &Shown) -> NextCall {
 }
 
 /// `session.new` in the world of the test of `shows` that best brings the
-/// element back: one that has it on screen as the app opens, and does not
-/// start from a snapshot, which this daemon may not have saved.
+/// element back: one that does not start from a snapshot, as such a session
+/// cannot be promoted, and shows it after the fewest actions.
 fn start(world: Option<&World>, shows: &[Shown]) -> Option<NextCall> {
     let starts = shows.iter().filter_map(|s| {
         let test = s.run.test.as_deref()?;
@@ -713,7 +703,7 @@ fn start(world: Option<&World>, shows: &[Shown]) -> Option<NextCall> {
     });
     // The first of equals, as `shows` has them.
     let (test, steps, snapshot) =
-        starts.min_by_key(|(_, steps, snapshot)| (*steps, snapshot.is_some()))?;
+        starts.min_by_key(|(_, steps, snapshot)| (snapshot.is_some(), *steps))?;
     let mut why = match steps {
         0 => "start in the world of a test that shows it as the app opens".to_owned(),
         n => format!(
@@ -723,8 +713,8 @@ fn start(world: Option<&World>, shows: &[Shown]) -> Option<NextCall> {
     };
     if let Some(name) = snapshot {
         why += &format!(
-            "; that test starts from snapshot {name}, so when the reply says it was not \
-             restored, set the app up first"
+            "; that test starts from snapshot {name}: a session restored from it cannot be \
+             promoted, so write its test by hand, and one that was not has to be set up first"
         );
     }
     Some(NextCall {

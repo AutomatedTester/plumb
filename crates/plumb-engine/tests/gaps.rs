@@ -5,7 +5,10 @@
 use std::{path::Path, process::Command};
 
 use plumb_build::{driver::Driver, files, BuildAdapter, Target, TargetKind};
-use plumb_daemon::engine::{Engine, KeptRun};
+use plumb_daemon::{
+    engine::{Engine, KeptRun},
+    promote::Step,
+};
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
@@ -174,15 +177,22 @@ impl Repo {
     /// Keeps what forking run `id` takes, as the daemon does once its
     /// session, granted `capabilities`, ends.
     async fn keep(&self, id: &str, capabilities: &[Capability]) {
-        self.keep_from(id, capabilities, None).await;
+        self.keep_from(id, capabilities, None, vec![]).await;
     }
-    /// The same of a session that started from the snapshot `start`.
-    async fn keep_from(&self, id: &str, capabilities: &[Capability], start: Option<&str>) {
+    /// The same of a session that started from the snapshot `start` and
+    /// took `steps`.
+    async fn keep_from(
+        &self,
+        id: &str,
+        capabilities: &[Capability],
+        start: Option<&str>,
+        steps: Vec<Step>,
+    ) {
         let kept = KeptRun {
             test: None,
             start: start.map(str::to_owned),
             capabilities: capabilities.to_vec(),
-            steps: vec![],
+            steps,
             browserless: false,
         };
         self.engine.keep_run(id, &kept).await.unwrap();
@@ -343,15 +353,17 @@ snapshot = "full"
         (test, call.why.unwrap())
     };
 
-    // After an action, then from a snapshot, then as the app opens.
-    r.record("r2", "shop::pays", At::Now, &[&old, &new], &["Pay"]);
-    let (test, why) = next(r.unexercised().await);
-    assert_eq!(test, "shop::pays");
-    assert!(why.contains("after 1 action"), "{why}");
-    r.record("r3", "shop::adds", At::Now, &[&new], &[]);
+    // From a snapshot, which no test can be made from, then after an
+    // action, then as the app opens.
+    r.record("r2", "shop::adds", At::Now, &[&new], &[]);
     let (test, why) = next(r.unexercised().await);
     assert_eq!(test, "shop::adds");
     assert!(why.contains("snapshot full"), "{why}");
+    assert!(why.contains("cannot be promoted"), "{why}");
+    r.record("r3", "shop::pays", At::Now, &[&old, &new], &["Pay"]);
+    let (test, why) = next(r.unexercised().await);
+    assert_eq!(test, "shop::pays");
+    assert!(why.contains("after 1 action"), "{why}");
     r.record("r4", "shop::waits", At::Now, &[&new], &[]);
     let (test, why) = next(r.unexercised().await);
     assert_eq!(test, "shop::waits");
@@ -359,7 +371,7 @@ snapshot = "full"
 }
 
 #[tokio::test]
-async fn a_run_from_a_snapshot_not_saved_here_is_not_one_to_fork() {
+async fn a_run_from_a_snapshot_is_not_one_to_fork() {
     let r = Repo::new();
     let press = &["press"][..];
     let (old, new) = ([button(1, "Pay", press)], [button(2, "Coupon", press)]);
@@ -367,15 +379,32 @@ async fn a_run_from_a_snapshot_not_saved_here_is_not_one_to_fork() {
     r.write("shop/main.ts", "edited");
     r.record("r2", "shop::pays", At::Now, &[&new], &[]);
     let snapshot = format!("sha256:{}", "a".repeat(64));
-    r.keep_from("r2", &Capability::ALL, Some(&snapshot)).await;
-    let first = |found: Vec<GapFinding>| found[0].next[0].method;
-    assert_eq!(first(r.unexercised().await), Method::SessionNew);
-
     let blob = r.store.blobs().put(b"{}").unwrap();
     let info = json!({"id": snapshot, "name": "full", "blob": blob.0, "bytes": 2});
     let saved = format!("target/timelines/snapshots/{}.json", "a".repeat(64));
     std::fs::create_dir_all(r.dir.path().join("target/timelines/snapshots")).unwrap();
     r.write(&saved, &info.to_string());
+    let first = |found: Vec<GapFinding>| found[0].next[0].method;
+    // Even one saved here: what an agent does in the fork could not be
+    // made a test.
+    r.keep_from("r2", &Capability::ALL, Some(&snapshot), vec![])
+        .await;
+    let found = r.unexercised().await;
+    assert_eq!(first(found), Method::SessionNew);
+    // Nor one the session restored itself, unless it did after the point
+    // the fork is taken at.
+    for (end, method) in [(0, Method::SessionNew), (99, Method::SessionFork)] {
+        let restore = Step {
+            method: Method::SnapshotRestore,
+            params: json!({"id": snapshot}),
+            end: Some(end),
+            failed: false,
+        };
+        r.keep_from("r2", &Capability::ALL, None, vec![restore])
+            .await;
+        assert_eq!(first(r.unexercised().await), method, "restored at {end}");
+    }
+    r.keep("r2", &Capability::ALL).await;
     assert_eq!(first(r.unexercised().await), Method::SessionFork);
 }
 
