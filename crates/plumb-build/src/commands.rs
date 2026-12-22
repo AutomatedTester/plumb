@@ -436,6 +436,65 @@ mod tests {
         assert!(!limited.stopped());
     }
 
+    #[test]
+    fn a_command_past_its_limit_can_clear_up_but_not_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let run = |script: &str| commands.output(sh(script).current_dir(dir.path()), None);
+        let short = commands.limit(Duration::from_millis(300));
+        run("trap 'touch cleared; exit' TERM; while :; do sleep 0.05; done").unwrap_err();
+        assert!(dir.path().join("cleared").exists());
+        let start = Instant::now();
+        run("trap '' TERM; while :; do sleep 0.05; done").unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        drop(short);
+        let _limited = commands.limit(Duration::from_secs(60));
+        // Nor does what it leaves running, which can clear up too.
+        run("sh -c 'trap \"touch left; exit\" TERM; touch up; while :; do sleep 0.05; done' & while [ ! -e up ]; do sleep 0.01; done").unwrap();
+        assert!(dir.path().join("left").exists());
+    }
+
+    #[test]
+    fn a_command_with_a_limit_that_prints_without_end_is_kept_in_part() {
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_secs(60));
+        let out = commands
+            .output(
+                &mut sh("echo first; yes | head -c 50000000; echo last"),
+                None,
+            )
+            .unwrap()
+            .stdout;
+        assert!(out.len() < MOST_KEPT + 100, "{}", out.len());
+        assert!(out.starts_with(b"first\n") && out.ends_with(b"last\n"));
+        assert!(String::from_utf8_lossy(&out).contains("[Plumb left out"));
+        drop(limited);
+        // One without a limit is to be read whole.
+        let out = commands.output(&mut sh("yes | head -c 50000000"), None);
+        assert_eq!(out.unwrap().stdout.len(), 50_000_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processes_are_found_with_and_without_ps() {
+        let mut child = sh("sleep 20").spawn().unwrap();
+        for all in [in_proc(), in_ps()] {
+            let mut all = all.unwrap().into_iter();
+            let (_, parent, _) = all.find(|(pid, ..)| *pid == child.id()).unwrap();
+            assert_eq!(parent, std::process::id());
+        }
+        child.kill().unwrap();
+        // Ended, though nobody has asked after it.
+        while in_proc()
+            .unwrap()
+            .iter()
+            .any(|(pid, ..)| *pid == child.id())
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait().unwrap();
+    }
+
     /// A command that runs `script` in a group of its own.
     fn alone(script: &str) -> String {
         let python = "import os, sys; os.setpgid(0, 0); os.execvp('sh', ['sh', '-c', sys.argv[1]])";
