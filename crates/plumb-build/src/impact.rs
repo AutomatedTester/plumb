@@ -172,7 +172,7 @@ impl Driver {
 /// A changed path that is a directory (git names a submodule, or a
 /// repository inside this one, as a whole) feeds every target with inputs
 /// in it. Inputs that are links count where they lead, too.
-fn changed_by_files(
+pub(crate) fn changed_by_files(
     root: &Path,
     targets: &[Target],
     files: &[PathBuf],
