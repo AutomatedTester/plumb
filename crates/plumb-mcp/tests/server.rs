@@ -124,7 +124,7 @@ impl Peer {
 }
 
 #[tokio::test]
-async fn initialize_names_the_server_and_offers_tools_and_resources() {
+async fn initialize_names_the_server_and_what_it_offers() {
     let mut peer = Peer::start(Arc::default());
     let reply = peer
         .request(
@@ -138,6 +138,10 @@ async fn initialize_names_the_server_and_offers_tools_and_resources() {
     assert_eq!(result["serverInfo"]["name"], "plumb");
     assert!(result["capabilities"]["tools"].is_object());
     assert!(result["capabilities"]["resources"].is_object());
+    assert_eq!(
+        result["capabilities"]["prompts"],
+        json!({"listChanged": false})
+    );
 }
 
 #[tokio::test]
@@ -392,8 +396,57 @@ async fn a_resource_that_is_not_a_handle_is_an_error() {
 #[tokio::test]
 async fn an_unknown_method_is_method_not_found() {
     let mut peer = Peer::start(Arc::default());
-    let reply = peer.request(1, "prompts/list", json!({})).await;
+    let reply = peer.request(1, "sampling/createMessage", json!({})).await;
     assert_eq!(reply["error"]["code"], -32601);
+}
+
+/// A host that reads no skill files still gets every skill, as a prompt.
+#[tokio::test]
+async fn every_skill_is_a_prompt_written_for_mcp() {
+    let backend = Arc::new(Fake::default());
+    let mut peer = Peer::start(backend.clone());
+    let reply = peer.request(1, "prompts/list", json!({})).await;
+    let prompts = reply["result"]["prompts"].as_array().unwrap().clone();
+    let skills = &plumb_skills::Library::shipped().skills;
+    assert!(!skills.is_empty());
+    assert_eq!(prompts.len(), skills.len());
+    for (i, (prompt, skill)) in prompts.iter().zip(skills).enumerate() {
+        assert_eq!(
+            prompt,
+            &json!({"name": skill.name, "description": skill.description})
+        );
+        let reply = peer
+            .request(i as u64 + 2, "prompts/get", json!({"name": skill.name}))
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({
+                "description": skill.description,
+                "messages": [{"role": "user", "content": {"type": "text", "text": skill.prompt}}],
+            })
+        );
+    }
+    let run_tests = skills.iter().find(|s| s.name == "plumb-run-tests").unwrap();
+    assert!(
+        run_tests.prompt.contains("test_run"),
+        "{}",
+        run_tests.prompt
+    );
+    assert!(!run_tests.prompt.contains("plumb test run"));
+    assert_eq!(*backend.calls.lock().unwrap(), vec![], "no daemon is asked");
+}
+
+#[tokio::test]
+async fn an_unknown_prompt_is_invalid_params_and_lists_those_there_are() {
+    let mut peer = Peer::start(Arc::default());
+    let reply = peer
+        .request(1, "prompts/get", json!({"name": "plumb-no-such"}))
+        .await;
+    assert_eq!(reply["error"]["code"], -32602);
+    let known = reply["error"]["data"]["prompts"].as_array().unwrap();
+    assert!(known.contains(&json!("plumb-run-tests")), "{reply}");
+    let reply = peer.request(2, "prompts/get", json!({})).await;
+    assert_eq!(reply["error"]["code"], -32602);
 }
 
 #[tokio::test]

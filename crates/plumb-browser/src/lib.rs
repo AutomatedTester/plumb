@@ -11,6 +11,7 @@ pub mod chromium;
 mod classic;
 pub mod endpoint;
 mod input;
+mod leaving;
 pub mod record;
 
 use async_trait::async_trait;

@@ -129,10 +129,12 @@ below. Stop it when you are done.
 - Props go over the wire as JSON, so a callback cannot be passed. Assert what
   the component shows or requests. Test what its parent does with a callback
   on the page.
-- Only [world]'s fixtures answer a request the component makes; it has no tape.
-  Declare one for each, and start the daemon again: it reads `[world]` only when
-  it starts. Overrides go by the test's name, so to have them, start the session
-  with `{{param session.new test}}` set to that.
+- Only `[world]`'s fixtures and the test's own tape answer a request the
+  component makes. The tape and any overrides go by the test's name, so to have
+  them in step 2, start the session with `{{param session.new test}}` set to it.
+  To record a tape, the test must open the app with `session.open` before it
+  mounts: with no page open, the component is served from an address where no
+  server answers.
 - If you cannot edit files, do steps 2 and 3 with a component that is declared,
   and report the steps and the test to add.
 
