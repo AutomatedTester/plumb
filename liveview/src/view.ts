@@ -8,7 +8,10 @@ import {
   exchangesAt,
   formatTime,
   frameAt,
+  lanesOf,
+  processOf,
   summary,
+  traceAt,
   treeAt,
   type DivergeResult,
   type Exchange,
@@ -16,6 +19,7 @@ import {
   type Run,
   type SemanticNode,
   type TimelineEvent,
+  type TraceStep,
 } from "./model.ts";
 import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
 import { OutcomeBadge } from "./badge.ts";
@@ -274,7 +278,7 @@ function eventDetail(events: TimelineEvent[], seq: number, blobUrl: (hash: strin
 
 /** An exchange's cells: event, method, URL, status, duration, answered by. */
 function exchangeCells(x: Exchange): string[] {
-  const head = [`Event ${x.seq}`, x.method, x.url];
+  const head = [`Event ${x.seq}`, x.method, x.sentBy ? `${x.url} (from ${x.sentBy})` : x.url];
   const poll = x.periodic ? " (poll)" : "";
   switch (x.phase) {
     case "request":
@@ -291,7 +295,7 @@ function exchangeCells(x: Exchange): string[] {
 /** A row's accessible name. Chromium does not name rows from their cells,
  * so each row says what it is in a sentence. */
 function exchangeLabel(x: Exchange): string {
-  const head = `Event ${x.seq} ${x.method} ${x.url}`;
+  const head = `Event ${x.seq} ${x.method} ${x.url}${x.sentBy ? ` from ${x.sentBy}` : ""}`;
   const poll = x.periodic ? ", a poll" : "";
   switch (x.phase) {
     case "request":
@@ -377,6 +381,21 @@ function divergenceView(divergence: Divergence, blobUrl: (hash: string) => strin
       first.counterpart
         ? note(`Baseline ${result.baseline}, event ${first.counterpart.seq}: ${summary(first.counterpart)}`)
         : note(`Baseline ${result.baseline} has no event here.`),
+      first.causes && first.causes.length > 0
+        ? h(
+            "ol",
+            { "aria-label": "Because", class: "causes" },
+            first.causes.map((cause) => {
+              const seq = cause.seq;
+              return h(
+                "li",
+                { "aria-label": cause.line },
+                `because ${cause.line} `,
+                seq === undefined ? null : h("button", { type: "button", "data-key": `cause:${seq}`, onClick: { type: "event", seq } }, `Show event ${seq}`),
+              );
+            }),
+          )
+        : null,
       note(`${result.aligned} events matched before it.`),
       first.event
         ? h(
@@ -401,6 +420,80 @@ function divergenceView(divergence: Divergence, blobUrl: (hash: string) => strin
     }
   }
   return h("section", { "aria-labelledby": "divergence-heading", class: "divergence" }, h("h3", { id: "divergence-heading" }, heading), body);
+}
+
+/** One lane per process over the same columns, so events line up in the
+ * order they happened. Choosing an event in any lane moves them all to it. */
+function lanesPanel(events: TimelineEvent[], seq: number): VNode | null {
+  const lanes = lanesOf(events);
+  if (lanes.length === 0) return null;
+  const column = new Map(events.map((e, i) => [e.seq, i + 1]));
+  const trace = events.find((e) => e.seq === seq)?.origin?.trace_id;
+  return h(
+    "section",
+    { "aria-labelledby": "processes-heading", class: "lanes" },
+    h("h3", { id: "processes-heading" }, "Processes"),
+    h(
+      "div",
+      { class: "lane-scroll" },
+      lanes.map((lane) => [
+        h("h4", {}, lane.process),
+        h(
+          "ol",
+          { "aria-label": `Lane of ${lane.process}`, style: `grid-template-columns: repeat(${events.length}, 2.2rem)` },
+          lane.events.map((event) => {
+            const traced = trace !== undefined && event.origin?.trace_id === trace;
+            const when = event.seq > seq ? " later" : "";
+            return h(
+              "li",
+              { style: `grid-column: ${column.get(event.seq)}` },
+              h(
+                "button",
+                {
+                  type: "button",
+                  "data-key": `lane:${event.seq}`,
+                  class: `${event.stream}${traced ? " traced" : ""}${when}`,
+                  title: summary(event),
+                  "aria-label": `${event.seq}: ${summary(event)}`,
+                  "aria-current": current(event.seq === seq),
+                  onClick: { type: "event", seq: event.seq },
+                },
+                String(event.seq),
+              ),
+            );
+          }),
+        ),
+      ]),
+    ),
+    lanes.map((lane) => {
+      const last = lane.events.findLast((e) => e.seq <= seq);
+      return note(last ? `${lane.process}, by event ${seq}: ${summary(last)} (event ${last.seq})` : `${lane.process} had done nothing by event ${seq}`);
+    }),
+  );
+}
+
+/** What the selected event's action led to, across processes, with each
+ * span a service exported under the call that caused it. */
+function tracePanel(events: TimelineEvent[], seq: number): VNode | null {
+  if (lanesOf(events).length === 0) return null;
+  const steps = traceAt(events, seq);
+  const item = (step: TraceStep): VNode => {
+    // The seq tells apart two events that did the same thing.
+    const label = `${step.event.seq}: ${processOf(step.event)}: ${summary(step.event)}`;
+    const chosen = step.event.seq === seq;
+    return h(
+      "li",
+      { "aria-label": label, class: chosen ? "selected" : undefined, "aria-current": chosen ? "true" : undefined },
+      label,
+      step.under.length > 0 ? h("ul", {}, step.under.map(item)) : null,
+    );
+  };
+  return h(
+    "section",
+    { "aria-labelledby": "trace-heading", class: "trace" },
+    h("h3", { id: "trace-heading" }, `Trace of event ${seq}`),
+    steps ? h("ol", { "aria-label": "Trace" }, steps.map(item)) : note(`Event ${seq} has no trace.`),
+  );
 }
 
 /** The run clock at the selected event. */
@@ -452,11 +545,12 @@ export function render(state: State, blobUrl: (hash: string) => string): VNode {
           ? [
               ...runHeader(current.run, current.events),
               current.divergence ? divergenceView(current.divergence, blobUrl) : null,
+              state.seq === undefined ? null : lanesPanel(current.events, state.seq),
               streamFilter(state),
               eventTable(state, current.events),
               ...(state.seq === undefined
                 ? [note("This run has no events yet.")]
-                : [eventDetail(current.events, state.seq, blobUrl), clockPanel(current.events, state.seq), networkLog(current.events, state.seq)]),
+                : [eventDetail(current.events, state.seq, blobUrl), tracePanel(current.events, state.seq), clockPanel(current.events, state.seq), networkLog(current.events, state.seq)]),
             ]
           : note("Choose a run to see its timeline."),
       ),
