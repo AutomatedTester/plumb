@@ -551,7 +551,7 @@
       "enum": ["browser", "none"]
     },
     "Capability": {
-      "description": "What a session may do beyond driving its app in its world. pass_through: requests may reach the real network through declared pass-through hosts. record: tapes may be recorded. real_clock: the session may run on a real clock. promote: session.promote may write test code. fork: session.fork may branch new sessions from its runs.",
+      "description": "What a session may do beyond driving its app in its world. pass_through: requests may reach the real network, through declared pass-through hosts or an open network (network = \"open\", or no [world] table). record: tapes may be recorded. real_clock: the session may run on a real clock. promote: session.promote may write test code. fork: session.fork may branch new sessions from its runs.",
       "enum": ["pass_through", "record", "real_clock", "promote", "fork"]
     },
     "SessionNewResult": {
