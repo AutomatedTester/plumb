@@ -39,7 +39,7 @@ use plumb_semantic::{Resolution, TreeSource};
 use plumb_timeline::TimelineWriter;
 
 pub use assert::assert_history;
-pub use clock::{record_escapes, wall_ms, VirtualClock};
+pub use clock::{record_escapes, wall_ms, Beside, VirtualClock};
 pub use diff::diff;
 pub use settle::{settle, settle_recording, SettleFrom, Settled};
 
