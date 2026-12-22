@@ -161,7 +161,11 @@ replay: it fails with `invalid_params`, as does a session on a daemon
 that records tapes. The promoted test gets its own tape beside it,
 named in the result's `tape`: the entries that answered the session's
 requests, each tape's in its order, and promote never writes over an
-existing test or tape. A forked session's test starts
+existing test or tape. A promoted test runs on the daemon at
+`PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
+starts (replacing any it inherited), and opens its session with
+`dep_hash` set from `PLUMB_DEP_HASH`, so its run records the inputs it
+checked. A forked session's test starts
 from the snapshot it was forked from, named in the result's `snapshot`
 for the test's `[world]` override, and replays the parent's actions after
 it.

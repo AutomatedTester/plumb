@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
-import asyncio, http.server, json, os, signal, socket, sys, threading, time, urllib.request
+import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -46,6 +46,10 @@ const wait = () => {
   fetch('/slow').then(() => say('Waited until ' + at()));
   fetch('/quick').then(() => say('Quick at ' + at()));
 };
+const hang = () => {
+  wait();
+  for (let i = 0; i < 3e8; i++) window.last = i;
+};
 const later = () => setTimeout(order, 500);
 const work = () => fetch('/work').then(() => say('Worked at ' + at()));
 const picture = () => {
@@ -65,7 +69,7 @@ const both = () => { order(); fetch('/remind'); };
 <button onclick="fetch('/minute')">Minute</button>
 <button onclick="setInterval(() => {}, 16)">Tick</button>
 <button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
-<button onclick="fetch('/away')">Away</button>"""
+<button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -126,6 +130,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/doom":
             loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
             return self.answer(200, {})
+        if self.path == "/fade":
+            # As a loaded machine does it: its connections first.
+            def fade():
+                os.closerange(3, 1000)
+                time.sleep(0.3)
+                os._exit(3)
+            loop.call_soon_threadsafe(loop.call_later, 1, fade)
+            return self.answer(200, {})
         if self.path == "/remind":
             loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
@@ -135,7 +147,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             os.system("sleep 0.6")
             return self.answer(200, {"done": True})
         if self.path == "/poll":
-            threading.Thread(target=self.pricing, args=["/slow"], daemon=True).start()
+            # Asked before this answers, so that it is under way by then.
+            url = urllib.parse.urlsplit(os.environ["PLUMB_SERVICE_PRICING_URL"])
+            asked = http.client.HTTPConnection(url.netloc)
+            asked.request("GET", "/slow")
+            threading.Thread(target=lambda: asked.getresponse().read(), daemon=True).start()
             return self.answer(200, {})
         if self.path == "/both":
             got = []
@@ -577,18 +593,18 @@ async fn two_runs_on_the_same_inputs_record_the_same_timeline() {
 #[tokio::test]
 async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_how() {
     let dir = repo(BOTH, "");
-    let api = start(dir.path()).await.unwrap();
-    assert_eq!(
-        api.send("pricing", "GET", "/doom").await["outcome"],
-        "answered"
-    );
-    let params = json!({"ms": 5000});
-    api.call(Method::ClockAdvance, params).await.unwrap();
-    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
-    let said = api.events(Stream::Log).pop().unwrap();
-    assert_eq!(said.origin.unwrap().process, "service:pricing");
-    let text = said.body["text"].as_str().unwrap();
-    assert!(text.contains("exited") && text.contains('3'), "{text}");
+    for way in ["/doom", "/fade"] {
+        let api = start(dir.path()).await.unwrap();
+        let sent = api.send("pricing", "GET", way).await;
+        assert_eq!(sent["outcome"], "answered");
+        let params = json!({"ms": 5000});
+        api.call(Method::ClockAdvance, params).await.unwrap();
+        assert_eq!(api.end().await.outcome, RunOutcome::Fail, "{way}");
+        let said = api.events(Stream::Log).pop().unwrap();
+        assert_eq!(said.origin.unwrap().process, "service:pricing");
+        let text = said.body["text"].as_str().unwrap();
+        assert!(text.contains("exited") && text.contains('3'), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -1014,6 +1030,19 @@ async fn a_page_settles_while_a_service_it_asked_waits_for_the_clock() {
         api.says().await,
         ["Quick at 0", "Total 40 at 0", "Waited until 1000"]
     );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+/// The page is kept from saying what it waits for until its services have
+/// answered all they can.
+#[tokio::test]
+async fn a_page_settles_when_it_says_what_it_waits_for_late() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Hang").await;
+    assert_eq!(api.says().await, ["Quick at 0"]);
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
 

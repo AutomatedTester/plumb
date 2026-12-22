@@ -269,7 +269,7 @@ impl Live {
     async fn front(&self) -> Option<Front<'_>> {
         let slice = self.slice()?;
         let holder = self.gate.lock().await.as_ref().map(SessionGate::holder)?;
-        Some(Front::new(self.tab.as_ref(), slice, holder))
+        Some(Front::new(self.tab.as_ref(), slice, holder, &self.recorder))
     }
 
     /// Settles the page, then the services behind it: what a request
@@ -823,7 +823,7 @@ impl Browsers {
         // lose their callers is no part of the test.
         let slice = live.slice.lock().expect("slice lock").take();
         if let Some(slice) = &slice {
-            slice.close();
+            slice.close().await;
         }
         // The gate first: it answers what it still holds, and the recorder
         // then writes those answers. A refused request fails the test,
