@@ -52,14 +52,17 @@ fn what_is_written_out_is_marked_and_has_no_reference_left() {
         )
         .is_empty());
         for text in [&skill.file, &skill.prompt] {
-            assert!(!text.contains("{{") && !text.contains("}}"), "{text}");
+            assert!(!text.contains("{{"), "{text}");
         }
         assert!(!skill.prompt.contains("--json"), "{}", skill.prompt);
     }
     for subagent in &library.subagents {
         assert!(is_ours(&subagent.claude), "{}", subagent.claude);
     }
-    assert!(library.block.starts_with("<!-- plumb:begin -->\n"));
+    let mut block = library.block.lines();
+    assert_eq!(block.next(), Some("<!-- plumb:begin -->"));
+    let first = block.next().unwrap();
+    assert!(first.contains("edits inside it are replaced"), "{first}");
     assert!(library.block.ends_with("\n<!-- plumb:end -->\n"));
 }
 

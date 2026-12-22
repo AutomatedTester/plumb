@@ -163,8 +163,6 @@ struct Scribe {
     sent: Mutex<HashMap<String, Sent>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
-    /// What the test's tape answered.
-    answers: Mutex<Vec<AnsweredBy>>,
     /// Set once the slice is ready and has settled.
     ready: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
@@ -222,10 +220,6 @@ impl Scribe {
         }
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
-        }
-        if let Some(answer @ AnsweredBy::Tape { .. }) = &step.answered_by {
-            let mut answers = self.answers.lock().expect("answers lock");
-            answers.push(answer.clone());
         }
         if !refused && self.starting(&step.origin) {
             return;
@@ -1204,6 +1198,17 @@ impl Live {
         self.probe.clone()
     }
 
+    /// The tape entries given to the services' calls so far, by tape and
+    /// index: `None` when the session records its tape.
+    pub(crate) fn tape_entries(&self) -> Option<Vec<(String, u64)>> {
+        if self.recording.is_some() {
+            return None;
+        }
+        let used = self.gate.from_tape().into_iter();
+        let entry = |entry| (self.reliance.path().to_owned(), entry as u64);
+        Some(used.map(entry).collect())
+    }
+
     pub(crate) fn passed_through(&self) -> bool {
         self.scribe.passed_through.load(Ordering::SeqCst)
     }
@@ -1253,6 +1258,7 @@ impl Live {
     /// them, then its databases. Gives how its part of the run went.
     pub(crate) async fn stop(self) -> RunOutcome {
         self.close().await;
+        let used = self.gate.from_tape();
         self.hub.close(&self.session);
         let running = self.running.into_inner().expect("running lock");
         let mut stopping = JoinSet::new();
@@ -1282,8 +1288,7 @@ impl Live {
                 self.scribe.tool_error(&e.to_string());
             }
         }
-        let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
-        for what in self.reliance.among(&answers).await {
+        for what in self.reliance.among(&used).await {
             if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
                 self.scribe.lose(e.to_string());
             }
@@ -1546,6 +1551,14 @@ impl Slices {
     pub(crate) fn passed_through(&self, session: &Session) -> bool {
         let live = self.live_of(session);
         live.is_ok_and(|l| l.passed_through())
+    }
+
+    /// [`Live::tape_entries`]; empty for a session with no slice of its own.
+    pub(crate) fn tape_entries(&self, session: &Session) -> Option<Vec<(String, u64)>> {
+        match self.live_of(session) {
+            Ok(live) => live.tape_entries(),
+            Err(_) => Some(Vec::new()),
+        }
     }
 
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
@@ -1862,7 +1875,6 @@ impl Prepared {
             page: causes,
             sent: Mutex::new(HashMap::new()),
             passed_through: AtomicBool::new(false),
-            answers: Mutex::default(),
             ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             lost: Mutex::new(None),
