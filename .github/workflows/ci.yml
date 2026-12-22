@@ -119,11 +119,47 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # What a pull request touches, so the macOS job below runs only for one
+  # that could change what it proves. Pushes to trunk skip this and run
+  # everything.
+  changes:
+    name: What the pull request touches
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      act: ${{ steps.act.outputs.touched }}
+    steps:
+      # plumb-act, the workspace crates it builds on (cargo tree -p
+      # plumb-act), the web probe its tests load, the toolchain and lock
+      # file, and this workflow.
+      - name: Does it touch plumb-act or what it builds on?
+        id: act
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename')
+          pattern='^(crates/plumb-(act|browser|protocol|semantic|timeline|world)/|probe/web/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
+          if printf '%s\n' "$files" | grep -qE "$pattern"; then
+            echo "touched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "touched=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # Typing selects a field's text with Command+A on a Mac and Control+A
   # everywhere else. The Linux legs only prove the Control path, so this job
   # runs plumb-act's real-browser tests on macOS to prove the Command path.
+  # Mac runners are scarce, so a pull request runs it only when it touches
+  # plumb-act or what it builds on; every push to trunk runs it.
   macos-act:
     name: Plumb tests plumb-act on macOS (Command+A typing)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.changes.outputs.act == 'true') }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
