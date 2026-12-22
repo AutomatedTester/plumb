@@ -90,3 +90,11 @@ test("a session that fails to end after a passing body is a TODO", async () => {
   assert.equal(todos.length, 1);
   assert.match(todos[0] ?? "", /daemon gone/);
 });
+
+test("a promoted test's session records the inputs its test script runs on", async () => {
+  const caller = new Fake();
+  const { t } = context();
+  const depHash = `sha256:${"a".repeat(64)}`;
+  await runPromoted(t, caller, "pays", { test: "@app::pays", depHash }, async () => {});
+  assert.deepEqual(caller.calls[0]?.params, { test: "@app::pays", dep_hash: depHash });
+});
