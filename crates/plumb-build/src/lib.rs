@@ -23,6 +23,7 @@ pub mod files;
 pub mod graph;
 pub mod impact;
 pub mod junit;
+mod lead;
 pub mod npm;
 pub mod python;
 pub mod rerun;
@@ -34,6 +35,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub use commands::Commands;
+pub use lead::moved;
 use plumb_protocol::{
     protocol::RunItem,
     tool::{ToolError, ToolResult},

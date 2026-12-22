@@ -120,7 +120,7 @@ pub fn check(
     changed: &[Changed],
     reached: &[Reached],
     budget: Duration,
-    open: &dyn Fn(&Path) -> Driver,
+    open: &dyn Fn(&Copy) -> Driver,
 ) -> Vec<Checked> {
     let mut out = Vec::new();
     // Made when first needed.
@@ -256,10 +256,10 @@ enum Said<'a> {
 }
 
 impl Bench {
-    fn new(root: &Path, until: Instant, open: &dyn Fn(&Path) -> Driver) -> ToolResult<Bench> {
-        let copy = Copy::of(root)?;
+    fn new(root: &Path, until: Instant, open: &dyn Fn(&Copy) -> Driver) -> ToolResult<Bench> {
+        let copy = Copy::of(root, until)?;
         Ok(Bench {
-            driver: open(copy.root()),
+            driver: open(&copy),
             copy,
             until,
             sound: BTreeMap::new(),

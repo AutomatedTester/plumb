@@ -1,6 +1,12 @@
 //! Which changed functions a node's tests notice going wrong.
 
-use std::{fs, path::Path, path::PathBuf, process::Command, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use plumb_build::{
     driver::Driver,
@@ -114,7 +120,7 @@ impl Repo {
             &changed,
             &self.reached(),
             budget,
-            &Repo::driver,
+            &|copy: &Copy| Repo::driver(copy.root()),
         )
     }
 }
@@ -153,7 +159,7 @@ impl Project {
             path: path.into(),
             lines: vec![(1, usize::MAX)],
         }];
-        let open = |copy: &Path| driver.for_copy(copy);
+        let open = |copy: &Copy| driver.for_copy(copy.root(), copy.places());
         verdicts(check(root, &changed, &reached, LONG, &open))
     }
 }
@@ -232,7 +238,7 @@ fn a_function_that_never_ends_when_wrong_is_noticed() {
 fn a_build_that_goes_by_dates_builds_each_corruption() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.js"), "").unwrap();
-    let copy = Copy::of(dir.path()).unwrap();
+    let copy = Copy::of(dir.path(), soon()).unwrap();
     let date = |copy: &Copy| {
         let file = fs::metadata(copy.root().join("a.js")).unwrap();
         file.modified().unwrap()
@@ -291,9 +297,9 @@ fn a_copied_python_environment_imports_the_copy() {
     let finder = format!("HERE = {:?}\n", root.join("src"));
     fs::write(packages.join("_editable_impl_app.py"), finder).unwrap();
 
-    let copy = Copy::of(&root).unwrap();
+    let copy = Copy::of(&root, soon()).unwrap();
     let lib64 = copy.root().join(".venv/lib64").canonicalize().unwrap();
-    assert_eq!(lib64, copy.root().join(".venv/lib"));
+    assert_eq!(lib64, copy.root().join(".venv/lib").canonicalize().unwrap());
     copy.write("src/app.py", "HERE = 'copy'\n").unwrap();
     let out = Command::new(copy.root().join(".venv/bin/python"))
         .args(["-c", "import app; print(app.HERE)"])
@@ -313,6 +319,10 @@ fn a_copied_python_environment_imports_the_copy() {
     let sibling = format!("\n{}-lib/src\n", root.display());
     assert!(path_file(&in_copy).ends_with(&sibling), "it is not copied");
     assert_eq!(path_file(&packages), editable);
+}
+
+fn soon() -> Instant {
+    Instant::now() + LONG
 }
 
 const LONG: Duration = Duration::from_secs(600);
@@ -378,7 +388,7 @@ fn functions_corrupted_within_one_second_are_not_mistaken_for_each_other() {
         &changed,
         &repo.reached(),
         LONG,
-        &Repo::driver,
+        &|copy: &Copy| Repo::driver(copy.root()),
     ));
     let noticed: Vec<bool> = found.iter().map(|(_, v)| *v == Verdict::Noticed).collect();
     assert_eq!(
@@ -433,7 +443,7 @@ fn a_copy_keeps_workspace_links_inside_it_and_leaves_out_the_cargo_target() {
     fs::write(at("node_modules/dep/index.js"), "dep").unwrap();
     std::os::unix::fs::symlink("../../lib", at("node_modules/@own/lib")).unwrap();
     std::os::unix::fs::symlink(at("lib"), at("absolute")).unwrap();
-    let copy = Copy::of(dir.path()).unwrap();
+    let copy = Copy::of(dir.path(), soon()).unwrap();
     copy.write("lib/main.js", "wrong").unwrap();
     let read = |p: &str| fs::read_to_string(copy.root().join(p)).unwrap();
     assert_eq!(read("node_modules/@own/lib/main.js"), "wrong");
@@ -500,7 +510,8 @@ fn a_file_that_is_a_link_out_of_the_repository_is_never_written() {
     let date = || fs::metadata(&shared).unwrap().modified().unwrap();
     let before = date();
     let found = project.check("app/shared.js");
-    assert!(why(&found[0].1).contains("outside"), "{found:?}");
+    // In the copy it is a file of its own.
+    assert_eq!(found[0].1, Verdict::Noticed);
     assert_eq!(date(), before);
 }
 
@@ -564,10 +575,10 @@ fn an_edit_during_the_check_changes_nothing_it_says() {
         lines: vec![(1, 1)],
     });
     // The copy has been made by now.
-    let open = |copy: &Path| {
+    let open = |copy: &Copy| {
         let edited = format!("import \"./new.js\";\n{two}");
         fs::write(root.join("app/two.js"), edited).unwrap();
-        driver.for_copy(copy)
+        driver.for_copy(copy.root(), copy.places())
     };
     let found = verdicts(check(root, &changed, &reached, LONG, &open));
     assert_eq!(found.len(), 2);
@@ -577,4 +588,228 @@ fn an_edit_during_the_check_changes_nothing_it_says() {
             "{name}: {verdict:?}"
         );
     }
+}
+
+/// Whatever a build in the copy writes, it writes there.
+#[cfg(unix)]
+#[test]
+fn a_build_never_writes_broken_code_where_the_original_leads() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (www, one) = (
+        elsewhere.path().join("www"),
+        elsewhere.path().join("one.js"),
+    );
+    fs::create_dir(&www).unwrap();
+    fs::write(&one, TAX).unwrap();
+    let client = "generated/index.js";
+    let build = format!(
+        "node -e \"for (const to of ['dist/main.js', 'one.js', '../node_modules/{client}']) fs.writeFileSync(to, fs.readFileSync('main.js'))\""
+    );
+    let scripts = format!(r#""build": {build:?}, {NODE_TEST}"#);
+    let test = npm_test(
+        "import { tax } from \"./dist/main.js\";",
+        "assert.equal(tax(), 1);",
+    );
+    let project = app(&scripts, TAX, &test);
+    let root = project.0.path();
+    fs::create_dir_all(root.join("node_modules/generated")).unwrap();
+    fs::write(root.join("node_modules").join(client), TAX).unwrap();
+    std::os::unix::fs::symlink(&www, root.join("app/dist")).unwrap();
+    std::os::unix::fs::symlink(&one, root.join("app/one.js")).unwrap();
+    assert_eq!(
+        project.check("app/main.js"),
+        [("tax".into(), Verdict::Noticed)]
+    );
+    for at in [
+        www.join("main.js"),
+        one,
+        root.join("node_modules").join(client),
+    ] {
+        assert_eq!(fs::read_to_string(&at).unwrap(), TAX, "{at:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_is_private_bounded_and_ends_where_links_go_round() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |p: &str| dir.path().join(p);
+    fs::create_dir_all(at("env/bin")).unwrap();
+    fs::write(at("env/pyvenv.cfg"), "").unwrap();
+    symlink(".", at("env/a")).unwrap();
+    symlink("..", at("env/bin/b")).unwrap();
+    symlink("/dev/null", at("null")).unwrap();
+    symlink("nowhere", at("dangling")).unwrap();
+    symlink(at("gone/file"), at("lost")).unwrap();
+    let copy = Copy::of(dir.path(), soon()).unwrap();
+    let place = copy.root().to_path_buf();
+    let is_whole = |p: &&Path| p.join(".made-by-plumb-gaps").is_file();
+    let whole = place.ancestors().find(is_whole).unwrap().to_path_buf();
+    let mode = fs::metadata(&whole).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(
+        place.join("env/a").canonicalize().unwrap(),
+        place.join("env")
+    );
+    assert_eq!(
+        fs::read_link(place.join("lost")).unwrap(),
+        place.join("gone/file")
+    );
+    // Also where a test took the right to write away.
+    fs::create_dir(place.join("closed")).unwrap();
+    fs::write(place.join("closed/file"), "").unwrap();
+    fs::set_permissions(place.join("closed"), fs::Permissions::from_mode(0o500)).unwrap();
+    drop(copy);
+    assert!(!whole.exists());
+
+    let why = |until| Copy::of(dir.path(), until).err().unwrap().to_string();
+    assert!(why(Instant::now()).contains("too long"));
+    // A file of holes takes no room here, and would in a copy.
+    let huge = fs::File::create(at("huge")).unwrap();
+    huge.set_len(1 << 40).unwrap();
+    let start = Instant::now();
+    assert!(why(soon()).contains("too large"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_left_behind_is_removed_once_no_check_can_be_using_it() {
+    let left = |name: &str, age: u64, marked: bool| {
+        let at = std::env::temp_dir().join(format!("{name}{}", std::process::id()));
+        fs::create_dir(&at).unwrap();
+        if marked {
+            fs::write(at.join(".made-by-plumb-gaps"), "").unwrap();
+        }
+        let made = std::time::SystemTime::now() - Duration::from_secs(age);
+        fs::File::open(&at).unwrap().set_modified(made).unwrap();
+        at
+    };
+    let old = left("plumb-gaps-old-", 7200, true);
+    let new = left("plumb-gaps-new-", 60, true);
+    let other = left("plumb-gaps-of-mine-", 7200, false);
+    let dir = tempfile::tempdir().unwrap();
+    let _copy = Copy::of(dir.path(), soon()).unwrap();
+    let still = [&old, &new, &other].map(|at| at.exists());
+    for at in [old, new, other] {
+        let _ = fs::remove_dir_all(at);
+    }
+    assert_eq!(still, [false, true, true]);
+}
+
+/// Files at these paths, and links, whose text follows an arrow.
+#[cfg(unix)]
+fn lay_out(at: &Path, files: &[&str]) {
+    for file in files {
+        let (path, to) = file.split_once(" -> ").unwrap_or((file, ""));
+        let path = at.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match to {
+            "" => fs::write(&path, *file).unwrap(),
+            to => std::os::unix::fs::symlink(to, &path).unwrap(),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_links_lead_to_keeps_what_is_around_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = dir.path().canonicalize().unwrap();
+    lay_out(
+        &all,
+        &[
+            // pnpm, in a workspace the repository is one member of.
+            "node_modules/.pnpm/a@1/node_modules/a/index.js",
+            "node_modules/.pnpm/a@1/node_modules/b -> ../../b@1/node_modules/b",
+            "node_modules/.pnpm/b@1/node_modules/b/index.js",
+            "repo/node_modules/a -> ../../node_modules/.pnpm/a@1/node_modules/a",
+            "node_modules/t/lib.js",
+            "node_modules/t/bin/t.js",
+            "repo/node_modules/.bin/t.js -> ../../../node_modules/t/bin/t.js",
+            // The package an example is of.
+            "repo/node_modules/up -> ../..",
+            "index.js",
+            // Two names of one file, one of them through a directory.
+            "out/main.js",
+            "repo/one.js -> dist/main.js",
+            "repo/dist -> ../out",
+            "repo/two.js -> ../out/main.js",
+            "repo/temp -> /",
+            // A package of another workspace, with what is hoisted there.
+            "ws/node_modules/hoisted/index.js",
+            "ws/packages/lib/index.js",
+            "repo/node_modules/lib -> ../../ws/packages/lib",
+            // One file, which needs another.
+            "shared/help.js",
+            "shared/one.js",
+            "repo/shared.js -> ../shared/one.js",
+            "repo/yet.log -> ../out/yet.log",
+        ],
+    );
+    let copy = Copy::of(&all.join("repo"), soon()).unwrap();
+    let root = copy.root();
+    let real = |p: &str| root.join(p).canonicalize().unwrap();
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+    assert!(read(real("node_modules/a").join("../b/index.js")).contains("b@1"));
+    assert!(read(real("node_modules/.bin/t.js").with_file_name("../lib.js")).contains("lib"));
+    let hoisted = real("node_modules/lib").join("../../node_modules/hoisted/index.js");
+    assert!(read(hoisted).contains("hoisted"));
+    assert!(read(real("shared.js").with_file_name("help.js")).contains("help"));
+    assert_eq!(read(root.join("node_modules/up/index.js")), "index.js");
+    assert_eq!(real("node_modules/up/repo"), real("."));
+    fs::write(root.join("dist/main.js"), "new").unwrap();
+    assert_eq!(read(root.join("one.js")), "new");
+    assert_eq!(read(root.join("two.js")), "new");
+    assert_eq!(read(all.join("out/main.js")), "out/main.js");
+    fs::write(root.join("yet.log"), "new").unwrap();
+    assert!(!all.join("out/yet.log").exists());
+    // `/` holds the copy itself: nothing more of it is copied.
+    assert!(!root.join("temp/etc").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_python_environment_leads_out_only_to_its_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = dir.path().canonicalize().unwrap();
+    lay_out(
+        &all,
+        &[
+            "python/bin/python3",
+            "repo/env/pyvenv.cfg",
+            "repo/env/bin/python -> ../../../python/bin/python3",
+            "cache/package/__init__.py",
+            "repo/env/lib/python3/site-packages/package -> ../../../../../cache/package",
+            "lib/main.py",
+            "repo/lib -> ../lib",
+        ],
+    );
+    let packages = "env/lib/python3/site-packages";
+    let lib = all.join("lib").display().to_string();
+    let pth = all.join("repo").join(packages).join("lib.pth");
+    fs::write(&pth, &lib).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
+    fs::set_permissions(&pth, mode).unwrap();
+    let copy = Copy::of(&all.join("repo"), soon()).unwrap();
+    let real = |p: &str| copy.root().join(p).canonicalize().unwrap();
+    assert_eq!(real("env/bin/python"), all.join("python/bin/python3"));
+    fs::write(real(packages).join("package/new"), "").unwrap();
+    assert!(!all.join("cache/package/new").exists());
+    let path = fs::read_to_string(real(packages).join("lib.pth")).unwrap();
+    assert_eq!(Path::new(&path), real("lib"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_named_through_a_link_is_copied_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    lay_out(
+        dir.path(),
+        &["real/a.js", "named -> real", "real/me -> ../named"],
+    );
+    let copy = Copy::of(&dir.path().join("named"), soon()).unwrap();
+    let text = fs::read_to_string(copy.root().join("me/a.js"));
+    assert_eq!(text.unwrap(), "real/a.js");
 }
