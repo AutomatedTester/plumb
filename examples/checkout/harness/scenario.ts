@@ -32,7 +32,7 @@ export interface Scenario {
   /** Checks the end state: what the agent kept, and the project. */
   reached: (agent: Agent, project: Project) => Promise<void>;
   /** Steps the end state cannot be reached without. Each costs a play. */
-  needed: [string, ...string[]];
+  needed: string[];
 }
 
 /** Registers the tests of a scenario for `skills/<skill>/SKILL.md`. */
