@@ -6,10 +6,10 @@ next.
 | Rung | What you add | What the app must provide | What you gain |
 | --- | --- | --- | --- |
 | 1: Record | Your WebDriver BiDi suite, pointed at Plumb's endpoint | Nothing | A timeline of every run, and the live view |
-| 2: Probe | Plumb's probe in the page | Nothing, unless it has background work of its own to declare | Tests that know when the app is settled, with no waits or retries |
+| 2: Probe | Plumb's probe in the page, and tests moved to Plumb's client one by one | Nothing, unless it has background work of its own to declare | Tests that know when the app is settled, with no waits or retries |
 | 3: Network | Tapes, recorded once and then replayed | A back end that tapes can stand in for | Runs that do not need live services |
 | 4: Clock and data | A virtual clock, and a saved starting state for each test | Time read through the platform's own calls | Runs that repeat exactly, and the first divergence when one fails |
-| 5: Impact graph | Your build, read by Plumb | A build that can say what depends on what, and [service addresses read from the environment](#service-addresses-come-from-the-environment) | Only the tests a change reaches, and what the change leaves untested |
+| 5: Impact graph | Nothing for Cargo, npm workspaces and Python projects, which Plumb reads as they are | A build that can say what depends on what, and [service addresses read from the environment](#service-addresses-come-from-the-environment) | Only the tests a change reaches, and what the change leaves untested |
 
 ## Service addresses come from the environment
 
@@ -18,21 +18,58 @@ they use (a database, an API, a queue) from an environment variable. None is
 written in the code.
 
 This is the rung where Plumb runs code it has broken on purpose.
-`plumb gaps --unverified` breaks each function you changed, in a copy of the
-repository, and runs your tests to see whether one notices. What it broke may
-be the check that stops a test from deleting something. The files it works on
-are a copy, but the services are the ones your tests always use.
+`plumb gaps --unverified` breaks each Python, JavaScript or TypeScript
+function you changed, in a copy of the repository, and runs the tests it
+reaches to see whether one notices. What it broke may be the check that stops
+a test from deleting something. The files are a copy, but the services are the
+ones your tests always use.
 
-An address that comes from a variable can be changed for one command:
+An address that comes from a variable can be changed for a while. One that is
+written in the code cannot, and the broken code reaches that service.
+
+### Using other services
+
+Set the variables, then build and test before you look for gaps. This shows
+that the other services work, with your tables in them, before anything is
+broken:
 
 ```sh
-DATABASE_URL=postgres://localhost/scratch plumb gaps --unverified
+export DATABASE_URL=postgres://localhost/scratch
+plumb build
+plumb test --affected
+plumb gaps --unverified --base trunk
 ```
 
-One that is written in the code cannot, and the broken code reaches the live
-service.
+`--base` is the branch or commit you started from. `plumb build` is needed
+where a build writes an address into its output, such as a web page: what was
+built before keeps the old one. Build again once the variable is gone.
 
-### Changing code that does not
+With `--daemon`, the tests get the environment that daemon was started with,
+and a variable on `plumb gaps` changes nothing. Leave `--daemon` out, or stop
+the daemon and start it with the variable set:
+
+```sh
+DATABASE_URL=postgres://localhost/scratch plumb up
+```
+
+### What a variable does not reach
+
+Change these where they are set:
+
+- **A server that is already running**, such as one from `npm run dev` or
+  Docker. It keeps the database it was started with. Start another, and give
+  your tests its address.
+- **A script that sets the variable itself**, such as
+  `"test": "API_URL=http://live node --test"`.
+- **A service in `plumb.toml`.** Its `env` table wins. `DATABASE_URL` is set
+  only by its `database`, to a Postgres that Plumb starts for the run.
+- **A `.env` file whose loader is told to override.** Otherwise a variable
+  that is already set wins: so it is with Node's `--env-file` and
+  `process.loadEnvFile`, and with `python-dotenv`. The file is copied with the
+  repository even if git ignores it, and a full path in it still names the
+  original file.
+
+### Changing code that has an address in it
 
 Before:
 
@@ -51,23 +88,7 @@ const db = connect(url);
 In Python, `os.environ["DATABASE_URL"]` does the same, and fails when it is
 not set.
 
-Do not fall back to the live address when the variable is missing: a
-misspelt name would then reach it without a word. To keep a default for
-everyday work, put it in a `.env` file.
-
-### Which value the tests get
-
-- **A variable on the command** reaches the builds and the tests, so it also
-  changes an address that a build writes into a web page.
-- **A `.env` file** is copied with the repository, even if git ignores it.
-  Node's `--env-file` and `process.loadEnvFile`, and Python's `python-dotenv`,
-  keep a variable that is already set, so the one on the command wins. If your
-  loader is told to override, the file wins.
-- **With `--daemon`**, the tests get the environment that daemon was started
-  with, and a variable on `plumb gaps` changes nothing. Set it where the
-  daemon starts, or leave `--daemon` out:
-
-  ```sh
-  DATABASE_URL=postgres://localhost/scratch plumb up
-  plumb gaps --unverified --daemon ws://127.0.0.1:7777
-  ```
+Do not fall back to a live address when the variable is missing: with its name
+misspelt on the command, the tests would use that address without a word. A
+`.env` file is such a fallback too, so name only services there that broken
+code may reach.

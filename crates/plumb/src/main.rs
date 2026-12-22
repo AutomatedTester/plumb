@@ -156,9 +156,9 @@ enum Command {
         /// tests there. The broken code runs as you, with your environment,
         /// network and databases, so a check that keeps a test from doing
         /// harm may be what is broken. To use other services, set the
-        /// variables that name them on this command, or on `plumb up` with
-        /// --daemon (docs/adopting.md, "Service addresses come from the
-        /// environment").
+        /// variables that name them on this command or, with --daemon, on
+        /// the `plumb up` that started the daemon. More:
+        /// https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md
         #[arg(long)]
         unverified: bool,
         /// Byte budget for the reply.

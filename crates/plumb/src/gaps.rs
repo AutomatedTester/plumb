@@ -39,8 +39,8 @@ pub async fn gaps(
         None => "this command's environment",
     };
     eprintln!(
-        "\nplumb: running broken code against the services your tests use, with {from}. To use \
-         others: {GUIDE}"
+        "\nplumb: breaking changed code to see which tests notice. They run with {from}, and reach \
+         the services it names. To use others: {GUIDE}"
     );
     let params = GraphGapsParams {
         base: Some(result.base),
