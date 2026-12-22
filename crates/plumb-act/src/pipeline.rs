@@ -162,7 +162,8 @@ pub(crate) async fn perform(
             if actor.browser.document().await? != aim.document {
                 return Err(not_actionable(
                     format!(
-                        "nothing was typed into {} \"{}\": pressing it loaded a new page",
+                        "nothing was typed into {} \"{}\": a new page took its page's \
+                         place after it was pressed",
                         aim.role, aim.name
                     ),
                     session,
