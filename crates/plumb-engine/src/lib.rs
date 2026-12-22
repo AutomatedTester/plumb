@@ -433,7 +433,13 @@ impl Engine for Wired {
         let building = key.is_some() && !saved;
         let run = RunOptions {
             test: if building { None } else { session.test.clone() },
-            dep_hash: self.dep_hash.clone(),
+            // The hash its test script gave, else the one this engine
+            // was started on.
+            dep_hash: session
+                .dep_hash
+                .clone()
+                .map(Hash)
+                .or_else(|| self.dep_hash.clone()),
             ..self.run_options().await
         };
         // The session that builds a snapshot has the snapshot's own tape,
