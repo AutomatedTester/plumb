@@ -1,0 +1,86 @@
+{
+  "aligned": 11,
+  "baseline": "discount-pass",
+  "bytes": 1702,
+  "first": {
+    "causes": [
+      {
+        "baseline_seq": 13,
+        "line": "browser's PUT http://checkout.test/api/carts/1/code: response_body.cart.total_cents is 4200, was 4000",
+        "process": "browser",
+        "seq": 13
+      },
+      {
+        "baseline_seq": 10,
+        "line": "service:cart's POST http://pricing.plumb.test/quote: response_body.discount_percent is 16, was 20",
+        "process": "service:cart",
+        "seq": 10
+      },
+      {
+        "baseline_seq": 8,
+        "line": "service:pricing's query SELECT percent FROM discount_tiers WHERE code = $1 AND min_cents <= $2: rows is 2, was 1",
+        "process": "service:pricing",
+        "seq": 8
+      }
+    ],
+    "counterpart": {
+      "body": {
+        "diff": {
+          "from_version": 1,
+          "ops": [
+            {
+              "fields": {
+                "name": "Total £40.00"
+              },
+              "id": "n3",
+              "op": "change"
+            }
+          ],
+          "to_version": 2
+        }
+      },
+      "cause": "3",
+      "origin": {
+        "process": "browser",
+        "trace_id": "3132180f3199f149b6acc54bd23cf268"
+      },
+      "run": "discount-pass",
+      "seq": 14,
+      "stream": "tree",
+      "t": 0
+    },
+    "event": {
+      "body": {
+        "diff": {
+          "from_version": 1,
+          "ops": [
+            {
+              "fields": {
+                "name": "Total £42.00"
+              },
+              "id": "n3",
+              "op": "change"
+            }
+          ],
+          "to_version": 2
+        }
+      },
+      "cause": "3",
+      "origin": {
+        "process": "browser",
+        "trace_id": "3132180f3199f149b6acc54bd23cf268"
+      },
+      "run": "discount-fail",
+      "seq": 14,
+      "stream": "tree",
+      "t": 0
+    },
+    "frames": {},
+    "kind": "changed",
+    "line": "event 14 (tree): tree.children[2].name is \"Total £42.00\"; the baseline discount-pass had \"Total £40.00\" at event 14, because browser's PUT http://checkout.test/api/carts/1/code: response_body.cart.total_cents is 4200, was 4000, because service:cart's POST http://pricing.plumb.test/quote: response_body.discount_percent is 16, was 20, because service:pricing's query SELECT percent FROM discount_tiers WHERE code = $1 AND min_cents <= $2: rows is 2, was 1",
+    "process": "browser"
+  },
+  "outcome": "diverged",
+  "run": "discount-fail",
+  "same_inputs": false
+}
