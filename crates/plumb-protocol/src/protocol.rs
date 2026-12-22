@@ -787,6 +787,10 @@ pub struct SessionNewParams {
     /// What drives the app; a browser when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<SessionClient>,
+    /// The dependency hash of the code the session's test runs on,
+    /// recorded as its run's `dep_hash`; the daemon's own when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_hash: Option<String>,
 }
 
 /// Where a test runner's process loads the service probe, as `PLUMB_PROBE_URL`
