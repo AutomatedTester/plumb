@@ -2,7 +2,7 @@
 //! environment names the original.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Command,
@@ -75,10 +75,16 @@ impl Lead {
         cmd.envs(self.set.iter().map(|(name, value)| (name, value)));
     }
 
-    /// Whether this process has a variable of that name which leads to the
-    /// original.
-    pub(crate) fn leads(&self, name: &str) -> bool {
-        std::env::var_os(name).is_some_and(|v| self.value(OsStr::new(name), &v) != v)
+    /// The variables of this process that name the original, naming the
+    /// copy.
+    pub(crate) fn led(&self) -> BTreeMap<String, String> {
+        std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let led = self.value(&name, &value);
+                let changed = led != value;
+                changed.then(|| Some((name.into_string().ok()?, led.into_string().ok()?)))?
+            })
+            .collect()
     }
 
     fn value(&self, name: &OsStr, value: &OsStr) -> OsString {

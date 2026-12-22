@@ -2,7 +2,7 @@
 //! that run in it: one that serves the repository would show them the code
 //! as it is, not as it was made wrong in the copy.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use plumb_browser::browser::LaunchOptions;
 use plumb_build::driver::Driver;
@@ -15,11 +15,10 @@ use plumb_protocol::{
 use plumb_timeline::Store;
 use tokio::{net::TcpListener, runtime::Runtime};
 
-use crate::{snapshots, world, Wired};
+use crate::{snapshots, Wired};
 
-/// Variables that name code for a service to load. A slice's services are
-/// given the environment as it is.
-const CODE: [&str; 4] = ["PYTHONPATH", "NODE_PATH", "NODE_OPTIONS", "CLASSPATH"];
+/// How long ending the sessions a test left may take.
+const CLEAR_CEILING: Duration = Duration::from_secs(10);
 
 /// What the daemon that serves a copy takes from the engine it is made by.
 pub(crate) struct Beside<'a> {
@@ -32,10 +31,10 @@ pub(crate) struct Beside<'a> {
 impl Beside<'_> {
     /// A driver for `copy`, and the daemon its promoted tests run on.
     pub(crate) fn open(&self, driver: &Driver, copy: &Copy) -> Opened {
-        let serving = self.serve(driver, copy).unwrap_or_else(|e| {
-            eprintln!("plumb: no daemon for the copy of the repository: {e}");
-            None
-        });
+        let serving = self
+            .serve(driver, copy)
+            .map_err(|e| eprintln!("plumb: no daemon for the copy of the repository: {e}"))
+            .ok();
         let url = serving.as_ref().map(|s| s.url.as_str());
         Opened {
             driver: driver.for_copy(copy.root(), copy.places(), url),
@@ -43,13 +42,9 @@ impl Beside<'_> {
         }
     }
 
-    /// `None` when what it serves could be the original.
-    fn serve(&self, driver: &Driver, copy: &Copy) -> ToolResult<Option<Serving>> {
+    fn serve(&self, driver: &Driver, copy: &Copy) -> ToolResult<Serving> {
         let root = copy.root();
         let driver = driver.for_daemon_of_copy(root, copy.places());
-        if world::services(root)?.services.is_some() && CODE.iter().any(|v| driver.leads_from(v)) {
-            return Ok(None);
-        }
         let engine = Wired::new(driver, root.join("target/plumb/timelines"))?
             .with_browser(self.browser.clone())
             .keeping_browsers_warm();
@@ -67,11 +62,11 @@ impl Beside<'_> {
             .map_err(failed)?;
         let url = format!("ws://{}", listener.local_addr().map_err(failed)?);
         runtime.spawn(plumb_daemon::serve(listener, daemon.clone()));
-        Ok(Some(Serving {
+        Ok(Serving {
             url,
             daemon,
             runtime,
-        }))
+        })
     }
 }
 
@@ -80,6 +75,14 @@ struct Serving {
     url: String,
     daemon: Arc<Daemon>,
     runtime: Runtime,
+}
+
+impl plumb_gaps::Beside for Serving {
+    fn clear(&self) {
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(CLEAR_CEILING, self.daemon.end_sessions()).await;
+        });
+    }
 }
 
 impl Drop for Serving {

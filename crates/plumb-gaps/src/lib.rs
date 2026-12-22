@@ -32,7 +32,6 @@ pub mod copy;
 pub mod corrupt;
 
 use std::{
-    any::Any,
     collections::BTreeMap,
     path::Path,
     time::{Duration, Instant},
@@ -109,7 +108,7 @@ pub fn is_test(path: &str) -> bool {
 enum Ran {
     Passed {
         passed: Vec<String>,
-        skipped: usize,
+        skipped: Vec<String>,
         took: Duration,
     },
     Failed,
@@ -130,7 +129,14 @@ pub struct Opened {
     pub driver: Driver,
     /// What its tests need for as long as the copy is used, such as a
     /// daemon that serves it. Dropped before the copy is removed.
-    pub beside: Option<Box<dyn Any>>,
+    pub beside: Option<Box<dyn Beside>>,
+}
+
+/// What runs beside a copy's tests.
+pub trait Beside {
+    /// Ends what the tests that just ran left there: one that was stopped
+    /// at its limit could not.
+    fn clear(&self);
 }
 
 impl From<Driver> for Opened {
@@ -143,7 +149,7 @@ impl From<Driver> for Opened {
 }
 
 /// How a test says that Plumb failed it, not the app: with the kind of
-/// the daemon's error.
+/// the daemon's error, one of `TOOL_KINDS` in `client/ts/src/promoted.ts`.
 const TOOLS: [&str; 4] = [
     "tool_error",
     "not_implemented",
@@ -280,7 +286,7 @@ fn unfit(node: &Reached) -> Option<Verdict> {
 struct Bench {
     driver: Driver,
     /// Goes before the copy does.
-    _beside: Option<Box<dyn Any>>,
+    beside: Option<Box<dyn Beside>>,
     copy: Copy,
     until: Instant,
     /// What each node's tests did on the code as it is, or why they cannot
@@ -315,7 +321,7 @@ impl Bench {
         let Opened { driver, beside } = open(&copy);
         Ok(Bench {
             driver,
-            _beside: beside,
+            beside,
             copy,
             until,
             sound: BTreeMap::new(),
@@ -356,7 +362,14 @@ impl Bench {
                     return unknown(node, AGAIN);
                 }
                 let works = match self.run(node, None) {
-                    Ran::Passed { took, passed, .. } => Ok(Sound { took, passed }),
+                    Ran::Passed {
+                        took,
+                        mut passed,
+                        skipped,
+                    } => {
+                        passed.retain(|name| !skipped.contains(name));
+                        Ok(Sound { took, passed })
+                    }
                     Ran::Failed if self.littered => return Ok(None),
                     Ran::Failed => Err("its tests fail in a copy of the repository".into()),
                     Ran::Stopped | Ran::TimeUp => Err(TIME_UP.into()),
@@ -502,7 +515,7 @@ impl Bench {
                     passed, skipped, ..
                 } => {
                     all.0.extend(passed);
-                    all.1 += skipped;
+                    all.1 += skipped.len();
                 }
                 Ran::Failed | Ran::Stopped => return Ok(Said::Failed(node)),
                 Ran::TimeUp => return unknown(node, TIME_UP.into()),
@@ -560,10 +573,13 @@ impl Bench {
         }
         let left = self.left();
         let start = Instant::now();
-        let ran = match self
+        let ran = self
             .driver
-            .test_alone(&node.node, limit.unwrap_or(left).min(left))
-        {
+            .test_alone(&node.node, limit.unwrap_or(left).min(left));
+        if let Some(beside) = &self.beside {
+            beside.clear();
+        }
+        let ran = match ran {
             Ok(ran) => ran,
             Err(e) => return broken(e),
         };
@@ -590,12 +606,14 @@ impl Bench {
         }
         let skipped = |i: &&RunItem| i.outcome == ItemOutcome::Skipped;
         // How a promoted test says that it found no daemon to run on.
-        let alone = |i: RunItem| i.reason.is_some_and(|r| r.contains(NO_DAEMON));
-        if items.iter().filter(skipped).cloned().any(alone) {
+        let alone = |i: &RunItem| i.reason.as_deref().is_some_and(|r| r.contains(NO_DAEMON));
+        if items.iter().filter(skipped).any(alone) {
             return Ran::Broken("a test needs a Plumb daemon, and there is none for a copy".into());
         }
         // Tests that could tell before, and now cannot: once the code is
         // wrong whatever they say, and in the copy at first if Plumb is why.
+        // One that shares its name with a test that never runs cannot be
+        // told from it.
         let (could, wrong) = match self.sound.get(&node.node) {
             Some(Ok(sound)) => (&sound.passed, true),
             _ => (&node.passing, false),
@@ -609,14 +627,17 @@ impl Bench {
             let why = self.copy.unplaced(why);
             return Ran::Broken(format!("{} could not tell ({why})", i.name));
         }
-        let of = |outcome| items.iter().filter(move |i| i.outcome == outcome);
-        let passed: Vec<String> = of(ItemOutcome::Pass).map(|i| i.name.clone()).collect();
+        let of = |outcome| {
+            let such = items.iter().filter(move |i| i.outcome == outcome);
+            such.map(|i| i.name.clone()).collect::<Vec<_>>()
+        };
+        let passed = of(ItemOutcome::Pass);
         if passed.is_empty() {
             return Ran::Broken("none of its tests ran".into());
         }
         Ran::Passed {
             passed,
-            skipped: of(ItemOutcome::Skipped).count(),
+            skipped: of(ItemOutcome::Skipped),
             took: start.elapsed(),
         }
     }

@@ -304,6 +304,17 @@ impl Daemon {
         Ok(json!({}))
     }
 
+    /// Ends every session, as its client would: for clients that are gone.
+    pub async fn end_sessions(&self) {
+        let left: Vec<_> = {
+            let mut sessions = self.sessions.lock().expect("session map lock");
+            sessions.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in left {
+            let _ = detached(end(self.engine.clone(), self.runs.clone(), entry)).await;
+        }
+    }
+
     async fn tree_get(&self, session: &Session, params: TreeGetParams) -> EngineResult<Value> {
         let (version, whole) = self.engine.tree(session).await?;
         let (start, offset) = match &params.handle {

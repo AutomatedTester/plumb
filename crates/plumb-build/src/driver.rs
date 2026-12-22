@@ -113,14 +113,15 @@ impl Driver {
     pub fn for_daemon_of_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
         let lead = Lead::new(&self.root, root, places).set("PLUMB_URL", NO_DAEMON);
         let mut driver = Driver::new(root);
-        driver.commands = Commands::led(lead);
+        driver.commands = Commands::default().apart(lead);
         driver.with_adapters_found()
     }
 
-    /// Whether what this driver runs is led to a copy where this process's
-    /// variable `name` leads to the original.
-    pub fn leads_from(&self, name: &str) -> bool {
-        self.commands.lead_from(name)
+    /// The variables of this process that name another repository this
+    /// driver's is a copy of, naming the copy: for what is started without
+    /// this driver. None for one that is no copy.
+    pub fn led(&self) -> BTreeMap<String, String> {
+        self.commands.led()
     }
 
     fn with_adapters_found(self) -> Driver {
@@ -851,6 +852,16 @@ pub(crate) struct NodeResult {
 }
 
 impl NodeResult {
+    /// The tests that passed, less those that share a name with one that
+    /// was skipped.
+    pub(crate) fn passing(&self) -> Vec<String> {
+        let of = |outcome| self.items.iter().filter(move |i| i.outcome == outcome);
+        of(ItemOutcome::Pass)
+            .filter(|p| !of(ItemOutcome::Skipped).any(|s| s.name == p.name))
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
     pub(crate) fn passed(&self) -> bool {
         self.items
             .iter()

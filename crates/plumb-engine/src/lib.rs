@@ -185,14 +185,15 @@ impl Wired {
         let root = driver.root().to_path_buf();
         let world = world::load(&root)?;
         world::check(world.as_ref())?;
+        let led = driver.led();
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             asking: Arc::default(),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, world.clone(), root.clone()),
-            slices: Arc::new(slice::Slices::new(world.clone(), root.clone())),
+            browsers: browser::Browsers::new(None, world.clone(), root.clone(), led.clone()),
+            slices: Arc::new(slice::Slices::new(world.clone(), root.clone(), led)),
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
@@ -246,7 +247,7 @@ impl Wired {
     /// may be served at another origin each time.
     pub fn recording_tapes(self) -> Wired {
         snapshots::forget_recordings(&self.store);
-        let slices = slice::Slices::new(self.world.clone(), self.root.clone());
+        let slices = slice::Slices::new(self.world.clone(), self.root.clone(), self.driver.led());
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),

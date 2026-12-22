@@ -11,7 +11,7 @@
 //! page: see [`crate::slice`] and [`Front`].
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -379,6 +379,8 @@ pub(crate) struct Browsers {
     world: Option<World>,
     /// The repository root: fixture files and tapes are found from it.
     root: std::path::PathBuf,
+    /// See [`plumb_build::driver::Driver::led`].
+    led: BTreeMap<String, String>,
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
@@ -454,11 +456,13 @@ impl Browsers {
         options: Option<LaunchOptions>,
         world: Option<World>,
         root: std::path::PathBuf,
+        led: BTreeMap<String, String>,
     ) -> Self {
         Browsers {
             options,
             world,
             root,
+            led,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
             idle: Mutex::new(Vec::new()),
@@ -728,6 +732,7 @@ impl Browsers {
                         })),
                         clock: start_ms.map(|ms| Arc::new(slice::Position::new(ms))),
                         open: false,
+                        led: &self.led,
                         started,
                     };
                     let live = slice.raise(behind).await?;

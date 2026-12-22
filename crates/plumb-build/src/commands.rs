@@ -101,15 +101,9 @@ impl Commands {
         }
     }
 
-    /// Commands that stop on their own, led to a copy.
-    pub(crate) fn led(lead: Lead) -> Commands {
-        Commands::default().apart(lead)
-    }
-
-    /// Whether they are led away from what this process's variable of that
-    /// name says.
-    pub(crate) fn lead_from(&self, name: &str) -> bool {
-        self.lead.as_ref().is_some_and(|l| l.leads(name))
+    /// See [`Lead::led`]; none if they are not led.
+    pub(crate) fn led(&self) -> BTreeMap<String, String> {
+        self.lead.as_ref().map(|l| l.led()).unwrap_or_default()
     }
 
     /// Commands started from now on are stopped once `limit` is up, for as
