@@ -9,7 +9,6 @@ use std::{
 
 use plumb_protocol::{
     timeline::{trace_context, AnsweredBy, NetworkPhase},
-    tool::ToolError,
     world::{
         BodyEncoding, Fixture, FixtureResponse, NetworkMode, RequestMatch, Tape, TapeEntry,
         TapeRequest, TapeResponse, TapeStatus, World,

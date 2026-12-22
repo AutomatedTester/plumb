@@ -326,4 +326,34 @@ mod tests {
         let err = load(dir.path()).unwrap_err();
         assert!(err.to_string().contains("clok"), "{err}");
     }
+
+    #[test]
+    fn a_fault_that_could_reach_a_browser_s_requests_is_told_apart() {
+        let reaches = |fault: serde_json::Value| {
+            let world: World = serde_json::from_value(json!({"faults": [fault]})).unwrap();
+            faults_a_browser(&world)
+        };
+        for (fault, expected) in [
+            (json!({"kind": "drop", "match": {"url": "*"}}), true),
+            (
+                json!({"kind": "drop", "match": {"url": "*", "from": "browser"}}),
+                true,
+            ),
+            (
+                json!({"kind": "latency", "ms": 1, "match": {"url": "*", "from": "cart"}}),
+                false,
+            ),
+            (
+                json!({"kind": "partition", "between": ["browser", "cart"]}),
+                true,
+            ),
+            (
+                json!({"kind": "partition", "between": ["cart", "pricing"]}),
+                false,
+            ),
+        ] {
+            assert_eq!(reaches(fault.clone()), expected, "{fault}");
+        }
+        assert!(!faults_a_browser(&World::default()));
+    }
 }
