@@ -90,9 +90,10 @@ pub(crate) async fn check(
         error.data.choices = Some(choices.collect());
         return Err(error);
     }
-    let (root, world) = (engine.root.clone(), engine.world.clone());
+    let (root, world) = (engine.root.clone(), engine.world.now()?);
     let named = params.tapes.is_some();
-    let find = move || find(&root, world.as_ref(), params.tapes.as_deref());
+    let here = world.clone();
+    let find = move || find(&root, here.as_ref(), params.tapes.as_deref());
     let found = tokio::task::spawn_blocking(find)
         .await
         .map_err(|e| internal(format!("looking for tapes: {e}")))??;
@@ -114,7 +115,7 @@ pub(crate) async fn check(
     let check = Check {
         slices: engine.slices.clone(),
         store: engine.store.clone(),
-        world: engine.world.clone(),
+        world,
         service,
         direction: params.direction,
         run: run_id(),

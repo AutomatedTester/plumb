@@ -204,6 +204,33 @@ async fn a_tests_tape_and_the_worlds_fixtures_answer_its_requests() {
 }
 
 #[tokio::test]
+async fn a_session_runs_in_the_world_as_it_is_when_it_starts() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("/api/data"),
+    ));
+    let c = Client::new(dir.path(), options, false);
+    // The daemon is running when the fixture is added.
+    let config = dir.path().join("plumb.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let data = "\n[world.fixtures.data]\nmatch = { url = \"http://app.test/api/data\" }\n\
+                response = { json = { value = 42 } }\n";
+    std::fs::write(&config, before + data).unwrap();
+    let (s, run) = c.open("@x/app::added", "http://app.test/").await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let by = json!({"kind": "fixture", "name": "data"});
+    let events = events(&c, &run).await;
+    assert!(
+        events.iter().any(|e| e["body"]["answered_by"] == by),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
 async fn an_undeclared_request_fails_the_test_by_name() {
     let Some(options) = browser() else { return };
     let dir = repo(&page_fixture(
