@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
-import asyncio, http.server, json, os, signal, socket, sys, threading, time, urllib.request
+import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -147,7 +147,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             os.system("sleep 0.6")
             return self.answer(200, {"done": True})
         if self.path == "/poll":
-            threading.Thread(target=self.pricing, args=["/slow"], daemon=True).start()
+            # Asked before this answers, so that it is under way by then.
+            url = urllib.parse.urlsplit(os.environ["PLUMB_SERVICE_PRICING_URL"])
+            asked = http.client.HTTPConnection(url.netloc)
+            asked.request("GET", "/slow")
+            threading.Thread(target=lambda: asked.getresponse().read(), daemon=True).start()
             return self.answer(200, {})
         if self.path == "/both":
             got = []
