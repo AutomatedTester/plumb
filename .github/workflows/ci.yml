@@ -90,6 +90,9 @@ jobs:
           PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
           PLUMB_BROWSER: ${{ matrix.browser }}
           PLUMB_REQUIRE_BROWSER: "1"
+          # The runner has Postgres, so a test that needs it fails rather
+          # than skips when it cannot find it.
+          PLUMB_REQUIRE_POSTGRES: "1"
           # Log how long each cargo and npm command takes.
           PLUMB_TIMINGS: "1"
           # Keep what each command printed, such as a hung test's node

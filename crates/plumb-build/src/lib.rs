@@ -9,6 +9,7 @@
 //! - [`driver::Driver`] builds and tests through the adapters, skipping a
 //!   node whose hash and last (passing) result are unchanged, and
 //!   [`driver::Watcher`] reruns what a change affects.
+//! - [`impact`] says which nodes' tests a change since a commit reaches.
 //!
 //! [`Unimplemented`] remains for callers that want an adapter that answers
 //! every call with a tool error.
@@ -18,6 +19,7 @@ pub mod components;
 pub mod driver;
 pub mod files;
 pub mod graph;
+pub mod impact;
 pub mod junit;
 pub mod npm;
 pub mod python;
@@ -25,6 +27,7 @@ mod timing;
 pub mod world;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use plumb_protocol::{
     protocol::RunItem,
@@ -52,6 +55,26 @@ pub struct Target {
     /// Facts outside the files that change what the target does, such as a
     /// compiler version or an environment variable, also fed to its hash.
     pub stamps: Vec<String>,
+}
+
+/// One node's test results, and how long they took where that is known.
+pub type Timed = (ToolResult<Vec<RunItem>>, Option<Duration>);
+
+/// Runs `test` for each node in turn, timing each.
+pub(crate) fn one_by_one(
+    nodes: &[&[String]],
+    hashes: &[&str],
+    test: impl Fn(&[String], &str) -> ToolResult<Vec<RunItem>>,
+) -> Vec<Timed> {
+    nodes
+        .iter()
+        .zip(hashes)
+        .map(|(targets, hash)| {
+            let start = Instant::now();
+            let ran = test(targets, hash);
+            (ran, Some(start.elapsed()))
+        })
+        .collect()
 }
 
 /// Wraps one ecosystem's existing build and test tools.
@@ -83,6 +106,16 @@ pub trait BuildAdapter: Send + Sync {
     ) -> Vec<ToolResult<Vec<RunItem>>> {
         let _ = hashes;
         self.test_nodes(nodes)
+    }
+    /// [`test_hashed_nodes`](Self::test_hashed_nodes), with how long each
+    /// node's tests took where the adapter can tell, so tests can be
+    /// ordered by what they cost. By default only a node run by itself is
+    /// timed.
+    fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        let start = Instant::now();
+        let ran = self.test_hashed_nodes(nodes, hashes);
+        let took = (nodes.len() == 1).then(|| start.elapsed());
+        ran.into_iter().map(|r| (r, took)).collect()
     }
     /// Runs the project's static checks (formatting, lints, type checks)
     /// over the whole project, one item per check. None by default.
