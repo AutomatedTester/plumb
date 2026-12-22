@@ -244,7 +244,11 @@ async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
 /// Starts `plumb up` with `args` in a repo of its own and returns it with
 /// the URL it listens on.
 fn up(args: &[&str]) -> (KillOnDrop, tempfile::TempDir, String) {
-    let repo = tempfile::tempdir().unwrap();
+    up_in(tempfile::tempdir().unwrap(), args)
+}
+
+/// [`up`] in `repo`.
+fn up_in(repo: tempfile::TempDir, args: &[&str]) -> (KillOnDrop, tempfile::TempDir, String) {
     let mut child = KillOnDrop(
         plumb()
             .current_dir(repo.path())
@@ -850,4 +854,39 @@ fn watch_with_an_unreachable_daemon_is_a_tool_error() {
     let (code, _, err) = run_in(repo.path(), &["watch", "--daemon", &format!("ws://{addr}")]);
     assert_eq!(code, 3, "{err}");
     assert!(err.contains("cannot reach"), "{err}");
+}
+
+#[tokio::test]
+async fn up_tells_the_test_scripts_it_runs_where_it_listens() {
+    // A promoted test in the script connects to PLUMB_URL, so it must be
+    // this daemon's.
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["app"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.path().join("app")).unwrap();
+    std::fs::write(
+        repo.path().join("app/package.json"),
+        r#"{"name":"@x/app","scripts":{"test":"node -e \"require('fs').writeFileSync('url.txt', process.env.PLUMB_URL ?? 'none')\""}}"#,
+    )
+    .unwrap();
+    let (child, repo, url) = up_in(repo, &[]);
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "test.run",
+                         "params": {"selection": "all"}});
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    let reply = loop {
+        if let Message::Text(t) = socket.next().await.unwrap().unwrap() {
+            break serde_json::from_str::<Value>(&t).unwrap();
+        }
+    };
+    drop(child);
+    assert!(reply.get("result").is_some(), "{reply}");
+    let seen = std::fs::read_to_string(repo.path().join("app/url.txt")).unwrap();
+    assert_eq!(seen, url);
 }
