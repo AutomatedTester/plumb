@@ -227,6 +227,28 @@ fn a_function_that_never_ends_when_wrong_is_noticed() {
     assert_eq!(found, [("next".into(), Verdict::Noticed)]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_build_that_goes_by_dates_builds_each_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.js"), "").unwrap();
+    let copy = Copy::of(dir.path()).unwrap();
+    let date = |copy: &Copy| {
+        let file = fs::metadata(copy.root().join("a.js")).unwrap();
+        file.modified().unwrap()
+    };
+    copy.write("a.js", "1").unwrap();
+    let first = date(&copy);
+    copy.write("a.js", "2").unwrap();
+    assert!(date(&copy) >= first + Duration::from_secs(2));
+    // However long the tests between two writes take, what was built
+    // meanwhile is older than the next.
+    std::thread::sleep(Duration::from_millis(6500));
+    let built = std::time::SystemTime::now();
+    copy.write("a.js", "3").unwrap();
+    assert!(date(&copy) >= built);
+}
+
 /// A copied environment leads to the copy: what an editable install names
 /// is the original's place.
 #[cfg(unix)]
@@ -247,12 +269,27 @@ fn a_copied_python_environment_imports_the_copy() {
         .next()
         .unwrap();
     let packages = lib.unwrap().path().join("site-packages");
-    let editable = format!("{}\n", root.join("src").display());
+    // The second is another place, whose name only starts the same.
+    let editable = format!(
+        "{}\n{}-lib/src\n",
+        root.join("src").display(),
+        root.display()
+    );
     fs::write(packages.join("__editable__.app-1.pth"), &editable).unwrap();
     let script = format!("#!{}\n", root.join(".venv/bin/python").display());
     fs::write(root.join(".venv/bin/app"), script).unwrap();
 
+    // An environment kept elsewhere is copied too, with the links in it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let kept = elsewhere.path().canonicalize().unwrap().join("env");
+    fs::rename(root.join(".venv"), &kept).unwrap();
+    let packages = kept.join(packages.strip_prefix(root.join(".venv")).unwrap());
+    let _ = std::os::unix::fs::symlink("lib", kept.join("lib64"));
+    std::os::unix::fs::symlink(&kept, root.join(".venv")).unwrap();
+
     let copy = Copy::of(&root).unwrap();
+    let lib64 = copy.root().join(".venv/lib64").canonicalize().unwrap();
+    assert_eq!(lib64, copy.root().join(".venv/lib"));
     copy.write("src/app.py", "HERE = 'copy'\n").unwrap();
     let out = Command::new(copy.root().join(".venv/bin/python"))
         .args(["-c", "import app; print(app.HERE)"])
@@ -265,10 +302,11 @@ fn a_copied_python_environment_imports_the_copy() {
     );
     let script = fs::read_to_string(copy.root().join(".venv/bin/app")).unwrap();
     assert!(script.contains(&*copy.root().to_string_lossy()), "{script}");
-    assert_eq!(
-        fs::read_to_string(packages.join("__editable__.app-1.pth")).unwrap(),
-        editable
-    );
+    let in_copy = lib64.join(packages.strip_prefix(kept.join("lib")).unwrap());
+    let path_file = |at: &Path| fs::read_to_string(at.join("__editable__.app-1.pth")).unwrap();
+    let sibling = format!("\n{}-lib/src\n", root.display());
+    assert!(path_file(&in_copy).ends_with(&sibling), "it is not copied");
+    assert_eq!(path_file(&packages), editable);
 }
 
 const LONG: Duration = Duration::from_secs(600);
@@ -361,7 +399,7 @@ fn what_cannot_be_told_is_unknown_and_never_unnoticed() {
     let repo = Repo::new("import app\n", "");
     assert!(why(&repo, LONG).contains("not passed on this code"));
     repo.test();
-    assert!(why(&repo, Duration::ZERO).contains("were up"));
+    assert!(why(&repo, Duration::ZERO).contains("was up"));
 
     // Passes here and fails in the copy: failing there says nothing.
     let here = repo.0.path().canonicalize().unwrap();
