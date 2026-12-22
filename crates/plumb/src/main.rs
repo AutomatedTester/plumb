@@ -155,7 +155,10 @@ enum Command {
         /// each changed function in a copy of the repository and run its
         /// tests there. The broken code runs as you, with your environment,
         /// network and databases, so a check that keeps a test from doing
-        /// harm may be what is broken.
+        /// harm may be what is broken. To use other services, set the
+        /// variables that name them on this command, or on `plumb up` with
+        /// --daemon (docs/adopting.md, "Service addresses come from the
+        /// environment").
         #[arg(long)]
         unverified: bool,
         /// Byte budget for the reply.
