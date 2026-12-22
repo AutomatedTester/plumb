@@ -46,7 +46,8 @@ const INSTRUCTIONS: &str = "Each tool is one Plumb protocol method (spec/agents.
 Start with session_new, drive the app with app_open, tree_get and act_perform, check with \
 assert_state, and end with session_end. A failed call returns Plumb's error: its kind, and the \
 next calls that would work, each with why. A reply cut to fit max_bytes lists handles; read \
-each as the resource plumb://handle/<handle>, or with handle_read.";
+each as the resource plumb://handle/<handle>, or with handle_read. A divergence's frames are \
+resources too, read as images.";
 
 /// Answers protocol calls, normally by forwarding them to a daemon.
 #[async_trait]
@@ -226,9 +227,9 @@ async fn request(
             "name": "handle",
             "title": "A part a bounded reply cut",
             "description": "What a reply cut to fit max_bytes left out, by the handle it listed \
-                            (read through handle.read). It lasts as long as its run; a tree's \
-                            only while the tree keeps that version.",
-            "mimeType": "application/json",
+                            (read through handle.read), as JSON; or a divergence's frame, as \
+                            an image. It lasts as long as its run; a tree's only while the \
+                            tree keeps that version.",
         }]})),
         "resources/read" => resources_read(params, backend).await,
         other => Err(RpcError::new(
@@ -299,8 +300,10 @@ async fn tools_call(
             let mut content = vec![json!({"type": "text", "text": result.to_string()})];
             content.extend(handle_links(&result).into_iter().map(|link| {
                 json!({"type": "text", "text": format!(
-                    "Cut to fit max_bytes; read the rest as the resource {}",
-                    link["uri"].as_str().unwrap_or_default()
+                    "{} Read it as the resource {} ({}).",
+                    link["description"].as_str().unwrap_or_default(),
+                    link["uri"].as_str().unwrap_or_default(),
+                    link["mimeType"].as_str().unwrap_or_default(),
                 )})
             }));
             json!({"content": content, "isError": false})
@@ -312,9 +315,10 @@ async fn tools_call(
     })
 }
 
-/// A resource link for each handle a cut reply lists.
+/// A resource link for each handle a cut reply lists, and for each frame
+/// of a divergence that has one.
 fn handle_links(result: &Value) -> Vec<Value> {
-    result
+    let cut = result
         .get("handles")
         .and_then(Value::as_array)
         .into_iter()
@@ -328,9 +332,36 @@ fn handle_links(result: &Value) -> Vec<Value> {
                 "description": "A part this reply cut to fit max_bytes.",
                 "mimeType": "application/json",
             })
-        })
-        .collect()
+        });
+    let frames = FRAMES.into_iter().filter_map(|(which, description)| {
+        let handle = result["first"]["frames"][which]["handle"].as_str()?;
+        Some(json!({
+            "type": "resource_link",
+            "uri": format!("{HANDLE_URI}{handle}"),
+            "name": handle,
+            "description": description,
+            "mimeType": FRAME_MEDIA_TYPE,
+        }))
+    });
+    cut.chain(frames).collect()
 }
+
+/// A divergence's frames (`DivergenceFrames`), each with what it shows.
+const FRAMES: [(&str, &str); 4] = [
+    ("before", "The page just before the first difference."),
+    ("after", "The page just after the first difference."),
+    (
+        "baseline_before",
+        "The baseline's page just before the first difference.",
+    ),
+    (
+        "baseline_after",
+        "The baseline's page just after the first difference.",
+    ),
+];
+
+/// What a frame's handle reads, as `spec/agents.md` says.
+const FRAME_MEDIA_TYPE: &str = "image/png";
 
 async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
     let uri = params
@@ -343,15 +374,32 @@ async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, R
             format!("{uri:?} is not a Plumb resource; resources are {HANDLE_URI}<handle>"),
         )
     })?;
-    match backend
+    let mut read = backend
         .call(Method::HandleRead, json!({"handle": handle}))
-        .await
-    {
-        Ok(part) => Ok(json!({"contents": [{
-            "uri": uri,
-            "mimeType": "application/json",
-            "text": part.to_string(),
-        }]})),
+        .await;
+    // Stored bytes, such as a frame's image, are never cut: when the
+    // default budget has no room for them, the daemon names the same read
+    // with room for the whole of it. A resource is read whole, so take it.
+    if let Some(params) = read.as_ref().err().and_then(|e| room_for(e, handle)) {
+        read = backend.call(Method::HandleRead, params).await;
+    }
+    match read {
+        // Stored bytes come as base64 with their media type; anything
+        // else is JSON.
+        Ok(part) => Ok(
+            json!({"contents": [match (part["media_type"].as_str(), part["value"].as_str()) {
+                (Some(media_type), Some(base64)) => json!({
+                    "uri": uri,
+                    "mimeType": media_type,
+                    "blob": base64,
+                }),
+                _ => json!({
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": part.to_string(),
+                }),
+            }]}),
+        ),
         Err(error) => Err(RpcError {
             code: match error.data.kind {
                 ErrorKind::NotFound => RESOURCE_NOT_FOUND,
@@ -361,6 +409,21 @@ async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, R
             data: Some(serde_json::to_value(&error.data).expect("errors always serialize")),
         }),
     }
+}
+
+/// The params of the read an `invalid_params` error names for the same
+/// handle with a larger `max_bytes`, if it names one.
+fn room_for(error: &Error, handle: &str) -> Option<Value> {
+    if error.data.kind != ErrorKind::InvalidParams {
+        return None;
+    }
+    error.data.next.iter().find_map(|next| {
+        let params = next.params.as_ref()?;
+        (next.method == Method::HandleRead
+            && params["handle"] == handle
+            && params["max_bytes"].is_u64())
+        .then(|| params.clone())
+    })
 }
 
 impl RpcError {
