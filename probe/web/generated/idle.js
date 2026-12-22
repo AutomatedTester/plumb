@@ -73,8 +73,8 @@ var __plumbIdle = (() => {
     #checks = [];
     #nextId = 1;
     #scheduled = false;
-    /** Where the page has set off for, and what ends the wait for it. */
-    #leaving;
+    /** Where the page has set off for, and what ends each wait. */
+    #leaving = /* @__PURE__ */ new Set();
     /** What was last reported: "idle", the busy reasons, or nothing yet. */
     #last = "idle";
     /**
@@ -126,22 +126,23 @@ var __plumbIdle = (() => {
     }
     /**
      * Marks the page as on its way to `url`. Call the returned function if
-     * the page hears that it is staying after all.
+     * the page hears that this navigation is over.
      */
     leaving(url) {
-      this.#leaving?.end();
       const leaving = { url, end: this.begin("navigation") };
-      this.#leaving = leaving;
+      this.#leaving.add(leaving);
       return () => {
         leaving.end();
-        if (this.#leaving === leaving) this.#leaving = void 0;
+        this.#leaving.delete(leaving);
       };
     }
-    /** Ends the wait for `url`, if that is still where the page is going. */
+    /** Ends the wait for `url`, or for every URL. */
     staying(url) {
-      if (this.#leaving?.url !== url) return;
-      this.#leaving.end();
-      this.#leaving = void 0;
+      for (const leaving of this.#leaving) {
+        if (url !== void 0 && leaving.url !== url) continue;
+        leaving.end();
+        this.#leaving.delete(leaving);
+      }
     }
     /** App-declared work. Periodic work is ignored. */
     register(work, periodic) {
@@ -422,23 +423,28 @@ var __plumbIdle = (() => {
   function trackLeaving(win, tracker, setTimeout) {
     const navigation = win.navigation;
     if (!navigation) return;
-    let stay;
     let settingOff;
+    const leaving = /* @__PURE__ */ new WeakMap();
     navigation.addEventListener("navigate", (e) => {
+      if (e.destination.sameDocument) {
+        if (e.hashChange) settingOff?.();
+        return;
+      }
       settingOff?.();
-      if (e.destination.sameDocument || typeof e.downloadRequest === "string") return;
-      if (!BRINGS_A_PAGE.test(e.destination.url)) return;
-      const mine = tracker.leaving(e.destination.url);
-      stay = mine;
-      e.signal.addEventListener("abort", mine);
-      const intercept = e.intercept;
-      if (!intercept) return;
-      e.intercept = (...options) => {
-        intercept.apply(e, options);
-        mine();
-      };
+      if (typeof e.downloadRequest === "string" || !BRINGS_A_PAGE.test(e.destination.url)) return;
+      const over = tracker.leaving(e.destination.url);
+      leaving.set(e, over);
+      e.signal.addEventListener("abort", over);
     });
-    win.addEventListener("pagehide", () => stay?.(), { capture: true, passive: true });
+    const event = win.NavigateEvent?.prototype;
+    const intercept = event?.intercept;
+    if (event && intercept) {
+      event.intercept = function(...options) {
+        intercept.apply(this, options);
+        leaving.get(this)?.();
+      };
+    }
+    win.addEventListener("pagehide", () => tracker.staying(), { capture: true, passive: true });
     const mayLeave = (reason) => {
       settingOff?.();
       const end = tracker.begin(reason);

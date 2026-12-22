@@ -214,6 +214,10 @@ test("an event the page dispatches itself is not marked as an input", async () =
 function navigable() {
   const w = fakeWindow();
   const navigates: Array<(e?: unknown) => void> = [];
+  class NavigateEvent {
+    intercept(_options?: unknown) {}
+  }
+  w.win.NavigateEvent = NavigateEvent;
   w.win.navigation = {
     addEventListener: (_: string, cb: (e?: unknown) => void) => navigates.push(cb),
   };
@@ -228,14 +232,14 @@ function navigable() {
     /** Runs the timers set for this long. */
     after: (ms: number) => timers.filter((timer) => timer.ms === ms).forEach((timer) => timer.cb()),
     /** Sets off for a URL; the event returned aborts it or takes it over. */
-    navigate: (url: string, more: { sameDocument?: boolean; downloadRequest?: string } = {}) => {
-      const event = {
+    navigate: (url: string, more: { sameDocument?: boolean; hashChange?: boolean; downloadRequest?: string } = {}) => {
+      const event = Object.assign(new NavigateEvent(), {
+        hashChange: more.hashChange ?? false,
         destination: { url, sameDocument: more.sameDocument ?? false },
         downloadRequest: more.downloadRequest ?? null,
         abort: () => {},
         signal: { addEventListener: (_: string, cb: () => void) => (event.abort = cb) },
-        intercept: (_options?: unknown) => {},
-      };
+      });
       navigates.forEach((cb) => cb(event));
       return event;
     },
@@ -287,6 +291,26 @@ test("a form is busy from gathering its data until it sets off", async () => {
   await tick();
   assert.deepEqual(p.sent, [{ type: "busy", reasons: ["form"] }]);
   p.navigate("http://a.test/x");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), LEAVING);
+});
+
+test("a script's pushState does not end a form's wait, a link's fragment does", async () => {
+  const p = navigable();
+  p.fire("formdata");
+  p.navigate("http://a.test/step", { sameDocument: true });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["form"] });
+  p.click();
+  p.navigate("http://a.test/#x", { sameDocument: true, hashChange: true });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), IDLE);
+});
+
+test("a navigation in flight outlasts one the page takes over", async () => {
+  const p = navigable();
+  p.navigate("http://a.test/x");
+  p.navigate("http://a.test/y").intercept();
   await tick();
   assert.deepEqual(p.sent.at(-1), LEAVING);
 });

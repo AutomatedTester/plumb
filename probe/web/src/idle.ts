@@ -66,8 +66,8 @@ export class IdleTracker {
   readonly #checks: Array<() => string[]> = [];
   #nextId = 1;
   #scheduled = false;
-  /** Where the page has set off for, and what ends the wait for it. */
-  #leaving: { url: string; end: () => void } | undefined;
+  /** Where the page has set off for, and what ends each wait. */
+  readonly #leaving = new Set<{ url: string; end: () => void }>();
   /** What was last reported: "idle", the busy reasons, or nothing yet. */
   #last: string | undefined = "idle";
 
@@ -130,23 +130,24 @@ export class IdleTracker {
 
   /**
    * Marks the page as on its way to `url`. Call the returned function if
-   * the page hears that it is staying after all.
+   * the page hears that this navigation is over.
    */
   leaving(url: string): () => void {
-    this.#leaving?.end();
     const leaving = { url, end: this.begin("navigation") };
-    this.#leaving = leaving;
+    this.#leaving.add(leaving);
     return () => {
       leaving.end();
-      if (this.#leaving === leaving) this.#leaving = undefined;
+      this.#leaving.delete(leaving);
     };
   }
 
-  /** Ends the wait for `url`, if that is still where the page is going. */
-  staying(url: string): void {
-    if (this.#leaving?.url !== url) return;
-    this.#leaving.end();
-    this.#leaving = undefined;
+  /** Ends the wait for `url`, or for every URL. */
+  staying(url?: string): void {
+    for (const leaving of this.#leaving) {
+      if (url !== undefined && leaving.url !== url) continue;
+      leaving.end();
+      this.#leaving.delete(leaving);
+    }
   }
 
   /** App-declared work. Periodic work is ignored. */
@@ -212,6 +213,7 @@ interface IdleWindow {
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   top?: unknown;
   closed?: boolean;
+  NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
   navigation?: { addEventListener: (type: string, cb: (e: NavigateLike) => void) => void };
   CSS?: { supports?: (property: string, value: string) => boolean };
   getComputedStyle?: (el: never) => { overflowX: string; overflowY: string };
@@ -233,10 +235,10 @@ interface IdleWindow {
 /** The Navigation API's `navigate` event. */
 interface NavigateLike {
   destination: { url: string; sameDocument: boolean };
+  hashChange?: boolean;
   /** The file name a download link asks for; null if it is not one. */
   downloadRequest?: string | null;
   signal: { addEventListener: (type: string, cb: () => void) => void };
-  intercept?: (...options: unknown[]) => void;
 }
 
 /** How much of an image's URL its busy reason keeps (a `data:` URL can be huge). */
@@ -603,26 +605,34 @@ function trackLeaving(
 ): void {
   const navigation = win.navigation;
   if (!navigation) return;
-  let stay: (() => void) | undefined;
   let settingOff: (() => void) | undefined;
+  const leaving = new WeakMap<object, () => void>();
   navigation.addEventListener("navigate", (e) => {
+    if (e.destination.sameDocument) {
+      // A link to a fragment has arrived; a script's `pushState` says
+      // nothing of where the link or form it runs for is going.
+      if (e.hashChange) settingOff?.();
+      return;
+    }
     settingOff?.();
-    if (e.destination.sameDocument || typeof e.downloadRequest === "string") return;
-    if (!BRINGS_A_PAGE.test(e.destination.url)) return;
-    const mine = tracker.leaving(e.destination.url);
-    stay = mine;
-    e.signal.addEventListener("abort", mine);
-    // A page that takes the navigation over is not leaving. What its
-    // handler starts is tracked like any other work.
-    const intercept = e.intercept;
-    if (!intercept) return;
-    e.intercept = (...options) => {
-      intercept.apply(e, options);
-      mine();
-    };
+    if (typeof e.downloadRequest === "string" || !BRINGS_A_PAGE.test(e.destination.url)) return;
+    // One that this one replaces hears that it was aborted.
+    const over = tracker.leaving(e.destination.url);
+    leaving.set(e, over);
+    e.signal.addEventListener("abort", over);
   });
+  // A page that takes the navigation over is not leaving. What its handler
+  // starts is tracked like any other work.
+  const event = win.NavigateEvent?.prototype;
+  const intercept = event?.intercept;
+  if (event && intercept) {
+    event.intercept = function (this: object, ...options: unknown[]) {
+      intercept.apply(this, options);
+      leaving.get(this)?.();
+    };
+  }
   // From here on installInputs holds the page, until it is shown again.
-  win.addEventListener("pagehide", () => stay?.(), { capture: true, passive: true });
+  win.addEventListener("pagehide", () => tracker.staying(), { capture: true, passive: true });
 
   // A form gathers its data at once, and a link hears its click, but the
   // browser can set off in a later task, and the page go idle in between.

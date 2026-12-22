@@ -123,10 +123,13 @@ fn home() -> String {
                     <a href='/file/60'>Download</a> <a href='/nothing/60'>Ping</a>\
                     <a href='/mail/60'>Mail</a> <a href='data:text/html,x'>Blocked</a>\
                     <a href='/refused'>Refused</a> <a href='/routed'>Routed</a>\
+                    <a href='/called'>Called</a>\
                     <form action='/receipt/60' target=_blank><button>New tab</button></form>\
                     <script>navigation.addEventListener('navigate', (e) => {\
                       if (e.destination.url.endsWith('/routed'))\
                         e.intercept({handler: () => new Promise(() => {})});\
+                      if (e.destination.url.endsWith('/called'))\
+                        NavigateEvent.prototype.intercept.call(e, {handler: () => new Promise(() => {})});\
                     })</script>\
                     <button onclick='this.textContent = \"Pressed\"'>Press</button>"
         .to_owned();
@@ -134,6 +137,10 @@ fn home() -> String {
         html += &format!(
             "<p><a href='/receipt/{delay}'>Link {delay}</a>\
              <button onclick=\"location.href = '/receipt/{delay}'\">Script {delay}</button>\
+             <button onclick=\"location.href = '/other/{delay}'; \
+             location.href = '/receipt/{delay}'\">Twice {delay}</button>\
+             <button onclick=\"location.href = '/receipt/{delay}'; \
+             setTimeout(() => location.href = '/receipt/{delay}', 10)\">Again {delay}</button>\
              <form action='/receipt/{delay}'><input name=q aria-label='Form {delay}'></form>"
         );
     }
@@ -253,11 +260,13 @@ async fn an_action_that_leads_to_another_page_settles_there() {
             .await;
         assert_eq!(page, "Receipt", "link, {delay} ms");
 
-        app.open().await;
-        let page = app
-            .act(Intent::Tap, "button", &format!("Script {delay}"), None)
-            .await;
-        assert_eq!(page, "Receipt", "script, {delay} ms");
+        for script in ["Script", "Twice", "Again"] {
+            app.open().await;
+            let page = app
+                .act(Intent::Tap, "button", &format!("{script} {delay}"), None)
+                .await;
+            assert_eq!(page, "Receipt", "{script}, {delay} ms");
+        }
 
         app.open().await;
         let field = format!("Form {delay}");
@@ -282,6 +291,7 @@ async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
         ("link", "Blocked"),
         ("link", "Refused"),
         ("link", "Routed"),
+        ("link", "Called"),
         ("button", "New tab"),
     ] {
         app.open().await;

@@ -90,13 +90,21 @@ impl Navigations {
 
 /// Whether an event of a navigation, not its start, says it brings no page.
 fn brings_no_page(event: &BidiEvent) -> bool {
-    if event.method != "network.responseStarted" {
+    match event.method.as_str() {
+        // When a second navigation replaces the first, Firefox reports the
+        // first one's request as aborted, under the second one's id.
+        "network.fetchError" => return event.params["errorText"] != "NS_BINDING_ABORTED",
+        "network.responseStarted" => {}
+        _ => return true,
+    }
+    let response = &event.params["response"];
+    let status = response["status"].as_u64();
+    if matches!(status, Some(204 | 205)) {
         return true;
     }
     // Firefox says nothing more once a redirect hands over to another
     // program, such as `mailto:`.
-    let response = &event.params["response"];
-    let redirects = matches!(response["status"].as_u64(), Some(300..=399));
+    let redirects = matches!(status, Some(300..=399));
     let headers = response["headers"].as_array().into_iter().flatten();
     let is_location = |name: &str| name.eq_ignore_ascii_case("location");
     redirects
@@ -177,7 +185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_redirect_out_of_the_browser_brings_no_page() {
+    async fn only_no_content_or_a_redirect_out_of_the_browser_brings_no_page() {
         let response = |status: u64, location: &str| {
             let location =
                 json!({"name": "Location", "value": {"type": "string", "value": location}});
@@ -197,17 +205,20 @@ mod tests {
             let events = vec![started("1", "/x"), response(status, location)];
             assert_eq!(after(events).await, None, "{status} {location}");
         }
-        let events = vec![started("1", "/x"), response(302, "mailto:a@b.test")];
-        assert_eq!(after(events).await.as_deref(), Some("/x"));
+        for (status, location) in [(204, ""), (205, ""), (302, "mailto:a@b.test")] {
+            let events = vec![started("1", "/x"), response(status, location)];
+            let url = after(events).await;
+            assert_eq!(url.as_deref(), Some("/x"), "{status} {location}");
+        }
     }
 
     #[tokio::test]
-    async fn a_request_that_fails_brings_no_page() {
-        let events = vec![
-            started("1", "/x"),
-            event("network.fetchError", "1", json!({})),
-        ];
+    async fn a_request_that_fails_brings_no_page_unless_another_replaced_it() {
+        let failed = |why: &str| event("network.fetchError", "1", json!({"errorText": why}));
+        let events = vec![started("1", "/x"), failed("NS_ERROR_NET_RESET")];
         assert_eq!(after(events).await.as_deref(), Some("/x"));
+        let events = vec![started("1", "/x"), failed("NS_BINDING_ABORTED")];
+        assert_eq!(after(events).await, None);
     }
 
     #[tokio::test]
