@@ -54,6 +54,9 @@ impl Backend for Fake {
                     ]),
                 ),
             },
+            Method::HandleRead if params["handle"] == "h:f.odd" => Ok(
+                json!({"value": {"not": "bytes"}, "media_type": "image/png", "bytes": 30, "handles": []}),
+            ),
             Method::HandleRead => Ok(json!({"value": [], "bytes": 2, "handles": []})),
             Method::TimelineDiverge => Ok(json!({
                 "outcome": "diverged",
@@ -299,6 +302,42 @@ async fn a_frame_is_read_as_an_image() {
             json!({"handle": "h:f.1", "max_bytes": 90})
         )
     );
+}
+
+#[tokio::test]
+async fn a_handle_with_a_media_type_but_no_bytes_reads_as_json() {
+    let mut peer = Peer::start(Arc::default());
+    let uri = format!("{HANDLE_URI}h:f.odd");
+    let read = peer.request(1, "resources/read", json!({"uri": uri})).await;
+    let content = &read["result"]["contents"][0];
+    assert_eq!(content["mimeType"], "application/json", "{read}");
+    assert!(content.get("blob").is_none(), "{read}");
+}
+
+#[tokio::test]
+async fn an_older_client_is_told_a_frame_is_an_image_not_a_cut() {
+    let mut peer = Peer::start(Arc::default());
+    peer.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}}),
+    )
+    .await;
+    let reply = peer
+        .request(
+            2,
+            "tools/call",
+            json!({"name": "timeline_diverge", "arguments": {"run": "r1"}}),
+        )
+        .await;
+    let content = reply["result"]["content"].as_array().unwrap();
+    let frame = content
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .find(|t| t.contains(&format!("{HANDLE_URI}h:f.1")))
+        .expect("the frame is named");
+    assert!(!frame.contains("Cut to fit"), "{frame}");
+    assert!(frame.contains("image/png"), "{frame}");
 }
 
 #[tokio::test]
