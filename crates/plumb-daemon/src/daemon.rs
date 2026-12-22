@@ -14,10 +14,10 @@ use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
-        HandleReadParams, HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node,
-        Outcome, RunItem, RunPoint, RunResult, SessionForkParams, SessionForkResult,
-        SessionNewParams, SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef,
-        SessionSnapshot, TimelineQueryParams, TreeGetParams, TreeOp,
+        HandleReadParams, HttpSendResult, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
+        RunPoint, RunResult, SessionForkParams, SessionForkResult, SessionNewParams,
+        SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef, SessionSnapshot,
+        TimelineQueryParams, TreeGetParams, TreeOp,
     },
     timeline::Event,
 };
@@ -383,6 +383,10 @@ impl Daemon {
         for (i, step) in replay.iter().enumerate() {
             let mut call = step.params.clone();
             call["session"] = Value::from(session.id.clone());
+            // How much of an answer the run read is nothing a replay needs.
+            if let Some(call) = call.as_object_mut() {
+                call.remove("max_bytes");
+            }
             let what = || {
                 let on = step
                     .params
@@ -876,12 +880,24 @@ impl Daemon {
             params: params.clone(),
             end: None,
         };
+        let budget = params.get("max_bytes").and_then(Value::as_u64);
         let result = self.dispatch_on(&entry, method, params).await?;
         if promote::kept(method, &result) {
             if step.replayed() {
                 step.end = self.last_seq(&entry).await;
             }
             entry.steps.lock().expect("steps lock").push(step);
+        }
+        if method == Method::HttpSend {
+            // Cut only once the request is a step: it reached the service
+            // even when its answer does not fit.
+            let result: HttpSendResult = serde_json::from_value(result).map_err(|e| {
+                Error::new(
+                    ErrorKind::ToolError,
+                    format!("the engine's http.send answer: {e}"),
+                )
+            })?;
+            return self.http_reply(result, budget.unwrap_or(DEFAULT_MAX_BYTES));
         }
         Ok(result)
     }
@@ -969,10 +985,8 @@ impl Daemon {
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
             Method::HttpSend => {
-                let params: HttpSendParams = decode(params)?;
-                let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-                let result = engine.http_send(session, params).await?;
-                self.http_reply(result, budget)
+                // Whole: call_on cuts it to max_bytes once it is a step.
+                to_value(engine.http_send(session, decode(params)?).await?)
             }
             Method::ComponentMount => {
                 to_value(engine.component_mount(session, decode(params)?).await?)
