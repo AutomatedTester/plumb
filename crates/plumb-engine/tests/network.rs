@@ -334,3 +334,186 @@ async fn a_warm_browser_keeps_nothing_of_the_session_before() {
     assert_eq!(launches.count(), 1);
     c.daemon.shutdown().await;
 }
+
+/// The run's events, whole.
+async fn events(c: &Client, run: &str) -> Vec<Value> {
+    c.ok(Method::TimelineQuery, json!({"run": run})).await["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn what_an_action_leads_to_carries_its_trace() {
+    let Some(options) = browser() else { return };
+    let html = r#"<button onclick="fetch('/api/data').then(r => r.json()).then(
+        j => { document.getElementById('out').textContent = 'Got ' + j.value; })">Load</button>
+        <p id="out">waiting</p>"#;
+    let dir = repo(&format!(
+        "seed = 1234\n{}{}",
+        page_fixture("page", "http://app.test/", html),
+        "[world.fixtures.data]\nmatch = { url = \"http://app.test/api/data\" }\n\
+         response = { body = '{\"value\":42}' }\n"
+    ));
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::loads", "http://app.test/").await;
+    c.ok(
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Load"}}),
+    )
+    .await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = events(&c, &run).await;
+    let find = |what: &str, is: &dyn Fn(&Value) -> bool| -> Value {
+        let found = events.iter().find(|e| is(e));
+        found
+            .unwrap_or_else(|| panic!("no {what} in {events:#?}"))
+            .clone()
+    };
+    let trace = |cause: &str| {
+        let t = plumb_protocol::timeline::trace_context(1234, cause);
+        (json!(t.trace_id), json!(t.span_id))
+    };
+    // Opening the app is a cause of its own.
+    let page = find("page request", &|e| e["body"]["url"] == "http://app.test/");
+    assert_eq!(page["cause"], "open-1");
+    assert_eq!(page["origin"]["process"], "browser");
+    assert_eq!(page["origin"]["trace_id"], trace("open-1").0);
+
+    let tap = find("tap", &|e| e["body"]["intent"] == "tap");
+    let cause = tap["seq"].to_string();
+    let (trace_id, span_id) = trace(&cause);
+    assert_eq!(
+        tap["origin"],
+        json!({"process": "browser", "trace_id": trace_id, "span_id": span_id})
+    );
+    for phase in ["request", "response"] {
+        let e = find(phase, &|e| {
+            e["body"]["url"] == "http://app.test/api/data" && e["body"]["phase"] == phase
+        });
+        assert_eq!(e["cause"], json!(cause), "{e}");
+        assert_eq!(e["origin"], tap["origin"], "{e}");
+    }
+    let tree = find("tree", &|e| {
+        e["stream"] == "tree" && e["cause"] == json!(cause)
+    });
+    assert_eq!(tree["origin"]["trace_id"], trace_id);
+    // Plumb's own records say so.
+    let frame = find("frame", &|e| e["stream"] == "frame");
+    assert_eq!(frame["origin"]["process"], "plumb");
+    // Every event says where it happened.
+    for e in &events {
+        let e: plumb_protocol::timeline::Event = serde_json::from_value(e.clone()).unwrap();
+        assert!(e.origin.is_some(), "{e:?}");
+    }
+}
+
+/// Serves `html` at `/` and nothing at every other path; `sent` hears each
+/// request's path and its `traceparent`.
+async fn heard(html: String, sent: tokio::sync::mpsc::UnboundedSender<(String, String)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (html, sent) = (html.clone(), sent.clone());
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let got = String::from_utf8_lossy(&got).into_owned();
+                let path = got.split(' ').nth(1).unwrap_or_default().to_owned();
+                let parent = got.lines().find_map(|l| l.strip_prefix("traceparent: "));
+                let body = if path == "/" { html.as_str() } else { "" };
+                let _ = sent.send((path, parent.unwrap_or("none").to_owned()));
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn each_request_arrives_with_the_trace_its_event_has() {
+    let Some(options) = browser() else { return };
+    // Beacons keep going out after their tap has settled: nothing waits for
+    // them, and the gate sends them on one at a time.
+    let html = r#"<button onclick="for (let i = 0; i < 30; i++) navigator.sendBeacon('/beacon/' + i)">Many</button>
+        <button onclick="fetch('/next')">Next</button>
+        <button onmouseenter="fetch('/hovered')">Menu</button>
+        <div style="height: 3000px"></div><button>Low</button>
+        <script>addEventListener('scroll', () => fetch('/scrolled'), {once: true})</script>"#;
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let origin = heard(html.into(), sent).await;
+    let dir = repo("pass_through = [\"127.0.0.1:*\"]\n");
+    let c = Client::new(dir.path(), options, false);
+    let new = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@x/app::traces", "capabilities": ["real_clock", "pass_through"]}),
+        )
+        .await;
+    let (s, run) = (
+        new["session"].clone(),
+        new["run"].as_str().unwrap().to_owned(),
+    );
+    c.ok(
+        Method::AppOpen,
+        json!({"session": s, "url": format!("{origin}/")}),
+    )
+    .await;
+    for (intent, name) in [
+        ("tap", "Many"),
+        ("tap", "Next"),
+        ("hover", "Menu"),
+        ("scroll", "Low"),
+    ] {
+        c.ok(
+            Method::ActPerform,
+            json!({"session": s, "intent": intent, "locator": {"role": "button", "name": name}}),
+        )
+        .await;
+    }
+    let mut parents = std::collections::HashMap::new();
+    while parents.len() < 34 {
+        let next = tokio::time::timeout(Duration::from_secs(20), arrived.recv()).await;
+        let (path, parent) = next
+            .unwrap_or_else(|_| panic!("only {parents:?} arrived"))
+            .unwrap();
+        parents.insert(path, parent);
+    }
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let mut checked = 0;
+    for e in events(&c, &run).await {
+        if e["stream"] != "network" || e["body"]["phase"] != "request" {
+            continue;
+        }
+        let url = e["body"]["url"].as_str().unwrap();
+        let Some(parent) = parents.get(url.trim_start_matches(&origin)) else {
+            continue;
+        };
+        let of = &e["origin"];
+        let named = format!(
+            "00-{}-{}-01",
+            of["trace_id"].as_str().unwrap_or("none"),
+            of["span_id"].as_str().unwrap_or("none")
+        );
+        assert_eq!(*parent, named, "{e}");
+        checked += 1;
+    }
+    assert_eq!(checked, 34);
+}
