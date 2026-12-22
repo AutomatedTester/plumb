@@ -196,10 +196,11 @@ from whatever clock the service's SDK reads (the virtual clock, under the
 probe). So divergence skips them ([diverge.md](diverge.md)), history
 assertions cannot match them, and no span is itself something to settle on.
 The exporter's traffic goes straight to the receiver, outside the world.
-The probe counts the SDK's export timer as periodic work, so settling never
-waits for it, but it counts an export being sent as the outgoing call it is,
-so settling waits until the receiver has answered it, which it does at once.
-Spans that arrive after `session.end` are dropped. A run that saw a
+With a batch of one the SDK sets no timer between exports, so there is none
+for settling to wait for. A probe counts an export being sent as the outgoing
+call it is, so settling waits until the receiver has answered it, which it
+does at once. A service that sets a larger batch in its own code brings the
+timer back, and its spans may then wait for the clock to move. Spans that arrive after `session.end` are dropped. A run that saw a
 service only through its spans, with no probe, is declared
 nondeterministic, so its report shows the case for adding the probe.
 
