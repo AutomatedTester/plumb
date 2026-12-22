@@ -200,6 +200,14 @@ test("a committing input is seen before the page's own handlers", async () => {
   assert.equal(p.sent.filter((m) => m.type === "busy").length, 3);
 });
 
+test("an event the page dispatches itself is not marked as an input", async () => {
+  const p = installed();
+  p.fire("wheel", { isTrusted: true });
+  p.fire("wheel", { isTrusted: false });
+  const marks = p.sent.filter((m) => m.type === "busy" && m.reasons.join() === "input");
+  assert.equal(marks.length, 1);
+});
+
 test("a running finite animation is busy; an infinite one is periodic and ignored", async () => {
   const w = fakeWindow();
   let animations = [

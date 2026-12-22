@@ -220,14 +220,20 @@ impl BrowserSession for Front<'_> {
         self.page.probe_call_frames(command).await
     }
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Ok(self.next_probe_message_from().await?.1)
+    }
+    async fn document(&self) -> ToolResult<Option<String>> {
+        self.page.document().await
+    }
+    async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
         tokio::select! {
             biased;
-            message = self.page.next_probe_message() => {
-                let message = message?;
+            message = self.page.next_probe_message_from() => {
+                let (document, message) = message?;
                 self.note(&message);
-                Ok(message)
+                Ok((document, message))
             }
-            version = self.waits() => Ok(ProbeMessage::Idle { version: version? }),
+            version = self.waits() => Ok((None, ProbeMessage::Idle { version: version? })),
         }
     }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {

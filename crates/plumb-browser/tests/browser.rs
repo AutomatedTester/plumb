@@ -71,6 +71,40 @@ async fn the_preload_script_runs_first_and_its_messages_reach_the_daemon() {
 }
 
 #[tokio::test]
+async fn each_load_is_its_own_document_and_its_messages_name_it() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    within(
+        browser.add_preload_script(
+            "(send) => send({type: 'log', level: 'info', text: location.href})",
+        ),
+    )
+    .await
+    .unwrap();
+    let url = serve("<h1>Same page</h1>").await;
+    let mut documents = Vec::new();
+    for _ in 0..2 {
+        within(browser.navigate(&url)).await.unwrap();
+        let document = within(browser.document()).await.unwrap();
+        assert!(document.is_some());
+        assert_eq!(document, within(browser.document()).await.unwrap());
+        // Firefox runs the script in the empty page a tab opens with too.
+        let sender = loop {
+            let (sender, message) = within(browser.next_probe_message_from()).await.unwrap();
+            if matches!(message, ProbeMessage::Log { text, .. } if text == url) {
+                break sender;
+            }
+            assert_ne!(sender, document);
+        };
+        assert_eq!(sender, document);
+        documents.push(document);
+    }
+    assert_ne!(documents[0], documents[1]);
+    within(browser.close()).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_message_that_is_not_a_probe_message_is_a_tool_error() {
     let Some(browser) = launch().await else {
         return;

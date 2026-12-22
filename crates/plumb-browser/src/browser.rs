@@ -1282,12 +1282,35 @@ impl Driving<'_> {
 
     /// Cancel-safe: an unread message stays queued if the caller gives up.
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Ok(self.next_probe_message_from().await?.1)
+    }
+
+    /// The realm of the document's window: BiDi gives each document its own.
+    async fn document(&self) -> ToolResult<Option<String>> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": "() => null",
+                    "target": {"context": self.context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await?;
+        Ok(result["realm"].as_str().map(str::to_owned))
+    }
+
+    /// Cancel-safe, as [`next_probe_message`](Self::next_probe_message) is.
+    async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
         let Some(event) = self.probe.lock().await.recv().await else {
             return Err(internal("the browser connection closed"));
         };
         let data = remote_value_to_json(&event.params["data"]);
-        serde_json::from_value(data.clone())
-            .map_err(|e| internal(format!("bad probe message {data}: {e}")))
+        let message = serde_json::from_value(data.clone())
+            .map_err(|e| internal(format!("bad probe message {data}: {e}")))?;
+        let realm = event.params["source"]["realm"].as_str();
+        Ok((realm.map(str::to_owned), message))
     }
 
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
@@ -1355,6 +1378,13 @@ macro_rules! drive_session {
             /// gives up.
             async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
                 self.driving().next_probe_message().await
+            }
+            async fn document(&self) -> ToolResult<Option<String>> {
+                self.driving().document().await
+            }
+            /// Cancel-safe, as `next_probe_message` is.
+            async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
+                self.driving().next_probe_message_from().await
             }
             async fn perform_input(&self, actions: Value) -> ToolResult<()> {
                 self.driving().perform_input(actions).await

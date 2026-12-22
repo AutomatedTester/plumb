@@ -53,6 +53,17 @@ pub trait BrowserSession: Send + Sync {
     }
     /// The next message the probe sent on its channel.
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage>;
+    /// Names the page's current top-level document: another load, of the
+    /// same URL too, has another name. By default `None`, for a session
+    /// that cannot tell.
+    async fn document(&self) -> ToolResult<Option<String>> {
+        Ok(None)
+    }
+    /// Like [`next_probe_message`](Self::next_probe_message), with the
+    /// document that sent it, named as [`document`](Self::document) does.
+    async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
+        Ok((None, self.next_probe_message().await?))
+    }
     /// Dispatches primitive input as BiDi `input.performActions` sources.
     async fn perform_input(&self, actions: Value) -> ToolResult<()>;
     /// Captures the current frame as PNG bytes.

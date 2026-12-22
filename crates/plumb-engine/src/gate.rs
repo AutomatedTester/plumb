@@ -586,6 +586,14 @@ impl plumb_browser::BrowserSession for HeldInput<'_> {
     async fn next_probe_message(&self) -> ToolResult<plumb_protocol::protocol::ProbeMessage> {
         self.browser.next_probe_message().await
     }
+    async fn document(&self) -> ToolResult<Option<String>> {
+        self.browser.document().await
+    }
+    async fn next_probe_message_from(
+        &self,
+    ) -> ToolResult<(Option<String>, plumb_protocol::protocol::ProbeMessage)> {
+        self.browser.next_probe_message_from().await
+    }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         let Some(gate) = self.gate else {
             return self.browser.perform_input(actions).await;
