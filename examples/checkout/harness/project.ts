@@ -261,7 +261,8 @@ function config(text: string): string {
     skipping = table.startsWith("[[world.overrides]]") && table.includes('"@plumb/e2e::');
     return !skipping && !LEFT_OUT.test(table);
   });
-  return kept.join("").replace('"cargo:plumb", ', "");
+  // Plumb's skills are an input of the scenarios, which a project leaves out.
+  return kept.join("").replace('"cargo:plumb", ', "").replace(/^inputs = \["skills"\]\n/m, "");
 }
 
 /** `env` without what names another repository, as in a git hook. */
