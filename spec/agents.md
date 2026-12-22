@@ -130,6 +130,20 @@ cap them for every session with `plumb up --capabilities`, and
 `session.new` and `session.fork` grant no more than that. An MCP server
 starts its sessions under the ceiling of the daemon it talks to.
 
+A test script may start a daemon of its own, as a suite with its own
+harness does. So that this does not lift the ceiling, a capped daemon sets
+`PLUMB_CAPABILITIES` to its ceiling for every build and test command it
+runs (a comma-separated list as `--capabilities` takes, or `none`), and a
+daemon any `plumb` command starts with that variable set grants no more
+than it lists, whatever its own `--capabilities` says. A value that is no
+such list is a bad request (exit code 2), never no ceiling. In the same way
+a daemon that records tapes sets `PLUMB_RECORD_TAPES=1`, and a daemon
+started with that records too. A harness that opens its app somewhere else
+to record, or runs its tests one at a time, reads the same variable. A
+session's services are given neither. A script that takes the variables out
+of its environment is not held: they keep a ceiling from being lifted by
+accident, not by the project's own code.
+
 ## Forking and promoting
 
 `session.fork` (`SessionForkParams`) branches a new session from a point in
