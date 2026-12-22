@@ -236,7 +236,12 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Writes a promoted test's code at its target, with the tape and
     /// snapshot it needs beside it.
-    async fn write_test(&self, _: &PromoteTarget, _code: &str) -> EngineResult<Written> {
+    async fn write_test(
+        &self,
+        _: &Session,
+        _: &PromoteTarget,
+        _code: &str,
+    ) -> EngineResult<Written> {
         ni("session.promote")
     }
 

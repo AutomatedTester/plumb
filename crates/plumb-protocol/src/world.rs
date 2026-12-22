@@ -197,6 +197,10 @@ pub struct TapesDecl {
     /// Defaults to `tapes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    /// The slice whose services answer while a tape is recorded. Defaults
+    /// to the world's `slice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
