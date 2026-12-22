@@ -218,6 +218,10 @@ snapshot = "chose-checkout-fail"
 tests = "@plumb/checkout::API: *"
 slice = "checkout"
 
+[[world.overrides]]
+tests = "@plumb/checkout::API: with pricing cut off*"
+faults = [{ kind = "partition", between = ["cart", "pricing"] }]
+
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Plumb starts each one, what it runs
 # on, its port, its database, its declared periodic work and whether it

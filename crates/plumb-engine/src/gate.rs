@@ -118,6 +118,15 @@ impl SessionGate {
         }
     }
 
+    /// Puts on each of the browser's requests the `traceparent` that `of`
+    /// answers for its id.
+    pub(crate) fn trace_requests(
+        &self,
+        of: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.interceptor.trace_requests(of);
+    }
+
     /// The session is opening its app at `url`: the first such origin is
     /// the app's, which tapes write as `{app}` (`spec/world.md`, "Tapes").
     pub(crate) fn opening_app(&self, url: &str) {

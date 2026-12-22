@@ -12,7 +12,6 @@ use plumb_protocol::{
 use crate::{
     driver::Driver,
     impact::{changed_by_files, Edits},
-    timing,
 };
 
 /// What the tests of one node did.
@@ -67,7 +66,7 @@ impl Driver {
     pub fn build_alone(&self, target: &str, limit: Duration) -> ToolResult<bool> {
         let (_, owner) = self.targets()?;
         let adapter = &self.adapters[*owner.get(target).ok_or_else(|| unknown(target))?];
-        let limited = timing::limit(self.root(), limit);
+        let limited = self.commands.limit(limit);
         let items = adapter.build(&[target.to_owned()])?;
         if limited.stopped() {
             return Err(ToolError::Internal(format!(
@@ -91,7 +90,7 @@ impl Driver {
             .filter(|m| owner.get(*m) == Some(&index))
             .cloned()
             .collect();
-        let limited = timing::limit(self.root(), limit);
+        let limited = self.commands.limit(limit);
         Ok(Alone {
             items: self.adapters[index].test(&members),
             stopped: limited.stopped(),

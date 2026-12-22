@@ -996,24 +996,40 @@ impl Daemon {
             ));
         }
         match method {
-            Method::AppOpen => to_value(engine.app_open(session, decode(params)?).await?),
+            Method::AppOpen => to_value(engine.app_open(session, decode(method, params)?).await?),
             Method::ActPerform => {
-                let params: ActPerformParams = decode(params)?;
+                let params: ActPerformParams = decode(method, params)?;
                 let budget = params.max_bytes;
                 let result = engine.act(session, params).await?;
                 self.act_reply(session, result, budget)
             }
-            Method::TreeGet => self.tree_get(session, decode(params)?).await,
-            Method::AssertState => to_value(engine.assert_state(session, decode(params)?).await?),
-            Method::AssertHistory => {
-                to_value(engine.assert_history(session, decode(params)?).await?)
-            }
-            Method::ClockAdvance => to_value(engine.clock_advance(session, decode(params)?).await?),
+            Method::TreeGet => self.tree_get(session, decode(method, params)?).await,
+            Method::AssertState => to_value(
+                engine
+                    .assert_state(session, decode(method, params)?)
+                    .await?,
+            ),
+            Method::AssertHistory => to_value(
+                engine
+                    .assert_history(session, decode(method, params)?)
+                    .await?,
+            ),
+            Method::ClockAdvance => to_value(
+                engine
+                    .clock_advance(session, decode(method, params)?)
+                    .await?,
+            ),
             Method::ClockNow => to_value(engine.clock_now(session).await?),
-            Method::SnapshotSave => to_value(engine.snapshot_save(session, decode(params)?).await?),
-            Method::SnapshotRestore => {
-                to_value(engine.snapshot_restore(session, decode(params)?).await?)
-            }
+            Method::SnapshotSave => to_value(
+                engine
+                    .snapshot_save(session, decode(method, params)?)
+                    .await?,
+            ),
+            Method::SnapshotRestore => to_value(
+                engine
+                    .snapshot_restore(session, decode(method, params)?)
+                    .await?,
+            ),
             Method::SessionPromote => {
                 if !session.capabilities.contains(&Capability::Promote) {
                     return Err(capability_denied(
@@ -1022,7 +1038,7 @@ impl Daemon {
                         "session.promote writes test code",
                     ));
                 }
-                let params: SessionPromoteParams = decode(params)?;
+                let params: SessionPromoteParams = decode(method, params)?;
                 let steps = entry.steps.lock().expect("steps lock").clone();
                 let target = engine.promote_to(session, &params).await?;
                 let code = promote::typescript(
@@ -1045,14 +1061,20 @@ impl Daemon {
                     snapshot: written.snapshot,
                 })
             }
-            Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
+            Method::AppLifecycle => to_value(
+                engine
+                    .app_lifecycle(session, decode(method, params)?)
+                    .await?,
+            ),
             Method::HttpSend => {
-                let params: HttpSendParams = decode(params)?;
+                let params: HttpSendParams = decode(method, params)?;
                 to_value(engine.http_send(session, params).await?)
             }
-            Method::ComponentMount => {
-                to_value(engine.component_mount(session, decode(params)?).await?)
-            }
+            Method::ComponentMount => to_value(
+                engine
+                    .component_mount(session, decode(method, params)?)
+                    .await?,
+            ),
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
@@ -1141,8 +1163,8 @@ impl Dispatch for Daemon {
 impl Daemon {
     async fn route(&self, method: Method, params: Value) -> Result<Value, Error> {
         match method {
-            Method::SessionNew => self.session_new(decode(params)?).await,
-            Method::SessionEnd => self.session_end(decode(params)?).await,
+            Method::SessionNew => self.session_new(decode(method, params)?).await,
+            Method::SessionEnd => self.session_end(decode(method, params)?).await,
             Method::AppOpen
             | Method::ActPerform
             | Method::TreeGet
@@ -1156,9 +1178,9 @@ impl Daemon {
             | Method::AppLifecycle
             | Method::HttpSend
             | Method::ComponentMount => self.in_session(method, params).await,
-            Method::TimelineQuery => self.timeline_query(decode(params)?).await,
+            Method::TimelineQuery => self.timeline_query(decode(method, params)?).await,
             Method::TimelineDiverge => {
-                let params: DivergeParams = decode(params)?;
+                let params: DivergeParams = decode(method, params)?;
                 let budget = params.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
                 let mut reply = to_value(self.engine.diverge(&params).await?)?;
                 bound::sized(&mut reply);
@@ -1192,29 +1214,29 @@ impl Daemon {
                 Ok(reply)
             }
             Method::BuildRun => {
-                let params: plumb_protocol::protocol::BuildRunParams = decode(params)?;
+                let params: plumb_protocol::protocol::BuildRunParams = decode(method, params)?;
                 let budget = params.max_bytes;
                 let run = self.next_id("r");
                 let items = self.engine.build(&run, params).await?;
                 self.bounded(run_result(run, items), &["/items"], budget)
             }
             Method::TestRun => {
-                let params: plumb_protocol::protocol::TestRunParams = decode(params)?;
+                let params: plumb_protocol::protocol::TestRunParams = decode(method, params)?;
                 let budget = params.max_bytes;
                 let run = self.next_id("r");
                 let items = self.engine.test(&run, params).await?;
                 self.bounded(run_result(run, items), &["/items"], budget)
             }
             Method::ContractCheck => {
-                let params: plumb_protocol::protocol::ContractCheckParams = decode(params)?;
+                let params: plumb_protocol::protocol::ContractCheckParams = decode(method, params)?;
                 let budget = params.max_bytes;
                 let result = self.engine.contract_check(params).await?;
                 self.bounded(result, &["/findings"], budget)
             }
-            Method::HandleRead => self.handle_read(decode(params)?).await,
-            Method::SessionFork => self.session_fork(decode(params)?).await,
+            Method::HandleRead => self.handle_read(decode(method, params)?).await,
+            Method::SessionFork => self.session_fork(decode(method, params)?).await,
             Method::GraphGaps => {
-                let params: plumb_protocol::protocol::GraphGapsParams = decode(params)?;
+                let params: plumb_protocol::protocol::GraphGapsParams = decode(method, params)?;
                 let budget = params.max_bytes;
                 let result = self.engine.graph_gaps(params).await?;
                 self.bounded(
@@ -1387,15 +1409,23 @@ fn unknown_session(id: &str) -> Error {
     }])
 }
 
-/// Params were already checked against the schema, so a decode failure
-/// means the Rust types and the schema disagree: a fault in Plumb.
-fn decode<T: DeserializeOwned>(params: Value) -> EngineResult<T> {
-    serde_json::from_value(params).map_err(|e| {
-        Error::new(
-            ErrorKind::ToolError,
-            format!("params passed the schema but not the types: {e}"),
-        )
-    })
+/// Params from the wire were already checked against the schema, but an
+/// in-process caller (an engine test driving the daemon through
+/// `plumb_mcp::serve`) skips that check. So a decode failure is checked
+/// against the schema then: params it refuses are the caller's,
+/// `invalid_params`; params it accepts mean the Rust types and the schema
+/// disagree, a fault in Plumb.
+fn decode<T: DeserializeOwned>(method: Method, params: Value) -> EngineResult<T> {
+    match T::deserialize(&params) {
+        Ok(decoded) => Ok(decoded),
+        Err(e) => {
+            crate::check_params(method, &params)?;
+            Err(Error::new(
+                ErrorKind::ToolError,
+                format!("params passed the schema but not the types: {e}"),
+            ))
+        }
+    }
 }
 
 /// Runs `work` on its own task, so it finishes even if the caller is
@@ -1457,7 +1487,7 @@ mod tests {
     #[test]
     fn params_the_types_cannot_read_are_a_tool_error() {
         // The schema already accepted them, so the types and schema disagree.
-        let e = decode::<SessionRef>(json!({})).unwrap_err();
+        let e = decode::<SessionRef>(Method::SessionNew, json!({})).unwrap_err();
         assert_eq!(e.data.kind, ErrorKind::ToolError);
     }
 

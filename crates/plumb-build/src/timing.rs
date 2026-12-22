@@ -2,27 +2,26 @@
 //! it), every cargo, npm and Python command Plumb runs is logged to stderr
 //! with its time, so a slow run says where the time went. With
 //! `PLUMB_LOG_DIR` set, each command's output is also kept there, one file
-//! per command, so CI can show what a test printed after the run. A caller
-//! can also limit how long the commands run in one repository may take.
+//! per command, so CI can show what a test printed after the run.
 
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, MutexGuard, PoisonError,
-};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-/// Runs `cmd` like [`Command::output`], logging its time when
-/// `PLUMB_TIMINGS` is set.
-pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
+use crate::Commands;
+
+/// Runs `cmd` like [`Command::output`], among `commands` and with `input` on
+/// its stdin, logging its time when `PLUMB_TIMINGS` is set.
+pub(crate) fn output(
+    commands: &Commands,
+    tool: &str,
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+) -> io::Result<Output> {
     let start = Instant::now();
-    let out = match limit_of(cmd) {
-        Some(limit) => output_until(cmd, &limit),
-        None => cmd.output(),
-    };
+    let out = commands.output(cmd, input);
     if std::env::var_os("PLUMB_TIMINGS").is_some_and(|v| !v.is_empty()) {
         eprintln!("{}", line(tool, cmd.get_args(), start.elapsed()));
     }
@@ -34,113 +33,6 @@ pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
         }
     }
     out
-}
-
-/// The repositories whose commands have a limit, and when it is up.
-static LIMITS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-
-#[derive(Clone)]
-struct Entry {
-    root: PathBuf,
-    until: Instant,
-    /// Whether a command was stopped for it.
-    stopped: Arc<AtomicBool>,
-}
-
-/// Commands run in `root` or below are stopped once `limit` is up, for as
-/// long as the result is kept.
-pub(crate) fn limit(root: &Path, limit: Duration) -> Limited {
-    let entry = Entry {
-        root: root.to_path_buf(),
-        until: Instant::now() + limit,
-        stopped: Arc::default(),
-    };
-    limits().push(entry.clone());
-    Limited(entry)
-}
-
-pub(crate) struct Limited(Entry);
-
-impl Limited {
-    /// Whether a command was stopped because the limit was up.
-    pub(crate) fn stopped(&self) -> bool {
-        self.0.stopped.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Limited {
-    fn drop(&mut self) {
-        limits().retain(|l| !Arc::ptr_eq(&l.stopped, &self.0.stopped));
-    }
-}
-
-fn limits() -> MutexGuard<'static, Vec<Entry>> {
-    LIMITS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn limit_of(cmd: &Command) -> Option<Entry> {
-    let dir = cmd.get_current_dir()?;
-    limits()
-        .iter()
-        .filter(|l| dir.starts_with(&l.root))
-        .min_by_key(|l| l.until)
-        .cloned()
-}
-
-/// How long after a command ends what it wrote is waited for.
-const DRAIN: Duration = Duration::from_secs(2);
-
-/// [`Command::output`], but when the limit is up the command is stopped, and
-/// that is an error. Either way, nothing it started outlives it: a server a
-/// test leaves running would answer the next one.
-fn output_until(cmd: &mut Command, limit: &Entry) -> io::Result<Output> {
-    // A group of its own, so that what it starts can be killed with it.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if Instant::now() >= limit.until {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    #[cfg(unix)]
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
-        .stderr(Stdio::null())
-        .status();
-    let Some(status) = status else {
-        limit.stopped.store(true, Ordering::SeqCst);
-        let _ = child.kill();
-        child.wait()?;
-        let why = "it took longer than it was given";
-        return Err(io::Error::new(io::ErrorKind::TimedOut, why));
-    };
-    // What left the group can still hold the pipes open.
-    let all = |from: mpsc::Receiver<Vec<u8>>| from.recv_timeout(DRAIN).unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout: all(stdout),
-        stderr: all(stderr),
-    })
-}
-
-/// Reads `from` to its end on a thread of its own, so a full pipe never
-/// holds the command up.
-fn read(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut all = Vec::new();
-        if let Some(mut from) = from {
-            let _ = from.read_to_end(&mut all);
-        }
-        let _ = tx.send(all);
-    });
-    rx
 }
 
 /// The log line for one command: `plumb: <secs>s <tool> <args>`.
@@ -249,39 +141,5 @@ mod tests {
             line("npm", [OsStr::new("test")], Duration::from_millis(400)),
             "plumb:    0.4s npm test"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_command_past_its_limit_is_killed_with_all_it_started() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = Instant::now();
-        let limited = limit(dir.path(), Duration::from_millis(300));
-        let sh = |script: &str| {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", script]).current_dir(dir.path());
-            output("sh", &mut cmd)
-        };
-        // The one it started would write the file well after the limit.
-        let err = sh("(sleep 1; touch late) & wait").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(!dir.path().join("late").exists());
-        assert!(limited.stopped());
-        drop(limited);
-        assert_eq!(sh("printf ok").unwrap().stdout, b"ok");
-        let limited = limit(dir.path(), Duration::from_secs(60));
-        assert_eq!(sh("printf ok").unwrap().stdout, b"ok");
-        // What it leaves running is stopped too, and is not waited for.
-        let start = Instant::now();
-        assert_eq!(
-            sh("(sleep 1; touch left) & printf ok").unwrap().stdout,
-            b"ok"
-        );
-        assert!(start.elapsed() < Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(!dir.path().join("left").exists());
-        assert!(!limited.stopped());
     }
 }
