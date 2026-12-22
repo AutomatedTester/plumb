@@ -823,7 +823,7 @@ impl Browsers {
         // lose their callers is no part of the test.
         let slice = live.slice.lock().expect("slice lock").take();
         if let Some(slice) = &slice {
-            slice.close();
+            slice.close().await;
         }
         // The gate first: it answers what it still holds, and the recorder
         // then writes those answers. A refused request fails the test,
