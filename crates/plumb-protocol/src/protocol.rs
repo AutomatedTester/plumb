@@ -602,8 +602,8 @@ pub const BUSY_LIFECYCLE: &str = "lifecycle";
 
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
-/// for `clock.advance` and `clock.now`, and `null` for `register` and
-/// `mark`.
+/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`
+/// and `navigation.ended`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeCommand {
@@ -625,6 +625,11 @@ pub enum ProbeCommand {
     /// Reads the page's virtual clock.
     #[serde(rename = "clock.now")]
     ClockNow,
+    /// The page's navigation to `url` ended and brought no new page (a
+    /// download, an answer with no content, a failure): the probe stops
+    /// waiting for one. Replies null.
+    #[serde(rename = "navigation.ended")]
+    NavigationEnded { url: String },
 }
 
 /// The probe's reply to [`ProbeCommand::Snapshot`].

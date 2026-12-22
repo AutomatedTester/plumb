@@ -196,7 +196,9 @@ export type ProbeCommand =
   | { type: "mark" }
   /** Moves the page's virtual clock to to_ms (a Date.now value), running what falls due. */
   | { type: "clock.advance"; to_ms: number }
-  | { type: "clock.now" };
+  | { type: "clock.now" }
+  /** The navigation to url ended and brought no new page: stop waiting for one. */
+  | { type: "navigation.ended"; url: string };
 
 /** The reply to a snapshot command. */
 export interface ProbeSnapshot {
@@ -229,6 +231,7 @@ export interface ProbeReplies {
   hitTest: ProbeHitTest;
   register: null;
   mark: null;
+  "navigation.ended": null;
   "clock.advance": ProbeClockState;
   "clock.now": ProbeClockState;
 }
