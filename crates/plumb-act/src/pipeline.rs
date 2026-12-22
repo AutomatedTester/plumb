@@ -1,17 +1,17 @@
-//! The input pipeline: resolve, check, scroll into view, aim, move, press
-//! on an unchanged tree, confirm, settle, diff.
+//! The input pipeline: resolve, check, scroll into view, aim, move, settle,
+//! press on an unchanged tree, confirm, settle, diff.
 
 use plumb_protocol::{
     protocol::{
-        ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
-        NextCall, Node, Outcome, ProbeCommand, TreeDiff, TreeOp,
+        ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, LogLevel,
+        Method, NextCall, Node, Outcome, ProbeCommand, TreeDiff, TreeOp,
     },
     timeline::Stream,
 };
 use plumb_semantic::Resolution;
 use serde_json::{json, Value};
 
-use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom};
+use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom, Settled};
 
 /// Where the pipeline will press, once it has aimed on a still tree.
 struct Aim {
@@ -41,6 +41,7 @@ pub(crate) async fn perform(
     let mut scrolled_from: Option<Bounds> = None;
     let mut tried: Vec<(f64, f64)> = Vec::new();
     let mut wheels = 0;
+    let mut logs = Vec::new();
     let aim = loop {
         if attempts == actor.config.max_attempts {
             return Err(not_actionable(
@@ -109,6 +110,10 @@ pub(crate) async fn perform(
             };
         }
         move_to(actor, point).await?;
+        // What the move set off belongs to the aim, so it is over before
+        // the action is written.
+        let aimed = settle_move(actor).await?;
+        logs.extend(aimed.logs);
 
         // Press only if nothing changed since aiming.
         let (now, _) = actor.tree.snapshot().await?;
@@ -137,6 +142,7 @@ pub(crate) async fn perform(
         }),
     )?;
     let cause = action.to_string();
+    write_logs(actor, logs, &cause)?;
 
     let navigated = match params.intent {
         Intent::Tap | Intent::Choose => press(actor, &cause).await?,
@@ -154,12 +160,9 @@ pub(crate) async fn perform(
             if let Some(point) = aim.point {
                 move_to(actor, point).await?;
             }
-            // The probe marks no pointer move, and the browser sends none
-            // when the pointer is already there: ask it to mark this one.
-            let mark =
-                serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
-            actor.browser.probe_call(mark).await?;
-            settle_and_log(actor, 1, &cause).await?
+            let settled = settle_move(actor).await?;
+            write_logs(actor, settled.logs, &cause)?;
+            settled.navigated
         }
         // Scroll already settled after each wheel turn.
         Intent::Scroll => false,
@@ -260,14 +263,30 @@ async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActRes
         actor.timeline,
     )
     .await?;
-    for (level, text) in settled.logs {
-        actor.timeline.append(
-            Stream::Log,
-            Some(cause),
-            json!({"level": level, "text": text}),
-        )?;
-    }
+    write_logs(actor, settled.logs, cause)?;
     Ok(settled.navigated)
+}
+
+/// Settles after a pointer move. The probe marks none, and the browser
+/// sends none when the pointer is already there: ask it to mark this one.
+async fn settle_move(actor: &Actor<'_>) -> ActResult<Settled> {
+    let mark = serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
+    actor.browser.probe_call(mark).await?;
+    settle_recording(
+        actor.browser,
+        SettleFrom::Input { inputs: 1 },
+        actor.config.idle_ceiling,
+        actor.timeline,
+    )
+    .await
+}
+
+fn write_logs(actor: &Actor<'_>, logs: Vec<(LogLevel, String)>, cause: &str) -> ActResult<()> {
+    for (level, text) in logs {
+        let body = json!({"level": level, "text": text});
+        actor.timeline.append(Stream::Log, Some(cause), body)?;
+    }
+    Ok(())
 }
 
 /// One BiDi `input.performActions` payload for the mouse.
