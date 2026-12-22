@@ -10,11 +10,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-/// Runs `cmd` like [`Command::output`], logging its time when
-/// `PLUMB_TIMINGS` is set.
-pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
+use crate::Commands;
+
+/// Runs `cmd` like [`Command::output`], among `commands` and with `input` on
+/// its stdin, logging its time when `PLUMB_TIMINGS` is set.
+pub(crate) fn output(
+    commands: &Commands,
+    tool: &str,
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+) -> io::Result<Output> {
     let start = Instant::now();
-    let out = cmd.output();
+    let out = commands.output(cmd, input);
     if std::env::var_os("PLUMB_TIMINGS").is_some_and(|v| !v.is_empty()) {
         eprintln!("{}", line(tool, cmd.get_args(), start.elapsed()));
     }
