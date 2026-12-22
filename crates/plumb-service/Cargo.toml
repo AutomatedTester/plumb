@@ -1,6 +1,6 @@
 [package]
 name = "plumb-service"
-description = "Plumb's services: planning a slice, the environment Plumb gives each service, probe tokens, and starting services until they are ready"
+description = "Plumb's services: planning a slice, the environment Plumb gives each service, probe tokens, and starting services and their Postgres until they are ready"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ sha2.workspace = true
 getrandom = "0.4"
 futures-util.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-tungstenite.workspace = true
 

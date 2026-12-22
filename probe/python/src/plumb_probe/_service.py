@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 
-from . import _clock, _http, _ws
+from . import _clock, _db, _http, _jobs, _ws
 
 PROBE_NAME = "plumb-probe-python"
 PROBE_VERSION = "0.1.0"
@@ -268,6 +268,7 @@ def _install(probe):
     _http.instrument_server(delegate)
     _http.instrument_client(delegate)
     _http.instrument_aiohttp(delegate)
+    _db.instrument_asyncpg(delegate)
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(before=_count_fork, after_in_child=_after_fork)
 
@@ -318,6 +319,7 @@ def _after_fork():
     if parent is not None and parent.clock is not None:
         parent.clock.after_fork()
     _reseed_child()
+    _jobs.reset()
     if parent is not None:
         parent.socket.drop()
     if start() is None and parent is not None and parent.clock is not None:
