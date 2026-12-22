@@ -644,6 +644,50 @@ async fn a_changed_function_no_test_checks_is_unverified() {
     assert_eq!(unverified().await, []);
 }
 
+#[tokio::test]
+async fn changed_code_that_no_test_reaches_is_unverified_and_lost_lines_are_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node test.js"}}"#,
+    );
+    write(".gitignore", "/target\n");
+    write("scripts/seed.py", "print(1)\n");
+    write("shop/test.js", "import \"./main.js\";\n");
+    let whole = "export function tax(n) {\n  // over 0\n  if (n < 0) throw n;\n\n  return n;\n}\n";
+    write("shop/main.js", whole);
+    git(d, &["init", "-q", "-b", "trunk"]);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "base"]);
+    write(
+        "shop/main.js",
+        &whole.replace("  if (n < 0) throw n;\n", ""),
+    );
+    write("scripts/seed.py", "print(2)\n");
+    let engine = Wired::for_repo(d).unwrap();
+    let all = TestRunParams {
+        selection: Selection::All,
+        filter: None,
+        max_bytes: None,
+    };
+    engine.test("t1", all).await.unwrap();
+    let params = against("trunk", &[GapList::Unverified]);
+    let found = engine.graph_gaps(params).await.unwrap().unverified.unwrap();
+    assert_eq!(
+        lines(&found),
+        [
+            "when tax (shop/main.js:1) returns the wrong thing, the 1 test that runs still passes",
+            "scripts/seed.py changed, and no target with tests here reads it",
+        ]
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
@@ -668,7 +712,7 @@ async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
         &format!(
             "import fs from \"node:fs\";\nimport \"./main.js\";\n\
              if (!fs.existsSync(\"../target/here\")) {{\n\
-             \x20 fs.writeFileSync({pid:?} + \".new\", `${{process.pid}}`);\n\
+             \x20 fs.writeFileSync({pid:?} + \".new\", `${{process.pid}} ${{process.cwd()}}`);\n\
              \x20 fs.renameSync({pid:?} + \".new\", {pid:?});\n\
              \x20 setInterval(() => {{}}, 1000);\n}}\n"
         ),
@@ -698,19 +742,22 @@ async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
     started.await.expect("the test started in the copy");
 
     engine.shutdown().await;
-    let pid = std::fs::read_to_string(&pid).unwrap();
+    let text = std::fs::read_to_string(&pid).unwrap();
+    let (pid, copy) = text.split_once(' ').unwrap();
     let ps = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid])
+        .args(["-o", "stat=", "-p", pid])
         .output()
         .unwrap();
     let stat = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
     let runs = !stat.is_empty() && !stat.starts_with('Z');
     if runs {
         let _ = std::process::Command::new("kill")
-            .args(["-KILL", &pid])
+            .args(["-KILL", pid])
             .status();
     }
     assert!(!runs, "the test in the copy still runs");
+    // Whoever shut it down may exit now.
+    assert!(!Path::new(copy).exists(), "the copy is left behind");
     let looking = tokio::time::timeout(std::time::Duration::from_secs(5), looking);
     let _ = looking.await.expect("the list ends");
 }

@@ -364,7 +364,11 @@ mod tests {
         let limited = commands.limit(Duration::from_millis(300));
         // Those it started would write the files well after the limit; the
         // second has a group of its own.
-        let err = run("(sleep 2; touch late) & set -m; (sleep 2; touch later) & wait").unwrap_err();
+        let err = run(&format!(
+            "(sleep 2; touch late) & {} & wait",
+            alone("sleep 2; touch later")
+        ))
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(2200));
@@ -382,6 +386,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2200));
         assert!(!dir.path().join("left").exists());
         assert!(!limited.stopped());
+    }
+
+    /// A command that runs `script` in a group of its own.
+    fn alone(script: &str) -> String {
+        let python = "import os, sys; os.setpgid(0, 0); os.execvp('sh', ['sh', '-c', sys.argv[1]])";
+        format!("python3 -c \"{python}\" '{script}'")
+    }
+
+    #[test]
+    fn what_left_the_group_of_a_command_with_a_limit_is_killed_as_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let _limited = commands.limit(Duration::from_secs(60));
+        let script = format!("{} & sleep 1; printf ok", alone("sleep 3; touch left"));
+        let out = commands.output(sh(&script).current_dir(dir.path()), None);
+        assert_eq!(out.unwrap().stdout, b"ok");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!dir.path().join("left").exists());
+    }
+
+    #[test]
+    fn what_a_command_with_a_limit_said_is_kept_though_something_holds_its_output() {
+        let commands = Commands::default();
+        let _limited = commands.limit(Duration::from_secs(60));
+        // Gone from its group and its parent at once, so nothing finds it.
+        let script = format!("({} &); echo said; sleep 0.05; exit 3", alone("sleep 4"));
+        let out = commands.output(&mut sh(&script), None).unwrap();
+        assert_eq!((&*out.stdout, out.status.code()), (&b"said\n"[..], Some(3)));
+    }
+
+    #[test]
+    fn a_limit_holds_for_a_command_that_never_reads_its_input() {
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_millis(300));
+        let start = Instant::now();
+        let input = vec![b'x'; 1 << 20];
+        let err = commands.output(&mut sh("sleep 4"), Some(&input));
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(limited.stopped() && start.elapsed() < Duration::from_secs(3));
     }
 
     /// Whether the process a script named in the file `at` still runs.

@@ -153,7 +153,7 @@ impl Project {
             path: path.into(),
             lines: vec![(1, usize::MAX)],
         }];
-        let open = |root: &Path| Driver::for_repo(root);
+        let open = |copy: &Path| driver.for_copy(copy);
         verdicts(check(root, &changed, &reached, LONG, &open))
     }
 }
@@ -287,6 +287,10 @@ fn a_copied_python_environment_imports_the_copy() {
     let _ = std::os::unix::fs::symlink("lib", kept.join("lib64"));
     std::os::unix::fs::symlink(&kept, root.join(".venv")).unwrap();
 
+    // The `editables` package finds a project from a module of its own.
+    let finder = format!("HERE = {:?}\n", root.join("src"));
+    fs::write(packages.join("_editable_impl_app.py"), finder).unwrap();
+
     let copy = Copy::of(&root).unwrap();
     let lib64 = copy.root().join(".venv/lib64").canonicalize().unwrap();
     assert_eq!(lib64, copy.root().join(".venv/lib"));
@@ -303,6 +307,8 @@ fn a_copied_python_environment_imports_the_copy() {
     let script = fs::read_to_string(copy.root().join(".venv/bin/app")).unwrap();
     assert!(script.contains(&*copy.root().to_string_lossy()), "{script}");
     let in_copy = lib64.join(packages.strip_prefix(kept.join("lib")).unwrap());
+    let finder = fs::read_to_string(in_copy.join("_editable_impl_app.py")).unwrap();
+    assert!(finder.contains(&*copy.root().to_string_lossy()), "{finder}");
     let path_file = |at: &Path| fs::read_to_string(at.join("__editable__.app-1.pth")).unwrap();
     let sibling = format!("\n{}-lib/src\n", root.display());
     assert!(path_file(&in_copy).ends_with(&sibling), "it is not copied");
@@ -436,4 +442,128 @@ fn a_copy_keeps_workspace_links_inside_it_and_leaves_out_the_cargo_target() {
     assert!(!copy.root().join("node_modules/.cache").exists());
     assert_eq!(fs::read_to_string(at("lib/main.js")).unwrap(), "here");
     assert!(!copy.root().join("target").exists() && !copy.root().join(".git").exists());
+}
+
+/// One npm package, `app`, with these scripts, `main.js` and test.
+fn app(scripts: &str, main: &str, test: &str) -> Project {
+    let manifest = format!(r#"{{"name": "app", "type": "module", "scripts": {{{scripts}}}}}"#);
+    Project::new(&[
+        ("package.json", r#"{"workspaces": ["app"]}"#),
+        ("app/package.json", &manifest),
+        ("app/main.js", main),
+        ("app/main.test.js", test),
+    ])
+}
+
+const NODE_TEST: &str = r#""test": "node --test""#;
+const TAX: &str = "export function tax() { return 1; }\n";
+
+fn why(verdict: &Verdict) -> &str {
+    match verdict {
+        Verdict::Unknown { why, .. } => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_test_that_runs_on_a_daemon_is_unknown_as_the_daemon_serves_the_original() {
+    let test = "import { test } from \"node:test\";\nimport { tax } from \"./main.js\";\n\
+        test(\"plain\", () => { tax(); });\n\
+        test(\"promoted\", (t) => { if (process.env.PLUMB_URL) t.todo(\"tool_error: refused\"); });\n";
+    let found = app(NODE_TEST, TAX, test).check("app/main.js");
+    assert!(why(&found[0].1).contains("daemon"), "{found:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_a_link_out_of_the_repository_is_never_written() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let shared = elsewhere.path().join("shared.js");
+    fs::write(&shared, TAX).unwrap();
+    let test = npm_test(
+        "import { tax } from \"./shared.js\";\nimport fs from \"node:fs\";",
+        "tax(); assert.ok(!fs.readFileSync(\"shared.js\", \"utf8\").includes(\"~\"));",
+    );
+    let project = app(NODE_TEST, TAX, &test);
+    std::os::unix::fs::symlink(&shared, project.0.path().join("app/shared.js")).unwrap();
+    let date = || fs::metadata(&shared).unwrap().modified().unwrap();
+    let before = date();
+    let found = project.check("app/shared.js");
+    assert!(why(&found[0].1).contains("outside"), "{found:?}");
+    assert_eq!(date(), before);
+}
+
+#[test]
+fn a_build_that_is_slow_once_the_code_changed_is_not_a_test_that_notices() {
+    // It builds only what is new, and then takes longer than tests may.
+    let build = "const fs = require('fs'); const now = fs.readFileSync('main.js', 'utf8'); \
+        fs.mkdirSync('dist', { recursive: true }); \
+        if (!fs.existsSync('dist/main.js') || fs.readFileSync('dist/main.js', 'utf8') !== now) \
+        setTimeout(() => fs.writeFileSync('dist/main.js', now), \
+        now.includes('~') ? 14000 : 0)";
+    let scripts = format!(
+        r#""build": {:?}, {NODE_TEST}"#,
+        format!("node -e \"{build}\"")
+    );
+    let test = npm_test("import { tax } from \"./dist/main.js\";", "tax();");
+    let found = app(&scripts, TAX, &test).check("app/main.js");
+    assert!(matches!(found[0].1, Verdict::Unnoticed { .. }), "{found:?}");
+}
+
+#[test]
+fn what_a_failed_test_leaves_behind_is_not_taken_for_noticing() {
+    let main = "export function a() { return 1; }\nexport function b() { return 1; }\n\
+        export function c() { return 1; }\n";
+    // It cleans up only if it passes, and cannot run over what it left.
+    let test = npm_test(
+        "import { a, b, c } from \"./main.js\";\nimport fs from \"node:fs\";",
+        "fs.mkdirSync(\"work\"); assert.equal(a(), 1); b(); assert.equal(c(), 1); fs.rmdirSync(\"work\");",
+    );
+    let found = app(NODE_TEST, main, &test).check("app/main.js");
+    assert_eq!(found[0].1, Verdict::Noticed);
+    assert!(matches!(found[1].1, Verdict::Unnoticed { .. }), "{found:?}");
+    assert_eq!(found[2].1, Verdict::Noticed);
+}
+
+#[test]
+fn an_edit_during_the_check_changes_nothing_it_says() {
+    let test = npm_test(
+        "import { tax } from \"./main.js\";\nimport { two } from \"./two.js\";",
+        "tax(); two();",
+    );
+    let project = app(NODE_TEST, TAX, &test);
+    let root = project.0.path();
+    let two = "export function two() { return 2; }\n";
+    fs::write(root.join("app/two.js"), two).unwrap();
+    let driver = Driver::for_repo(root);
+    let params = TestRunParams {
+        selection: Selection::All,
+        filter: None,
+        max_bytes: None,
+    };
+    driver.test(&params).unwrap();
+    let files = ["app/main.js", "app/two.js"];
+    let edits = Edits {
+        files: files.iter().map(PathBuf::from).collect(),
+        config: None,
+    };
+    let reached = driver.reached(&edits).unwrap();
+    let changed = files.map(|path| Changed {
+        path: path.into(),
+        lines: vec![(1, 1)],
+    });
+    // The copy has been made by now.
+    let open = |copy: &Path| {
+        let edited = format!("import \"./new.js\";\n{two}");
+        fs::write(root.join("app/two.js"), edited).unwrap();
+        driver.for_copy(copy)
+    };
+    let found = verdicts(check(root, &changed, &reached, LONG, &open));
+    assert_eq!(found.len(), 2);
+    for (name, verdict) in &found {
+        assert!(
+            matches!(verdict, Verdict::Unnoticed { .. }),
+            "{name}: {verdict:?}"
+        );
+    }
 }

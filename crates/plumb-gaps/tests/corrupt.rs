@@ -211,3 +211,61 @@ fn code_that_runs_outside_functions_is_told_from_what_only_declares() {
     let python = "from a import b\ndef f():\n    b()\n";
     assert_eq!(outside(Language::Python, python), None);
 }
+
+#[test]
+fn lines_that_went_belong_to_the_function_around_them() {
+    let python = "\
+def f(x):
+    # must be positive
+
+    return x
+
+
+def g(x):
+    log(x)
+    # last
+
+
+def h(x):
+    return x
+";
+    // The line after what went, then the one before.
+    let gone = |before: usize| names(Language::Python, python, &[(before + 1, before)]);
+    assert_eq!(gone(2), ["f"]);
+    assert_eq!(gone(3), ["f"]);
+    assert_eq!(gone(9), ["g"], "its last statement went");
+    assert_eq!(gone(10), [""; 0], "between two functions");
+    let js = "class A {\n  constructor() {\n    // set\n  }\n  f() {\n    // check\n    return 1;\n  }\n}\n";
+    let found = |before: usize| {
+        let found = functions(Language::JavaScript, js, &[(before + 1, before)]).unwrap();
+        let names: Vec<String> = found.functions.into_iter().map(|f| f.name).collect();
+        (names, found.outside)
+    };
+    assert_eq!(found(6), (vec!["A.f".to_owned()], None));
+    assert_eq!(found(3), (vec![], Some(3)), "a constructor");
+}
+
+#[test]
+fn a_changed_decorator_is_a_change_to_what_it_decorates() {
+    let python = "\
+@cache(
+    5
+)
+def f():
+    return 1
+
+@frozen
+class A:
+    pass
+";
+    let found = |lines| {
+        let found = functions(Language::Python, python, &[lines]).unwrap();
+        let names: Vec<String> = found.functions.into_iter().map(|f| f.name).collect();
+        (names, found.outside)
+    };
+    assert_eq!(found((1, 1)), (vec!["f".to_owned()], None));
+    assert_eq!(found((2, 2)), (vec!["f".to_owned()], None));
+    assert_eq!(found((7, 7)), (vec![], Some(7)));
+    let ts = "class A {\n  @logged(1)\n  f() {\n    return 1;\n  }\n}\n";
+    assert_eq!(names(Language::TypeScript, ts, &[(2, 2)]), ["A.f"]);
+}
