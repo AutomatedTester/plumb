@@ -71,9 +71,10 @@ ends with it. So first run `{{command up}}` in the background, and add
    {{call assert.state {"session": "<session>", "locator": {"role": "button", "name": "One more"}, "expect": {"enabled": false}}}}
    ```
 
-   For another state, mount again in the same session with other props: the
-   component starts afresh. If an element has no role or name to find it by,
-   a person using a screen reader cannot find it either: fix the component.
+   For another state, `{{tool component.mount}}` again in the same session with
+   other props: the component starts afresh. If an element has no role or name
+   to find it by, a person using a screen reader cannot find it either: fix the
+   component.
    End the session when you know the steps:
 
    ```sh
