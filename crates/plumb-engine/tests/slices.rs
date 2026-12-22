@@ -1643,4 +1643,18 @@ async fn a_page_s_recording_that_did_not_work_leaves_the_tape_as_it_was() {
     };
     api.daemon.shutdown().await;
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+
+    // It ends with a request unanswered, whatever its checks came to.
+    let (_, engine) = recorder(dir.path());
+    let api = behind_on(engine, dir.path()).await.unwrap();
+    api.tap("Wait").await;
+    let locator = json!({"role": "button", "name": "Nothing"});
+    let missing = json!({"locator": locator, "expect": {"visible": true}});
+    let checked = api.call(Method::AssertState, missing).await;
+    assert_ne!(
+        checked.map(|r| r["outcome"].clone()).ok(),
+        Some(json!("pass"))
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
 }

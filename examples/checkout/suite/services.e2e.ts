@@ -25,11 +25,16 @@ async function cartOfMugs(session: Session): Promise<string> {
   return cart;
 }
 
-tapelessTest("contract: pricing answers the cart as it did when its tapes were recorded", async () => {
-  const { outcome, checked, findings } = await contract("pricing");
+/** Checks that a service answers as it did when the tapes were recorded. */
+async function keeps(service: string): Promise<void> {
+  const { outcome, checked, findings } = await contract(service);
   assert.equal(outcome, "pass", findings.map((f) => `${f.tape} entry ${f.entry}: ${f.line}`).join("\n"));
   assert.ok(checked > 0);
-});
+}
+
+tapelessTest("contract: pricing answers the cart as it did when its tapes were recorded", () => keeps("pricing"));
+
+tapelessTest("contract: the cart answers the page as it did when its tapes were recorded", () => keeps("cart"));
 
 test("API: paying for a cart prices it once and queues its receipt", async () => {
   const session = await start();

@@ -23,7 +23,7 @@ use plumb_world::{
     gate::{fits, Mode},
     host::HostPattern,
     network::{Holder, Interceptor, Options, Verdict, Verdicts},
-    services::ServiceGate,
+    services::{Recorded, ServiceGate},
     tape,
 };
 use serde_json::{json, Value};
@@ -71,12 +71,7 @@ impl Recording {
         mut entries: Vec<TapeEntry>,
         incomplete: &[(String, String)],
     ) -> Vec<String> {
-        let unanswered = incomplete.iter().map(|(method, url)| {
-            format!(
-                "{method} {url} had no response when the session ended, so it is not on the tape"
-            )
-        });
-        let mut tool_errors: Vec<String> = unanswered.collect();
+        let mut tool_errors = unanswered(incomplete);
         let Some(file) = &self.tape else {
             tool_errors.push(match &self.test {
                 Some(test) => format!(
@@ -105,10 +100,32 @@ impl Recording {
         tool_errors
     }
 
+    /// Writes the tape of a slice, unless it lacks an answer: then the one
+    /// there is stays as it was. Gives Plumb's failures.
+    pub(crate) fn write_whole(&self, recorded: Recorded) -> Vec<String> {
+        if recorded.incomplete.is_empty() {
+            return self.write(recorded.entries, &[]);
+        }
+        unanswered(&recorded.incomplete)
+    }
+
     /// Whether there is a tape there already.
     pub(crate) fn exists(&self) -> bool {
         self.tape.as_ref().is_some_and(|file| file.path.exists())
     }
+}
+
+/// Why requests, by method and URL, are not on the tape.
+fn unanswered(incomplete: &[(String, String)]) -> Vec<String> {
+    let requests = incomplete.iter();
+    requests
+        .map(|(method, url)| {
+            format!(
+                "{method} {url} had no response when its caller gave up or the session ended, so \
+                 it is not on the tape"
+            )
+        })
+        .collect()
 }
 
 /// What a run that replays a tape depends on, for the answers services gave
@@ -164,8 +181,10 @@ impl Reliance {
         }
     }
 
-    /// What a run that was given `answers` depends on, a line for each.
-    pub(crate) async fn among(self, answers: &[AnsweredBy]) -> EngineResult<Vec<String>> {
+    /// What a run that was given `answers` depends on, a line for each. That
+    /// the code cannot be hashed changes nothing the test saw, so it is one of
+    /// them and not a tool error.
+    pub(crate) async fn among(self, answers: &[AnsweredBy]) -> Vec<String> {
         let used: Vec<usize> = answers
             .iter()
             .filter_map(|answer| match answer {
@@ -183,20 +202,24 @@ impl Reliance {
             Now::Hashing(hashing) => {
                 let code: Vec<_> = code.collect();
                 if code.is_empty() {
-                    return Ok(on);
+                    return on;
                 }
-                let now = hashing.await;
-                let now = now.map_err(|e| {
-                    ToolError::Internal(format!("hashing the code a tape is recorded from: {e}"))
-                })??;
-                code.iter().any(|(_, then)| *then != now)
+                let checked = match hashing.await {
+                    Ok(Ok(now)) => Ok(code.iter().any(|(_, then)| *then != now)),
+                    Ok(Err(e)) => Err(e.message),
+                    Err(e) => Err(e.to_string()),
+                };
+                checked.unwrap_or_else(|why| {
+                    on.push(format!("tape {} could be stale: {why}", self.path));
+                    false
+                })
             }
             Now::Unasked => false,
         };
         if stale {
             on.push(format!("tape {} is stale", self.path));
         }
-        Ok(on)
+        on
     }
 }
 
@@ -332,10 +355,7 @@ impl SessionGate {
             _ => None,
         });
         let answers: Vec<_> = answers.collect();
-        let relies_on = self.reliance.among(&answers).await.unwrap_or_else(|e| {
-            tool_errors.push(e.message);
-            Vec::new()
-        });
+        let relies_on = self.reliance.among(&answers).await;
         if let Some(recording) = &self.recording {
             tool_errors.extend(recording.write(report.recorded, &report.incomplete));
         }

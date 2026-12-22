@@ -60,7 +60,7 @@ use tokio::{
 
 use crate::{
     gate::{Decision, Gate, Mode},
-    services::{Answer, PageRequest, SendError, ServiceGate},
+    services::{Answer, PageRequest, SendError, ServiceGate, BROWSER},
     tape,
 };
 
@@ -336,6 +336,29 @@ impl Holder {
     }
 }
 
+/// Waits, up to [`RESPONSE_GRACE`], until the services have answered what the
+/// page asked them. Gives what one of them never got to hear, which no tape
+/// would otherwise miss.
+async fn answered(services: &ServiceGate) -> Vec<String> {
+    let mut changes = services.changes();
+    let of_page = || {
+        let calls = services.open_calls().into_iter();
+        calls.filter(|c| c.from == BROWSER && !c.periodic)
+    };
+    let all = async { while of_page().next().is_some() && changes.changed().await.is_ok() {} };
+    let _ = tokio::time::timeout(RESPONSE_GRACE, all).await;
+    let unheard = of_page().filter(|c| c.queued);
+    unheard
+        .map(|c| {
+            format!(
+                "{} {} was still waiting its turn when the session ended, so it is not on the \
+                 tape",
+                c.method, c.url
+            )
+        })
+        .collect()
+}
+
 /// Gates one test's network until [`Interceptor::stop`].
 pub struct Interceptor {
     owner: Arc<dyn HasBidi>,
@@ -351,6 +374,7 @@ pub struct Interceptor {
     stop: Option<oneshot::Sender<()>>,
     /// The slice the page is in front of.
     services: Option<Arc<ServiceGate>>,
+    recording: bool,
 }
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
@@ -404,6 +428,7 @@ impl Interceptor {
             task: None,
             stop: None,
             services: services.clone(),
+            recording: options.mode == Mode::Record,
         };
         if options.world.network == Some(NetworkMode::Open) && services.is_none() {
             return Ok(me);
@@ -611,6 +636,9 @@ impl Interceptor {
         let mut tool_errors = Vec::new();
         let owner = self.owner.clone();
         let bidi = owner.bidi();
+        if let Some(services) = self.services.as_ref().filter(|_| self.recording) {
+            tool_errors.extend(answered(services).await);
+        }
         self.flush().await;
         self.wait_for_stragglers().await;
         // Barrier: every event sent before this reply is already queued,
@@ -648,8 +676,13 @@ impl Interceptor {
             waiting.insert(*slot, request.clone());
         }
         let mut slots: Vec<_> = state.slots.drain(..).collect();
+        let places = std::mem::take(&mut state.places);
+        tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
+        let handled = state.handled.clone();
+        // The services' gate asks this state for verdicts with its own
+        // locked, so the two are never locked the other way round.
+        drop(state);
         if let Some(services) = &self.services {
-            let places = std::mem::take(&mut state.places);
             let page = places.into_iter().zip(slots.drain(..)).enumerate();
             let page = page.filter_map(|(slot, (place, entry))| {
                 let asked = match &entry {
@@ -661,10 +694,9 @@ impl Interceptor {
             services.tape(page.collect());
         }
         let incomplete = waiting.into_values().map(|r| (r.method, r.url));
-        tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
         Report {
             // Kept, not taken: `Verdicts` still answers after stop.
-            handled: state.handled.clone(),
+            handled,
             recorded: slots.into_iter().flatten().collect(),
             incomplete: incomplete.collect(),
             tool_errors,
@@ -1595,7 +1627,14 @@ impl Task {
             }
             // One a fixture answers in replay is not for the tape.
             let taped = self.recording
-                && matches!(self.gate.decide(&asked.0, &asked.1), Ok(Decision::Record));
+                && match self.gate.decide(&asked.0, &asked.1) {
+                    Ok(decision) => decision == Decision::Record,
+                    Err(e) => {
+                        let e = format!("{what}: {e}");
+                        lock(&self.state).tool_errors.push(e);
+                        false
+                    }
+                };
             let asked = PageRequest {
                 service: named.0,
                 path: named.1,
@@ -2062,6 +2101,9 @@ impl Task {
         {
             return None;
         }
+        // Before the state is locked: the services' gate locks both the
+        // other way round.
+        let place = self.services.as_ref().map(|s| s.place());
         let mut state = lock(&self.state);
         let taped_url = tape::to_taped(&url, state.app_origin.as_deref());
         // A copy, so asking uses up no tape entry.
@@ -2076,9 +2118,7 @@ impl Task {
             Ok(Decision::Record) => {
                 let slot = state.slots.len();
                 state.slots.push(None);
-                state
-                    .places
-                    .extend(self.services.as_ref().map(|s| s.place()));
+                state.places.extend(place);
                 Some((
                     slot,
                     TapeRequest {

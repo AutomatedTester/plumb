@@ -1231,15 +1231,10 @@ impl Live {
             }
         }
         let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
-        match self.reliance.among(&answers).await {
-            Ok(on) => {
-                for what in on {
-                    if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
-                        self.scribe.lose(e.to_string());
-                    }
-                }
+        for what in self.reliance.among(&answers).await {
+            if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
+                self.scribe.lose(e.to_string());
             }
-            Err(e) => self.scribe.tool_error(&e.message),
         }
         let lost = self.scribe.lost.lock().expect("lost lock").take();
         if let Some(why) = lost {
@@ -1265,7 +1260,7 @@ impl Live {
         if none && !recording.exists() {
             return;
         }
-        for e in recording.write(recorded.entries, &recorded.incomplete) {
+        for e in recording.write_whole(recorded) {
             self.scribe.tool_error(&e);
         }
     }

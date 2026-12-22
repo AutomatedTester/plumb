@@ -17,6 +17,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
@@ -42,8 +43,8 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   suiteTest(skip, name, fn);
 }
 
-/** The same, of what records no tape: a browser in front of the services,
- * and a service's contracts. */
+/** The same, of what needs no tape, so that none is recorded: a browser in
+ * front of all the services, and a service's contracts. */
 export function tapelessTest(name: string, fn: (t: TestContext) => Promise<void>): void {
   suiteTest(skipTapeless, name, fn);
 }
@@ -64,6 +65,14 @@ function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => P
       t.todo(`tool_error: ${detail}`);
     }
   });
+}
+
+/** Ends a session that records, and fails its test if its tape could not be
+ * written: only the session's run says so. */
+async function recorded(session: Session): Promise<void> {
+  await session.end();
+  const run = JSON.parse(readFileSync(resolve(repo, "target/plumb/timelines/runs", session.run!, "run.json"), "utf8")) as { outcome: string };
+  if (run.outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
 }
 
 async function startDaemon(path: string, children: ChildProcess[]): Promise<string> {
@@ -131,8 +140,11 @@ export function checkoutSuite(): () => Promise<Checkout> {
   // Each recorded test gets fresh services, stopped when it ends. Those
   // Plumb starts have fixed ports, so they make way for the next test's.
   afterEach(async () => {
-    if (recording) await opened?.end();
-    await stopApp();
+    try {
+      if (recording && opened) await recorded(opened);
+    } finally {
+      await stopApp();
+    }
   });
 
   after(async () => {
@@ -204,7 +216,7 @@ export function apiSuite(): ApiSuite {
   const finish = async () => {
     const ending = session;
     session = undefined;
-    await ending?.end();
+    if (ending) await (recording ? recorded(ending) : ending.end());
   };
   afterEach(finish);
   after(() => {

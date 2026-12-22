@@ -302,7 +302,8 @@ pub(crate) fn admit(
         if !granted(Capability::PassThrough) {
             closed = w.pass_through.take().unwrap_or_default();
         }
-        if recording {
+        // A fork or an open world is never taped, so it runs its own slice.
+        if recording && !open && session.fork.is_none() {
             w.slice = recorded_from(&w).map(str::to_owned);
         }
         w
