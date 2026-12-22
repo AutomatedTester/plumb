@@ -43,15 +43,16 @@ fn node(source: &str, print: &str) -> String {
 fn what_a_python_function_returns_is_wrong_but_of_the_same_shape() {
     let id = "def f(v):\n    return v\n";
     for (value, wrong) in [
-        ("1", "2"),
+        ("1", "-1"),
+        ("0", "1"),
         ("True", "False"),
-        ("'a'", "a~"),
-        ("1e300", "0"),
+        ("'ab'", "ba~"),
+        ("1e300", "-1e+300"),
         ("float('nan')", "0"),
         ("None", "~"),
-        ("[1, 'a']", "[2, 'a~']"),
-        ("(1, 2)", "(2, 3)"),
-        ("{'a': {'b': 1}}", "{'a': {'b': 2}}"),
+        ("[1, 'a']", "[-1, 'a~']"),
+        ("(1, 2)", "(-1, -2)"),
+        ("{'a': {'b': 1}}", "{'a': {'b': -1}}"),
         ("[]", "['~']"),
         ("object()", "None"),
     ] {
@@ -69,9 +70,9 @@ def f(n):
         return inner(), n
     return n + inner()
 ";
-    assert_eq!(python(source, "f(5), f(0), sep=' '"), "(2, 6) 2");
+    assert_eq!(python(source, "f(5), f(0), sep=' '"), "(-1, -5) -1");
     let late = "import asyncio\nasync def f():\n    return await asyncio.sleep(0, 7)\n";
-    assert_eq!(python(late, "asyncio.run(f())"), "8");
+    assert_eq!(python(late, "asyncio.run(f())"), "-7");
 }
 
 #[test]
@@ -88,23 +89,33 @@ fn a_python_function_that_returns_nothing_does_nothing() {
 fn what_a_javascript_function_returns_is_wrong_but_of_the_same_shape() {
     let id = "function f(v) { return v; }";
     for (value, wrong) in [
-        ("1", "2"),
+        ("1", "-1"),
+        ("0", "1"),
         ("true", "false"),
-        ("'a'", "\"a~\""),
+        ("'ab'", "\"ba~\""),
         ("null", "\"~\""),
-        ("[1, 'a']", "[2,\"a~\"]"),
-        ("{ a: { b: 1 } }", "{\"a\":{\"b\":2}}"),
+        ("[1, 'a']", "[-1,\"a~\"]"),
+        ("{ a: { b: 1 } }", "{\"a\":{\"b\":-1}}"),
         ("[]", "[\"~\"]"),
-        ("1e300", "0"),
+        ("1e300", "-1e+300"),
         ("NaN", "0"),
         ("new Map()", "null"),
     ] {
         assert_eq!(node(id, &format!("f({value})")), wrong, "{value}");
     }
-    assert_eq!(node("const f = (v) => ({ v });", "f(1)"), "{\"v\":2}");
-    assert_eq!(node("async function f() { return 1; }", "await f()"), "2");
+    assert_eq!(node("const f = (v) => ({ v });", "f(1)"), "{\"v\":-1}");
+    assert_eq!(node("async function f() { return 1; }", "await f()"), "-1");
     let later = "function f() { return Promise.resolve(1); }";
-    assert_eq!(node(later, "await f()"), "2");
+    assert_eq!(node(later, "await f()"), "-1");
+    let fails = "async function f() { return Promise.reject(1); }";
+    assert_eq!(node(fails, "await f()"), "\"~\"");
+    // One that holds itself, as what a framework makes can.
+    let round = "function f() { const a = { n: 1 }; a.a = a; return a; }";
+    assert_eq!(node(round, "f().n"), "-1");
+    let twice = "function f() { const a = { n: 1 }; return [a, a]; }";
+    assert_eq!(node(twice, "f()"), "[{\"n\":-1},{\"n\":-1}]");
+    let element = "function f() { return { $$typeof: 1, props: {} }; }";
+    assert_eq!(node(element, "f()"), "null");
     let nothing = "const said = []; const f = () => { said.push(1); };";
     assert_eq!(node(nothing, "[f(), said]"), "[null,[]]");
 }
@@ -268,4 +279,142 @@ class A:
     assert_eq!(found((7, 7)), (vec![], Some(7)));
     let ts = "class A {\n  @logged(1)\n  f() {\n    return 1;\n  }\n}\n";
     assert_eq!(names(Language::TypeScript, ts, &[(2, 2)]), ["A.f"]);
+}
+
+#[test]
+fn a_function_can_give_nothing_or_stay_the_same_too() {
+    // What each form of the first function gives, and what is said of it.
+    let forms = |language, source: &str, run: &dyn Fn(&str) -> String| {
+        let f = &all(language, source)[0];
+        let silent = f.silent.as_ref().unwrap();
+        [&f.same, &silent.after_all, &silent.at_once[0]].map(|text| run(text))
+    };
+    let python = |text: &str| {
+        let code = format!("said = []\n{text}\nprint(f(1), said)\n");
+        output("python3", &["-c", &code])
+    };
+    let source = "def f(v):\n    return said.append(v) or v\n";
+    assert_eq!(
+        forms(Language::Python, source, &python),
+        ["1 [1]", "None [1]", "None []"]
+    );
+    let node = |text: &str| {
+        let code = format!("const said = [];\n{text}\nconsole.log(String(await f(1)), said);");
+        output("node", &["--input-type=module", "-e", &code])
+    };
+    for source in [
+        "function f(v) { return said.push(v), v; }",
+        "const f = (v) => (said.push(v), v);",
+        "async function f(v) { return Promise.resolve(said.push(v)); }",
+    ] {
+        assert_eq!(
+            forms(Language::JavaScript, source, &node),
+            ["1 [ 1 ]", "undefined [ 1 ]", "undefined []"],
+            "{source}"
+        );
+    }
+    // One that gives nothing anyway.
+    let f = &all(Language::JavaScript, "function f() { said.push(1); }")[0];
+    assert!(f.silent.is_none() && f.same != f.corrupted);
+}
+
+#[test]
+fn only_what_changed_of_a_function_is_wrong() {
+    let source = "\
+function f(n) {
+  if (n > 9) {
+    return 9;
+  }
+  return n;
+}
+";
+    let of = |lines| {
+        let found = functions(Language::JavaScript, source, &[lines]).unwrap();
+        let f = &found.functions[0];
+        let code = format!("{}\nconsole.log(f(10), f(1));", f.corrupted);
+        (f.line, output("node", &["-e", &code]))
+    };
+    assert_eq!(of((3, 3)), (3, "-9 1".into()));
+    assert_eq!(of((5, 5)), (5, "9 -1".into()));
+    assert_eq!(of((2, 2)), (1, "-9 -1".into()), "either can be wrong");
+    assert_eq!(of((1, 6)), (1, "-9 -1".into()));
+}
+
+#[test]
+fn a_comparison_made_wrong_sorts_differently() {
+    let by = "const by = (a, b) => a - b;";
+    assert_eq!(node(by, "[1, 3, 2].sort(by)"), "[3,2,1]");
+    let key = "def key(w):\n    return w\n";
+    assert_eq!(python(key, "sorted(['ab', 'ba'], key=key)"), "['ba', 'ab']");
+}
+
+#[test]
+fn a_callback_is_no_function_of_what_its_result_is_called() {
+    let source = "\
+export function f(all) {
+  const paid = all.filter((x) => x.paid);
+  const kept = memo((x) => x);
+  return { go: () => paid, kept };
+}
+";
+    let at = |line| names(Language::JavaScript, source, &[(line, line)]);
+    assert_eq!(at(2), ["f"]);
+    assert_eq!(at(3), ["kept"]);
+    assert_eq!(at(4), ["f", "go"]);
+    let source = "function f(a) {\n  if (a) return { go: () => 1 };\n  return a;\n}\n";
+    assert_eq!(names(Language::JavaScript, source, &[(2, 2)]), ["f", "go"]);
+}
+
+#[test]
+fn what_only_declares_is_no_code_and_a_python_constructor_is_one() {
+    let source = "\
+export interface A {}
+export type B = string;
+export abstract class C {
+  abstract f(): void;
+}
+export function g(a: string): string;
+export function g(a: any) {
+  return a;
+}
+export { g as h };
+export * from \"./other\";
+";
+    let found = functions(Language::TypeScript, source, &[(1, 99)]).unwrap();
+    assert_eq!(found.outside, None);
+    for source in [
+        "export const LIMIT = 5;\n",
+        "export enum Color { Red = 5 }\n",
+        "export default 5;\n",
+        "export = five;\n",
+    ] {
+        let found = functions(Language::TypeScript, source, &[(1, 1)]).unwrap();
+        assert_eq!(found.outside, Some(1), "{source}");
+    }
+    let source = "class A:\n    def __init__(self):\n        self.a = 1\n";
+    let found = functions(Language::Python, source, &[(3, 3)]).unwrap();
+    assert_eq!((found.functions, found.outside), (vec![], Some(3)));
+}
+
+#[test]
+fn a_changed_comment_in_a_return_is_no_change_to_it() {
+    let source = "\
+function f(n) {
+  const m = n + 1;
+  if (n > 9) return {
+    // Many.
+    m,
+  };
+  return m;
+}
+";
+    let of = |lines: &[(usize, usize)]| {
+        let found = functions(Language::JavaScript, source, lines).unwrap();
+        found.functions[0].line
+    };
+    assert_eq!(of(&[(2, 2), (4, 4)]), 1);
+    assert_eq!(of(&[(2, 2), (5, 5)]), 3);
+    let yields = "def f():\n    yield 1\n    if x:\n        return 1\n    return 2\n";
+    let found = functions(Language::Python, yields, &[(5, 5)]).unwrap();
+    assert_eq!(found.functions[0].line, 1);
 }

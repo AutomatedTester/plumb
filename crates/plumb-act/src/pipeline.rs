@@ -1,5 +1,5 @@
 //! The input pipeline: resolve, check, scroll into view, aim, move, press
-//! on an unchanged tree, confirm, settle, diff.
+//! on an unchanged tree of the same page, confirm, settle, diff.
 
 use plumb_protocol::{
     protocol::{
@@ -11,7 +11,7 @@ use plumb_protocol::{
 use plumb_semantic::Resolution;
 use serde_json::{json, Value};
 
-use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom};
+use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom, Settled};
 
 /// Where the pipeline will press, once it has aimed on a still tree.
 struct Aim {
@@ -21,6 +21,8 @@ struct Aim {
     role: String,
     name: String,
     point: Option<(f64, f64)>,
+    /// The document aimed at, if the browser session can tell.
+    document: Option<String>,
 }
 
 pub(crate) async fn perform(
@@ -34,7 +36,7 @@ pub(crate) async fn perform(
         ));
     }
     let session = params.session.as_str();
-    let mut first: Option<(u64, Node)> = None;
+    let mut first: Option<(Option<String>, u64, Node)> = None;
     let mut attempts = 0;
     // Where the target was when the wheel last turned, and the points
     // already tried from there.
@@ -52,8 +54,12 @@ pub(crate) async fn perform(
             ));
         }
 
+        // Asked before the tree is read, and again before the press: every
+        // page's tree starts at version 1, so the version alone cannot tell
+        // a page from the one that took its place.
+        let document = actor.browser.document().await?;
         let (version, root) = actor.tree.snapshot().await?;
-        first.get_or_insert_with(|| (version, root.clone()));
+        first.get_or_insert_with(|| (document.clone(), version, root.clone()));
         let target = resolve_one(actor, &root, &params.locator, session)?;
         check_actionable(target, params.intent, session)?;
 
@@ -93,6 +99,7 @@ pub(crate) async fn perform(
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: None,
+                document,
             };
         }
 
@@ -106,19 +113,28 @@ pub(crate) async fn perform(
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: Some(point),
+                document,
             };
         }
         move_to(actor, point).await?;
 
-        // Press only if nothing changed since aiming.
-        let (now, _) = actor.tree.snapshot().await?;
-        if now == version {
+        // Press only if nothing changed since aiming. Reading the tree fails
+        // if its page goes meanwhile, which is no error if another came.
+        let now = actor.tree.snapshot().await;
+        if actor.browser.document().await? != document {
+            // Aim at the new page once it has loaded, as after any action.
+            mark(actor).await?;
+            settle_and_log(actor, 1, None).await?;
+            continue;
+        }
+        if now?.0 == version {
             break Aim {
                 target: target.id.clone(),
                 ancestors: ancestors(&root, &target.id),
                 role: target.role.clone(),
                 name: target.name.clone(),
                 point: Some(point),
+                document,
             };
         }
     };
@@ -139,16 +155,38 @@ pub(crate) async fn perform(
     let cause = action.to_string();
 
     let navigated = match params.intent {
-        Intent::Tap | Intent::Choose => press(actor, &cause).await?,
+        Intent::Tap | Intent::Choose => press(actor, &aim, session, &cause).await?,
         Intent::Type => {
-            let pressed_to_new_page = press(actor, &cause).await?;
+            press(actor, &aim, session, &cause).await?;
+            // The keys go to whatever page has the focus.
+            if actor.browser.document().await? != aim.document {
+                return Err(not_actionable(
+                    format!(
+                        "nothing was typed into {} \"{}\": a new page took its page's \
+                         place after it was pressed",
+                        aim.role, aim.name
+                    ),
+                    session,
+                ));
+            }
             let keys = replace_keys(params.text.as_deref().unwrap_or_default());
             let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
             actor
                 .browser
                 .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
                 .await?;
-            settle_and_log(actor, presses, &cause).await? || pressed_to_new_page
+            let settled = settle_and_log(actor, presses, Some(&cause)).await?;
+            if landed_elsewhere(&settled, &aim) {
+                return Err(not_actionable(
+                    format!(
+                        "the text was not all typed into {} \"{}\": a new page took its \
+                         page's place, and keys landed on the new page",
+                        aim.role, aim.name
+                    ),
+                    session,
+                ));
+            }
+            settled.navigated
         }
         Intent::Hover => {
             if let Some(point) = aim.point {
@@ -156,18 +194,18 @@ pub(crate) async fn perform(
             }
             // The probe marks no pointer move, and the browser sends none
             // when the pointer is already there: ask it to mark this one.
-            let mark =
-                serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
-            actor.browser.probe_call(mark).await?;
-            settle_and_log(actor, 1, &cause).await?
+            mark(actor).await?;
+            settle_and_log(actor, 1, Some(&cause)).await?.navigated
         }
         // Scroll already settled after each wheel turn.
         Intent::Scroll => false,
     };
 
     let (to_version, after) = actor.tree.snapshot().await?;
-    let (from_version, before) = first.expect("the loop takes at least one snapshot");
-    let diff = if navigated {
+    let document = actor.browser.document().await?;
+    let (first_document, from_version, before) =
+        first.expect("the loop takes at least one snapshot");
+    let diff = if navigated || document != first_document {
         // A new page: its probe numbered its nodes afresh, so ids shared
         // with the last page mean nothing. The whole new tree, alone.
         TreeDiff {
@@ -197,7 +235,18 @@ async fn move_to(actor: &Actor<'_>, (x, y): (f64, f64)) -> ActResult<()> {
     Ok(())
 }
 
-async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<bool> {
+/// Asks the probe to mark an input it cannot see for itself.
+async fn mark(actor: &Actor<'_>) -> ActResult<()> {
+    let mark = serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
+    actor.browser.probe_call(mark).await?;
+    Ok(())
+}
+
+/// Presses and settles; says whether that loaded a new page. The browser
+/// presses whatever page it shows, so if another took the place of the one
+/// aimed at after the last look, the press landed there: an error, not a
+/// pass.
+async fn press(actor: &Actor<'_>, aim: &Aim, session: &str, cause: &str) -> ActResult<bool> {
     actor
         .browser
         .perform_input(pointer(vec![
@@ -205,7 +254,24 @@ async fn press(actor: &Actor<'_>, cause: &str) -> ActResult<bool> {
             json!({"type": "pointerUp", "button": 0}),
         ]))
         .await?;
-    settle_and_log(actor, 1, cause).await
+    let settled = settle_and_log(actor, 1, Some(cause)).await?;
+    if landed_elsewhere(&settled, aim) {
+        return Err(not_actionable(
+            format!(
+                "{} \"{}\" was not pressed: a new page took its page's place right \
+                 before the press, which landed on the new page",
+                aim.role, aim.name
+            ),
+            session,
+        ));
+    }
+    Ok(settled.navigated)
+}
+
+/// Whether an input landed on another page than the one aimed at.
+fn landed_elsewhere(settled: &Settled, aim: &Aim) -> bool {
+    let aimed_at = aim.document.as_ref();
+    aimed_at.is_some_and(|aimed_at| settled.marked_by.iter().any(|by| by != aimed_at))
 }
 
 /// The modifier that selects all with A: Command on a Mac, else Control.
@@ -250,24 +316,25 @@ fn webdriver_key(c: char) -> String {
     }
 }
 
-/// Settles after `inputs` marks and records the logs; says whether a new
-/// page loaded on the way.
-async fn settle_and_log(actor: &Actor<'_>, inputs: usize, cause: &str) -> ActResult<bool> {
-    let settled = settle_recording(
+/// Settles after `inputs` marks and records the logs.
+async fn settle_and_log(
+    actor: &Actor<'_>,
+    inputs: usize,
+    cause: Option<&str>,
+) -> ActResult<Settled> {
+    let mut settled = settle_recording(
         actor.browser,
         SettleFrom::Input { inputs },
         actor.config.idle_ceiling,
         actor.timeline,
     )
     .await?;
-    for (level, text) in settled.logs {
-        actor.timeline.append(
-            Stream::Log,
-            Some(cause),
-            json!({"level": level, "text": text}),
-        )?;
+    for (level, text) in std::mem::take(&mut settled.logs) {
+        actor
+            .timeline
+            .append(Stream::Log, cause, json!({"level": level, "text": text}))?;
     }
-    Ok(settled.navigated)
+    Ok(settled)
 }
 
 /// One BiDi `input.performActions` payload for the mouse.

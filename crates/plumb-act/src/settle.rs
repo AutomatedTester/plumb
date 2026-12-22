@@ -39,6 +39,9 @@ pub struct Settled {
     /// Whether a new page loaded after the last mark: its probe started
     /// afresh, so its tree has nothing to do with the last one's ids.
     pub navigated: bool,
+    /// The documents that sent the marks counted, in order: the page each
+    /// input landed on. Empty if the browser session cannot tell.
+    pub marked_by: Vec<String>,
     /// Time sources the clock probe reported it could not take over, as
     /// `(api, detail)`, for the caller to record (see
     /// [`record_escapes`](crate::record_escapes)).
@@ -48,7 +51,7 @@ pub struct Settled {
 /// Reads probe messages until the app is idle. If it is still busy at the
 /// ceiling, fails with `not_idle` naming what was pending.
 ///
-/// The wait ends by dropping the `next_probe_message` future at the
+/// The wait ends by dropping the `next_probe_message_from` future at the
 /// ceiling, so the browser session must not lose a message when that
 /// future is dropped (a `tokio::sync::mpsc` receiver is safe).
 pub async fn settle(
@@ -97,11 +100,13 @@ async fn settle_with(
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
     let mut navigated = false;
+    let mut marked_by = Vec::new();
     loop {
-        let message = match tokio::time::timeout_at(deadline, browser.next_probe_message()).await {
-            Ok(message) => message?,
-            Err(_) => return Err(not_idle(ceiling, &pending)),
-        };
+        let (document, message) =
+            match tokio::time::timeout_at(deadline, browser.next_probe_message_from()).await {
+                Ok(message) => message?,
+                Err(_) => return Err(not_idle(ceiling, &pending)),
+            };
         match message {
             ProbeMessage::Busy { reasons } => {
                 let marks = match from {
@@ -110,6 +115,9 @@ async fn settle_with(
                     SettleFrom::Clock => reasons.len() == 1 && reasons[0] == BUSY_CLOCK,
                 };
                 if marks {
+                    if marks_left > 0 {
+                        marked_by.extend(document);
+                    }
                     marks_left = marks_left.saturating_sub(1);
                 }
                 if marks_left == 0 && reasons.iter().any(|r| r == LOAD) {
@@ -122,6 +130,7 @@ async fn settle_with(
                     version,
                     logs,
                     navigated,
+                    marked_by,
                     escaped: Vec::new(),
                 });
             }

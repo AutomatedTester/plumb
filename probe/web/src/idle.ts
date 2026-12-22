@@ -555,7 +555,15 @@ function installInputs(
 ): void {
   const capture = { capture: true, passive: true };
   for (const type of COMMITTING_INPUTS) {
-    win.addEventListener(type, () => tracker.input(), capture);
+    win.addEventListener(
+      type,
+      (e?: unknown) => {
+        // The daemon counts marks against the inputs it sent, and the
+        // browser trusts those: an event the page dispatches is not one.
+        if ((e as { isTrusted?: boolean } | undefined)?.isTrusted !== false) tracker.input();
+      },
+      capture,
+    );
   }
   // Frames post their inputs and their work here, to be counted as ours.
   if (!isChild) trackFrames(win, tracker, later);

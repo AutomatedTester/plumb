@@ -10,6 +10,9 @@ use serde_json::Value;
 
 use crate::client::{command_line, quote, Client, Failure};
 
+/// How an app is to read where its services are, so that it can be changed.
+const GUIDE: &str = "https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md#service-addresses-come-from-the-environment";
+
 /// Prints the lists that need no tests run and then, with `unverified`, the
 /// one that does, on the same base. That one runs broken code, so it is
 /// never looked for unasked.
@@ -31,6 +34,14 @@ pub async fn gaps(
     }
     // The rest can take minutes: show what is known first.
     let _ = std::io::stdout().flush();
+    let from = match daemon {
+        Some(_) => "the environment the daemon was started with, not this command's",
+        None => "this command's environment",
+    };
+    eprintln!(
+        "\nplumb: breaking changed code to see which tests notice. They run with {from}, and reach \
+         the services it names. To use others: {GUIDE}"
+    );
     let params = GraphGapsParams {
         base: Some(result.base),
         ..params
