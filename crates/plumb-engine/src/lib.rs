@@ -58,7 +58,6 @@ use plumb_protocol::{
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
-    world::World,
 };
 use plumb_timeline::{Hash, Query, RunOptions, Store, TimelineWriter};
 use serde_json::json;
@@ -91,8 +90,6 @@ pub struct Wired {
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
-    /// `plumb.toml`'s `[world]` table, read once at startup.
-    world: Option<World>,
     /// The inputs the tests that open sessions run on, when the build
     /// driver said (see [`Wired::with_dep_hash`]).
     dep_hash: Option<Hash>,
@@ -177,22 +174,20 @@ impl Wired {
         Ok((removed, gc))
     }
 
-    /// An engine over `driver`'s repository. Its `plumb.toml` is read
-    /// now: a `[world]` table that does not parse, or a clock start that is
+    /// An engine over `driver`'s repository. Its `plumb.toml` is read for
+    /// each session, and once now: a `[world]` table that does not parse, or a clock start that is
     /// not a time, stops the engine here rather than failing every session.
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = driver.root().to_path_buf();
-        let world = world::load(&root)?;
-        world::check(world.as_ref())?;
+        world::current(&root)?;
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             asking: Arc::default(),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, world.clone(), root.clone()),
-            slices: Arc::new(slice::Slices::new(world.clone(), root.clone())),
-            world,
+            browsers: browser::Browsers::new(None, root.clone()),
+            slices: Arc::new(slice::Slices::new(root.clone())),
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
         })
@@ -245,7 +240,7 @@ impl Wired {
     /// may be served at another origin each time.
     pub fn recording_tapes(self) -> Wired {
         snapshots::forget_recordings(&self.store);
-        let slices = slice::Slices::new(self.world.clone(), self.root.clone());
+        let slices = slice::Slices::new(self.root.clone());
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),
@@ -269,11 +264,6 @@ impl Wired {
         Ok(Wired { dep_hash, ..self })
     }
 
-    /// `plumb.toml`'s `[world]` table, if it has one.
-    pub fn world(&self) -> Option<&World> {
-        self.world.as_ref()
-    }
-
     /// Where timelines are kept.
     pub fn timelines(&self) -> &Path {
         self.store.root()
@@ -287,7 +277,8 @@ impl Wired {
     /// The key of the snapshot `session`'s test starts from, if its world
     /// names one: the build graph gives the setup function's hash.
     async fn snapshot_key(&self, session: &Session) -> EngineResult<Option<SnapshotKey>> {
-        let Some(world) = world::for_session(self.world.as_ref(), session.test.as_deref()) else {
+        let world = world::current(&self.root)?;
+        let Some(world) = world::for_session(world.as_ref(), session.test.as_deref()) else {
             return Ok(None);
         };
         let Some(name) = world.snapshot.clone() else {
@@ -797,7 +788,7 @@ impl Engine for Wired {
 
     async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        let (world, tapes) = (self.world.clone(), self.browsers.tapes());
+        let (world, tapes) = (world::current(&self.root)?, self.browsers.tapes());
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
             let _asking = asking.read();
@@ -836,7 +827,7 @@ impl Engine for Wired {
         };
         let (root, world, target, code) = (
             self.root.clone(),
-            self.world.clone(),
+            world::current(&self.root)?,
             target.clone(),
             code.to_owned(),
         );

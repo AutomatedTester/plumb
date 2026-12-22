@@ -38,7 +38,6 @@ use plumb_protocol::{
         RunOutcome, SnapshotRestoredBody, Stream,
     },
     tool::{ToolError, ToolResult},
-    world::World,
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
@@ -375,9 +374,8 @@ fn explain(front: &Option<Front<'_>>, error: Error) -> Error {
 /// The sessions an engine has open.
 pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
-    /// `plumb.toml`'s `[world]`, which each session's test runs in.
-    world: Option<World>,
-    /// The repository root: fixture files and tapes are found from it.
+    /// The repository root: `plumb.toml`'s `[world]`, which each session's
+    /// test runs in, fixture files and tapes are found from it.
     root: std::path::PathBuf,
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
@@ -450,14 +448,9 @@ impl Launches {
 }
 
 impl Browsers {
-    pub(crate) fn new(
-        options: Option<LaunchOptions>,
-        world: Option<World>,
-        root: std::path::PathBuf,
-    ) -> Self {
+    pub(crate) fn new(options: Option<LaunchOptions>, root: std::path::PathBuf) -> Self {
         Browsers {
             options,
-            world,
             root,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
@@ -607,7 +600,8 @@ impl Browsers {
         run: RunOptions,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        let world = world::current(&self.root)?;
+        let world = world::for_session(world.as_ref(), session.test.as_deref());
         // A fork only replays its test's tape: it never writes it.
         let tapes = if session.fork.is_some() {
             plumb_world::gate::Mode::Replay

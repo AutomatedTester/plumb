@@ -1,5 +1,5 @@
 //! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
-//! reads it at startup, and the world each session's test runs in: the
+//! reads it for each session, and the world each session's test runs in: the
 //! table with the overrides that name the test applied. The clock, the seed
 //! and the device are used. The network is read but not yet applied, and
 //! so is `snapshot`: a client restores the snapshot a test starts from
@@ -78,6 +78,15 @@ pub fn load(root: &Path) -> ToolResult<Option<World>> {
         .try_into()
         .map_err(|e| ToolError::Internal(format!("bad plumb.toml: [world]: {e}")))?;
     Ok(config.world)
+}
+
+/// The `[world]` as `plumb.toml` declares it now, checked. A session or a
+/// check reads it as it starts, so a change needs no restart and never
+/// reaches one that is running.
+pub(crate) fn current(root: &Path) -> ToolResult<Option<World>> {
+    let world = load(root)?;
+    check(world.as_ref())?;
+    Ok(world)
 }
 
 /// Each service's declared periodic work, by name, from the `[services]`

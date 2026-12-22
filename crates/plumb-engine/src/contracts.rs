@@ -95,9 +95,10 @@ pub(crate) async fn check(
         let what = "contract.check of the calls a service makes (direction sender)";
         return Err(ToolError::NotImplemented(what).into());
     }
-    let (root, world) = (engine.root.clone(), engine.world.clone());
+    let (root, world) = (engine.root.clone(), world::current(&engine.root)?);
     let named = params.tapes.is_some();
-    let find = move || find(&root, world.as_ref(), params.tapes.as_deref());
+    let here = world.clone();
+    let find = move || find(&root, here.as_ref(), params.tapes.as_deref());
     let found = tokio::task::spawn_blocking(find)
         .await
         .map_err(|e| internal(format!("looking for tapes: {e}")))??;
@@ -119,7 +120,7 @@ pub(crate) async fn check(
     let check = Check {
         slices: engine.slices.clone(),
         store: engine.store.clone(),
-        world: engine.world.clone(),
+        world,
         service,
         run: run_id(),
         options: engine.run_options().await,
