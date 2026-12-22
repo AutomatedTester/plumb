@@ -265,3 +265,97 @@ fn an_edit_to_plumb_toml_reaches_only_the_targets_it_is_about() {
     let new = repo.driver(targets).reached(&edits(None)).unwrap();
     assert_eq!(ids(&new), ["x:lib", "x:app"], "no world before a world");
 }
+
+#[test]
+fn an_edit_to_a_service_reaches_the_tests_of_the_slices_it_runs_in() {
+    let repo = Repo::new();
+    repo.write("pricing/main.py", "");
+    repo.write("search/main.py", "");
+    repo.write("db/001.sql", "create table quote (id int);");
+    let targets: &[(&str, &[&str])] = &[("app", &[]), ("other", &[])];
+    let base = r#"
+[build.targets."x:app"]
+world = true
+[world]
+slice = "checkout"
+[services.pricing]
+runtime = "python"
+dir = "pricing"
+start = ["python", "main.py"]
+port = 4001
+database = "pricing"
+[services.search]
+runtime = "python"
+dir = "search"
+start = ["python", "search.py"]
+port = 4002
+[databases.pricing]
+engine = "postgres"
+migrations = "db"
+[slices.checkout]
+services = ["pricing"]
+[slices.wide]
+services = ["pricing", "search"]
+"#;
+    let changes = |old: &str, new: &str| {
+        assert!(base.contains(old), "{old}");
+        repo.write("plumb.toml", &base.replace(old, new));
+        let edits = Edits {
+            files: vec!["plumb.toml".into()],
+            config: Some(base.into()),
+        };
+        let found = repo.driver(targets).reached(&edits).unwrap();
+        assert!(found.iter().all(|r| r.node == "x:app"), "{found:#?}");
+        found
+            .into_iter()
+            .flat_map(|r| r.changes)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        changes("\"main.py\"", "\"-u\", \"main.py\""),
+        ["plumb.toml [services.pricing]"]
+    );
+    assert_eq!(
+        changes(
+            "migrations = \"db\"",
+            "migrations = \"db\"\nseed = \"db/001.sql\""
+        ),
+        ["plumb.toml [databases.pricing]"]
+    );
+    assert_eq!(
+        changes(
+            "services = [\"pricing\"]",
+            "services = [\"pricing\", \"search\"]"
+        ),
+        ["plumb.toml [slices.checkout]"]
+    );
+    // One that no test's slice runs, and what changes no answer.
+    let none: [&str; 0] = [];
+    assert_eq!(changes("search.py", "find.py"), none);
+    assert_eq!(changes("port = 4001", "port = 4003"), none);
+}
+
+#[test]
+fn a_removed_lockfile_at_the_root_counts_against_the_services_it_pinned() {
+    let repo = Repo::new();
+    repo.write("cart/main.js", "");
+    repo.write(
+        "plumb.toml",
+        r#"
+[build.targets."x:app"]
+world = true
+[world]
+slice = "checkout"
+[services.cart]
+runtime = "node"
+dir = "cart"
+start = ["node", "main.js"]
+port = 4001
+[slices.checkout]
+services = ["cart"]
+"#,
+    );
+    let driver = repo.driver(&[("app", &[]), ("other", &[])]);
+    let found = driver.reached(&edited(&["package-lock.json"])).unwrap();
+    assert_eq!(ids(&found), ["x:app"]);
+}
