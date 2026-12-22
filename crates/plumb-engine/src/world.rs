@@ -244,35 +244,60 @@ pub(crate) fn admit(
         return Err(ToolError::NotImplemented("faults on the requests a browser makes").into());
     }
     let granted = |c: Capability| session.capabilities.contains(&c);
-    let denied = |needed, why: &str| Err(capability_denied(&[needed], &session.capabilities, why));
-    if !matches!(clock, SessionClock::Virtual(_)) && !granted(Capability::RealClock) {
-        return denied(
-            Capability::RealClock,
-            match &world {
-                None => {
-                    "the repository's plumb.toml has no [world], so the session runs on a real clock"
-                }
-                Some(_) => "the session's world runs on a real clock",
-            },
-        );
-    }
-    // Without a world nothing is gated, so nothing is recorded.
-    let recording = tapes == Mode::Record && world.is_some();
-    if recording && !granted(Capability::Record) {
-        return denied(
-            Capability::Record,
-            "this daemon records tapes from the real network",
-        );
-    }
     let open = world
         .as_ref()
         .is_some_and(|w| w.network == Some(NetworkMode::Open));
-    if open && !granted(Capability::PassThrough) {
-        return denied(
+    let uncontrolled = open || world.is_none();
+    let real_clock = !matches!(clock, SessionClock::Virtual(_));
+    // Without a world nothing is gated, so nothing is recorded.
+    let recording = tapes == Mode::Record && world.is_some();
+    // One denial names every capability the session lacks, in
+    // Capability::ALL order, each with its reason.
+    let needs = [
+        (
             Capability::PassThrough,
-            "the session's world is open (network = \"open\"), so every request goes to the \
-             real network",
-        );
+            uncontrolled,
+            if world.is_none() {
+                "the repository's plumb.toml has no [world], so every request goes to the \
+                 real network"
+            } else {
+                "the session's world is open (network = \"open\"), so every request goes \
+                 to the real network"
+            },
+        ),
+        (
+            Capability::Record,
+            recording,
+            "this daemon records tapes from the real network",
+        ),
+        (
+            Capability::RealClock,
+            real_clock,
+            if world.is_none() {
+                "the repository's plumb.toml has no [world], so the session runs on a real \
+                 clock"
+            } else {
+                "the session's world runs on a real clock"
+            },
+        ),
+    ];
+    let lacking: Vec<(Capability, &str)> = needs
+        .into_iter()
+        .filter(|&(c, needed, _)| needed && !granted(c))
+        .map(|(c, _, why)| (c, why))
+        .collect();
+    if !lacking.is_empty() {
+        let capabilities: Vec<Capability> = lacking.iter().map(|&(c, _)| c).collect();
+        let why = lacking
+            .iter()
+            .map(|&(_, why)| why)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(capability_denied(
+            &capabilities,
+            &session.capabilities,
+            &why,
+        ));
     }
     let mut closed = Vec::new();
     let world = world.map(|mut w| {
