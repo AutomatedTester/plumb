@@ -15,11 +15,12 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        ActPerformParams, ActPerformResult, Bounds, BuildRunParams, ContractCheckParams,
-        ContractCheckResult, ContractFinding, DivergeOutcome, DivergeParams, DivergeResult, Error,
-        ErrorKind, ExchangeSide, GapFinding, GraphGapsParams, GraphGapsResult, HttpOutcome,
-        HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node, Outcome, Response,
-        RunItem, TestRunParams, TimelineQueryParams, TreeDiff, TreeOp,
+        ActPerformParams, ActPerformResult, Bounds, BuildRunParams, Cause, ContractCheckParams,
+        ContractCheckResult, ContractFinding, DivergeOutcome, DivergeParams, DivergeResult,
+        Divergence, DivergenceFrames, DivergenceKind, Error, ErrorKind, ExchangeSide, GapFinding,
+        GraphGapsParams, GraphGapsResult, HttpOutcome, HttpSendParams, HttpSendResult, ItemOutcome,
+        Method, NextCall, Node, Outcome, Response, RunItem, TestRunParams, TimelineQueryParams,
+        TreeDiff, TreeOp,
     },
     timeline::{Event, Stream},
 };
@@ -118,6 +119,8 @@ struct Big {
     oversized_diverge: bool,
     /// Answer act.perform with 300 small added subtrees.
     many_ops: bool,
+    /// Answer timeline.diverge with a divergence of 300 causes.
+    many_causes: bool,
 }
 
 /// A JSON body of about 40 KB.
@@ -273,13 +276,35 @@ impl Engine for Big {
         } else {
             String::new()
         };
+        let first = self.many_causes.then(|| Divergence {
+            kind: DivergenceKind::Changed,
+            line: "tree: the page says Declined where it said Paid".into(),
+            event: Some(event(1)),
+            counterpart: Some(event(1)),
+            process: Some("browser".into()),
+            causes: Some(
+                (0..300)
+                    .map(|i| Cause {
+                        process: "service:cart".into(),
+                        line: format!("network: cause {i} answered 500 where it answered 200"),
+                        seq: Some(i),
+                        baseline_seq: Some(i),
+                    })
+                    .collect(),
+            ),
+            frames: DivergenceFrames::default(),
+        });
         let mut result = DivergeResult {
             run: format!("{}{filler}", p.run),
             baseline: "r-base".into(),
-            outcome: DivergeOutcome::Same,
+            outcome: if first.is_some() {
+                DivergeOutcome::Diverged
+            } else {
+                DivergeOutcome::Same
+            },
             aligned: 300,
             same_inputs: true,
-            first: None,
+            first,
             nondeterminism: None,
             bytes: 0,
             handles: None,
@@ -476,7 +501,28 @@ async fn without_max_bytes_replies_that_fit_the_default_are_whole() {
 }
 
 #[tokio::test]
-async fn an_engine_reply_over_budget_is_a_tool_error_not_an_oversized_reply() {
+async fn a_divergence_s_causes_are_cut_to_fit_and_read_back_by_handle() {
+    let daemon = Daemon::new(Big {
+        many_causes: true,
+        ..Big::default()
+    });
+    let budget = 3000;
+    let r = ok(rpc(
+        &daemon,
+        "timeline.diverge",
+        json!({"run": "r-1", "max_bytes": budget}),
+    )
+    .await);
+    bounded("DivergeResult", &r, budget);
+    let kept = r["first"]["causes"].as_array().unwrap().clone();
+    assert!(!kept.is_empty() && kept.len() < 300, "{r}");
+    let all = read_all(&daemon, kept, handles(&r), budget).await;
+    let seqs: Vec<u64> = all.iter().map(|c| c["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (0..300).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_budget_below_the_smallest_divergence_names_the_one_that_fits() {
     let daemon = Daemon::new(Big {
         oversized_diverge: true,
         ..Big::default()
@@ -487,8 +533,14 @@ async fn an_engine_reply_over_budget_is_a_tool_error_not_an_oversized_reply() {
         json!({"run": "r-big", "max_bytes": 2000}),
     )
     .await);
-    assert_eq!(e.data.kind, ErrorKind::ToolError);
+    // Never a tool error: the caller asked for less than any reply can be.
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
     assert!(e.message.contains("2000"), "{}", e.message);
+    let next = e.data.next[0].params.clone().unwrap();
+    let fits = next["max_bytes"].as_u64().unwrap();
+    assert!(fits > 2000, "{e:?}");
+    let r = ok(rpc(&daemon, "timeline.diverge", next).await);
+    bounded("DivergeResult", &r, fits);
 }
 
 // ---------------------------------------------------------------- handles reach everything

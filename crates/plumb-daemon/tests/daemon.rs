@@ -863,3 +863,21 @@ impl Engine for SharedFake {
         self.0.act(s, p).await
     }
 }
+
+// ---------------------------------------------------------------- in process
+
+#[tokio::test]
+async fn params_the_schema_refuses_are_invalid_params_in_process_too() {
+    // An in-process caller (plumb mcp, plumb test) skips the WebSocket, so
+    // the daemon itself must check params against the schema: a missing
+    // field is the caller's mistake, never a tool error.
+    let daemon = Daemon::new(Fake::default());
+    let e = daemon.call(Method::TestRun, json!({})).await.unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("selection"), "{}", e.message);
+    let e = daemon
+        .call(Method::TestRun, json!({"selection": "some"}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+}
