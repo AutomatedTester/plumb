@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import pg from "pg";
+import type { Job } from "../../../probe/node/src/index.ts";
 import { Queue } from "../cart/src/queue.ts";
 import { findPostgres, startPostgres, type Postgres } from "../scripts/postgres.ts";
 
@@ -33,16 +34,42 @@ beforeEach(async () => {
 
 const NOW = new Date("2026-01-01T09:00:00Z");
 
-/** A queue whose one kind of job records what it ran, and fails while `failing` holds. */
-function queue(failing: () => boolean = () => false): { queue: Queue; ran: unknown[] } {
+/** A queue whose one kind of job records what it ran, and fails while
+ * `failing` holds. `reported` lists what it told the service probe about
+ * its jobs, as `<step> <queue> <kind> <id>`, with the handler's own steps
+ * in between. */
+function queue(failing: () => boolean = () => false): { queue: Queue; ran: unknown[]; reported: string[] } {
   const ran: unknown[] = [];
+  const reported: string[] = [];
+  const report = (name: string, kind: string, id: string): Job => ({
+    queued() {
+      reported.push(`queued ${name} ${kind} ${id}`);
+    },
+    async run<T>(fn: () => T | Promise<T>): Promise<T> {
+      reported.push(`started ${name} ${kind} ${id}`);
+      try {
+        const result = await fn();
+        reported.push(`finished ${name} ${kind} ${id}`);
+        return result;
+      } catch (error) {
+        reported.push(`failed ${name} ${kind} ${id}: ${(error as Error).message}`);
+        throw error;
+      }
+    },
+  });
   const q = new Queue(pool, {
     "say-hello": async (payload) => {
+      reported.push("handler");
       if (failing()) throw new Error("the mail provider said 503");
       ran.push(payload);
     },
-  }, () => NOW);
-  return { queue: q, ran };
+  }, () => NOW, report);
+  return { queue: q, ran, reported };
+}
+
+async function ids(): Promise<string[]> {
+  const { rows } = await pool.query("SELECT id FROM jobs ORDER BY id");
+  return rows.map((r: { id: unknown }) => String(r.id));
 }
 
 async function statuses(): Promise<{ status: string; attempts: number; last_error: string | null }[]> {
@@ -126,61 +153,74 @@ test("kicks while a drain runs are folded into it", { skip }, async () => {
   assert.deepEqual(ran, [{ n: 1 }, { n: 2 }]);
 });
 
-test("the queue tells Plumb's probe each step of a job, once its transaction has committed", { skip }, async (t) => {
-  const told: string[] = [];
-  const scope = globalThis as { __plumbService?: unknown };
-  scope.__plumbService = {
-    job: (name: string, kind: string, id: string) => ({
-      queued: () => void told.push(`queued ${name} ${kind} ${id}`),
-      run: async (fn: () => Promise<unknown>) => {
-        told.push(`started ${id}`);
-        try {
-          const result = await fn();
-          told.push(`finished ${id}`);
-          return result;
-        } catch (error) {
-          told.push(`failed ${id}`);
-          throw error;
-        }
-      },
-    }),
-  };
-  t.after(() => delete scope.__plumbService);
-  let failing = true;
-  const { queue: q } = queue(() => failing);
+test("a job is reported to the service probe once its transaction commits, and runs as that job", { skip }, async () => {
+  const { queue: q, reported } = queue();
   const client = await pool.connect();
   await client.query("BEGIN");
-  const id = await q.enqueue(client, "say-hello", { to: "sam" });
-  assert.deepEqual(told, [], "not yet committed, so not yet queued");
+  const job = await q.enqueue(client, "say-hello", { to: "sam" });
+  assert.deepEqual(reported, [], "nothing is queued until the transaction commits");
   await client.query("COMMIT");
   client.release();
-  q.queued("say-hello", id);
-  await q.kick();
-  failing = false;
-  await q.retryFailed();
-  const first = [`queued jobs say-hello ${id}`, `started ${id}`];
-  assert.deepEqual(told, [...first, `failed ${id}`, ...first, `finished ${id}`]);
+  const [id] = await ids();
+  assert.deepEqual(job, { kind: "say-hello", id });
+  q.queued(job);
+  await q.drain();
+  assert.deepEqual(reported, [
+    `queued jobs say-hello ${id}`,
+    `started jobs say-hello ${id}`,
+    "handler",
+    `finished jobs say-hello ${id}`,
+  ]);
 });
 
-test("a job whose result could not be stored is told to Plumb as failed, as its row says", { skip }, async (t) => {
-  const told: string[] = [];
-  const scope = globalThis as { __plumbService?: unknown };
-  scope.__plumbService = {
-    job: () => ({
-      queued: () => {},
-      run: async (fn: () => Promise<unknown>) => {
-        await fn().then(() => told.push("finished"), (error: Error) => { told.push(`failed: ${error.message}`); throw error; });
-      },
-    }),
-  };
-  t.after(() => delete scope.__plumbService);
-  const dropping = {
-    query: (text: string, values?: unknown[]) =>
-      text.includes("'done'") ? Promise.reject(new Error("the connection dropped")) : pool.query(text, values),
-  } as unknown as pg.Pool;
-  const q = new Queue(dropping, { "say-hello": async () => {} }, () => NOW);
-  await q.enqueue(pool, "say-hello", {});
+test("a failed job is reported failed, and queued again by the retry", { skip }, async () => {
+  let failing = true;
+  const { queue: q, reported } = queue(() => failing);
+  await q.enqueue(pool, "say-hello", { to: "sam" });
+  const [id] = await ids();
   await q.drain();
-  assert.deepEqual(told, ["failed: the connection dropped"]);
-  assert.equal((await statuses())[0]!.status, "failed");
+  assert.deepEqual(reported, [
+    `started jobs say-hello ${id}`,
+    "handler",
+    `failed jobs say-hello ${id}: the mail provider said 503`,
+  ]);
+  failing = false;
+  reported.length = 0;
+  await q.retryFailed();
+  assert.deepEqual(reported, [
+    `queued jobs say-hello ${id}`,
+    `started jobs say-hello ${id}`,
+    "handler",
+    `finished jobs say-hello ${id}`,
+  ]);
+});
+
+test("a job of a kind nothing handles is reported failed", { skip }, async () => {
+  const { queue: q, reported } = queue();
+  await q.enqueue(pool, "say-goodbye", {});
+  const [id] = await ids();
+  await q.drain();
+  assert.deepEqual(reported, [`started jobs say-goodbye ${id}`, `failed jobs say-goodbye ${id}: no handler for say-goodbye jobs`]);
+});
+
+test("jobs a crash left running are reported queued again on start", { skip }, async () => {
+  await pool.query(
+    "INSERT INTO jobs (kind, payload, status, attempts, created_at, updated_at) VALUES ('say-hello', '{}', 'running', 1, $1, $1)",
+    [NOW],
+  );
+  const [id] = await ids();
+  const { queue: q, reported } = queue();
+  await q.start();
+  assert.deepEqual(reported.slice(0, 2), [`queued jobs say-hello ${id}`, `started jobs say-hello ${id}`]);
+});
+
+test("jobs still queued at start, as a crash after their commit leaves them, are reported queued", { skip }, async () => {
+  await pool.query(
+    "INSERT INTO jobs (kind, payload, status, attempts, created_at, updated_at) VALUES ('say-hello', '{}', 'queued', 0, $1, $1)",
+    [NOW],
+  );
+  const [id] = await ids();
+  const { queue: q, reported } = queue();
+  await q.start();
+  assert.deepEqual(reported.slice(0, 2), [`queued jobs say-hello ${id}`, `started jobs say-hello ${id}`]);
 });
