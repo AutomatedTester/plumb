@@ -211,10 +211,9 @@ impl Scribe {
     fn step(&self, mut step: Step) {
         // A refused call fails the test, so the run always says which.
         let refused = step.phase == NetworkPhase::Refused;
-        if self.closed.load(Ordering::SeqCst) || (!refused && self.starting(&step.origin)) {
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        step.origin = without_ready_trace(step.origin);
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
         }
@@ -222,6 +221,10 @@ impl Scribe {
             let mut answers = self.answers.lock().expect("answers lock");
             answers.push(answer.clone());
         }
+        if !refused && self.starting(&step.origin) {
+            return;
+        }
+        step.origin = without_ready_trace(step.origin);
         let blob = step.body.as_ref().and_then(|b| {
             let stored = self.writer.put_blob(b);
             stored.map_err(|e| self.lose(e.to_string())).ok()
@@ -1141,15 +1144,7 @@ impl Live {
         match Arc::try_unwrap(self.gate) {
             Ok(gate) => {
                 let report = gate.stop().await;
-                let mut tool_errors = report.tool_errors;
-                if let Some(recording) = &self.recording {
-                    // Services that call nobody need no tape.
-                    if !report.recorded.is_empty() || recording.exists() {
-                        let wrote = recording.write(report.recorded, &report.incomplete);
-                        tool_errors.extend(wrote);
-                    }
-                }
-                for e in &tool_errors {
+                for e in &report.tool_errors {
                     self.scribe.tool_error(e);
                 }
             }
@@ -1174,6 +1169,27 @@ impl Live {
                 .tool_error(&format!("part of the run is missing: {why}"));
         }
         self.scribe.verdict.outcome()
+    }
+
+    /// Writes the test's tape, in record mode: once the test is done, before
+    /// its services are told to stop. A session that did not get there, or
+    /// that lacks an answer it needed, leaves the tape there is as it was.
+    fn keep_tape(&self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        self.close();
+        let Some(recorded) = self.gate.take_recorded() else {
+            return;
+        };
+        // Services that call nobody need no tape.
+        let none = recorded.entries.is_empty() && recorded.incomplete.is_empty();
+        if none && !recording.exists() {
+            return;
+        }
+        for e in recording.write(recorded.entries, &recorded.incomplete) {
+            self.scribe.tool_error(&e);
+        }
     }
 
     /// Ends a browserless session's slice, and its run.
@@ -1308,7 +1324,11 @@ impl Slices {
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
         let live = self.live.lock().expect("slices lock").remove(&session.id);
         match live {
-            Some(live) => end(live).await,
+            Some(live) => {
+                let live = alone(live).await?;
+                live.keep_tape();
+                live.finish().await
+            }
             None => Ok(()),
         }
     }
@@ -1413,7 +1433,9 @@ async fn begin(
 ) -> EngineResult<Arc<Live>> {
     let started_at = run.started_at.clone();
     // A fork is not a run of its test, so it records nothing for it.
-    let recording = admitted.recording && session.fork.is_none();
+    // An open world's requests are never taped.
+    let open = world.network == Some(NetworkMode::Open);
+    let recording = admitted.recording && session.fork.is_none() && !open;
     let recording = recording.then_some(&*started_at);
     let prepared = Prepared::new(root, slice, test, world, recording).await?;
     let (clock, start_body) = match &admitted.clock {

@@ -270,12 +270,22 @@ enum Trouble {
     Plumb(String),
 }
 
+/// What a gate in record mode saw answered.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Recorded {
+    /// The exchanges, in the order their requests came.
+    pub entries: Vec<TapeEntry>,
+    /// Calls with no answer yet, by method and URL.
+    pub incomplete: Vec<(String, String)>,
+}
+
 /// What the gate did, once stopped.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
     /// Each refused call, named `METHOD url`: each fails the test.
     pub refused: Vec<String>,
-    /// In record mode, the exchanges in the order their requests came.
+    /// In record mode, the exchanges in the order their requests came,
+    /// unless [`ServiceGate::take_recorded`] gave them already.
     pub recorded: Vec<TapeEntry>,
     /// In record mode, calls with no answer when the gate stopped, by
     /// method and URL.
@@ -292,6 +302,8 @@ struct State {
     /// Record mode: each taped request by its call's number, with its entry
     /// once it is answered. One that failed is taken out.
     slots: BTreeMap<u64, (TapeRequest, Option<TapeEntry>)>,
+    /// Set once the recording was taken: later calls are not on it.
+    taken: bool,
     faults: Faults,
     now_ms: Option<f64>,
     /// The held calls, each with what it asked and what lets it go on.
@@ -303,6 +315,18 @@ struct State {
 }
 
 impl State {
+    fn take_recorded(&mut self) -> Recorded {
+        self.taken = true;
+        let mut recorded = Recorded::default();
+        for (request, entry) in std::mem::take(&mut self.slots).into_values() {
+            match entry {
+                Some(entry) => recorded.entries.push(entry),
+                None => recorded.incomplete.push((request.method, request.url)),
+            }
+        }
+        recorded
+    }
+
     /// Lets a held call go on to its caller.
     fn release(&mut self, id: u64) {
         if let Some(call) = self.open.get_mut(&id) {
@@ -386,6 +410,7 @@ impl ServiceGate {
                 open: BTreeMap::new(),
                 report: Report::default(),
                 slots: BTreeMap::new(),
+                taken: false,
                 faults: Faults::new(Vec::new()),
                 now_ms: options.now_ms,
                 holding: BTreeMap::new(),
@@ -658,6 +683,15 @@ impl ServiceGate {
         self.shared.lock().report.refused.clone()
     }
 
+    /// In record mode, ends the recording and gives it: what the services
+    /// ask as they are told to stop is not on it. `None` when Plumb failed
+    /// one of the calls, so the recording lacks what the test needed.
+    pub fn take_recorded(&self) -> Option<Recorded> {
+        let mut state = self.shared.lock();
+        let recorded = state.take_recorded();
+        state.report.tool_errors.is_empty().then_some(recorded)
+    }
+
     /// Stops the gate, ending the calls still under way, and says what it
     /// did. No step is told after it returns. Stop the services first: a
     /// call made after this finds nothing listening.
@@ -667,13 +701,10 @@ impl ServiceGate {
             let _ = listener.await;
         }
         let mut state = self.shared.lock();
+        let recorded = state.take_recorded();
         let mut report = std::mem::take(&mut state.report);
-        for (request, entry) in std::mem::take(&mut state.slots).into_values() {
-            match entry {
-                Some(entry) => report.recorded.push(entry),
-                None => report.incomplete.push((request.method, request.url)),
-            }
-        }
+        report.recorded = recorded.entries;
+        report.incomplete = recorded.incomplete;
         report
     }
 }
@@ -890,6 +921,14 @@ impl Shared {
                 self.forward(&asked).await,
                 Some(AnsweredBy::PassThrough { host }),
             ),
+            Decision::Record if !in_slice => {
+                call.tool_error(&format!(
+                    "the slice does not run {}, so nothing says which code answers: record the \
+                     tape in a slice that runs it",
+                    asked.to
+                ));
+                return Err(Closed);
+            }
             Decision::Open | Decision::Record => (self.forward(&asked).await, None),
         };
         if in_slice {
@@ -1093,7 +1132,7 @@ impl<'a> Call<'a> {
         }
         let decision = decide(&mut state.gate)?;
         // A tape keeps what the services do, not what a test did to them.
-        if decision == Decision::Record && self.base.faults.is_empty() {
+        if decision == Decision::Record && self.base.faults.is_empty() && !state.taken {
             let request = taped_request(asked, &self.base.url);
             state.slots.insert(self.id, (request, None));
         }
@@ -1218,7 +1257,11 @@ impl<'a> Call<'a> {
             ..self.base.clone()
         };
         let error = format!("{} {}: {why}", self.base.method, self.base.url);
-        self.end(step, |state| state.report.tool_errors.push(error));
+        let id = self.id;
+        self.end(step, |state| {
+            state.slots.remove(&id);
+            state.report.tool_errors.push(error);
+        });
     }
 }
 
