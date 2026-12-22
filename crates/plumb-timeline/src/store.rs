@@ -8,8 +8,8 @@ use std::{
 };
 
 use plumb_protocol::{
-    protocol::{HistoryPredicate, TimelineQueryResult, TreeDiff},
-    timeline::{Event, Run, RunOutcome, Stream},
+    protocol::{HistoryPredicate, SessionClient, TimelineQueryResult, TreeDiff},
+    timeline::{Event, Origin, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use serde_json::Value;
@@ -55,6 +55,8 @@ pub struct RunOptions {
     /// The git commit the run was built from: a full 40 or 64 digit
     /// lowercase id.
     pub commit: Option<String>,
+    /// What drives the run's app; `None` means a browser.
+    pub client: Option<SessionClient>,
 }
 
 /// A directory of runs plus the blob store they share:
@@ -151,7 +153,7 @@ impl Store {
             test: options.test,
             commit: options.commit,
             platform: None,
-            client: None,
+            client: options.client,
         };
         // The log first: once run.json exists, readers list the run.
         let log = OpenOptions::new()
@@ -414,7 +416,13 @@ impl TimelineWriter for RunWriter {
         &self.run
     }
 
-    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        origin: Option<&Origin>,
+        body: Value,
+    ) -> ToolResult<u64> {
         self.check_body(&body)?;
         let mut state = self.open_state()?;
         let t = self.clock.now().max(state.last_t);
@@ -424,7 +432,7 @@ impl TimelineWriter for RunWriter {
             stream,
             run: self.run.clone(),
             cause: cause.map(str::to_string),
-            origin: None,
+            origin: origin.cloned(),
             body,
         };
         let mut line = serde_json::to_vec(&event).map_err(internal("encode event"))?;

@@ -3,7 +3,7 @@
 //! and promoting"): a `// @live` header, elements by role and name only,
 //! no sleeps, and a comment that links the session's run.
 
-use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method};
+use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method, SessionClient};
 use serde_json::{Map, Value};
 
 /// One call the session made that the test repeats: a call that changes
@@ -37,9 +37,7 @@ impl Step {
 
 /// Whether a call of `method` that answered `result` belongs in a
 /// promoted test: it acts on the app or its world, or checks it, and it
-/// passed. Reads (`tree.get`, `clock.now`) and saves leave no step. A
-/// request sent is kept however the service answered: the answer is the
-/// app's, and the test repeats the request.
+/// passed. Reads (`tree.get`, `clock.now`) and saves leave no step.
 pub fn kept(method: Method, result: &Value) -> bool {
     match method {
         Method::ActPerform | Method::AssertState | Method::AssertHistory => {
@@ -49,8 +47,9 @@ pub fn kept(method: Method, result: &Value) -> bool {
         | Method::ClockAdvance
         | Method::SnapshotRestore
         | Method::AppLifecycle
-        | Method::HttpSend
         | Method::ComponentMount => true,
+        // One still pending passed: it waits for a later clock.advance.
+        Method::HttpSend => result.get("outcome").and_then(Value::as_str) != Some("failed"),
         _ => false,
     }
 }
@@ -225,17 +224,6 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
                 text("predicate")
             )]
         }
-        Method::HttpSend => {
-            // How much of the answer the session read is not the test's.
-            let mut request = rest(p);
-            request.remove("service");
-            request.remove("max_bytes");
-            vec![format!(
-                "await session.send({}, {});",
-                lit(text("service")),
-                js(&Value::Object(request))
-            )]
-        }
         Method::ComponentMount => match p.get("props") {
             Some(props) => vec![format!(
                 "await session.mount({}, {});",
@@ -248,6 +236,15 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
             vec![format!(
                 "await session.lifecycle({});",
                 js(&Value::Object(rest(p)))
+            )]
+        }
+        Method::HttpSend => {
+            let mut request = rest(p);
+            request.remove("service");
+            vec![format!(
+                "await session.send({}, {});",
+                lit(text("service")),
+                js(&Value::Object(request))
             )]
         }
         method => vec![format!(
@@ -268,6 +265,8 @@ pub struct Header<'a> {
     pub run: &'a str,
     /// How the test imports client/ts.
     pub client: &'a str,
+    /// What drives the session's app, and so the test's.
+    pub session: SessionClient,
 }
 
 /// The test code for `steps`.
@@ -301,6 +300,13 @@ pub fn typescript(header: &Header, steps: &[Step]) -> Result<String, Error> {
         code.push_str(l);
         code.push('\n');
     }
-    code.push_str(&format!("  }},\n  {{ test: {} }},\n);\n", lit(header.test)));
+    let client = match header.session {
+        SessionClient::Browser => "",
+        SessionClient::None => ", client: \"none\"",
+    };
+    code.push_str(&format!(
+        "  }},\n  {{ test: {}{client} }},\n);\n",
+        lit(header.test)
+    ));
     Ok(code)
 }

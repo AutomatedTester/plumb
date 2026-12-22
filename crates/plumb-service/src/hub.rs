@@ -4,7 +4,11 @@
 //! what the probes record, and moves every process's clock together.
 //!
 //! A session opens with the services it runs. A token admits one
-//! connection per process (`hello`'s `pid`). A service is idle when every
+//! connection at a time per process (`hello`'s `pid`): a later one from the
+//! same process, which ran `exec` after a launcher loaded the probe, takes
+//! the place of the earlier. Anyone holding a service's token can so take
+//! the place of one of its processes' probes; the token is in the
+//! service's environment only. A service is idle when every
 //! one of its connected processes is idle, leaving out periodic work; its
 //! clock has moved when every process's has.
 
@@ -51,7 +55,9 @@ pub struct SessionClock {
 /// What the hub passes on from the probes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubEvent {
-    /// A process's probe was welcomed.
+    /// A process's probe was welcomed. It can come again for the same
+    /// process without a `Disconnected` between: a later connection from
+    /// the process (after an `exec`) took the place of the earlier.
     Connected {
         session: String,
         service: String,
@@ -90,6 +96,9 @@ pub enum HubEvent {
 /// A probe's answer to a command: its result, or why it could not.
 type Reply = oneshot::Receiver<Result<Value, String>>;
 
+/// What each process answered a clock command with, or why one could not.
+type States = ToolResult<Vec<(String, u64, ProbeClockState)>>;
+
 /// One connected process.
 struct Process {
     /// Tells this connection from a later one with the same service and
@@ -107,8 +116,6 @@ struct Session {
     clock: SessionClock,
     /// Each service the session runs, with its periodic work.
     services: BTreeMap<String, Vec<PeriodicWork>>,
-    /// The processes a token has admitted, by service and pid.
-    admitted: BTreeSet<(String, u64)>,
     processes: BTreeMap<(String, u64), Process>,
 }
 
@@ -193,7 +200,6 @@ impl Hub {
             Session {
                 clock,
                 services,
-                admitted: BTreeSet::new(),
                 processes: BTreeMap::new(),
             },
         );
@@ -285,11 +291,50 @@ impl Hub {
     /// and waits for each to answer, all within one deadline. A refusal or
     /// a probe that does not answer in time is a tool error, and leaves the
     /// session's clock (which later processes start from) where it was.
-    pub async fn advance(
+    pub async fn advance(&self, session: &str, to_ms: f64) -> States {
+        let states = self
+            .ask(session, None, "move", |id| {
+                ServiceProbeCommand::ClockAdvance { id, to_ms }
+            })
+            .await?;
+        if let Some(s) = self.lock().sessions.get_mut(session) {
+            s.clock.now_ms = to_ms;
+        }
+        Ok(states)
+    }
+
+    /// Reads the clock of every process in `session`. A probe sends the
+    /// work it has to report before it replies, so once this returns no
+    /// work report sent before it is still on its way: settling asks this
+    /// before it believes [`Hub::idle`].
+    pub async fn now(&self, session: &str) -> States {
+        self.ask(session, None, "read", |id| ServiceProbeCommand::ClockNow {
+            id,
+        })
+        .await
+    }
+
+    /// Waits until every report the processes of one service had on their
+    /// way has arrived, as [`Hub::now`] does for all of them.
+    pub async fn caught_up(&self, session: &str, service: &str) -> ToolResult<()> {
+        self.ask(session, Some(service), "read", |id| {
+            ServiceProbeCommand::ClockNow { id }
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Sends every process in `session`, or only those of `service`, one
+    /// command and collects their
+    /// answers, all within one deadline. `verb` says in an error what a
+    /// probe could not do to its clock.
+    async fn ask(
         &self,
         session: &str,
-        to_ms: f64,
-    ) -> ToolResult<Vec<(String, u64, ProbeClockState)>> {
+        service: Option<&str>,
+        verb: &str,
+        command: impl FnOnce(u64) -> ServiceProbeCommand,
+    ) -> States {
         let (id, waiting) = {
             let mut state = self.lock();
             let id = state.next_id;
@@ -297,10 +342,13 @@ impl Hub {
             let s = state.sessions.get_mut(session).ok_or_else(|| {
                 ToolError::Internal(format!("no session {session} in the service hub"))
             })?;
-            let command = serde_json::to_string(&ServiceProbeCommand::ClockAdvance { id, to_ms })
-                .expect("a command");
+            let command = serde_json::to_string(&command(id)).expect("a command");
             let mut waiting = Vec::new();
+            let asked = |name: &str| service.map_or(true, |only| only == name);
             for ((service, pid), process) in s.processes.iter_mut() {
+                if !asked(service) {
+                    continue;
+                }
                 let (tx, rx) = oneshot::channel();
                 process.replies.insert(id, tx);
                 let _ = process.commands.send(Message::Text(command.clone().into()));
@@ -310,44 +358,41 @@ impl Hub {
         };
         let deadline =
             Instant::now() + Duration::from_millis(self.reply_timeout_ms.load(Ordering::Relaxed));
-        let result = self.collect(waiting, deadline).await;
+        let states = self.collect(waiting, verb, deadline).await;
         // Whatever happened, no process keeps waiting to answer this id.
-        let mut state = self.lock();
-        if let Some(s) = state.sessions.get_mut(session) {
+        if let Some(s) = self.lock().sessions.get_mut(session) {
             for process in s.processes.values_mut() {
                 process.replies.remove(&id);
             }
-            if result.is_ok() {
-                s.clock.now_ms = to_ms;
-            }
         }
-        result
+        states
     }
 
     async fn collect(
         &self,
         waiting: Vec<(String, u64, Reply)>,
+        verb: &str,
         deadline: Instant,
-    ) -> ToolResult<Vec<(String, u64, ProbeClockState)>> {
+    ) -> States {
         let mut states = Vec::new();
         for (service, pid, rx) in waiting {
             let result = match timeout_at(deadline, rx).await {
                 Ok(Ok(Ok(value))) => value,
                 Ok(Ok(Err(e))) => {
                     return Err(ToolError::Internal(format!(
-                        "service {service} (pid {pid}) could not move its clock: {e}"
+                        "service {service} (pid {pid}) could not {verb} its clock: {e}"
                     )))
                 }
                 Ok(Err(_)) => continue, // It went away: nothing left to move.
                 Err(_) => {
                     return Err(ToolError::Internal(format!(
-                        "service {service} (pid {pid}) did not move its clock in time"
+                        "service {service} (pid {pid}) did not {verb} its clock in time"
                     )))
                 }
             };
             let clock: ProbeClockState = serde_json::from_value(result).map_err(|e| {
                 ToolError::Internal(format!(
-                    "service {service} (pid {pid}) answered clock.advance with {e}"
+                    "service {service} (pid {pid}) answered a clock command with {e}"
                 ))
             })?;
             states.push((service, pid, clock));
@@ -413,7 +458,10 @@ impl Hub {
             let Some(s) = state.sessions.get_mut(&session) else {
                 return;
             };
-            s.processes.insert(
+            // A later hello from the same process (one that ran exec, which
+            // keeps its pid) takes the place of its earlier connection. The
+            // earlier one is closed, and its pending replies end with it.
+            let earlier = s.processes.insert(
                 (service.clone(), pid),
                 Process {
                     conn,
@@ -423,6 +471,16 @@ impl Hub {
                     replies: BTreeMap::new(),
                 },
             );
+            if let Some(earlier) = earlier {
+                // A command it has not answered fails: the process did not
+                // carry it out, and the later connection was welcomed with
+                // the clock as it was before.
+                const REPLACED: &str = "replaced by a later connection from the same process";
+                for (_, reply) in earlier.replies {
+                    let _ = reply.send(Err(REPLACED.into()));
+                }
+                let _ = earlier.commands.send(refuse(REPLACED));
+            }
             conn
         };
         let _ = tx.send(Message::Text(welcome.into()));
@@ -457,15 +515,22 @@ impl Hub {
     }
 
     /// Forgets a connection that has ended; its pending replies end with it.
+    /// One a later connection from the same process replaced is already
+    /// forgotten, and its end is not the process's.
     fn gone(&self, session: String, service: String, pid: u64, conn: u64) {
-        {
+        let current = {
             let mut state = self.lock();
-            if let Some(s) = state.sessions.get_mut(&session) {
-                let key = (service.clone(), pid);
-                if s.processes.get(&key).is_some_and(|p| p.conn == conn) {
+            let key = (service.clone(), pid);
+            match state.sessions.get_mut(&session) {
+                Some(s) if s.processes.get(&key).is_some_and(|p| p.conn == conn) => {
                     s.processes.remove(&key);
+                    true
                 }
+                _ => false,
             }
+        };
+        if !current {
+            return;
         }
         let _ = self.events.send(HubEvent::Disconnected {
             session,
@@ -505,9 +570,6 @@ impl Hub {
             return Err(format!("the token is not one for service {service}"));
         };
         let s = state.sessions.get_mut(&session).expect("found above");
-        if !s.admitted.insert((service.clone(), pid)) {
-            return Err(format!("the token was already used by process {pid}"));
-        }
         let welcome = ServiceProbeCommand::Welcome {
             session: session.clone(),
             clock: s.clock.clock,

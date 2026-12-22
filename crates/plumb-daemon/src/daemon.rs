@@ -2,7 +2,7 @@
 //! [`Engine`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, Capability, DivergeParams, Error, ErrorKind,
-        HandleReadParams, HttpSendResult, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
-        RunPoint, RunResult, SessionForkParams, SessionForkResult, SessionNewParams,
+        HandleReadParams, HttpSendParams, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
+        RunPoint, RunResult, SessionClient, SessionForkParams, SessionForkResult, SessionNewParams,
         SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef, SessionSnapshot,
         TimelineQueryParams, TreeGetParams, TreeOp,
     },
@@ -77,13 +77,18 @@ pub const REMEMBERED_RUNS: usize = 4096;
 #[derive(Default)]
 struct Runs {
     grants: HashMap<String, Vec<Capability>>,
+    /// The runs of browserless sessions: their forks are browserless too.
+    browserless: HashSet<String>,
     /// Each finished run's steps, set when its session ends.
     steps: HashMap<String, Arc<Vec<Step>>>,
     order: std::collections::VecDeque<String>,
 }
 
 impl Runs {
-    fn insert(&mut self, run: String, grant: Vec<Capability>) {
+    fn insert(&mut self, run: String, grant: Vec<Capability>, client: SessionClient) {
+        if client == SessionClient::None {
+            self.browserless.insert(run.clone());
+        }
         if self.grants.insert(run.clone(), grant).is_none() {
             self.order.push_back(run);
         }
@@ -91,6 +96,7 @@ impl Runs {
             if let Some(old) = self.order.pop_front() {
                 self.grants.remove(&old);
                 self.steps.remove(&old);
+                self.browserless.remove(&old);
             }
         }
     }
@@ -156,15 +162,25 @@ impl Daemon {
     /// daemon has forgotten.
     async fn session_new(&self, params: SessionNewParams) -> EngineResult<Value> {
         let capabilities = grant(params.capabilities.as_deref(), &self.ceiling);
-        let (session, snapshot) = self.open(params.test, capabilities, None).await?;
+        let client = params.client.unwrap_or(SessionClient::Browser);
+        if client == SessionClient::None && params.test.is_none() {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                "a browserless session needs test: the test's world names the slice it runs",
+            ));
+        }
+        let (session, snapshot) = self
+            .open(params.test, client, capabilities, None, params.dep_hash)
+            .await?;
+        let probe = self.engine.probe(&session);
         to_value(SessionNewResult {
             session: session.id.clone(),
             run: Some(session.run.clone()),
             snapshot,
             capabilities: Some(session.capabilities),
             platform: None,
-            client: None,
-            probe: None,
+            client: (client != SessionClient::Browser).then_some(client),
+            probe,
         })
     }
 
@@ -174,15 +190,19 @@ impl Daemon {
     async fn open(
         &self,
         test: Option<String>,
+        client: SessionClient,
         capabilities: Vec<Capability>,
         fork: Option<ForkPoint>,
+        dep_hash: Option<String>,
     ) -> EngineResult<(Session, Option<SessionSnapshot>)> {
         let session = Session {
             id: self.next_id("s"),
             run: self.next_id("r"),
             test,
+            client,
             capabilities,
             fork,
+            dep_hash,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
@@ -203,10 +223,11 @@ impl Daemon {
             Ok(snapshot)
         })
         .await?;
-        self.runs
-            .lock()
-            .expect("run map lock")
-            .insert(session.run.clone(), session.capabilities.clone());
+        self.runs.lock().expect("run map lock").insert(
+            session.run.clone(),
+            session.capabilities.clone(),
+            session.client,
+        );
         Ok((session, snapshot))
     }
 
@@ -372,7 +393,18 @@ impl Daemon {
             .and_then(|s| s.params.get("id"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let (session, _) = self.open(None, granted.clone(), Some(point)).await?;
+        let browserless = {
+            let runs = self.runs.lock().expect("run map lock");
+            runs.browserless.contains(&params.run)
+        };
+        let client = if browserless {
+            SessionClient::None
+        } else {
+            SessionClient::Browser
+        };
+        let (session, _) = self
+            .open(None, client, granted.clone(), Some(point), None)
+            .await?;
         let mut guard = EndUnlessKept {
             engine: self.engine.clone(),
             runs: self.runs.clone(),
@@ -401,16 +433,8 @@ impl Daemon {
                     step.method.as_str()
                 )
             };
-            // An action that no longer passes ends the fork; how a service
-            // answered a replayed request is the app's to show, not a
-            // failure to replay.
             let failed = match self.call_on(entry.clone(), step.method, call).await {
-                Ok(result)
-                    if step.method != Method::ActPerform
-                        || result.get("outcome").and_then(Value::as_str) == Some("pass") =>
-                {
-                    None
-                }
+                Ok(result) if promote::kept(step.method, &result) => None,
                 Ok(result) => Some(Error::new(
                     ErrorKind::NotActionable,
                     format!("{}: {}", what(), result),
@@ -779,8 +803,7 @@ impl Daemon {
     /// An `http.send` reply within `budget`. A response body that does not
     /// fit keeps its first part in `text`, JSON given as text, and a handle
     /// reads the rest (spec/protocol.schema.json, `HttpSendResult`).
-    fn http_reply(&self, result: HttpSendResult, budget: u64) -> EngineResult<Value> {
-        let mut reply = to_value(result)?;
+    fn http_reply(&self, mut reply: Value, budget: u64) -> EngineResult<Value> {
         reply["bytes"] = json!(0);
         bound::sized(&mut reply);
         if fits(&reply, budget) {
@@ -880,7 +903,11 @@ impl Daemon {
             params: params.clone(),
             end: None,
         };
-        let budget = params.get("max_bytes").and_then(Value::as_u64);
+        // How much of a reply this caller reads is no part of the step.
+        let budget = match step.params.as_object_mut() {
+            Some(p) if method == Method::HttpSend => p.remove("max_bytes"),
+            _ => None,
+        };
         let result = self.dispatch_on(&entry, method, params).await?;
         if promote::kept(method, &result) {
             if step.replayed() {
@@ -889,14 +916,9 @@ impl Daemon {
             entry.steps.lock().expect("steps lock").push(step);
         }
         if method == Method::HttpSend {
-            // Cut only once the request is a step: it reached the service
-            // even when its answer does not fit.
-            let result: HttpSendResult = serde_json::from_value(result).map_err(|e| {
-                Error::new(
-                    ErrorKind::ToolError,
-                    format!("the engine's http.send answer: {e}"),
-                )
-            })?;
+            // Only now: a request that was sent is a step of the session,
+            // even when its reply does not fit.
+            let budget = budget.as_ref().and_then(Value::as_u64);
             return self.http_reply(result, budget.unwrap_or(DEFAULT_MAX_BYTES));
         }
         Ok(result)
@@ -934,6 +956,16 @@ impl Daemon {
     ) -> EngineResult<Value> {
         let session = &entry.session;
         let engine = &self.engine;
+        if session.client == SessionClient::None && needs_page(method) {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {} is browserless, so it has no page for {}: http.send drives it",
+                    session.id,
+                    method.as_str()
+                ),
+            ));
+        }
         match method {
             Method::AppOpen => to_value(engine.app_open(session, decode(params)?).await?),
             Method::ActPerform => {
@@ -970,6 +1002,7 @@ impl Daemon {
                         test: &target.test,
                         run: &session.run,
                         client: &target.client,
+                        session: session.client,
                     },
                     &steps,
                 )?;
@@ -985,8 +1018,8 @@ impl Daemon {
             }
             Method::AppLifecycle => to_value(engine.app_lifecycle(session, decode(params)?).await?),
             Method::HttpSend => {
-                // Whole: call_on cuts it to max_bytes once it is a step.
-                to_value(engine.http_send(session, decode(params)?).await?)
+                let params: HttpSendParams = decode(params)?;
+                to_value(engine.http_send(session, params).await?)
             }
             Method::ComponentMount => {
                 to_value(engine.component_mount(session, decode(params)?).await?)
@@ -994,6 +1027,20 @@ impl Daemon {
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
+}
+
+/// Whether a call works on the session's page, which a browserless session
+/// does not have.
+fn needs_page(method: Method) -> bool {
+    matches!(
+        method,
+        Method::AppOpen
+            | Method::ActPerform
+            | Method::TreeGet
+            | Method::AssertState
+            | Method::AppLifecycle
+            | Method::ComponentMount
+    )
 }
 
 fn fits(reply: &Value, budget: u64) -> bool {
