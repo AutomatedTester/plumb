@@ -378,6 +378,11 @@ impl Interceptor {
         options: Options,
         services: Arc<ServiceGate>,
     ) -> ToolResult<Self> {
+        if options.mode == Mode::Record {
+            return Err(ToolError::NotImplemented(
+                "recording tapes in front of services",
+            ));
+        }
         Self::begin(owner, options, Some(services)).await
     }
 
@@ -1634,6 +1639,7 @@ impl Task {
             service,
             method,
             path,
+            redirected: key.1 > 0,
             headers,
             body,
         };

@@ -66,6 +66,7 @@ async fn echo() -> u16 {
                 let body = json!({"head": asked, "body": got[head..].to_vec()}).to_string();
                 let (status, more) = match path.as_str() {
                     "/away" => ("302 Found", "location: /home\r\n"),
+                    "/lead" => ("302 Found", "location: /never?led\r\n"),
                     "/" => ("200 OK", "set-cookie: who=sam; HttpOnly\r\n"),
                     _ => ("200 OK", ""),
                 };
@@ -248,8 +249,9 @@ async fn answers_reach_the_page_in_the_order_it_asked() {
     assert!(b.gate.open_calls().is_empty());
 }
 
-/// Lets the page's requests through one permit at a time.
-struct Turns(Semaphore);
+/// Lets the page's requests through one permit at a time, and hears how
+/// many calls are open to the service that answers.
+struct Turns(Semaphore, Mutex<Vec<usize>>);
 
 #[async_trait::async_trait]
 impl Observer for Turns {
@@ -257,12 +259,15 @@ impl Observer for Turns {
     async fn asking(&self) {
         self.0.acquire().await.unwrap().forget();
     }
+    async fn answering(&self, _: &str, open: usize) {
+        self.1.lock().unwrap().push(open);
+    }
 }
 
 #[tokio::test]
 async fn services_hear_the_page_s_requests_one_after_another() {
     // The first is the page itself.
-    let turns = Arc::new(Turns(Semaphore::new(1)));
+    let turns = Arc::new(Turns(Semaphore::new(1), Mutex::default()));
     let world = json!({"polls": [{"url": "http://cart/never?poll"}]});
     let Some(b) = behind_with(world, Arc::default(), turns.clone()).await else {
         return;
@@ -285,6 +290,76 @@ async fn services_hear_the_page_s_requests_one_after_another() {
     }
     let report = within(b.interceptor.stop()).await;
     assert_eq!(report.tool_errors, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_request_its_service_has_not_heard_does_not_count_as_open_to_it() {
+    let turns = Arc::new(Turns(Semaphore::new(2), Mutex::default()));
+    let Some(b) = behind_with(json!({}), Arc::default(), turns.clone()).await else {
+        return;
+    };
+    let page = "(fetch('/slow'), fetch('/next'), fetch('/next2'), '1')";
+    b.eval(page).await;
+    within(async {
+        while turns.1.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(*turns.1.lock().unwrap(), [1, 1]);
+    turns.0.add_permits(2);
+    b.interceptor.stop().await;
+}
+
+#[tokio::test]
+async fn a_redirect_s_target_says_what_led_to_it() {
+    let Some(b) = behind(json!({})).await else {
+        return;
+    };
+    b.eval("(fetch('/lead'), fetch('/never'), '1')").await;
+    within(async {
+        while b
+            .gate
+            .open_calls()
+            .iter()
+            .filter(|c| c.url.contains("/never"))
+            .count()
+            < 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let open = b.gate.open_calls();
+    let mut open: Vec<_> = open.iter().map(|c| (&*c.url, c.redirected)).collect();
+    open.sort();
+    assert_eq!(
+        open,
+        [
+            ("http://cart/never", false),
+            ("http://cart/never?led", true)
+        ]
+    );
+    b.interceptor.stop().await;
+}
+
+#[tokio::test]
+async fn tapes_are_not_recorded_in_front_of_services() {
+    let Some(b) = behind(json!({})).await else {
+        return;
+    };
+    let options = Options {
+        world: World::default(),
+        mode: Mode::Record,
+        tape: None,
+        tape_path: None,
+        root: PathBuf::from("."),
+        contexts: None,
+    };
+    let recording = Interceptor::before(b.browser.clone(), options, b.gate.clone()).await;
+    let error = recording.err().expect("it is refused").to_string();
+    assert!(error.contains("recording"), "{error}");
+    b.interceptor.stop().await;
 }
 
 #[tokio::test]
