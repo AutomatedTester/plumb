@@ -2,7 +2,8 @@ mod common;
 
 use common::{stepped, store};
 use plumb_protocol::{
-    timeline::{Event, RunOutcome, Stream},
+    protocol::SessionClient,
+    timeline::{Event, Origin, RunOutcome, Stream},
     tool::ToolError,
 };
 use plumb_timeline::{Hash, Query, RunOptions, Store, TimelineReader, TimelineWriter};
@@ -29,6 +30,26 @@ fn appends_get_gap_free_sequence_numbers_from_zero() {
     for i in 0..5 {
         assert_eq!(w.append(Stream::Log, None, json!({"i": i})).unwrap(), i);
     }
+}
+
+#[test]
+fn an_event_keeps_the_origin_it_was_appended_with() {
+    let (_d, store) = store();
+    let w = store.create_run("r1", stepped()).unwrap();
+    let origin = Origin {
+        trace_id: Some("e57fce2c132181f13b920beb08962d01".into()),
+        ..Origin::process("service:pricing")
+    };
+    let body = json!({"kind": "request", "phase": "received", "method": "GET", "path": "/quote"});
+    w.append_from(Stream::Service, Some("a1"), Some(&origin), body.clone())
+        .unwrap();
+    w.append(Stream::Log, None, json!({"text": "hi"})).unwrap();
+
+    let events = store.events("r1", &Query::default()).unwrap();
+    assert_eq!(events[0].origin, Some(origin));
+    assert_eq!(events[0].cause.as_deref(), Some("a1"));
+    assert_eq!(events[0].body, body);
+    assert_eq!(events[1].origin, None);
 }
 
 #[test]
@@ -337,6 +358,24 @@ fn runs_record_the_test_and_commit_they_checked() {
     store.create_run("r2", stepped()).unwrap();
     let run = store.run_info("r2").unwrap();
     assert_eq!((run.test, run.commit), (None, None));
+}
+
+#[test]
+fn a_run_records_what_drove_its_app() {
+    let (_d, store) = store();
+    let run = |id: &str, client| {
+        let options = RunOptions {
+            client,
+            ..stepped()
+        };
+        store.create_run(id, options).unwrap();
+        store.run_info(id).unwrap().client
+    };
+    assert_eq!(
+        run("a", Some(SessionClient::None)),
+        Some(SessionClient::None)
+    );
+    assert_eq!(run("b", None), None);
 }
 
 #[test]
