@@ -1,3 +1,0 @@
-# Python's bytecode, should anything run the pricing service without
-# PYTHONPYCACHEPREFIX (scripts/python.ts sets it to dist/pycache).
-__pycache__/

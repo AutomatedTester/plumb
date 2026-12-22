@@ -444,3 +444,46 @@ async fn stopping_a_service_stops_the_processes_it_started() {
         "the server stopped too"
     );
 }
+
+#[tokio::test]
+async fn a_service_that_exits_while_it_runs_says_how() {
+    let port = free_port();
+    let server = "import http.server, os, threading\n\
+        threading.Timer(0.3, lambda: os._exit(3)).start()\n\
+        http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), \
+        http.server.SimpleHTTPRequestHandler).serve_forever()\n";
+    let (_dir, planned) = python_service(port, None, server);
+    let vars = Environment::default().for_service(&planned).unwrap();
+    let mut running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let exited = async {
+        loop {
+            match running.exited() {
+                Some(status) => break status,
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let status = tokio::time::timeout(Duration::from_secs(20), exited).await;
+    assert_eq!(status.unwrap().code(), Some(3));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_poll_until_ready_carries_the_trace_that_marks_what_it_causes() {
+    // Said before it answers: it may be stopped as soon as it has.
+    let server = SERVER.replace(
+        "        self.end_headers()",
+        "        print(self.headers[\"traceparent\"], flush=True)\n        self.end_headers()",
+    );
+    let (_dir, planned) = python_service(free_port(), Some("/healthz"), &server);
+    let vars = Environment::default().for_service(&planned).unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let output = running.stop_and_output().await;
+    let trace: Vec<&str> = output[1].split('-').collect();
+    assert_eq!(trace[1], plumb_service::run::READY_TRACE_ID, "{output:?}");
+    assert_eq!((trace.len(), trace[1].len(), trace[2].len()), (4, 32, 16));
+}

@@ -6,16 +6,19 @@
   "description": "A small checkout built to be tested: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client",
   "type": "module",
   "scripts": {
-    "build": "node scripts/python.ts && tsc -p web/tsconfig.json && node scripts/web-page.ts",
+    "build": "tsc -p web/tsconfig.json && node scripts/web-page.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json --noEmit",
     "lint": "node ../../e2e/src/lint.ts suite harness/harness.ts harness/checkout.ts snapshots",
-    "test": "npm run lint && node scripts/python.ts test && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e",
+    "test": "npm run lint && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e",
     "e2e": "node --test --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\""
   },
   "dependencies": {
+    "@plumb/probe-node": "0.1.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "ws": "^8.21.0"
   }
 }

@@ -206,7 +206,7 @@ async function cards(deps: Deps): Promise<Reply> {
 
 async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
   const cardId = (body as { card?: unknown } | undefined)?.card;
-  const number = await withOpenCart(deps, id, async (db, cart) => {
+  const placed = await withOpenCart(deps, id, async (db, cart) => {
     // The items are read under the lock, so the order holds exactly the
     // lines the cart had when it was paid for.
     const items = await lines(db, cart.id);
@@ -224,12 +224,14 @@ async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
       "INSERT INTO orders (cart_id, card_id, quote, total_cents, placed_at) VALUES ($1, $2, $3, $4, $5) RETURNING id",
       [cart.id, card.id, JSON.stringify(quote), quote.total_cents, deps.now()],
     );
-    const placed = Number(rows[0].id);
-    await deps.queue.enqueue(db, "order-email", { order: placed });
-    return placed;
+    const number = Number(rows[0].id);
+    const email = await deps.queue.enqueue(db, "order-email", { order: number });
+    return { number, email };
   });
+  // The order and its email are committed: the email is due.
+  deps.queue.queued(placed.email);
   deps.queue.kick().catch((error: unknown) => console.error("the queue failed:", error));
-  return json(201, { order: await orderView(deps, number) });
+  return json(201, { order: await orderView(deps, placed.number) });
 }
 
 async function orderView(deps: Deps, number: number): Promise<unknown> {
