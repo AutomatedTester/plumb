@@ -10,6 +10,9 @@ promoted(
     await session.lifecycle({ event: "push", payload: { ["__proto__"]: { x: true }, "a-b": [1, null], title: "Paid" } });
     await session.lifecycle({ event: "background" });
     await session.caller.call("clock.advance", { session: session.id, to: "next_timer" });
+    await session.send("cart", { body: { qty: 3, sku: "tea" }, headers: { "x-shop": "tea" }, method: "POST", path: "/items" });
+    await session.mount("CardForm", { saved: ["Visa"] });
+    await session.mount("Receipt");
     await session.open("http://localhost:8080/checkout");
     await session.app.role("textbox", "Card \"number\"").type("4242 4242");
     await session.app.role("dialog", "Payment").role("button", "Pay").tap();

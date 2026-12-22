@@ -15,8 +15,10 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 
 [dev-dependencies]
+base64 = "0.22"
 plumb-protocol = { workspace = true, features = ["validate"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
 
