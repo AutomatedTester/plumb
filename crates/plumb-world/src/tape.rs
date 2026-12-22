@@ -40,7 +40,10 @@ pub fn tape_path(
 /// The path of the tape of a test whose name does not say which suite
 /// file it is in, such as `@plumb/e2e::runs > lists them`:
 /// `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of the
-/// name after the first `::` (spec/world.md, "Tapes").
+/// name after the first `::` (spec/world.md, "Tapes"). The test of a
+/// component, `component:<name>::...`, keeps its whole name, since a package
+/// can have several components; but the tape a snapshot is built from is one
+/// for the package, whichever of its tests builds it.
 pub fn tape_path_by_name(
     package: &Path,
     tapes_dir: Option<&str>,
@@ -54,7 +57,12 @@ pub fn tape_path_by_name(
         return Err(WorldError::BadTapePath(dir.to_owned()));
     }
     // Package names hold no ':', so the first `::` ends the package.
-    let test = test.split_once("::").map_or(test, |(_, t)| t);
+    let test = match test.split_once("::") {
+        Some((of, title)) if !of.starts_with("component:") || title.starts_with("snapshot ") => {
+            title
+        }
+        _ => test,
+    };
     Ok(package.join(dir).join(format!("{}.json", file_name(test))))
 }
 
@@ -230,6 +238,21 @@ pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_components_tape_names_it_and_a_snapshots_is_its_packages() {
+        let name = |test: &str| {
+            let path = tape_path_by_name(Path::new("web"), None, test).unwrap();
+            path.to_string_lossy().replace('\\', "/")
+        };
+        let badge = "component:badge::shows a::b";
+        assert_eq!(name(badge), "web/tapes/component-badge--shows-a--b.json");
+        assert_eq!(name("@x/web::shows a::b"), "web/tapes/shows-a--b.json");
+        for of in ["@x/web", "component:badge", "component:card"] {
+            let test = format!("{of}::snapshot signed-in");
+            assert_eq!(name(&test), "web/tapes/snapshot-signed-in.json");
+        }
+    }
 
     use std::collections::BTreeMap;
 

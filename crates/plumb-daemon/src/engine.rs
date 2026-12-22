@@ -255,8 +255,8 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Whether a browser session for `test`, or for no test, starts empty:
     /// plumb.toml's `[world]` names no snapshot for it to start from.
-    fn starts_empty(&self, _test: Option<&str>) -> bool {
-        true
+    fn starts_empty(&self, _test: Option<&str>) -> EngineResult<bool> {
+        Ok(true)
     }
 
     /// Where `session.promote` writes a session's test: its path relative

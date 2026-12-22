@@ -74,8 +74,8 @@ impl Engine for App {
         }))
     }
 
-    fn starts_empty(&self, test: Option<&str>) -> bool {
-        !self.all_from_snapshot && !test.is_some_and(|t| t.ends_with("cart"))
+    fn starts_empty(&self, test: Option<&str>) -> EngineResult<bool> {
+        Ok(!self.all_from_snapshot && !test.is_some_and(|t| t.ends_with("cart")))
     }
 
     async fn session_ended(&self, s: &Session) -> EngineResult<()> {

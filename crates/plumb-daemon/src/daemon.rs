@@ -1197,7 +1197,7 @@ impl Daemon {
                     .and_then(|s| s.params.get("id")?.as_str())
                     .or(entry.start.as_deref());
                 if let Some(id) = restored {
-                    return Err(from_snapshot(&**engine, session, id));
+                    return Err(from_snapshot(&**engine, session, id)?);
                 }
                 if let Some(step) = steps.iter().find(|s| s.failed) {
                     // Written, the call would fail the test; left out, what
@@ -1223,7 +1223,7 @@ impl Daemon {
                 }
                 let target = engine.promote_to(session, &params).await?;
                 if session.client == SessionClient::Browser
-                    && !engine.starts_empty(Some(&target.test))
+                    && !engine.starts_empty(Some(&target.test))?
                 {
                     return Err(Error::new(
                         ErrorKind::InvalidParams,
@@ -1275,20 +1275,24 @@ impl Daemon {
 /// Why a session restored from snapshot `id` is not promoted: only this
 /// machine has the snapshot, and only the project's own harness can build
 /// it again. The next call starts a session that is not restored again.
-fn from_snapshot<E: Engine + ?Sized>(engine: &E, session: &Session, id: &str) -> Error {
+fn from_snapshot<E: Engine + ?Sized>(
+    engine: &E,
+    session: &Session,
+    id: &str,
+) -> EngineResult<Error> {
     let refused = format!(
         "session {} cannot be promoted: it was restored from snapshot {id}, which is saved on this machine only, so its test would fail on any other",
         session.id
     );
-    let test = session
-        .test
-        .as_deref()
-        .filter(|test| engine.starts_empty(Some(test)));
-    if test.is_none() && !engine.starts_empty(None) {
-        return Error::new(
+    let test = match session.test.as_deref() {
+        Some(test) if engine.starts_empty(Some(test))? => Some(test),
+        _ => None,
+    };
+    if test.is_none() && !engine.starts_empty(None)? {
+        return Ok(Error::new(
             ErrorKind::InvalidParams,
             format!("{refused}; plumb.toml's [world] starts every session from a snapshot, so write the test by hand"),
-        );
+        ));
     }
     let mut params = json!({"capabilities": session.capabilities});
     let why = match test {
@@ -1298,7 +1302,7 @@ fn from_snapshot<E: Engine + ?Sized>(engine: &E, session: &Session, id: &str) ->
         }
         None => "start empty; to have a test's fixtures and tape, name one whose world names no snapshot",
     };
-    Error::new(
+    Ok(Error::new(
         ErrorKind::InvalidParams,
         format!("{refused}; repeat its steps in a session that starts empty"),
     )
@@ -1306,7 +1310,7 @@ fn from_snapshot<E: Engine + ?Sized>(engine: &E, session: &Session, id: &str) ->
         method: Method::SessionNew,
         params: Some(params),
         why: Some(why.into()),
-    }])
+    }]))
 }
 
 /// Whether a call works on the session's page, which a browserless session

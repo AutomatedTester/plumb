@@ -876,8 +876,11 @@ async fn a_session_starts_empty_unless_its_world_names_a_snapshot() {
     ] {
         let dir = repo(toml);
         let engine = engine(dir.path(), None);
-        assert_eq!(engine.starts_empty(Some("@x/app::cart opens")), cart);
-        assert_eq!(engine.starts_empty(Some("@x/app::pays")), pays);
-        assert_eq!(engine.starts_empty(None), none);
+        assert_eq!(
+            engine.starts_empty(Some("@x/app::cart opens")).unwrap(),
+            cart
+        );
+        assert_eq!(engine.starts_empty(Some("@x/app::pays")).unwrap(), pays);
+        assert_eq!(engine.starts_empty(None).unwrap(), none);
     }
 }

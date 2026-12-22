@@ -36,7 +36,7 @@ use std::{
 use async_trait::async_trait;
 use base64::Engine as _;
 use plumb_protocol::{
-    protocol::ProbeMessage,
+    protocol::{ProbeCommand, ProbeMessage},
     tool::{ToolError, ToolResult},
 };
 use serde_json::{json, Map, Value};
@@ -49,6 +49,7 @@ use tokio::{
 
 use crate::{
     bidi::{BidiClient, BidiEvent},
+    leaving::{self, Navigations},
     BrowserSession,
 };
 
@@ -65,6 +66,16 @@ const PROBE_CALL: &str = "(json) => {\
     return Promise.resolve(globalThis.__plumbProbe.call(JSON.parse(json)))\
       .then((reply) => JSON.stringify(reply === undefined ? null : reply));\
     }";
+
+/// Calls the probe hook in one browsing context with a command.
+fn probe_call_params(context: &str, command: &Value) -> Value {
+    json!({
+        "functionDeclaration": PROBE_CALL,
+        "arguments": [{"type": "string", "value": command.to_string()}],
+        "target": {"context": context},
+        "awaitPromise": true,
+    })
+}
 
 /// The windows of a document's frame elements, in document order.
 const FRAME_WINDOWS: &str =
@@ -345,6 +356,7 @@ pub struct Browser {
     bidi: BidiClient,
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    navigations: Mutex<Navigations>,
     /// Which frame input goes to.
     input: crate::input::Router,
     // Field order matters: the browser is stopped before its driver.
@@ -575,15 +587,7 @@ impl Driving<'_> {
     async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
         let result = self
             .bidi
-            .command(
-                "script.callFunction",
-                json!({
-                    "functionDeclaration": PROBE_CALL,
-                    "arguments": [{"type": "string", "value": command.to_string()}],
-                    "target": {"context": context},
-                    "awaitPromise": true,
-                }),
-            )
+            .command("script.callFunction", probe_call_params(context, command))
             .await?;
         if result["type"] == "exception" {
             return Err(internal(format!(
@@ -608,6 +612,7 @@ impl Browser {
         let bidi = BidiClient::connect(&server.url).await?;
         let probe =
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
+        let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -631,7 +636,7 @@ impl Browser {
             .to_owned();
         bidi.command(
             "session.subscribe",
-            json!({"events": ["script.message"], "contexts": [context]}),
+            json!({"events": session_events(options.browser), "contexts": [context]}),
         )
         .await?;
         Ok(Self {
@@ -640,6 +645,7 @@ impl Browser {
             bidi,
             context,
             probe,
+            navigations,
             input: crate::input::Router::default(),
             browser,
             server,
@@ -705,6 +711,7 @@ pub struct Tab {
     user_context: String,
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    navigations: Mutex<Navigations>,
     input: crate::input::Router,
     closed: bool,
 }
@@ -732,6 +739,7 @@ impl Browser {
                 self.bidi
                     .events_where(move |e| is_probe_message_from(e, &owned)),
             ),
+            navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
             user_context,
             context: String::new(),
             input: crate::input::Router::default(),
@@ -751,7 +759,7 @@ impl Browser {
         self.bidi
             .command(
                 "session.subscribe",
-                json!({"events": ["script.message"], "userContexts": [tab.user_context]}),
+                json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
             )
             .await?;
         Ok(tab)
@@ -798,6 +806,7 @@ impl Tab {
             context: &self.context,
             scope: json!({"userContexts": [self.user_context]}),
             probe: &self.probe,
+            navigations: &self.navigations,
             input: &self.input,
         }
     }
@@ -956,6 +965,12 @@ fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
 /// The user context every browser starts with, which the browser's own
 /// session drives.
 const DEFAULT_USER_CONTEXT: &str = "default";
+
+/// The events a session listens to: its probe's messages, and what tells
+/// that a page is staying.
+fn session_events(kind: BrowserKind) -> Vec<&'static str> {
+    [&["script.message"], leaving::events(kind)].concat()
+}
 
 /// Whether an event is a message from the probe in a page of
 /// `user_context`. A browser that does not name the source's user context
@@ -1198,6 +1213,7 @@ struct Driving<'a> {
     /// user context (popups included).
     scope: Value,
     probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    navigations: &'a Mutex<Navigations>,
     /// Which frame input goes to.
     input: &'a crate::input::Router,
 }
@@ -1303,7 +1319,23 @@ impl Driving<'_> {
 
     /// Cancel-safe, as [`next_probe_message`](Self::next_probe_message) is.
     async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
-        let Some(event) = self.probe.lock().await.recv().await else {
+        let mut probe = self.probe.lock().await;
+        let mut navigations = self.navigations.lock().await;
+        let event = loop {
+            tokio::select! {
+                biased;
+                event = probe.recv() => break event,
+                url = navigations.stayed(self.context) => {
+                    let ended = ProbeCommand::NavigationEnded { url };
+                    // A page with no probe is not waiting for it either.
+                    self.bidi.send_and_forget(
+                        "script.callFunction",
+                        probe_call_params(self.context, &json!(ended)),
+                    );
+                }
+            }
+        };
+        let Some(event) = event else {
             return Err(internal("the browser connection closed"));
         };
         let data = remote_value_to_json(&event.params["data"]);
@@ -1406,6 +1438,7 @@ impl Browser {
             context: &self.context,
             scope: json!({"contexts": [self.context]}),
             probe: &self.probe,
+            navigations: &self.navigations,
             input: &self.input,
         }
     }
