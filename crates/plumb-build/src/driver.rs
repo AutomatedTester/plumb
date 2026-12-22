@@ -10,6 +10,7 @@ use plumb_protocol::{
         BuildRunParams, ItemOutcome, Outcome, RunItem, RunResult, Selection, SnapshotKey,
         TestRunParams,
     },
+    services::{Database, Service, ServicesConfig, Slice},
     tool::{ToolError, ToolResult},
     world::{snapshot_inputs, ClockDecl, Device, World},
 };
@@ -20,7 +21,7 @@ use crate::components::Components;
 use crate::graph::Graph;
 use crate::npm::Npm;
 use crate::python::Python;
-use crate::{files, world, BuildAdapter, Target};
+use crate::{files, services, world, BuildAdapter, Target};
 
 /// What one build or test call did.
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +142,17 @@ impl Driver {
             setup: decl.setup.clone(),
             inputs: snapshot_inputs(&node.hash, device, clock, seed),
         })
+    }
+
+    /// The dependency hash of the code of slice `name`, which a tape's
+    /// provenance names as what answered.
+    pub fn slice_code(&self, name: &str) -> ToolResult<String> {
+        let graph = self.graph()?;
+        let node = graph.node_of(&format!("{}{name}", services::SLICE));
+        let node = node.ok_or_else(|| {
+            ToolError::Internal(format!("plumb.toml: [slices] declares no slice {name}"))
+        })?;
+        Ok(node.hash.clone())
     }
 
     /// The names of the adapters in use.
@@ -365,6 +377,10 @@ impl Driver {
             }
         }
         let config = self.config()?;
+        let tapes = config.world.as_ref().and_then(|w| w.tapes.as_ref());
+        let tapes = tapes.and_then(|t| t.dir.as_deref()).unwrap_or("tapes");
+        let services = services::targets(&self.root, &config.services(), tapes, &targets)?;
+        targets.extend(services);
         if config.uses_world() {
             let known: BTreeSet<String> = owner.keys().cloned().collect();
             let world = config.world.clone().unwrap_or_default();
@@ -543,6 +559,12 @@ struct Config {
     build: BuildConfig,
     #[serde(default)]
     world: Option<World>,
+    #[serde(default)]
+    services: Option<BTreeMap<String, Service>>,
+    #[serde(default)]
+    slices: Option<BTreeMap<String, Slice>>,
+    #[serde(default)]
+    databases: Option<BTreeMap<String, Database>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -573,6 +595,14 @@ impl Config {
         self.world.is_some() || self.build.targets.values().any(|t| t.world)
     }
 
+    fn services(&self) -> ServicesConfig {
+        ServicesConfig {
+            services: self.services.clone(),
+            slices: self.slices.clone(),
+            databases: self.databases.clone(),
+        }
+    }
+
     fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
         for (id, extra) in &self.build.targets {
             let t = targets.iter_mut().find(|t| &t.id == id).ok_or_else(|| {
@@ -595,6 +625,8 @@ impl Config {
             if extra.world {
                 let world = self.world.clone().unwrap_or_default();
                 t.deps.extend(world::used_by(&world, id));
+                let slices = services::used_by(&world, &self.services(), id)?;
+                t.deps.extend(slices);
             }
             for var in &extra.env {
                 t.stamps.push(match std::env::var(var) {

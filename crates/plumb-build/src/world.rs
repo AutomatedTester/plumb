@@ -139,14 +139,13 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
 /// The world nodes that the tests of `target` can use, sorted. Always
 /// includes `world:table`.
 pub fn used_by(world: &World, target: &str) -> Vec<String> {
-    let prefix = format!("{target}::");
     let mut out = BTreeSet::from([TABLE.to_string()]);
     if let Some(name) = &world.snapshot {
         out.insert(format!("{SNAPSHOT}{name}"));
     }
     for o in world.overrides.iter().flatten() {
         if let Some(name) = &o.snapshot {
-            if could_match_prefix(&o.tests, &prefix) {
+            if reaches(&o.tests, target) {
                 out.insert(format!("{SNAPSHOT}{name}"));
             }
         }
@@ -158,7 +157,7 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
         let reaches = base.contains(&name)
             || world.overrides.iter().flatten().any(|o| {
                 o.fixtures.as_ref().is_some_and(|f| f.contains_key(&name))
-                    && could_match_prefix(&o.tests, &prefix)
+                    && reaches(&o.tests, target)
             });
         if reaches {
             out.insert(format!("{FIXTURE}{name}"));
@@ -218,6 +217,15 @@ fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
 /// The module path of a `setup` declaration, without its `#export`.
 pub fn setup_module(setup: &str) -> &str {
     setup.split_once('#').map_or(setup, |(module, _)| module)
+}
+
+/// Whether a test of `target` can match an override's `tests` glob. Its
+/// tests go by the target's name, with or without its ecosystem's prefix.
+pub(crate) fn reaches(tests: &str, target: &str) -> bool {
+    let name = target.split_once(':').map_or(target, |(_, name)| name);
+    [target, name]
+        .iter()
+        .any(|t| could_match_prefix(tests, &format!("{t}::")))
 }
 
 /// Whether some string that starts with `prefix` matches `glob`, where `*`
@@ -604,6 +612,20 @@ mod tests {
             ["world:fixture:f", "world:snapshot:base", "world:table"]
         );
         assert!(used_by(&World::default(), "npm:@plumb/e2e") == ["world:table"]);
+    }
+
+    #[test]
+    fn an_override_reaches_a_target_by_the_name_its_tests_go_by() {
+        let w = world(
+            r#"[world.snapshots.mobile]
+               setup = "s/mobile.ts"
+               [[world.overrides]]
+               tests = "@plumb/e2e::mobile *"
+               snapshot = "mobile""#,
+        );
+        let mobile = ["world:snapshot:mobile", "world:table"];
+        assert_eq!(used_by(&w, "npm:@plumb/e2e"), mobile);
+        assert_eq!(used_by(&w, "npm:@plumb/client"), ["world:table"]);
     }
 
     #[test]
