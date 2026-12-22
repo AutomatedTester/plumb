@@ -15,7 +15,7 @@ use plumb_protocol::{
 };
 use serde::Deserialize;
 
-use crate::{files, junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
+use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every package's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -32,6 +32,7 @@ pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx",
 pub struct Npm {
     root: PathBuf,
     npm: OsString,
+    commands: Commands,
 }
 
 impl Npm {
@@ -39,6 +40,7 @@ impl Npm {
         Npm {
             root: root.into(),
             npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
+            commands: Commands::default(),
         }
     }
 }
@@ -48,12 +50,17 @@ impl BuildAdapter for Npm {
         "npm"
     }
 
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
+    }
+
     fn targets(&self) -> ToolResult<Vec<Target>> {
         let packages = self.packages()?;
-        let node = Command::new("node")
-            .arg("--version")
-            .current_dir(&self.root)
-            .output()
+        let mut node = Command::new("node");
+        node.arg("--version").current_dir(&self.root);
+        let node = self
+            .commands
+            .output(&mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
@@ -309,7 +316,8 @@ impl Npm {
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
         }
-        crate::timing::output("npm", &mut cmd).map_err(|e| internal(format!("cannot run npm: {e}")))
+        crate::timing::output(&self.commands, "npm", &mut cmd, None)
+            .map_err(|e| internal(format!("cannot run npm: {e}")))
     }
 }
 
