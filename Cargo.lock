@@ -870,6 +870,7 @@ dependencies = [
  "plumb-build",
  "plumb-daemon",
  "plumb-diverge",
+ "plumb-mcp",
  "plumb-protocol",
  "plumb-semantic",
  "plumb-service",

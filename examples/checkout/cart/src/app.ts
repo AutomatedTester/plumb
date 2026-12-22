@@ -230,8 +230,13 @@ async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
   });
   // The order and its email are committed: the email is due.
   deps.queue.queued(placed.email);
-  deps.queue.kick().catch((error: unknown) => console.error("the queue failed:", error));
-  return json(201, { order: await orderView(deps, placed.number) });
+  try {
+    // Read before this payment runs the queue, so one payment on its own
+    // replies the same every time.
+    return json(201, { order: await orderView(deps, placed.number) });
+  } finally {
+    deps.queue.kick().catch((error: unknown) => console.error("the queue failed:", error));
+  }
 }
 
 async function orderView(deps: Deps, number: number): Promise<unknown> {
