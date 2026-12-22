@@ -3,9 +3,9 @@
 # gives an application `plumb_probe.declare` (sitecustomize is not
 # installed: it would take over every interpreter of the environment).
 #
-#   python3 -m venv dist/venv
-#   dist/venv/bin/python -m pip install -e '.[test]'
-#   dist/venv/bin/python -m pytest
+#   python3 -m venv .venv
+#   .venv/bin/python -m pip install -e '.[test]'
+#   .venv/bin/python -m pytest
 
 [build-system]
 requires = ["hatchling"]
