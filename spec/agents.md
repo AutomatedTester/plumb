@@ -140,6 +140,9 @@ action stream itself: `app.lifecycle`, `http.send` and `component.mount`,
 by their `event`) up to the last one that ends at or before `seq`, in the
 run's world and against the code as it is now, then hands the session
 over. Forking a live run fails with `invalid_params`.
+A `component.mount` that failed with `not_actionable` had already opened
+its harness page, so it is replayed too, and the replay goes on whether
+it fails again or mounts against the fixed code.
 If the replay cannot find an element it acted on, the fork fails with
 `not_found`, whose next call is `timeline.diverge` on the forked run. A
 forked session never has more capabilities than the session that made
@@ -158,7 +161,10 @@ comment that links the session's run. It needs `promote` and must come
 before `session.end`, which forgets the session. A session that used
 pass-through network cannot be promoted, since its test could not
 replay: it fails with `invalid_params`, as does a session on a daemon
-that records tapes. The promoted test gets its own tape beside it,
+that records tapes. So does a session with a `component.mount` that
+failed, since its test could not repeat the session; the error's next
+call is `session.fork`, to replay it against the fixed code and promote
+the fork. The promoted test gets its own tape beside it,
 named in the result's `tape`: the entries that answered the session's
 requests, each tape's in its order, and promote never writes over an
 existing test or tape. A promoted test runs on the daemon at
