@@ -1,9 +1,9 @@
-//! A tap whose page gives way to another before the press, in a real browser
+//! An action whose page gives way to another on the way, in a real browser
 //! (Chrome, or Firefox with `PLUMB_BROWSER=firefox`), through the whole
 //! action pipeline.
 //!
 //! The new page can take the old one's place at any moment between aiming
-//! and pressing. [`Slow`] holds the pipeline until it has, so each moment is
+//! and the last input. [`Slow`] holds the pipeline until it has, so each moment is
 //! tested every time and not by luck.
 //!
 //! These need that browser (see `LaunchOptions::try_from_env`). Without it
@@ -93,6 +93,12 @@ enum Arrives {
     DuringTheLook,
     /// Loaded by the page itself after that look, right before the press.
     BeforeThePress,
+    /// Loaded by the press itself, before the page settles.
+    FromThePress,
+    /// Loaded by the page itself once it settled, right before the keys.
+    BeforeTheKeys,
+    /// Loaded by the page itself after half of the keys.
+    AmongTheKeys,
 }
 
 /// The browser, waiting at one point of the pipeline for the new page.
@@ -166,8 +172,28 @@ impl BrowserSession for Slow {
         if kind == "pointerDown" && self.arrives == Arrives::BeforeThePress {
             self.browser.navigate(&self.next).await?;
         }
+        if kind == "keyDown" && self.arrives == Arrives::BeforeTheKeys {
+            self.browser.navigate(&self.next).await?;
+        }
+        if kind == "keyDown" && self.arrives == Arrives::AmongTheKeys {
+            let mut first = actions.clone();
+            let keys = first[0]["actions"].as_array_mut().unwrap();
+            // Each key is a keyDown and a keyUp, after the four that select
+            // all: split between two keys.
+            let rest = keys.split_off(4 + (keys.len() - 4) / 4 * 2);
+            let mut second = actions;
+            second[0]["actions"] = Value::Array(rest);
+            self.browser.perform_input(first).await?;
+            self.browser.navigate(&self.next).await?;
+            return self.browser.perform_input(second).await;
+        }
         self.browser.perform_input(actions).await?;
-        if kind == "pointerMove" && self.arrives == Arrives::AfterTheMove {
+        let leaves = match self.arrives {
+            Arrives::AfterTheMove => kind == "pointerMove",
+            Arrives::FromThePress => kind == "pointerDown",
+            _ => false,
+        };
+        if leaves {
             self.new_page().await;
         }
         Ok(())
@@ -183,9 +209,10 @@ async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
         .expect("timed out")
 }
 
-/// Serves a page with a "Pay" button, and at `/next` a page that has, at the
-/// same place, a button named `next` that says so when it is pressed. At
-/// `/leaves`, moving the pointer over "Pay" goes to `/next`.
+/// Serves a page with a "Pay" button and a "Card" field, and at `/next` a page
+/// that has, at the same place, a button named `next` that says so when it is
+/// pressed, and a "Note" field with the focus. At `/leaves`, moving the
+/// pointer over "Pay" or pressing "Card" goes to `/next`.
 async fn serve(next: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -198,17 +225,19 @@ async fn serve(next: &'static str) -> String {
                     format!(
                         "<!doctype html><title>Next</title>{STYLE}\
                          <button onclick=\"document.querySelector('h1').textContent = \
-                         'Pressed'\">{next}</button><h1>Untouched</h1>"
+                         'Pressed'\">{next}</button><h1>Untouched</h1>\
+                         <input aria-label=Note autofocus>"
                     )
                 } else {
-                    let over = if buf[..n].starts_with(b"GET /leaves") {
+                    let leave = if buf[..n].starts_with(b"GET /leaves") {
                         "location.href = '/next'"
                     } else {
                         ""
                     };
                     format!(
                         "<!doctype html><title>First</title>{STYLE}{NOISE}\
-                         <button onmouseover=\"{over}\">Pay</button>"
+                         <button onmouseover=\"{leave}\">Pay</button>\
+                         <input aria-label=Card onpointerdown=\"{leave}\">"
                     )
                 };
                 let reply = format!(
@@ -222,14 +251,33 @@ async fn serve(next: &'static str) -> String {
     format!("http://{addr}/")
 }
 
-/// What the tap replied, and the heading the browser shows after it.
-struct Tapped {
+/// What the action replied, and what the new page shows after it.
+struct Acted {
     reply: ActResult<ActPerformResult>,
     heading: String,
+    /// What the "Note" field holds.
+    note: String,
 }
 
 /// Taps "Pay", whose page gives way to one with a button named `next`.
-async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Tapped> {
+async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Acted> {
+    act(Intent::Tap, "button", "Pay", None, next, arrives).await
+}
+
+/// Types into "Card", whose page gives way to one with another field.
+async fn type_card(arrives: Arrives) -> Option<Acted> {
+    let text = Some("4242".to_owned());
+    act(Intent::Type, "textbox", "Card", text, "Go", arrives).await
+}
+
+async fn act(
+    intent: Intent,
+    role: &str,
+    name: &str,
+    text: Option<String>,
+    next: &'static str,
+    arrives: Arrives,
+) -> Option<Acted> {
     let options = match LaunchOptions::try_from_env() {
         Ok(options) => options,
         Err(missing) => {
@@ -255,8 +303,8 @@ async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Tapped> {
     .unwrap();
     let site = serve(next).await;
     let first = match arrives {
-        Arrives::AfterTheMove => format!("{site}leaves"),
-        Arrives::DuringTheLook | Arrives::BeforeThePress => site.clone(),
+        Arrives::AfterTheMove | Arrives::FromThePress => format!("{site}leaves"),
+        _ => site.clone(),
     };
     within(browser.navigate(&first)).await.unwrap();
     within(settle(browser.as_ref(), SettleFrom::Load, CEILING))
@@ -276,31 +324,37 @@ async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Tapped> {
     let reply = within(
         Actor::new(&slow, &looks, &Discard).perform(&ActPerformParams {
             session: "s".into(),
-            intent: Intent::Tap,
+            intent,
             locator: Locator {
-                role: Some("button".into()),
-                name: Some("Pay".into()),
+                role: Some(role.into()),
+                name: Some(name.into()),
                 ..Locator::default()
             },
-            text: None,
+            text,
             max_bytes: None,
         }),
     )
     .await;
     let (_, root) = within(tree.snapshot()).await.unwrap();
-    let heading = heading(&root).expect("the new page has a heading");
+    let find = |role| find(&root, role).expect("the new page has a heading and a field");
+    let heading = find("heading").name.clone();
+    let note = find("textbox").value.clone().unwrap_or_default();
 
     drop((slow, tree));
     let browser = Arc::try_unwrap(browser).unwrap_or_else(|_| panic!("browser still shared"));
     within(browser.close()).await.unwrap();
-    Some(Tapped { reply, heading })
+    Some(Acted {
+        reply,
+        heading,
+        note,
+    })
 }
 
-fn heading(node: &Node) -> Option<String> {
-    if node.role == "heading" {
-        return Some(node.name.clone());
+fn find<'t>(node: &'t Node, role: &str) -> Option<&'t Node> {
+    if node.role == role {
+        return Some(node);
     }
-    node.children.iter().find_map(heading)
+    node.children.iter().find_map(|c| find(c, role))
 }
 
 #[tokio::test]
@@ -346,4 +400,27 @@ async fn a_press_that_lands_on_a_new_page_is_not_a_pass() {
     let err = tapped.reply.unwrap_err();
     assert_eq!(err.data.kind, ErrorKind::NotActionable, "{err:?}");
     assert!(err.message.contains("new page"), "{err:?}");
+}
+
+#[tokio::test]
+async fn nothing_is_typed_into_a_page_that_pressing_the_field_loaded() {
+    let Some(typed) = type_card(Arrives::FromThePress).await else {
+        return;
+    };
+    assert_eq!(typed.note, "");
+    let err = typed.reply.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotActionable, "{err:?}");
+    assert!(err.message.contains("new page"), "{err:?}");
+}
+
+#[tokio::test]
+async fn keys_that_land_on_a_new_page_are_not_a_pass() {
+    for arrives in [Arrives::AmongTheKeys, Arrives::BeforeTheKeys] {
+        let Some(typed) = type_card(arrives).await else {
+            return;
+        };
+        let err = typed.reply.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable, "{err:?}");
+        assert!(err.message.contains("new page"), "{err:?}");
+    }
 }
