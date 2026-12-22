@@ -84,6 +84,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/remind":
             loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
+        if self.path == "/quick":
+            return self.answer(200, {})
         if self.path == "/work":
             os.system("sleep 0.6")
             return self.answer(200, {"done": True})
@@ -94,6 +96,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             asked.request("GET", "/slow")
             threading.Thread(target=lambda: asked.getresponse().read(), daemon=True).start()
             return self.answer(200, {})
+        if self.path == "/both":
+            got = []
+            def ask(path):
+                self.pricing(path)
+                got.append(path)
+            asks = [threading.Thread(target=ask, args=[path]) for path in ("/work", "/healthz", "/quick")]
+            for one in asks: one.start()
+            for one in asks: one.join()
+            return self.answer(200, got)
         if self.path == "/ask":
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
@@ -660,4 +671,149 @@ async fn a_service_that_drops_a_request_left_waiting_fails_the_test() {
     let params = json!({"ms": 1000});
     api.call(Method::ClockAdvance, params).await.unwrap();
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+fn faulty(faults: &str) -> tempfile::TempDir {
+    repo(&format!("{BOTH}\nfaults = [{faults}]"), "")
+}
+
+/// Runs `test` twice in `dir`, and checks both recorded the same timeline.
+async fn same_twice<F: std::future::Future<Output = Api>>(test: impl Fn() -> F) -> Vec<Event> {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let api = test().await;
+        api.end().await;
+        let run = api.store.run_info(&api.run).unwrap();
+        runs.push((run, api.store.events(&api.run, &Query::default()).unwrap()));
+    }
+    let side = |i: usize| plumb_diverge::Side {
+        run: &runs[i].0,
+        events: &runs[i].1,
+    };
+    let result = plumb_diverge::compare(side(0), side(1));
+    assert!(result.first.is_none(), "{result:?}");
+    runs.pop().unwrap().1
+}
+
+#[tokio::test]
+async fn a_partition_between_two_services_replays_the_same_timeline() {
+    let dir = faulty(r#"{ kind = "partition", between = ["shop", "pricing"] }"#);
+    let events = same_twice(|| async {
+        let api = start(dir.path()).await.unwrap();
+        let reply = api.send("shop", "POST", "/orders").await;
+        assert_eq!(reply["status"], 502, "{reply:#}");
+        let quoted = json!({"stream": "service", "process": "service:pricing"});
+        let params = json!({"predicate": "never", "subject": quoted});
+        let never = api.call(Method::AssertHistory, params).await.unwrap();
+        assert_eq!(never["outcome"], "pass", "{never:#}");
+        // The test may still reach either side itself.
+        assert_eq!(
+            api.send("pricing", "GET", "/healthz").await["status"],
+            json!(200)
+        );
+        api
+    })
+    .await;
+    let failed = events.iter().find(|e| e.body["phase"] == "error").unwrap();
+    assert_eq!(failed.body["error"], "unreachable");
+    assert_eq!(
+        failed.body["faults"],
+        json!([{"kind": "partition", "index": 0}])
+    );
+    let problems = errors(Schema::Timeline, "NetworkBody", &failed.body);
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[tokio::test]
+async fn a_late_answer_is_a_timer_on_the_world_s_clock() {
+    let dir = faulty(r#"{ kind = "latency", ms = 2000, match = { url = "http://pricing/*" } }"#);
+    same_twice(|| async {
+        let api = start(dir.path()).await.unwrap();
+        let reply = api.send("shop", "POST", "/orders").await;
+        assert_eq!(reply["outcome"], "pending");
+        let now = api.call(Method::ClockNow, json!({})).await.unwrap();
+        assert_eq!(now["next_due"], json!(2_000_000_000));
+        assert_eq!(now["pending"], 1);
+        let params = json!({"to": "next_timer"});
+        let moved = api.call(Method::ClockAdvance, params).await.unwrap();
+        assert_eq!(
+            (&moved["to"], &moved["fired"]),
+            (&now["next_due"], &json!(1))
+        );
+        let answers = api.events(Stream::Network);
+        let answers: Vec<_> = answers
+            .iter()
+            .filter(|e| e.body["phase"] == "response")
+            .collect();
+        assert_eq!(answers.len(), 2, "pricing's, then the shop's");
+        assert!(answers.iter().all(|e| e.t == 2_000_000_000));
+        assert_eq!(answers[0].body["faults"][0]["kind"], "latency");
+        api
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn answers_a_world_reorders_come_in_the_order_its_seed_draws() {
+    let mut orders = std::collections::BTreeSet::new();
+    for seed in 0..3 {
+        let dir = repo(
+            &format!(
+                "{BOTH}\nseed = {seed}\nfaults = [{{ kind = \"reorder\", window = 3, \
+                 match = {{ url = \"http://pricing/*\" }} }}]"
+            ),
+            "",
+        );
+        // The shop asks from three threads at once, so its requests may
+        // come in any order; what the seed fixes is the answers'.
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let api = start(dir.path()).await.unwrap();
+            let reply = api.send("shop", "GET", "/both").await;
+            let answered = api.events(Stream::Network).into_iter().filter(|e| {
+                e.body["phase"] == "response" && e.origin.as_ref().unwrap().process != "plumb"
+            });
+            let urls: Vec<_> = answered.map(|e| e.body["url"].clone()).collect();
+            got.push(format!("{} {urls:?}", reply["body"]));
+            api.end().await;
+        }
+        assert_eq!(got[0], got[1], "seed {seed}");
+        orders.insert(got.remove(0));
+    }
+    assert!(orders.len() > 1, "{orders:?}");
+}
+
+#[tokio::test]
+async fn a_service_that_asks_another_whether_it_is_ready_starts_whatever_the_faults() {
+    let world = "faults = [{ kind = \"latency\", ms = 50, match = { url = \"http://shop/up\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "env = { NEEDS_SHOP = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/healthz").await;
+    assert_eq!(reply["outcome"], "pending", "the test's own meets it");
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_poll_whose_answer_is_held_hides_no_other_work() {
+    let world = format!(
+        "{BOTH}\npolls = [{{ method = \"GET\", url = \"http://pricing/healthz\" }}]\n\
+         faults = [{{ kind = \"latency\", ms = 9000, match = {{ url = \"http://pricing/healthz\" }} }}]"
+    );
+    let dir = repo(&world, "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/ask").await;
+    let reply = api.send("pricing", "GET", "/slow").await;
+    assert_eq!(reply["outcome"], "pending");
+    // Ended with an answer still held.
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_browser_session_whose_world_could_break_its_requests_is_refused() {
+    let dir = faulty(r#"{ kind = "drop", match = { url = "*" } }"#);
+    let params = json!({"test": "@acme/shop::orders"});
+    let refused = call(&daemon(dir.path()), Method::SessionNew, params).await;
+    let error = refused.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotImplemented, "{error:?}");
+    assert!(error.message.contains("faults"), "{}", error.message);
 }

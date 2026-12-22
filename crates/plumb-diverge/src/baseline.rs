@@ -94,6 +94,11 @@ pub fn superseded(runs: &[Run]) -> Vec<&Run> {
     gone.into_iter().map(|i| &runs[i]).collect()
 }
 
+/// Whether `a` started before `b`, by the instants their start times name.
+pub fn started_before(a: &Run, b: &Run) -> bool {
+    instant(&a.started_at) < instant(&b.started_at)
+}
+
 /// An RFC 3339 time as nanoseconds since 1970 in UTC, so times with
 /// fractions or offsets order correctly. `None`, for a time that does not
 /// parse, orders before every time.
