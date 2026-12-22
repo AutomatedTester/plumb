@@ -100,7 +100,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "LAZY" in os.environ and not Handler.worker:
                 Handler.worker = asyncio.run_coroutine_threadsafe(self.later(), loop)
             return self.answer(200, {})
-        if self.path == "/up":
+        if self.path in ("/up", "/count", "/recount"):
             return self.answer(200, {})
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
@@ -146,6 +146,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for one in asks: one.start()
             for one in asks: one.join()
             return self.answer(200, got)
+        if self.path == "/stock":
+            try:
+                self.shop("/count")
+            except Exception:
+                pass
+            return self.answer(200, {"stock": 1})
+        if self.path == "/restock":
+            return self.answer(200, self.pricing("/stock"))
         if self.path == "/ask":
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
@@ -1077,9 +1085,8 @@ async fn a_service_that_answers_another_shape_breaks_its_contract() {
 
 #[tokio::test]
 async fn a_checked_service_runs_alone_and_its_own_calls_come_from_the_tape() {
-    // Pricing asks the shop before it says it is well.
-    let dir = repo(BOTH, "env = { PEEKS = \"1\" }");
-    let tape = record(dir.path(), "/ask").await;
+    let dir = repo(BOTH, "");
+    let tape = record(dir.path(), "/restock").await;
     let services = tape["entries"].as_array().unwrap().iter();
     let services: Vec<_> = services.map(|e| &e["provenance"]["service"]).collect();
     assert!(services.contains(&&json!("shop")), "{tape:#}");
@@ -1097,10 +1104,60 @@ async fn a_checked_service_runs_alone_and_its_own_calls_come_from_the_tape() {
         .unwrap();
     let answered: Vec<_> = events
         .iter()
-        .filter(|e| e.body["phase"] == "response" && e.body["url"] == "http://shop/up")
+        .filter(|e| e.body["phase"] == "response" && e.body["url"] == "http://shop/count")
         .map(|e| &e.body["answered_by"]["kind"])
         .collect();
     assert_eq!(answered, [&json!("tape")]);
+
+    // One it did not make then has no answer, and pricing hides that.
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    let app = app.replace("self.shop(\"/count\")", "self.shop(\"/recount\")");
+    std::fs::write(dir.path().join("app.py"), app).unwrap();
+    let error = check(dir.path(), pricing()).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("http://shop/recount"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_service_that_hangs_breaks_its_contract() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    answers(dir.path(), "threading.Event().wait()");
+    let result = check(dir.path(), pricing()).await.unwrap();
+    assert_eq!(result["outcome"], "fail", "{result:#}");
+    let line = &result["findings"][0]["line"];
+    assert_eq!(line, "POST /quote: no answer while Plumb waited");
+}
+
+#[tokio::test]
+async fn a_daemon_that_stops_ends_the_check_and_its_run() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    answers(dir.path(), "threading.Event().wait()");
+    let daemon = std::sync::Arc::new(daemon(dir.path()));
+    let checking = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.call(Method::ContractCheck, pricing()).await }
+    });
+    let store = Store::open(dir.path().join(".plumb/timelines")).unwrap();
+    let begun = || {
+        let mut runs = store.runs().unwrap().into_iter();
+        // The check's own is `contract-<at>-<n>`.
+        runs.find(|r| r.id.starts_with("contract-") && r.id.matches('-').count() == 3)
+    };
+    for _ in 0..1000 {
+        if begun().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(begun().is_some());
+    daemon.shutdown().await;
+    let ended = store.runs().unwrap().into_iter();
+    let ended = ended.filter(|r| r.id.starts_with("contract-"));
+    let ended: Vec<_> = ended.map(|r| r.outcome).collect();
+    assert_eq!(ended, [RunOutcome::ToolError; 2]);
+    assert!(checking.await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -1148,10 +1205,23 @@ async fn a_contract_check_that_checks_nothing_is_no_pass() {
     one["tapes"] = json!(["../orders.json"]);
     assert_eq!(refused(one.clone()).await.0, ErrorKind::InvalidParams);
     one["tapes"] = json!(["web/tapes/orders.json"]);
-    assert_eq!(check(dir.path(), one).await.unwrap()["outcome"], "pass");
+    assert_eq!(
+        check(dir.path(), one.clone()).await.unwrap()["outcome"],
+        "pass"
+    );
+
+    one["service"] = json!("shop");
+    assert_eq!(refused(one).await.0, ErrorKind::InvalidParams);
 
     let (kind, _, _) = refused(json!({"service": "pricing", "direction": "sender"})).await;
     assert_eq!(kind, ErrorKind::NotImplemented);
+
+    // The state the test starts from cannot be had yet.
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let from = format!("{BOTH}\nsnapshot = \"full\"\nsnapshots.full.setup = \"full.ts\"");
+    std::fs::write(dir.path().join("plumb.toml"), toml.replace(BOTH, &from)).unwrap();
+    assert_eq!(refused(pricing()).await.0, ErrorKind::NotImplemented);
+    std::fs::write(dir.path().join("plumb.toml"), toml).unwrap();
 
     // One that does not start answers nothing.
     std::fs::write(dir.path().join("app.py"), "raise SystemExit(1)").unwrap();
