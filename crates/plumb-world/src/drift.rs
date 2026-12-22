@@ -153,6 +153,18 @@ pub fn broken(recorded: &TapeResponse, now: &TapeResponse) -> Option<Change> {
     }
 }
 
+/// The first way the request `now` breaks the contract `recorded` stands
+/// for: as [`broken`] says it of responses, but for the status.
+pub fn broken_request(recorded: &TapeRequest, now: &TapeRequest) -> Option<Change> {
+    let body = |request: &TapeRequest| TapeResponse {
+        status: 200,
+        headers: request.headers.clone(),
+        body: request.body.clone(),
+        encoding: request.encoding,
+    };
+    broken(&body(recorded), &body(now))
+}
+
 fn first_broken(path: &str, was: &Value, now: &Value) -> Option<Change> {
     let any = |v: &Value| v.is_null() || v == REDACTED;
     if any(was) || any(now) {

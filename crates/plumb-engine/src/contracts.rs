@@ -6,7 +6,8 @@
 //! the service starts alone, in the world of the tape's test and on fresh
 //! databases, is sent each request it answered, in order, and has its own
 //! calls answered from the same tape. That makes a run of its own, which
-//! names no test; the check's run lists them.
+//! names no test; the check's run lists them. What is compared is what the
+//! service answers (direction receiver) or what it calls to answer (sender).
 //!
 //! A tape holds only what one service answered another. So an answer that
 //! came from state it does not show can differ although the contract is
@@ -32,10 +33,7 @@ use plumb_protocol::{
     },
     timeline::{RunOutcome, Stream},
     tool::ToolError,
-    world::{
-        BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapeResponse, TapesDecl, World,
-        REDACTED,
-    },
+    world::{BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapesDecl, World, REDACTED},
 };
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use plumb_world::{
@@ -66,6 +64,7 @@ struct Check {
     store: Store,
     world: Option<World>,
     service: String,
+    direction: ContractDirection,
     /// The check's own run.
     run: String,
     options: RunOptions,
@@ -90,10 +89,6 @@ pub(crate) async fn check(
         });
         error.data.choices = Some(choices.collect());
         return Err(error);
-    }
-    if params.direction == ContractDirection::Sender {
-        let what = "contract.check of the calls a service makes (direction sender)";
-        return Err(ToolError::NotImplemented(what).into());
     }
     let (root, world) = (engine.root.clone(), engine.world.clone());
     let named = params.tapes.is_some();
@@ -121,6 +116,7 @@ pub(crate) async fn check(
         store: engine.store.clone(),
         world: engine.world.clone(),
         service,
+        direction: params.direction,
         run: run_id(),
         options: engine.run_options().await,
         asked: Arc::downgrade(&asked),
@@ -253,6 +249,13 @@ impl Check {
                 }
             }
         }
+        if all.exchanges == 0 && all.findings.is_empty() {
+            let why = format!(
+                "{} made no call that a tape answers, so there is nothing to compare",
+                self.service
+            );
+            failed.get_or_insert(internal(why).into());
+        }
         let outcome = match (all.findings.is_empty(), &failed) {
             (false, _) => (Outcome::Fail, RunOutcome::Fail),
             (true, Some(_)) => (Outcome::ToolError, RunOutcome::ToolError),
@@ -315,7 +318,7 @@ impl Check {
         let ended = self.store.run_info(run)?.outcome;
         if checked.findings.is_empty() && ended != RunOutcome::Pass {
             let why = format!(
-                "{} answered as its contract says, but its run {run} did not pass: see its log",
+                "{} kept its contract, but its run {run} did not pass: see its log",
                 self.service
             );
             return Err(internal(why).into());
@@ -323,7 +326,8 @@ impl Check {
         Ok(checked)
     }
 
-    /// Sends the service each request it answered, and compares.
+    /// Sends the service each request it answered, and compares its answer
+    /// or, for a sender, the calls it makes.
     async fn replay(
         &self,
         session: &Session,
@@ -350,6 +354,30 @@ impl Check {
             };
             let headers = headers(request, fill, |var| std::env::var(var).ok())?;
             let answer = self.slices.exchange(session, sent, headers, body).await?;
+            if self.direction == ContractDirection::Sender {
+                let asked = format!("{} {path}", request.method);
+                if !self.calls(session, held, at, &asked, &mut checked)? {
+                    break;
+                }
+                if matches!(answer, Some(Ok(_))) {
+                    continue;
+                }
+                if checked.findings.is_empty() {
+                    let why = format!(
+                        "{} did not answer {asked}, so its calls from there on cannot be checked",
+                        self.service
+                    );
+                    return Err(internal(why).into());
+                }
+                break;
+            }
+            if let Some(call) = self.slices.refused(session)? {
+                let why = format!(
+                    "the tape has no answer for the service's own call {call}: record the test \
+                     again"
+                );
+                return Err(internal(why).into());
+            }
             checked.exchanges += 1;
             let (broken, now) = match answer {
                 Some(Ok(answer)) => {
@@ -368,8 +396,11 @@ impl Check {
                     entry: at as u64,
                     side: ExchangeSide::Response,
                     line: format!("{} {path}: {broken}", request.method),
-                    recorded: self.kept(Some(&entry.response))?,
-                    actual: self.kept(now.as_ref())?,
+                    recorded: self.kept(&entry.response.body, entry.response.encoding)?,
+                    actual: match &now {
+                        Some(now) => self.kept(&now.body, now.encoding)?,
+                        None => None,
+                    },
                 });
             }
             if hangs {
@@ -381,12 +412,56 @@ impl Check {
         Ok(checked)
     }
 
-    /// Keeps a response's body as a blob, if it has one.
-    fn kept(&self, response: Option<&TapeResponse>) -> EngineResult<Option<String>> {
-        let Some(response) = response else {
-            return Ok(None);
-        };
-        let body = decoded(response.body.as_deref(), response.encoding)?;
+    /// Compares the calls the service made since the last time, the ones
+    /// `checked` does not count yet, with the entries that answered them.
+    /// `asked` is the request at `at` that it was sent. `false` when it made
+    /// one the tape does not answer: it goes on as no recording did.
+    fn calls(
+        &self,
+        session: &Session,
+        held: &Held,
+        at: usize,
+        asked: &str,
+        checked: &mut Checked,
+    ) -> EngineResult<bool> {
+        let made = self
+            .slices
+            .asked_of_tape(session, checked.exchanges as usize)?;
+        for (entry, now) in made {
+            checked.exchanges += 1;
+            let recorded = &held.tape.entries[entry].request;
+            if let Some(broken) = drift::broken_request(recorded, &now) {
+                checked.findings.push(ContractFinding {
+                    tape: held.path.clone(),
+                    entry: entry as u64,
+                    side: ExchangeSide::Request,
+                    line: format!("{} {}: {broken}", now.method, now.url),
+                    recorded: self.kept(&recorded.body, recorded.encoding)?,
+                    actual: self.kept(&now.body, now.encoding)?,
+                });
+            }
+        }
+        let refused = self.slices.refused(session)?;
+        if let Some(call) = &refused {
+            checked.findings.push(ContractFinding {
+                tape: held.path.clone(),
+                entry: at as u64,
+                side: ExchangeSide::Request,
+                line: format!("{asked}: it calls {call}, which the tape has no answer left for"),
+                recorded: None,
+                actual: None,
+            });
+        }
+        Ok(refused.is_none())
+    }
+
+    /// Keeps a body as a blob, unless it is empty.
+    fn kept(
+        &self,
+        body: &Option<String>,
+        encoding: Option<BodyEncoding>,
+    ) -> EngineResult<Option<String>> {
+        let body = decoded(body.as_deref(), encoding)?;
         if body.is_empty() {
             return Ok(None);
         }
