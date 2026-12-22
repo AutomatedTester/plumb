@@ -550,13 +550,16 @@ impl Daemon {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let mut result = self
-                .engine
-                .diverge(&DivergeParams {
-                    max_bytes: Some(asked),
-                    ..params.clone()
-                })
-                .await?;
+            // The caller's params first; less only once that missed.
+            let ask = DivergeParams {
+                max_bytes: if attempts == 1 {
+                    params.max_bytes
+                } else {
+                    Some(asked)
+                },
+                ..params.clone()
+            };
+            let mut result = self.engine.diverge(&ask).await?;
             if let Some(first) = result.first.as_mut() {
                 let f = &mut first.frames;
                 for frame in [
