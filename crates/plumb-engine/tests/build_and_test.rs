@@ -312,3 +312,86 @@ async fn a_session_starts_while_a_test_run_is_running() {
         .unwrap_err();
     assert!(err.message.contains("no browser"), "{err:?}");
 }
+
+/// Whether a process runs, as opposed to having ended and not been reaped.
+#[cfg(unix)]
+fn runs(pid: &str) -> bool {
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shutdown_stops_the_tests_it_interrupts_and_all_they_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["app"]}"#);
+    write(
+        "app/package.json",
+        r#"{"name": "app", "version": "1.0.0", "scripts": {"test": "node hang.js"}}"#,
+    );
+    // The child it starts does not stop when it is asked to.
+    write(
+        "app/hang.js",
+        r#"const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const child = "process.on('SIGTERM', () => {}); console.log('up'); setInterval(() => {}, 1000)";
+const started = spawn(process.execPath, ["-e", child], { stdio: ["ignore", "pipe", "inherit"] });
+started.stdout.once("data", () => writeFileSync("pids", `${process.pid} ${started.pid} .`));
+"#,
+    );
+    let driver = plumb_build::driver::Driver::for_repo(dir.path());
+    let engine = Arc::new(Wired::new(driver, dir.path().join("timelines")).unwrap());
+    let testing = engine.clone();
+    let run = tokio::spawn(async move {
+        let params = TestRunParams {
+            selection: Selection::All,
+            filter: None,
+            max_bytes: None,
+        };
+        testing.test("r1", params).await
+    });
+    let pids = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let text = std::fs::read_to_string(dir.path().join("app/pids")).unwrap_or_default();
+            if let Some(pids) = text.strip_suffix(" .") {
+                break pids.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    let pids = pids.await.expect("the test started");
+
+    engine.shutdown().await;
+    let left: Vec<_> = pids.split(' ').filter(|pid| runs(pid)).collect();
+    for pid in &left {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", pid])
+            .status();
+    }
+    assert!(left.is_empty(), "{left:?} of {pids} still run");
+    // It says so, and the test it cut off did not fail.
+    let run = tokio::time::timeout(std::time::Duration::from_secs(5), run);
+    let items = run.await.expect("the run ends").unwrap();
+    let said = match items {
+        Ok(items) => {
+            assert!(
+                items.iter().all(|i| i.outcome == ItemOutcome::ToolError),
+                "{items:?}"
+            );
+            format!("{items:?}")
+        }
+        Err(e) => e.message,
+    };
+    assert!(said.contains("shutting down"), "{said}");
+    let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
+    assert_eq!(store.run_info("r1").unwrap().outcome, RunOutcome::ToolError);
+}
