@@ -4,7 +4,10 @@
 
 use std::{
     path::Path,
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
@@ -752,14 +755,51 @@ async fn answers_a_world_reorders_come_in_the_order_its_seed_draws() {
             ),
             "",
         );
-        let mut got = Vec::new();
-        for _ in 0..2 {
+        let got = Mutex::new(Vec::new());
+        same_twice(|| async {
             let api = start(dir.path()).await.unwrap();
-            got.push(api.send("shop", "GET", "/both").await["body"].to_string());
-            api.end().await;
-        }
-        assert_eq!(got[0], got[1], "seed {seed}");
+            let reply = api.send("shop", "GET", "/both").await;
+            got.lock().unwrap().push(reply["body"].to_string());
+            api
+        })
+        .await;
+        let mut got = got.into_inner().unwrap();
         orders.insert(got.remove(0));
     }
     assert!(orders.len() > 1, "{orders:?}");
+}
+
+#[tokio::test]
+async fn a_service_that_asks_another_whether_it_is_ready_starts_whatever_the_faults() {
+    let world = "faults = [{ kind = \"latency\", ms = 50, match = { url = \"http://shop/up\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "env = { NEEDS_SHOP = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/healthz").await;
+    assert_eq!(reply["outcome"], "pending", "the test's own meets it");
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_poll_whose_answer_is_held_hides_no_other_work() {
+    let world = format!(
+        "{BOTH}\npolls = [{{ method = \"GET\", url = \"http://pricing/healthz\" }}]\n\
+         faults = [{{ kind = \"latency\", ms = 9000, match = {{ url = \"http://pricing/healthz\" }} }}]"
+    );
+    let dir = repo(&world, "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/ask").await;
+    let reply = api.send("pricing", "GET", "/slow").await;
+    assert_eq!(reply["outcome"], "pending");
+    // Ended with an answer still held.
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_browser_session_whose_world_could_break_its_requests_is_refused() {
+    let dir = faulty(r#"{ kind = "drop", match = { url = "*" } }"#);
+    let params = json!({"test": "@acme/shop::orders"});
+    let refused = call(&daemon(dir.path()), Method::SessionNew, params).await;
+    let error = refused.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotImplemented, "{error:?}");
+    assert!(error.message.contains("faults"), "{}", error.message);
 }

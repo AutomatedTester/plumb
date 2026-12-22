@@ -602,6 +602,7 @@ async fn faulty(faults: serde_json::Value) -> (Arc<ServiceGate>, Steps, Arc<Mute
     )
     .await
     .unwrap();
+    gate.begin_faults();
     (Arc::new(gate), steps, got)
 }
 
@@ -684,9 +685,10 @@ async fn a_late_answer_waits_for_the_virtual_clock() {
 
 #[tokio::test]
 async fn reordered_answers_go_out_one_by_one_in_an_order_the_seed_draws() {
+    // More of them than the window: which go out first is drawn too.
     let mut orders = Vec::new();
-    for paths in [["/a", "/b", "/c"], ["/c", "/a", "/b"]] {
-        let mix = json!([{"kind": "reorder", "window": 3, "match": {"url": "*"}}]);
+    for paths in [["/a", "/b", "/c"], ["/c", "/a", "/b"], ["/b", "/c", "/a"]] {
+        let mix = json!([{"kind": "reorder", "window": 2, "match": {"url": "*"}}]);
         let (gate, steps, _) = faulty(mix).await;
         let mut tasks = Vec::new();
         for path in paths {
@@ -708,6 +710,7 @@ async fn reordered_answers_go_out_one_by_one_in_an_order_the_seed_draws() {
         orders.push(answered.map(|s| s.url.clone()).collect::<Vec<_>>());
     }
     assert_eq!(orders[0], orders[1]);
+    assert_eq!(orders[0], orders[2]);
 }
 
 #[tokio::test]
@@ -719,6 +722,7 @@ async fn a_faulted_call_is_never_taped() {
     };
     let once = json!([{"kind": "latency", "ms": 1, "match": {"url": "*/slow"}}]);
     let (gate, _) = gate(with_faults(once), Mode::Record, None, live).await;
+    gate.begin_faults();
     let url = gate.url(CART, PRICING).unwrap();
     // On real time it is only late.
     assert!(!call(&url, "GET", "/slow", "", "").await.is_empty());
@@ -727,4 +731,68 @@ async fn a_faulted_call_is_never_taped() {
     let taped: Vec<_> = report.recorded.iter().map(|e| &*e.request.url).collect();
     assert_eq!(taped, ["http://pricing/quote"]);
     assert!(report.incomplete.is_empty() && report.tool_errors.is_empty());
+}
+
+#[tokio::test]
+async fn faults_begin_when_told_so_that_services_can_start() {
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let first = json!([{"kind": "drop", "times": 1, "match": {"url": "*"}}]);
+    let (gate, _) = gate(with_faults(first), Mode::Replay, None, live).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    assert!(!call(&url, "GET", "/healthz", "", "").await.is_empty());
+    gate.begin_faults();
+    assert_eq!(call(&url, "GET", "/quote", "", "").await, "");
+}
+
+#[tokio::test]
+async fn a_fault_that_names_no_declared_service_is_a_tool_error() {
+    let away = Service {
+        port: 1,
+        in_slice: false,
+    };
+    for fault in [
+        json!({"kind": "partition", "between": [CART, "pricng"]}),
+        json!({"kind": "drop", "match": {"url": "*", "from": "pricng"}}),
+    ] {
+        let options = options(with_faults(json!([fault])), Mode::Replay, None, away);
+        let started = ServiceGate::start(options, Arc::new(|_: Step| {})).await;
+        let error = started.err().unwrap().to_string();
+        assert!(error.contains("pricng"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn answers_due_together_go_by_what_was_asked_and_a_caller_that_leaves_is_forgotten() {
+    let slow = json!([{"kind": "latency", "ms": 10, "match": {"url": "*"}}]);
+    let (gate, steps, _) = faulty(slow).await;
+    let (b, a) = (held(&gate, "/b").await, held(&gate, "/a").await);
+    let gone = held(&gate, "/c").await;
+    let mut changes = gate.changes();
+    gone.abort();
+    while gate.held() == 3 {
+        changes.changed().await.unwrap();
+    }
+    gate.set_now(1010.0);
+    for left in [1, 0] {
+        assert!(gate.release_due(1010.0));
+        while gate.open_calls().len() > left {
+            changes.changed().await.unwrap();
+        }
+    }
+    assert!(!a.await.unwrap().is_empty() && !b.await.unwrap().is_empty());
+    let steps = steps.lock().unwrap();
+    let ends = steps.iter().filter(|s| s.phase != NetworkPhase::Request);
+    let ends: Vec<_> = ends.map(|s| (s.phase, &s.url[14..])).collect();
+    assert_eq!(
+        ends,
+        [
+            (NetworkPhase::Error, "/c"),
+            (NetworkPhase::Response, "/a"),
+            (NetworkPhase::Response, "/b")
+        ]
+    );
 }
