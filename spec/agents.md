@@ -67,9 +67,9 @@ this contract leave them out. Handles are the one way to page a cut
 reply: `timeline.query`'s `next_seq` still says where the next page of
 events starts, and its handle reads the same events; `timeline.diverge`
 still leaves large values as blob references, which are not handles, and
-cuts its chain of causes. A budget below the smallest reply a method can
-give fails with `invalid_params`, whose next call is the same call with
-room for it.
+cuts its chain of causes. A `timeline.diverge` budget below the smallest
+reply it can give fails with `invalid_params`, whose next call is the
+same call with room for it.
 
 Stored bytes are read by handle too: a divergence's frames
 (`FrameRef`) carry a `handle` whose `handle.read` gives the image in
