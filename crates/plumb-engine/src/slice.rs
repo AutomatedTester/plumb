@@ -1204,6 +1204,20 @@ impl Live {
         self.probe.clone()
     }
 
+    /// The tape entries that answered the services' calls so far, by tape
+    /// and index: `None` when the session records its tape.
+    pub(crate) fn tape_entries(&self) -> Option<Vec<(String, u64)>> {
+        if self.recording.is_some() {
+            return None;
+        }
+        let answers = self.scribe.answers.lock().expect("answers lock");
+        let entry = |by: &AnsweredBy| match by {
+            AnsweredBy::Tape { tape, entry } => Some((tape.clone(), *entry)),
+            _ => None,
+        };
+        Some(answers.iter().filter_map(entry).collect())
+    }
+
     pub(crate) fn passed_through(&self) -> bool {
         self.scribe.passed_through.load(Ordering::SeqCst)
     }
@@ -1546,6 +1560,14 @@ impl Slices {
     pub(crate) fn passed_through(&self, session: &Session) -> bool {
         let live = self.live_of(session);
         live.is_ok_and(|l| l.passed_through())
+    }
+
+    /// [`Live::tape_entries`]; empty for a session with no slice of its own.
+    pub(crate) fn tape_entries(&self, session: &Session) -> Option<Vec<(String, u64)>> {
+        match self.live_of(session) {
+            Ok(live) => live.tape_entries(),
+            Err(_) => Some(Vec::new()),
+        }
     }
 
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {

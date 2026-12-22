@@ -713,9 +713,13 @@ impl Engine for Wired {
         target: &PromoteTarget,
         code: &str,
     ) -> EngineResult<Written> {
-        // The entries the session's requests were answered from, which
-        // the promoted test replays under its own name.
-        let Some(used) = self.browsers.tape_entries(session) else {
+        // The entries the session's requests and its services' calls were
+        // answered from, which the promoted test replays under its own name.
+        let used = match session.client {
+            SessionClient::None => self.slices.tape_entries(session),
+            SessionClient::Browser => self.browsers.tape_entries(session),
+        };
+        let Some(used) = used else {
             return Err(Error::new(
                 ErrorKind::InvalidParams,
                 format!(
