@@ -6,7 +6,7 @@
   "same_inputs": false,
   "first": {
     "kind": "changed",
-    "line": "event 12 (network): POST /api/pay answered 502; the baseline checkout-pass answered 200 at event 12",
+    "line": "event 12 (network): POST /api/pay: status is 502; the baseline checkout-pass had 200 at event 12",
     "event": {
       "seq": 12,
       "t": 875000000,
@@ -60,5 +60,5 @@
       }
     }
   },
-  "bytes": 1649
+  "bytes": 1159
 }

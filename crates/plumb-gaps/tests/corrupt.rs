@@ -1,0 +1,271 @@
+//! Corrupted functions, run by the languages' own interpreters.
+
+use std::process::Command;
+
+use plumb_gaps::corrupt::{functions, Function, Language};
+
+/// Every function a change to all of `source` corrupts.
+fn all(language: Language, source: &str) -> Vec<Function> {
+    functions(language, source, &[(1, usize::MAX)])
+        .expect("it parses")
+        .functions
+}
+
+fn names(language: Language, source: &str, lines: &[(usize, usize)]) -> Vec<String> {
+    functions(language, source, lines)
+        .expect("it parses")
+        .functions
+        .into_iter()
+        .map(|f| f.name)
+        .collect()
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    let out = Command::new(program).args(args).output().expect(program);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// What `print` says once the first function in `source` is corrupted.
+fn python(source: &str, print: &str) -> String {
+    let f = &all(Language::Python, source)[0];
+    let code = format!("{}\nprint({print})\n", f.corrupted);
+    output("python3", &["-c", &code])
+}
+
+fn node(source: &str, print: &str) -> String {
+    let f = &all(Language::JavaScript, source)[0];
+    let code = format!("{}\nconsole.log(JSON.stringify({print}));\n", f.corrupted);
+    output("node", &["--input-type=module", "-e", &code])
+}
+
+#[test]
+fn what_a_python_function_returns_is_wrong_but_of_the_same_shape() {
+    let id = "def f(v):\n    return v\n";
+    for (value, wrong) in [
+        ("1", "2"),
+        ("True", "False"),
+        ("'a'", "a~"),
+        ("1e300", "0"),
+        ("float('nan')", "0"),
+        ("None", "~"),
+        ("[1, 'a']", "[2, 'a~']"),
+        ("(1, 2)", "(2, 3)"),
+        ("{'a': {'b': 1}}", "{'a': {'b': 2}}"),
+        ("[]", "['~']"),
+        ("object()", "None"),
+    ] {
+        assert_eq!(python(id, &format!("f({value})")), wrong, "{value}");
+    }
+}
+
+#[test]
+fn every_return_of_a_python_function_is_wrong_and_those_inside_it_are_not() {
+    let source = "\
+def f(n):
+    def inner():
+        return 1
+    if n > 1:
+        return inner(), n
+    return n + inner()
+";
+    assert_eq!(python(source, "f(5), f(0), sep=' '"), "(2, 6) 2");
+    let late = "import asyncio\nasync def f():\n    return await asyncio.sleep(0, 7)\n";
+    assert_eq!(python(late, "asyncio.run(f())"), "8");
+}
+
+#[test]
+fn a_python_function_that_returns_nothing_does_nothing() {
+    let source = "said = []\ndef f():\n    \"\"\"Says it.\"\"\"\n    said.append(1)\n";
+    assert_eq!(python(source, "(f(), said)"), "(None, [])");
+    let one_line = "said = []\ndef f(): said.append(1)\n";
+    assert_eq!(python(one_line, "(f(), said)"), "(None, [])");
+    let yields = "def f():\n    yield 1\n    return 3\n";
+    assert_eq!(python(yields, "list(f())"), "[]");
+}
+
+#[test]
+fn what_a_javascript_function_returns_is_wrong_but_of_the_same_shape() {
+    let id = "function f(v) { return v; }";
+    for (value, wrong) in [
+        ("1", "2"),
+        ("true", "false"),
+        ("'a'", "\"a~\""),
+        ("null", "\"~\""),
+        ("[1, 'a']", "[2,\"a~\"]"),
+        ("{ a: { b: 1 } }", "{\"a\":{\"b\":2}}"),
+        ("[]", "[\"~\"]"),
+        ("1e300", "0"),
+        ("NaN", "0"),
+        ("new Map()", "null"),
+    ] {
+        assert_eq!(node(id, &format!("f({value})")), wrong, "{value}");
+    }
+    assert_eq!(node("const f = (v) => ({ v });", "f(1)"), "{\"v\":2}");
+    assert_eq!(node("async function f() { return 1; }", "await f()"), "2");
+    let later = "function f() { return Promise.resolve(1); }";
+    assert_eq!(node(later, "await f()"), "2");
+    let nothing = "const said = []; const f = () => { said.push(1); };";
+    assert_eq!(node(nothing, "[f(), said]"), "[null,[]]");
+}
+
+#[test]
+fn a_corrupted_typescript_function_still_has_its_types() {
+    // Node strips types without checking them; `as any` is what lets a
+    // checker accept any return type.
+    let source = "export function f(a: number): { a: number } { return { a }; }";
+    let [f] = &all(Language::TypeScript, source)[..] else {
+        panic!()
+    };
+    assert!(
+        f.corrupted.contains(")(({ a })) as any)"),
+        "{}",
+        f.corrupted
+    );
+    assert!(all(Language::TypeScript, &f.corrupted)[0].returns);
+    assert!(f.returns);
+}
+
+#[test]
+fn only_functions_a_changed_line_is_in_are_found() {
+    let source = "\
+import x
+class Cart:
+    # What it costs.
+    def total(self):
+        \"\"\"The sum.\"\"\"
+        return sum(map(lambda l:
+            l.cost, self.lines))
+
+    def empty(self):
+        self.lines = []
+
+LIMIT = 5
+";
+    let at = |line| names(Language::Python, source, &[(line, line)]);
+    assert_eq!(at(7), ["Cart.total"], "a callback is its function's");
+    assert_eq!(at(10), ["Cart.empty"]);
+    for (line, what) in [
+        (3, "a comment"),
+        (5, "a docstring"),
+        (8, "blank"),
+        (12, "outside"),
+    ] {
+        assert_eq!(at(line), [""; 0], "{what}");
+    }
+    let script = "class Cart {\n  constructor() {\n    this.n = 0;\n  }\n  add = () => {\n    this.n++;\n  };\n}\n";
+    assert_eq!(
+        names(Language::TypeScript, script, &[(1, 9)]),
+        ["Cart.add"],
+        "a class needs its constructor"
+    );
+}
+
+#[test]
+fn a_function_is_found_by_the_line_it_starts_on() {
+    let source = "export const a = () => {\n  one();\n};\nconst b = () => 1, c = () => 2;\n";
+    let at = |line| names(Language::TypeScript, source, &[(line, line)]);
+    assert_eq!((at(1), at(2)), (vec!["a".into()], vec!["a".into()]));
+    assert_eq!(at(4), ["b", "c"]);
+}
+
+#[test]
+fn a_file_that_does_not_parse_has_no_functions_to_corrupt() {
+    assert_eq!(functions(Language::Python, "def f(:\n", &[(1, 1)]), None);
+}
+
+#[test]
+fn a_function_that_does_nothing_already_is_left_alone() {
+    let python = "def a():\n    pass\ndef b(): ...\ndef c():\n    \"\"\"Later.\"\"\"\n    return\n";
+    assert_eq!(all(Language::Python, python), []);
+    let script = "const a = () => {};\nfunction b() { /* later */ }\nfunction c() { return; }\n";
+    assert_eq!(all(Language::JavaScript, script), []);
+}
+
+#[test]
+fn a_function_is_named_by_what_it_is_given_to() {
+    let source = "\
+exports.a = function () { return 1; };
+const B = memo(() => { return 1; });
+export default () => 1;
+";
+    let found = names(Language::JavaScript, source, &[(1, 3)]);
+    assert_eq!(found, ["exports.a", "B", "default"]);
+}
+
+#[test]
+fn code_that_runs_outside_functions_is_told_from_what_only_declares() {
+    let outside = |language, source: &str| {
+        let found = functions(language, source, &[(1, usize::MAX)]).unwrap();
+        found.outside
+    };
+    let declares = "import { a } from \"./a\";\ninterface B {\n  c: number;\n}\ntype D = string;\nexport function f() {\n  a();\n}\n";
+    assert_eq!(outside(Language::TypeScript, declares), None);
+    assert_eq!(
+        outside(Language::TypeScript, "import \"a\";\nconst LIMIT = 5;\n"),
+        Some(2)
+    );
+    let class = "class A {\n  constructor() {\n    this.n = 0;\n  }\n}\n";
+    assert_eq!(outside(Language::JavaScript, class), Some(2));
+    assert_eq!(outside(Language::Python, "import a\nLIMIT = 5\n"), Some(2));
+    let python = "from a import b\ndef f():\n    b()\n";
+    assert_eq!(outside(Language::Python, python), None);
+}
+
+#[test]
+fn lines_that_went_belong_to_the_function_around_them() {
+    let python = "\
+def f(x):
+    # must be positive
+
+    return x
+
+
+def g(x):
+    log(x)
+    # last
+
+
+def h(x):
+    return x
+";
+    // The line after what went, then the one before.
+    let gone = |before: usize| names(Language::Python, python, &[(before + 1, before)]);
+    assert_eq!(gone(2), ["f"]);
+    assert_eq!(gone(3), ["f"]);
+    assert_eq!(gone(9), ["g"], "its last statement went");
+    assert_eq!(gone(10), [""; 0], "between two functions");
+    let js = "class A {\n  constructor() {\n    // set\n  }\n  f() {\n    // check\n    return 1;\n  }\n}\n";
+    let found = |before: usize| {
+        let found = functions(Language::JavaScript, js, &[(before + 1, before)]).unwrap();
+        let names: Vec<String> = found.functions.into_iter().map(|f| f.name).collect();
+        (names, found.outside)
+    };
+    assert_eq!(found(6), (vec!["A.f".to_owned()], None));
+    assert_eq!(found(3), (vec![], Some(3)), "a constructor");
+}
+
+#[test]
+fn a_changed_decorator_is_a_change_to_what_it_decorates() {
+    let python = "\
+@cache(
+    5
+)
+def f():
+    return 1
+
+@frozen
+class A:
+    pass
+";
+    let found = |lines| {
+        let found = functions(Language::Python, python, &[lines]).unwrap();
+        let names: Vec<String> = found.functions.into_iter().map(|f| f.name).collect();
+        (names, found.outside)
+    };
+    assert_eq!(found((1, 1)), (vec!["f".to_owned()], None));
+    assert_eq!(found((2, 2)), (vec!["f".to_owned()], None));
+    assert_eq!(found((7, 7)), (vec![], Some(7)));
+    let ts = "class A {\n  @logged(1)\n  f() {\n    return 1;\n  }\n}\n";
+    assert_eq!(names(Language::TypeScript, ts, &[(2, 2)]), ["A.f"]);
+}
