@@ -91,8 +91,8 @@ pub struct Wired {
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
-    /// `plumb.toml`'s `[world]` table, read once at startup.
-    world: Option<World>,
+    /// `plumb.toml`'s `[world]` table.
+    world: world::Table,
     /// The inputs the tests that open sessions run on, when the build
     /// driver said (see [`Wired::with_dep_hash`]).
     dep_hash: Option<Hash>,
@@ -177,21 +177,20 @@ impl Wired {
         Ok((removed, gc))
     }
 
-    /// An engine over `driver`'s repository. Its `plumb.toml` is read
-    /// now: a `[world]` table that does not parse, or a clock start that is
+    /// An engine over `driver`'s repository. Its `plumb.toml` is read for
+    /// each session, and once now: a `[world]` table that does not parse, or a clock start that is
     /// not a time, stops the engine here rather than failing every session.
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = driver.root().to_path_buf();
-        let world = world::load(&root)?;
-        world::check(world.as_ref())?;
+        let world = world::Table::new(&root)?;
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             asking: Arc::default(),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, world.clone(), root.clone()),
-            slices: Arc::new(slice::Slices::new(world.clone(), root.clone())),
+            browsers: browser::Browsers::new(None, root.clone()),
+            slices: Arc::new(slice::Slices::new(root.clone())),
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
@@ -245,7 +244,7 @@ impl Wired {
     /// may be served at another origin each time.
     pub fn recording_tapes(self) -> Wired {
         snapshots::forget_recordings(&self.store);
-        let slices = slice::Slices::new(self.world.clone(), self.root.clone());
+        let slices = slice::Slices::new(self.root.clone());
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),
@@ -269,11 +268,6 @@ impl Wired {
         Ok(Wired { dep_hash, ..self })
     }
 
-    /// `plumb.toml`'s `[world]` table, if it has one.
-    pub fn world(&self) -> Option<&World> {
-        self.world.as_ref()
-    }
-
     /// Where timelines are kept.
     pub fn timelines(&self) -> &Path {
         self.store.root()
@@ -284,10 +278,14 @@ impl Wired {
         self.store.run_info(run)
     }
 
-    /// The key of the snapshot `session`'s test starts from, if its world
-    /// names one: the build graph gives the setup function's hash.
-    async fn snapshot_key(&self, session: &Session) -> EngineResult<Option<SnapshotKey>> {
-        let Some(world) = world::for_session(self.world.as_ref(), session.test.as_deref()) else {
+    /// The key of the snapshot `session`'s test starts from, if `world`
+    /// names one for it: the build graph gives the setup function's hash.
+    async fn snapshot_key(
+        &self,
+        session: &Session,
+        world: Option<&World>,
+    ) -> EngineResult<Option<SnapshotKey>> {
+        let Some(world) = world::for_session(world, session.test.as_deref()) else {
             return Ok(None);
         };
         let Some(name) = world.snapshot.clone() else {
@@ -314,7 +312,8 @@ impl Wired {
             dep_hash: self.dep_hash.clone(),
             ..self.run_options().await
         };
-        self.slices.start(&self.store, session, run).await
+        let world = self.world.now()?;
+        self.slices.start(&self.store, session, run, world).await
     }
 
     /// How every run starts: now, at the commit checked out when no tracked
@@ -478,11 +477,12 @@ impl Engine for Wired {
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
+        let world = self.world.now()?;
         let forked = session.fork.is_some();
         let key = if forked {
             None
         } else {
-            self.snapshot_key(session).await?
+            self.snapshot_key(session, world.as_ref()).await?
         };
         let saved = match &key {
             None => false,
@@ -519,7 +519,7 @@ impl Engine for Wired {
             _ => session.test.clone(),
         };
         self.browsers
-            .start(&self.store, session, run, tape.as_deref())
+            .start(&self.store, session, run, world, tape.as_deref())
             .await?;
         let Some(key) = key else { return Ok(None) };
         if saved {
@@ -762,6 +762,11 @@ impl Engine for Wired {
 
     /// A session whose app reached a pass-through host cannot be promoted:
     /// its test would need the real network, which no tape replays.
+    fn starts_empty(&self, test: Option<&str>) -> EngineResult<bool> {
+        let world = world::for_session(self.world.now()?.as_ref(), test);
+        Ok(world.map_or(true, |w| w.snapshot.is_none()))
+    }
+
     async fn promote_to(
         &self,
         session: &Session,
@@ -797,14 +802,11 @@ impl Engine for Wired {
 
     async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        let (world, tapes) = (self.world.clone(), self.browsers.tapes());
+        let world = self.world.now()?;
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
             let _asking = asking.read();
-            let recorded = gaps::Recorded {
-                store: &store,
-                tapes,
-            };
+            let recorded = gaps::Recorded { store: &store };
             gaps::gaps(&driver, recorded, &root, world.as_ref(), &params)
         })
         .await
@@ -836,7 +838,7 @@ impl Engine for Wired {
         };
         let (root, world, target, code) = (
             self.root.clone(),
-            self.world.clone(),
+            self.world.now()?,
             target.clone(),
             code.to_owned(),
         );

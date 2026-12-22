@@ -4,8 +4,9 @@
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
-// Its openSeeded starts a second daemon, on a copy of the repository made
-// of links, for a database with a bug in it.
+// Its openSeeded, startUnprobed and startTraced start another daemon, on a
+// copy of the repository made of links: with a bug in a database, without
+// pricing's probe, or with OpenTelemetry in its place.
 //
 // PLUMB_CHECKOUT_RECORD=1 (npm run record) records the tapes instead: the
 // daemon runs with --record-tapes, starts the services of the slice each
@@ -17,14 +18,14 @@
 // TODO naming it, never as a pass or a fail of the checkout.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
-import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
+import type { ChildProcess } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
+import { startDaemon } from "./daemon.ts";
 import { startApp, type App } from "./app.ts";
 
 const bin = process.env["PLUMB_BIN"];
@@ -47,7 +48,8 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
 }
 
 /** The same, of what needs no tape, so that none is recorded: a browser in
- * front of all the services, and a service's contracts. */
+ * front of all the services, a service's contracts, and an agent following a
+ * skill in a project of its own. */
 export function tapelessTest(name: string, fn: (t: TestContext) => Promise<void>): void {
   suiteTest(skipTapeless, name, fn);
 }
@@ -70,53 +72,47 @@ function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => P
   });
 }
 
+/** What a finished run says of itself. */
+export interface RunInfo {
+  outcome: string;
+  nondeterminism?: string[];
+}
+
+function runInfo(run: string): RunInfo {
+  return JSON.parse(readFileSync(resolve(repo, "target/plumb/timelines/runs", run, "run.json"), "utf8")) as RunInfo;
+}
+
 /** Ends a session that records, and fails its test if its tape could not be
  * written: only the session's run says so. */
 async function recorded(session: Session): Promise<void> {
   await session.end();
-  const run = JSON.parse(readFileSync(resolve(repo, "target/plumb/timelines/runs", session.run!, "run.json"), "utf8")) as { outcome: string };
-  if (run.outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
+  if (runInfo(session.run!).outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
 }
 
-async function startDaemon(path: string, children: ChildProcess[], cwd = repo): Promise<string> {
-  const args = ["up", "--listen", "127.0.0.1:0", ...(recording ? ["--record-tapes"] : [])];
-  const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
-  children.push(child);
-  const exited = new Promise<never>((_, reject) => {
-    child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
-    child.once("exit", (code) => reject(new Error(`plumb up exited with ${code} before listening`)));
-  });
-  const listening = (async () => {
-    const lines = createInterface({ input: child.stdout! });
-    for await (const line of lines) {
-      const match = /listening on (ws:\/\/\S+)/.exec(line);
-      if (match) {
-        lines.close();
-        child.stdout!.resume();
-        return match[1]!;
-      }
-    }
-    throw new Error("plumb up closed its output before listening");
-  })();
-  return Promise.race([listening, exited]);
-}
+const daemonAt = (cwd: string, children: ChildProcess[]): Promise<string> =>
+  startDaemon(bin!, children, { cwd, args: recording ? ["--record-tapes"] : [] });
 
 /** The migration `openSeeded` adds: last, as they apply in name order. */
 const SEEDED = "999_seeded.sql";
 
 /** Makes the empty directory `dir` a repository like this one, but for
- * `sql` as pricing's last migration: everything else is a link to the real
- * thing, its recorded runs included. */
-function seedRepo(dir: string, sql: string): void {
+ * `now` in place of `was` in its plumb.toml: everything else is a link to
+ * the real thing, its recorded runs included. */
+function linkRepo(dir: string, was: string, now: string): void {
   for (const entry of readdirSync(repo)) {
     if (entry !== "plumb.toml") symlinkSync(join(repo, entry), join(dir, entry));
   }
+  const config = readFileSync(join(repo, "plumb.toml"), "utf8");
+  if (!config.includes(was)) throw new Error(`plumb.toml does not say ${was}`);
+  writeFileSync(join(dir, "plumb.toml"), config.replace(was, () => now));
+}
+
+/** The same with `sql` as pricing's last migration. */
+function seedRepo(dir: string, sql: string): void {
   const migrations = "examples/checkout/db/pricing/migrations";
   cpSync(join(repo, migrations), join(dir, "seeded-migrations"), { recursive: true });
   writeFileSync(join(dir, "seeded-migrations", SEEDED), sql);
-  const config = readFileSync(join(repo, "plumb.toml"), "utf8");
-  if (!config.includes(`"${migrations}"`)) throw new Error(`plumb.toml does not name ${migrations}`);
-  writeFileSync(join(dir, "plumb.toml"), config.replace(`"${migrations}"`, '"seeded-migrations"'));
+  linkRepo(dir, `"${migrations}"`, '"seeded-migrations"');
 }
 
 /** A caller that remembers the snapshot each new session reports. */
@@ -154,7 +150,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
 
   before(async () => {
     if (skip) return;
-    client = await PlumbClient.connect(await startDaemon(bin!, children));
+    client = await PlumbClient.connect(await daemonAt(repo, children));
     caller = new Watching(client);
   });
 
@@ -220,10 +216,18 @@ export interface ApiSuite {
   /** The same, with `sql` applied to pricing's database after its
    * migrations: a bug the test puts there on purpose. */
   openSeeded(sql: string): Promise<Checkout>;
-  /** Whether `service` still answers what the tapes say it answered. */
-  contract(service: string): Promise<Methods["contract.check"]["result"]>;
+  /** `start`, with pricing run without its probe (`probe = false`). */
+  startUnprobed(): Promise<Session>;
+  /** The same, with pricing run under OpenTelemetry's own launcher, as a
+   * service that uses it already would be. */
+  startTraced(): Promise<Session>;
+  /** Whether what `service` answers (receiver), or asks other services
+   * (sender), still has the shape the tapes hold. */
+  contract(service: string, direction: Methods["contract.check"]["params"]["direction"]): Promise<Methods["contract.check"]["result"]>;
   /** Ends the running session, before the test does. */
   finish(): Promise<void>;
+  /** The same, and gives what its run says. */
+  finished(): Promise<RunInfo>;
   /** Where two finished runs first differ, if they do. */
   compare(run: string, baseline: string): Promise<Methods["timeline.diverge"]["result"]>;
 }
@@ -231,14 +235,14 @@ export interface ApiSuite {
 /** Registers setup and teardown for tests of the services' API. */
 export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
-  /** What `openSeeded` made: its repositories, and clients of their daemons. */
+  /** The repositories made of links, and clients of their daemons. */
   const dirs: string[] = [];
   const clients: PlumbClient[] = [];
   let client: PlumbClient | undefined;
   let session: Session | undefined;
 
   before(async () => {
-    if (!skip) client = await PlumbClient.connect(await startDaemon(bin!, children));
+    if (!skip) client = await PlumbClient.connect(await daemonAt(repo, children));
   });
   const finish = async () => {
     const ending = session;
@@ -266,16 +270,39 @@ export function apiSuite(): ApiSuite {
     await session.open(SERVED);
     return new Checkout(session);
   };
+  /** A client of a new daemon, on a repository that `make` fills. */
+  const elsewhere = async (make: (dir: string) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), "checkout-linked-"));
+    dirs.push(dir);
+    make(dir);
+    const client = await PlumbClient.connect(await daemonAt(dir, children));
+    clients.push(client);
+    return client;
+  };
+  const pricing = "[services.pricing]\nstart = [";
+  const launcher = '".venv/bin/opentelemetry-instrument", ';
+  let unprobed: Promise<PlumbClient> | undefined;
+  let traced: Promise<PlumbClient> | undefined;
   return {
     start: () => begin(true),
+    async startUnprobed() {
+      unprobed ??= elsewhere((dir) => linkRepo(dir, "[services.pricing]\n", "[services.pricing]\nprobe = false\n"));
+      return begin(true, await unprobed);
+    },
+    async startTraced() {
+      traced ??= elsewhere((dir) => linkRepo(dir, pricing, pricing.replace("\n", "\nprobe = false\n") + launcher));
+      return begin(true, await traced).catch((error: unknown) => {
+        // OpenTelemetry comes with pricing's test extra. Without it pricing
+        // does not start: as a tool error that would only be a TODO, and
+        // nobody would notice that no span is checked any more.
+        const detail = toolErrorOf(error);
+        if (detail && /cannot start service pricing|service pricing exited/.test(detail)) throw new Error(`pricing did not start under OpenTelemetry (plumb build py:checkout-pricing installs it): ${detail}`);
+        throw error;
+      });
+    },
     open: () => inBrowser(),
     async openSeeded(sql) {
-      const dir = mkdtempSync(join(tmpdir(), "checkout-seeded-"));
-      dirs.push(dir);
-      seedRepo(dir, sql);
-      const client = await PlumbClient.connect(await startDaemon(bin!, children, dir));
-      clients.push(client);
-      return inBrowser(client).catch((error: unknown) => {
+      return inBrowser(await elsewhere((dir) => seedRepo(dir, sql))).catch((error: unknown) => {
         // The test's own SQL is wrong, so the test fails: as a tool error it
         // would only be a TODO, and stop checking anything unnoticed.
         const detail = toolErrorOf(error);
@@ -283,8 +310,13 @@ export function apiSuite(): ApiSuite {
         throw error;
       });
     },
-    contract: (service) => client!.call("contract.check", { service, direction: "receiver" }),
+    contract: (service, direction) => client!.call("contract.check", { service, direction }),
     finish,
+    async finished() {
+      const { run } = session!;
+      await finish();
+      return runInfo(run!);
+    },
     compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
   };
 }

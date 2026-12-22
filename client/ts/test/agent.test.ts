@@ -18,7 +18,7 @@ const payByCard: GapFinding = {
   id: "g:2",
   target: "@x/app",
   line: "the new Pay by card button on /checkout is never pressed",
-  next: [{ method: "session.fork", params: { run: "r0", seq: 9 }, why: "from the nearest snapshot" }],
+  next: [{ method: "session.fork", params: { run: "r0", seq: 9 }, why: "start where a test has it on screen" }],
 };
 const BASE = "0123456789abcdef0123456789abcdef01234567";
 const actPass = { outcome: "pass", received_by: "n2", diff: { from_version: 1, to_version: 2, ops: [] } };
@@ -200,6 +200,34 @@ test("a session that cannot promote is ended before the script drives it", async
     daemon.calls.map((c) => c.method),
     ["graph.gaps", "session.fork", "session.end"],
   );
+});
+
+test("a session restored from a snapshot is ended before the script drives it", async () => {
+  // Its test would run on this machine only, so session.promote refuses it.
+  const snapshot = { name: "cart", setup: "carts.ts", inputs: `sha256:${"c".repeat(64)}`, id: `sha256:${"a".repeat(64)}` };
+  const finding: GapFinding = { ...payByCard, next: [{ method: "session.new", params: { test: "@x/app::checkout" } }] };
+  for (const restored of [true, false]) {
+    const daemon = new FakeDaemon();
+    daemon.answers.push(
+      { base: BASE, unexercised: [finding], bytes: 200, handles: [] },
+      { session: "s1", run: "r1", capabilities: ["promote"], snapshot: { ...snapshot, restored } },
+      {},
+    );
+    let drove = false;
+    const exercise = async () => {
+      drove = true;
+      throw new PlumbFailure("far enough");
+    };
+    await assert.rejects(
+      closeFinding(daemon, { ...script, exercise }),
+      (e: unknown) => (restored ? e instanceof PlumbToolError && /snapshot cart/.test(e.message) : e instanceof PlumbFailure),
+    );
+    assert.equal(drove, !restored);
+    assert.deepEqual(
+      daemon.calls.map((c) => c.method),
+      ["graph.gaps", "session.new", "session.end"],
+    );
+  }
 });
 
 test("a finding whose fork call lacks its run or event is Plumb's failure, with no session started", async () => {
