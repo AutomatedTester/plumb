@@ -67,7 +67,12 @@ impl Engine for App {
         Ok(HttpSendResult {
             outcome: HttpOutcome::Answered,
             status: Some(201),
-            headers: None,
+            // Headers no small budget holds, so the answer cannot fit.
+            headers: (p.path == "/big").then(|| {
+                [("x-pad".to_string(), "x".repeat(500))]
+                    .into_iter()
+                    .collect()
+            }),
             body: None,
             text: None,
             failure: None,
@@ -646,4 +651,34 @@ async fn a_fork_replays_requests_sent_and_components_mounted() {
     assert_eq!(f["replayed"], 2, "{f}");
     let log = engine.events.lock().unwrap()[f["run"].as_str().unwrap()].clone();
     assert_eq!(log, ["send cart POST /items", "mount Basket"]);
+}
+
+#[tokio::test]
+async fn a_request_whose_answer_did_not_fit_was_still_sent_so_a_fork_sends_it() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    let e = call(
+        &daemon,
+        Method::HttpSend,
+        json!({"session": s, "service": "cart", "method": "POST", "path": "/big", "max_bytes": 100}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    // Replayed without the run's max_bytes, the answer fits.
+    let f = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f["replayed"], 1, "{f}");
+    let log = engine.events.lock().unwrap()[f["run"].as_str().unwrap()].clone();
+    assert_eq!(log, ["send cart POST /big"]);
 }
