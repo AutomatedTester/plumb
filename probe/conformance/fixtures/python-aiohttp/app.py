@@ -2,11 +2,12 @@
 every fixture (see fixtures/README.md), served by ``aiohttp.web``, with
 calls made by ``aiohttp.ClientSession`` and, for ``via=http``, by
 ``http.client`` on a worker thread (``asyncio.to_thread``, which keeps the
-request's context). It knows nothing of Plumb beyond the optional
-``plumb_probe`` module.
+request's context), and queries made by ``asyncpg``. It knows nothing of
+Plumb beyond the optional ``plumb_probe`` module.
 """
 
 import asyncio
+import contextlib
 import http.client
 import json
 import os
@@ -14,17 +15,29 @@ import random
 import time
 from urllib.parse import urlsplit
 
+import asyncpg
 from aiohttp import ClientSession, web
 
 try:
-    from plumb_probe import declare
+    from plumb_probe import declare, job
 except ImportError:
 
     def declare(id, detail=None):
         return lambda: None
 
+    class job:
+        def __init__(self, queue, job, id):
+            pass
+
+        def queued(self):
+            pass
+
+        def run(self):
+            return contextlib.nullcontext()
+
 
 declared = {}
+pool = None
 
 
 def low_level_get(target):
@@ -76,6 +89,28 @@ async def post_call(request):
     return web.Response(body=await call(target, request.query.get("via")))
 
 
+async def run_job(j, ms, fail):
+    await asyncio.sleep(ms / 1000)
+    try:
+        async with j.run():
+            if fail:
+                raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+
+
+jobs = set()
+
+
+async def queue_job(request):
+    j = job("jobs", "send-receipt", request.query["id"])
+    j.queued()
+    task = asyncio.create_task(run_job(j, int(request.query.get("ms", "0")), request.query.get("fail")))
+    jobs.add(task)
+    task.add_done_callback(jobs.discard)
+    return web.Response(status=202, text="queued")
+
+
 async def declare_work(request):
     id = request.query["id"]
     declared[id] = declare(id)
@@ -85,6 +120,35 @@ async def declare_work(request):
 async def end_work(request):
     declared.pop(request.query["id"], lambda: None)()
     return web.Response(text="ended")
+
+
+async def database():
+    global pool
+    if pool is None:
+        pool = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+    return pool
+
+
+async def query(request):
+    pool = await database()
+    selected = await pool.fetch(
+        """SELECT id, name
+             FROM items
+            WHERE id > $1""",
+        1,
+    )
+    status = await pool.execute(
+        """UPDATE items
+              SET name = name
+            WHERE id <= $1""",
+        2,
+    )
+    return web.json_response({"selected": len(selected), "updated": int(status.split()[-1])})
+
+
+async def sleep(request):
+    await (await database()).fetchval("SELECT pg_sleep($1)", float(request.query["s"]))
+    return web.Response(text="slept")
 
 
 async def main():
@@ -98,6 +162,9 @@ async def main():
     app.router.add_post("/call", post_call)
     app.router.add_get("/declare", declare_work)
     app.router.add_get("/end", end_work)
+    app.router.add_get("/job", queue_job)
+    app.router.add_get("/query", query)
+    app.router.add_get("/sleep", sleep)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", int(os.environ.get("PORT", "0")))

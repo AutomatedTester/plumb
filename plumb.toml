@@ -32,15 +32,21 @@ env = [
 # The checkout reference app's suite drives its web client through the
 # plumb binary's daemon, in the world below, with the services answered
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
-# own server (PLUMB_POSTGRES_BIN, or one found on the machine).
+# own server (PLUMB_POSTGRES_BIN, or one found on the machine) and run the
+# pricing service from the environment py:checkout-pricing builds.
 [build.targets."npm:@plumb/checkout"]
-deps = ["cargo:plumb"]
+deps = ["cargo:plumb", "py:checkout-pricing"]
 world = true
 env = [
-  "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES", "PLUMB_PYTHON",
+  "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES",
   "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
   "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
 ]
+
+# The service probe conformance suite runs its aiohttp service in the
+# Python probe's environment (probe/python/.venv).
+[build.targets."npm:@plumb/probe-conformance"]
+deps = ["py:plumb-probe"]
 
 # The browser tests drive whichever browser PLUMB_BROWSER names, so a
 # result on one browser says nothing about the other, or about another
@@ -56,6 +62,10 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 
 [build.targets."cargo:plumb-world"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
+
+# Its Postgres tests start a server of their own.
+[build.targets."cargo:plumb-service"]
+env = ["PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES"]
 
 [build.targets."cargo:plumb-engine"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
