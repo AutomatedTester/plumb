@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use plumb_browser::BrowserSession;
 use plumb_protocol::{
     protocol::{Bounds, Candidate, HistoryPredicate, Locator, Node, ProbeMessage},
-    timeline::{Event, RunOutcome, Stream},
+    timeline::{Event, Origin, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use plumb_semantic::{Resolution, TreeSource};
@@ -474,7 +474,13 @@ impl TimelineWriter for FakeTimeline {
     fn run(&self) -> &str {
         "r1"
     }
-    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        origin: Option<&Origin>,
+        body: Value,
+    ) -> ToolResult<u64> {
         let mut events = self.events.lock().unwrap();
         let seq = events.len() as u64;
         events.push(Event {
@@ -483,7 +489,7 @@ impl TimelineWriter for FakeTimeline {
             stream,
             run: "r1".into(),
             cause: cause.map(str::to_owned),
-            origin: None,
+            origin: origin.cloned(),
             body,
         });
         Ok(seq)

@@ -2,7 +2,7 @@
 // Postgres with both databases, the pricing service and the cart service,
 // which also serves the built web client.
 import { findPostgres, startPostgres } from "../scripts/postgres.ts";
-import { ensureVenv } from "../scripts/python.ts";
+import { venvPython } from "../scripts/pricing.ts";
 import { startCart, startPricing } from "../scripts/services.ts";
 
 export interface App {
@@ -14,7 +14,7 @@ export interface App {
 export async function startApp(): Promise<App> {
   const found = findPostgres();
   if ("missing" in found) throw new Error(`recording needs Postgres: ${found.missing}`);
-  ensureVenv();
+  venvPython();
   const pg = await startPostgres(found.bin);
   try {
     pg.createDatabase("pricing");

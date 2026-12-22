@@ -40,8 +40,8 @@ use plumb_protocol::{
         AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
         ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
         DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
-        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        SessionClient, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -421,6 +421,9 @@ impl Engine for Wired {
     /// snapshot, restores it if it has been saved; if not, the session only
     /// builds it, so its run is not recorded as a run of the test.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        if session.client == SessionClient::None {
+            return Err(ToolError::NotImplemented("browserless sessions").into());
+        }
         let key = self.snapshot_key(session).await?;
         let saved = match &key {
             None => false,
