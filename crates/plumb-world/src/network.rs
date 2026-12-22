@@ -1479,6 +1479,29 @@ impl Task {
             state.started.remove(&(id.to_owned(), redirect_count));
             state.waiting.remove(&(id.to_owned(), redirect_count))
         };
+        // A response that is not its request's (Chrome, now and then,
+        // reports a redirect's final response on the first request, with
+        // neither the 3xx nor the next hop): the hop reached the network
+        // without the gate, and taping it as the first request's would
+        // write a wrong tape quietly.
+        if let Some((slot, request)) = &waiting {
+            let announced = self
+                .seen
+                .get(&(id.to_owned(), redirect_count))
+                .map(|(_, url)| url.as_str());
+            if announced.is_some_and(|url| answered_elsewhere(url, &params["response"])) {
+                let mut state = lock(&self.state);
+                state.slots[*slot] = None;
+                state.tool_errors.push(format!(
+                    "{} {} reached the network without passing the gate (a browser gap)",
+                    request.method,
+                    params["response"]["url"].as_str().unwrap_or_default(),
+                ));
+                drop(state);
+                self.done.insert((id.to_owned(), redirect_count));
+                return Ok(());
+            }
+        }
         let taped = waiting.or_else(|| self.unseen(params));
         self.done.insert((id.to_owned(), redirect_count));
         let Some((slot, request)) = taped else {
@@ -1727,6 +1750,24 @@ impl Task {
         state.started.remove(&(id.to_owned(), redirect_count));
         state.next_hops.retain(|(request, _), _| request != id);
     }
+}
+
+/// Whether `response` answers another URL than `announced`, the one its
+/// request was announced with. A redirect's response is its request's
+/// even when the browser names its target; fragments never reach the
+/// network; a response with no URL gives nothing to go by.
+fn answered_elsewhere(announced: &str, response: &Value) -> bool {
+    let Some(url) = response["url"].as_str().filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    if matches!(
+        response["status"].as_u64(),
+        Some(301 | 302 | 303 | 307 | 308)
+    ) {
+        return false;
+    }
+    let bare = |u: &str| u.split('#').next().unwrap_or(u).to_owned();
+    bare(url) != bare(announced)
 }
 
 #[cfg(test)]
