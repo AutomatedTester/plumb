@@ -12,7 +12,10 @@ use std::{
 };
 
 use plumb_browser::browser::Browser;
-use plumb_build::npm::Npm;
+use plumb_build::{
+    components::{self, Components},
+    npm::Npm,
+};
 use plumb_daemon::engine::EngineResult;
 use plumb_protocol::{
     timeline::{AnsweredBy, NetworkPhase},
@@ -420,24 +423,31 @@ pub(crate) fn replayed(
 }
 
 /// The tape of `test`, a `<package>::<title>` name; `None` when the name
-/// names no package. When replaying in a repository with no npm package
+/// names no package. A component's test, `component:<name>::<title>`, has
+/// its tape in the package of the component's module. When replaying in a repository with no npm package
 /// of that name, the test has no tape, so its requests go unanswered;
 /// when recording, the tape has nowhere to go, which is Plumb's failure.
 fn tape_file(root: &Path, world: &World, test: &str, mode: Mode) -> ToolResult<Option<TapeFile>> {
     let Some((package, _)) = test.split_once("::") else {
         return Ok(None);
     };
-    if mode == Mode::Replay && !root.join("package.json").exists() {
+    let component = package.strip_prefix(components::PREFIX);
+    let of_npm = component.is_none();
+    if of_npm && mode == Mode::Replay && !root.join("package.json").exists() {
         return Ok(None);
     }
-    let found = match Npm::new(root).package_dir(package)? {
+    let found = match component {
+        Some(name) => Components::new(root).package_dir(name)?,
+        None => Npm::new(root).package_dir(package)?,
+    };
+    let found = match found {
         None if mode == Mode::Replay => return Ok(None),
         found => found,
     };
     let Some(dir) = found else {
         return Err(ToolError::Internal(format!(
-            "the test {test:?} names the package {package:?}, which is not an npm workspace \
-             package here, so its tape cannot be found"
+            "the test {test:?} names {package:?}, which is no npm workspace package or \
+             component here, so its tape cannot be found"
         )));
     };
     let tapes_dir = world.tapes.as_ref().and_then(|t| t.dir.as_deref());
