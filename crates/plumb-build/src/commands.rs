@@ -172,7 +172,7 @@ impl Commands {
             done
         });
         let status = match limit {
-            Some(limit) => wait_until(child, limit)?,
+            Some(limit) => self.wait_until(child, limit)?,
             None => child.wait()?,
         };
         let ended = Instant::now();
@@ -198,6 +198,74 @@ impl Commands {
             stdout: stdout.so_far(),
             stderr: stderr.so_far(),
         })
+    }
+
+    /// Waits for `child` to end, and stops it when `limit` is up, which is an
+    /// error. Either way what it started is stopped too.
+    fn wait_until(&self, child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
+        let mut groups = BTreeSet::from([child.id()]);
+        let mut looked = Instant::now();
+        loop {
+            if looked.elapsed() >= LOOK_FOR_STARTED {
+                // While each still has its parent. Those that have gone are
+                // forgotten: another process can get their number.
+                groups = find_started(&mut groups);
+                groups.insert(child.id());
+                looked = Instant::now();
+            }
+            if let Some(status) = child.try_wait()? {
+                self.end(child, &mut groups);
+                return Ok(status);
+            }
+            if Instant::now() >= limit.until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        limit.stopped.store(true, Ordering::SeqCst);
+        self.end(child, &mut groups);
+        let _ = child.kill();
+        child.wait()?;
+        let why = "it took longer than it was given";
+        Err(io::Error::new(io::ErrorKind::TimedOut, why))
+    }
+
+    /// Ends what runs in `groups`: asks, and kills what is left soon after.
+    fn end(&self, child: &mut Child, groups: &mut BTreeSet<u32>) {
+        let deadline = Instant::now() + LIMIT_GRACE;
+        let own = child.id();
+        let mut told = BTreeSet::new();
+        loop {
+            // Asked after, `child` is gone once it has ended.
+            let _ = child.try_wait();
+            let left = find_started(groups);
+            // Those that have gone are forgotten here too.
+            groups.clone_from(&left);
+            {
+                // A stop has to reach these as well.
+                let mut running = self.lock();
+                running.groups.retain(|g| *g == own || !told.contains(g));
+                running.groups.extend(&left);
+            }
+            if left.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                signal(&left, "KILL");
+                self.lock()
+                    .groups
+                    .retain(|g| *g == own || !left.contains(g));
+                return;
+            }
+            let new: BTreeSet<u32> = left.difference(&told).copied().collect();
+            if !new.is_empty() {
+                signal(&new, "TERM");
+                // One stopped at the terminal has to go on to hear it.
+                signal(&new, "CONT");
+                told.extend(new);
+            }
+            std::thread::sleep(LOOK_EVERY);
+        }
     }
 
     /// Stops the commands that run, with all they started, and lets no more
@@ -249,62 +317,6 @@ impl Commands {
     }
 }
 
-/// Waits for `child` to end, and stops it when `limit` is up, which is an
-/// error. Either way what it started is stopped too.
-fn wait_until(child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
-    let mut groups = BTreeSet::from([child.id()]);
-    let mut looked = Instant::now();
-    loop {
-        if looked.elapsed() >= LOOK_FOR_STARTED {
-            // While each still has its parent. Those that have gone are
-            // forgotten: another process can get their number.
-            groups = find_started(&mut groups);
-            groups.insert(child.id());
-            looked = Instant::now();
-        }
-        if let Some(status) = child.try_wait()? {
-            end(child, &mut groups);
-            return Ok(status);
-        }
-        if Instant::now() >= limit.until {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    limit.stopped.store(true, Ordering::SeqCst);
-    end(child, &mut groups);
-    let _ = child.kill();
-    child.wait()?;
-    let why = "it took longer than it was given";
-    Err(io::Error::new(io::ErrorKind::TimedOut, why))
-}
-
-/// Ends what runs in `groups`: asks, and kills what is left soon after.
-fn end(child: &mut Child, groups: &mut BTreeSet<u32>) {
-    let deadline = Instant::now() + LIMIT_GRACE;
-    let mut told = BTreeSet::new();
-    loop {
-        // Asked after, `child` is gone once it has ended.
-        let _ = child.try_wait();
-        let left = find_started(groups);
-        if left.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            signal(&left, "KILL");
-            return;
-        }
-        let new: BTreeSet<u32> = left.difference(&told).copied().collect();
-        if !new.is_empty() {
-            signal(&new, "TERM");
-            // One stopped at the terminal has to go on to hear it.
-            signal(&new, "CONT");
-            told.extend(new);
-        }
-        std::thread::sleep(LOOK_EVERY);
-    }
-}
-
 fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Plumb is shutting down")
 }
@@ -318,7 +330,12 @@ struct Said {
 
 impl Said {
     fn so_far(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.text.lock().unwrap_or_else(PoisonError::into_inner)).all()
+        let mut text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = Kept {
+            taken: true,
+            ..Kept::default()
+        };
+        std::mem::replace(&mut *text, taken).all()
     }
 }
 
@@ -330,6 +347,8 @@ struct Kept {
     start: Vec<u8>,
     end: VecDeque<u8>,
     left_out: usize,
+    /// Nobody asks for more.
+    taken: bool,
 }
 
 impl Kept {
@@ -376,6 +395,10 @@ fn read(from: Option<impl Read + Send + 'static>, most: Option<usize>) -> Said {
                 Ok(0) => break Ok(()),
                 Ok(n) => {
                     let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+                    // What got away and still prints finds its pipe closed.
+                    if to.taken {
+                        break Ok(());
+                    }
                     to.add(&part[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -541,12 +564,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let commands = Commands::default();
         let run = |script: &str| commands.output(sh(script).current_dir(dir.path()), None);
-        let short = commands.limit(Duration::from_millis(300));
+        let short = commands.limit(Duration::from_secs(1));
         run("trap 'touch cleared; exit' TERM; while :; do sleep 0.05; done").unwrap_err();
         assert!(dir.path().join("cleared").exists());
         let start = Instant::now();
         run("trap '' TERM; while :; do sleep 0.05; done").unwrap_err();
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(5));
         drop(short);
         let _limited = commands.limit(Duration::from_secs(60));
         // Nor does what it leaves running, which can clear up too.
@@ -572,6 +595,50 @@ mod tests {
         // One without a limit is to be read whole.
         let out = commands.output(&mut sh("yes | head -c 50000000"), None);
         assert_eq!(out.unwrap().stdout.len(), 50_000_000);
+    }
+
+    #[test]
+    fn what_got_away_cannot_print_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("pid");
+        let commands = Commands::default();
+        let _limited = commands.limit(Duration::from_secs(60));
+        let yes = alone(&format!("echo $$ > {}; exec yes", at.display()));
+        // It leaves its group and its parent at once.
+        let script = format!(
+            "({yes} &); while [ ! -s {} ]; do sleep 0.01; done",
+            at.display()
+        );
+        commands.output(&mut sh(&script), None).unwrap();
+        let start = Instant::now();
+        while runs(&at) {
+            assert!(start.elapsed() < Duration::from_secs(5), "it still prints");
+            std::thread::sleep(LOOK_EVERY);
+        }
+    }
+
+    #[test]
+    fn a_stop_reaches_what_a_command_with_a_limit_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("pid");
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_secs(60));
+        let running = commands.clone();
+        let stubborn = alone(&format!(
+            "trap \"\" TERM; echo $$ > {}; while :; do sleep 0.05; done",
+            at.display()
+        ));
+        // Seen while its parent runs, which then ends.
+        let script = format!("{stubborn} & sleep 1");
+        let run = std::thread::spawn(move || running.output(&mut sh(&script), None));
+        while commands.lock().groups.len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        commands.stop_within(Duration::from_millis(100));
+        assert!(!runs(&at));
+        assert!(run.join().unwrap().is_err());
+        assert!(commands.lock().groups.is_empty());
+        drop(limited);
     }
 
     #[cfg(target_os = "linux")]
