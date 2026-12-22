@@ -1,0 +1,663 @@
+//! Browserless sessions (`spec/services.md`, "Browserless sessions and API
+//! tests"): the daemon's methods over a slice of real services, in the
+//! world, with the Python probe in those that carry one.
+
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU16, Ordering},
+    time::Duration,
+};
+
+use plumb_build::driver::Driver;
+use plumb_daemon::{Daemon, Dispatch};
+use plumb_engine::Wired;
+use plumb_protocol::{
+    protocol::{Error, ErrorKind, Method, SessionClient},
+    timeline::{trace_context, Event, Run, RunOutcome, Stream},
+    validate::{errors, Schema},
+};
+use plumb_timeline::{Query, Store, TimelineReader};
+use serde_json::{json, Value};
+
+/// A service of the standard library alone. The shop asks pricing for each
+/// quote; pricing's `/slow` answers a second later on its own clock.
+const APP: &str = r#"
+import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
+
+loop = asyncio.new_event_loop()
+threading.Thread(target=loop.run_forever, daemon=True).start()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def answer(self, status, body, kind="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def pricing(self, path, body=None):
+        url = os.environ["PLUMB_SERVICE_PRICING_URL"] + path
+        with urllib.request.urlopen(url, body) as answer:
+            return json.loads(answer.read())
+    worker = None
+    async def later(self):
+        await asyncio.sleep(1)
+        self.shop("/up")
+    def shop(self, path):
+        urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + path).close()
+    def do_GET(self):
+        if self.path == "/healthz":
+            if "NEEDS_SHOP" in os.environ:
+                self.shop("/up")
+            if "PEEKS" in os.environ:
+                try:
+                    self.shop("/up")
+                except Exception:
+                    pass
+            if "LAZY" in os.environ and not Handler.worker:
+                Handler.worker = asyncio.run_coroutine_threadsafe(self.later(), loop)
+            return self.answer(200, {})
+        if self.path == "/up":
+            return self.answer(200, {})
+        if self.path == "/slow":
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
+            return self.answer(200, {"now": time.time()})
+        if self.path == "/hangup":
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
+            return self.connection.shutdown(socket.SHUT_RDWR)
+        if self.path == "/binary":
+            return self.answer(200, b"\xff\x00\xfe", "application/octet-stream")
+        if self.path == "/crash":
+            os._exit(3)
+        if self.path == "/doom":
+            loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
+            return self.answer(200, {})
+        if self.path == "/fade":
+            # As a loaded machine does it: its connections first.
+            def fade():
+                os.closerange(3, 1000)
+                time.sleep(0.3)
+                os._exit(3)
+            loop.call_soon_threadsafe(loop.call_later, 1, fade)
+            return self.answer(200, {})
+        if self.path == "/remind":
+            loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
+            return self.answer(200, {})
+        if self.path == "/work":
+            os.system("sleep 0.6")
+            return self.answer(200, {"done": True})
+        if self.path == "/poll":
+            # Asked before this answers, so that it is under way by then.
+            url = urllib.parse.urlsplit(os.environ["PLUMB_SERVICE_PRICING_URL"])
+            asked = http.client.HTTPConnection(url.netloc)
+            asked.request("GET", "/slow")
+            threading.Thread(target=lambda: asked.getresponse().read(), daemon=True).start()
+            return self.answer(200, {})
+        if self.path == "/ask":
+            return self.answer(200, self.pricing("/healthz"))
+        self.answer(404, {})
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"]))
+        if self.path == "/orders":
+            try:
+                return self.answer(201, {"total": self.pricing("/quote", body)["total"]})
+            except Exception as e:
+                return self.answer(502, {"error": type(e).__name__})
+        self.answer(200, {"total": 40})
+
+def stopping(*args):
+    try:
+        urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + "/goodbye")
+    finally:
+        os._exit(0)
+
+if "SAYS_GOODBYE" in os.environ:
+    signal.signal(signal.SIGTERM, stopping)
+
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+"#;
+
+/// A port nothing listens on, from below the range the system hands out,
+/// so no other test's connection takes it before the service does.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = (std::process::id() % 1000) as u16 * 20;
+    loop {
+        let port = 10_000 + (base + NEXT.fetch_add(1, Ordering::Relaxed)) % 20_000;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// A repository with a shop and a pricing service, whose `[world]` table
+/// goes on with `world`. Pricing's table goes on with `pricing`.
+fn repo(world: &str, pricing: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.py"), APP).unwrap();
+    std::fs::write(
+        dir.path().join("plumb.toml"),
+        format!(
+            r#"
+[services.shop]
+start = ["python3", "app.py"]
+runtime = "python"
+port = {}
+ready = "/healthz"
+
+[services.pricing]
+start = ["python3", "app.py"]
+runtime = "python"
+port = {}
+ready = "/healthz"
+{pricing}
+
+[slices.both]
+services = ["shop", "pricing"]
+
+[slices.shop]
+services = ["shop"]
+
+[slices.pricing]
+services = ["pricing"]
+
+[world]
+{world}
+"#,
+            free_port(),
+            free_port()
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+const BOTH: &str = "slice = \"both\"";
+
+struct Api {
+    daemon: Daemon,
+    session: String,
+    run: String,
+    reply: Value,
+    store: Store,
+}
+
+fn daemon(dir: &Path) -> Daemon {
+    Daemon::new(Wired::new(Driver::new(dir), dir.join("timelines")).unwrap())
+}
+
+async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
+    tokio::time::timeout(Duration::from_secs(60), daemon.call(method, params))
+        .await
+        .expect("timed out")
+}
+
+async fn start(dir: &Path) -> Result<Api, Error> {
+    let daemon = daemon(dir);
+    let params = json!({"client": "none", "test": "@acme/shop::orders"});
+    let reply = call(&daemon, Method::SessionNew, params).await?;
+    Ok(Api {
+        daemon,
+        session: reply["session"].as_str().unwrap().into(),
+        run: reply["run"].as_str().unwrap().into(),
+        reply,
+        store: Store::open(dir.join("timelines")).unwrap(),
+    })
+}
+
+impl Api {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, Error> {
+        let mut params = params;
+        params["session"] = json!(self.session);
+        call(&self.daemon, method, params).await
+    }
+
+    async fn send(&self, service: &str, method: &str, path: &str) -> Value {
+        let mut params = json!({"service": service, "method": method, "path": path});
+        if method == "POST" {
+            params["body"] = json!({"lines": [1]});
+        }
+        let reply = self.call(Method::HttpSend, params).await.unwrap();
+        let problems = errors(Schema::Protocol, "HttpSendResult", &reply);
+        assert!(problems.is_empty(), "{problems:?}\n{reply:#}");
+        reply
+    }
+
+    async fn once(&self, subject: Value) -> Value {
+        let params = json!({"predicate": "once", "subject": subject});
+        self.call(Method::AssertHistory, params).await.unwrap()
+    }
+
+    async fn end(&self) -> Run {
+        self.call(Method::SessionEnd, json!({})).await.unwrap();
+        self.store.run_info(&self.run).unwrap()
+    }
+
+    fn events(&self, stream: Stream) -> Vec<Event> {
+        let query = Query {
+            streams: Some(vec![stream]),
+            ..Query::default()
+        };
+        self.store.events(&self.run, &query).unwrap()
+    }
+}
+
+/// Each service event as `<process> <phase> <path>`.
+fn service_events(api: &Api) -> Vec<String> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    api.events(Stream::Service)
+        .iter()
+        .map(|e| {
+            let process = &e.origin.as_ref().unwrap().process;
+            format!(
+                "{process} {} {}",
+                text(&e.body["phase"]),
+                text(&e.body["path"])
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_runs_the_whole_slice_and_its_history_can_be_checked() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    assert_eq!(api.reply["client"], "none");
+    assert!(api.reply["probe"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("ws://"));
+
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["outcome"], "answered", "{reply:#}");
+    assert_eq!(reply["status"], 201);
+    assert_eq!(reply["body"], json!({"total": 40}));
+    assert_eq!(reply["headers"]["content-type"], "application/json");
+
+    // Plumb's own readiness checks are no part of the run.
+    assert_eq!(
+        service_events(&api),
+        [
+            "service:shop received /orders",
+            "service:pricing received /quote",
+            "service:pricing answered /quote",
+            "service:shop answered /orders",
+        ]
+    );
+    let quoted = json!({"stream": "service", "process": "service:pricing", "kind": "request",
+                        "phase": "received", "path": "/quote*"});
+    assert_eq!(api.once(quoted).await["outcome"], "pass");
+
+    // Everything the request led to names it as its cause and is in its
+    // trace.
+    let sent = &api.events(Stream::Action)[0];
+    assert_eq!(sent.seq, reply["seq"].as_u64().unwrap());
+    let problems = errors(Schema::Timeline, "HttpSentBody", &sent.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let cause = sent.cause.clone().unwrap();
+    let trace = trace_context(0, &cause).trace_id;
+    for stream in [Stream::Action, Stream::Network, Stream::Service] {
+        for event in api.events(stream) {
+            assert_eq!(event.cause.as_deref(), Some(&*cause), "{event:?}");
+            let origin = event.origin.unwrap();
+            assert_eq!(origin.trace_id.as_deref(), Some(&*trace));
+        }
+    }
+    let network = api.events(Stream::Network);
+    let calls: Vec<_> = network
+        .iter()
+        .map(|e| {
+            let problems = errors(Schema::Timeline, "NetworkBody", &e.body);
+            assert!(problems.is_empty(), "{problems:?}");
+            (e.origin.clone().unwrap().process, e.body["url"].clone())
+        })
+        .collect();
+    assert_eq!(calls[0], ("plumb".into(), json!("http://shop/orders")));
+    assert_eq!(
+        calls[1],
+        ("service:shop".into(), json!("http://pricing/quote"))
+    );
+    assert_eq!(calls.len(), 4);
+    let blob = plumb_timeline::Hash(network[2].body["response_body"].as_str().unwrap().into());
+    assert_eq!(api.store.blob(&blob).unwrap(), br#"{"total": 40}"#);
+
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    assert_eq!(run.client, Some(SessionClient::None));
+    assert!(run.nondeterminism.is_empty(), "{:?}", run.nondeterminism);
+}
+
+#[tokio::test]
+async fn a_response_that_waits_on_the_clock_comes_when_the_clock_moves() {
+    let dir = repo(
+        &format!("{BOTH}\nclock = {{ start = \"2026-01-01T00:00:00Z\" }}"),
+        "",
+    );
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/slow").await;
+    assert_eq!(reply["outcome"], "pending", "{reply:#}");
+    let now = api.call(Method::ClockNow, json!({})).await.unwrap();
+    assert_eq!((&now["mode"], &now["t"]), (&json!("virtual"), &json!(0)));
+    assert_eq!(now["next_due"], json!(1_000_000_000));
+
+    let params = json!({"to": "next_timer"});
+    let moved = api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(
+        (&moved["from"], &moved["to"]),
+        (&json!(0), &json!(1_000_000_000))
+    );
+    assert_eq!(moved["wall_ms"], json!(1_767_225_601_000.0));
+    let answered = api.events(Stream::Network).pop().unwrap();
+    assert_eq!(answered.body["phase"], "response");
+    assert_eq!(answered.t, 1_000_000_000);
+    assert_eq!(answered.cause, api.events(Stream::Action)[0].cause);
+
+    // No timer is left: the clock stays.
+    let params = json!({"to": "next_timer"});
+    let stayed = api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(stayed["to"], json!(1_000_000_000));
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_service_outside_the_slice_is_answered_by_the_world_or_fails_the_test() {
+    let world = "slice = \"shop\"\n[world.fixtures.quote]\n\
+                 match = { method = \"POST\", url = \"http://pricing/quote\" }\n\
+                 response = { json = { total = 7 } }";
+    let dir = repo(world, "");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["body"], json!({"total": 7}));
+    let error = api
+        .call(
+            Method::HttpSend,
+            json!({"service": "pricing", "method": "GET", "path": "/"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotFound);
+    assert_eq!(error.data.choices.unwrap()[0].value, "shop");
+
+    // Nothing in the world answers this one, so the next check fails with
+    // its name, and so does the test.
+    api.send("shop", "GET", "/ask").await;
+    let checked = api
+        .once(
+            json!({"stream": "service", "process": "service:shop", "phase": "received",
+                     "path": "/ask"}),
+        )
+        .await;
+    assert_eq!(checked["outcome"], "fail");
+    let detail = checked["detail"].as_str().unwrap();
+    assert!(detail.contains("GET http://pricing/healthz"), "{detail}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_service_without_a_probe_runs_and_is_declared() {
+    let dir = repo(BOTH, "probe = false");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["body"], json!({"total": 40}));
+    // It answers on real time, a second later, and settling waits for it.
+    let reply = api.send("pricing", "GET", "/slow").await;
+    assert_eq!(reply["outcome"], "answered");
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    assert_eq!(run.nondeterminism, ["service:pricing has no probe"]);
+}
+
+#[tokio::test]
+async fn a_service_that_dies_fails_the_request_and_the_test_and_not_plumb() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/crash").await;
+    assert_eq!(
+        (&reply["outcome"], &reply["failure"]),
+        (&json!("failed"), &json!("reset"))
+    );
+    let reply = api.send("pricing", "GET", "/healthz").await;
+    assert_eq!(reply["failure"], "refused");
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["status"], 502);
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_binary_body_is_read_through_a_handle() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/binary").await;
+    assert_eq!((reply.get("body"), reply.get("text")), (None, None));
+    let handle = reply["handles"][0].clone();
+    let read = call(&api.daemon, Method::HandleRead, json!({"handle": handle}))
+        .await
+        .unwrap();
+    assert!(read.to_string().contains("response_body"), "{read:#}");
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_request_http_cannot_carry_or_that_sets_plumbs_headers_is_invalid_params() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    for request in [
+        json!({"path": "/a b"}),
+        json!({"path": "/", "headers": {"traceparent": "x"}}),
+        json!({"path": "/", "headers": {"Host": "x"}}),
+        json!({"path": "/", "headers": {"x y": "1"}}),
+        json!({"path": "/", "headers": {"Content-Type": "text/plain"}, "body": {}}),
+    ] {
+        let mut params = json!({"service": "shop", "method": "POST"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(request.as_object().unwrap().clone());
+        let error = api
+            .call(Method::HttpSend, params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.data.kind,
+            ErrorKind::InvalidParams,
+            "{params}: {error:?}"
+        );
+    }
+    // Nothing was sent, so nothing was recorded.
+    assert!(api.events(Stream::Action).is_empty());
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_run_its_slice_says_why() {
+    let no_slice = repo("", "");
+    let error = start(no_slice.path()).await.err().unwrap();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    assert!(error.message.contains("slice"), "{}", error.message);
+
+    let undeclared = repo("slice = \"nope\"", "");
+    let error = start(undeclared.path()).await.err().unwrap();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("nope"), "{}", error.message);
+
+    let broken = repo(BOTH, "env = { PYTHONHOME = \"/nowhere\" }");
+    let error = start(broken.path()).await.err().unwrap();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("pricing"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn an_ended_session_leaves_its_ports_free_for_the_next() {
+    let dir = repo(BOTH, "");
+    for _ in 0..2 {
+        let api = start(dir.path()).await.unwrap();
+        api.send("shop", "POST", "/orders").await;
+        assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    }
+}
+
+#[tokio::test]
+async fn two_runs_on_the_same_inputs_record_the_same_timeline() {
+    let dir = repo(BOTH, "");
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let api = start(dir.path()).await.unwrap();
+        api.send("shop", "POST", "/orders").await;
+        api.send("pricing", "GET", "/slow").await;
+        let params = json!({"ms": 5000});
+        api.call(Method::ClockAdvance, params).await.unwrap();
+        api.end().await;
+        let run = api.store.run_info(&api.run).unwrap();
+        let events = api.store.events(&api.run, &Query::default()).unwrap();
+        runs.push((run, events));
+    }
+    let side = |i: usize| plumb_diverge::Side {
+        run: &runs[i].0,
+        events: &runs[i].1,
+    };
+    let result = plumb_diverge::compare(side(0), side(1));
+    assert!(result.first.is_none(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_how() {
+    let dir = repo(BOTH, "");
+    for way in ["/doom", "/fade"] {
+        let api = start(dir.path()).await.unwrap();
+        let sent = api.send("pricing", "GET", way).await;
+        assert_eq!(sent["outcome"], "answered");
+        let params = json!({"ms": 5000});
+        api.call(Method::ClockAdvance, params).await.unwrap();
+        assert_eq!(api.end().await.outcome, RunOutcome::Fail, "{way}");
+        let said = api.events(Stream::Log).pop().unwrap();
+        assert_eq!(said.origin.unwrap().process, "service:pricing");
+        let text = said.body["text"].as_str().unwrap();
+        assert!(text.contains("exited") && text.contains('3'), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_doing_real_work_is_waited_for_whatever_timers_are_set() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    // A timer of nobody's, as a service's own interval is.
+    api.send("pricing", "GET", "/remind").await;
+    let reply = api.send("pricing", "GET", "/work").await;
+    assert_eq!(reply["body"], json!({"done": true}), "{reply:#}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_declared_poll_waiting_on_the_clock_is_not_waited_for() {
+    let world = format!("{BOTH}\npolls = [{{ method = \"GET\", url = \"http://pricing/slow\" }}]");
+    let dir = repo(&world, "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/poll").await;
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["body"], json!({"total": 40}), "{reply:#}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn what_a_service_does_as_it_is_stopped_is_no_part_of_the_run() {
+    let dir = repo("slice = \"pricing\"", "env = { SAYS_GOODBYE = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    api.send("pricing", "GET", "/healthz").await;
+    // The shop is outside the slice and nothing answers for it.
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    let calls = api.events(Stream::Network);
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+}
+
+#[tokio::test]
+async fn on_real_time_the_clock_reads_what_events_are_stamped_with() {
+    let dir = repo(&format!("{BOTH}\nclock = {{ mode = \"real\" }}"), "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let last = api.events(Stream::Network).pop().unwrap().t;
+    let now = api.call(Method::ClockNow, json!({})).await.unwrap();
+    assert!(now["t"].as_u64().unwrap() >= last, "{now} after {last}");
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_check_on_a_service_that_records_nothing_is_refused_not_passed() {
+    let dir = repo(BOTH, "probe = false");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    for (process, why) in [("service:pricing", "probe"), ("service:nope", "slice")] {
+        let subject = json!({"stream": "service", "process": process, "path": "/quote"});
+        let params = json!({"predicate": "never", "subject": subject});
+        let error = api.call(Method::AssertHistory, params).await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+        assert!(error.message.contains(why), "{}", error.message);
+    }
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn what_plumb_s_ready_polls_cause_is_no_part_of_the_run() {
+    let dir = repo(BOTH, "env = { NEEDS_SHOP = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    // How often it asks depends on how fast the services start.
+    assert!(
+        service_events(&api).is_empty(),
+        "{:?}",
+        service_events(&api)
+    );
+    assert!(api.events(Stream::Network).is_empty());
+    api.send("pricing", "GET", "/healthz").await;
+    assert_eq!(service_events(&api).len(), 4, "only a test's own request");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_worker_that_a_ready_poll_started_is_part_of_the_run() {
+    let dir = repo(BOTH, "env = { LAZY = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    assert!(service_events(&api).is_empty());
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(
+        service_events(&api),
+        ["service:shop received /up", "service:shop answered /up"]
+    );
+    let calls = api.events(Stream::Network);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].origin.as_ref().unwrap().trace_id, None);
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_call_refused_while_a_service_starts_is_on_the_timeline_it_fails() {
+    let dir = repo("slice = \"pricing\"", "env = { PEEKS = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    let refused = api.events(Stream::Network).pop().unwrap();
+    assert_eq!(refused.body["phase"], "refused");
+    assert_eq!(refused.body["url"], "http://shop/up");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_check_that_names_no_process_is_refused_when_a_service_has_no_probe() {
+    let dir = repo(BOTH, "probe = false");
+    let api = start(dir.path()).await.unwrap();
+    let subject = json!({"stream": "service", "path": "/quote"});
+    let params = json!({"predicate": "never", "subject": subject});
+    let error = api.call(Method::AssertHistory, params).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    assert!(error.message.contains("pricing"), "{}", error.message);
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_service_that_drops_a_request_left_waiting_fails_the_test() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/hangup").await;
+    assert_eq!(reply["outcome"], "pending");
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}

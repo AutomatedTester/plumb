@@ -3,7 +3,7 @@
 import type { Element, Session } from "../../client/ts/src/index.ts";
 
 export type Outcome = "pass" | "fail" | "tool_error" | "running";
-export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame";
+export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame" | "service" | "span";
 
 export class LiveView {
   readonly session: Session;
@@ -42,6 +42,24 @@ export class LiveView {
   divergenceNote(baseline: string, text: string): Element { return this.divergence(baseline).role("note", text); }
   showDivergentEvent(baseline: string, seq: number): Element { return this.divergence(baseline).button(`Show event ${seq}`); }
   divergenceFrame(baseline: string, name: string): Element { return this.divergence(baseline).img(name); }
+
+  /** One process's lane: `browser`, `plumb` or `service:<name>`. */
+  lane(process: string): Element { return this.session.app.region("Processes").list(`Lane of ${process}`); }
+  /** An event in its process's lane, by its number and what it was. */
+  laneEvent(process: string, seq: number, text: string): Element { return this.lane(process).button(`${seq}: ${text}`); }
+  /** What a process had last done by the chosen event. */
+  laneNote(text: string): Element { return this.session.app.region("Processes").role("note", text); }
+
+  /** The trace of the chosen event: everything its action led to. */
+  trace(seq: number): Element { return this.session.app.region(`Trace of event ${seq}`); }
+  /** A step of that trace; `under` is the step it hangs from. */
+  traceStep(seq: number, text: string, under?: string): Element {
+    const steps = this.trace(seq).list("Trace");
+    return (under === undefined ? steps : steps.role("listitem", under)).role("listitem", text);
+  }
+
+  /** A cause behind the first divergence, in the words of its report. */
+  cause(baseline: string, text: string): Element { return this.divergence(baseline).list("Because").role("listitem", text); }
 
   network(): Element { return this.session.app.table("Network log"); }
   networkHeading(seq: number): Element { return this.session.app.heading(`Network at event ${seq}`); }
