@@ -1,6 +1,6 @@
-//! The reports the live view is tested with, each failing sample run's
-//! `diverge.json` in `testdata/timelines`, are what comparing that run with
-//! the passing one answers.
+//! The reports the live view is tested with, the `diverge.json` of
+//! `checkout-fail` and `discount-fail` in `testdata/timelines`, are what
+//! comparing each run with its passing one answers.
 
 use std::{fs, path::PathBuf};
 
