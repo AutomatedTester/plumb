@@ -1377,7 +1377,13 @@ impl Daemon {
             Method::GraphGaps => {
                 let params: plumb_protocol::protocol::GraphGapsParams = decode(method, params)?;
                 let budget = params.max_bytes;
-                let result = self.engine.graph_gaps(params).await?;
+                let mut result = self.engine.graph_gaps(params).await?;
+                // The engine does not know what this daemon grants.
+                if !self.ceiling.contains(&Capability::Fork) {
+                    for finding in result.unexercised.iter_mut().flatten() {
+                        finding.next.retain(|c| c.method != Method::SessionFork);
+                    }
+                }
                 self.bounded(
                     result,
                     &["/run", "/unexercised", "/unverified", "/blocked"],

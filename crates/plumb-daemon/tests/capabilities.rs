@@ -10,7 +10,10 @@ use plumb_daemon::{
     Daemon, Dispatch,
 };
 use plumb_protocol::{
-    protocol::{Capability, Error, ErrorKind, Method, SessionPromoteParams},
+    protocol::{
+        Capability, Error, ErrorKind, GapFinding, GraphGapsParams, GraphGapsResult, Method,
+        NextCall, SessionPromoteParams,
+    },
     validate::{errors, Schema},
 };
 use serde_json::{json, Value};
@@ -370,6 +373,50 @@ async fn an_engine_s_denial_is_held_to_the_ceiling_too() {
         .unwrap_err();
     assert_denied(&e, &["pass_through"]);
     assert!(e.data.next.is_empty(), "{:?}", e.data.next);
+}
+
+/// Its one gap is closed from a fork, or else from a new session.
+struct Gaps;
+
+#[async_trait]
+impl Engine for Gaps {
+    async fn graph_gaps(&self, _: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        let call = |method, params| NextCall {
+            method,
+            params: Some(params),
+            why: None,
+        };
+        Ok(GraphGapsResult {
+            base: "a".repeat(40),
+            run: None,
+            unexercised: Some(vec![GapFinding {
+                id: "g:1".into(),
+                target: "button \"Pay\"".into(),
+                line: "no test presses it".into(),
+                tests: None,
+                next: vec![
+                    call(Method::SessionFork, json!({"run": "r-1", "seq": 0})),
+                    call(Method::SessionNew, json!({})),
+                ],
+            }]),
+            unverified: None,
+            blocked: None,
+            bytes: 0,
+            handles: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_gap_never_suggests_a_fork_the_ceiling_would_not_grant() {
+    for (ceiling, first) in [
+        (vec![Capability::Fork, Capability::Promote], "session.fork"),
+        (vec![Capability::Promote], "session.new"),
+    ] {
+        let daemon = Daemon::new(Gaps).with_ceiling(ceiling);
+        let reply = call(&daemon, Method::GraphGaps, json!({})).await.unwrap();
+        assert_eq!(reply["unexercised"][0]["next"][0]["method"], first);
+    }
 }
 
 #[tokio::test]

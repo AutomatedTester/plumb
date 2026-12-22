@@ -79,7 +79,7 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
                 "plumb.toml: the setup module of snapshot {name}, {module}, does not exist"
             )));
         }
-        let (inputs, packages) = closure(&normalize(root), &entry);
+        let (inputs, packages) = closure(&normalize(root), [entry]);
         out.push(Target {
             id: format!("{SNAPSHOT}{name}"),
             kind: TargetKind::Library,
@@ -139,14 +139,13 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
 /// The world nodes that the tests of `target` can use, sorted. Always
 /// includes `world:table`.
 pub fn used_by(world: &World, target: &str) -> Vec<String> {
-    let prefix = format!("{target}::");
     let mut out = BTreeSet::from([TABLE.to_string()]);
     if let Some(name) = &world.snapshot {
         out.insert(format!("{SNAPSHOT}{name}"));
     }
     for o in world.overrides.iter().flatten() {
         if let Some(name) = &o.snapshot {
-            if could_match_prefix(&o.tests, &prefix) {
+            if reaches(&o.tests, target) {
                 out.insert(format!("{SNAPSHOT}{name}"));
             }
         }
@@ -158,7 +157,7 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
         let reaches = base.contains(&name)
             || world.overrides.iter().flatten().any(|o| {
                 o.fixtures.as_ref().is_some_and(|f| f.contains_key(&name))
-                    && could_match_prefix(&o.tests, &prefix)
+                    && reaches(&o.tests, target)
             });
         if reaches {
             out.insert(format!("{FIXTURE}{name}"));
@@ -170,7 +169,11 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
 /// The known npm target (`npm:<name>`) whose package builds `path`: the
 /// nearest package directory above it, below the repository root, when
 /// `path` sits in its `dist/` output.
-fn building_package(root: &Path, path: &Path, known: &BTreeSet<String>) -> Option<String> {
+pub(crate) fn building_package(
+    root: &Path,
+    path: &Path,
+    known: &BTreeSet<String>,
+) -> Option<String> {
     let root = normalize(root);
     let path = normalize(path);
     let mut dir = path.parent()?;
@@ -220,6 +223,15 @@ pub fn setup_module(setup: &str) -> &str {
     setup.split_once('#').map_or(setup, |(module, _)| module)
 }
 
+/// Whether a test of `target` can match an override's `tests` glob. Its
+/// tests go by the target's name, with or without its ecosystem's prefix.
+pub(crate) fn reaches(tests: &str, target: &str) -> bool {
+    let name = target.split_once(':').map_or(target, |(_, name)| name);
+    [target, name]
+        .iter()
+        .any(|t| could_match_prefix(tests, &format!("{t}::")))
+}
+
 /// Whether some string that starts with `prefix` matches `glob`, where `*`
 /// matches any run of characters and nothing else is special.
 pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
@@ -231,14 +243,20 @@ pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
     }
 }
 
-/// Every file under `root` a module reaches through relative imports,
-/// itself included, sorted, and the packages they import by name. Files
+/// Every file under `root` the `entries` reach through relative imports,
+/// themselves included, sorted, and the packages they import by name. Files
 /// outside the repository are left out, so no hash depends on where it is
 /// checked out.
-pub(crate) fn closure(root: &Path, entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
+pub(crate) fn closure(
+    root: &Path,
+    entries: impl IntoIterator<Item = PathBuf>,
+) -> (Vec<PathBuf>, BTreeSet<String>) {
     let mut seen = BTreeSet::new();
     let mut packages = BTreeSet::new();
-    let mut todo = vec![normalize(entry)];
+    let mut todo = entries
+        .into_iter()
+        .map(|e| normalize(&e))
+        .collect::<Vec<_>>();
     while let Some(file) = todo.pop() {
         if !seen.insert(file.clone()) {
             continue;
@@ -604,6 +622,20 @@ mod tests {
             ["world:fixture:f", "world:snapshot:base", "world:table"]
         );
         assert!(used_by(&World::default(), "npm:@plumb/e2e") == ["world:table"]);
+    }
+
+    #[test]
+    fn an_override_reaches_a_target_by_the_name_its_tests_go_by() {
+        let w = world(
+            r#"[world.snapshots.mobile]
+               setup = "s/mobile.ts"
+               [[world.overrides]]
+               tests = "@plumb/e2e::mobile *"
+               snapshot = "mobile""#,
+        );
+        let mobile = ["world:snapshot:mobile", "world:table"];
+        assert_eq!(used_by(&w, "npm:@plumb/e2e"), mobile);
+        assert_eq!(used_by(&w, "npm:@plumb/client"), ["world:table"]);
     }
 
     #[test]

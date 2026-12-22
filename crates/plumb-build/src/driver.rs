@@ -10,6 +10,7 @@ use plumb_protocol::{
         BuildRunParams, ItemOutcome, Outcome, RunItem, RunResult, Selection, SnapshotKey,
         TestRunParams,
     },
+    services::{Database, Service, ServicesConfig, Slice},
     tool::{ToolError, ToolResult},
     world::{snapshot_inputs, ClockDecl, Device, World},
 };
@@ -21,7 +22,7 @@ use crate::graph::Graph;
 use crate::lead::Lead;
 use crate::npm::Npm;
 use crate::python::Python;
-use crate::{files, world, BuildAdapter, Commands, Target};
+use crate::{files, services, world, BuildAdapter, Commands, Target};
 
 /// What one build or test call did.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +174,17 @@ impl Driver {
             setup: decl.setup.clone(),
             inputs: snapshot_inputs(&node.hash, device, clock, seed),
         })
+    }
+
+    /// The dependency hash of the code of slice `name`, which a tape's
+    /// provenance names as what answered.
+    pub fn slice_code(&self, name: &str) -> ToolResult<String> {
+        let graph = self.graph()?;
+        let node = graph.node_of(&format!("{}{name}", services::SLICE));
+        let node = node.ok_or_else(|| {
+            ToolError::Internal(format!("plumb.toml: [slices] declares no slice {name}"))
+        })?;
+        Ok(node.hash.clone())
     }
 
     /// The names of the adapters in use.
@@ -437,6 +449,9 @@ impl Driver {
             }
         }
         let config = self.config()?;
+        let world = config.world.as_ref();
+        let services = services::targets(&self.root, &config.services(), world, &targets)?;
+        targets.extend(services);
         if config.uses_world() {
             let known: BTreeSet<String> = owner.keys().cloned().collect();
             let world = config.world.clone().unwrap_or_default();
@@ -638,13 +653,21 @@ impl<'a> Watcher<'a> {
 /// ```
 ///
 /// The `[world]` table (`spec/world.md`) adds the world's nodes; see
-/// [`crate::world`].
+/// [`crate::world`]. `[services]`, `[databases]` and `[slices]`
+/// (`spec/services.md`) add theirs; see [`crate::services`]. A
+/// `[build.targets]` entry can name any of these nodes too.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct Config {
     #[serde(default)]
     pub(crate) build: BuildConfig,
     #[serde(default)]
     pub(crate) world: Option<World>,
+    #[serde(default)]
+    services: Option<BTreeMap<String, Service>>,
+    #[serde(default)]
+    slices: Option<BTreeMap<String, Slice>>,
+    #[serde(default)]
+    databases: Option<BTreeMap<String, Database>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -675,7 +698,19 @@ impl Config {
         self.world.is_some() || self.build.targets.values().any(|t| t.world)
     }
 
+    pub(crate) fn services(&self) -> ServicesConfig {
+        ServicesConfig {
+            services: self.services.clone(),
+            slices: self.slices.clone(),
+            databases: self.databases.clone(),
+        }
+    }
+
     fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
+        // A fixture that a target builds needs no edge back to it: that
+        // would make one node of the two.
+        let builds = |t: &Target| t.id.starts_with(world::FIXTURE) && !t.deps.is_empty();
+        let fixtures: Vec<Target> = targets.iter().filter(|t| builds(t)).cloned().collect();
         for (id, extra) in &self.build.targets {
             let t = targets.iter_mut().find(|t| &t.id == id).ok_or_else(|| {
                 ToolError::Internal(format!("plumb.toml names unknown target {id}"))
@@ -696,7 +731,18 @@ impl Config {
             t.deps.extend(extra.deps.iter().cloned());
             if extra.world {
                 let world = self.world.clone().unwrap_or_default();
-                t.deps.extend(world::used_by(&world, id));
+                let mut used = world::used_by(&world, id);
+                for fixture in fixtures.iter().filter(|f| f.deps.contains(id)) {
+                    if used.contains(&fixture.id) {
+                        used.retain(|u| *u != fixture.id);
+                        t.inputs.extend(fixture.inputs.iter().cloned());
+                        t.deps
+                            .extend(fixture.deps.iter().filter(|d| *d != id).cloned());
+                    }
+                }
+                t.deps.extend(used);
+                let slices = services::used_by(&world, &self.services(), id)?;
+                t.deps.extend(slices);
             }
             for var in &extra.env {
                 t.stamps.push(match std::env::var(var) {

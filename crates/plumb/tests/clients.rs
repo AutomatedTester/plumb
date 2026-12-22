@@ -824,7 +824,8 @@ const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
     let fake = Arc::new(Fake::default());
     let url = daemon(fake.clone());
-    let (code, out, err) = run(&["gaps", "--base", "trunk", "--daemon", &url]);
+    let ask = ["gaps", "--unverified", "--base", "trunk", "--daemon", &url];
+    let (code, out, err) = run(&ask);
     assert_eq!(code, 0, "gaps are not a failure: {err}");
     let printed = GAPS.replace("URL", &url);
     assert_eq!(out, format!("{printed}\nunverified: not worked out\n"));
@@ -839,20 +840,23 @@ fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
 }
 
 #[test]
-fn gaps_prints_what_no_test_would_notice_last_and_quick_leaves_it_out() {
+fn gaps_breaks_code_to_see_what_notices_only_when_asked_to() {
     let fake = Arc::new(Fake::default());
     let url = daemon(fake.clone());
     let ask = ["gaps", "--max-bytes", "9000", "--daemon", &url];
     let (code, out, err) = run(&ask);
     assert_eq!(code, 0, "{err}");
+    assert!(out.contains("unverified: not looked for"), "{out}");
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        [r#"graph.gaps {"lists":["run","unexercised","blocked"],"max_bytes":9000}"#]
+    );
+
+    let (code, out, err) = run(&[&ask[..], &["--unverified"]].concat());
+    assert_eq!(code, 0, "{err}");
     let last = "\nunverified: changed code no test would notice breaking\n  \
                 when tax returns the wrong thing, all 9 tests still pass\n";
     assert!(out.ends_with(last), "{out}");
-    assert_eq!(fake.calls.lock().unwrap().len(), 2);
-
-    let (code, out, err) = run(&[&ask[..], &["--quick"]].concat());
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("unverified: not looked for"), "{out}");
     assert_eq!(fake.calls.lock().unwrap().len(), 3);
 }
 
@@ -860,7 +864,7 @@ fn gaps_prints_what_no_test_would_notice_last_and_quick_leaves_it_out() {
 fn gaps_never_reads_a_cut_reply_as_nothing_found() {
     let fake = Arc::new(Fake::default());
     let url = daemon(fake.clone());
-    let (code, out, err) = run(&["gaps", "--quick", "--max-bytes", "400", "--daemon", &url]);
+    let (code, out, err) = run(&["gaps", "--max-bytes", "400", "--daemon", &url]);
     assert_eq!(code, 0, "{err}");
     // The reply does not fit, so the daemon sends the last list empty.
     assert!(!out.contains("blocked: none\n"), "{out}");

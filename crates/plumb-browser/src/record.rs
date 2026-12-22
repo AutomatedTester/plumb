@@ -13,6 +13,10 @@
 //! A redirect keeps the request id and raises `redirect_count`. `source` is
 //! the BiDi log entry type, usually `console` or `javascript`.
 //!
+//! The browser's own request for `/favicon.ico`, which no page asked for, is
+//! left out: Firefox makes it in its own time, so it would come at another
+//! place in each run of the same test, or not at all.
+//!
 //! Frames are `{blob, media_type: "image/png"}` on the frame stream. Every
 //! event carries the cause set with [`Recorder::set_cause`], if any.
 
@@ -26,7 +30,7 @@ use plumb_timeline::TimelineWriter;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::bidi::{BidiClient, BidiEvent};
+use crate::bidi::{is_browser_favicon, BidiClient, BidiEvent};
 
 /// The BiDi events a recorder needs. Subscribe to them with
 /// [`subscribe`] after handing the event stream to [`Recorder::start`].
@@ -236,6 +240,9 @@ impl Recorder {
 /// the recorder does not keep.
 fn to_timeline(event: &BidiEvent) -> Option<(Stream, Value)> {
     let p = &event.params;
+    if is_browser_favicon(p) {
+        return None;
+    }
     let request = &p["request"];
     let network = |phase: &str| {
         json!({

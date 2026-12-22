@@ -16,7 +16,7 @@ use plumb_protocol::{
 
 use crate::driver::{Config, Driver, Results};
 use crate::graph::{Graph, Node};
-use crate::{cargo, components, npm, world, Target};
+use crate::{cargo, components, npm, services, world, Target};
 
 /// How the working tree differs from a base commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -205,7 +205,7 @@ pub(crate) fn changed_by_files(
             having(&inputs, is)
         };
         if fed.is_empty() && !path.exists() {
-            fed = read_at_the_root(targets, &name);
+            fed = read_at_the_root(&root, targets, &name);
             let mut dir = file.parent();
             while let Some(d) = dir.filter(|d| fed.is_empty() && !d.as_os_str().is_empty()) {
                 fed = having(&inputs, |p| within(p, d));
@@ -220,17 +220,26 @@ pub(crate) fn changed_by_files(
 }
 
 /// The targets whose adapter reads `name` at the repository root when it
-/// is there.
-fn read_at_the_root<'a>(targets: &'a [Target], name: &str) -> Vec<&'a Target> {
+/// is there, and the services it could be part of: any, for a manifest or a
+/// lockfile, else those with code of their own at the root.
+fn read_at_the_root<'a>(root: &Path, targets: &'a [Target], name: &str) -> Vec<&'a Target> {
     let readers = [
         (cargo::PREFIX, cargo::ROOT_INPUTS),
         (npm::PREFIX, npm::ROOT_INPUTS),
         (components::PREFIX, components::LOCKFILES),
     ];
+    let at_the_root = |t: &Target| {
+        let mut files = t.inputs.iter().filter(|p| p.parent() == Some(root));
+        files.any(|p| {
+            !services::is_package_file(&p.file_name().unwrap_or_default().to_string_lossy())
+        })
+    };
     let reads = |t: &Target| {
         readers
             .iter()
             .any(|(prefix, files)| t.id.starts_with(prefix) && files.contains(&name))
+            || (t.id.starts_with(services::SERVICE)
+                && (services::is_package_file(name) || (!name.contains('/') && at_the_root(t))))
     };
     targets.iter().filter(|t| reads(t)).collect()
 }
@@ -265,6 +274,8 @@ fn changed_by_config(
             out.push((t.id.clone(), table));
         }
     }
+
+    out.extend(services::changed(&now.services(), &then.services()));
 
     let known = owner.keys().cloned().collect();
     let base = world::targets(root, &then.world.unwrap_or_default(), &known).unwrap_or_default();
