@@ -224,11 +224,15 @@ impl Check {
             }
             let run = format!("{}-{}", self.run, n + 1);
             let checked = self.one(&run, held).await;
+            let nothing = "it made no call that the tape answers";
             let (outcome, reason) = match &checked {
                 Err(e) => (Outcome::ToolError, Some(e.message.clone())),
                 Ok(checked) => match checked.findings.first() {
                     Some(first) => (Outcome::Fail, Some(first.line.clone())),
-                    None => (Outcome::Pass, None),
+                    None => (
+                        Outcome::Pass,
+                        (checked.exchanges == 0).then(|| nothing.to_owned()),
+                    ),
                 },
             };
             let mut item = json!({"item": held.path, "outcome": outcome, "reason": reason});
@@ -335,10 +339,15 @@ impl Check {
         fill: &BTreeMap<String, String>,
     ) -> EngineResult<Checked> {
         let mut checked = Checked::default();
-        for (at, entry) in held.tape.entries.iter().enumerate() {
-            if !answers(entry, &self.service) {
-                continue;
+        let entries = || held.tape.entries.iter().enumerate();
+        let asked = entries().filter(|(_, e)| answers(e, &self.service));
+        if self.direction == ContractDirection::Sender {
+            let first = asked.clone().next().map_or(0, |(at, _)| at);
+            if !self.calls(session, held, first, "as it starts", &mut checked)? {
+                return Ok(checked);
             }
+        }
+        for (at, entry) in asked {
             let request = &entry.request;
             let path = path_of(&request.url);
             let body = decoded(request.body.as_deref(), request.encoding)?;
@@ -414,8 +423,9 @@ impl Check {
 
     /// Compares the calls the service made since the last time, the ones
     /// `checked` does not count yet, with the entries that answered them.
-    /// `asked` is the request at `at` that it was sent. `false` when it made
-    /// one the tape does not answer: it goes on as no recording did.
+    /// `asked` is the request at `at` that it was sent, or says that it
+    /// starts. `false` when it made one the tape does not answer: it goes on
+    /// as no recording did.
     fn calls(
         &self,
         session: &Session,
@@ -430,7 +440,14 @@ impl Check {
         for (entry, now) in made {
             checked.exchanges += 1;
             let recorded = &held.tape.entries[entry].request;
-            if let Some(broken) = drift::broken_request(recorded, &now) {
+            let Some(broken) = drift::broken_request(recorded, &now) else {
+                continue;
+            };
+            // The tape does not say who called, and calls can come in another
+            // order than they did, or without one that came before.
+            let like = held.tape.entries.iter().map(|e| &e.request);
+            let mut like = like.filter(|r| r.method == recorded.method && r.url == recorded.url);
+            if !like.any(|r| drift::broken_request(r, &now).is_none()) {
                 checked.findings.push(ContractFinding {
                     tape: held.path.clone(),
                     entry: entry as u64,
@@ -443,6 +460,14 @@ impl Check {
         }
         let refused = self.slices.refused(session)?;
         if let Some(call) = &refused {
+            let world = world::for_session(self.world.as_ref(), Some(&held.tape.test));
+            if world.is_some_and(|w| w.faults.is_some_and(|f| !f.is_empty())) {
+                let why = format!(
+                    "the tape has no answer for the service's own call {call}, which can be for \
+                     the faults its test declares: a call with a fault is not recorded"
+                );
+                return Err(internal(why).into());
+            }
             checked.findings.push(ContractFinding {
                 tape: held.path.clone(),
                 entry: at as u64,
