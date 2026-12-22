@@ -655,7 +655,7 @@ impl Browser {
         let probe =
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
         let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
-        let realms = realms(&bidi);
+        let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -785,7 +785,7 @@ impl Browser {
                     .events_where(move |e| is_probe_message_from(e, &owned)),
             ),
             navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
-            realms: realms(&self.bidi),
+            realms: realms(&self.bidi, &user_context),
             user_context,
             context: String::new(),
             input: crate::input::Router::default(),
@@ -1023,37 +1023,26 @@ fn session_events(kind: BrowserKind) -> Vec<&'static str> {
 /// say of one shown again.
 const REALM_CREATED: &str = "script.realmCreated";
 
-/// The realms a connection's browser creates.
-fn realms(bidi: &BidiClient) -> Mutex<mpsc::UnboundedReceiver<BidiEvent>> {
-    Mutex::new(bidi.events_where(|e| e.method == REALM_CREATED))
+/// The realms created in a user context.
+fn realms(bidi: &BidiClient, user_context: &str) -> Mutex<mpsc::UnboundedReceiver<BidiEvent>> {
+    let user_context = user_context.to_owned();
+    Mutex::new(bidi.events_where(move |e| {
+        e.method == REALM_CREATED && user_context_of(&e.params) == user_context
+    }))
 }
 
-/// Waits until `context` shows another page, and names its realm.
-/// Cancel-safe.
-async fn next_page(realms: &mut mpsc::UnboundedReceiver<BidiEvent>, context: &str) -> String {
-    while let Some(event) = realms.recv().await {
-        let params = &event.params;
-        // A sandbox shares the page, not its globals.
-        if params["context"] == context && params["sandbox"].is_null() {
-            if let Some(realm) = params["realm"].as_str() {
-                return realm.to_owned();
-            }
-        }
-    }
-    // The connection closed; the probe's queue says so.
-    std::future::pending().await
+/// The user context an event's `params` or `source` names. A browser that
+/// names none is taken to mean the default one.
+fn user_context_of(from: &Value) -> &str {
+    from["userContext"].as_str().unwrap_or(DEFAULT_USER_CONTEXT)
 }
 
 /// Whether an event is a message from the probe in a page of
-/// `user_context`. A browser that does not name the source's user context
-/// is taken to mean the default one.
+/// `user_context`.
 fn is_probe_message_from(event: &BidiEvent, user_context: &str) -> bool {
     event.method == "script.message"
         && event.params["channel"] == PROBE_CHANNEL
-        && event.params["source"]["userContext"]
-            .as_str()
-            .unwrap_or(DEFAULT_USER_CONTEXT)
-            == user_context
+        && user_context_of(&event.params["source"]) == user_context
 }
 
 /// How long a driver or browser may take to say it is listening.
@@ -1404,17 +1393,11 @@ impl Driving<'_> {
                         probe_call_params(self.context, &json!(ended)),
                     );
                 }
-                realm = next_page(&mut realms, self.context) => {
-                    self.bidi.send_and_forget(
-                        "script.callFunction",
-                        json!({
-                            "functionDeclaration": RECONNECT,
-                            "arguments": [probe_channel()],
-                            "target": {"realm": realm},
-                            "awaitPromise": false,
-                        }),
-                    );
-                }
+                event = realms.recv() => match event {
+                    Some(event) => self.reconnect(&event),
+                    // The connection closed; the probe's queue says so.
+                    None => std::future::pending().await,
+                },
             }
         };
         let Some(event) = event else {
@@ -1427,7 +1410,32 @@ impl Driving<'_> {
         Ok((realm.map(str::to_owned), message))
     }
 
+    /// Reconnects the page if an event says that the context shows another.
+    fn reconnect(&self, event: &BidiEvent) {
+        // A sandbox shares the page, not its globals.
+        if event.params["context"] != self.context || !event.params["sandbox"].is_null() {
+            return;
+        }
+        self.bidi.send_and_forget(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": RECONNECT,
+                "arguments": [probe_channel()],
+                "target": {"realm": event.params["realm"]},
+                "awaitPromise": false,
+            }),
+        );
+    }
+
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        // The input can send away a page shown again since the last one
+        // settled, which would take its mark with it. Whoever holds the
+        // queue is settling, and reconnects it.
+        if let Ok(mut realms) = self.realms.try_lock() {
+            while let Ok(event) = realms.try_recv() {
+                self.reconnect(&event);
+            }
+        }
         // Firefox delivers input only to the frame it is sent to, and
         // Chrome on macOS only sometimes reaches a cross-origin frame.
         let (context, actions) = self.input.route(self.bidi, self.context, actions).await?;

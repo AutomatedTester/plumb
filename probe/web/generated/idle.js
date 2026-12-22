@@ -48,6 +48,25 @@ var __plumbIdle = (() => {
       }
     };
   }
+  function taskQueue(win) {
+    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const channel = new Channel();
+    const queue = [];
+    channel.port1.onmessage = () => queue.shift()?.();
+    win.addEventListener?.(
+      "pageshow",
+      (e) => {
+        if (e?.persisted) {
+          queue.forEach(() => channel.port2.postMessage(null));
+        }
+      },
+      { capture: true, passive: true }
+    );
+    return (cb) => {
+      queue.push(cb);
+      channel.port2.postMessage(null);
+    };
+  }
   function clockLink(win) {
     return probeGlobal(win).clock ??= {
       virtual: false,
@@ -427,7 +446,7 @@ var __plumbIdle = (() => {
     const leaving = /* @__PURE__ */ new WeakMap();
     navigation.addEventListener("navigate", (e) => {
       if (e.destination.sameDocument) {
-        if (e.hashChange || e.navigationType === "traverse") settingOff?.();
+        if (e.hashChange) settingOff?.();
         return;
       }
       settingOff?.();
@@ -453,7 +472,7 @@ var __plumbIdle = (() => {
         if (settingOff === mine) settingOff = void 0;
       };
       settingOff = mine;
-      setTimeout(mine, SETTING_OFF_MS);
+      setTimeout(() => setTimeout(mine, SETTING_OFF_MS), 0);
       return mine;
     };
     for (const [target, names] of [
@@ -470,6 +489,7 @@ var __plumbIdle = (() => {
       }
     }
     const capture = { capture: true, passive: true };
+    win.addEventListener("popstate", () => settingOff?.(), capture);
     win.addEventListener("formdata", () => void mayLeave("form"), capture);
     win.addEventListener(
       "click",
@@ -682,13 +702,7 @@ var __plumbIdle = (() => {
   function startIdle(target, send, version) {
     const native = clockLink(target).native;
     const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
-    const channel = new MessageChannel();
-    const queue = [];
-    channel.port1.onmessage = () => queue.shift()?.();
-    const task = (cb) => {
-      queue.push(cb);
-      channel.port2.postMessage(null);
-    };
+    const task = taskQueue(target);
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
     const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);

@@ -38,7 +38,7 @@
 // animation frames and animations: the page is busy with "timer" only while
 // a timer due now waits or runs, or clock.advance runs what fell due.
 
-import { clockLink, probeGlobal, type ProbeGlobal } from "./probe.ts";
+import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[] }
@@ -210,6 +210,7 @@ interface IdleWindow {
   requestAnimationFrame: (cb: (t: number) => void) => number;
   cancelAnimationFrame: (id: number) => void;
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
+  MessageChannel?: typeof MessageChannel;
   top?: unknown;
   closed?: boolean;
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
@@ -240,7 +241,6 @@ type Moves = Partial<Record<string, (...args: unknown[]) => unknown>>;
 interface NavigateLike {
   destination: { url: string; sameDocument: boolean };
   hashChange?: boolean;
-  navigationType?: string;
   /** The file name a download link asks for; null if it is not one. */
   downloadRequest?: string | null;
   signal: { addEventListener: (type: string, cb: () => void) => void };
@@ -619,7 +619,7 @@ function trackLeaving(
     if (e.destination.sameDocument) {
       // A link to a fragment has arrived; a script's `pushState` says
       // nothing of where the link or form it runs for is going.
-      if (e.hashChange || e.navigationType === "traverse") settingOff?.();
+      if (e.hashChange) settingOff?.();
       return;
     }
     settingOff?.();
@@ -653,7 +653,8 @@ function trackLeaving(
       if (settingOff === mine) settingOff = undefined;
     };
     settingOff = mine;
-    setTimeout(mine, SETTING_OFF_MS);
+    // Counted from the next task: a handler can take its time.
+    setTimeout(() => setTimeout(mine, SETTING_OFF_MS), 0);
     return mine;
   };
   // A move in the history sets off in a later task, if there is a page there.
@@ -671,6 +672,8 @@ function trackLeaving(
     }
   }
   const capture = { capture: true, passive: true };
+  // A move within the document has arrived.
+  win.addEventListener("popstate", () => settingOff?.(), capture);
   win.addEventListener("formdata", () => void mayLeave("form"), capture);
   win.addEventListener(
     "click",
@@ -998,13 +1001,7 @@ export function startIdle(
   // The window's own frames and timers, even under a virtual clock.
   const native = clockLink(target).native;
   const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
-  const channel = new MessageChannel();
-  const queue: Array<() => void> = [];
-  channel.port1.onmessage = () => queue.shift()?.();
-  const task = (cb: () => void) => {
-    queue.push(cb);
-    channel.port2.postMessage(null);
-  };
+  const task = taskQueue(target as unknown as IdleWindow);
   const top = target.top;
   const inFrame = top !== null && top !== undefined && top !== target;
   // A hidden page gets no frames: fall back to a task. Neither does a
