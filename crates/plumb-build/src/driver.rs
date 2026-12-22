@@ -63,6 +63,9 @@ pub struct Driver {
     pub(crate) commands: Commands,
 }
 
+/// The `PLUMB_URL` tests in a copy get: nothing listens there.
+pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
+
 /// Where `path` is in `copy`, if it is in `root` and was copied.
 fn led(path: PathBuf, root: &Path, copy: &Path) -> PathBuf {
     // A relative one is read from where a command runs, in the copy.
@@ -107,7 +110,7 @@ impl Driver {
     /// daemon: one that serves this repository would not show it the copy.
     pub fn for_copy(&self, root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
-        let mut env = vec![("PLUMB_URL".into(), "ws://127.0.0.1:1".into())];
+        let mut env = vec![("PLUMB_URL".into(), NO_DAEMON.into())];
         for name in ["PATH", "VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"] {
             let Some(paths) = std::env::var_os(name) else {
                 continue;

@@ -28,7 +28,10 @@ use std::{
 
 use copy::Copy;
 use corrupt::{Function, Language};
-use plumb_build::{driver::Driver, impact::Reached};
+use plumb_build::{
+    driver::{Driver, NO_DAEMON},
+    impact::Reached,
+};
 use plumb_protocol::{
     protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
@@ -423,9 +426,7 @@ impl Bench {
         // How a promoted test says that it found no daemon to run on.
         let undone = |i: &RunItem| {
             i.outcome == ItemOutcome::Skipped
-                && i.reason
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("tool_error"))
+                && i.reason.as_deref().is_some_and(|r| r.contains(NO_DAEMON))
         };
         if items.iter().any(undone) {
             return Ran::Broken("a test needs a Plumb daemon, and there is none for a copy".into());
