@@ -134,17 +134,20 @@ jobs:
       act: ${{ steps.act.outputs.touched }}
     steps:
       # plumb-act, the workspace crates it builds on (cargo tree -p
-      # plumb-act), the web probe its tests load, the toolchain and lock
-      # file, and this workflow.
+      # plumb-act), the web probe its tests load, the contracts
+      # plumb-protocol compiles in, the plumb CLI and build driver that run
+      # its tests (with plumb.toml), the toolchain and lock file, and this
+      # workflow.
       - name: Does it touch plumb-act or what it builds on?
         id: act
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename')
-          pattern='^(crates/plumb-(act|browser|protocol|semantic|timeline|world)/|probe/web/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
+          pattern='^(crates/plumb(-(act|browser|build|protocol|semantic|timeline|world))?/|probe/web/|spec/|(Cargo\.(toml|lock)|plumb\.toml|rust-toolchain\.toml|\.github/workflows/ci\.yml)$)'
           if printf '%s\n' "$files" | grep -qE "$pattern"; then
             echo "touched=true" >> "$GITHUB_OUTPUT"
           else
