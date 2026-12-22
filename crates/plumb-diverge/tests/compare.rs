@@ -105,6 +105,7 @@ fn a_changed_event_is_named_with_its_counterpart_and_the_frames_around_it() {
             run: run.into(),
             seq,
             blob: hash(c),
+            handle: None,
         })
     };
     assert_eq!(first.frames.before, f("r9", 1, '1'));
