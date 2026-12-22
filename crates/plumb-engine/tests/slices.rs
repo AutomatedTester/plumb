@@ -1775,6 +1775,27 @@ async fn a_promoted_test_has_the_answers_its_services_replayed() {
 }
 
 #[tokio::test]
+async fn a_promoted_test_has_an_answer_that_is_still_held_back() {
+    let world = "slice = \"shop\"\nclock = { start = \"2026-01-01T00:00:00Z\" }\n\
+                 faults = [{ kind = \"latency\", ms = 2000, match = { url = \"http://pricing/*\" } }]";
+    let dir = taped_shop(world).await;
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["outcome"], "pending", "{reply:#}");
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    // Nor does the run hide that it was given an answer nobody accepted.
+    let run = api.end().await;
+    let said = "tape web/tapes/orders.json is provisional".to_owned();
+    assert!(
+        run.nondeterminism.contains(&said),
+        "{:?}",
+        run.nondeterminism
+    );
+}
+
+#[tokio::test]
 async fn a_promoted_page_has_the_answers_the_services_behind_it_replayed() {
     let dir = taped_shop("slice = \"shop\"\nclock = { start = \"2026-01-01T00:00:00Z\" }").await;
     let Some(api) = behind(dir.path()).await else {
