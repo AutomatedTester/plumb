@@ -7,6 +7,7 @@
 pub mod components;
 pub mod protocol;
 pub mod services;
+pub mod skills;
 pub mod timeline;
 pub mod tool;
 #[cfg(feature = "validate")]
