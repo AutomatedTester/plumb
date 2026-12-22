@@ -27,7 +27,9 @@ The scenario gives one move for each step, by its title. During a move the
 agent may call only the methods that step refers to (`tool`, `param`,
 `field`, `value` or `call`) and run only its `command`s. It is an ordinary
 `Caller`, so `Session.fork(agent, ...)` works, as long as the step names the
-methods that session uses. What a move finds it keeps (`agent.keep`), and
+methods that session uses. `agent.shell(method, params, env)` makes the call
+as a command in a process of its own, for a step that needs another daemon.
+What a move finds it keeps (`agent.keep`), and
 what a later one needs it asks for (`agent.kept`). When the skill did not
 lead it there, the agent is `Stuck`. A step that does not come up in the
 scenario has the reason in place of a move.
@@ -37,7 +39,7 @@ scenario has the reason in place of a move.
 `harness/project.ts` makes a git repository of its own for each play: the
 checkout, the TypeScript client and the service probes, with a `plumb.toml`
 that names only those, and none of Plumb's crates. The files are this
-repository's as they are now. `seed` changes and commits what the scenario
+repository's as they are now, and nothing a build writes there reaches it. `seed` changes and commits what the scenario
 needs, such as a bug, once; each play gets a copy. `suites` keeps only the
 suite files a scenario needs, so that its test runs are quick. The test
 script there runs the suite only.
@@ -50,5 +52,9 @@ short. List each step whose move something else depends on.
 
 `harness/scenario.ts` has the whole interface, and `test/scenario.test.ts` a
 small example.
+
+A tool error while the skill is played fails the scenario, since the skill
+led there. One while seeding is a TODO, as in the suite: without a browser or
+Postgres, the scenario says nothing of the skill.
 
 Scenarios run one at a time, since the services' ports are fixed.
