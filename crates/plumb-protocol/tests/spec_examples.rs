@@ -16,6 +16,7 @@ use plumb_protocol::{
         SnapshotState, TreeDiff, TreeGetResult,
     },
     services::{Service, ServicesConfig},
+    skills::{SkillHeader, Subagent, BLOCK_MARKERS},
     timeline::{ClockBody, Event, NetworkBody, Origin, Run, ServiceBody, SnapshotRestoredBody},
     world::{Tape, World},
 };
@@ -127,6 +128,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ComponentMountResult" => {
             roundtrip_as::<plumb_protocol::protocol::ComponentMountResult>(value)
         }
+        "SkillHeader" => roundtrip_as::<SkillHeader>(value),
+        "Subagent" => roundtrip_as::<Subagent>(value),
         "ComponentsConfig" => roundtrip_as::<plumb_protocol::components::ComponentsConfig>(value),
         "AppLifecycleParams" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleParams>(value),
         "AppLifecycleResult" => roundtrip_as::<plumb_protocol::protocol::AppLifecycleResult>(value),
@@ -201,6 +204,36 @@ fn services_examples_are_valid_and_round_trip() {
 #[test]
 fn components_examples_are_valid_and_round_trip() {
     check_valid("components");
+}
+
+#[test]
+fn skills_examples_are_valid_and_round_trip() {
+    check_valid("skills");
+}
+
+/// A subagent's source is written in TOML. Its TOML twin must parse to the
+/// same value as the JSON example, and into the Rust types.
+#[test]
+fn a_subagent_in_toml_matches_its_json_example() {
+    let dir = spec_dir().join("examples/skills");
+    let text = std::fs::read_to_string(dir.join("Subagent.flake-investigator.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("Subagent.flake-investigator.toml parses");
+    let from_toml = serde_json::to_value(&doc).unwrap();
+    assert_eq!(
+        from_toml,
+        read_json(&dir.join("Subagent.flake-investigator.json"))
+    );
+    let typed: Subagent = doc.try_into().expect("the source fits Subagent");
+    assert_eq!(serde_json::to_value(typed).unwrap(), from_toml);
+}
+
+#[test]
+fn the_block_markers_match_the_schema() {
+    let schema = read_json(&spec_dir().join("skills.schema.json"));
+    assert_eq!(
+        schema["$defs"]["BlockMarkers"]["const"],
+        serde_json::json!(BLOCK_MARKERS)
+    );
 }
 
 /// The `[components]` table is written in TOML. Its TOML twin must parse to
