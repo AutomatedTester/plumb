@@ -76,7 +76,9 @@ async fn each_load_is_its_own_document_and_its_messages_name_it() {
         return;
     };
     within(
-        browser.add_preload_script("(send) => send({type: 'log', level: 'info', text: 'loaded'})"),
+        browser.add_preload_script(
+            "(send) => send({type: 'log', level: 'info', text: location.href})",
+        ),
     )
     .await
     .unwrap();
@@ -87,7 +89,14 @@ async fn each_load_is_its_own_document_and_its_messages_name_it() {
         let document = within(browser.document()).await.unwrap();
         assert!(document.is_some());
         assert_eq!(document, within(browser.document()).await.unwrap());
-        let (sender, _) = within(browser.next_probe_message_from()).await.unwrap();
+        // Firefox runs the script in the empty page a tab opens with too.
+        let sender = loop {
+            let (sender, message) = within(browser.next_probe_message_from()).await.unwrap();
+            if matches!(message, ProbeMessage::Log { text, .. } if text == url) {
+                break sender;
+            }
+            assert_ne!(sender, document);
+        };
         assert_eq!(sender, document);
         documents.push(document);
     }
