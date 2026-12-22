@@ -99,7 +99,9 @@ run's first divergence names the call to pricing and the query behind the
 wrong total. Two run the same slice with pricing's probe switched off
 (`probe = false`): the call to pricing still goes through Plumb, in the
 payment's trace and subject to the world's faults, and the run declares
-`service:pricing has no probe` instead of failing. The root
+`service:pricing has no probe` instead of failing. A third starts that
+pricing with OpenTelemetry's `opentelemetry-instrument`, and checks that the
+spans it exports are under the cart's calls that led to them. The root
 `plumb.toml` declares the services (`[services]`, `[databases]`) and gives
 both sets of tests the `checkout` slice.
 
