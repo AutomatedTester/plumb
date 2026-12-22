@@ -1,0 +1,291 @@
+//! A tap whose page gives way to another before the press, in a real browser
+//! (Chrome, or Firefox with `PLUMB_BROWSER=firefox`), through the whole
+//! action pipeline.
+//!
+//! The new page can take the old one's place at any moment between aiming
+//! and pressing. [`Slow`] holds the pipeline until it has, so each moment is
+//! tested every time and not by luck.
+//!
+//! These need that browser (see `LaunchOptions::try_from_env`). Without it
+//! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as it
+//! is in CI.
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use plumb_act::{settle, ActResult, Actor, SettleFrom};
+use plumb_browser::{
+    browser::{Browser, LaunchOptions},
+    BrowserSession,
+};
+use plumb_protocol::{
+    protocol::{
+        ActPerformParams, ActPerformResult, ErrorKind, Intent, Locator, Node, ProbeMessage, TreeOp,
+    },
+    timeline::{Origin, RunOutcome, Stream},
+    tool::ToolResult,
+};
+use plumb_semantic::{web::WebTree, TreeSource};
+use plumb_timeline::{Hash, TimelineWriter};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
+
+const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
+
+/// The ceiling an action settles within.
+const CEILING: Duration = Duration::from_secs(10);
+
+/// Where both pages have their button.
+const STYLE: &str = "<style>button { position: fixed; left: 40px; top: 40px; \
+                     width: 200px; height: 80px }</style>";
+
+/// A timeline that keeps nothing: these tests read the page, not the run.
+struct Discard;
+
+impl TimelineWriter for Discard {
+    fn run(&self) -> &str {
+        "new-page"
+    }
+    fn append_from(
+        &self,
+        _: Stream,
+        _: Option<&str>,
+        _: Option<&Origin>,
+        _: Value,
+    ) -> ToolResult<u64> {
+        Ok(0)
+    }
+    fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
+        Ok(Hash(format!("sha256:{:064x}", 0)))
+    }
+    fn declare_nondeterminism(&self, _: &str) -> ToolResult<()> {
+        Ok(())
+    }
+    fn finish(&self, _: RunOutcome) -> ToolResult<()> {
+        Ok(())
+    }
+}
+
+/// When the new page has taken over.
+#[derive(Clone, Copy, PartialEq)]
+enum Arrives {
+    /// Loaded by the pointer moving over the button, before the pipeline
+    /// looks again.
+    AfterTheMove,
+    /// Loaded by the page itself after that look, right before the press.
+    BeforeThePress,
+}
+
+/// The browser, waiting at one point of the pipeline for the new page.
+struct Slow {
+    browser: Arc<Browser>,
+    arrives: Arrives,
+    /// The new page.
+    next: String,
+}
+
+impl Slow {
+    async fn new_page(&self) {
+        let on_new_page = async {
+            loop {
+                // Between two pages there may be no probe to answer.
+                let reply = self.browser.probe_call(json!({"type": "snapshot"})).await;
+                if reply.is_ok_and(|r| r["root"]["name"] == "Next") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        within(on_new_page).await;
+    }
+}
+
+#[async_trait]
+impl BrowserSession for Slow {
+    async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.browser.navigate(url).await
+    }
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+        self.browser.add_preload_script(source).await
+    }
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        self.browser.probe_call(command).await
+    }
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        self.browser.next_probe_message().await
+    }
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        let kind = actions[0]["actions"][0]["type"].clone();
+        if kind == "pointerDown" && self.arrives == Arrives::BeforeThePress {
+            self.browser.navigate(&self.next).await?;
+        }
+        self.browser.perform_input(actions).await?;
+        if kind == "pointerMove" && self.arrives == Arrives::AfterTheMove {
+            self.new_page().await;
+        }
+        Ok(())
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        self.browser.capture_frame().await
+    }
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    timeout(Duration::from_secs(60), f)
+        .await
+        .expect("timed out")
+}
+
+/// Serves a page with a "Pay" button, and at `/next` a page that has, at the
+/// same place, a button named `next` that says so when it is pressed. At
+/// `/leaves`, moving the pointer over "Pay" goes to `/next`.
+async fn serve(next: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let html = if buf[..n].starts_with(b"GET /next") {
+                    format!(
+                        "<!doctype html><title>Next</title>{STYLE}\
+                         <button onclick=\"document.querySelector('h1').textContent = \
+                         'Pressed'\">{next}</button><h1>Untouched</h1>"
+                    )
+                } else {
+                    let over = if buf[..n].starts_with(b"GET /leaves") {
+                        "location.href = '/next'"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "<!doctype html><title>First</title>{STYLE}\
+                         <button onmouseover=\"{over}\">Pay</button>"
+                    )
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// What the tap replied, and the heading the browser shows after it.
+struct Tapped {
+    reply: ActResult<ActPerformResult>,
+    heading: String,
+}
+
+/// Taps "Pay", whose page gives way to one with a button named `next`.
+async fn tap_pay(next: &'static str, arrives: Arrives) -> Option<Tapped> {
+    let options = match LaunchOptions::try_from_env() {
+        Ok(options) => options,
+        Err(missing) => {
+            assert!(
+                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                "PLUMB_REQUIRE_BROWSER is set but {missing}"
+            );
+            eprintln!("skipped: {missing}");
+            return None;
+        }
+    };
+    let browser = Arc::new(within(Browser::launch(&options)).await.unwrap());
+    let tree = within(WebTree::install(browser.clone())).await.unwrap();
+    within(browser.add_preload_script(&format!(
+        "(send) => {{\n{IDLE_PROBE}\n\
+         const plumb = (globalThis.__plumbProbe ??= {{\n\
+           handlers: {{}},\n\
+           call(command) {{ return this.handlers[command.type](command); }},\n\
+         }});\n\
+         __plumbIdle.startIdle(window, send, () => plumb.version ?? 1);\n}}"
+    )))
+    .await
+    .unwrap();
+    let site = serve(next).await;
+    let first = match arrives {
+        Arrives::AfterTheMove => format!("{site}leaves"),
+        Arrives::BeforeThePress => site.clone(),
+    };
+    within(browser.navigate(&first)).await.unwrap();
+    within(settle(browser.as_ref(), SettleFrom::Load, CEILING))
+        .await
+        .unwrap();
+
+    let slow = Slow {
+        browser: browser.clone(),
+        arrives,
+        next: format!("{site}next"),
+    };
+    let reply = within(
+        Actor::new(&slow, &tree, &Discard).perform(&ActPerformParams {
+            session: "s".into(),
+            intent: Intent::Tap,
+            locator: Locator {
+                role: Some("button".into()),
+                name: Some("Pay".into()),
+                ..Locator::default()
+            },
+            text: None,
+            max_bytes: None,
+        }),
+    )
+    .await;
+    let (_, root) = within(tree.snapshot()).await.unwrap();
+    let heading = heading(&root).expect("the new page has a heading");
+
+    drop((slow, tree));
+    let browser = Arc::try_unwrap(browser).unwrap_or_else(|_| panic!("browser still shared"));
+    within(browser.close()).await.unwrap();
+    Some(Tapped { reply, heading })
+}
+
+fn heading(node: &Node) -> Option<String> {
+    if node.role == "heading" {
+        return Some(node.name.clone());
+    }
+    node.children.iter().find_map(heading)
+}
+
+#[tokio::test]
+async fn a_page_that_arrives_after_the_move_is_not_pressed_in_the_old_ones_place() {
+    let Some(tapped) = tap_pay("Delete account", Arrives::AfterTheMove).await else {
+        return;
+    };
+    assert_eq!(tapped.heading, "Untouched");
+    let err = tapped.reply.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotFound, "{err:?}");
+}
+
+#[tokio::test]
+async fn a_new_page_with_the_same_button_is_aimed_at_afresh() {
+    let Some(tapped) = tap_pay("Pay", Arrives::AfterTheMove).await else {
+        return;
+    };
+    assert_eq!(tapped.heading, "Pressed");
+    let reply = tapped.reply.unwrap();
+    // The last page's nodes have nothing to do with this one's.
+    assert!(
+        matches!(reply.diff.ops.as_slice(), [TreeOp::Root { .. }]),
+        "{:?}",
+        reply.diff
+    );
+}
+
+#[tokio::test]
+async fn a_press_that_lands_on_a_new_page_is_not_a_pass() {
+    let Some(tapped) = tap_pay("Delete account", Arrives::BeforeThePress).await else {
+        return;
+    };
+    let err = tapped.reply.unwrap_err();
+    assert_eq!(err.data.kind, ErrorKind::NotActionable, "{err:?}");
+    assert!(err.message.contains("new page"), "{err:?}");
+}
