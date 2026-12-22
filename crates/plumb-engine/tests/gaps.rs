@@ -571,12 +571,193 @@ async fn a_base_that_names_nothing_lists_the_ones_that_would() {
 }
 
 #[tokio::test]
-async fn the_unverified_list_asked_for_by_name_is_not_implemented() {
-    let r = Repo::new();
-    let err = r
-        .engine
-        .graph_gaps(against("trunk", &[GapList::Unverified]))
-        .await
-        .unwrap_err();
-    assert_eq!(err.data.kind, ErrorKind::NotImplemented);
+async fn a_changed_function_no_test_checks_is_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node --test"}}"#,
+    );
+    write(".gitignore", "/target\nnode_modules\n");
+    let app = "export function tax(n) {\n  return n / 5;\n}\n\nexport function old(n) {\n  return n;\n}\n";
+    write("shop/main.js", app);
+    let test = |checks: &str| {
+        format!(
+            "import {{ test }} from \"node:test\";\nimport assert from \"node:assert\";\n\
+             import * as shop from \"./main.js\";\ntest(\"works\", () => {{ {checks} }});\n"
+        )
+    };
+    write("shop/main.test.js", &test("shop.tax(5);"));
+    git(d, &["init", "-q", "-b", "trunk"]);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "base"]);
+    let engine = Wired::for_repo(d).unwrap();
+    let affected = || TestRunParams {
+        selection: Selection::Affected,
+        filter: None,
+        max_bytes: None,
+    };
+    let unverified = || async {
+        let params = against("trunk", &[GapList::Unverified]);
+        engine.graph_gaps(params).await.unwrap().unverified.unwrap()
+    };
+
+    let edited = app.replace("n / 5", "n * 0.2");
+    write("shop/main.js", &edited);
+    let found = unverified().await;
+    assert_eq!(
+        lines(&found),
+        [
+            "npm:shop: its tests have not passed on this code, so whether a test checks \
+          tax (shop/main.js:1) is not known"
+        ]
+    );
+    assert_eq!(found[0].next[0].method, Method::TestRun);
+
+    engine.test("t1", affected()).await.unwrap();
+    let found = unverified().await;
+    assert_eq!(
+        lines(&found),
+        ["when tax (shop/main.js:1) returns the wrong thing, the 1 test that runs still passes"],
+        "old did not change"
+    );
+    assert_eq!(found[0].target, "npm:shop");
+    assert_eq!(found[0].tests.as_deref().unwrap(), ["shop::works"]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("shop/main.js")).unwrap(),
+        edited
+    );
+    // Left out unless asked for: it runs tests, and the other lists do not.
+    let all = GraphGapsParams {
+        lists: None,
+        ..against("trunk", &[])
+    };
+    assert_eq!(engine.graph_gaps(all).await.unwrap().unverified, None);
+
+    write("shop/main.test.js", &test("assert.equal(shop.tax(5), 1);"));
+    engine.test("t2", affected()).await.unwrap();
+    assert_eq!(unverified().await, []);
+}
+
+#[tokio::test]
+async fn changed_code_that_no_test_reaches_is_unverified_and_lost_lines_are_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node test.js"}}"#,
+    );
+    write(".gitignore", "/target\n");
+    write("scripts/seed.py", "print(1)\n");
+    write("shop/test.js", "import \"./main.js\";\n");
+    let whole = "export function tax(n) {\n  // over 0\n  if (n < 0) throw n;\n\n  return n;\n}\n";
+    write("shop/main.js", whole);
+    git(d, &["init", "-q", "-b", "trunk"]);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "base"]);
+    write(
+        "shop/main.js",
+        &whole.replace("  if (n < 0) throw n;\n", ""),
+    );
+    write("scripts/seed.py", "print(2)\n");
+    let engine = Wired::for_repo(d).unwrap();
+    let all = TestRunParams {
+        selection: Selection::All,
+        filter: None,
+        max_bytes: None,
+    };
+    engine.test("t1", all).await.unwrap();
+    let params = against("trunk", &[GapList::Unverified]);
+    let found = engine.graph_gaps(params).await.unwrap().unverified.unwrap();
+    assert_eq!(
+        lines(&found),
+        [
+            "when tax (shop/main.js:1) returns the wrong thing, the 1 test that runs still passes",
+            "scripts/seed.py changed, and no target with tests here reads it",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("repo");
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node test.js"}}"#,
+    );
+    write(".gitignore", "/target\n");
+    write("shop/main.js", "export function tax() { return 1; }\n");
+    // Its test passes in the repository and hangs in a copy, which has
+    // no `target`.
+    let pid = dir.path().join("pid");
+    write(
+        "shop/test.js",
+        &format!(
+            "import fs from \"node:fs\";\nimport \"./main.js\";\n\
+             if (!fs.existsSync(\"../target/here\")) {{\n\
+             \x20 fs.writeFileSync({pid:?} + \".new\", `${{process.pid}} ${{process.cwd()}}`);\n\
+             \x20 fs.renameSync({pid:?} + \".new\", {pid:?});\n\
+             \x20 setInterval(() => {{}}, 1000);\n}}\n"
+        ),
+    );
+    write("target/here", "");
+    git(&d, &["init", "-q", "-b", "trunk"]);
+    git(&d, &["add", "."]);
+    git(&d, &["commit", "-q", "-m", "base"]);
+    write("shop/main.js", "export function tax() { return 2; }\n");
+    let engine = std::sync::Arc::new(Wired::for_repo(&d).unwrap());
+    let all = TestRunParams {
+        selection: Selection::All,
+        filter: None,
+        max_bytes: None,
+    };
+    engine.test("t1", all).await.unwrap();
+    let asked = engine.clone();
+    let looking = tokio::spawn(async move {
+        let params = against("trunk", &[GapList::Unverified]);
+        asked.graph_gaps(params).await
+    });
+    let started = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while !pid.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    started.await.expect("the test started in the copy");
+
+    engine.shutdown().await;
+    let text = std::fs::read_to_string(&pid).unwrap();
+    let (pid, copy) = text.split_once(' ').unwrap();
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+    let runs = !stat.is_empty() && !stat.starts_with('Z');
+    if runs {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", pid])
+            .status();
+    }
+    assert!(!runs, "the test in the copy still runs");
+    // Whoever shut it down may exit now.
+    assert!(!Path::new(copy).exists(), "the copy is left behind");
+    let looking = tokio::time::timeout(std::time::Duration::from_secs(5), looking);
+    let _ = looking.await.expect("the list ends");
 }

@@ -37,7 +37,7 @@ pub use browser::{clock_preload_script, idle_preload_script, Launches, CLOCK_PRO
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -80,6 +80,9 @@ pub struct Wired {
     /// The driver keeps state on disk (test results, nextest reports), so
     /// runs take turns: each holds this for its whole length.
     turn: Arc<Mutex<()>>,
+    /// Held for reading while `graph.gaps` looks, which may be in a copy of
+    /// the repository that it then has to remove.
+    asking: Arc<RwLock<()>>,
     store: Store,
     browsers: browser::Browsers,
     /// The slices of browserless sessions.
@@ -184,6 +187,7 @@ impl Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
+            asking: Arc::default(),
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None, world.clone(), root.clone()),
             slices: slice::Slices::new(world.clone(), root.clone()),
@@ -449,9 +453,11 @@ impl Engine for Wired {
     /// more there.
     async fn shutdown(&self) {
         let (driver, turn) = (self.driver.clone(), self.turn.clone());
+        let asking = self.asking.clone();
         let stopping = tokio::task::spawn_blocking(move || {
             driver.stop();
             drop(turn.lock());
+            drop(asking.write());
         });
         self.browsers.shutdown().await;
         self.slices.shutdown().await;
@@ -687,6 +693,25 @@ impl Engine for Wired {
             .await
     }
 
+    async fn blob(&self, hash: &str) -> EngineResult<Vec<u8>> {
+        let none = Error::new(ErrorKind::NotFound, format!("no stored bytes {hash:?}"));
+        let hash = plumb_timeline::Hash(hash.to_owned());
+        if hash.hex().is_err() {
+            return Err(none);
+        }
+        let blobs = self.store.blobs().clone();
+        tokio::task::spawn_blocking(move || {
+            if !blobs.contains(&hash)? {
+                return Err(none);
+            }
+            Ok(blobs.get(&hash)?)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ToolError::Internal(format!("reading stored bytes panicked: {e}")).into())
+        })
+    }
+
     async fn events(&self, params: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
         if self.store.run_info(&params.run).is_err() {
             return Err(
@@ -763,8 +788,9 @@ impl Engine for Wired {
 
     async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        let world = self.world.clone();
+        let (world, asking) = (self.world.clone(), self.asking.clone());
         tokio::task::spawn_blocking(move || {
+            let _asking = asking.read();
             gaps::gaps(&driver, &store, &root, world.as_ref(), &params)
         })
         .await
