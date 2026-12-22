@@ -54,6 +54,11 @@ and is taped. Re-record when the client starts asking for something
 new or a service's answers change, and review the tape changes with the
 change that needed them. Recording needs Postgres, so not as root.
 
+The `API: ...` tests below run the services anyway. When recording they
+write down what pricing answered the cart, each answer with the hash of the
+code that gave it. Those are `provisional` until someone who has read them
+says `"status": "accepted"` and who they are (`accepted_by`) in the tape.
+
 ## The tests across both services
 
 `suite/services.e2e.ts` tests the two services together. Each `API: ...`

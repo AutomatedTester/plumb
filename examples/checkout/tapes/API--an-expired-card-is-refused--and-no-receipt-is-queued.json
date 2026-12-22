@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "test": "@plumb/checkout::API: an expired card is refused, and no receipt is queued",
+  "recorded_at": "2026-12-22T01:27:46Z",
+  "entries": [
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:7b73a8d7421d92560d096c4936f194deefc1fe9c36e0c3295afc9e3c9d5c39c2",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [], \"subtotal_cents\": 0, \"discount\": null, \"tax_cents\": 0, \"total_cents\": 0, \"currency\": \"GBP\"}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:7b73a8d7421d92560d096c4936f194deefc1fe9c36e0c3295afc9e3c9d5c39c2",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[{\"sku\":\"MUG\",\"quantity\":2}]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [{\"sku\": \"MUG\", \"name\": \"Enamel mug\", \"quantity\": 2, \"unit_cents\": 1200, \"line_cents\": 2400}], \"subtotal_cents\": 2400, \"discount\": null, \"tax_cents\": 480, \"total_cents\": 2880, \"currency\": \"GBP\"}"
+      }
+    },
+    {
+      "provenance": {
+        "service": "pricing",
+        "code": "sha256:7b73a8d7421d92560d096c4936f194deefc1fe9c36e0c3295afc9e3c9d5c39c2",
+        "status": "provisional"
+      },
+      "request": {
+        "method": "POST",
+        "url": "http://pricing/quote",
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json"
+        },
+        "body": "{\"lines\":[{\"sku\":\"MUG\",\"quantity\":2}]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "date": "Thu, 01 Jan 2026 09:00:00 GMT",
+          "server": "Python/3.13 aiohttp/3.14.5"
+        },
+        "body": "{\"lines\": [{\"sku\": \"MUG\", \"name\": \"Enamel mug\", \"quantity\": 2, \"unit_cents\": 1200, \"line_cents\": 2400}], \"subtotal_cents\": 2400, \"discount\": null, \"tax_cents\": 480, \"total_cents\": 2880, \"currency\": \"GBP\"}"
+      }
+    }
+  ]
+}

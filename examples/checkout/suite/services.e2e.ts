@@ -4,7 +4,7 @@
 // and the files of a suite run side by side.
 import assert from "node:assert/strict";
 import { expect, type Session } from "../../../client/ts/src/index.ts";
-import { apiSuite, apiTest as test } from "../harness/harness.ts";
+import { apiSuite, test, wholeTest } from "../harness/harness.ts";
 
 const { start, open, finish, compare } = apiSuite();
 
@@ -83,7 +83,7 @@ test("API: with pricing cut off, the cart says so, the same way every time", asy
   assert.equal((await compare(runs[1]!, runs[0]!)).outcome, "same");
 });
 
-test("whole: paying in the browser reaches both services, the same way every time", async () => {
+wholeTest("whole: paying in the browser reaches both services, the same way every time", async () => {
   const runs: string[] = [];
   for (const _ of ["one run", "another"]) {
     const checkout = await open();
@@ -103,7 +103,7 @@ test("whole: paying in the browser reaches both services, the same way every tim
   assert.equal(diverged.outcome, "same", diverged.first?.line);
 });
 
-test("whole: an expired card is declined, and no receipt is queued", async () => {
+wholeTest("whole: an expired card is declined, and no receipt is queued", async () => {
   const checkout = await open();
   await checkout.add("Enamel mug").tap();
   await checkout.card("Visa ending 0005, expired 11/2025").tap();
