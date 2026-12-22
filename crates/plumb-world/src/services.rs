@@ -315,8 +315,8 @@ struct State {
     /// Set once the recording was taken: later calls are not on it.
     taken: bool,
     /// The tape's entries given to a call so far, whether or not the call
-    /// has heard its answer.
-    from_tape: Vec<usize>,
+    /// has heard its answer, each with what the call asked.
+    from_tape: Vec<(usize, TapeRequest)>,
     faults: Faults,
     now_ms: Option<f64>,
     /// The held calls, each with what it asked and what lets it go on.
@@ -713,7 +713,14 @@ impl ServiceGate {
 
     /// The entries of the test's tape that calls were given so far.
     pub fn from_tape(&self) -> Vec<usize> {
-        self.shared.lock().from_tape.clone()
+        let state = self.shared.lock();
+        state.from_tape.iter().map(|(entry, _)| *entry).collect()
+    }
+
+    /// The same after the first `seen`, each with what its call asked.
+    pub fn asked_of_tape(&self, seen: usize) -> Vec<(usize, TapeRequest)> {
+        let state = self.shared.lock();
+        state.from_tape.iter().skip(seen).cloned().collect()
     }
 
     /// The place on the tape of a request asked now, among the calls this
@@ -969,7 +976,8 @@ impl Shared {
                 Some(AnsweredBy::Fixture { name }),
             ),
             Decision::Tape { entry } => {
-                self.lock().from_tape.push(entry);
+                let request = taped_request(&asked, &url);
+                self.lock().from_tape.push((entry, request));
                 let tape = self.options.tape.as_ref().expect("a tape decision has one");
                 (
                     given(taped_answer(&tape.entries[entry])),
