@@ -234,7 +234,8 @@ impl Driver {
     }
 
     /// Runs tests. `all` runs every test; `affected` skips each node whose
-    /// hash is unchanged since a run where all its tests passed. `filter`
+    /// hash is unchanged since a run where all its tests passed and none was
+    /// a tool error. `filter`
     /// keeps the targets whose id contains it.
     ///
     /// Tests run in two waves, cheapest evidence first: those that need no
@@ -789,7 +790,7 @@ impl Results {
             .collect();
         let mut reason = format!("blocked: {}", causes.join("; "));
         let last = self.nodes.get(&node.id);
-        if last.is_some_and(|l| l.hash == node.hash && !l.passed()) {
+        if last.is_some_and(|l| l.hash == node.hash && l.failed()) {
             reason += "; it failed when last run on this code";
         }
         let mut names: Vec<String> = last
@@ -828,10 +829,22 @@ pub(crate) struct NodeResult {
 }
 
 impl NodeResult {
+    /// Whether there is no need to run the tests again on the same inputs.
+    /// One that Plumb could not run says nothing of them, and a harness that
+    /// reports it as a TODO has it skipped with the tool error as the reason.
     pub(crate) fn passed(&self) -> bool {
-        self.items
-            .iter()
-            .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
+        self.items.iter().all(|i| match i.outcome {
+            ItemOutcome::Pass => true,
+            ItemOutcome::Skipped => !i
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("tool_error")),
+            _ => false,
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.items.iter().any(|i| i.outcome == ItemOutcome::Fail)
     }
 }
 
