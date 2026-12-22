@@ -370,7 +370,9 @@ function summarizeAction(body: Record<string, unknown>): string {
   if (body["source"] === "plumb") {
     return body["event"] === "snapshot.restored"
       ? `restored snapshot ${String(body["name"])} (${String(body["bytes"])} bytes)`
-      : `plumb: ${String(body["event"])}`;
+      : body["event"] === "http.sent"
+        ? `send ${String(body["method"])} ${String(body["path"])} to ${String(body["service"])}`
+        : `plumb: ${String(body["event"])}`;
   }
   const intent = String(body["intent"]);
   const locator = body["locator"] ? describeLocator(body["locator"] as LocatorLike) : "";
@@ -445,7 +447,7 @@ function summarizeNetwork(b: Record<string, unknown>): string {
       return `${what} refused: no fixture, tape or pass-through answers it`;
     default: {
       const by = b["answered_by"] as AnsweredBy | undefined;
-      return `${what} ${String(b["status"])} (${String(b["duration_ms"])} ms)${by ? ` from ${describeAnswer(by)}` : ""}`;
+      return `${what} ${String(b["status"])}${b["duration_ms"] === undefined ? "" : ` (${String(b["duration_ms"])} ms)`}${by ? ` from ${describeAnswer(by)}` : ""}`;
     }
   }
 }
