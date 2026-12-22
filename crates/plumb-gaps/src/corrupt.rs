@@ -51,6 +51,21 @@ pub struct Function {
     pub returns: bool,
     /// The whole file, with only this function's output corrupted.
     pub corrupted: String,
+    /// The file changed at the same places, in much the same words, so that
+    /// it does what it did: whatever fails with this reads the code and
+    /// does not run it, as a linter does.
+    pub same: String,
+    /// When it returns a value, two more ways for it to be wrong.
+    pub silent: Option<Silent>,
+}
+
+/// A function that gives nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Silent {
+    /// It still does what it does before that.
+    pub after_all: String,
+    /// It does nothing.
+    pub at_once: String,
 }
 
 /// What changed lines are in.
@@ -292,33 +307,61 @@ struct Edit {
 fn corrupt(language: Language, source: &str, function: Node) -> Option<Function> {
     let name = named(function, source)?;
     let body = function.child_by_field_name("body")?;
-    let mut edits = Vec::new();
     let mut returned = Vec::new();
-    if function.kind() == "arrow_function" && body.kind() != "statement_block" {
+    let is_expression = function.kind() == "arrow_function" && body.kind() != "statement_block";
+    if is_expression {
         returned.push(body);
     } else {
         returns(body, &mut returned);
     }
     let yields = holds_yield(body);
-    for value in &returned {
-        let text = source.get(value.byte_range())?;
-        edits.push(Edit {
+    let with = |edits: Vec<Edit>| {
+        let mut text = source.to_owned();
+        for edit in edits.iter().rev() {
+            text.replace_range(edit.from..edit.to, &edit.text);
+        }
+        text
+    };
+    let each = |made: &dyn Fn(&str) -> String| {
+        let edit = |value: &Node| Edit {
             from: value.start_byte(),
             to: value.end_byte(),
-            text: wrong(language, text),
-        });
-    }
+            text: made(&source[value.byte_range()]),
+        };
+        with(returned.iter().map(edit).collect())
+    };
     // What a generator returns is seldom read: what it yields is its output.
-    if edits.is_empty() || yields {
+    let gives = !returned.is_empty() && !yields;
+    let (corrupted, same, silent) = if gives {
+        let at_once = match is_expression {
+            true => each(&|_| nothing(language).into()),
+            false => with(vec![first(
+                language,
+                source,
+                body,
+                true,
+                nothing(language),
+            )?]),
+        };
+        let silent = Silent {
+            after_all: each(&|v| silenced(language, v)),
+            at_once,
+        };
+        (
+            each(&|v| wrong(language, v, false)),
+            each(&|v| wrong(language, v, true)),
+            Some(silent),
+        )
+    } else {
         if is_empty(body) {
             return None;
         }
-        edits = vec![do_nothing(language, source, body)?];
-    }
-    let mut corrupted = source.to_owned();
-    for edit in edits.iter().rev() {
-        corrupted.replace_range(edit.from..edit.to, &edit.text);
-    }
+        (
+            with(vec![first(language, source, body, true, "")?]),
+            with(vec![first(language, source, body, false, "")?]),
+            None,
+        )
+    };
     let mut name = name.to_owned();
     let mut outer = function.parent();
     while let Some(n) = outer {
@@ -336,8 +379,10 @@ fn corrupt(language: Language, source: &str, function: Node) -> Option<Function>
     Some(Function {
         name,
         line: function.start_position().row + 1,
-        returns: !returned.is_empty() && !yields,
+        returns: gives,
         corrupted,
+        same,
+        silent,
     })
 }
 
@@ -383,15 +428,20 @@ fn is_empty(body: Node) -> bool {
     empty
 }
 
-/// A `return` before anything else in `body`.
-fn do_nothing(language: Language, source: &str, body: Node) -> Option<Edit> {
+/// A `return` of `value` before anything else in `body`, or if it is not to
+/// `end` there, what looks like one.
+fn first(language: Language, source: &str, body: Node, end: bool, value: &str) -> Option<Edit> {
     if language != Language::Python {
         let at = body.start_byte() + 1;
         // Behind a condition, or a type checker may say the rest is dead.
         return Some(Edit {
             from: at,
             to: at,
-            text: " if (Number(\"1\")) return;".into(),
+            text: format!(
+                " if (Number(\"{}\")) return {value};",
+                if end { 1 } else { 0 }
+            )
+            .replace("return ;", "return;"),
         });
     }
     let mut cursor = body.walk();
@@ -404,10 +454,11 @@ fn do_nothing(language: Language, source: &str, body: Node) -> Option<Edit> {
     let at = first.start_byte();
     let line = source[..at].rfind('\n').map_or(0, |i| i + 1);
     let indent = &source[line..at];
+    let word = if end { "return" } else { "pass" };
     let text = if indent.trim().is_empty() {
-        format!("return\n{indent}")
+        format!("{word}\n{indent}")
     } else {
-        "return; ".to_owned()
+        format!("{word}; ")
     };
     Some(Edit {
         from: at,
@@ -416,37 +467,69 @@ fn do_nothing(language: Language, source: &str, body: Node) -> Option<Edit> {
     })
 }
 
-/// `value`, an expression, made wrong when it runs. It is on one line, so
-/// every other line keeps its number.
-fn wrong(language: Language, value: &str) -> String {
+/// No value.
+fn nothing(language: Language) -> &'static str {
+    match language {
+        Language::Python => "None",
+        Language::JavaScript => "undefined",
+        Language::TypeScript | Language::Tsx => "(undefined as any)",
+    }
+}
+
+/// `value` worked out, and then not given.
+fn silenced(language: Language, value: &str) -> String {
+    let drop = "return v && typeof v.then === \"function\" ? v.then(() => undefined) : undefined;";
+    match language {
+        Language::Python => format!("(lambda v: None)(({value}))"),
+        Language::JavaScript => format!("(function (v) {{ {drop} }})(({value}))"),
+        Language::TypeScript | Language::Tsx => {
+            format!("((function (v: any): any {{ {drop} }})(({value})) as any)")
+        }
+    }
+}
+
+/// `value`, an expression, made wrong when it runs, or kept the `same`. It
+/// is on one line, so every other line keeps its number.
+fn wrong(language: Language, value: &str, same: bool) -> String {
     match language {
         Language::Python => format!(
-            "(lambda w: lambda v: w(w, v))(lambda w, v: \
+            "(lambda w: lambda v: {}w(w, v))(lambda w, v: \
              (not v) if isinstance(v, bool) \
              else (v + 1 if v == v and v + 1 != v else 0) if isinstance(v, (int, float)) \
              else v + \"~\" if isinstance(v, str) \
              else v + b\"~\" if isinstance(v, bytes) \
              else ({{k: w(w, x) for k, x in v.items()}} or {{\"~\": 1}}) if type(v) is dict \
              else type(v)([w(w, x) for x in v] or [\"~\"]) if type(v) in (list, tuple, set) \
-             else \"~\" if v is None else None)(({value}))"
+             else \"~\" if v is None else None)(({value}))",
+            if same { "v if True else " } else { "" }
         ),
-        Language::JavaScript => format!("({})(({value}))", javascript("v", "")),
+        Language::JavaScript => {
+            format!("({})(({value}))", javascript("v", "", same))
+        }
         Language::TypeScript | Language::Tsx => {
-            format!("(({})(({value})) as any)", javascript("v: any", ": any"))
+            format!(
+                "(({})(({value})) as any)",
+                javascript("v: any", ": any", same)
+            )
         }
     }
 }
 
 /// The function that makes a value wrong. `v` declares its parameter and
 /// `any` its result.
-fn javascript(v: &str, any: &str) -> String {
+fn javascript(v: &str, any: &str, same: bool) -> String {
+    let keep = if same {
+        "if (Number(\"1\")) return v; "
+    } else {
+        ""
+    };
     let pair = if any.is_empty() {
         "[k, x]"
     } else {
         "[k, x]: any"
     };
     format!(
-        "function w({v}){any} {{ \
+        "function w({v}){any} {{ {keep}\
          if (typeof v === \"number\") return Object.is(v + 1, v) ? 0 : v + 1; \
          if (typeof v === \"bigint\") return ~v; \
          if (typeof v === \"string\") return v + \"~\"; \

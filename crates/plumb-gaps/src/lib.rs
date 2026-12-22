@@ -13,9 +13,16 @@
 //! The copy is what makes this safe, and what can make it wrong: a test
 //! that reads the original, or an old build, never sees the corruption, and
 //! seems not to notice it. So what the tests read is built again after each
-//! change, and the copy leads nowhere back (see [`copy`]). A test that fails
-//! can leave something behind that makes the next fail too, so a failure
-//! after another counts only if the same tests pass on the code as it is.
+//! change, and the copy leads nowhere back (see [`copy`]). A test of wrong
+//! code can leave something behind that makes the next fail too, so after
+//! the first a failure counts only if the same tests pass on the code as it
+//! is. A linter among the tests would fail on any change, so they first have
+//! to pass on code that is written differently and does the same.
+//!
+//! A returned value nothing reads, as a web framework ignores a handler's,
+//! can be wrong and harm nobody. So when no test notices one, the function
+//! gives nothing instead: if they do not notice that either, what counts is
+//! whether they notice it doing nothing at all.
 
 pub mod copy;
 pub mod corrupt;
@@ -109,6 +116,7 @@ enum Ran {
     Broken(String),
 }
 
+const AGAIN: &str = "the code as it is does not build again in a copy of the repository";
 const TIME_UP: &str = "the time for checking was up";
 
 /// Corrupts each function `changed` touches and says whether the tests of
@@ -176,12 +184,14 @@ pub fn check(
             continue;
         };
         for function in found.functions {
+            let mut returns = function.returns;
             let unfit = nodes.iter().find_map(|n| unfit(n));
             let verdict = unfit.unwrap_or_else(|| {
                 if Instant::now() >= until {
                     return unknown(TIME_UP);
                 }
                 loop {
+                    let fresh = bench.is_none();
                     let made = bench.get_or_insert_with(|| {
                         Bench::new(root, until, open).map_err(|e| e.to_string())
                     });
@@ -192,8 +202,14 @@ pub fn check(
                         }
                     };
                     match made.verdict(&nodes, &file.path, source, &function) {
-                        Ok(Some(verdict)) => return verdict,
-                        // Not twice: nothing has failed in a fresh one.
+                        Ok(Some((verdict, gives))) => {
+                            returns = gives;
+                            return verdict;
+                        }
+                        Ok(None) if fresh => {
+                            bench = None;
+                            return unknown("what its tests leave behind makes them fail again");
+                        }
                         Ok(None) => bench = None,
                         Err(e) => {
                             let why = made.copy.unplaced(&e.to_string());
@@ -205,7 +221,7 @@ pub fn check(
                     }
                 }
             });
-            say(&function.name, function.line, function.returns, verdict);
+            say(&function.name, function.line, returns, verdict);
         }
         if let Some(line) = found.outside {
             let why = "only functions are checked this way, and not constructors";
@@ -241,8 +257,8 @@ struct Bench {
     /// The file last corrupted. It is as it was again, but what was built
     /// from it is not.
     stale: Option<String>,
-    /// Whether a test failed or was stopped here: it may have left behind
-    /// what makes others fail.
+    /// Whether tests of wrong code ran here: they may have left behind what
+    /// makes others fail.
     littered: bool,
     /// Whether a file could not be put back as it was.
     spoilt: bool,
@@ -269,70 +285,146 @@ impl Bench {
         })
     }
 
-    /// `None` when it takes a fresh copy to tell.
+    /// The verdict, and whether it is of a wrong value or of the function
+    /// doing nothing. `None` when it takes a fresh copy to tell.
     fn verdict(
         &mut self,
         nodes: &[&Reached],
         path: &str,
         source: &str,
         function: &Function,
-    ) -> ToolResult<Option<Verdict>> {
+    ) -> ToolResult<Option<(Verdict, bool)>> {
         let unknown = |node: &Reached, why: &str| {
-            Ok(Some(Verdict::Unknown {
-                node: node.node.clone(),
-                why: why.into(),
-            }))
+            let node = node.node.clone();
+            let why = why.into();
+            Ok(Some((Verdict::Unknown { node, why }, function.returns)))
         };
         if self.copy.read(path)? != source {
             return unknown(nodes[0], "a file was edited meanwhile");
         }
         let another = |stale: &String| stale != path;
-        let again = "the code as it is does not build again in a copy of the repository";
         if self.stale.as_ref().is_some_and(another) && !self.rebuild()? {
-            return unknown(nodes[0], again);
+            return unknown(nodes[0], AGAIN);
         }
         // A test that fails in the copy anyway would seem to notice
         // everything.
-        for node in nodes {
-            if !self.sound.contains_key(&node.node) {
-                // Built from the last corruption of this same file.
-                if !self.rebuild()? {
-                    return unknown(node, again);
+        let new: Vec<&&Reached> = nodes
+            .iter()
+            .filter(|n| !self.sound.contains_key(&n.node))
+            .collect();
+        if !new.is_empty() {
+            let ran = self.with(path, source, &function.same, |bench| {
+                if !bench.build(path)? {
+                    return Ok(None);
                 }
-                let works = match self.run(node, None) {
+                Ok(Some(
+                    new.iter().map(|n| bench.run(n, None)).collect::<Vec<_>>(),
+                ))
+            })?;
+            let Some(ran) = ran else {
+                return match self.rebuild()? {
+                    true => unknown(nodes[0], "written differently, it does not build"),
+                    false => unknown(nodes[0], AGAIN),
+                };
+            };
+            for (node, ran) in new.into_iter().zip(ran) {
+                let works = match ran {
                     Ran::Passed { took, .. } => Ok(took),
-                    Ran::Failed if self.littered => return Ok(None),
-                    Ran::Failed => Err("its tests fail in a copy of the repository".into()),
                     Ran::Stopped | Ran::TimeUp => Err(TIME_UP.into()),
-                    Ran::Broken(why) => Err(format!("in a copy of the repository, {why}")),
+                    Ran::Failed if self.littered => return Ok(None),
+                    Ran::Failed | Ran::Broken(_) => {
+                        if !self.rebuild()? {
+                            return unknown(node, AGAIN);
+                        }
+                        Err(match self.run(node, None) {
+                            Ran::Passed { .. } => {
+                                "its tests also check how the code is written, as a linter does"
+                                    .into()
+                            }
+                            Ran::Failed => "its tests fail in a copy of the repository".into(),
+                            Ran::Stopped | Ran::TimeUp => TIME_UP.into(),
+                            Ran::Broken(why) => format!("in a copy of the repository, {why}"),
+                        })
+                    }
                 };
                 self.sound.insert(node.node.clone(), works);
             }
+        }
+        for node in nodes {
             if let Err(why) = &self.sound[&node.node] {
                 return unknown(node, why);
             }
         }
+        let Some(verdict) = self.attempt(nodes, path, source, &function.corrupted)? else {
+            return Ok(None);
+        };
+        let unnoticed = |v: &Verdict| matches!(v, Verdict::Unnoticed { .. });
+        let (true, Some(silent)) = (unnoticed(&verdict), &function.silent) else {
+            return Ok(Some((verdict, function.returns)));
+        };
+        match self.attempt(nodes, path, source, &silent.after_all)? {
+            None => return Ok(None),
+            Some(v) if unnoticed(&v) => {}
+            // Something reads it, and no test what it reads.
+            Some(_) => return Ok(Some((verdict, true))),
+        }
+        Ok(match self.attempt(nodes, path, source, &silent.at_once)? {
+            None => None,
+            Some(Verdict::Unknown { .. }) => Some((verdict, true)),
+            Some(nothing) => Some((nothing, false)),
+        })
+    }
+
+    /// Runs `during` with `text` in the file at `path`, and puts `source`
+    /// back.
+    fn with<T>(
+        &mut self,
+        path: &str,
+        source: &str,
+        text: &str,
+        during: impl FnOnce(&Bench) -> ToolResult<T>,
+    ) -> ToolResult<T> {
         self.stale = Some(path.to_owned());
-        let said = match self.copy.write(path, &function.corrupted) {
-            Ok(()) => self.noticed(nodes, path),
+        let said = match self.copy.write(path, text) {
+            Ok(()) => during(self),
             Err(e) => Err(e),
         };
         self.spoilt = true;
         self.copy.write(path, source)?;
         self.spoilt = false;
-        let node = match said? {
+        said
+    }
+
+    /// What `nodes` make of `path` holding `text`, which is wrong. `None`
+    /// when it takes a fresh copy to tell.
+    fn attempt(
+        &mut self,
+        nodes: &[&Reached],
+        path: &str,
+        source: &str,
+        text: &str,
+    ) -> ToolResult<Option<Verdict>> {
+        let said = self.with(path, source, text, |bench| bench.noticed(nodes, path))?;
+        let littered = std::mem::replace(&mut self.littered, true);
+        let node = match said {
             Said::That(verdict) => return Ok(Some(verdict)),
             Said::Failed(node) => node,
         };
-        // Whether it fails for the function, or for what another failure
+        // Whether it fails for the function, or for what an earlier test
         // left behind: then it fails on the code as it is as well.
-        if std::mem::replace(&mut self.littered, true) {
+        if littered {
+            let unknown = |why: &str| {
+                Ok(Some(Verdict::Unknown {
+                    node: node.node.clone(),
+                    why: why.into(),
+                }))
+            };
             if !self.rebuild()? {
-                return unknown(node, again);
+                return unknown(AGAIN);
             }
             match self.run(node, None) {
                 Ran::Passed { .. } => {}
-                Ran::TimeUp => return unknown(node, TIME_UP),
+                Ran::TimeUp => return unknown(TIME_UP),
                 _ => return Ok(None),
             }
         }
