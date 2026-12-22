@@ -5,13 +5,14 @@
 //! the repository as it was.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
 };
 
 use clap::ValueEnum;
 use plumb_protocol::skills::BLOCK_MARKERS;
-use plumb_skills::{is_ours, Library};
+use plumb_skills::{is_ours, Library, MARK};
 
 use crate::{BAD_REQUEST, FAIL, TOOL_ERROR};
 
@@ -37,8 +38,9 @@ enum Change {
 #[derive(Default)]
 struct Plan {
     changes: Vec<(String, Change)>,
-    /// Files a person wrote or changed where Plumb has one.
-    kept: Vec<String>,
+    /// Files a person wrote or changed where Plumb has or had one, and what
+    /// to say of each.
+    kept: Vec<(String, &'static str)>,
     errors: Vec<String>,
     /// Where each path planned so far really is: two names may be links to
     /// one file.
@@ -72,35 +74,40 @@ pub fn init(root: &Path, agents: Option<Vec<Agents>>, check: bool) -> u8 {
         eprintln!("plumb: nothing was written");
         return BAD_REQUEST;
     }
+    // Told once it is all done: a pipe that closes must not stop it halfway.
+    let mut said = format!("in {}\n", root.display());
+    let mut failed = false;
     for (path, change) in &plan.changes {
-        if !check {
-            if let Err(e) = apply(root, path, change) {
-                eprintln!("plumb: cannot write {path}: {e}");
-                return TOOL_ERROR;
-            }
-        }
         let (did, would) = match change {
             Change::Write(_) => ("wrote", "write"),
             Change::Update(_) => ("changed", "change"),
             Change::Remove => ("removed", "remove"),
         };
         if check {
-            println!("would {would} {path}");
+            said.push_str(&format!("would {would} {path}\n"));
+        } else if let Err(e) = apply(root, path, change) {
+            eprintln!("plumb: cannot {would} {path}: {e}");
+            failed = true;
+            break;
         } else {
-            println!("{did} {path}");
+            said.push_str(&format!("{did} {path}\n"));
         }
     }
-    for path in &plan.kept {
-        println!("kept {path}: it is not as Plumb wrote it. Delete it to get Plumb's");
+    for (path, why) in &plan.kept {
+        said.push_str(&format!("kept {path}: {why}\n"));
     }
     if plan.changes.is_empty() {
-        println!("nothing to change");
+        said.push_str("nothing to change\n");
     }
     if !agents.contains(&Agents::Claude) && !library.subagents.is_empty() {
-        println!(
+        said.push_str(
             "left out the subagents: only Claude Code can hold them to their capabilities. Add \
-             them with --agents agents,claude"
+             them with --agents agents,claude\n",
         );
+    }
+    let _ = io::stdout().write_all(said.as_bytes());
+    if failed {
+        return TOOL_ERROR;
     }
     if check && !plan.changes.is_empty() {
         FAIL
@@ -130,7 +137,7 @@ fn plan(root: &Path, agents: &[Agents], library: &Library) -> Result<Plan, (Stri
         for name in names(root, ".claude/agents")? {
             let path = format!(".claude/agents/{name}");
             if name.ends_with(".md") && !files.iter().any(|(p, _)| *p == path) {
-                plan.gone(root, &path)?;
+                plan.gone(root, ".claude/agents", &name);
             }
         }
         // A file that is not there or is AGENTS.md itself needs no pointer.
@@ -153,9 +160,8 @@ impl Plan {
     /// outside the repository, which is an error, or already planned.
     fn place(&mut self, root: &Path, path: &str) -> Option<PathBuf> {
         let Some(real) = real(root, path) else {
-            self.errors.push(format!(
-                "{path} leads out of the repository through a link, or to nothing"
-            ));
+            self.errors
+                .push(format!("{path} leads out of the repository through a link"));
             return None;
         };
         if self.seen.contains(&real) {
@@ -199,7 +205,7 @@ impl Plan {
         }
         for name in names(root, dir)? {
             if !library.skills.iter().any(|s| s.name == name) {
-                self.gone(root, &format!("{dir}/{name}/SKILL.md"))?;
+                self.gone(root, dir, &format!("{name}/SKILL.md"));
             }
         }
         Ok(())
@@ -221,7 +227,10 @@ impl Plan {
                     Change::Update(text.into())
                 }
                 _ => {
-                    self.kept.push(path.into());
+                    self.kept.push((
+                        path.into(),
+                        "it is not as Plumb wrote it. Delete it to get Plumb's",
+                    ));
                     return Ok(());
                 }
             },
@@ -230,29 +239,41 @@ impl Plan {
         Ok(())
     }
 
-    /// A file named as Plumb's are that Plumb does not ship: removed if it
-    /// is as Plumb wrote it.
-    fn gone(&mut self, root: &Path, path: &str) -> Result<(), (String, io::Error)> {
-        // A link is a person's, wherever it leads.
-        let inside = real(root, path).is_some_and(|at| !self.seen.contains(&at));
-        let link = fs::symlink_metadata(root.join(path)).is_ok_and(|m| m.is_symlink());
-        if !inside || link {
-            return Ok(());
+    /// `rest` in `dir`, which is named as Plumb's are but is not shipped:
+    /// removed if it is as Plumb wrote it. What cannot be read as a file of
+    /// Plumb's is not one.
+    fn gone(&mut self, root: &Path, dir: &str, rest: &str) {
+        // A link below `dir` is a person's, wherever it leads.
+        let own = real(root, dir).map(|dir| dir.join(rest));
+        let path = format!("{dir}/{rest}");
+        let Some(at) = real(root, &path).filter(|at| Some(at) == own.as_ref()) else {
+            return;
+        };
+        if self.seen.contains(&at) {
+            return;
         }
-        let old = contents(&root.join(path)).map_err(|e| (path.to_string(), e))?;
-        if old
-            .and_then(|old| String::from_utf8(old).ok())
-            .is_some_and(|old| is_ours(&old))
-        {
-            self.changes.push((path.into(), Change::Remove));
+        let Ok(old) = fs::read_to_string(&at) else {
+            return;
+        };
+        if is_ours(&old) {
+            self.changes.push((path, Change::Remove));
+        } else if old.lines().nth(1).is_some_and(|l| l.starts_with(MARK)) {
+            self.kept.push((
+                path,
+                "Plumb no longer ships it, and it is not as Plumb wrote it",
+            ));
         }
-        Ok(())
+        self.seen.push(at);
     }
 }
 
 /// `old` with `block` as its one block. Everything outside it is kept as
 /// it is.
 fn with_block(old: &[u8], block: &str, unless: Option<&str>) -> Result<Vec<u8>, String> {
+    // UTF-16, say: what is added would be read as something else.
+    if old.contains(&0) || old.starts_with(&[0xff, 0xfe]) || old.starts_with(&[0xfe, 0xff]) {
+        return Err("is not UTF-8 text: save it as UTF-8, then run plumb init again".into());
+    }
     let [begin, end] = BLOCK_MARKERS;
     // Each marker's line: which one, and where it starts and ends.
     let mut found: Vec<(&str, usize, usize)> = Vec::new();
@@ -261,14 +282,13 @@ fn with_block(old: &[u8], block: &str, unless: Option<&str>) -> Result<Vec<u8>, 
     for line in old.split_inclusive(|b| *b == b'\n') {
         let start = at;
         at += line.len();
-        let text = line.strip_suffix(b"\n").unwrap_or(line);
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let text = line.trim_ascii_end();
         for marker in [begin, end] {
             if text == marker.as_bytes() {
                 found.push((marker, start, at));
             }
         }
-        told |= unless.is_some_and(|line| text.trim_ascii() == line.as_bytes());
+        told |= unless.is_some_and(|line| text.trim_ascii_start() == line.as_bytes());
     }
     let first = old.iter().position(|b| *b == b'\n');
     let crlf = first.is_some_and(|i| i > 0 && old[i - 1] == b'\r');
@@ -314,9 +334,15 @@ fn real(root: &Path, path: &str) -> Option<PathBuf> {
             return None;
         };
         at.push(part);
-        // A link to nothing is there, but leads nowhere that can be told.
         if fs::symlink_metadata(&at).is_ok() {
-            at = at.canonicalize().ok()?;
+            at = match at.canonicalize() {
+                Ok(there) => there,
+                // A link to what is not there yet: it would be made there.
+                Err(_) => {
+                    let to = at.parent()?.join(fs::read_link(&at).ok()?);
+                    to.parent()?.canonicalize().ok()?.join(to.file_name()?)
+                }
+            };
         }
     }
     at.starts_with(&root).then_some(at)
@@ -348,13 +374,15 @@ fn names(root: &Path, dir: &str) -> Result<Vec<String>, (String, io::Error)> {
 }
 
 fn apply(root: &Path, path: &str, change: &Change) -> io::Result<()> {
-    let at = root.join(path);
+    // Links on the way stay links: the file they lead to is replaced.
+    let at = real(root, path)
+        .ok_or_else(|| io::Error::other("it leads out of the repository through a link"))?;
     match change {
         Change::Write(bytes) | Change::Update(bytes) => {
             if let Some(dir) = at.parent() {
                 fs::create_dir_all(dir)?;
             }
-            fs::write(at, bytes)
+            replace(&at, bytes)
         }
         Change::Remove => {
             fs::remove_file(&at)?;
@@ -368,4 +396,27 @@ fn apply(root: &Path, path: &str, change: &Change) -> io::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Puts `bytes` in place of the file at `at` in one step, so that a stop on
+/// the way leaves the old file whole.
+fn replace(at: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    let new = at.with_file_name(format!(".{name}.plumb-{}", std::process::id()));
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&new)?;
+        file.write_all(bytes)?;
+        if let Ok(old) = fs::metadata(at) {
+            fs::set_permissions(&new, old.permissions())?;
+        }
+        file.sync_all()?;
+        fs::rename(&new, at)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
 }
