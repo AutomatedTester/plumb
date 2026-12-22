@@ -4,7 +4,9 @@
 //! what the probes record, and moves every process's clock together.
 //!
 //! A session opens with the services it runs. A token admits one
-//! connection per process (`hello`'s `pid`). A service is idle when every
+//! connection at a time per process (`hello`'s `pid`): a later one from the
+//! same process, which ran `exec` after a launcher loaded the probe, takes
+//! the place of the earlier. A service is idle when every
 //! one of its connected processes is idle, leaving out periodic work; its
 //! clock has moved when every process's has.
 
@@ -107,8 +109,6 @@ struct Session {
     clock: SessionClock,
     /// Each service the session runs, with its periodic work.
     services: BTreeMap<String, Vec<PeriodicWork>>,
-    /// The processes a token has admitted, by service and pid.
-    admitted: BTreeSet<(String, u64)>,
     processes: BTreeMap<(String, u64), Process>,
 }
 
@@ -193,7 +193,6 @@ impl Hub {
             Session {
                 clock,
                 services,
-                admitted: BTreeSet::new(),
                 processes: BTreeMap::new(),
             },
         );
@@ -413,7 +412,10 @@ impl Hub {
             let Some(s) = state.sessions.get_mut(&session) else {
                 return;
             };
-            s.processes.insert(
+            // A later hello from the same process (one that ran exec, which
+            // keeps its pid) takes the place of its earlier connection. The
+            // earlier one is closed, and its pending replies end with it.
+            let earlier = s.processes.insert(
                 (service.clone(), pid),
                 Process {
                     conn,
@@ -423,6 +425,11 @@ impl Hub {
                     replies: BTreeMap::new(),
                 },
             );
+            if let Some(earlier) = earlier {
+                let _ = earlier.commands.send(refuse(
+                    "replaced by a later connection from the same process",
+                ));
+            }
             conn
         };
         let _ = tx.send(Message::Text(welcome.into()));
@@ -457,15 +464,22 @@ impl Hub {
     }
 
     /// Forgets a connection that has ended; its pending replies end with it.
+    /// One a later connection from the same process replaced is already
+    /// forgotten, and its end is not the process's.
     fn gone(&self, session: String, service: String, pid: u64, conn: u64) {
-        {
+        let current = {
             let mut state = self.lock();
-            if let Some(s) = state.sessions.get_mut(&session) {
-                let key = (service.clone(), pid);
-                if s.processes.get(&key).is_some_and(|p| p.conn == conn) {
+            let key = (service.clone(), pid);
+            match state.sessions.get_mut(&session) {
+                Some(s) if s.processes.get(&key).is_some_and(|p| p.conn == conn) => {
                     s.processes.remove(&key);
+                    true
                 }
+                _ => false,
             }
+        };
+        if !current {
+            return;
         }
         let _ = self.events.send(HubEvent::Disconnected {
             session,
@@ -505,9 +519,6 @@ impl Hub {
             return Err(format!("the token is not one for service {service}"));
         };
         let s = state.sessions.get_mut(&session).expect("found above");
-        if !s.admitted.insert((service.clone(), pid)) {
-            return Err(format!("the token was already used by process {pid}"));
-        }
         let welcome = ServiceProbeCommand::Welcome {
             session: session.clone(),
             clock: s.clock.clock,

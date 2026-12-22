@@ -350,21 +350,40 @@ async fn a_later_hello_from_the_same_process_replaces_its_connection() {
     // its pid: the service's own probe says hello again.
     let (hub, mut events, url) = hub().await;
     let (mut launcher, _) = connect(&url, &hub, "cart", 7).await;
-    assert!(matches!(events.recv().await.unwrap(), HubEvent::Connected { pid: 7, .. }));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        HubEvent::Connected { pid: 7, .. }
+    ));
     send(&mut launcher, json!({ "type": "work", "items": [{ "kind": "other", "id": "launching" }], "next_due_ms": null })).await;
     until(&hub, || !hub.idle("s1")).await;
     let (mut service, welcome) = connect(&url, &hub, "cart", 7).await;
     assert_eq!(welcome["type"], "welcome");
-    assert!(next(&mut launcher).await.is_err(), "the earlier connection is closed");
     assert!(
-        matches!(events.recv().await.unwrap(), HubEvent::Connected { pid: 7, .. }),
+        next(&mut launcher).await.is_err(),
+        "the earlier connection is closed"
+    );
+    assert!(
+        matches!(
+            events.recv().await.unwrap(),
+            HubEvent::Connected { pid: 7, .. }
+        ),
         "the replaced connection's end is not a disconnect"
     );
     // Until the new connection reports its work, the process is busy; the
     // launcher's work is gone with it.
-    send(&mut service, json!({ "type": "work", "items": [], "next_due_ms": null })).await;
+    send(
+        &mut service,
+        json!({ "type": "work", "items": [], "next_due_ms": null }),
+    )
+    .await;
     until(&hub, || hub.idle("s1")).await;
-    assert_eq!(hub.connected("s1").into_iter().collect::<Vec<_>>(), ["cart"]);
+    assert_eq!(
+        hub.connected("s1").into_iter().collect::<Vec<_>>(),
+        ["cart"]
+    );
     drop(service);
-    assert!(matches!(events.recv().await.unwrap(), HubEvent::Disconnected { pid: 7, .. }));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        HubEvent::Disconnected { pid: 7, .. }
+    ));
 }
