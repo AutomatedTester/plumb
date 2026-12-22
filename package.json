@@ -3,7 +3,7 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "workspaces": ["client/ts", "probe/web", "probe/node", "probe/python", "probe/conformance", "liveview", "e2e", "examples/checkout"],
+  "workspaces": ["client/ts", "probe/web", "probe/node", "probe/conformance", "liveview", "e2e", "examples/checkout"],
   "scripts": {
     "build": "npm run build --workspaces",
     "typecheck": "npm run typecheck --workspaces",
