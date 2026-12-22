@@ -95,7 +95,7 @@ impl Engine for Slice {
         })
     }
 
-    async fn write_test(&self, _: &PromoteTarget, _: &str) -> EngineResult<Written> {
+    async fn write_test(&self, _: &Session, _: &PromoteTarget, _: &str) -> EngineResult<Written> {
         Ok(Written::default())
     }
 }
@@ -216,8 +216,9 @@ async fn a_fork_of_a_browserless_run_is_browserless_and_sends_its_requests_again
     assert_eq!(fork["replayed"], 2);
     let started = engine.started.lock().unwrap()[1].clone();
     assert_eq!(started.client, SessionClient::None);
-    // The engine finds the test's world by the run it was forked from.
-    assert_eq!(started.test, None);
+    // A fork opens in its run's test, whose world it runs in; the engine
+    // knows from `fork` that it is not a run of that test.
+    assert_eq!(started.test.as_deref(), Some("@acme/shop::prices a cart"));
     assert_eq!(started.fork.unwrap().run, run);
     let sent = engine.sent.lock().unwrap();
     let again: Vec<&str> = sent

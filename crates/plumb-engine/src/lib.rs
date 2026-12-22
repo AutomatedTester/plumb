@@ -707,14 +707,53 @@ impl Engine for Wired {
         promote::target(&self.root, session, params)
     }
 
-    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
-        let (root, target, code) = (self.root.clone(), target.clone(), code.to_owned());
-        tokio::task::spawn_blocking(move || promote::write(&root, &target, &code))
-            .await
-            .unwrap_or_else(|e| {
-                Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
-            })?;
-        Ok(Written::default())
+    async fn write_test(
+        &self,
+        session: &Session,
+        target: &PromoteTarget,
+        code: &str,
+    ) -> EngineResult<Written> {
+        // The entries the session's requests were answered from, which
+        // the promoted test replays under its own name.
+        let Some(used) = self.browsers.tape_entries(session) else {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {:?} records its tape from the real network, and the tape is \
+                     written only when the session ends, so a promoted test would have none of \
+                     its requests: promote a session on a daemon that replays tapes",
+                    session.id
+                ),
+            ));
+        };
+        let (root, world, target, code) = (
+            self.root.clone(),
+            self.world.clone(),
+            target.clone(),
+            code.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let tape = promote::tape(&root, world.as_ref(), &used, &target.test)?;
+            // The tape first, never over one already there: a refusal
+            // leaves nothing, and a test is never left without its tape.
+            if let Some(tape) = &tape {
+                promote::write_tape(tape)?;
+            }
+            if let Err(e) = promote::write(&root, &target, &code) {
+                if let Some(tape) = &tape {
+                    let _ = std::fs::remove_file(&tape.path);
+                }
+                return Err(e);
+            }
+            Ok(Written {
+                tape: tape.map(|t| t.name),
+                snapshot: None,
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
+        })
     }
 }
 
