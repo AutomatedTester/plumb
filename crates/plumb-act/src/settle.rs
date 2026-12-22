@@ -51,7 +51,7 @@ pub struct Settled {
 /// Reads probe messages until the app is idle. If it is still busy at the
 /// ceiling, fails with `not_idle` naming what was pending.
 ///
-/// The wait ends by dropping the `next_probe_message` future at the
+/// The wait ends by dropping the `next_probe_message_from` future at the
 /// ceiling, so the browser session must not lose a message when that
 /// future is dropped (a `tokio::sync::mpsc` receiver is safe).
 pub async fn settle(

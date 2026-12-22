@@ -180,8 +180,8 @@ pub(crate) async fn perform(
         Intent::Scroll => false,
     };
 
-    let document = actor.browser.document().await?;
     let (to_version, after) = actor.tree.snapshot().await?;
+    let document = actor.browser.document().await?;
     let (first_document, from_version, before) =
         first.expect("the loop takes at least one snapshot");
     let diff = if navigated || document != first_document {
