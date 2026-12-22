@@ -3,7 +3,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use plumb_protocol::world::{Tape, TapeEntry, TapeStatus};
+use base64::Engine as _;
+use plumb_protocol::world::{BodyEncoding, Tape, TapeEntry, TapeStatus};
 
 use crate::WorldError;
 
@@ -192,6 +193,17 @@ pub fn provisional(tape: &Tape) -> impl Iterator<Item = usize> + '_ {
             status == Some(TapeStatus::Provisional)
         })
         .map(|(at, _)| at)
+}
+
+/// The bytes of a body on a tape, or why it has none.
+pub fn body(body: Option<&str>, encoding: Option<BodyEncoding>) -> Result<Vec<u8>, String> {
+    let body = body.unwrap_or_default();
+    match encoding {
+        Some(BodyEncoding::Base64) => base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .map_err(|e| format!("the tape's body is not base64: {e}")),
+        _ => Ok(body.as_bytes().to_vec()),
+    }
 }
 
 /// Writes a tape, creating its directories. The JSON is pretty-printed

@@ -1,0 +1,459 @@
+//! `contract.check` (`spec/services.md`, "Contracts between services"):
+//! whether a service still keeps what the tests' tapes hold it to, without
+//! running any of those tests.
+//!
+//! Each tape that holds an answer of the service's is checked on its own:
+//! the service starts alone, in the world of the tape's test and on fresh
+//! databases, is sent each request it answered, in order, and has its own
+//! calls answered from the same tape. That makes a run of its own, which
+//! names no test; the check's run lists them.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use plumb_build::files;
+use plumb_daemon::engine::{EngineResult, Session};
+use plumb_protocol::{
+    protocol::{
+        Choice, ContractCheckParams, ContractCheckResult, ContractDirection, ContractFinding,
+        Error, ErrorKind, ExchangeSide, HttpSendParams, Outcome, SessionClient,
+    },
+    timeline::{RunOutcome, Stream},
+    tool::ToolError,
+    world::{
+        BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapeResponse, World, REDACTED,
+    },
+};
+use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
+use plumb_world::{drift, services::SendError, tape};
+use serde_json::json;
+
+use crate::{
+    slice::{Slices, PLUMBS_HEADERS},
+    world, Wired,
+};
+
+fn internal(message: impl Into<String>) -> ToolError {
+    ToolError::Internal(message.into())
+}
+
+/// A tape that holds answers of the service's, by its path from the root.
+struct Held {
+    path: String,
+    tape: Tape,
+}
+
+/// What a check needs of the engine.
+struct Check {
+    slices: Arc<Slices>,
+    store: Store,
+    world: Option<World>,
+    service: String,
+    /// The check's own run.
+    run: String,
+    options: RunOptions,
+}
+
+pub(crate) async fn check(
+    engine: &Wired,
+    params: ContractCheckParams,
+) -> EngineResult<ContractCheckResult> {
+    let service = params.service;
+    let declared = world::services(&engine.root)?.services.unwrap_or_default();
+    if !declared.contains_key(&service) {
+        let mut error = Error::new(
+            ErrorKind::NotFound,
+            format!("no service is named {service}"),
+        );
+        let choices = declared.into_keys().map(|value| Choice {
+            value,
+            detail: None,
+        });
+        error.data.choices = Some(choices.collect());
+        return Err(error);
+    }
+    if params.direction == ContractDirection::Sender {
+        let what = "contract.check of the calls a service makes (direction sender)";
+        return Err(ToolError::NotImplemented(what).into());
+    }
+    let (root, world) = (engine.root.clone(), engine.world.clone());
+    let find = move || find(&root, world.as_ref(), params.tapes.as_deref());
+    let found = tokio::task::spawn_blocking(find)
+        .await
+        .map_err(|e| internal(format!("looking for tapes: {e}")))??;
+    let answered = |held: &Held| held.tape.entries.iter().any(|e| answers(e, &service));
+    let tapes: Vec<Held> = found.into_iter().filter(answered).collect();
+    if tapes.is_empty() {
+        let why = format!(
+            "no tape holds an answer of {service}'s, so there is no contract to check: record a \
+             test whose slice runs {service} and a service that calls it, with \
+             plumb up --record-tapes"
+        );
+        return Err(internal(why).into());
+    }
+    let check = Check {
+        slices: engine.slices.clone(),
+        store: engine.store.clone(),
+        world: engine.world.clone(),
+        service,
+        run: run_id(),
+        options: engine.run_options().await,
+    };
+    // On a task of its own: a caller that goes away leaves no service
+    // running with nobody to stop it.
+    tokio::spawn(check.all(tapes))
+        .await
+        .map_err(|e| internal(format!("checking contracts: {e}")))?
+}
+
+/// A run id no other daemon on this repository gives.
+fn run_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let at = at.map_or(0, |d| d.as_nanos() as u64);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("contract-{at:x}p{:x}-{n}", std::process::id())
+}
+
+fn answers(entry: &TapeEntry, service: &str) -> bool {
+    let provenance = entry.provenance.as_ref();
+    provenance.is_some_and(|p| p.service == service)
+}
+
+/// The tapes at `paths`, or else every tape: the files of each npm
+/// package's tapes directory.
+fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineResult<Vec<Held>> {
+    let mut found = BTreeSet::new();
+    if let Some(paths) = paths {
+        for path in paths {
+            let within = Path::new(path).components();
+            let mut within = within.filter(|c| *c != Component::CurDir).peekable();
+            let inside = within.peek().is_some();
+            if !inside || within.any(|c| !matches!(c, Component::Normal(_))) {
+                return Err(Error::new(
+                    ErrorKind::InvalidParams,
+                    format!("a tape is named by its path from the repository root, not {path:?}"),
+                ));
+            }
+            if !root.join(path).is_file() {
+                let why = format!("no tape at {path}");
+                return Err(Error::new(ErrorKind::NotFound, why));
+            }
+            found.insert(root.join(path));
+        }
+    } else {
+        let overrides = world.iter().flat_map(|w| w.overrides.iter().flatten());
+        let dirs = overrides.map(|o| o.tapes.as_ref());
+        let dirs = dirs.chain([world.and_then(|w| w.tapes.as_ref())]);
+        let dirs = dirs.map(|t| t.and_then(|t| t.dir.clone()).unwrap_or("tapes".into()));
+        let dirs: BTreeSet<String> = dirs.collect();
+        for manifest in files::walk_code(root)? {
+            let Some(package) = manifest
+                .parent()
+                .filter(|_| manifest.ends_with("package.json"))
+            else {
+                continue;
+            };
+            for dir in &dirs {
+                let Ok(tapes) = std::fs::read_dir(package.join(dir)) else {
+                    continue;
+                };
+                let tapes = tapes.flatten().map(|f| f.path());
+                found.extend(tapes.filter(|f| f.extension().is_some_and(|e| e == "json")));
+            }
+        }
+    }
+    let read = |path: PathBuf| {
+        let tape = tape::read(&path).map_err(ToolError::from)?;
+        let name = path.strip_prefix(root).unwrap_or(&path);
+        // `./` and `\` are ways of writing the same path.
+        let name = name.components().map(|c| c.as_os_str().to_string_lossy());
+        let path = name.collect::<Vec<_>>().join("/");
+        Ok(tape.map(|tape| Held { path, tape }))
+    };
+    found
+        .into_iter()
+        .filter_map(|p| read(p).transpose())
+        .collect()
+}
+
+/// How the check of one tape went: how many exchanges were compared, and
+/// those that broke their contract.
+#[derive(Default)]
+struct Checked {
+    exchanges: u64,
+    findings: Vec<ContractFinding>,
+}
+
+impl Check {
+    async fn all(self, tapes: Vec<Held>) -> EngineResult<ContractCheckResult> {
+        let writer = self.store.create_run(&self.run, self.options())?;
+        let mut all = Checked::default();
+        let mut failed: Option<Error> = None;
+        for (n, held) in tapes.iter().enumerate() {
+            let run = format!("{}-{}", self.run, n + 1);
+            let checked = self.one(&run, held).await;
+            let (outcome, reason) = match &checked {
+                Err(e) => (Outcome::ToolError, Some(e.message.clone())),
+                Ok(checked) => match checked.findings.first() {
+                    Some(first) => (Outcome::Fail, Some(first.line.clone())),
+                    None => (Outcome::Pass, None),
+                },
+            };
+            let item = json!({"item": held.path, "outcome": outcome, "reason": reason, "run": run});
+            writer.append(Stream::Log, None, item)?;
+            match checked {
+                Ok(checked) => {
+                    all.exchanges += checked.exchanges;
+                    all.findings.extend(checked.findings);
+                }
+                // The other tapes can still say what broke.
+                Err(mut e) => {
+                    e.message = format!("{}: {}", held.path, e.message);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        let outcome = match (all.findings.is_empty(), &failed) {
+            (false, _) => (Outcome::Fail, RunOutcome::Fail),
+            (true, Some(_)) => (Outcome::ToolError, RunOutcome::ToolError),
+            (true, None) => (Outcome::Pass, RunOutcome::Pass),
+        };
+        writer.finish(outcome.1)?;
+        match failed {
+            Some(e) if all.findings.is_empty() => Err(e),
+            _ => Ok(ContractCheckResult {
+                outcome: outcome.0,
+                run: self.run,
+                checked: all.exchanges,
+                findings: all.findings,
+                bytes: 0,
+                handles: None,
+            }),
+        }
+    }
+
+    fn options(&self) -> RunOptions {
+        RunOptions {
+            started_at: self.options.started_at.clone(),
+            commit: self.options.commit.clone(),
+            ..RunOptions::default()
+        }
+    }
+
+    async fn one(&self, run: &str, held: &Held) -> EngineResult<Checked> {
+        let session = Session {
+            id: run.to_owned(),
+            run: run.to_owned(),
+            test: None,
+            client: SessionClient::None,
+            capabilities: Vec::new(),
+            fork: None,
+        };
+        let world = world::for_session(self.world.as_ref(), Some(&held.tape.test));
+        let fill = world.as_ref().and_then(|w| w.redact.as_ref());
+        let fill = fill.and_then(|r| r.fill.clone()).unwrap_or_default();
+        let tape = (&held.tape, &*held.path);
+        self.slices
+            .start_alone(
+                &self.store,
+                &session,
+                self.options(),
+                &self.service,
+                tape,
+                world,
+            )
+            .await?;
+        let checked = self.replay(&session, held, &fill).await;
+        match &checked {
+            Ok(checked) if checked.findings.is_empty() => {}
+            Ok(_) => self.slices.failed(&session),
+            Err(e) => self.slices.tool_error(&session, &e.message),
+        }
+        self.slices.end(&session).await?;
+        checked
+    }
+
+    /// Sends the service each request it answered, and compares.
+    async fn replay(
+        &self,
+        session: &Session,
+        held: &Held,
+        fill: &BTreeMap<String, String>,
+    ) -> EngineResult<Checked> {
+        let mut checked = Checked::default();
+        for (at, entry) in held.tape.entries.iter().enumerate() {
+            if !answers(entry, &self.service) {
+                continue;
+            }
+            let request = &entry.request;
+            let path = path_of(&request.url);
+            let body = decoded(request.body.as_deref(), request.encoding)?;
+            let sent = HttpSendParams {
+                session: session.id.clone(),
+                service: self.service.clone(),
+                method: request.method.clone(),
+                path: path.to_owned(),
+                headers: recorded_headers(request),
+                body: None,
+                text: request.body.clone().filter(|_| request.encoding.is_none()),
+                max_bytes: None,
+            };
+            let headers = headers(request, fill, |var| std::env::var(var).ok())?;
+            let live = self.slices.live_of(session)?;
+            let answer = live.exchange(sent, headers, body).await?;
+            drop(live);
+            checked.exchanges += 1;
+            let (broken, now) = match answer {
+                Some(Ok(answer)) => {
+                    let now = answer.taped();
+                    let broken = drift::broken(&entry.response, &now);
+                    (broken.map(|change| change.to_string()), Some(now))
+                }
+                Some(Err(SendError::Service(why))) => (Some(format!("no answer: {why}")), None),
+                Some(Err(e)) => return Err(internal(e.to_string()).into()),
+                None => (
+                    Some("no answer: it waits for something no timer brings".into()),
+                    None,
+                ),
+            };
+            if let Some(broken) = broken {
+                checked.findings.push(ContractFinding {
+                    tape: held.path.clone(),
+                    entry: at as u64,
+                    side: ExchangeSide::Response,
+                    line: format!("{} {path}: {broken}", request.method),
+                    recorded: self.kept(Some(&entry.response))?,
+                    actual: self.kept(now.as_ref())?,
+                });
+            }
+        }
+        Ok(checked)
+    }
+
+    /// Keeps a response's body as a blob, if it has one.
+    fn kept(&self, response: Option<&TapeResponse>) -> EngineResult<Option<String>> {
+        let Some(response) = response else {
+            return Ok(None);
+        };
+        let body = decoded(response.body.as_deref(), response.encoding)?;
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let Hash(hash) = self.store.blobs().put(&body)?;
+        Ok(Some(hash))
+    }
+}
+
+/// The path and query of a taped URL, `http://<service>/...`.
+fn path_of(url: &str) -> &str {
+    let after = url.split_once("://").map_or(url, |(_, rest)| rest);
+    after.find('/').map_or("/", |at| &after[at..])
+}
+
+fn decoded(body: Option<&str>, encoding: Option<BodyEncoding>) -> EngineResult<Vec<u8>> {
+    tape::body(body, encoding).map_err(|e| internal(e).into())
+}
+
+/// Every value of the taped request's headers but those Plumb sets.
+fn taped_headers(request: &TapeRequest) -> impl Iterator<Item = (&String, &String)> {
+    let headers = request.headers.iter().flatten();
+    headers
+        .filter(|(name, _)| !PLUMBS_HEADERS.iter().any(|p| name.eq_ignore_ascii_case(p)))
+        .flat_map(|(name, value)| {
+            let values = match value {
+                HeaderValue::One(value) => std::slice::from_ref(value),
+                HeaderValue::Many(values) => values,
+            };
+            values.iter().map(move |value| (name, value))
+        })
+}
+
+/// The headers as the run records them: a redacted one stays redacted.
+fn recorded_headers(request: &TapeRequest) -> Option<BTreeMap<String, String>> {
+    let mut all: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in taped_headers(request) {
+        let joined = all.entry(name.clone());
+        joined
+            .and_modify(|all| *all = format!("{all}, {value}"))
+            .or_insert_with(|| value.clone());
+    }
+    (!all.is_empty()).then_some(all)
+}
+
+/// The headers to send. One that is redacted has the value of the variable
+/// `fill` names for it, which `var` reads, or is left out when it names none.
+fn headers(
+    request: &TapeRequest,
+    fill: &BTreeMap<String, String>,
+    var: impl Fn(&str) -> Option<String>,
+) -> EngineResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (name, value) in taped_headers(request) {
+        if value != REDACTED {
+            out.push((name.clone(), value.clone()));
+            continue;
+        }
+        let named = fill.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+        let Some((_, variable)) = named else {
+            continue;
+        };
+        let value = var(variable).ok_or_else(|| {
+            internal(format!(
+                "the header {name} is redacted on the tape, and {variable}, which [world].redact \
+                 fills it from, is not set"
+            ))
+        })?;
+        out.push((name.clone(), value));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redacted_header_is_filled_or_left_out() {
+        let one = |v: &str| HeaderValue::One(v.into());
+        let request = TapeRequest {
+            method: "GET".into(),
+            url: "http://pricing/quote?n=1".into(),
+            headers: Some(BTreeMap::from([
+                (
+                    "accept".into(),
+                    HeaderValue::Many(vec!["a".into(), "b".into()]),
+                ),
+                ("authorization".into(), one(REDACTED)),
+                ("cookie".into(), one(REDACTED)),
+                ("traceparent".into(), one("00-1-2-01")),
+            ])),
+            body: None,
+            encoding: None,
+        };
+        let fill = BTreeMap::from([("Authorization".to_owned(), "TOKEN".to_owned())]);
+        let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        assert_eq!(
+            headers(&request, &fill, |name| Some(format!("${name}"))).unwrap(),
+            [
+                pair("accept", "a"),
+                pair("accept", "b"),
+                pair("authorization", "$TOKEN"),
+            ]
+        );
+        let unset = headers(&request, &fill, |_| None).unwrap_err();
+        assert!(unset.message.contains("TOKEN"), "{unset:?}");
+        // The run never holds what filled it.
+        let recorded = recorded_headers(&request).unwrap();
+        assert_eq!(recorded["authorization"], REDACTED);
+        assert_eq!(recorded["accept"], "a, b");
+        assert_eq!(path_of(&request.url), "/quote?n=1");
+        assert_eq!(path_of("http://pricing"), "/");
+    }
+}

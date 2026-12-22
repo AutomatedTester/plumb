@@ -10,7 +10,7 @@ use plumb_protocol::{
     tool::{ToolError, ToolResult},
     world::{
         BodyEncoding, Fixture, FixtureResponse, HeaderValue, RequestMatch, Tape, TapeEntry,
-        TapeRequest, TapeResponse, World,
+        TapeRequest, TapeResponse, World, REDACTED,
     },
 };
 
@@ -118,6 +118,69 @@ pub fn compare(taped: &TapeResponse, live: &TapeResponse) -> Vec<Change> {
         }
     }
     changes
+}
+
+/// The first way `now` breaks the contract `recorded` stands for, if it
+/// does (spec/services.md, "Contracts between services"): another status, a
+/// key that is gone or a value of another JSON type. New keys are allowed,
+/// null matches any type, the items of an array are held to the shape of
+/// the first one recorded, and a redacted value equals any. A body that is
+/// not JSON is held to its media type.
+pub fn broken(recorded: &TapeResponse, now: &TapeResponse) -> Option<Change> {
+    if recorded.status != now.status {
+        return Some(Change::Status {
+            taped: recorded.status,
+            live: now.status,
+        });
+    }
+    let (taped, live) = (content_type(recorded), content_type(now));
+    let was = match json_body(recorded) {
+        Some(Ok(was)) if is_json(&taped) => was,
+        // No body promises no more than its status.
+        None => return None,
+        _ => return (taped != live).then_some(Change::ContentType { taped, live }),
+    };
+    if !is_json(&live) && json_body(now).is_some() {
+        return Some(Change::ContentType { taped, live });
+    }
+    let not_json = |live: &str| Change::Type {
+        path: "$".into(),
+        taped: Shape::of(&was).kinds_text(),
+        live: live.into(),
+    };
+    match json_body(now) {
+        Some(Ok(now)) => first_broken("$", &was, &now),
+        Some(Err(())) => Some(not_json("not JSON")),
+        None => Some(not_json("no body")),
+    }
+}
+
+fn first_broken(path: &str, was: &Value, now: &Value) -> Option<Change> {
+    let any = |v: &Value| v.is_null() || v == REDACTED;
+    if any(was) || any(now) {
+        return None;
+    }
+    match (was, now) {
+        (Value::Object(was), Value::Object(now)) => was.iter().find_map(|(key, was)| {
+            let path = format!("{path}.{key}");
+            match now.get(key) {
+                Some(now) => first_broken(&path, was, now),
+                None => Some(Change::Removed { path }),
+            }
+        }),
+        (Value::Array(was), Value::Array(now)) => {
+            let (path, was) = (format!("{path}[]"), was.first()?);
+            now.iter().find_map(|now| first_broken(&path, was, now))
+        }
+        _ => {
+            let (taped, live) = (Shape::of(was).kinds_text(), Shape::of(now).kinds_text());
+            (taped != live).then(|| Change::Type {
+                path: path.to_owned(),
+                taped,
+                live,
+            })
+        }
+    }
 }
 
 /// The media type, lower case, without parameters; empty when absent.
@@ -528,6 +591,92 @@ mod tests {
 
     fn json(body: &str) -> TapeResponse {
         response(200, Some("application/json; charset=utf-8"), body)
+    }
+
+    #[test]
+    fn a_contract_is_the_shape_of_what_was_recorded() {
+        let broken = |was: &Value, now: &Value| {
+            let broken = broken(&json(&was.to_string()), &json(&now.to_string()));
+            broken.map(|change| change.to_string())
+        };
+        for (was, now) in [
+            (
+                serde_json::json!({"a": 1}),
+                serde_json::json!({"a": 2.5, "b": 3}),
+            ),
+            (
+                serde_json::json!({"a": null}),
+                serde_json::json!({"a": "x"}),
+            ),
+            (
+                serde_json::json!({"a": "x"}),
+                serde_json::json!({"a": null}),
+            ),
+            (serde_json::json!([]), serde_json::json!([1])),
+            (serde_json::json!([{"a": 1}, 2]), serde_json::json!([])),
+            // Only the first item's shape is promised.
+            (serde_json::json!([1, "x"]), serde_json::json!([2, 3])),
+            (
+                serde_json::json!({"a": "plumb:redacted"}),
+                serde_json::json!({"a": 7}),
+            ),
+        ] {
+            assert_eq!(broken(&was, &now), None, "{was} {now}");
+        }
+        for (was, now, line) in [
+            (
+                serde_json::json!({"a": 1}),
+                serde_json::json!({"b": 1}),
+                "$.a is gone",
+            ),
+            (
+                serde_json::json!([{"a": 1}]),
+                serde_json::json!([{"a": 1}, {}]),
+                "$[].a is gone",
+            ),
+            (
+                serde_json::json!([1, "x"]),
+                serde_json::json!([2, "x"]),
+                "$[] was number, now string",
+            ),
+            (
+                serde_json::json!({"a": {}}),
+                serde_json::json!({"a": []}),
+                "$.a was object, now array",
+            ),
+        ] {
+            assert_eq!(broken(&was, &now).as_deref(), Some(line), "{was} {now}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_json_promises_its_status_and_media_type() {
+        let text = |kind: &str, body: &str| response(200, Some(kind), body);
+        let page = text("text/html", "<p>");
+        assert_eq!(
+            broken(&page, &text("text/html; charset=utf-8", "<b>")),
+            None
+        );
+        let broken = |was: &TapeResponse, now: &TapeResponse| broken(was, now).unwrap().to_string();
+        assert_eq!(
+            broken(&page, &text("text/plain", "<p>")),
+            "content type was text/html, now text/plain"
+        );
+        assert_eq!(
+            broken(&text("application/json", "{}"), &page),
+            "content type was application/json, now text/html"
+        );
+        assert_eq!(
+            broken(
+                &text("application/json", "{}"),
+                &text("application/json", "<p>")
+            ),
+            "$ was object, now not JSON"
+        );
+        assert_eq!(
+            broken(&response(204, None, ""), &response(500, None, "")),
+            "status was 204, now 500"
+        );
     }
 
     #[test]

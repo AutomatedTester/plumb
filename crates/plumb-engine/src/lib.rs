@@ -18,6 +18,7 @@
 
 mod browser;
 mod components;
+mod contracts;
 mod front;
 mod gate;
 mod promote;
@@ -44,11 +45,11 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
-        ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
-        DivergeResult, Error, ErrorKind, HttpSendParams, HttpSendResult, ItemOutcome, Method,
-        NextCall, Node, Outcome, ProbeAccess, RunItem, SessionClient, SessionPromoteParams,
-        SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
-        TestRunParams, TimelineQueryParams,
+        ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult,
+        ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, Error, ErrorKind,
+        HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node, Outcome, ProbeAccess,
+        RunItem, SessionClient, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -75,7 +76,7 @@ pub struct Wired {
     store: Store,
     browsers: browser::Browsers,
     /// The slices of browserless sessions.
-    slices: slice::Slices,
+    slices: Arc<slice::Slices>,
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
@@ -177,7 +178,7 @@ impl Wired {
             turn: Arc::new(Mutex::new(())),
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None, world.clone(), root.clone()),
-            slices: slice::Slices::new(world.clone(), root.clone()),
+            slices: Arc::new(slice::Slices::new(world.clone(), root.clone())),
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
@@ -231,9 +232,10 @@ impl Wired {
     /// may be served at another origin each time.
     pub fn recording_tapes(self) -> Wired {
         snapshots::forget_recordings(&self.store);
+        let slices = slice::Slices::new(self.world.clone(), self.root.clone());
         Wired {
             browsers: self.browsers.recording_tapes(),
-            slices: self.slices.recording_tapes(),
+            slices: Arc::new(slices.recording_tapes()),
             ..self
         }
     }
@@ -557,6 +559,13 @@ impl Engine for Wired {
         self.browsers
             .assert_history(&self.store, session, params)
             .await
+    }
+
+    async fn contract_check(
+        &self,
+        params: ContractCheckParams,
+    ) -> EngineResult<ContractCheckResult> {
+        contracts::check(self, params).await
     }
 
     async fn clock_advance(
