@@ -29,21 +29,28 @@ impl Step {
                 | Method::ClockAdvance
                 | Method::SnapshotRestore
                 | Method::AppLifecycle
+                | Method::HttpSend
+                | Method::ComponentMount
         )
     }
 }
 
 /// Whether a call of `method` that answered `result` belongs in a
 /// promoted test: it acts on the app or its world, or checks it, and it
-/// passed. Reads (`tree.get`, `clock.now`) and saves leave no step.
+/// passed. Reads (`tree.get`, `clock.now`) and saves leave no step. A
+/// request sent is kept however the service answered: the answer is the
+/// app's, and the test repeats the request.
 pub fn kept(method: Method, result: &Value) -> bool {
     match method {
         Method::ActPerform | Method::AssertState | Method::AssertHistory => {
             result.get("outcome").and_then(Value::as_str) == Some("pass")
         }
-        Method::AppOpen | Method::ClockAdvance | Method::SnapshotRestore | Method::AppLifecycle => {
-            true
-        }
+        Method::AppOpen
+        | Method::ClockAdvance
+        | Method::SnapshotRestore
+        | Method::AppLifecycle
+        | Method::HttpSend
+        | Method::ComponentMount => true,
         _ => false,
     }
 }
@@ -218,6 +225,25 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
                 text("predicate")
             )]
         }
+        Method::HttpSend => {
+            // How much of the answer the session read is not the test's.
+            let mut request = rest(p);
+            request.remove("service");
+            request.remove("max_bytes");
+            vec![format!(
+                "await session.send({}, {});",
+                lit(text("service")),
+                js(&Value::Object(request))
+            )]
+        }
+        Method::ComponentMount => match p.get("props") {
+            Some(props) => vec![format!(
+                "await session.mount({}, {});",
+                lit(text("component")),
+                js(props)
+            )],
+            None => vec![format!("await session.mount({});", lit(text("component")))],
+        },
         Method::AppLifecycle => {
             vec![format!(
                 "await session.lifecycle({});",

@@ -397,13 +397,13 @@ impl Daemon {
                     step.method.as_str()
                 )
             };
+            // An action that no longer passes ends the fork; how a service
+            // answered a replayed request is the app's to show, not a
+            // failure to replay.
             let failed = match self.call_on(entry.clone(), step.method, call).await {
                 Ok(result)
-                    if result
-                        .get("outcome")
-                        .and_then(Value::as_str)
-                        .unwrap_or("pass")
-                        == "pass" =>
+                    if step.method != Method::ActPerform
+                        || result.get("outcome").and_then(Value::as_str) == Some("pass") =>
                 {
                     None
                 }
