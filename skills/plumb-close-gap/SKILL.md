@@ -39,11 +39,11 @@ ends with it. So first run `{{command up}}` in the background, and add
    the lists were cut: read the rest with `{{tool handle.read}}`. Then, by list:
 
    - `{{value GapList run}}`: unless the line says `no failures on this code`,
-     make its next call and list again.
+     make its `{{field GapFinding next}}` call and list again.
    - `{{value GapList blocked}}`: fix the failure it names, and list again.
    - `{{value GapList unexercised}}`: take each through the steps below. A line
-     that says something is not known, or cannot be told, is not a gap yet.
-     Make its next call. If it has none, report it.
+     that says something is not known, or cannot be told, is not a gap yet:
+     make its `{{field GapFinding next}}` call, or report it if it has none.
 
 3. **Start where it is on screen.** Make the finding's first
    `{{field GapFinding next}}` call, exactly as given. `{{tool session.fork}}`
@@ -92,14 +92,16 @@ ends with it. So first run `{{command up}}` in the background, and add
    {{call session.end {"session": "<session>"}}}
    ```
 
-   Read `{{field session.promote code}}`: only assertions that passed are in
-   it, so check that yours is. Commit the file at
-   `{{field session.promote path}}` with its `{{field session.promote tape}}`.
+   The reply's `{{field session.promote code}}` holds only the assertions that
+   passed: check that yours is there. Keep the file at
+   `{{field session.promote path}}` together with the one at
+   `{{field session.promote tape}}`.
 
 7. **See it fail.** Break the code the test is about: make the function do
    nothing, or return the wrong thing. Then `{{tool build.run}}` and
-   `{{tool test.run}}` as in step 1. The new test, named by
-   `{{field session.promote test}}`, must be
+   `{{tool test.run}}` as in step 1. In
+   `{{field test.run items}}`, the test that promoting gave you as
+   `{{field session.promote test}}` must be
    `{{value test.run items.outcome fail}}`. If it passes, it does not check the
    change: put the code back, delete the test and its tape, and go back to
    step 3 for a better assertion. If you cannot edit code, say this was not
