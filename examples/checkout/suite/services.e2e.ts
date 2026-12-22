@@ -4,9 +4,10 @@
 // and the files of a suite run side by side.
 import assert from "node:assert/strict";
 import { expect, type Session } from "../../../client/ts/src/index.ts";
+import type { Checkout } from "../harness/checkout.ts";
 import { apiSuite, tapelessTest, test } from "../harness/harness.ts";
 
-const { start, open, contract, finish, compare } = apiSuite();
+const { start, open, openSeeded, contract, finish, compare } = apiSuite();
 
 const receipt = { stream: "service", process: "service:cart", kind: "job", job: "order-email" } as const;
 
@@ -121,4 +122,30 @@ tapelessTest("whole: an expired card is declined, and no receipt is queued", asy
   await checkout.pay("£14.40").tap();
   await expect(checkout.problem("Your Visa ending 0005 expired in 11/2025. Choose another card.")).toBeVisible();
   await checkout.session.history.never({ ...receipt });
+});
+
+tapelessTest("whole: a wrong total is traced to pricing and the query behind it", async () => {
+  const total = async (checkout: Checkout): Promise<string> => {
+    await checkout.add("Enamel mug").tap();
+    await checkout.add("Enamel mug").tap();
+    await checkout.code().type("welcome10");
+    await checkout.applyCode().tap();
+    return checkout.session.run!;
+  };
+  const good = await open();
+  const baseline = await total(good);
+  await expect(good.pay("£25.92")).toBeVisible();
+  await finish();
+
+  // A second tier for the code, which nobody meant to add: the discount
+  // query now has two rows, and pricing takes the higher tier's percentage.
+  const bad = await openSeeded("INSERT INTO discount_tiers (code, min_subtotal_cents, percent) VALUES ('WELCOME10', 2000, 5);");
+  const run = await total(bad);
+  await expect(bad.pay("£27.36")).toBeVisible();
+  await finish();
+
+  const { outcome, first } = await compare(run, baseline);
+  assert.equal(outcome, "diverged");
+  assert.equal(first!.process, "browser");
+  assert.match(first!.line, /^event \d+ \(tree\): .*because service:cart's POST http:\/\/pricing\/quote: .*because service:pricing's query SELECT .* FROM discount_tiers .*: rows is 2, was 1$/);
 });
