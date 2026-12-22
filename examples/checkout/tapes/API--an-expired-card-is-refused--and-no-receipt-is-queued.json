@@ -1,12 +1,12 @@
 {
   "version": 1,
   "test": "@plumb/checkout::API: an expired card is refused, and no receipt is queued",
-  "recorded_at": "2026-12-22T01:27:46Z",
+  "recorded_at": "2026-12-22T02:37:25Z",
   "entries": [
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:7b73a8d7421d92560d096c4936f194deefc1fe9c36e0c3295afc9e3c9d5c39c2",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
         "status": "provisional"
       },
       "request": {
@@ -31,7 +31,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:7b73a8d7421d92560d096c4936f194deefc1fe9c36e0c3295afc9e3c9d5c39c2",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
         "status": "provisional"
       },
       "request": {
@@ -56,7 +56,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:7b73a8d7421d92560d096c4936f194deefc1fe9c36e0c3295afc9e3c9d5c39c2",
+        "code": "sha256:41736313cef078248440262f8f4530348d861ac3253307eec1f1607f89b34acf",
         "status": "provisional"
       },
       "request": {

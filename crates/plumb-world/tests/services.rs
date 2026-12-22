@@ -330,6 +330,26 @@ async fn recording_tapes_each_answer_with_the_service_that_gave_it() {
 }
 
 #[tokio::test]
+async fn what_a_fixture_answers_in_replay_is_not_taped() {
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let fixture = serde_json::json!({"fixtures": {"quote": {
+        "match": {"method": "GET", "url": "http://pricing/quote"}, "response": {"body": "mine"}}}});
+    let world = serde_json::from_value(fixture).unwrap();
+    let (gate, _) = gate(world, Mode::Record, None, live).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    let answer = call(&url, "GET", "/quote", "", "").await;
+    assert!(!answer.contains("mine"), "the service answers: {answer}");
+    call(&url, "GET", "/stock", "", "").await;
+    let recorded = gate.stop().await.recorded;
+    let urls: Vec<_> = recorded.iter().map(|e| &*e.request.url).collect();
+    assert_eq!(urls, ["http://pricing/stock"]);
+}
+
+#[tokio::test]
 async fn a_service_that_cannot_be_reached_fails_the_call() {
     let gone = Service {
         port: 1,
