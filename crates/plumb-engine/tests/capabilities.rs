@@ -60,6 +60,11 @@ async fn new_session(daemon: &Daemon, params: Value) -> Result<Value, Error> {
 
 #[track_caller]
 fn denied(e: &Error, needed: &str) {
+    denied_all(e, &[needed]);
+}
+
+#[track_caller]
+fn denied_all(e: &Error, needed: &[&str]) {
     assert_eq!(e.data.kind, ErrorKind::CapabilityDenied, "{e:?}");
     let choices: Vec<&str> = e
         .data
@@ -68,7 +73,7 @@ fn denied(e: &Error, needed: &str) {
         .flatten()
         .map(|c| c.value.as_str())
         .collect();
-    assert_eq!(choices, [needed], "{e:?}");
+    assert_eq!(choices, needed, "{e:?}");
 }
 
 #[tokio::test]
@@ -83,13 +88,29 @@ async fn a_world_on_a_real_clock_needs_real_clock() {
 }
 
 #[tokio::test]
-async fn no_world_at_all_runs_on_a_real_clock() {
+async fn no_world_at_all_runs_on_a_real_clock_and_the_real_network() {
     let dir = repo("");
     let daemon = Daemon::new(engine(dir.path(), None));
     let e = new_session(&daemon, json!({"capabilities": []}))
         .await
         .unwrap_err();
-    denied(&e, "real_clock");
+    denied_all(&e, &["pass_through", "real_clock"]);
+    assert!(e.message.contains("no [world]"), "{}", e.message);
+    // The real clock alone is not enough: every request still goes to the
+    // real network.
+    let e = new_session(&daemon, json!({"capabilities": ["real_clock"]}))
+        .await
+        .unwrap_err();
+    denied(&e, "pass_through");
+    assert!(e.message.contains("no [world]"), "{}", e.message);
+    // Granted both, it gets past the check to the browser it lacks.
+    let e = new_session(
+        &daemon,
+        json!({"capabilities": ["pass_through", "real_clock"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
 
 #[tokio::test]
@@ -122,14 +143,38 @@ async fn an_open_network_needs_pass_through() {
 }
 
 #[tokio::test]
+async fn one_denial_names_everything_an_uncontrolled_world_lacks() {
+    // An open world on a real clock, on a daemon that records tapes.
+    let dir = repo(&format!("{REAL}network = \"open\"\n"));
+    let daemon = Daemon::new(engine(dir.path(), None).recording_tapes());
+    let e = new_session(&daemon, json!({"capabilities": ["promote"]}))
+        .await
+        .unwrap_err();
+    denied_all(&e, &["pass_through", "record", "real_clock"]);
+    for why in ["real clock", "open", "records tapes"] {
+        assert!(e.message.contains(why), "{why}: {}", e.message);
+    }
+    // The message names only what is lacking.
+    let e = new_session(&daemon, json!({"capabilities": ["real_clock", "record"]}))
+        .await
+        .unwrap_err();
+    denied(&e, "pass_through");
+    assert!(!e.message.contains("real clock"), "{}", e.message);
+    assert!(!e.message.contains("records tapes"), "{}", e.message);
+}
+
+#[tokio::test]
 async fn recording_without_a_world_needs_no_record() {
     // Nothing is gated, so nothing is recorded: past the check, the
     // session needs a browser this engine was not given.
     let dir = repo("");
     let daemon = Daemon::new(engine(dir.path(), None).recording_tapes());
-    let e = new_session(&daemon, json!({"capabilities": ["real_clock"]}))
-        .await
-        .unwrap_err();
+    let e = new_session(
+        &daemon,
+        json!({"capabilities": ["pass_through", "real_clock"]}),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
 }
 
