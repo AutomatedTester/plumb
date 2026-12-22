@@ -15,7 +15,7 @@ use plumb_browser::{
 };
 use plumb_protocol::{
     protocol::{ClockAdvanceParams, ProbeMessage},
-    timeline::{RunOutcome, Stream},
+    timeline::{Origin, RunOutcome, Stream},
     tool::ToolResult,
 };
 use plumb_timeline::{Hash, TimelineWriter};
@@ -315,7 +315,13 @@ impl TimelineWriter for Discard {
     fn run(&self) -> &str {
         "clock-probe"
     }
-    fn append(&self, _: Stream, _: Option<&str>, _: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        _: Stream,
+        _: Option<&str>,
+        _: Option<&Origin>,
+        _: Value,
+    ) -> ToolResult<u64> {
         Ok(0)
     }
     fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {

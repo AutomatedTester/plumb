@@ -1411,3 +1411,143 @@ async fn a_held_response_is_released_when_the_gate_stops() {
         "abc"
     );
 }
+
+/// Serves `/` as a page and answers any other path with the request it got,
+/// head and body, readable from any origin. A preflight is refused, so a
+/// request that needs one fails.
+async fn echo() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                let text = loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head.lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    });
+                    if body.len() >= length.unwrap_or(0) {
+                        break text;
+                    }
+                };
+                let (status, cookie, body) = if text.starts_with("OPTIONS") {
+                    ("403 Forbidden", "", String::new())
+                } else if text.starts_with("GET / ") {
+                    ("200 OK", "set-cookie: basket=7\r\n", "<p>served</p>".into())
+                } else {
+                    ("200 OK", "", text)
+                };
+                let kind = if body.starts_with('<') {
+                    "html"
+                } else {
+                    "plain"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/{kind}\r\n{cookie}\
+                     access-control-allow-origin: *\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn requests_that_reach_the_network_carry_the_actions_trace() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, other) = (echo().await, echo().await);
+    let world = World {
+        pass_through: Some(vec!["127.0.0.1:*".into()]),
+        ..Default::default()
+    };
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(world, Mode::Replay, None),
+    ))
+    .await
+    .unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    let echoed = |got: Value| {
+        assert_eq!(got["status"], 200, "{got}");
+        got["body"].as_str().unwrap().to_lowercase()
+    };
+    let before = echoed(fetch(&browser, "/before").await);
+    assert!(!before.contains("traceparent"), "{before}");
+
+    let parent = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01";
+    gate.trace_requests(move |_| Some(parent.into()));
+    let line = format!("traceparent: {parent}");
+    let during = echoed(fetch(&browser, "/during").await);
+    assert_eq!(during.matches(&line).count(), 1, "{during}");
+    assert!(during.contains("basket=7"), "the cookie stays: {during}");
+    assert!(during.contains("user-agent:"), "{during}");
+
+    // A body and the page's own headers go with it.
+    let posted = eval(
+        &browser,
+        "fetch('/post', {method: 'POST', headers: {'x-own': 'yes'}, body: 'hello'}).then(r => r.text())",
+    )
+    .await;
+    let posted = posted["value"].as_str().unwrap().to_lowercase();
+    assert!(posted.contains(&line), "{posted}");
+    assert!(
+        posted.contains("x-own: yes") && posted.ends_with("hello"),
+        "{posted}"
+    );
+
+    // Another origin is asked for no permission the page did not need.
+    let crossed = echoed(fetch(&browser, &format!("{other}/crossed")).await);
+    assert!(crossed.contains(&line), "{crossed}");
+
+    gate.trace_requests(|_| None);
+    let after = echoed(fetch(&browser, "/after").await);
+    assert!(!after.contains("traceparent"), "{after}");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+#[tokio::test]
+async fn a_tape_never_holds_the_trace() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let origin = echo().await;
+    let gate = within(Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    ))
+    .await
+    .unwrap();
+    gate.trace_requests(|_| Some("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01".into()));
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    let got = fetch(&browser, "/api").await;
+    assert!(
+        got["body"].as_str().unwrap().contains("traceparent"),
+        "{got}"
+    );
+    let report = within(gate.stop()).await;
+    let api = &report.recorded[1];
+    let headers = serde_json::to_string(&api.request).unwrap();
+    assert!(!headers.contains("traceparent"), "{headers}");
+}

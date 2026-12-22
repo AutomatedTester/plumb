@@ -2,7 +2,8 @@
 // started at the repository's root, so the root plumb.toml's [world]
 // applies: the network is gated, the web client's page and script come
 // from fixtures over dist/web, and everything it asks the cart service
-// for comes from the test's tape in tapes/. No service runs.
+// for comes from the test's tape in tapes/. No service runs, except for the
+// tests of apiSuite, which run both: with no browser, or behind the page.
 //
 // PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
 // fresh Postgres, the pricing and cart services, and the daemon runs with
@@ -15,7 +16,7 @@ import { after, afterEach, before, test as nodeTest, type TestContext } from "no
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import { PlumbClient, Session, type Caller, type SessionSnapshot } from "../../../client/ts/src/index.ts";
+import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
 import { startApp, type App } from "./app.ts";
@@ -27,12 +28,22 @@ const TAPED = "http://checkout.test/";
 /** The repository whose plumb.toml declares the world. */
 const repo = resolve(import.meta.dirname, "../../..");
 const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
+const skipApi = skip || (recording && "the API's tests run the services: there is no tape to record");
 
 const running = new AsyncLocalStorage<string>();
 let opened: Session | undefined;
 
 /** A suite test. A tool error marks it TODO with the tool error's detail. */
 export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
+  suiteTest(skip, name, fn);
+}
+
+/** The same, of the services' API: it has no tape to record. */
+export function apiTest(name: string, fn: (t: TestContext) => Promise<void>): void {
+  suiteTest(skipApi, name, fn);
+}
+
+function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => Promise<void>): void {
   nodeTest(name, { skip }, async (t) => {
     opened = undefined;
     try {
@@ -150,6 +161,61 @@ export function checkoutSuite(): () => Promise<Checkout> {
     }
     await session.open(base);
     return new Checkout(session);
+  };
+}
+
+export interface ApiSuite {
+  /** Starts the running test's session: no browser, the slice its world
+   * names in the root plumb.toml, and databases of its own. The services
+   * listen on their declared ports, so a test that starts a second one
+   * finishes the first. */
+  start(): Promise<Session>;
+  /** Starts the running test's session in a browser, with the services its
+   * world names behind the page, and opens the client the cart serves. */
+  open(): Promise<Checkout>;
+  /** Ends the running session, before the test does. */
+  finish(): Promise<void>;
+  /** Where two finished runs first differ, if they do. */
+  compare(run: string, baseline: string): Promise<Methods["timeline.diverge"]["result"]>;
+}
+
+/** Registers setup and teardown for tests of the services' API. */
+export function apiSuite(): ApiSuite {
+  const children: ChildProcess[] = [];
+  let client: PlumbClient | undefined;
+  let session: Session | undefined;
+
+  before(async () => {
+    if (!skipApi) client = await PlumbClient.connect(await startDaemon(bin!, children));
+  });
+  const finish = async () => {
+    const ending = session;
+    session = undefined;
+    await ending?.end();
+  };
+  afterEach(finish);
+  after(() => {
+    client?.close();
+    for (const child of children) child.kill();
+  });
+
+  const begin = async (browserless: boolean) => {
+    const title = running.getStore();
+    if (title === undefined) throw new Error("start the session inside a suite test");
+    const options = { test: `@plumb/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
+    session = await Session.start(client!, options);
+    opened = session;
+    return session;
+  };
+  return {
+    start: () => begin(true),
+    async open() {
+      const session = await begin(false);
+      await session.open("http://cart/");
+      return new Checkout(session);
+    },
+    finish,
+    compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
   };
 }
 

@@ -7,7 +7,7 @@ behind the client written in more than one language.
 | Part | Here | What it is |
 | --- | --- | --- |
 | Web client | `web/` | TypeScript, no framework. Add items, apply a discount code, choose a saved card, pay, see the confirmation. Built into `dist/web`, which the cart service serves. |
-| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Plumb, by role and name only, with both services answered from tapes. |
+| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Plumb, by role and name only, with both services answered from tapes. `suite/services.e2e.ts` runs both services instead. |
 | Cart service | `cart/` | Node.js (`node:http`, `pg`). Carts, saved cards, orders, and a job queue in Postgres that emails each order's receipt. Calls pricing for every price. |
 | Pricing service | `pricing/` | Python (asyncio, aiohttp, asyncpg). Quotes a cart's lines: the catalogue, discount codes with tiers, VAT. |
 | Databases | `db/<name>/migrations` | One Postgres database per service, built by applying its `.sql` files in name order. |
@@ -43,6 +43,9 @@ PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout                
 PLUMB_CHECKOUT_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout    # re-record tapes/
 ```
 
+Recording runs the pricing service from `pricing/.venv`, so build it first
+with `plumb build py:checkout-pricing`.
+
 Recording gives each test a fresh Postgres and both services, stopped
 when the test ends, and runs the daemon with `--record-tapes`. The client
 opens on the cart service's origin, but the world's fixtures still answer
@@ -50,6 +53,25 @@ its page and script from `dist/web`, so only `/api` reaches the services
 and is taped. Re-record when the client starts asking for something
 new or a service's answers change, and review the tape changes with the
 change that needed them. Recording needs Postgres, so not as root.
+
+## The tests across both services
+
+`suite/services.e2e.ts` tests the two services together. Each `API: ...`
+test starts a browserless session: Plumb starts the cart with its Node.js
+probe and pricing with its Python one, each on a Postgres database built
+from its migrations, on the world's virtual clock. A request goes in with
+`session.send`, which resolves once both services have settled, the
+receipt's job included, and `session.history` checks what each of them did.
+The `whole: ...` tests open the web client the cart serves in a browser
+instead, in front of the same two services: a tap settles once the page and
+both services have, and the run holds what each did, in one trace. The root
+`plumb.toml` declares the services (`[services]`, `[databases]`) and gives
+both sets of tests the `checkout` slice.
+
+They need `pricing/.venv` and the Node.js probe
+(`plumb build py:checkout-pricing npm:@plumb/probe-node`) and Postgres, so
+not root, and ports 4001 and 4002 free. The `whole: ...` tests also need
+`dist/web` and a browser.
 
 ## The cart service
 
@@ -81,9 +103,11 @@ queue (`cart/src/queue.ts`) is a Postgres table: a job is claimed with
 `FOR UPDATE SKIP LOCKED` and runs at least once (a receipt already
 recorded is not sent again), and a failed job waits for the service's
 periodic work, `order-email-retry`, every 10 minutes
-(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. For now that is a plain
-`setInterval`; once the Node.js service probe exists, the service declares
-it to the probe by that name, so settling does not wait for it. Times come from the service's
+(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. The queue reports each job to
+Plumb's probe when it is loaded, so a request settles once the receipt it
+queued is sent. The retry is still a plain `setInterval`, which the cart
+does not yet tell the probe is its periodic work, so advancing the clock to
+the next timer can stop at it. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa
@@ -117,20 +141,20 @@ POST /quote     {lines: [{sku, quantity}], code?}
 
 It reads `PORT` (`0` picks a free one) and `DATABASE_URL`, as Plumb sets
 them (`spec/services.md`), and prints `pricing listening on <url>` once it
-accepts connections. In `plumb.toml` it is declared with the environment's
-interpreter, which holds its dependencies, and with Python's bytecode kept
-out of the source tree (the build graph hashes every file under the
-package except `dist/`):
+accepts connections. It is a Python project of its own,
+`pricing/pyproject.toml`, which Plumb builds and tests as one
+(`py:checkout-pricing`): its environment is `pricing/.venv`, holding its
+dependencies and the test extra's, and its unit tests run with pytest. In
+`plumb.toml` it is declared with that environment's interpreter:
 
 ```toml
 [services.pricing]
-start = ["../dist/pricing-venv/bin/python", "-m", "pricing"]
+start = [".venv/bin/python", "-m", "pricing"]
 dir = "examples/checkout/pricing"
 runtime = "python"
 port = 4002
 database = "pricing"
 ready = "/healthz"
-env = { PYTHONPYCACHEPREFIX = "../dist/pycache" }
 
 [databases.pricing]
 engine = "postgres"
@@ -143,14 +167,21 @@ Each service has its own database, so migrations live under
 ## Building and testing
 
 ```sh
-npm run build -w @plumb/checkout   # dist/pricing-venv for the pricing service, dist/web for the web client
-npm test -w @plumb/checkout        # the lint, the Python unit tests (pytest), both services against a real Postgres, then the suite
+plumb build py:checkout-pricing npm:@plumb/checkout   # pricing/.venv for the pricing service, dist/web for the web client
+plumb test --filter checkout-pricing                  # the pricing service's unit tests, with pytest
+npm test -w @plumb/checkout                           # the lint, both services against a real Postgres, then the suite
 ```
 
-The build needs `python3` (or `PLUMB_PYTHON`). Only the dependencies in
-`pricing/pyproject.toml` are installed; the service runs from its source
-directory. The environment and Python's bytecode cache live in `dist/`, so
-running the service never changes what the build graph hashes.
+The pricing service is its own target, `py:checkout-pricing`.
+`npm:@plumb/checkout` depends on it, so its hash follows the pricing
+service's, but a build that names targets builds only those: name both,
+or run `plumb build` with no targets or `plumb ci`, which build every
+target. Plumb's Python adapter makes `pricing/.venv` with `PLUMB_PYTHON`,
+or `python3` (`python` on Windows), which must be 3.11 or later, and, since
+the project has no build system, installs only what
+`pricing/pyproject.toml` lists: the service runs from its source
+directory. Without that environment the checkout's own tests stop at once
+and say to run `plumb build py:checkout-pricing`.
 
 The tests against Postgres start a throwaway server of their own (see
 `scripts/postgres.ts`): Postgres from `PLUMB_POSTGRES_BIN`, `pg_config` or

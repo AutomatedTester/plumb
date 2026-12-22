@@ -20,6 +20,10 @@
 //! [`Interceptor::hold_responses`] is on (spec/world.md, "Holding
 //! responses").
 //!
+//! In front of a slice ([`Interceptor::before`]), a request to one of its
+//! services goes to the service, body and cookies included, and the page is
+//! given its answer in the same order.
+//!
 //! The interceptor reports what answered each request ([`Handled`]) and
 //! the tape it recorded ([`Report`]); writing them to the timeline and to
 //! disk is the engine's job.
@@ -32,6 +36,10 @@ use std::{
 
 use base64::Engine as _;
 use futures_util::FutureExt as _;
+use hyper::{
+    body::Bytes,
+    header::{HeaderMap, HeaderName, HeaderValue as HttpValue},
+};
 use plumb_browser::{
     bidi::{BidiClient, BidiError, BidiEvent},
     browser::Browser,
@@ -47,11 +55,12 @@ use plumb_protocol::{
 use serde_json::{json, Value};
 use tokio::{
     sync::{mpsc, oneshot, Notify},
-    task::{JoinHandle, JoinSet},
+    task::{AbortHandle, JoinHandle, JoinSet},
 };
 
 use crate::{
     gate::{Decision, Gate, Mode},
+    services::{Answer, PageRequest, SendError, ServiceGate},
     tape,
 };
 
@@ -87,6 +96,9 @@ const STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// goes quiet.
 const RESPONSE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 const RESPONSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the browser has to hand over the body of a request it holds.
+const REQUEST_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long stop asks for the body of a response the page never read.
 const UNREAD_BODY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -128,8 +140,9 @@ pub struct Options {
 /// How one request was answered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    /// Answered. `None` in record mode, where the real network answered a
-    /// request that goes on the tape.
+    /// Answered. `None` when a service of the slice answers it, and in
+    /// record mode, where the real network answered a request that goes on
+    /// the tape.
     Answered(Option<AnsweredBy>),
     /// Nothing declared answers it: the test fails with its name.
     Refused,
@@ -176,6 +189,8 @@ struct State {
     /// The app's origin, from the session's first `app.open`: tapes write
     /// it as `{app}`.
     app_origin: Option<String>,
+    /// Names the trace of each request that goes to the network.
+    tracer: Option<Tracer>,
     /// Fixtures added while gating, for the task to hand its gate before
     /// it decides the next request.
     added: Vec<(String, Fixture)>,
@@ -197,6 +212,12 @@ struct State {
     flushing: bool,
     /// How many responses are held, waiting their turn.
     held: usize,
+    /// How many of those are still at their services.
+    pending: usize,
+    /// The requests of the others, each `METHOD url`.
+    ready: Vec<String>,
+    /// Asks the task to let the others go ahead of those.
+    let_by: bool,
     /// Whether the task is telling the browser a released response.
     sending: bool,
     /// Whether a released response is still on its way to the page.
@@ -211,6 +232,19 @@ struct State {
 /// browser's network events: see [`Interceptor::verdicts`].
 #[derive(Clone)]
 pub struct Verdicts(Arc<Mutex<State>>);
+
+/// The `traceparent` for a request, by its id: see
+/// [`Interceptor::trace_requests`].
+#[derive(Clone)]
+struct Tracer(Arc<TraceOf>);
+
+type TraceOf = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+impl std::fmt::Debug for Tracer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tracer")
+    }
+}
 
 impl Verdicts {
     /// The gate's decision for a request, by its id and redirect count.
@@ -251,6 +285,13 @@ impl Holder {
             return;
         }
         lock(&self.state).holding = true;
+        self.delivered().await;
+    }
+
+    /// Returns once nothing is on its way to the page, as
+    /// [`Holder::hold_responses`] does. The page can have read an answer
+    /// before the browser says that it arrived.
+    pub async fn delivered(&self) {
         let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
         loop {
             let progress = self.progress.notified();
@@ -266,6 +307,44 @@ impl Holder {
                 return;
             }
         }
+    }
+
+    /// Lets the responses the gate has go ahead of those it still waits
+    /// for: call it when the services those are at wait for the clock.
+    /// Returns once each has been delivered (or [`RESPONSE_GRACE`] has
+    /// passed).
+    pub async fn let_by(&self) {
+        lock(&self.state).let_by = true;
+        self.resume.notify_one();
+        let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let state = lock(&self.state);
+                let ready = state.held > state.pending;
+                let going = state.let_by || ready || state.sending || state.delivering;
+                if state.ended || !going {
+                    return;
+                }
+            }
+            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The requests whose answers the gate has and holds, each
+    /// `METHOD url`: their turn has not come.
+    pub fn ready(&self) -> Vec<String> {
+        lock(&self.state).ready.clone()
+    }
+
+    /// Notified each time the gate has done something, such as take in an
+    /// answer.
+    pub fn progress(&self) -> &Notify {
+        &self.progress
     }
 
     /// Resumes releasing held responses: `hold_responses(false)`, callable
@@ -309,7 +388,30 @@ impl Interceptor {
     /// Starts gating. Returns once the intercept is in place, so every
     /// request sent after this is answered by the world.
     pub async fn start<B: HasBidi>(owner: Arc<B>, options: Options) -> ToolResult<Self> {
-        let owner: Arc<dyn HasBidi> = owner;
+        Self::begin(owner, options, None).await
+    }
+
+    /// Starts gating in front of a slice: a request that names one of its
+    /// services ([`ServiceGate::names`]) is answered by the service, before
+    /// any fixture or tape.
+    pub async fn before<B: HasBidi>(
+        owner: Arc<B>,
+        options: Options,
+        services: Arc<ServiceGate>,
+    ) -> ToolResult<Self> {
+        if options.mode == Mode::Record {
+            return Err(ToolError::NotImplemented(
+                "recording tapes in front of services",
+            ));
+        }
+        Self::begin(owner, options, Some(services)).await
+    }
+
+    async fn begin(
+        owner: Arc<dyn HasBidi>,
+        options: Options,
+        services: Option<Arc<ServiceGate>>,
+    ) -> ToolResult<Self> {
         let state = Arc::new(Mutex::new(State::default()));
         let mut me = Self {
             owner: owner.clone(),
@@ -322,7 +424,7 @@ impl Interceptor {
             task: None,
             stop: None,
         };
-        if options.world.network == Some(NetworkMode::Open) {
+        if options.world.network == Some(NetworkMode::Open) && services.is_none() {
             return Ok(me);
         }
         let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
@@ -370,6 +472,18 @@ impl Interceptor {
                 Err(_) => collect(json!(["response"])).await?,
             };
             me.collector = collector["collector"].as_str().map(str::to_owned);
+        } else if services.is_some() {
+            // What a page sends to a service has to be handed on.
+            let collector = bidi
+                .command(
+                    "network.addDataCollector",
+                    scope(json!({
+                        "dataTypes": ["request"],
+                        "maxEncodedDataSize": MAX_RECORDED_BODY,
+                    })),
+                )
+                .await?;
+            me.collector = collector["collector"].as_str().map(str::to_owned);
         }
         let subscribed = bidi
             .command("session.subscribe", scope(json!({"events": wanted})))
@@ -384,8 +498,14 @@ impl Interceptor {
                 .ok_or_else(|| ToolError::Internal(format!("addIntercept answered {intercept}")))?
                 .to_owned(),
         );
+        let (answers, answered) = mpsc::unbounded_channel();
         let task = Task {
             owner,
+            services,
+            answers,
+            asking: JoinSet::new(),
+            asked: HashMap::new(),
+            documents: HashSet::new(),
             state,
             progress: me.progress.clone(),
             resume: me.resume.clone(),
@@ -411,7 +531,7 @@ impl Interceptor {
         };
         me.task = Some(tokio::spawn(async move {
             let _ended = ended;
-            task.run(events, stopped).await;
+            task.run(events, answered, stopped).await;
         }));
         Ok(me)
     }
@@ -445,6 +565,16 @@ impl Interceptor {
     /// Resumes releasing held responses: see [`Holder::resume_responses`].
     pub fn resume_responses(&self) {
         self.holder().resume_responses();
+    }
+
+    /// Sends with each request the gate lets through to the network the
+    /// `traceparent` (a W3C Trace Context header's value) that `of` answers
+    /// for its id, if any. It is asked once per hop, in the order requests
+    /// are sent on, which can be after their action has ended. A request
+    /// answered from a fixture or a tape goes nowhere, and a tape never
+    /// records the header.
+    pub fn trace_requests(&self, of: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        lock(&self.state).tracer = Some(Tracer(Arc::new(of)));
     }
 
     /// A handle that holds and resumes this gate's responses, usable
@@ -752,6 +882,25 @@ impl Fixtures {
     }
 }
 
+/// The parameters that let `request` go on to the network, in the trace
+/// `traceparent` names. Headers given to `network.continueRequest` replace
+/// all of the request's, so its own go along.
+fn continue_with(request: &str, headers: &Value, traceparent: Option<&str>) -> Value {
+    let (Some(traceparent), Some(headers)) = (traceparent, headers.as_array()) else {
+        return json!({"request": request});
+    };
+    let own = headers.iter().filter(|h| {
+        let name = h["name"].as_str().unwrap_or_default();
+        !name.eq_ignore_ascii_case("traceparent")
+    });
+    let mut headers: Vec<Value> = own.cloned().collect();
+    headers.push(json!({
+        "name": "traceparent",
+        "value": {"type": "string", "value": traceparent},
+    }));
+    json!({"request": request, "headers": headers})
+}
+
 /// Whether a `network.beforeRequestSent` is the browser's own favicon
 /// request: an image fetch of `/favicon.ico` that no element, script or
 /// navigation started.
@@ -1002,10 +1151,101 @@ fn tape_body(v: &Value) -> (Option<String>, Option<BodyEncoding>) {
     }
 }
 
+/// A request passed on to its service, once that has answered.
+struct Answered {
+    key: (String, u64),
+    answer: Result<Answer, SendError>,
+    /// Its place in `State::handled`.
+    index: usize,
+}
+
+/// `network.continueRequest`'s headers, as an HTTP request to a service
+/// carries them.
+fn page_headers(headers: &Value, url: &str, traceparent: Option<&str>) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for header in headers.as_array().into_iter().flatten() {
+        let name = header["name"].as_str().map(str::to_ascii_lowercase);
+        let name = name.and_then(|n| HeaderName::try_from(n).ok());
+        let value = bytes_text(&header["value"]).and_then(|v| HttpValue::from_str(&v).ok());
+        if let (Some(name), Some(value)) = (name, value) {
+            out.append(name, value);
+        }
+    }
+    let mut set = |name: &'static str, value: Option<&str>| {
+        if let Some(value) = value.and_then(|v| HttpValue::from_str(v).ok()) {
+            out.insert(name, value);
+        }
+    };
+    let host = url.split_once("://").map(|(_, rest)| rest);
+    set("host", host.and_then(|h| h.split(['/', '?', '#']).next()));
+    set("traceparent", traceparent);
+    out
+}
+
+/// A request's body from `network.getData`'s `bytes`. `size` is what the
+/// browser says it weighs, 0 when it does not know (Chrome, for a blob).
+///
+/// Chrome calls every body a string, and gives one that is not text in
+/// base64 all the same, so that has to be told from the size, or from how a
+/// form starts. `None` when neither says.
+fn page_body(bytes: &Value, size: usize, content_type: &str) -> Option<Bytes> {
+    let value = bytes["value"].as_str()?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(value);
+    if bytes["type"] == "base64" {
+        return decoded.ok().map(Bytes::from);
+    }
+    let text = || Some(Bytes::from(value.to_owned()));
+    let decoded = match decoded {
+        // Bytes that are text would have been given as text.
+        Ok(decoded) if std::str::from_utf8(&decoded).is_err() => decoded,
+        _ => return text(),
+    };
+    if size == value.len() {
+        text()
+    } else if size == decoded.len() {
+        Some(decoded.into())
+    } else if content_type.starts_with("multipart/") {
+        if decoded.starts_with(b"--") {
+            Some(decoded.into())
+        } else {
+            text()
+        }
+    } else {
+        None
+    }
+}
+
+/// What tells the browser a service's answer: the command and its
+/// arguments.
+fn from_service(request: &str, answer: Result<Answer, SendError>) -> (&'static str, Value) {
+    let Ok(answer) = answer else {
+        return ("network.failRequest", json!({"request": request}));
+    };
+    let headers: Vec<(String, String)> = answer
+        .headers
+        .iter()
+        .filter(|(name, _)| !UNTAPED_HEADERS.contains(&name.as_str()))
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.to_string(), value)
+        })
+        .collect();
+    let body = (!answer.body.is_empty()).then(|| {
+        let text = base64::engine::general_purpose::STANDARD.encode(&answer.body);
+        ("base64", text)
+    });
+    let args = provide(request, answer.status, &headers, body);
+    ("network.provideResponse", args)
+}
+
 /// A response the gate gave and holds until its turn.
 struct Held {
     key: (String, u64),
-    args: Value,
+    /// How to tell the browser; `None` until its service answers.
+    tell: Option<(&'static str, Value)>,
+    /// Whether it holds nothing else up while it is at its service: it
+    /// answers a declared poll, or was let by (see [`Holder::let_by`]).
+    aside: bool,
     what: String,
     /// Its place in `State::handled`.
     index: usize,
@@ -1013,6 +1253,14 @@ struct Held {
 
 struct Task {
     owner: Arc<dyn HasBidi>,
+    /// The slice the page is in front of.
+    services: Option<Arc<ServiceGate>>,
+    answers: mpsc::UnboundedSender<Answered>,
+    /// The requests at their services now, and each one's handle.
+    asking: JoinSet<()>,
+    asked: HashMap<(String, u64), AbortHandle>,
+    /// Those of them that are for a document, whose answer is not held.
+    documents: HashSet<(String, u64)>,
     state: Arc<Mutex<State>>,
     progress: Arc<Notify>,
     resume: Arc<Notify>,
@@ -1062,6 +1310,7 @@ impl Task {
     async fn run(
         mut self,
         mut events: mpsc::UnboundedReceiver<BidiEvent>,
+        mut answered: mpsc::UnboundedReceiver<Answered>,
         mut stop: oneshot::Receiver<()>,
     ) {
         loop {
@@ -1071,6 +1320,12 @@ impl Task {
                     Some(event) => event,
                     None => return,
                 },
+                Some(answer) = answered.recv() => {
+                    self.answered(answer).await;
+                    self.progress.notify_waiters();
+                    continue;
+                }
+                Some(_) = self.asking.join_next() => continue,
                 // A released response the browser never reports finished
                 // (Firefox says nothing for a request the page gave up
                 // on): the next goes anyway.
@@ -1096,6 +1351,14 @@ impl Task {
                     }
                     lock(&self.state).flushing = true;
                     self.release().await;
+                    self.asking.shutdown().await;
+                    for (id, _) in self.documents.drain() {
+                        let fail = self
+                            .owner
+                            .bidi()
+                            .command("network.failRequest", json!({"request": id}));
+                        let _ = fail.await;
+                    }
                     while self.bodies.join_next().await.is_some() {}
                     return;
                 }
@@ -1187,17 +1450,31 @@ impl Task {
         let url = request["url"].as_str().unwrap_or_default().to_owned();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let periodic = self.gate.is_poll(&method, &url);
-        let (app, added) = {
+        let (app, added, tracer) = {
             let mut state = lock(&self.state);
-            (state.app_origin.clone(), std::mem::take(&mut state.added))
+            let added = std::mem::take(&mut state.added);
+            (state.app_origin.clone(), added, state.tracer.clone())
         };
+        // Asked with the state unlocked: it may wait on another lock.
+        let traceparent = tracer.and_then(|t| (t.0)(&id));
+        let onwards = || continue_with(&id, &request["headers"], traceparent.as_deref());
         if let (Some(app), None) = (&app, self.gate.app_origin()) {
             self.gate.set_app_origin(app);
         }
         for (name, fixture) in added {
             self.gate.add_fixture(name, fixture);
         }
-        let decision = self.gate.decide(&method, &url);
+        let service = self
+            .services
+            .clone()
+            // The browser's own favicon request is no part of the page.
+            .filter(|_| !is_browser_favicon(params))
+            .and_then(|s| s.names(&url).map(|named| (s, named)));
+        let decision = match &service {
+            // Nothing else answers for it.
+            Some(_) => Ok(Decision::Open),
+            None => self.gate.decide(&method, &url),
+        };
         let favicon = is_browser_favicon(params)
             && matches!(decision, Ok(Decision::Refused | Decision::Record));
         let (verdict, command, args) = match decision {
@@ -1234,12 +1511,12 @@ impl Task {
             Ok(Decision::PassThrough { host }) => (
                 Verdict::Answered(Some(AnsweredBy::PassThrough { host })),
                 "network.continueRequest",
-                json!({"request": id}),
+                onwards(),
             ),
             Ok(Decision::Open) => (
                 Verdict::Answered(None),
                 "network.continueRequest",
-                json!({"request": id}),
+                onwards(),
             ),
             Ok(Decision::Record) => {
                 let mut state = lock(&self.state);
@@ -1262,7 +1539,7 @@ impl Task {
                 (
                     Verdict::Answered(None),
                     "network.continueRequest",
-                    json!({"request": id}),
+                    onwards(),
                 )
             }
             Ok(Decision::Refused) => (
@@ -1311,10 +1588,26 @@ impl Task {
         // A document's own response is never queued: a navigation replaces
         // the page the queue was for.
         let navigation = params["navigation"].is_string();
-        if self.holds && given && !navigation {
+        let key = (id, redirect_count);
+        if let Some((services, named)) = service.clone() {
+            if navigation {
+                self.documents.insert(key.clone());
+            }
+            let traceparent = traceparent.as_deref();
+            self.pass_on(services, named, request, traceparent, key.clone(), index)
+                .await;
+            if navigation {
+                if continues {
+                    self.release().await;
+                }
+                return Ok(());
+            }
+        }
+        if self.holds && (given || service.is_some()) && !navigation {
             let held = Held {
-                key: (id, redirect_count),
-                args,
+                key,
+                tell: service.is_none().then_some((command, args)),
+                aside: periodic,
                 what,
                 index,
             };
@@ -1324,46 +1617,166 @@ impl Task {
             } else {
                 self.queue.push_back(held);
             }
-            lock(&self.state).held = self.queue.len();
+            self.count();
             self.release().await;
             return Ok(());
         }
-        self.send(command, args, &what, index, (id, redirect_count))
-            .await;
+        self.send(command, args, &what, index, key).await;
         if continues {
             self.release().await;
         }
         Ok(())
     }
 
+    /// Passes a request the browser holds on to the service it names. Its
+    /// answer comes back as [`Answered`].
+    async fn pass_on(
+        &mut self,
+        services: Arc<ServiceGate>,
+        (service, path): (String, String),
+        request: &Value,
+        traceparent: Option<&str>,
+        key: (String, u64),
+        index: usize,
+    ) {
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let url = request["url"].as_str().unwrap_or_default();
+        let headers = page_headers(&request["headers"], url, traceparent);
+        let body = match self.request_body(request, &method, &headers).await {
+            Ok(body) => body,
+            Err(why) => {
+                let e = format!("{method} {url}: {why}");
+                {
+                    let mut state = lock(&self.state);
+                    state.tool_errors.push(e.clone());
+                    state.handled[index].verdict = Verdict::ToolError(e.clone());
+                }
+                let answer = Err(SendError::Plumb(e));
+                let _ = self.answers.send(Answered { key, answer, index });
+                return;
+            }
+        };
+        let asked = PageRequest {
+            service,
+            method,
+            path,
+            redirected: key.1 > 0,
+            headers,
+            body,
+        };
+        let (answers, of) = (self.answers.clone(), key.clone());
+        let mut asking = Box::pin(async move {
+            let answer = services.ask(asked).await;
+            let _ = answers.send(Answered {
+                key: of,
+                answer,
+                index,
+            });
+        });
+        // Begun here, so services are asked in the order the page asked.
+        if asking.as_mut().now_or_never().is_none() {
+            let handle = self.asking.spawn(asking);
+            self.asked.insert(key, handle);
+        }
+    }
+
+    /// The body of a request the browser holds, or why it cannot be had.
+    async fn request_body(
+        &self,
+        request: &Value,
+        method: &str,
+        headers: &HeaderMap,
+    ) -> Result<Bytes, String> {
+        if !has_request_body(method) {
+            return Ok(Bytes::new());
+        }
+        let size = request["bodySize"].as_u64().unwrap_or(0) as usize;
+        let mut data = json!({"dataType": "request", "request": request["request"]});
+        if let Some(collector) = &self.collector {
+            data["collector"] = json!(collector);
+        }
+        let got = self.owner.bidi().command("network.getData", data);
+        match tokio::time::timeout(REQUEST_BODY_WAIT, got).await {
+            Ok(Ok(got)) => {
+                let kind = headers.get("content-type").and_then(|k| k.to_str().ok());
+                page_body(&got["bytes"], size, kind.unwrap_or_default())
+                    .ok_or_else(|| "the browser does not say how it encoded the body".into())
+            }
+            // A request without a body has no data to get.
+            Ok(Err(_)) if size == 0 => Ok(Bytes::new()),
+            Ok(Err(e)) => Err(format!("its {size}-byte body could not be passed on: {e}")),
+            Err(_) => Err("the browser did not hand over its body".into()),
+        }
+    }
+
+    /// A service has answered: the page is given the answer in its turn, a
+    /// document's own at once.
+    async fn answered(&mut self, Answered { key, answer, index }: Answered) {
+        self.asked.remove(&key);
+        if let Err(SendError::Plumb(e)) = &answer {
+            // One the gate or this task reports is told once.
+            lock(&self.state).handled[index].verdict = Verdict::ToolError(e.clone());
+        }
+        let (command, args) = from_service(&key.0, answer);
+        if let Some(held) = self.queue.iter_mut().find(|h| h.key == key) {
+            held.tell = Some((command, args));
+            self.count();
+        } else if self.documents.remove(&key) {
+            let what = {
+                let state = lock(&self.state);
+                let handled = &state.handled[index];
+                format!("{} {}", handled.method, handled.url)
+            };
+            self.send(command, args, &what, index, key).await;
+        }
+        self.release().await;
+    }
+
+    /// The browser gave up on a request: so does its service's caller.
+    fn give_up(&mut self, key: &(String, u64)) {
+        self.documents.remove(key);
+        if let Some(asking) = self.asked.remove(key) {
+            asking.abort();
+        }
+    }
+
     /// Releases held responses: the next in request order once the one
     /// before has been delivered, unless an action's input is being
     /// dispatched; all of them when the gate is stopping.
     async fn release(&mut self) {
+        if std::mem::take(&mut lock(&self.state).let_by) {
+            let pending = self.queue.iter_mut().filter(|h| h.tell.is_none());
+            pending.for_each(|h| h.aside = true);
+        }
         loop {
             let held = {
                 let mut state = lock(&self.state);
                 if !state.flushing && (state.holding || self.released.is_some()) {
                     return;
                 }
-                let Some(held) = self.queue.pop_front() else {
+                // One still at its service holds up those after it, except
+                // a poll. When the gate stops, none is waited for.
+                let ready = |h: &Held| h.tell.is_some() || state.flushing;
+                let next = self.queue.iter().position(|h| ready(h) || !h.aside);
+                let Some(held) = next
+                    .filter(|&at| ready(&self.queue[at]))
+                    .and_then(|at| self.queue.remove(at))
+                else {
                     return;
                 };
-                state.held = self.queue.len();
+                self.count_in(&mut state);
                 // Under the same lock as the check: `hold_responses` waits
                 // for this send.
                 state.sending = true;
                 held
             };
             self.set_released(Some(held.key.clone()));
+            let (command, args) = held.tell.unwrap_or_else(|| {
+                self.give_up(&held.key);
+                ("network.failRequest", json!({"request": held.key.0}))
+            });
             let delivered = self
-                .send(
-                    "network.provideResponse",
-                    held.args,
-                    &held.what,
-                    held.index,
-                    held.key,
-                )
+                .send(command, args, &held.what, held.index, held.key)
                 .await;
             lock(&self.state).sending = false;
             if !delivered {
@@ -1395,12 +1808,25 @@ impl Task {
         if !followed && self.released.as_ref().is_some_and(|(k, _)| *k == key) {
             self.set_released(None);
         }
+        self.give_up(&key);
         let before = self.queue.len();
         self.queue.retain(|h| h.key != key);
         if self.queue.len() != before {
-            lock(&self.state).held = self.queue.len();
+            self.count();
         }
         self.release().await;
+    }
+
+    /// Says how many responses are held.
+    fn count(&self) {
+        self.count_in(&mut lock(&self.state));
+    }
+
+    fn count_in(&self, state: &mut State) {
+        let (ready, pending): (Vec<_>, Vec<_>) = self.queue.iter().partition(|h| h.tell.is_some());
+        state.held = self.queue.len();
+        state.pending = pending.len();
+        state.ready = ready.into_iter().map(|h| h.what.clone()).collect();
     }
 
     fn set_released(&mut self, key: Option<(String, u64)>) {

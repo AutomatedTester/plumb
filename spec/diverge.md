@@ -19,8 +19,10 @@ take part:
 - `frame` events, which are evidence and are reported in `frames`;
 - network events marked `periodic` (declared polls);
 - `clock` events of kind `escaped`, which are reported as nondeterminism;
-- service events that belong to declared periodic work (a job or request
-  whose name is a service's `periodic` entry);
+- service events that belong to declared periodic work: a job whose `job`
+  is one of its service's `periodic` names, as `plumb.toml` declares them
+  now. Only the job's own events are left out: a query or a call it makes
+  still counts;
 - `span` events, spans imported over OTLP, which run on real time and may
   be sampled: they are detail under the events they hang from, never
   compared ([services.md](services.md)).
@@ -29,15 +31,17 @@ Two events match when their `stream` is the same and their bodies are equal
 after leaving out the fields that differ between any two runs:
 
 - on every event: `seq`, `t`, `run` and `cause`, and in `origin` the
-  trace ids (`trace_id`, `span_id`, `parent_span_id`); `origin.process`
-  is compared;
+  trace ids (`trace_id`, `span_id`, `parent_span_id`). `origin.process`
+  is compared, except that `browser`, `plumb` and no origin read as the
+  same: the stream already tells them apart, and a run recorded before
+  the browser's events had origins still compares;
 - on the network stream: `request` (the browser's id), `duration_ms` and
   `from_cache`;
 - on the service stream: `duration_ms`, and a job's `id`, which queues
   number as they like.
 - on the network stream, each run's own app origin in `url`: the origin
-  of the run's first `http` or `https` request (the page its first
-  `app.open` loaded), without userinfo and in lowercase, reads as `{app}`,
+  of the run's first `http` or `https` request that no service made (the
+  page its first `app.open` loaded), without userinfo and in lowercase, reads as `{app}`,
   as tapes store it, so runs that serve the app on different ports
   compare. Only a whole origin is replaced.
 - on the clock stream, a `start` event's `wall` when its `mode` is `real`:
@@ -47,8 +51,8 @@ after leaving out the fields that differ between any two runs:
 When both runs are on a virtual clock (their `clock` `start` event has
 `mode` `virtual`), events that follow one another with the same `t` and
 the same `cause` (no `cause` counts as the same) form a block. The block's
-network events are concurrent: their order is the browser's, not the
-app's. They are one group, even with other events between them, compared
+network and service events are concurrent: their order is the browser's
+and the operating system's, not the app's. They are one group, even with other events between them, compared
 as a whole without regard to order, so two groups match when every event
 in one matches its own event in the other. The group comes first, then the
 block's other events in `seq` order. A real clock gives no two events the
@@ -61,13 +65,15 @@ is `root`, and the diffs that apply after it), the event compares as the
 whole tree without node ids, and its versions do not count. A tree event
 followed at once by another tree event with the same `cause` (no `cause`
 counts as the same), both leaving a known tree, is not compared: the
-later one carries the tree they reach together. Any other event between
-them keeps both, so a state the app shows and takes back still counts.
+later one carries the tree they reach together. In a block, service events
+between them do not count, since their place is not the app's. Any other
+event between them keeps both, so a state the app shows and takes back still counts.
 Where the tree is not known (no root yet, an op that does not apply), a
 diff compares by its `ops` alone. A body stored as a blob, such as the
 evidence snapshot at a failure, compares by its hash and leaves the tree
 as it was. A divergence in a tree names the first place the two trees
-differ.
+differ in what a node is (its role, name, value, states and actions), and
+only when there is none, the first place they differ in bounds.
 
 Blob hashes (`response_body`, `request_body`, a `BlobRef`) compare as
 values, so a changed body is a changed event. The first event that does not
@@ -81,21 +87,64 @@ its frames are those around the end of its group.
 
 ## Following the cause
 
-When the first differing event has an `origin`, the reply names its
-`process`, and `causes` walks back through its trace. The trace is
-followed within each run (the events before it with its `trace_id` in
-that run), and the two runs' events are paired by the alignment above,
-never by trace id. Of those, it lists the ones that differ
-too, in the same way as above, each as its process, a one-line report and
-its `seq` in each run. The list runs from the nearest cause to the deepest,
-so a changed total on screen reads as the pricing service's response that
-changed and then the query behind it that returned another row. Each
-`Cause` names an event that exists in at least one run. An event with no
-origin has no `causes`.
+The walk above finds the first event that differs, or the first group
+that does not match. When it happened in a service, it is where the
+trouble started and not what the test saw, so the report starts from what
+the test saw and follows the trace back to it. That is so when the first
+difference is an event of a service with a `trace_id`, or when any event
+its group leaves without a match, in either run, is one; the first such
+event, this run's before the baseline's, names the trace. The events of
+that trace that differ are gathered in both runs, and `first` is the first
+of these that exists:
+
+1. the first tree event among them, when the trace changed the screen;
+2. the first event among them that did not happen in a service, such as
+   the response the browser or `http.send` received;
+3. the first difference itself, as the walk found it.
+
+`kind`, `event`, `counterpart` and `frames` are that event's; `aligned`
+still counts the events matched before the walk's first difference. Any
+other first difference is reported as it is.
+
+The trace is followed within each run, by the `trace_id` it has in that
+run, and never compared between runs. Everything before the first
+difference matched, so the same trace in the other run is the one at the
+same place there, counting traces in the order their first events come.
+The exception is an action only one run has: when the walk finds `extra`
+or `missing` and the actions that started the two traces differ, the other
+run has no such trace, and `first` is the action itself.
+
+The two traces' events are paired without regard to order, in three
+rounds, each in `seq` order: those that match, as above; then those about
+the same thing (the same process, stream, kind and step, and the same
+method and URL, path, database and statement, or queue and job); then
+those of the same process, stream, kind and step. A step is a request or
+its end, whichever way it ended, or a job's `queued`, `started` or end. A
+pair of the later rounds is `changed`, an event left alone is `extra` or
+`missing`, and both differ. The events stand in this run's order, and one
+only the baseline has stands just after the nearest event before it that
+has a pair.
+
+When `first` has an origin, the reply names its `process`, and `causes`
+lists the events of its trace that differ and stand before it, each as
+its process, a one-line report and its `seq` in each run. A service's
+event in the same block as `first` is among them wherever it stands,
+furthest when it stands after. The list runs
+from the nearest cause to the deepest, so a changed total on screen reads
+as the pricing service's response that changed and then the query behind
+it that returned another row. It holds at most 32; past that, the ones in
+the middle are left out. Each `Cause` names an event that exists in at
+least one run. An event with no trace has no `causes`.
 
 ## The reply
 
-`line` is the one-line report CI prints for a failing test. `frames` gives
+`line` is the one-line report CI prints for a failing test. When there are
+`causes`, it goes on to say them, each after `because`, from the nearest to
+the deepest; where they do not all fit, it keeps the deepest and says how
+many it left out, those past 32 included. A body stored as a blob
+(`request_body`, `response_body`, a query's `result`) that is JSON in both
+runs is read, so the line names the first place the two bodies differ and
+not their hashes. `frames` gives
 the frame events just before and after the difference in each run, by run,
 seq and blob hash. `same_inputs` is true only when both runs have a
 `dep_hash` and it is the same; when it is true and the outcomes differ, the

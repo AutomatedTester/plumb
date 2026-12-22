@@ -42,6 +42,28 @@ pub struct VirtualClock {
     moving: tokio::sync::Mutex<()>,
 }
 
+/// Something else that runs on the page's clock, such as the services
+/// behind it: an advance moves them together.
+#[async_trait::async_trait]
+pub trait Beside: Send + Sync {
+    /// Waits until it has settled where the clock stands.
+    async fn settle(&self) -> ActResult<()>;
+    /// How many timers it has pending, and when the next is due (a
+    /// `Date.now` value).
+    async fn timers(&self) -> ActResult<(u64, Option<f64>)>;
+    /// Moves to `to_ms`, runs what is due there and settles. Gives how many
+    /// timers ran. The clock already reads `to_ms`; the page has yet to
+    /// hear it.
+    async fn step_to(&self, to_ms: f64) -> ActResult<u64>;
+}
+
+/// How long an advance beside something else may take, on real time, and
+/// how many timers it stops at, at most. A stop costs a few of the page's
+/// real frames, about 50 ms, so an animation at 60 frames a second advances
+/// some 40 s of its clock in this time.
+const BESIDE_CEILING: Duration = Duration::from_secs(120);
+const MAX_STEPS: usize = 100_000;
+
 /// The latest time `Date` can hold, in ms.
 const MAX_WALL_MS: f64 = 8.64e15;
 
@@ -82,7 +104,22 @@ impl VirtualClock {
 
     /// Reads the page's clock: `clock.now`.
     pub async fn now(&self, browser: &dyn BrowserSession) -> ActResult<ClockState> {
-        let state = clock_now(browser).await?;
+        self.now_beside(browser, None).await
+    }
+
+    /// Like [`now`](Self::now), with the timers of what runs beside the
+    /// page.
+    pub async fn now_beside(
+        &self,
+        browser: &dyn BrowserSession,
+        beside: Option<&dyn Beside>,
+    ) -> ActResult<ClockState> {
+        let mut state = clock_now(browser).await?;
+        if let Some(beside) = beside {
+            let (pending, due) = beside.timers().await?;
+            state.pending += pending;
+            state.next_due_ms = earliest(state.next_due_ms, due);
+        }
         Ok(ClockState {
             mode: ClockMode::Virtual,
             t: self.run_ns(state.now_ms)?,
@@ -115,7 +152,26 @@ impl VirtualClock {
         params: &ClockAdvanceParams,
         ceiling: Duration,
     ) -> ActResult<ClockAdvanceResult> {
+        self.advance_beside(browser, timeline, params, ceiling, None)
+            .await
+    }
+
+    /// Like [`advance`](Self::advance), moving `beside` with the page. The
+    /// two stop at every timer either has due on the way and settle there,
+    /// so what one's timer starts in the other happens when it was due.
+    pub async fn advance_beside(
+        &self,
+        browser: &dyn BrowserSession,
+        timeline: &dyn TimelineWriter,
+        params: &ClockAdvanceParams,
+        ceiling: Duration,
+        beside: Option<&dyn Beside>,
+    ) -> ActResult<ClockAdvanceResult> {
         let _moving = self.moving.lock().await;
+        if let Some(beside) = beside {
+            // The next timer is the one that is next once it settled.
+            beside.settle().await?;
+        }
         let from_ms = self.now_ms();
         let (to_ms, reason) = match (params.ms, params.to) {
             (Some(ms), None) if ms.is_finite() && ms >= 0.0 => {
@@ -123,8 +179,14 @@ impl VirtualClock {
             }
             (None, Some(ClockTarget::NextTimer)) => {
                 let state = clock_now(browser).await?;
-                let to = state.next_due_ms.map_or(from_ms, |d| d.max(from_ms));
-                (to, AdvanceReason::NextTimer)
+                let mut due = state.next_due_ms;
+                if let Some(beside) = beside {
+                    due = earliest(due, beside.timers().await?.1);
+                }
+                (
+                    due.map_or(from_ms, |d| d.max(from_ms)),
+                    AdvanceReason::NextTimer,
+                )
             }
             _ => {
                 return Err(Error::new(
@@ -139,13 +201,19 @@ impl VirtualClock {
                 format!("cannot move the clock to {to_ms}: past the latest time Date can hold"),
             ));
         }
-        let (from, to) = (self.run_ns(from_ms)?, self.run_ns(to_ms)?);
+        let from = self.run_ns(from_ms)?;
+        self.run_ns(to_ms)?;
         drain(browser, timeline).await?;
-        let command = json!({"type": "clock.advance", "to_ms": to_ms});
-        let (frames, lost) = frame_clocks(browser, &command).await?;
-        let state = combine(probe_clock(browser, command).await?, &frames);
-        *self.now_ms.lock().expect("clock lock") = to_ms;
-        let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await;
+        let mut moved = Moved::default();
+        let ran = self.move_to(browser, timeline, to_ms, ceiling, beside, &mut moved);
+        let state = match ran.await {
+            Err(e) if !moved.at_all => return Err(e),
+            state => state,
+        };
+        let Moved {
+            lost, logs, fired, ..
+        } = moved;
+        let to = self.run_ns(self.now_ms())?;
         // The clock moved whether or not the app then settled.
         let seq = timeline.append(
             Stream::Clock,
@@ -154,7 +222,7 @@ impl VirtualClock {
                 from,
                 to,
                 reason,
-                fired: state.fired,
+                fired,
             })?,
         )?;
         let cause = seq.to_string();
@@ -165,22 +233,104 @@ impl VirtualClock {
                 json!({"level": "warn", "text": text}),
             )?;
         }
-        let settled = settled?;
-        for (level, text) in settled.logs {
+        for (level, text) in logs {
             timeline.append(
                 Stream::Log,
                 Some(&cause),
                 json!({"level": level, "text": text}),
             )?;
         }
+        let state = state?;
         Ok(ClockAdvanceResult {
             from,
             to,
-            fired: state.fired,
+            fired,
             wall_ms: state.now_ms,
             pending: state.pending,
             next_due: state.next_due_ms.map(|d| self.run_ns(d)).transpose()?,
         })
+    }
+
+    /// Moves to `to_ms`, stopping at each timer on the way when something
+    /// runs beside the page. `moved` says how far it got, whatever it
+    /// returns.
+    async fn move_to(
+        &self,
+        browser: &dyn BrowserSession,
+        timeline: &dyn TimelineWriter,
+        to_ms: f64,
+        ceiling: Duration,
+        beside: Option<&dyn Beside>,
+        moved: &mut Moved,
+    ) -> ActResult<ProbeClockState> {
+        let begun = std::time::Instant::now();
+        let mut steps = 0;
+        loop {
+            let mut stop = to_ms;
+            if let Some(beside) = beside {
+                let page = clock_now(browser).await?.next_due_ms;
+                if let Some(due) = earliest(page, beside.timers().await?.1) {
+                    stop = due.clamp(self.now_ms(), to_ms);
+                }
+                // What it does happens at `stop`.
+                *self.now_ms.lock().expect("clock lock") = stop;
+                moved.at_all = true;
+                moved.fired += beside.step_to(stop).await?;
+            }
+            let command = json!({"type": "clock.advance", "to_ms": stop});
+            let (frames, gone) = frame_clocks(browser, &command).await?;
+            let mut state = combine(probe_clock(browser, command).await?, &frames);
+            *self.now_ms.lock().expect("clock lock") = stop;
+            moved.at_all = true;
+            moved.lost.extend(gone);
+            moved.fired += state.fired;
+            let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await?;
+            moved.logs.extend(settled.logs);
+            let Some(beside) = beside else {
+                return Ok(state);
+            };
+            beside.settle().await?;
+            let page = clock_now(browser).await?;
+            let (pending, due) = beside.timers().await?;
+            state.pending = page.pending + pending;
+            state.next_due_ms = earliest(page.next_due_ms, due);
+            if stop >= to_ms && state.next_due_ms.map_or(true, |d| d > to_ms) {
+                return Ok(state);
+            }
+            steps += 1;
+            if steps >= MAX_STEPS || begun.elapsed() > BESIDE_CEILING {
+                return Err(Error::new(
+                    ErrorKind::NotIdle,
+                    format!(
+                        "clock.advance took {steps} of the timers on its way in {:?} and is not \
+                         there: advance less at a time",
+                        begun.elapsed()
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// Settles the page where its clock stands, when something other than
+    /// an input or an advance may have set it going. The probe marks a move
+    /// to where it is already as it does any other, so the idle after it is
+    /// one that heard of whatever reached the page before.
+    pub async fn settle_page(
+        &self,
+        browser: &dyn BrowserSession,
+        timeline: &dyn TimelineWriter,
+        ceiling: Duration,
+    ) -> ActResult<()> {
+        let _moving = self.moving.lock().await;
+        drain(browser, timeline).await?;
+        let command = json!({"type": "clock.advance", "to_ms": self.now_ms()});
+        probe_clock(browser, command).await?;
+        let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await?;
+        for (level, text) in settled.logs {
+            let log = json!({"level": level, "text": text});
+            timeline.append(Stream::Log, None, log)?;
+        }
+        Ok(())
     }
 
     /// A `Date.now` value as nanoseconds since the clock's start. A time
@@ -194,6 +344,26 @@ impl VirtualClock {
             .into());
         }
         Ok(((ms - self.start_ms) * 1e6).round() as u64)
+    }
+}
+
+/// What an advance did on its way.
+#[derive(Default)]
+struct Moved {
+    /// Whether the clock moved, if only to where it was.
+    at_all: bool,
+    /// Timers that ran.
+    fired: u64,
+    /// Frames whose clocks did not answer.
+    lost: Vec<String>,
+    /// Log lines the probe sent.
+    logs: Vec<(plumb_protocol::protocol::LogLevel, String)>,
+}
+
+fn earliest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -282,10 +452,7 @@ fn combine(top: ProbeClockState, frames: &[ProbeClockState]) -> ProbeClockState 
     frames.iter().fold(top, |mut all, f| {
         all.fired += f.fired;
         all.pending += f.pending;
-        all.next_due_ms = match (all.next_due_ms, f.next_due_ms) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        all.next_due_ms = earliest(all.next_due_ms, f.next_due_ms);
         all
     })
 }
@@ -502,6 +669,119 @@ mod tests {
         };
         let r = clock.advance(&p, &t, &params, SHORT).await.unwrap();
         assert_eq!((r.from, r.to, r.fired, r.next_due), (0, 0, 0, None));
+    }
+
+    /// Services with timers of their own, that write down each step.
+    struct FakeServices {
+        due: Mutex<Vec<f64>>,
+        steps: Mutex<Vec<f64>>,
+        /// Fails to settle once it stands here.
+        stuck_at: Option<f64>,
+        /// Its timers cannot be read once it stands here.
+        lost_at: Option<f64>,
+    }
+
+    fn services(due: &[f64]) -> FakeServices {
+        FakeServices {
+            due: Mutex::new(due.iter().map(|d| START + d).collect()),
+            steps: Mutex::default(),
+            stuck_at: None,
+            lost_at: None,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Beside for FakeServices {
+        async fn settle(&self) -> ActResult<()> {
+            Ok(())
+        }
+        async fn timers(&self) -> ActResult<(u64, Option<f64>)> {
+            let at = self.steps.lock().unwrap().last().copied();
+            if at.is_some() && at == self.lost_at {
+                return Err(ToolError::Internal("gone".into()).into());
+            }
+            let due = self.due.lock().unwrap();
+            Ok((due.len() as u64, due.iter().copied().reduce(f64::min)))
+        }
+        async fn step_to(&self, to_ms: f64) -> ActResult<u64> {
+            self.steps.lock().unwrap().push(to_ms - START);
+            if self.stuck_at == Some(to_ms - START) {
+                return Err(Error::new(ErrorKind::NotIdle, "still at it"));
+            }
+            let mut due = self.due.lock().unwrap();
+            let before = due.len();
+            due.retain(|d| *d > to_ms);
+            Ok((before - due.len()) as u64)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advance_stops_at_every_timer_of_the_page_and_of_what_is_beside_it() {
+        let p = page_with_timers(&[100.0, 400.0, 900.0]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let s = services(&[250.0, 400.0, 700.0]);
+        let r = clock
+            .advance_beside(&p, &t, &by_ms(500.0), SHORT, Some(&s))
+            .await
+            .unwrap();
+        assert_eq!(*s.steps.lock().unwrap(), [100.0, 250.0, 400.0, 500.0]);
+        let moves: Vec<_> = p.probe_calls().into_iter().collect();
+        let moves = moves.iter().filter(|c| c["type"] == "clock.advance");
+        let moves: Vec<_> = moves
+            .map(|c| c["to_ms"].as_f64().unwrap() - START)
+            .collect();
+        assert_eq!(moves, [100.0, 250.0, 400.0, 500.0]);
+        assert_eq!((r.to, r.fired, r.pending), (500_000_000, 4, 2));
+        assert_eq!(r.next_due, Some(700_000_000));
+        // It is one move all the same.
+        assert_eq!(clock_events(&t).len(), 1);
+
+        let params = ClockAdvanceParams {
+            session: "s1".into(),
+            ms: None,
+            to: Some(ClockTarget::NextTimer),
+        };
+        let r = clock.advance_beside(&p, &t, &params, SHORT, Some(&s));
+        assert_eq!(r.await.unwrap().to, 700_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_advance_that_does_not_settle_on_its_way_records_how_far_it_got() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let s = FakeServices {
+            stuck_at: Some(250.0),
+            ..services(&[250.0])
+        };
+        let e = clock
+            .advance_beside(&p, &t, &by_ms(500.0), SHORT, Some(&s))
+            .await
+            .unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::NotIdle);
+        let [ClockBody::Advance { to, .. }] = clock_events(&t)[..] else {
+            panic!("{:?}", clock_events(&t));
+        };
+        assert_eq!(to, 250_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_advance_that_breaks_on_its_way_records_how_far_it_got() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let s = FakeServices {
+            lost_at: Some(250.0),
+            ..services(&[250.0])
+        };
+        let by = by_ms(500.0);
+        let moved = clock.advance_beside(&p, &t, &by, SHORT, Some(&s));
+        assert_eq!(moved.await.unwrap_err().data.kind, ErrorKind::ToolError);
+        let [ClockBody::Advance { to, fired, .. }] = clock_events(&t)[..] else {
+            panic!("{:?}", clock_events(&t));
+        };
+        assert_eq!((to, fired), (250_000_000, 1));
     }
 
     #[tokio::test]

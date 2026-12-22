@@ -6,17 +6,17 @@
 //! session's run. Under a virtual clock (`[world]` in `plumb.toml`) the
 //! clock probe is in every page too, and time there moves only on
 //! `clock.advance`.
+//!
+//! A test whose world names a slice has its services running behind the
+//! page: see [`crate::slice`] and [`Front`].
 
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use plumb_act::{settle_recording, Actor, SettleFrom, VirtualClock};
+use plumb_act::{settle_recording, Actor, Beside, SettleFrom, VirtualClock};
 use plumb_browser::{
     browser::Tab,
     browser::{Browser, LaunchOptions},
@@ -24,20 +24,18 @@ use plumb_browser::{
     BrowserSession,
 };
 use plumb_build::components::page_url;
-use plumb_daemon::{
-    capability_denied,
-    engine::{EngineResult, Session},
-};
+use plumb_daemon::engine::{EngineResult, Session};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
-        AssertResult, AssertStateParams, Capability, ClockAdvanceParams, ClockAdvanceResult,
-        ClockState, ComponentMountParams, ComponentMountResult, Error, ErrorKind, Node, Outcome,
-        ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams, SnapshotSaveParams, SnapshotState,
+        AssertResult, AssertStateParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
+        ComponentMountParams, ComponentMountResult, Error, ErrorKind, HttpSendParams,
+        HttpSendResult, Node, Outcome, ProbeClockConfig, SnapshotInfo, SnapshotRestoreParams,
+        SnapshotSaveParams, SnapshotState,
     },
     timeline::{
-        ClockBody, ClockMode, ComponentMountedBody, ComponentMountedEvent, PlumbSource, RunOutcome,
-        SnapshotRestoredBody, Stream,
+        ClockBody, ClockMode, ComponentMountedBody, ComponentMountedEvent, Origin, PlumbSource,
+        RunOutcome, SnapshotRestoredBody, Stream,
     },
     tool::{ToolError, ToolResult},
     world::World,
@@ -48,8 +46,12 @@ use serde_json::{json, Value};
 
 use crate::{
     components::Built,
+    front::Front,
     gate::{self, SessionGate},
-    world::{self, SessionClock},
+    slice::{self, Prepared},
+    trace::Traces,
+    verdict::{self, Verdict},
+    world::{self, Admitted, SessionClock},
 };
 
 /// The idle probe, bundled from `probe/web/src/idle.ts`.
@@ -101,12 +103,6 @@ const LOAD_CEILING: Duration = Duration::from_secs(30);
 /// How long a frame may take before the call goes on without it.
 const FRAME_CEILING: Duration = Duration::from_secs(5);
 
-/// Worst outcome so far, as a number so it can be raised without a lock.
-/// Ranked so the worst is the largest: a fail outranks a tool error.
-const PASS: u8 = 0;
-const TOOL_ERROR: u8 = 1;
-const FAIL: u8 = 2;
-
 /// The session's run, remembering the last action appended to it so the
 /// frame taken once that action settles can name it as its cause.
 struct Tracked {
@@ -119,13 +115,29 @@ struct Tracked {
     /// Plumb's, not the app's, so their network and log events are not
     /// the run's.
     quiet: std::sync::atomic::AtomicBool,
+    /// Which action events come from, and the number the next event gets.
+    /// Locked for each append, so events are numbered as it says; nothing
+    /// else writes to the run.
+    traces: Mutex<(Traces, u64)>,
+}
+
+impl Tracked {
+    fn trace(&self, change: impl FnOnce(&mut Traces)) {
+        change(&mut self.traces.lock().expect("traces lock").0);
+    }
 }
 
 impl TimelineWriter for Tracked {
     fn run(&self) -> &str {
         self.inner.run()
     }
-    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        origin: Option<&Origin>,
+        body: Value,
+    ) -> ToolResult<u64> {
         if matches!(stream, Stream::Network | Stream::Log) && self.quiet.load(Ordering::SeqCst) {
             // Not written, so no sequence number; the recorder ignores it.
             return Ok(0);
@@ -136,7 +148,17 @@ impl TimelineWriter for Tracked {
                 annotator.annotate(&mut body);
             }
         }
-        let seq = self.inner.append(stream, cause, body)?;
+        let mut traces = self.traces.lock().expect("traces lock");
+        let (traces, next) = &mut *traces;
+        // A writer that knows its event's origin (a service's) says so.
+        let seq = if origin.is_some() {
+            self.inner.append_from(stream, cause, origin, body)?
+        } else {
+            let (cause, origin) = traces.of(*next, stream, cause, &body);
+            self.inner
+                .append_from(stream, cause.as_deref(), Some(&origin), body)?
+        };
+        *next = seq + 1;
         if stream == Stream::Action {
             *self.last_action.lock().expect("last action lock") = Some(seq);
         }
@@ -161,7 +183,7 @@ struct Live {
     tree: WebTree,
     writer: Arc<Tracked>,
     recorder: Recorder,
-    worst: AtomicU8,
+    verdict: Verdict,
     /// When the session started, for a real clock's `t`.
     started: Instant,
     /// Whether `app.open` has been called: a snapshot is restored only
@@ -174,6 +196,8 @@ struct Live {
     clock: Option<LiveClock>,
     /// The session's gated network; `None` without a `[world]`.
     gate: tokio::sync::Mutex<Option<SessionGate>>,
+    /// The services running behind the page, if its world names a slice.
+    slice: Mutex<Option<Arc<slice::Live>>>,
     /// How many refused requests a check has already failed for.
     refusals_told: std::sync::atomic::AtomicUsize,
     /// The URL the session last opened its app at, whose origin a
@@ -230,6 +254,57 @@ struct LiveClock {
 }
 
 impl Live {
+    /// Ends the call that events come from now: every event the browser has
+    /// sent already is written as its first.
+    async fn end_trace(&self) {
+        self.recorder.set_cause(None).await;
+        self.writer.trace(Traces::done);
+    }
+
+    fn slice(&self) -> Option<Arc<slice::Live>> {
+        self.slice.lock().expect("slice lock").clone()
+    }
+
+    /// The page as calls drive it, in front of its slice, if any.
+    async fn front(&self) -> Option<Front<'_>> {
+        let slice = self.slice()?;
+        let holder = self.gate.lock().await.as_ref().map(SessionGate::holder)?;
+        Some(Front::new(self.tab.as_ref(), slice, holder, &self.recorder))
+    }
+
+    /// Settles the page, then the services behind it: what a request
+    /// started may go on after its answer.
+    async fn settle(&self, from: SettleFrom) -> EngineResult<()> {
+        let front = self.front().await;
+        let page = page_of(&front, &self.tab);
+        let settled = settle_recording(page, from, LOAD_CEILING, self.writer.as_ref()).await;
+        settled.map_err(|e| explain(&front, e))?;
+        self.settle_slice().await
+    }
+
+    /// Settles the page, then the services behind it, when neither an
+    /// action nor the clock set them going. On real time nothing marks when
+    /// the page has heard, so it is not waited for.
+    async fn settle_here(&self) -> EngineResult<()> {
+        let (true, Some(clock)) = (self.opened.load(Ordering::SeqCst), &self.clock) else {
+            return Ok(());
+        };
+        let front = self.front().await;
+        let page = page_of(&front, &self.tab);
+        let settled = clock
+            .clock
+            .settle_page(page, self.writer.as_ref(), LOAD_CEILING);
+        settled.await.map_err(|e| explain(&front, e))?;
+        self.settle_slice().await
+    }
+
+    async fn settle_slice(&self) -> EngineResult<()> {
+        match self.slice() {
+            Some(slice) => slice.settle().await,
+            None => Ok(()),
+        }
+    }
+
     /// Records the page as it is now: a PNG frame, then a tree snapshot.
     /// Returns their sequence numbers.
     async fn evidence(&self, cause: Option<&str>) -> ToolResult<[u64; 2]> {
@@ -275,27 +350,25 @@ impl Live {
         }
     }
 
-    /// Notes how a call went, so the run's outcome is the worst of them. A
-    /// failed check fails the run; an error that is the tool's makes it a
-    /// tool error, unless something already failed.
+    /// Notes how a call went, so the run's outcome is the worst of them.
     fn note<T>(&self, result: &EngineResult<T>, outcome: impl Fn(&T) -> Outcome) {
-        let seen = match result {
-            Ok(value) => match outcome(value) {
-                Outcome::Pass => return,
-                Outcome::Fail => FAIL,
-                Outcome::ToolError => TOOL_ERROR,
-            },
-            Err(e) => match e.data.kind {
-                // The app's: the element is not there, or not usable.
-                ErrorKind::NotFound | ErrorKind::Ambiguous | ErrorKind::NotActionable => FAIL,
-                // Plumb's: it could not tell.
-                ErrorKind::ToolError | ErrorKind::NotImplemented | ErrorKind::NotIdle => TOOL_ERROR,
-                // The caller's mistake says nothing about the app.
-                _ => return,
-            },
-        };
-        // Fail outranks a tool error: the app was shown to be wrong.
-        self.worst.fetch_max(seen, Ordering::SeqCst);
+        self.verdict.note(result, outcome);
+    }
+}
+
+fn page_of<'a>(front: &'a Option<Front<'_>>, tab: &'a Tab) -> &'a dyn BrowserSession {
+    match front {
+        Some(front) => front,
+        None => tab,
+    }
+}
+
+/// `error`, with what the services behind the page were at when it did not
+/// settle.
+fn explain(front: &Option<Front<'_>>, error: Error) -> Error {
+    match front {
+        Some(front) => front.explain(error),
+        None => error,
     }
 }
 
@@ -446,7 +519,7 @@ impl Browsers {
                 None,
                 json!({"tool_error": "the engine shut down before the session ended"}),
             );
-            live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+            live.verdict.tool_error();
             let _ = self.finish(live).await;
         }
         while closing.join_next().await.is_some() {}
@@ -502,9 +575,10 @@ impl Browsers {
     /// Whether a pass-through host answered any of the session's requests
     /// so far; `false` for a session with no browser.
     pub(crate) fn passed_through(&self, session: &Session) -> bool {
-        self.live_of(&session.id)
-            .and_then(|live| live.writer.annotator.get().map(|a| a.passed_through()))
-            .unwrap_or(false)
+        self.live_of(&session.id).is_some_and(|live| {
+            let page = live.writer.annotator.get().map(|a| a.passed_through());
+            page.unwrap_or(false) || live.slice().is_some_and(|s| s.passed_through())
+        })
     }
 
     /// Starts the session's browser and run. `tape` names the test whose
@@ -516,51 +590,14 @@ impl Browsers {
         run: RunOptions,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        // What the session was granted, before anything starts: a denial
-        // is the caller's to fix, not Plumb's failure.
         let world = world::for_session(self.world.as_ref(), session.test.as_deref());
-        let session_clock = world::clock(world.as_ref())?;
-        let granted = |c: Capability| session.capabilities.contains(&c);
-        if !matches!(session_clock, SessionClock::Virtual(_)) && !granted(Capability::RealClock) {
-            let why = match &world {
-                None => "the repository's plumb.toml has no [world], so the session runs on a real clock",
-                Some(_) => "the session's world runs on a real clock",
-            };
-            return Err(capability_denied(
-                &[Capability::RealClock],
-                &session.capabilities,
-                why,
-            ));
-        }
-        // Without a world nothing is gated, so nothing is recorded.
-        let recording = self.tapes == plumb_world::gate::Mode::Record && world.is_some();
-        if recording && !granted(Capability::Record) {
-            return Err(capability_denied(
-                &[Capability::Record],
-                &session.capabilities,
-                "this daemon records tapes from the real network",
-            ));
-        }
-        let open = world
-            .as_ref()
-            .is_some_and(|w| w.network == Some(plumb_protocol::world::NetworkMode::Open));
-        if open && !granted(Capability::PassThrough) {
-            return Err(capability_denied(
-                &[Capability::PassThrough],
-                &session.capabilities,
-                "the session's world is open (network = \"open\"), so every request goes to the \
-                 real network",
-            ));
-        }
-        // Without pass_through, the world's pass-through hosts are closed:
-        // their requests are refused by name, like any undeclared request.
-        let mut closed = Vec::new();
-        let world = world.map(|mut w| {
-            if !granted(Capability::PassThrough) {
-                closed = w.pass_through.take().unwrap_or_default();
-            }
-            w
-        });
+        let Admitted {
+            world,
+            clock: session_clock,
+            closed,
+            recording,
+            open,
+        } = world::admit(session, world, self.tapes)?;
         let options = self.options.as_ref().ok_or_else(|| {
             ToolError::Internal(
                 "no browser: set PLUMB_CHROMEDRIVER to a chromedriver matching your Chrome \
@@ -569,6 +606,12 @@ impl Browsers {
             )
         })?;
         let open_world = open;
+        let slice = match world.as_ref().and_then(|w| Some((w, w.slice.as_deref()?))) {
+            Some(_) if recording => return Err(slice::RECORDING.into()),
+            Some((w, _)) if w.snapshot.is_some() => return Err(slice::SNAPSHOTS.into()),
+            Some((world, name)) => Some(Prepared::new(&self.root, name, tape, world).await?),
+            None => None,
+        };
         // Chrome first: a session that cannot start leaves no run behind,
         // since its caller never learns the run's id.
         if self.stopping.load(Ordering::SeqCst) {
@@ -604,6 +647,7 @@ impl Browsers {
             }
             _ => None,
         };
+        let seed = world.as_ref().and_then(|w| w.seed).unwrap_or(0);
         let started_at = run.started_at.clone();
         let started = Instant::now();
         let writer = Arc::new(Tracked {
@@ -611,26 +655,53 @@ impl Browsers {
             last_action: Mutex::new(None),
             annotator: std::sync::OnceLock::new(),
             quiet: std::sync::atomic::AtomicBool::new(false),
+            traces: Mutex::new((Traces::new(seed), 0)),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
+        let running = Mutex::new(None);
         let probes = async {
             record::subscribe(tab.bidi(), tab.context()).await?;
             if !closed.is_empty() {
-                writer.append(
-                    Stream::Log,
-                    None,
-                    json!({
-                        "level": "info",
-                        "source": "plumb",
-                        "text": format!(
-                            "pass-through hosts {} are closed, so their requests are {}: the \
-                             session was not granted the pass_through capability",
-                            closed.join(", "),
-                            if recording { "recorded to the tape" } else { "refused by name" },
-                        ),
-                    }),
-                )?;
+                writer.append(Stream::Log, None, world::closed_hosts(&closed, recording))?;
             }
+            let start = match (&clock, &session_clock) {
+                (Some(clock), SessionClock::Virtual(config)) => {
+                    Some(clock.start_body(&config.wall))
+                }
+                (_, SessionClock::Real) => Some(ClockBody::Start {
+                    mode: ClockMode::Real,
+                    wall: started_at.clone(),
+                    seed: None,
+                }),
+                _ => None,
+            };
+            if let Some(start) = start {
+                writer.append(Stream::Clock, None, to_body(&start)?)?;
+            }
+            // Ready before the page can ask them anything.
+            let services = match slice {
+                Some(slice) => {
+                    let traced = Arc::downgrade(&writer);
+                    let start_ms = clock.as_ref().map(|c| c.now_ms());
+                    let behind = slice::Behind {
+                        session: &session.id,
+                        writer: writer.clone(),
+                        causes: Some(Box::new(move |trace| {
+                            let writer = traced.upgrade()?;
+                            let traces = writer.traces.lock().expect("traces lock");
+                            traces.0.cause(trace)
+                        })),
+                        clock: start_ms.map(|ms| Arc::new(slice::Position::new(ms))),
+                        open: false,
+                        started,
+                    };
+                    let live = slice.raise(behind).await?;
+                    let gate = live.gate();
+                    *running.lock().expect("slice lock") = Some(live);
+                    Some(gate)
+                }
+                None => None,
+            };
             // Before any page loads: every request of the test is gated.
             let gate = match &world {
                 Some(world) => {
@@ -641,54 +712,52 @@ impl Browsers {
                         tape,
                         self.tapes,
                         &started_at,
+                        services,
                     )
                     .await?;
                     let _ = writer.annotator.set(gate.annotator());
+                    // Weak: the writer holds the gate's annotator.
+                    let traced = Arc::downgrade(&writer);
+                    gate.trace_requests(move |id| {
+                        let writer = traced.upgrade()?;
+                        let mut traces = writer.traces.lock().expect("traces lock");
+                        traces.0.traceparent(id)
+                    });
                     Some(gate)
                 }
                 None => None,
             };
             let tree = WebTree::install(tab.clone()).await?;
             let idle = tab.add_preload_script(&idle_preload_script()).await?;
-            let clock = match (clock, &session_clock) {
-                (Some(clock), SessionClock::Virtual(config)) => {
+            let clock = match clock {
+                Some(clock) => {
                     let id = tab
                         .add_preload_script(&clock_preload_script(&clock.probe_config()))
                         .await?;
-                    writer.append(
-                        Stream::Clock,
-                        None,
-                        to_body(&clock.start_body(&config.wall))?,
-                    )?;
                     Some(LiveClock {
                         clock,
                         preload: tokio::sync::Mutex::new(id),
                     })
                 }
-                (_, SessionClock::Real) => {
-                    let start = ClockBody::Start {
-                        mode: ClockMode::Real,
-                        wall: started_at,
-                        seed: None,
-                    };
-                    writer.append(Stream::Clock, None, to_body(&start)?)?;
-                    None
-                }
-                _ => None,
+                None => None,
             };
-            ToolResult::Ok((tree, idle, clock, gate))
+            EngineResult::Ok((tree, idle, clock, gate))
         };
         let (tree, idle, clock, gate) = match probes.await {
             Ok(probes) => probes,
             Err(e) => {
+                let running = running.into_inner().expect("slice lock");
+                if let Some(slice) = running.and_then(Arc::into_inner) {
+                    slice.stop().await;
+                }
                 let _ = recorder.stop().await;
-                let _ = writer.append(Stream::Log, None, json!({"tool_error": e.to_string()}));
+                let _ = writer.append(Stream::Log, None, json!({"tool_error": e.message}));
                 let _ = writer.finish(RunOutcome::ToolError);
                 // Closed, not kept warm: it may hold what the start left
                 // half done.
                 drop(tab);
                 close(browser).await;
-                return Err(e.into());
+                return Err(e);
             }
         };
         drop(browser);
@@ -697,12 +766,13 @@ impl Browsers {
             tree,
             writer,
             recorder,
-            worst: AtomicU8::new(PASS),
+            verdict: Verdict::default(),
             opened: std::sync::atomic::AtomicBool::new(false),
             idle_preload: tokio::sync::Mutex::new(idle),
             started,
             clock,
             gate: tokio::sync::Mutex::new(gate),
+            slice: running,
             refusals_told: std::sync::atomic::AtomicUsize::new(0),
             app_url: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
@@ -710,10 +780,25 @@ impl Browsers {
             turn: Arc::new(tokio::sync::Mutex::new(())),
             served,
         });
-        self.live
-            .lock()
-            .expect("session map lock")
-            .insert(session.id.clone(), live);
+        let late = {
+            let mut all = self.live.lock().expect("session map lock");
+            // Looked at again under the lock shutdown takes its sessions
+            // under: one it did not see is ended here.
+            let late = self.stopping.load(Ordering::SeqCst);
+            if !late {
+                all.insert(session.id.clone(), live.clone());
+            }
+            late
+        };
+        if late {
+            let why = "the engine shut down as the session started";
+            live.verdict.tool_error();
+            let _ = live
+                .writer
+                .append(Stream::Log, None, json!({"tool_error": why}));
+            let _ = self.finish(live).await;
+            return Err(Error::new(ErrorKind::ToolError, why));
+        }
         Ok(())
     }
 
@@ -734,6 +819,12 @@ impl Browsers {
     /// cleanly.
     async fn finish(&self, live: Arc<Live>) -> EngineResult<()> {
         let mut clean = true;
+        // A slice is no longer listened to: what its services do as they
+        // lose their callers is no part of the test.
+        let slice = live.slice.lock().expect("slice lock").take();
+        if let Some(slice) = &slice {
+            slice.close().await;
+        }
         // The gate first: it answers what it still holds, and the recorder
         // then writes those answers. A refused request fails the test,
         // whether or not a check saw it.
@@ -741,7 +832,7 @@ impl Browsers {
         if let Some(gate) = gate {
             let finished = gate.finish().await;
             if !finished.refused.is_empty() {
-                live.worst.fetch_max(FAIL, Ordering::SeqCst);
+                live.verdict.fail();
             }
             for e in &finished.tool_errors {
                 let _ = live
@@ -749,19 +840,27 @@ impl Browsers {
                     .append(Stream::Log, None, json!({"tool_error": e}));
             }
             if !finished.tool_errors.is_empty() {
-                live.worst.fetch_max(TOOL_ERROR, Ordering::SeqCst);
+                live.verdict.tool_error();
                 // Its intercept or data collector may still be in the
                 // browser, which would hold up the next session's requests.
                 clean = false;
             }
         }
+        if let Some(slice) = slice {
+            match slice::alone(slice).await {
+                Ok(slice) => live.verdict.and(slice.stop().await),
+                Err(e) => {
+                    let log = json!({"tool_error": e.message});
+                    let _ = live.writer.append(Stream::Log, None, log);
+                    live.verdict.tool_error();
+                }
+            }
+        }
         let stopped = live.recorder.stop().await;
-        let outcome = match live.worst.load(Ordering::SeqCst) {
-            FAIL => RunOutcome::Fail,
-            TOOL_ERROR => RunOutcome::ToolError,
-            _ if stopped.is_err() => RunOutcome::ToolError,
-            _ => RunOutcome::Pass,
-        };
+        if stopped.is_err() {
+            live.verdict.tool_error();
+        }
+        let outcome = live.verdict.outcome();
         clean &= stopped.is_ok() && outcome != RunOutcome::ToolError;
         let finished = live.writer.finish(outcome);
         // The tree source holds the tab too; once it is gone this is the
@@ -815,15 +914,10 @@ impl Browsers {
         }
         *live.app_url.lock().expect("app url lock") = Some(params.url.clone());
         *live.mounted.lock().await = None;
+        live.writer.trace(|t| t.calling("open"));
         let result = async {
             live.tab.navigate(&params.url).await?;
-            settle_recording(
-                live.tab.as_ref(),
-                SettleFrom::Load,
-                LOAD_CEILING,
-                live.writer.as_ref(),
-            )
-            .await?;
+            live.settle(SettleFrom::Load).await?;
             let (version, root) = live.tree.snapshot().await?;
             live.writer.append(
                 Stream::Tree,
@@ -833,6 +927,7 @@ impl Browsers {
             Ok(AppOpenResult { version })
         }
         .await;
+        live.end_trace().await;
         live.note(&result, |_| Outcome::Pass);
         result
     }
@@ -843,18 +938,25 @@ impl Browsers {
         params: ActPerformParams,
     ) -> EngineResult<ActPerformResult> {
         let live = self.get(session).await?;
+        live.writer.trace(Traces::acting);
         let result = {
             // Only borrowed while the holder is taken: the gate stays free
             // for the rest of the session while the action runs.
             let holder = live.gate.lock().await.as_ref().map(SessionGate::holder);
+            let front = live.front().await;
             let held = gate::HeldInput {
-                browser: live.tab.as_ref(),
+                browser: page_of(&front, &live.tab),
                 gate: holder.as_ref().map(|h| h as &dyn gate::Holds),
             };
-            Actor::new(&held, &live.tree, live.writer.as_ref())
+            let done = Actor::new(&held, &live.tree, live.writer.as_ref())
                 .perform(&params)
-                .await
+                .await;
+            match done {
+                Ok(done) => live.settle_slice().await.map(|()| done),
+                Err(e) => Err(explain(&front, e)),
+            }
         };
+        live.end_trace().await;
         live.note(&result, |r| r.outcome);
         let cause = live
             .writer
@@ -898,7 +1000,19 @@ impl Browsers {
         params: AssertHistoryParams,
     ) -> EngineResult<AssertResult> {
         let live = self.get(session).await?;
-        let result = plumb_act::assert_history(store, &session.run, &params);
+        let mut matchers = std::iter::once(&params.subject).chain(&params.other);
+        let result = if let Some(slice) = live.slice() {
+            slice
+                .records(&params)
+                .and_then(|()| plumb_act::assert_history(store, &session.run, &params))
+        } else if matchers.any(|m| m.stream == Stream::Service) {
+            // Its `never` would pass whatever a service did.
+            let what = "checks on the service stream in a session whose test's world names no \
+                        slice, so that its run records no services";
+            Err(ToolError::NotImplemented(what).into())
+        } else {
+            plumb_act::assert_history(store, &session.run, &params)
+        };
         let result = live.with_refusals(result).await;
         live.note(&result, |r| r.outcome);
         with_evidence(&live, result).await
@@ -906,6 +1020,38 @@ impl Browsers {
 }
 
 impl Browsers {
+    /// `http.send`, to a service behind the page.
+    pub(crate) async fn http_send(
+        &self,
+        session: &Session,
+        params: HttpSendParams,
+    ) -> EngineResult<HttpSendResult> {
+        let live = self.get(session).await?;
+        let slice = live.slice().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidParams,
+                "http.send sends to a service of the test's slice, and the test's world names \
+                 none: set slice in [world] or in one of its overrides",
+            )
+        })?;
+        live.writer.trace(|t| t.calling_as(slice.next_send()));
+        let mut result = slice.http_send(params).await;
+        if result.is_ok() {
+            // A page that waits for news may have had it.
+            let settled = live.settle_here().await;
+            live.note(&settled, |_| Outcome::Pass);
+            result = settled.and(result);
+        }
+        live.end_trace().await;
+        // It is no action of the page's, for a frame to be the end of.
+        live.writer
+            .last_action
+            .lock()
+            .expect("last action lock")
+            .take();
+        result
+    }
+
     /// `snapshot.save`: the browser state of the session's user context,
     /// kept under the key's id.
     pub(crate) async fn snapshot_save(
@@ -915,6 +1061,9 @@ impl Browsers {
         params: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
         let live = self.get(session).await?;
+        if live.slice().is_some() {
+            return Err(slice::SNAPSHOTS.into());
+        }
         let result = async {
             let state =
                 plumb_world::snapshot::capture(live.tab.bidi(), live.tab.user_context()).await?;
@@ -947,6 +1096,9 @@ impl Browsers {
         params: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
         let live = self.get(session).await?;
+        if live.slice().is_some() {
+            return Err(slice::SNAPSHOTS.into());
+        }
         if live.opened.load(Ordering::SeqCst) {
             return Err(Error::new(
                 ErrorKind::InvalidParams,
@@ -1019,15 +1171,22 @@ impl Browsers {
             return Err(real_clock());
         };
         let mut preload = clock.preload.lock().await;
+        // What the timers that fall due lead to.
+        live.writer.trace(|t| t.calling("clock"));
+        let front = live.front().await;
         let result = clock
             .clock
-            .advance(
-                live.tab.as_ref(),
+            .advance_beside(
+                page_of(&front, &live.tab),
                 live.writer.as_ref(),
                 &params,
                 LOAD_CEILING,
+                front.as_ref().map(|f| f as &dyn Beside),
             )
-            .await;
+            .await
+            .map_err(|e| explain(&front, e));
+        drop(front);
+        live.end_trace().await;
         let replaced = replace_preload(
             live.tab.as_ref(),
             &mut preload,
@@ -1055,8 +1214,12 @@ impl Browsers {
     /// real one from the system clock, with `t` since the session started.
     pub(crate) async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
         let live = self.get(session).await?;
+        let front = live.front().await;
         let result = match &live.clock {
-            Some(clock) => clock.clock.now(live.tab.as_ref()).await,
+            Some(clock) => {
+                let beside = front.as_ref().map(|f| f as &dyn Beside);
+                clock.clock.now_beside(live.tab.as_ref(), beside).await
+            }
             None => Ok(ClockState {
                 mode: ClockMode::Real,
                 t: u64::try_from(live.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1205,6 +1368,7 @@ async fn mount(
             component: built.name.clone(),
             props: props.clone(),
         };
+        live.writer.trace(Traces::acting);
         let seq = live.writer.append(Stream::Action, None, to_body(&body)?)?;
         let cause = seq.to_string();
         let here = Mounted {
@@ -1218,13 +1382,7 @@ async fn mount(
         if !same_page {
             *mounted = None;
             live.tab.navigate(&url).await?;
-            settle_recording(
-                live.tab.as_ref(),
-                SettleFrom::Load,
-                LOAD_CEILING,
-                live.writer.as_ref(),
-            )
-            .await?;
+            live.settle(SettleFrom::Load).await?;
         }
         // The page holds it whether or not the harness takes the props,
         // so a later mount remounts in place.
@@ -1261,13 +1419,7 @@ async fn mount(
             )?;
             return Err(Error::new(ErrorKind::NotActionable, text));
         }
-        settle_recording(
-            live.tab.as_ref(),
-            SettleFrom::Input { inputs: 1 },
-            LOAD_CEILING,
-            live.writer.as_ref(),
-        )
-        .await?;
+        live.settle(SettleFrom::Input { inputs: 1 }).await?;
         let (version, root) = live.tree.snapshot().await?;
         live.writer.append(
             Stream::Tree,
@@ -1281,6 +1433,7 @@ async fn mount(
         })
     }
     .await;
+    live.end_trace().await;
     live.note(&result, |_| Outcome::Pass);
     let cause = live
         .writer
@@ -1409,21 +1562,16 @@ impl Live {
         let Ok(mut assert) = result else {
             return result;
         };
+        if let Some(slice) = self.slice() {
+            slice.with_refusals(&mut assert);
+        }
         let refused = match self.gate.lock().await.as_ref() {
             Some(gate) => gate.refused(),
             None => return Ok(assert),
         };
         let told = self.refusals_told.swap(refused.len(), Ordering::SeqCst);
         let new = refused.get(told..).unwrap_or_default();
-        if !new.is_empty() {
-            let names = new.join(", ");
-            assert.detail = if assert.outcome != Outcome::Pass {
-                format!("{}; and nothing in [world] answers {names}", assert.detail)
-            } else {
-                format!("nothing in [world] answers {names}")
-            };
-            assert.outcome = Outcome::Fail;
-        }
+        verdict::with_refusals(&mut assert, new);
         Ok(assert)
     }
 }

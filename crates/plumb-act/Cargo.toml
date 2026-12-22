@@ -8,15 +8,17 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 plumb-protocol.workspace = true
 plumb-browser.workspace = true
 plumb-semantic.workspace = true
 plumb-timeline.workspace = true
+plumb-world.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [lints]

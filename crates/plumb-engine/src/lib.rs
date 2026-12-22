@@ -8,6 +8,8 @@
 //! `assert.history`) in real Chrome over WebDriver BiDi, and
 //! `timeline.diverge` through plumb-diverge, and the virtual clock
 //! (`clock.advance`, `clock.now`) that `plumb.toml`'s `[world]` declares,
+//! browserless sessions (`http.send`), which run a slice of `[services]`
+//! for an API test,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
 //! browser state, and `component.mount`, which mounts a component from
 //! `plumb.toml`'s `[components]` alone in its harness page.
@@ -16,9 +18,13 @@
 
 mod browser;
 mod components;
+mod front;
 mod gate;
 mod promote;
+mod slice;
 mod snapshots;
+mod trace;
+mod verdict;
 pub mod view;
 pub mod world;
 
@@ -39,9 +45,10 @@ use plumb_protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
         AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
         ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
-        DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
-        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        DivergeResult, Error, ErrorKind, HttpSendParams, HttpSendResult, ItemOutcome, Method,
+        NextCall, Node, Outcome, ProbeAccess, RunItem, SessionClient, SessionPromoteParams,
+        SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams, SnapshotSaveParams,
+        TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -67,6 +74,8 @@ pub struct Wired {
     turn: Arc<Mutex<()>>,
     store: Store,
     browsers: browser::Browsers,
+    /// The slices of browserless sessions.
+    slices: slice::Slices,
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
@@ -168,6 +177,7 @@ impl Wired {
             turn: Arc::new(Mutex::new(())),
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None, world.clone(), root.clone()),
+            slices: slice::Slices::new(world.clone(), root.clone()),
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
@@ -223,6 +233,7 @@ impl Wired {
         snapshots::forget_recordings(&self.store);
         Wired {
             browsers: self.browsers.recording_tapes(),
+            slices: self.slices.recording_tapes(),
             ..self
         }
     }
@@ -279,6 +290,16 @@ impl Wired {
         .await
         .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}"))))?;
         Ok(Some(key))
+    }
+
+    /// Starts a browserless session's slice.
+    async fn slice_started(&self, session: &Session) -> EngineResult<()> {
+        let run = RunOptions {
+            test: session.test.clone(),
+            dep_hash: self.dep_hash.clone(),
+            ..self.run_options().await
+        };
+        self.slices.start(&self.store, session, run).await
     }
 
     /// How every run starts: now, at the commit checked out when no tracked
@@ -415,12 +436,16 @@ impl Wired {
 impl Engine for Wired {
     async fn shutdown(&self) {
         self.browsers.shutdown().await;
+        self.slices.shutdown().await;
     }
 
     /// Opens the session's browser. When the test's world names a
     /// snapshot, restores it if it has been saved; if not, the session only
     /// builds it, so its run is not recorded as a run of the test.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        if session.client == SessionClient::None {
+            return self.slice_started(session).await.map(|()| None);
+        }
         let key = self.snapshot_key(session).await?;
         let saved = match &key {
             None => false,
@@ -469,7 +494,25 @@ impl Engine for Wired {
     }
 
     async fn session_ended(&self, session: &Session) -> EngineResult<()> {
+        if session.client == SessionClient::None {
+            return self.slices.end(session).await;
+        }
         self.browsers.end(session).await
+    }
+
+    fn probe(&self, session: &Session) -> Option<ProbeAccess> {
+        self.slices.probe(session)
+    }
+
+    async fn http_send(
+        &self,
+        session: &Session,
+        params: HttpSendParams,
+    ) -> EngineResult<HttpSendResult> {
+        if session.client == SessionClient::Browser {
+            return self.browsers.http_send(session, params).await;
+        }
+        self.slices.http_send(session, params).await
     }
 
     async fn app_open(
@@ -505,6 +548,12 @@ impl Engine for Wired {
         session: &Session,
         params: AssertHistoryParams,
     ) -> EngineResult<AssertResult> {
+        if session.client == SessionClient::None {
+            return self
+                .slices
+                .assert_history(&self.store, session, params)
+                .await;
+        }
         self.browsers
             .assert_history(&self.store, session, params)
             .await
@@ -515,10 +564,16 @@ impl Engine for Wired {
         session: &Session,
         params: ClockAdvanceParams,
     ) -> EngineResult<ClockAdvanceResult> {
+        if session.client == SessionClient::None {
+            return self.slices.clock_advance(session, params).await;
+        }
         self.browsers.clock_advance(session, params).await
     }
 
     async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
+        if session.client == SessionClient::None {
+            return self.slices.clock_now(session).await;
+        }
         self.browsers.clock_now(session).await
     }
 
@@ -542,6 +597,9 @@ impl Engine for Wired {
         session: &Session,
         params: SnapshotSaveParams,
     ) -> EngineResult<SnapshotInfo> {
+        if session.client == SessionClient::None {
+            return Err(ToolError::NotImplemented("snapshots in a browserless session").into());
+        }
         self.browsers
             .snapshot_save(&self.store, session, params)
             .await
@@ -552,6 +610,9 @@ impl Engine for Wired {
         session: &Session,
         params: SnapshotRestoreParams,
     ) -> EngineResult<SnapshotInfo> {
+        if session.client == SessionClient::None {
+            return Err(ToolError::NotImplemented("snapshots in a browserless session").into());
+        }
         self.browsers
             .snapshot_restore(&self.store, session, params)
             .await
@@ -603,7 +664,7 @@ impl Engine for Wired {
         session: &Session,
         params: &SessionPromoteParams,
     ) -> EngineResult<PromoteTarget> {
-        if self.browsers.passed_through(session) {
+        if self.browsers.passed_through(session) || self.slices.passed_through(session) {
             return Err(Error::new(
                 ErrorKind::InvalidParams,
                 "the session's app reached a pass-through host, so a test made from it would \
@@ -695,7 +756,8 @@ fn diverge_among(
     let all = Query::default();
     let events = store.query(&run.id, &all)?.events;
     let baseline_events = store.query(&baseline.id, &all)?.events;
-    let result = plumb_diverge::compare(
+    let blob = |hash: &str| store.blobs().get(&Hash(hash.to_string())).ok();
+    let result = plumb_diverge::compare_with(
         plumb_diverge::Side {
             run: &run,
             events: &events,
@@ -703,6 +765,10 @@ fn diverge_among(
         plumb_diverge::Side {
             run: &baseline,
             events: &baseline_events,
+        },
+        &plumb_diverge::Options {
+            periodic: Some(&world::periodic_work(root)),
+            blob: Some(&blob),
         },
     );
     let max = params

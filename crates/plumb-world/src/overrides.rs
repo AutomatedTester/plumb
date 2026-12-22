@@ -40,6 +40,8 @@ pub fn for_test(world: &World, test: &str) -> World {
             replace(&mut mine.viewport, &device.viewport);
         }
         replace(&mut out.snapshot, &o.snapshot);
+        replace(&mut out.slice, &o.slice);
+        replace(&mut out.faults, &o.faults);
     }
     out
 }
@@ -55,7 +57,7 @@ fn replace<T: Clone>(mine: &mut Option<T>, theirs: &Option<T>) {
 mod tests {
     use super::*;
     use plumb_protocol::world::{
-        ClockDecl, ClockMode, Device, Fixture, FixtureResponse, RequestMatch, Viewport,
+        ClockDecl, ClockMode, Device, Fault, Fixture, FixtureResponse, RequestMatch, Viewport,
         WorldOverride,
     };
     use std::collections::BTreeMap;
@@ -144,6 +146,27 @@ mod tests {
         assert_eq!(w.seed, Some(7));
         assert_eq!(w.clock.unwrap().mode, Some(ClockMode::Real));
         assert_eq!(w.overrides, None);
+    }
+
+    #[test]
+    fn an_override_picks_the_slice_and_its_faults() {
+        let mut table = world();
+        table.slice = Some("everything".into());
+        let fault = Fault::Partition {
+            between: ["cart".into(), "pricing".into()],
+        };
+        table.overrides = Some(vec![WorldOverride {
+            tests: "a*".into(),
+            slice: Some("checkout".into()),
+            faults: Some(vec![fault.clone()]),
+            ..Default::default()
+        }]);
+        let a = for_test(&table, "a");
+        assert_eq!(a.slice.as_deref(), Some("checkout"));
+        assert_eq!(a.faults, Some(vec![fault]));
+        let b = for_test(&table, "b");
+        assert_eq!(b.slice.as_deref(), Some("everything"));
+        assert_eq!(b.faults, None);
     }
 
     #[test]
