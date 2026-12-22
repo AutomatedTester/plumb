@@ -258,7 +258,7 @@ impl Driver {
                     let handle = scope.spawn(move || {
                         let members: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
                         let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
-                        adapter.test_hashed_nodes(&members, &hashes)
+                        adapter.test_timed_nodes(&members, &hashes)
                     });
                     (adapter, nodes, handle)
                 })
@@ -270,10 +270,8 @@ impl Driver {
                         nodes
                             .iter()
                             .map(|_| {
-                                Err(ToolError::Internal(format!(
-                                    "the {} adapter panicked",
-                                    adapter.name()
-                                )))
+                                let why = format!("the {} adapter panicked", adapter.name());
+                                (Err(ToolError::Internal(why)), None)
                             })
                             .collect()
                     });
@@ -285,12 +283,9 @@ impl Driver {
         for (adapter, nodes, found) in ran {
             let mut found = found.into_iter();
             for (slot, node) in nodes {
-                let found = found.next().unwrap_or_else(|| {
-                    Err(ToolError::Internal(format!(
-                        "{} gave no result for {}",
-                        adapter.name(),
-                        node.id
-                    )))
+                let (found, took) = found.next().unwrap_or_else(|| {
+                    let why = format!("{} gave no result for {}", adapter.name(), node.id);
+                    (Err(ToolError::Internal(why)), None)
                 });
                 slots[slot] = Some(match found {
                     Ok(found) => {
@@ -299,6 +294,7 @@ impl Driver {
                             NodeResult {
                                 hash: node.hash.clone(),
                                 items: found.clone(),
+                                millis: took.map(|t| t.as_millis() as u64),
                             },
                         );
                         found
@@ -356,6 +352,13 @@ impl Driver {
 
     /// The graph, and which adapter owns each target.
     fn plan(&self) -> ToolResult<(Graph, BTreeMap<String, usize>)> {
+        let (targets, owner) = self.targets()?;
+        Ok((Graph::new(&self.root, &targets)?, owner))
+    }
+
+    /// Every target as `plumb.toml` configures it, the world's included,
+    /// and which adapter owns each of the adapters' own.
+    pub(crate) fn targets(&self) -> ToolResult<(Vec<Target>, BTreeMap<String, usize>)> {
         let mut targets = Vec::new();
         let mut owner = BTreeMap::new();
         for (i, adapter) in self.adapters.iter().enumerate() {
@@ -371,10 +374,10 @@ impl Driver {
             targets.extend(world::targets(&self.root, &world, &known)?);
         }
         config.apply(&self.root, &mut targets)?;
-        Ok((Graph::new(&self.root, &targets)?, owner))
+        Ok((targets, owner))
     }
 
-    fn config(&self) -> ToolResult<Config> {
+    pub(crate) fn config(&self) -> ToolResult<Config> {
         let path = self.root.join("plumb.toml");
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text)
@@ -389,7 +392,7 @@ impl Driver {
     }
 
     /// Unreadable or missing results mean nothing is known: run everything.
-    fn load(&self) -> Results {
+    pub(crate) fn load(&self) -> Results {
         std::fs::read_to_string(self.results_path())
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -538,23 +541,23 @@ impl<'a> Watcher<'a> {
 /// The `[world]` table (`spec/world.md`) adds the world's nodes; see
 /// [`crate::world`].
 #[derive(Debug, Default, Deserialize)]
-struct Config {
+pub(crate) struct Config {
     #[serde(default)]
-    build: BuildConfig,
+    pub(crate) build: BuildConfig,
     #[serde(default)]
-    world: Option<World>,
+    pub(crate) world: Option<World>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BuildConfig {
+pub(crate) struct BuildConfig {
     #[serde(default)]
-    targets: BTreeMap<String, TargetConfig>,
+    pub(crate) targets: BTreeMap<String, TargetConfig>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TargetConfig {
+pub(crate) struct TargetConfig {
     #[serde(default)]
     inputs: Vec<PathBuf>,
     #[serde(default)]
@@ -609,18 +612,21 @@ impl Config {
 
 /// The last test result of each node, kept between runs.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Results {
-    nodes: BTreeMap<String, NodeResult>,
+pub(crate) struct Results {
+    pub(crate) nodes: BTreeMap<String, NodeResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct NodeResult {
-    hash: String,
-    items: Vec<RunItem>,
+pub(crate) struct NodeResult {
+    pub(crate) hash: String,
+    pub(crate) items: Vec<RunItem>,
+    /// How long the tests took, where the adapter could tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) millis: Option<u64>,
 }
 
 impl NodeResult {
-    fn passed(&self) -> bool {
+    pub(crate) fn passed(&self) -> bool {
         self.items
             .iter()
             .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
