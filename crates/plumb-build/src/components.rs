@@ -56,6 +56,19 @@ const MANIFEST: &str = "page.json";
 /// The id of the element the harness mounts into.
 pub const ROOT_ID: &str = "plumb-root";
 
+/// Whether `file`, in a tapes directory at the root of a repository with no
+/// `package.json` there, is a tape: only components keep theirs there, and
+/// other files can have a directory of that name.
+pub fn is_root_tape(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let of_component = name.starts_with("component-") || name.starts_with(SNAPSHOT_TAPE);
+    of_component && name.ends_with(".json")
+}
+
+/// How the names of the tapes that a package's snapshots are built from
+/// begin.
+const SNAPSHOT_TAPE: &str = "snapshot-";
+
 /// The path, on the app's origin, at which component `name`'s harness
 /// page is served.
 pub fn page_url(name: &str) -> String {
@@ -187,7 +200,8 @@ impl Components {
     }
 
     /// The tapes of component `name`'s tests: the files named after it in
-    /// each tapes directory `[world]` gives its package.
+    /// each tapes directory `[world]` gives its package, and those of the
+    /// package's snapshots.
     fn tapes(&self, name: &str, c: &Component, dirs: &BTreeSet<String>) -> Vec<PathBuf> {
         let package = self.package_of(c);
         // As the test `component:<name>::...` reads as a file name.
@@ -196,7 +210,11 @@ impl Components {
         dirs.iter()
             .flat_map(files)
             .flatten()
-            .filter(|f| f.file_name().to_string_lossy().starts_with(&prefix))
+            .filter(|f| {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(&prefix) || name.starts_with(SNAPSHOT_TAPE)
+            })
             .map(|f| f.path())
             .collect()
     }
