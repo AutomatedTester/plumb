@@ -36,7 +36,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use plumb_protocol::{
-    timeline::{AnsweredBy, NetworkPhase, Origin, TraceContext},
+    timeline::{AnsweredBy, FaultRef, NetworkPhase, Origin, TraceContext},
     tool::{ToolError, ToolResult},
     world::{
         BodyEncoding, Fixture, HeaderValue, Tape, TapeEntry, TapeHeaders, TapeProvenance,
@@ -45,11 +45,14 @@ use plumb_protocol::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinHandle,
 };
 
-use crate::gate::{Decision, Gate, Mode};
+use crate::{
+    faults::{self, Applied, Faults},
+    gate::{Decision, Gate, Mode},
+};
 
 /// The largest request or response body the gate carries, in bytes.
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -96,6 +99,10 @@ pub struct Options {
     /// The dependency hash of the slice's code, for the provenance of what
     /// is taped.
     pub code: Option<String>,
+    /// Where the world's virtual clock stands, in ms, or `None` on real
+    /// time. A `latency` holds an answer until [`ServiceGate::set_now`] and
+    /// [`ServiceGate::release_due`] reach its time.
+    pub now_ms: Option<f64>,
 }
 
 /// One step of one call.
@@ -116,6 +123,8 @@ pub struct Step {
     pub answered_by: Option<AnsweredBy>,
     /// Whether it matched a declared poll.
     pub periodic: bool,
+    /// The declared faults applied to it, in list order.
+    pub faults: Vec<FaultRef>,
     /// The request's body on its request step and the response's on its
     /// response step, when not empty.
     pub body: Option<Bytes>,
@@ -148,7 +157,7 @@ impl<F: Fn(Step) + Send + Sync> Observer for F {
 pub type Sink = Arc<dyn Observer>;
 
 /// A call that has not been answered yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenCall {
     pub request: String,
     /// The calling service, or [`EDGE`].
@@ -159,6 +168,17 @@ pub struct OpenCall {
     pub periodic: bool,
     /// The trace it belongs to, when its caller said.
     pub trace_id: Option<String>,
+    /// What its answer waits for, when a fault holds it.
+    pub held: Option<Held>,
+}
+
+/// What a held answer waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Held {
+    /// The virtual clock, until this time in ms.
+    Until(f64),
+    /// Its turn among the answers the `reorder` at this index holds.
+    Turn(usize),
 }
 
 /// A request Plumb sends in at the edge of the slice (`http.send`).
@@ -244,6 +264,41 @@ struct State {
     /// Record mode: each taped request by its call's number, with its entry
     /// once it is answered. One that failed is taken out.
     slots: BTreeMap<u64, (TapeRequest, Option<TapeEntry>)>,
+    faults: Faults,
+    now_ms: Option<f64>,
+    /// The held calls, each with what it asked and what lets it go on.
+    holding: BTreeMap<u64, (String, oneshot::Sender<()>)>,
+    /// The held calls a `reorder` is releasing, the next one last, and how
+    /// many batches it has drawn.
+    releasing: Vec<u64>,
+    rounds: u64,
+}
+
+impl State {
+    /// Lets a held call go on to its caller.
+    fn release(&mut self, id: u64) {
+        if let Some(call) = self.open.get_mut(&id) {
+            call.held = None;
+        }
+        if let Some((_, go)) = self.holding.remove(&id) {
+            let _ = go.send(());
+        }
+    }
+
+    /// The held calls that wait for the clock, soonest first. Those due
+    /// together go by what they asked, not by which happened to come first.
+    fn waiting(&self) -> Vec<(f64, &str, u64)> {
+        let mut waiting: Vec<_> = self
+            .open
+            .iter()
+            .filter_map(|(id, call)| match call.held {
+                Some(Held::Until(due)) => Some((due, &*self.holding.get(id)?.0, *id)),
+                _ => None,
+            })
+            .collect();
+        waiting.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)).then(a.2.cmp(&b.2)));
+        waiting
+    }
 }
 
 struct Shared {
@@ -284,10 +339,6 @@ impl ServiceGate {
     /// Starts a listener for each pair of services, so that every service
     /// can call every other through the world.
     pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
-        // Better no run than one that passes without the faults it names.
-        if options.world.faults.iter().flatten().next().is_some() {
-            return Err(ToolError::NotImplemented("faults between services"));
-        }
         let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
         let (changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
@@ -297,6 +348,11 @@ impl ServiceGate {
                 open: BTreeMap::new(),
                 report: Report::default(),
                 slots: BTreeMap::new(),
+                faults: Faults::new(options.world.faults.clone().unwrap_or_default()),
+                now_ms: options.now_ms,
+                holding: BTreeMap::new(),
+                releasing: Vec::new(),
+                rounds: 0,
             }),
             options,
             sink,
@@ -396,7 +452,83 @@ impl ServiceGate {
         self.shared.lock().open.values().cloned().collect()
     }
 
-    /// Ticks whenever a call opens or ends.
+    /// Says where the virtual clock now stands, before anything happens
+    /// there: an answer that comes from then on is late from then on.
+    pub fn set_now(&self, now_ms: f64) {
+        let mut state = self.shared.lock();
+        if state.now_ms.is_some() {
+            state.now_ms = Some(now_ms);
+        }
+    }
+
+    /// When the next answer held for the clock is due, in ms.
+    pub fn next_due(&self) -> Option<f64> {
+        let state = self.shared.lock();
+        let first = state.waiting().first().map(|(due, ..)| *due);
+        first
+    }
+
+    /// How many answers wait for the clock.
+    pub fn held(&self) -> usize {
+        self.shared.lock().waiting().len()
+    }
+
+    /// Lets the next answer due by `now_ms` go, if there is one. One at a
+    /// time, so that what each sets off can settle before the next.
+    pub fn release_due(&self, now_ms: f64) -> bool {
+        let mut state = self.shared.lock();
+        let next = state.waiting().first().copied();
+        let Some(id) = next.filter(|(due, ..)| *due <= now_ms).map(|(.., id)| id) else {
+            return false;
+        };
+        state.release(id);
+        drop(state);
+        self.shared.notify();
+        true
+    }
+
+    /// Lets the next answer a `reorder` holds go, if there is one. Call it
+    /// once the world has otherwise settled: of each `reorder` in turn, the
+    /// calls that came first, up to its window, go in an order drawn from
+    /// the seed.
+    pub fn release_reordered(&self) -> bool {
+        let seed = self.shared.options.world.seed.unwrap_or(0);
+        let mut state = self.shared.lock();
+        let id = loop {
+            if let Some(id) = state.releasing.pop() {
+                // One whose caller has gone has nothing left to release.
+                if state.holding.contains_key(&id) {
+                    break id;
+                }
+                continue;
+            }
+            let turns = state.open.iter().filter_map(|(id, call)| match call.held {
+                Some(Held::Turn(index)) => Some((index, *id)),
+                _ => None,
+            });
+            let turns: Vec<_> = turns.collect();
+            let Some(index) = turns.iter().map(|(index, _)| *index).min() else {
+                return false;
+            };
+            let its = turns.iter().filter(|(i, _)| *i == index);
+            let window = state.faults.window(index);
+            let mut batch: Vec<u64> = its.map(|(_, id)| *id).take(window).collect();
+            let round = state.rounds;
+            state.rounds += 1;
+            batch.sort_by_cached_key(|id| {
+                let call = state.holding.get(id).map_or("", |(call, _)| call);
+                (faults::draw(seed, index, round, call), *id)
+            });
+            batch.reverse();
+            state.releasing = batch;
+        };
+        state.release(id);
+        drop(state);
+        self.shared.notify();
+        true
+    }
+
+    /// Ticks whenever a call opens, is held, goes on or ends.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.shared.changed.subscribe()
     }
@@ -578,6 +710,11 @@ impl Shared {
                 Ok(Decision::Open)
             }
         });
+        if let Some(ending) = call.faults.ending {
+            // Nothing went wrong with Plumb or the service: the test asked.
+            call.failed(&ending.to_string());
+            return Err(Closed);
+        }
         let decision = match decision {
             Ok(decision) => decision,
             Err(e) => {
@@ -616,6 +753,7 @@ impl Shared {
         }
         match answer {
             Ok(answer) => {
+                call.hold(&asked).await;
                 call.answered(&answer, by);
                 Ok(respond(&asked.method, answer))
             }
@@ -718,6 +856,7 @@ struct Call<'a> {
     /// The step's fields that every step of the call repeats.
     base: Step,
     to: String,
+    faults: Applied,
     /// Whether its request step has been told.
     asked: bool,
     ended: bool,
@@ -748,6 +887,7 @@ impl<'a> Call<'a> {
             error: None,
             answered_by: None,
             periodic: state.gate.is_poll(method, &url),
+            faults: Vec::new(),
             body: None,
         };
         let open = OpenCall {
@@ -758,6 +898,7 @@ impl<'a> Call<'a> {
             url,
             periodic: base.periodic,
             trace_id: base.origin.trace_id.clone(),
+            held: None,
         };
         state.open.insert(id, open);
         drop(state);
@@ -767,6 +908,7 @@ impl<'a> Call<'a> {
             id,
             base,
             to: to.to_owned(),
+            faults: Applied::default(),
             asked: false,
             ended: false,
         }
@@ -782,22 +924,66 @@ impl<'a> Call<'a> {
     ) -> Result<Decision, crate::WorldError> {
         self.asked = true;
         let mut state = self.shared.lock();
+        let from = state.open.get(&self.id).map(|c| c.from.clone());
+        // Faults are between services: a request a test sends in meets none.
+        if let Some(from) = from.filter(|from| from != EDGE) {
+            let (method, url) = (&self.base.method, &self.base.url);
+            self.faults = state.faults.apply(&from, &self.to, method, url);
+            self.base.faults.clone_from(&self.faults.refs);
+        }
         self.shared.sink.step(Step {
             body: not_empty(&asked.body),
             ..self.base.clone()
         });
+        if self.faults.ending.is_some() {
+            // It never reaches what would answer it, so it uses up no entry
+            // of the tape and is not refused.
+            return Ok(Decision::Open);
+        }
         let decision = decide(&mut state.gate)?;
-        if decision == Decision::Record {
+        // A tape keeps what the services do, not what a test did to them.
+        if decision == Decision::Record && self.base.faults.is_empty() {
             let request = taped_request(asked, &self.base.url);
             state.slots.insert(self.id, (request, None));
         }
         Ok(decision)
     }
 
+    /// Keeps the answer back for as long as the call's faults say.
+    async fn hold(&self, asked: &Asked) {
+        let latency = self.faults.latency_ms;
+        if latency > 0 {
+            let now = self.shared.lock().now_ms;
+            match now {
+                Some(now) => self.wait(asked, Held::Until(now + latency as f64)).await,
+                None => tokio::time::sleep(Duration::from_millis(latency)).await,
+            }
+        }
+        if let Some(index) = self.faults.reorder {
+            self.wait(asked, Held::Turn(index)).await;
+        }
+    }
+
+    async fn wait(&self, asked: &Asked, held: Held) {
+        let (go, going) = oneshot::channel();
+        let body = base64::engine::general_purpose::STANDARD.encode(&asked.body);
+        let what = format!("{} {} {body}", self.base.method, self.base.url);
+        {
+            let mut state = self.shared.lock();
+            state.holding.insert(self.id, (what, go));
+            if let Some(call) = state.open.get_mut(&self.id) {
+                call.held = Some(held);
+            }
+        }
+        self.shared.notify();
+        let _ = going.await;
+    }
+
     fn end(&mut self, step: Step, then: impl FnOnce(&mut State)) {
         self.ended = true;
         let mut state = self.shared.lock();
         state.open.remove(&self.id);
+        state.holding.remove(&self.id);
         self.shared.sink.step(step);
         then(&mut state);
         drop(state);

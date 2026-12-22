@@ -670,7 +670,11 @@ async fn a_late_answer_waits_for_the_virtual_clock() {
     let (gate, steps, got) = faulty(slow).await;
     let task = held(&gate, "/quote").await;
     assert_eq!(got.lock().unwrap().len(), 1, "the service answered");
-    assert_eq!(steps.lock().unwrap().len(), 1, "but its caller has not heard");
+    assert_eq!(
+        steps.lock().unwrap().len(),
+        1,
+        "but its caller has not heard"
+    );
     assert_eq!(gate.next_due(), Some(1250.0));
     assert!(!gate.release_due(1249.0));
     gate.set_now(1250.0);
