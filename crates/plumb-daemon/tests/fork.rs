@@ -871,17 +871,18 @@ async fn a_mount_that_failed_still_changed_the_page_so_a_fork_replays_it() {
     )
     .await
     .unwrap();
-    // A promoted test holds only calls that passed, as for act.perform.
-    let promoted = call(
+    // A test cannot repeat it: written, the mount would fail the test;
+    // left out, the tap would act on a page the test never opened.
+    let e = call(
         &daemon,
         Method::SessionPromote,
         json!({"session": s, "name": "retries", "language": "typescript"}),
     )
     .await
-    .unwrap();
-    let code = promoted["code"].as_str().unwrap();
-    assert!(!code.contains("Broken"), "{code}");
-    assert!(code.contains(r#"role("button", "Retry").tap()"#), "{code}");
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("Broken"), "{}", e.message);
+    assert_eq!(e.data.next[0].method, Method::SessionFork, "{e:?}");
     call(&daemon, Method::SessionEnd, json!({"session": s}))
         .await
         .unwrap();
