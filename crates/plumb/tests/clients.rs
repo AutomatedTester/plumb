@@ -847,6 +847,7 @@ fn gaps_breaks_code_to_see_what_notices_only_when_asked_to() {
     let (code, out, err) = run(&ask);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("unverified: not looked for"), "{out}");
+    assert!(!err.contains("services"), "{err}");
     assert_eq!(
         fake.calls.lock().unwrap().as_slice(),
         [r#"graph.gaps {"lists":["run","unexercised","blocked"],"max_bytes":9000}"#]
@@ -857,6 +858,18 @@ fn gaps_breaks_code_to_see_what_notices_only_when_asked_to() {
     let last = "\nunverified: changed code no test would notice breaking\n  \
                 when tax returns the wrong thing, all 9 tests still pass\n";
     assert!(out.ends_with(last), "{out}");
+    // Which services it reaches, and how to change that: here not with a
+    // variable on this command.
+    assert!(err.contains("the daemon was started with"), "{err}");
+    let at = err.split("docs/").nth(1).expect("it names the guide");
+    let (file, section) = at.trim().split_once('#').unwrap();
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/");
+    let guide = std::fs::read_to_string(format!("{guide}{file}")).unwrap();
+    let is_section = |l: &str| {
+        l.strip_prefix("## ")
+            .is_some_and(|l| l.to_lowercase().replace(' ', "-") == section)
+    };
+    assert!(guide.lines().any(is_section), "{at}");
     assert_eq!(fake.calls.lock().unwrap().len(), 3);
 }
 

@@ -349,7 +349,10 @@ impl Bench {
                 // does?
                 (Verdict::Unnoticed { .. }, 1) => {}
                 // No, none sees anything of it.
-                (Verdict::Unnoticed { .. }, _) => return Ok(Some((known[i].clone(), false))),
+                (Verdict::Unnoticed { .. }, _) => {
+                    let whole = function.silent.as_ref().is_some_and(|s| s.whole);
+                    return Ok(Some((known[i].clone(), !whole)));
+                }
                 // Yes, unless a caller only fails on what is no promise.
                 (Verdict::Noticed, 2..) => {}
                 // Something reads what it gives and no test checks it, or

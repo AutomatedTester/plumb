@@ -881,3 +881,24 @@ fn a_repository_named_through_a_link_is_copied_the_same() {
     let text = fs::read_to_string(copy.root().join("me/a.js"));
     assert_eq!(text.unwrap(), "real/a.js");
 }
+
+#[test]
+fn a_changed_return_no_test_reaches_is_told_from_the_others() {
+    let app = "def f(n):\n    if n > 9:\n        return 9\n    return n\n";
+    let repo = Repo::new("import app\nassert app.f(1) == 1\n", "");
+    fs::write(repo.0.path().join("app.py"), app).unwrap();
+    repo.test();
+    let of = |line| {
+        let changed = [Changed {
+            path: "app.py".into(),
+            lines: vec![(line, line)],
+        }];
+        let open = |copy: &Copy| Repo::driver(copy.root());
+        let mut found = check(repo.0.path(), &changed, &repo.reached(), LONG, &open);
+        found.remove(0)
+    };
+    let new = of(3);
+    assert!(matches!(new.verdict, Verdict::Unnoticed { .. }), "{new:?}");
+    assert_eq!((new.line, new.returns), (3, true));
+    assert_eq!(of(4).verdict, Verdict::Noticed);
+}
