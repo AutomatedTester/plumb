@@ -12,14 +12,17 @@
 //! for an API test,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
 //! browser state, and `component.mount`, which mounts a component from
-//! `plumb.toml`'s `[components]` alone in its harness page.
+//! `plumb.toml`'s `[components]` alone in its harness page, and
+//! `graph.gaps`, what a change leaves untested.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
 mod components;
 mod front;
+mod gaps;
 mod gate;
+mod git;
 mod promote;
 mod slice;
 mod snapshots;
@@ -40,6 +43,7 @@ use std::{
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
 use plumb_daemon::engine::{Engine, EngineResult, PromoteTarget, Session, Written};
+use plumb_protocol::protocol::{GraphGapsParams, GraphGapsResult};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
@@ -709,6 +713,16 @@ impl Engine for Wired {
             }]));
         }
         promote::target(&self.root, session, params)
+    }
+
+    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
+        let world = self.world.clone();
+        tokio::task::spawn_blocking(move || {
+            gaps::gaps(&driver, &store, &root, world.as_ref(), &params)
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))
     }
 
     async fn write_test(
