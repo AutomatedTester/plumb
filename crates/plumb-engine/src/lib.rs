@@ -22,6 +22,7 @@ mod components;
 mod gaps;
 mod gate;
 mod git;
+mod kept;
 mod promote;
 mod slice;
 mod snapshots;
@@ -41,7 +42,7 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
-use plumb_daemon::engine::{Engine, EngineResult, PromoteTarget, Session, Written};
+use plumb_daemon::engine::{Engine, EngineResult, KeptRun, PromoteTarget, Session, Written};
 use plumb_protocol::protocol::{GraphGapsParams, GraphGapsResult};
 use plumb_protocol::{
     protocol::{
@@ -165,6 +166,7 @@ impl Wired {
             .map(|r| r.id.as_str())
             .collect();
         let removed = self.store.remove_runs(&gone, cutoff)?;
+        kept::forget_gone(&self.store);
         snapshots::keep(&self.store);
         let gc = self.store.collect_blobs(cutoff)?;
         Ok((removed, gc))
@@ -626,6 +628,24 @@ impl Engine for Wired {
         )
         .await?;
         self.browsers.component_mount(session, params, built).await
+    }
+
+    async fn keep_run(&self, run: &str, kept: &KeptRun) -> EngineResult<()> {
+        let (store, run, kept) = (self.store.clone(), run.to_owned(), kept.clone());
+        tokio::task::spawn_blocking(move || kept::keep(&store, &run, &kept))
+            .await
+            .unwrap_or_else(|e| {
+                Err(ToolError::Internal(format!("keeping a run panicked: {e}")).into())
+            })
+    }
+
+    async fn kept_run(&self, run: &str) -> EngineResult<Option<KeptRun>> {
+        let (store, run) = (self.store.clone(), run.to_owned());
+        tokio::task::spawn_blocking(move || kept::kept(&store, &run))
+            .await
+            .unwrap_or_else(|e| {
+                Err(ToolError::Internal(format!("reading a kept run panicked: {e}")).into())
+            })
     }
 
     async fn snapshot_save(
