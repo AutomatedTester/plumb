@@ -1,6 +1,5 @@
-//! The live view's sample runs show the report a real comparison writes:
-//! `testdata/timelines/discount-fail/diverge.json` is what comparing that
-//! run with `discount-pass` answers.
+//! `testdata/timelines/discount-fail/diverge.json`, a report the live view is
+//! tested with, is what comparing that run with `discount-pass` answers.
 
 use std::{fs, path::PathBuf};
 
