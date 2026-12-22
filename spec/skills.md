@@ -26,7 +26,9 @@ The sources live in `skills/`, and the `plumb` binary carries them:
 | `plumb-probe-service` | a service in a slice runs without a probe |
 
 A skill's source is front matter (`SkillHeader`: `name` and `description`,
-each on a line of its own) and a Markdown body. The name is the folder's.
+each on a line of its own, its value the rest of the line as it is) and a
+Markdown body. The name is the folder's. A description, a subagent's too,
+holds no references and no name that would need one.
 Rendered, the whole file is at most 150 lines, and the block with its
 markers at most 40.
 
@@ -42,49 +44,77 @@ targets: `cli`, for an agent with a shell, or `mcp`, for one with
 | --- | --- | --- |
 | `{{tool session.fork}}` | `plumb session fork` | `session_fork` |
 | `{{param session.fork seq}}` | `--seq` | `seq` |
-| `{{call session.fork {"run": "r-1", "seq": 41}}}` | `plumb session fork --run r-1 --seq 41` | `session_fork {"run":"r-1","seq":41}` |
+| `{{call session.fork {"run": "r-1", "seq": "<seq>"}}}` | `plumb session fork --run r-1 --seq <seq> --json` | `session_fork {"run":"r-1","seq":<seq>}` |
 | `{{field timeline.diverge first.causes}}` | `first.causes` | `first.causes` |
 | `{{value Capability fork}}` | `fork` | `fork` |
+| `{{value test.run selection affected}}` | `affected` | `affected` |
 | `{{command tapes check}}` | `plumb tapes check` | `plumb tapes check` |
 | `{{skill plumb-close-gap}}` | `plumb-close-gap` | `plumb-close-gap` |
+| `{{literal name}}` | `name` | `name` |
 
-- `tool` names a method, and `param` one of its top-level params.
-- `call` is a whole call. Its params are JSON that must be valid against the
-  method's params definition. On `cli` each is an option, in the order
-  written, quoted for a shell where it needs it.
-- `field` is a path into the method's result, through objects and through
-  the items of arrays.
-- `value` is a value of an enum in the protocol's `$defs`, such as
-  `ErrorKind` or `GapList`.
-- `command` is a command of the CLI that is no method, with any of its
-  options (`{{command gaps --unverified}}`). It is checked against the
-  CLI's own definition and reads the same on both targets, so on `mcp` it
-  is something to tell a person.
+- `tool` names a method.
+- `param` is a param of a method. One inside another param is a path, such
+  as `{{param act.perform locator.role}}`, and reads as that path on both
+  targets, since only a top-level param is an option.
+- `call` is a whole call: a method, then one JSON object, then `}}`, with
+  spaces or line breaks between them. The object may be left out for a call
+  with no params. It is read as JSON, so a `}}` inside it ends nothing. It
+  must be valid against the method's params definition, except that a string
+  that is all `<word>` stands for a value of any type and is written out
+  bare. On `cli` each param is an option, in the order written, quoted for a
+  shell where it needs it, and `--json` comes last, so that the reply has the
+  fields a skill names.
+- `field` is a path into a method's result, or into a definition of the
+  schema: `{{field Error data.next}}`. A path goes through objects, through
+  the items of arrays and through every branch of a combinator.
+- `value` is a value of an enum or a constant: of a definition
+  (`{{value ErrorKind not_found}}`), or of a path in a method's params or
+  result (`{{value test.run selection affected}}`).
+- `command` is a command of the CLI that is no method, with any arguments
+  and options: `{{command gaps --unverified}}`, `{{command query <run>}}`.
+  Its name and options are checked against the CLI's own definition. It
+  reads the same on both targets, so on `mcp` it is something to tell a
+  person.
 - `skill` names another skill in `skills/`.
+- `literal` is a word that only looks like one of Plumb's names, such as a
+  key of `plumb.toml` that is spelled as a param is. It is not checked.
 
 A part for one target only stands between a line that is just `{{only cli}}`
 or `{{only mcp}}` and a line that is just `{{end}}`. They do not nest.
 
 Every other `{{` is an error. So is a name written out where a reference
-belongs, so that renaming one in the schema fails the build until each skill
-that uses it is changed:
+belongs:
 
-- anywhere: a method (`session.fork`), its tool (`session_fork`) or its
-  command (`plumb session fork`);
-- as the whole of a code span: a param, or a value of `Capability`,
-  `ErrorKind` or `GapList`;
-- in a code span or a block of shell: any other command that starts with
+- a method (`session.fork`), its tool (`session_fork`) or its command
+  (`plumb session fork`), in prose, code spans and checked blocks;
+- as the whole of a code span: a param (`max_bytes`), its option
+  (`--max-bytes`), or a value of `Capability`, `ErrorKind` or `GapList`;
+- in a code span or a checked block: any other command that starts with
   `plumb`.
 
-A fenced block in a programming language (such as `ts`, `python` or `toml`)
-is that language's code, where `session.end()` is the client's, and is not
-checked.
+A fenced block is checked when it has no language or is `sh`, `bash`,
+`shell`, `console`, `json` or `text`. One in any other language (such as
+`ts`, `python` or `toml`) is that language's code, where `session.end()` is
+the client's, and only its references are expanded.
+
+So renaming a method or a param in the schema fails the build until each
+skill that uses it follows. A field, or a value of another enum, is held to
+the schema only where a skill writes it as a reference, which it should.
 
 ## Skill files and prompts
 
 A skill folder is written for `cli`, since every agent that reads one has a
-shell. Its front matter gains `license`, and `metadata` with
-`generated-by: plumb`, which marks the file as Plumb's.
+shell. Its front matter gains `license`, its strings are quoted as YAML
+needs, and its first line is the mark.
+
+The mark is how `plumb init` knows a file is still as Plumb wrote it. In a
+skill file and in a subagent file it is the first line of the front matter:
+
+```yaml
+# plumb:generated sha256:<hex>
+```
+
+The hash is of the file's bytes without that line, with each CRLF read as LF.
 
 `plumb mcp` serves every skill as an MCP prompt, written for `mcp`: the
 prompt's name is the skill's, its description the skill's, it takes no
@@ -112,7 +142,10 @@ session do more. For this `plumb mcp` takes two options of `plumb up`:
 
 Both are about the daemon `plumb mcp` starts, so either one together with
 `--daemon` is a bad request (exit code 2). The MCP server itself still only
-forwards.
+forwards. That daemon sets `PLUMB_URL` to its own address for the test
+scripts it runs, replacing one it inherited, as `plumb up` does, so the
+sessions a test opens there are under the same ceiling and record when it
+records.
 
 The rendered file names that server after the subagent, never `plumb`: a
 host may let a subagent inherit a server the project already has, and under
@@ -123,12 +156,19 @@ A subagent is written only for a host whose subagent files can start an MCP
 server of their own. On any other it would run with its parent's
 server and no ceiling, so `plumb init` leaves it out and says so.
 
-Two limits. The ceiling holds sessions, not the code a test script or a
-build runs: `test.run` and `build.run` start the project's own commands, as
-the user, and a suite that starts a daemon of its own is not under this one.
-A subagent has them in `methods` only where its job needs them. And
-`started_by` is an instruction in the description, which no daemon can
-enforce.
+The ceiling has limits, and a subagent's `methods` leave out what its job
+does not need because of them:
+
+- It holds sessions, not the project's own commands. `test.run`,
+  `build.run`, a session's services and the `unverified` list of
+  `graph.gaps` run those as the user, and the last runs code broken on
+  purpose. The gap closer asks for `unverified` only when a person did.
+- A suite that starts a daemon of its own, rather than using the one at
+  `PLUMB_URL`, is not under it and is not recorded by it. The tape refresher
+  then finds the tapes unchanged and says so, with the suite's own way to
+  record if the project's instructions name one.
+- `started_by` is an instruction in the description, which no daemon can
+  enforce.
 
 A world on a real clock or an open network needs more than `fork` (see
 "Capabilities" in [`agents.md`](agents.md)). There the first two subagents
@@ -137,33 +177,41 @@ around.
 
 ## `plumb init`
 
-`plumb init` writes these into the repository it runs in:
+`plumb init` writes these at the root of the repository it runs in, the
+directory every other command works on:
 
 | `--agents` | Written | By default |
 | --- | --- | --- |
-| `agents` | The block in `AGENTS.md`, skills in `.agents/skills/` | always |
+| `agents` | Skills in `.agents/skills/` | always |
 | `claude` | Skills in `.claude/skills/`, subagents in `.claude/agents/`, and a pointer in `CLAUDE.md` if that file exists | where `.claude/` exists |
 
 `--agents` takes a comma-separated list and replaces the default. The block
-in `AGENTS.md` is written whichever is chosen.
+in `AGENTS.md` is written whichever is chosen. What belongs to a choice not
+made is not touched, even if an earlier run wrote it.
 
-- The block is the lines from `<!-- plumb:begin -->` to `<!-- plumb:end -->`
-  (`BlockMarkers`), each a whole line. A file without one has it added at the
-  end; a file with one has only that block replaced. Every byte outside the
-  markers stays as it was. The block's lines end as the file's do.
-- A file with one marker and not the other, with the two out of order, or
-  with more than one pair, is left alone and is an error (exit code 2). So
-  is anything else that would lose a person's work: Plumb writes over a
-  skill or subagent file only if it is marked as Plumb's, and otherwise
-  names it. Nothing is written when there is any such error.
-- The pointer in `CLAUDE.md` is a block with the same markers holding
-  `@AGENTS.md`. It is left out where the file already has that line, or is a
-  link to `AGENTS.md`.
-- Running it again changes nothing. After an upgrade it rewrites what
-  changed, and removes skills and subagents marked as Plumb's that Plumb no
-  longer ships.
-- `--check` writes nothing, lists what would change and exits 1 if anything
-  would.
+- **The block** is the lines from `<!-- plumb:begin -->` to
+  `<!-- plumb:end -->` (`BlockMarkers`), each a whole line. A file without
+  one has it added at the end; a missing `AGENTS.md` is created; a file with
+  one has only that block replaced, edits inside it included, which its
+  first line says. Every byte outside the markers stays as it was. The
+  block's lines end as the file's do.
+- **The pointer** in `CLAUDE.md` is a block with the same markers holding
+  `@AGENTS.md`. It is left out where the file has that line outside the
+  block, or where `CLAUDE.md` and `AGENTS.md` are the same file through a
+  link.
+- **A skill or subagent file** is written where there is none, or over one
+  whose mark still matches. One with no mark, or changed since Plumb wrote
+  it, is a person's: it is kept and named in the output, and that is no
+  error. Deleting it brings Plumb's back.
+- **One Plumb no longer ships** is removed if its mark still matches, and
+  its folder if that leaves it empty. No other file is removed.
+- **An error** (exit code 2) is a file with one marker and not the other,
+  with the two out of order, or with more than one pair, and any path that
+  leads out of the repository through a link. Then nothing is written
+  anywhere.
+- **Running it again** changes nothing.
+- **`--check`** writes nothing, lists what would change and exits 1 if
+  anything would. An error is still 2.
 
 ## Changing it
 
