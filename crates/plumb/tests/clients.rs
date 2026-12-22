@@ -243,11 +243,11 @@ async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_method_command_stopped_by_a_signal_shuts_its_daemon_down() {
-    // A one-shot command with no --daemon starts one of its own, which
-    // may start services, browsers and test processes. Ctrl-C stops the
-    // command the way it stops `plumb up`: the daemon shuts down first, so
-    // the services and browsers it started end with it.
+async fn a_method_command_stopped_by_a_signal_exits_with_its_code() {
+    // A one-shot command with no --daemon starts one of its own. Ctrl-C
+    // stops the command the way it stops `plumb up`: the daemon shuts
+    // down, and the command exits with the signal's code (130), not killed
+    // by the signal while its test still runs.
     let repo = tempfile::tempdir().unwrap();
     let d = repo.path();
     std::fs::write(
@@ -263,7 +263,7 @@ async fn a_method_command_stopped_by_a_signal_shuts_its_daemon_down() {
     .unwrap();
     std::fs::write(
         d.join("hangs/hang.js"),
-        "require('fs').writeFileSync('started', String(process.pid));\nsetInterval(() => {}, 1000);\n",
+        "require('fs').writeFileSync('started', String(process.pid));\nsetTimeout(() => {}, 60000);\n",
     )
     .unwrap();
     let mut child = KillOnDrop(
@@ -287,7 +287,7 @@ async fn a_method_command_stopped_by_a_signal_shuts_its_daemon_down() {
             std::time::Instant::now() < deadline,
             "the test never started"
         );
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     let sent = std::process::Command::new("kill")
         .args(["-INT", &child.0.id().to_string()])

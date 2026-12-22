@@ -309,8 +309,9 @@ pub async fn command(method: Method, args: &[String]) -> u8 {
     }
     let answer = match call(method, parsed.daemon, Value::Object(parsed.params)).await {
         Ended::Answered(answer) => answer,
-        // Work still running on the blocking pool, such as a test
-        // command, would hold the process open as it ends: exit now.
+        // The daemon has shut down already. Work still running on the
+        // blocking pool, such as a test command, would hold the process
+        // open as it ends: exit now.
         Ended::Stopped(code) => std::process::exit(i32::from(code)),
     };
     match (answer, parsed.json) {
@@ -358,8 +359,8 @@ async fn call(method: Method, daemon: Option<String>, params: Value) -> Ended {
     };
     let work = async { Client::connect(&url).await?.call(method, params).await };
     // A daemon of its own stops with the command, even one stopped by a
-    // signal: it may have started services, browsers or test processes,
-    // which its shutdown ends and a process killed outright leaves behind.
+    // signal: its shutdown ends what the engine started and keeps, such as
+    // warm browsers, which a process killed outright leaves behind.
     let ended = match &ours {
         Some(_) => tokio::select! {
             result = work => Ended::Answered(result),
