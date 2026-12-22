@@ -19,14 +19,14 @@
 // TODO naming it, never as a pass or a fail of the checkout.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
-import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
+import type { ChildProcess } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
+import { startDaemon } from "./daemon.ts";
 import { startApp, type App } from "./app.ts";
 
 const bin = process.env["PLUMB_BIN"];
@@ -49,7 +49,8 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
 }
 
 /** The same, of what needs no tape, so that none is recorded: a browser in
- * front of all the services, and a service's contracts. */
+ * front of all the services, a service's contracts, and an agent following a
+ * skill in a project of its own. */
 export function tapelessTest(name: string, fn: (t: TestContext) => Promise<void>): void {
   suiteTest(skipTapeless, name, fn);
 }
@@ -80,28 +81,7 @@ async function recorded(session: Session): Promise<void> {
   if (run.outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
 }
 
-async function startDaemon(path: string, children: ChildProcess[], cwd = repo): Promise<string> {
-  const args = ["up", "--listen", "127.0.0.1:0"];
-  const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
-  children.push(child);
-  const exited = new Promise<never>((_, reject) => {
-    child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
-    child.once("exit", (code) => reject(new Error(`plumb up exited with ${code} before listening`)));
-  });
-  const listening = (async () => {
-    const lines = createInterface({ input: child.stdout! });
-    for await (const line of lines) {
-      const match = /listening on (ws:\/\/\S+)/.exec(line);
-      if (match) {
-        lines.close();
-        child.stdout!.resume();
-        return match[1]!;
-      }
-    }
-    throw new Error("plumb up closed its output before listening");
-  })();
-  return Promise.race([listening, exited]);
-}
+const daemonAt = (cwd: string, children: ChildProcess[]): Promise<string> => startDaemon(bin!, children, { cwd });
 
 /** The migration `openSeeded` adds: last, as they apply in name order. */
 const SEEDED = "999_seeded.sql";
@@ -156,7 +136,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
 
   before(async () => {
     if (skip) return;
-    client = await PlumbClient.connect(await startDaemon(bin!, children));
+    client = await PlumbClient.connect(await daemonAt(repo, children));
     caller = new Watching(client);
   });
 
@@ -240,7 +220,7 @@ export function apiSuite(): ApiSuite {
   let session: Session | undefined;
 
   before(async () => {
-    if (!skip) client = await PlumbClient.connect(await startDaemon(bin!, children));
+    if (!skip) client = await PlumbClient.connect(await daemonAt(repo, children));
   });
   const finish = async () => {
     const ending = session;
@@ -275,7 +255,7 @@ export function apiSuite(): ApiSuite {
       const dir = mkdtempSync(join(tmpdir(), "checkout-seeded-"));
       dirs.push(dir);
       seedRepo(dir, sql);
-      const client = await PlumbClient.connect(await startDaemon(bin!, children, dir));
+      const client = await PlumbClient.connect(await daemonAt(dir, children));
       clients.push(client);
       return inBrowser(client).catch((error: unknown) => {
         // The test's own SQL is wrong, so the test fails: as a tool error it
