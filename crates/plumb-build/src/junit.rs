@@ -73,8 +73,11 @@ pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<
                     ItemOutcome::Fail,
                     Some(reason(f, output.into_iter().flatten())),
                 )
-            } else if child("skipped").is_some() {
-                (ItemOutcome::Skipped, None)
+            } else if let Some(s) = child("skipped") {
+                // Node writes `true` for a test skipped without a reason.
+                let why = s.attribute("message").map(str::trim);
+                let why = why.filter(|m| !m.is_empty() && *m != "true");
+                (ItemOutcome::Skipped, why.map(str::to_owned))
             } else {
                 (ItemOutcome::Pass, None)
             };

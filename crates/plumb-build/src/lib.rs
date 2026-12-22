@@ -24,6 +24,7 @@ pub mod impact;
 pub mod junit;
 pub mod npm;
 pub mod python;
+pub mod rerun;
 mod timing;
 pub mod world;
 
