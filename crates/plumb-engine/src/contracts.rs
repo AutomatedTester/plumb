@@ -447,7 +447,7 @@ impl Check {
             // order than they did, or without one that came before.
             let like = held.tape.entries.iter().map(|e| &e.request);
             let mut like = like.filter(|r| r.method == recorded.method && r.url == recorded.url);
-            if !like.any(|r| drift::broken_request(r, &now).is_none()) {
+            if !like.any(|r| drift::shows(r, &now)) {
                 checked.findings.push(ContractFinding {
                     tape: held.path.clone(),
                     entry: entry as u64,
