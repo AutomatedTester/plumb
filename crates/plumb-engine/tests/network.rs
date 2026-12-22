@@ -309,6 +309,42 @@ async fn record_mode_writes_the_tests_tape() {
 }
 
 #[tokio::test]
+async fn a_run_says_that_an_answer_it_replayed_is_provisional() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("http://pricing/data"),
+    ));
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    let said = "tape app/tapes/shows-data.json is provisional".to_owned();
+    for status in ["provisional", "accepted"] {
+        let tape = json!({
+            "version": 1,
+            "test": "@x/app::shows data",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "entries": [{
+                "provenance": {"service": "pricing", "code": format!("sha256:{:064}", 1),
+                               "status": status},
+                "request": {"method": "GET", "url": "http://pricing/data"},
+                "response": {"status": 200, "headers": {"content-type": "application/json",
+                             "access-control-allow-origin": "*"}, "body": "{\"value\":42}"}
+            }]
+        });
+        let path = dir.path().join("app/tapes/shows-data.json");
+        std::fs::write(path, tape.to_string()).unwrap();
+        let c = Client::new(dir.path(), options.clone(), false);
+        let (s, run) = c.open("@x/app::shows data", "http://app.test/").await;
+        let seen = c.says(&s, "Got 42").await;
+        assert_eq!(seen["outcome"], "pass", "{seen}");
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        let store = plumb_timeline::Store::open(&c.timelines).unwrap();
+        let said = store.run_info(&run).unwrap().nondeterminism.contains(&said);
+        assert_eq!(said, status == "provisional");
+    }
+}
+
+#[tokio::test]
 async fn a_warm_browser_keeps_nothing_of_the_session_before() {
     let Some(options) = browser() else { return };
     let page = "<p id=\"o\"></p><script>\

@@ -933,7 +933,7 @@ async fn a_recorded_tape_names_the_code_behind_each_answer() {
 }
 
 #[tokio::test]
-async fn recording_again_keeps_what_a_person_accepted_while_the_answer_is_the_same() {
+async fn recording_again_keeps_what_a_person_accepted_of_the_same_code() {
     let dir = repo(BOTH, "");
     let mut tape = record(dir.path(), "/orders").await;
     let accepted = json!({"service": "pricing", "code": tape["entries"][0]["provenance"]["code"],
@@ -944,23 +944,50 @@ async fn recording_again_keeps_what_a_person_accepted_while_the_answer_is_the_sa
     let again = record(dir.path(), "/orders").await;
     assert_eq!(again["entries"][0]["provenance"], accepted);
 
-    // Changed code that answers the same is the new code's answer all the
-    // same; another answer is for a person to look at.
+    // Nobody has accepted what changed code answers.
     let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
     std::fs::write(dir.path().join("app.py"), format!("{app}\n# changed\n")).unwrap();
     let again = record(dir.path(), "/orders").await;
     let provenance = &again["entries"][0]["provenance"];
-    assert_eq!(provenance["status"], "accepted");
+    assert_eq!(provenance["status"], "provisional");
     assert_ne!(provenance["code"], accepted["code"]);
-    let app = app.replace("\"total\": 40", "\"total\": 41");
-    std::fs::write(dir.path().join("app.py"), app).unwrap();
-    let again = record(dir.path(), "/orders").await;
-    assert_eq!(again["entries"][0]["provenance"]["status"], "provisional");
+}
+
+#[tokio::test]
+async fn a_recording_that_did_not_work_leaves_the_tape_as_it_was() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    let path = dir.path().join("web/tapes/orders.json");
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    // The daemon stops before the test is done.
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.daemon.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // The slice lacks a service the test needs.
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let alone = toml.replace(BOTH, "slice = \"shop\"");
+    std::fs::write(dir.path().join("plumb.toml"), alone).unwrap();
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    assert_eq!(api.end().await.outcome, RunOutcome::ToolError);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // A service does not start.
+    std::fs::write(dir.path().join("plumb.toml"), toml).unwrap();
+    std::fs::write(dir.path().join("app.py"), "raise SystemExit(1)").unwrap();
+    let (_, daemon) = recording(dir.path());
+    assert!(start_on(daemon, dir.path()).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
 
 #[tokio::test]
 async fn a_test_whose_services_call_nobody_has_no_tape_to_keep() {
-    let dir = repo(BOTH, "");
+    // Nor is what one asks as it is told to stop for the tape.
+    let dir = repo(BOTH, "env = { SAYS_GOODBYE = \"1\" }");
     let (tape, daemon) = recording(dir.path());
     let api = start_on(daemon, dir.path()).await.unwrap();
     api.send("shop", "GET", "/quick").await;
