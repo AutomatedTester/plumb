@@ -9,6 +9,8 @@ mod client;
 mod gaps;
 mod mcp;
 mod methods;
+#[cfg(all(test, unix))]
+mod skills_check;
 mod tapes;
 mod watch;
 
