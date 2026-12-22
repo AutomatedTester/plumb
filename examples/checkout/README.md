@@ -69,7 +69,10 @@ from its migrations, on the world's virtual clock. A request goes in with
 receipt's job included, and `session.history` checks what each of them did.
 The `whole: ...` tests open the web client the cart serves in a browser
 instead, in front of the same two services: a tap settles once the page and
-both services have, and the run holds what each did, in one trace. The root
+both services have, and the run holds what each did, in one trace. One of
+them puts a wrong discount tier in pricing's database and checks that the
+run's first divergence names the call to pricing and the query behind the
+wrong total. The root
 `plumb.toml` declares the services (`[services]`, `[databases]`) and gives
 both sets of tests the `checkout` slice.
 
