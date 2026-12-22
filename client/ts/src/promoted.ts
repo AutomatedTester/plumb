@@ -4,7 +4,7 @@
 // TODO, never a pass or a fail of the app.
 import { test as nodeTest } from "node:test";
 import { PlumbClient, PlumbError } from "./client.ts";
-import type { ErrorKind, SessionClient } from "./protocol.ts";
+import type { ErrorKind, Methods, SessionClient } from "./protocol.ts";
 import { PlumbToolError, Session, type Caller } from "./session.ts";
 
 /** Daemon error kinds that are not the app's failure. */
@@ -28,6 +28,9 @@ export interface PromotedOptions {
   test?: string;
   /** What drives the test's app; a browser when absent. */
   client?: SessionClient;
+  /** The dependency hash of the code the test runs on, recorded as its
+   * run's: PLUMB_DEP_HASH, which test.run sets for the script. */
+  depHash?: string;
 }
 
 /** Runs one promoted test's body in its own session on `caller`. */
@@ -39,7 +42,11 @@ export async function runPromoted(
   body: (session: Session) => Promise<void>,
 ): Promise<void> {
   try {
-    const session = await Session.start(caller, options);
+    const params: Methods["session.new"]["params"] = {};
+    if (options.test !== undefined) params.test = options.test;
+    if (options.client !== undefined) params.client = options.client;
+    if (options.depHash !== undefined) params.dep_hash = options.depHash;
+    const session = await Session.start(caller, params);
     let failed: { error: unknown } | undefined;
     try {
       await body(session);
@@ -75,7 +82,8 @@ export function promoted(name: string, body: (session: Session) => Promise<void>
       return;
     }
     try {
-      await runPromoted(t, client, name, options, body);
+      const depHash = process.env["PLUMB_DEP_HASH"];
+      await runPromoted(t, client, name, depHash ? { depHash, ...options } : options, body);
     } finally {
       client.close();
     }
