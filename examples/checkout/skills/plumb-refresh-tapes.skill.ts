@@ -38,8 +38,9 @@ scenario("plumb-refresh-tapes", "a new test gets the tape it lacks", {
       agent.keep("recording", await agent.shell("test.run", all, { PLUMB_RECORD_TAPES: "1" }));
     },
     "Read what was recorded": async (agent) => {
-      const { items } = agent.kept<RunResult>("recording");
-      const tests = items.map((i) => i.name).filter((name) => name.includes("::"));
+      const recording = agent.kept<RunResult>("recording");
+      assert.deepEqual(red(recording), []);
+      const tests = recording.items.map((i) => i.name).filter((name) => name.includes("::"));
       assert.ok(tests.includes(TEST));
       for (const test of tests) assert.equal(project.runs(test).at(-1)?.outcome, "pass", test);
       // Nobody asked for the other tests' tapes.

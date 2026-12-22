@@ -108,7 +108,7 @@ env = [
 # The e2e suite's tests run the live view, Plumb's own app under test, in
 # this world. Its code is served live, from the built liveview/dist, by the
 # fixtures below; the timelines it reads come from each test's tape in
-# e2e/tapes, recorded with `PLUMB_E2E_RECORD=1 npm run e2e:plumb -w e2e`.
+# e2e/tapes, recorded with `PLUMB_RECORD_TAPES=1 npm run e2e:plumb -w e2e`.
 # The tapes name the live view's origin as {app}, so they replay wherever
 # the view is opened, with no live view server running.
 [world]

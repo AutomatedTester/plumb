@@ -356,13 +356,9 @@ enum Ended {
 async fn call(method: Method, daemon: Option<String>, params: Value) -> Ended {
     let (url, ours) = match daemon {
         Some(url) => (url, None),
-        None => match crate::in_process().await {
+        None => match crate::in_process(crate::Limits::default()).await {
             Ok((url, daemon)) => (url, Some(daemon)),
-            Err(e) => {
-                return Ended::Answered(Err(Failure::Transport(format!(
-                    "cannot start a daemon: {e}"
-                ))))
-            }
+            Err(failure) => return Ended::Answered(Err(failure)),
         },
     };
     let work = async { Client::connect(&url).await?.call(method, params).await };
