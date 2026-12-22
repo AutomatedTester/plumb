@@ -7,8 +7,11 @@
 
 mod client;
 mod gaps;
+mod init;
 mod mcp;
 mod methods;
+#[cfg(all(test, unix))]
+mod skills_check;
 mod tapes;
 mod watch;
 
@@ -166,6 +169,20 @@ enum Command {
         max_bytes: Option<u64>,
         #[command(flatten)]
         daemon: DaemonArg,
+    },
+    /// Write Plumb's skills for agents, its subagents and a block of rules
+    /// in AGENTS.md into this repository, or bring them up to date
+    /// (spec/skills.md). It changes nothing outside its block, and keeps
+    /// skill files you changed.
+    Init {
+        /// Whose files to write, comma-separated. Default: agents, and
+        /// claude where there is a .claude directory.
+        #[arg(long, value_enum, value_name = "LIST", value_delimiter = ',')]
+        agents: Option<Vec<init::Agents>>,
+        /// Write nothing: say what would change, and exit 1 if anything
+        /// would.
+        #[arg(long)]
+        check: bool,
     },
     /// Serve MCP on stdin and stdout: one tool per protocol method, each
     /// call forwarded to the daemon (spec/agents.md). For agents.
@@ -495,6 +512,7 @@ async fn main() -> ExitCode {
         Command::Tapes {
             action: TapesCommand::Check { paths },
         } => tapes::check(&here_root(), paths).await,
+        Command::Init { agents, check } => init::init(&here_root(), agents, check),
         Command::Mcp { daemon } => {
             let (url, ours) = match daemon.daemon {
                 Some(url) => (url, None),

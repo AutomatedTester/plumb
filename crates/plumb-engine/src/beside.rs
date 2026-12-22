@@ -12,17 +12,15 @@ use plumb_protocol::{
     protocol::Capability,
     tool::{ToolError, ToolResult},
 };
-use plumb_timeline::Store;
 use tokio::{net::TcpListener, runtime::Runtime};
 
-use crate::{snapshots, Wired};
+use crate::Wired;
 
 /// How long ending the sessions a test left may take.
 const CLEAR_CEILING: Duration = Duration::from_secs(10);
 
 /// What the daemon that serves a copy takes from the engine it is made by.
 pub(crate) struct Beside<'a> {
-    pub store: &'a Store,
     pub browser: Option<LaunchOptions>,
     /// The most a session on it may be granted.
     pub ceiling: &'a [Capability],
@@ -48,7 +46,6 @@ impl Beside<'_> {
         let engine = Wired::new(driver, root.join("target/plumb/timelines"))?
             .with_browser(self.browser.clone())
             .keeping_browsers_warm();
-        snapshots::carry(self.store, &engine.store);
         let daemon = Arc::new(Daemon::new(engine).with_ceiling(self.ceiling.to_vec()));
         let failed = |e: std::io::Error| ToolError::Internal(format!("cannot start one: {e}"));
         // Its own: the caller blocks a thread of the one it is on.

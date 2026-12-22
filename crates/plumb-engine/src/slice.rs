@@ -247,6 +247,7 @@ impl Scribe {
             answered_by: step.answered_by,
             periodic: step.periodic.then_some(true),
             faults: (!step.faults.is_empty()).then_some(step.faults),
+            differs: None,
             request_body: request_body.map(|h| h.0),
             response_body: response_body.map(|h| h.0),
         };
@@ -1362,7 +1363,6 @@ fn is_json(content_type: &str) -> bool {
 
 /// The slices an engine has running, one to a browserless session.
 pub(crate) struct Slices {
-    world: Option<World>,
     root: PathBuf,
     /// See [`Driver::led`].
     led: BTreeMap<String, String>,
@@ -1377,9 +1377,8 @@ pub(crate) struct Slices {
 }
 
 impl Slices {
-    pub(crate) fn new(world: Option<World>, root: PathBuf, led: BTreeMap<String, String>) -> Self {
+    pub(crate) fn new(root: PathBuf, led: BTreeMap<String, String>) -> Self {
         Slices {
-            world,
             root,
             led,
             tapes: Mode::Replay,
@@ -1397,13 +1396,14 @@ impl Slices {
         }
     }
 
-    /// Starts the slice the session's test's world names, and its run. A
+    /// Starts the slice `world` names for the session's test, and its run. A
     /// forked session runs in the world of the run it was forked from.
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        world: Option<World>,
     ) -> EngineResult<()> {
         let test = match &session.fork {
             Some(fork) => self
@@ -1415,7 +1415,7 @@ impl Slices {
             None => session.test.clone(),
         };
         let test = test.as_deref();
-        let world = world::for_session(self.world.as_ref(), test);
+        let world = world::for_session(world.as_ref(), test);
         let admitted = world::admit(session, world, self.tapes)?;
         let world = admitted.world.clone().unwrap_or_default();
         world::check_recorded_from(&self.root, &world)?;

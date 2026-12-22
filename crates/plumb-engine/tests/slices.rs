@@ -289,6 +289,33 @@ async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, E
         .expect("timed out")
 }
 
+#[tokio::test]
+async fn a_running_daemon_sees_a_changed_world() {
+    let dir = repo(BOTH, "");
+    let config = dir.path().join("plumb.toml");
+    let whole = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, whole.replace(BOTH, "")).unwrap();
+    let daemon = daemon(dir.path());
+    let params = json!({"test": "@acme/shop::orders", "client": "none"});
+    let started = || call(&daemon, Method::SessionNew, params.clone());
+    let error = started().await.unwrap_err();
+    assert!(error.message.contains("names none"), "{}", error.message);
+    // Saved half way, a session has no world to gate it.
+    for half in [&format!("{whole}\n[world"), "", "# Plumb\n", "[serv"] {
+        std::fs::write(&config, half).unwrap();
+        let error = started().await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::ToolError, "{half:?}");
+        assert!(error.message.contains("plumb.toml"), "{}", error.message);
+    }
+    std::fs::remove_file(&config).unwrap();
+    let error = started().await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    std::fs::write(&config, &whole).unwrap();
+    let new = started().await.unwrap();
+    let params = json!({"session": new["session"]});
+    call(&daemon, Method::SessionEnd, params).await.unwrap();
+}
+
 async fn start(dir: &Path) -> Result<Api, Error> {
     start_on(daemon(dir), dir).await
 }
@@ -1247,6 +1274,24 @@ async fn a_service_that_no_longer_answers_cannot_have_its_calls_checked() {
     let error = check(dir.path(), shop()).await.unwrap_err();
     assert_eq!(error.data.kind, ErrorKind::ToolError);
     assert!(error.message.contains("POST /orders"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn contracts_are_on_a_components_tapes_at_the_root_too() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    let _ = std::fs::remove_file(dir.path().join("package.json"));
+    std::fs::create_dir(dir.path().join("tapes")).unwrap();
+    let (from, to) = ("web/tapes/orders.json", "tapes/component-order--sends.json");
+    std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
+    // Not every file there is a tape.
+    std::fs::write(dir.path().join("tapes/other.json"), "[]").unwrap();
+    let result = check(dir.path(), pricing()).await.unwrap();
+    assert_eq!(
+        (&result["outcome"], &result["checked"]),
+        (&json!("pass"), &json!(1)),
+        "{result:#}"
+    );
 }
 
 /// Pricing's answer to a quote, from now on.

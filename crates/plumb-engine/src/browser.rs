@@ -375,9 +375,8 @@ fn explain(front: &Option<Front<'_>>, error: Error) -> Error {
 /// The sessions an engine has open.
 pub(crate) struct Browsers {
     options: Option<LaunchOptions>,
-    /// `plumb.toml`'s `[world]`, which each session's test runs in.
-    world: Option<World>,
-    /// The repository root: fixture files and tapes are found from it.
+    /// The repository root: `plumb.toml`'s `[world]`, which each session's
+    /// test runs in, fixture files and tapes are found from it.
     root: std::path::PathBuf,
     /// See [`plumb_build::driver::Driver::led`].
     led: BTreeMap<String, String>,
@@ -454,13 +453,11 @@ impl Launches {
 impl Browsers {
     pub(crate) fn new(
         options: Option<LaunchOptions>,
-        world: Option<World>,
         root: std::path::PathBuf,
         led: BTreeMap<String, String>,
     ) -> Self {
         Browsers {
             options,
-            world,
             root,
             led,
             tapes: plumb_world::gate::Mode::Replay,
@@ -606,16 +603,18 @@ impl Browsers {
         Some(entries)
     }
 
-    /// Starts the session's browser and run. `tape` names the test whose
+    /// Starts the session's browser and run, in what `world` is for its
+    /// test. `tape` names the test whose
     /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        world: Option<World>,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        let world = world::for_session(self.world.as_ref(), session.test.as_deref());
+        let world = world::for_session(world.as_ref(), session.test.as_deref());
         // A fork only replays its test's tape: it never writes it.
         let tapes = if session.fork.is_some() {
             plumb_world::gate::Mode::Replay

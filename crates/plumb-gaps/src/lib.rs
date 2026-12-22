@@ -148,14 +148,9 @@ impl From<Driver> for Opened {
     }
 }
 
-/// How a test says that Plumb failed it, not the app: with the kind of
-/// the daemon's error, one of `TOOL_KINDS` in `client/ts/src/promoted.ts`.
-const TOOLS: [&str; 4] = [
-    "tool_error",
-    "not_implemented",
-    "not_idle",
-    "capability_denied",
-];
+/// How the reason of a test starts that Plumb failed, not the app: see
+/// `client/ts/src/promoted.ts` and `e2e/src/harness.ts`.
+const TOOL_ERROR: &str = "tool_error";
 
 /// Corrupts each function `changed` touches and says whether the tests of
 /// the nodes it reaches notice. `open` makes what builds and tests the copy.
@@ -619,7 +614,7 @@ impl Bench {
             _ => (&node.passing, false),
         };
         let lost = items.iter().filter(skipped).find(|i| {
-            let tools = |r: &str| TOOLS.iter().any(|t| r.starts_with(t));
+            let tools = |r: &str| r.starts_with(TOOL_ERROR);
             could.contains(&i.name) && (wrong || i.reason.as_deref().is_some_and(tools))
         });
         if let Some(i) = lost {

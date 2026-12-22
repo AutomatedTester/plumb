@@ -124,25 +124,6 @@ pub(crate) fn forget_recordings(store: &Store) {
     let _ = std::fs::remove_dir_all(dir(store, Mode::Record));
 }
 
-/// Saves in `to` what `from` has saved in replay. Best effort: a session
-/// that starts from one that is not there says so.
-pub(crate) fn carry(from: &Store, to: &Store) {
-    let Ok(entries) = std::fs::read_dir(dir(from, Mode::Replay)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
-            continue;
-        };
-        if let Ok((info, state)) = get(from, Mode::Replay, &format!("sha256:{hex}")) {
-            if to.blobs().put(&state).is_ok() {
-                let _ = put(to, Mode::Replay, &info);
-            }
-        }
-    }
-}
-
 /// Marks every saved snapshot's blob as written now, so pruning, which
 /// removes only old blobs no run names, keeps them. Best effort: a record
 /// or blob that cannot be read or touched is left for pruning.
@@ -203,23 +184,6 @@ mod tests {
             get(&store, Mode::Replay, &id()).unwrap(),
             (info, b"{}".to_vec())
         );
-    }
-
-    #[test]
-    fn what_one_store_has_saved_is_carried_to_another() {
-        let ((_a, from), (_b, to)) = (store(), store());
-        carry(&from, &to);
-        let info = SnapshotInfo {
-            id: id(),
-            name: "n".into(),
-            blob: from.blobs().put(b"{}").unwrap().0,
-            bytes: 2,
-            databases: None,
-        };
-        put(&from, Mode::Replay, &info).unwrap();
-        carry(&from, &to);
-        let saved = get(&to, Mode::Replay, &id()).unwrap();
-        assert_eq!(saved, (info, b"{}".to_vec()));
     }
 
     #[test]

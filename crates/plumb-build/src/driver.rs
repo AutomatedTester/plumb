@@ -257,8 +257,8 @@ impl Driver {
     }
 
     /// Runs tests. `all` runs every test; `affected` skips each node whose
-    /// hash is unchanged since a run where all its tests passed. `filter`
-    /// keeps the targets whose id contains it.
+    /// hash is unchanged since a run where all its tests passed and none was
+    /// a tool error. `filter` keeps the targets whose id contains it.
     ///
     /// Tests run in two waves, cheapest evidence first: those that need no
     /// world, then those that run in the `[world]`, which drive an app end
@@ -290,7 +290,7 @@ impl Driver {
                 if let Some(last) = results
                     .nodes
                     .get(&node.id)
-                    .filter(|r| r.hash == node.hash && r.passed())
+                    .filter(|r| r.hash == node.hash && r.passed() && !r.could_not_run())
                 {
                     let reason = format!("unchanged at {}; passed last run", node.hash);
                     slots.push(Some(
@@ -812,7 +812,7 @@ impl Results {
             .collect();
         let mut reason = format!("blocked: {}", causes.join("; "));
         let last = self.nodes.get(&node.id);
-        if last.is_some_and(|l| l.hash == node.hash && !l.passed()) {
+        if last.is_some_and(|l| l.hash == node.hash && l.failed()) {
             reason += "; it failed when last run on this code";
         }
         let mut names: Vec<String> = last
@@ -861,10 +861,27 @@ impl NodeResult {
             .collect()
     }
 
+    /// Whether every test passed, or was skipped.
     pub(crate) fn passed(&self) -> bool {
         self.items
             .iter()
             .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
+    }
+
+    /// Whether Plumb could not run one of the tests. A harness reports that
+    /// as a TODO, which is skipped, with the tool error as the reason. It
+    /// says nothing of the test, so it has to run again on the same inputs.
+    fn could_not_run(&self) -> bool {
+        self.items.iter().any(|i| {
+            i.outcome == ItemOutcome::Skipped
+                && i.reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("tool_error"))
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.items.iter().any(|i| i.outcome == ItemOutcome::Fail)
     }
 }
 
@@ -891,6 +908,8 @@ mod tests {
         targets: Vec<Target>,
         calls: Arc<Mutex<Vec<String>>>,
         broken: Option<&'static str>,
+        /// Why each target's second test is skipped, if it is.
+        todo: Option<&'static str>,
         /// A file to write while tests run, as an editor saving mid-run.
         edit_during_test: Option<(PathBuf, &'static str)>,
         /// Counts down on each `targets` call; the call that reaches zero
@@ -1018,10 +1037,17 @@ mod tests {
             Ok(targets
                 .iter()
                 .flat_map(|t| {
-                    ["one", "two"].map(|n| RunItem {
-                        name: format!("{t}::{n}"),
-                        outcome: self.outcome(t),
-                        reason: None,
+                    ["one", "two"].map(|n| match self.todo {
+                        Some(why) if n == "two" => RunItem {
+                            name: format!("{t}::{n}"),
+                            outcome: ItemOutcome::Skipped,
+                            reason: Some(why.to_string()),
+                        },
+                        _ => RunItem {
+                            name: format!("{t}::{n}"),
+                            outcome: self.outcome(t),
+                            reason: None,
+                        },
                     })
                 })
                 .collect())
@@ -1054,6 +1080,7 @@ mod tests {
                 targets,
                 calls: Arc::default(),
                 broken: None,
+                todo: None,
                 edit_during_test: None,
                 fail_targets_in: Arc::default(),
                 broken_check: false,
@@ -1297,6 +1324,28 @@ mod tests {
         assert_eq!(repo.fake.calls(), ["test fake:tool"]);
     }
 
+    /// A harness reports a tool error as a TODO, which node's report calls
+    /// skipped (`e2e/src/harness.ts`). What it needed may be there now,
+    /// though no input changed.
+    #[test]
+    fn a_test_that_plumb_could_not_run_runs_again() {
+        let mut repo = Repo::new();
+        repo.fake.todo = Some("tool_error: cannot start chromedriver");
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+        d.test(&affected()).unwrap();
+        assert_eq!(repo.fake.calls().len(), 3);
+
+        // One that skips itself is a decision of the test's.
+        repo.fake.todo = Some("not on this platform");
+        let d = repo.driver();
+        d.test(&affected()).unwrap();
+        repo.fake.calls();
+        d.test(&affected()).unwrap();
+        assert!(repo.fake.calls().is_empty());
+    }
+
     #[test]
     fn builds_every_target_or_the_named_ones() {
         let repo = Repo::new();
@@ -1359,6 +1408,7 @@ mod tests {
             }],
             calls: Arc::default(),
             broken: None,
+            todo: None,
             edit_during_test: None,
             fail_targets_in: Arc::default(),
             broken_check: false,

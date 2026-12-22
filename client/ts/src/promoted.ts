@@ -10,10 +10,9 @@ import { PlumbToolError, Session, type Caller } from "./session.ts";
 /** Daemon error kinds that are not the app's failure. */
 const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle", "capability_denied"]);
 
-/** The detail of an error that is Plumb's, not the app's, if it is one,
- * after its kind: graph.gaps tells it by that. */
+/** The detail of an error that is Plumb's, not the app's, if it is one. */
 export function toolErrorOf(error: unknown): string | undefined {
-  if (error instanceof PlumbToolError) return `tool_error: ${error.message}`;
+  if (error instanceof PlumbToolError) return error.message;
   if (error instanceof PlumbError && TOOL_KINDS.has(error.kind)) return `${error.kind}: ${error.message}`;
   return undefined;
 }
@@ -65,7 +64,7 @@ export async function runPromoted(
     const detail = toolErrorOf(error);
     if (detail === undefined) throw error;
     t.diagnostic(`${name}: ${detail}`);
-    t.todo(detail);
+    t.todo(`tool_error: ${detail}`);
   }
 }
 
