@@ -47,6 +47,7 @@ use plumb_protocol::{
 use plumb_service::{
     env::{Environment, ProbeLoad},
     hub::{Hub, HubEvent, Listener, SessionClock as HubClock},
+    otlp,
     plan::{plan, Planned},
     run::{start, Running, READY_TIMEOUT, READY_TRACE_ID},
     token::TokenKey,
@@ -313,6 +314,22 @@ impl Scribe {
         }
     }
 
+    /// A span a service exported. One of a ready poll can come once the
+    /// slice is ready, since a span leaves after what it describes: none
+    /// of them is part of the run.
+    fn span(&self, span: otlp::Span) {
+        if self.closed.load(Ordering::SeqCst) || polls_ready(&span.origin) {
+            return;
+        }
+        let cause = self.cause(&span.origin);
+        self.write(
+            Stream::Span,
+            cause.as_deref(),
+            &span.origin,
+            json!(span.body),
+        );
+    }
+
     fn tool_error(&self, why: &str) {
         self.verdict.tool_error();
         let _ = self
@@ -341,6 +358,8 @@ fn of(service: &str) -> Origin {
 /// What the probes report, written in the order it came, whether a call
 /// or the background task gets to it first.
 struct Reports {
+    /// The spans the services export.
+    spans: Mutex<UnboundedReceiver<otlp::Span>>,
     rx: Mutex<UnboundedReceiver<HubEvent>>,
     scribe: Arc<Scribe>,
 }
@@ -352,11 +371,20 @@ impl Reports {
         while let Ok(event) = rx.try_recv() {
             self.scribe.heard(event);
         }
+        let mut spans = self.spans.lock().expect("spans lock");
+        while let Ok(span) = spans.try_recv() {
+            self.scribe.span(span);
+        }
     }
 
     /// Writes each report as it comes, until the hub is gone.
     async fn pump(self: Arc<Self>) {
         std::future::poll_fn(|cx| {
+            let mut spans = self.spans.lock().expect("spans lock");
+            while let std::task::Poll::Ready(Some(span)) = spans.poll_recv(cx) {
+                self.scribe.span(span);
+            }
+            drop(spans);
             let mut rx = self.rx.lock().expect("reports lock");
             loop {
                 match rx.poll_recv(cx) {
@@ -459,6 +487,8 @@ pub(crate) struct Live {
     _pump: Task,
     hub: Hub,
     _listener: Listener,
+    /// Where the services export their spans, and this run's place there.
+    _receiver: (otlp::Receiver, otlp::OpenRun),
     probe: ProbeAccess,
     gate: Arc<ServiceGate>,
     running: Mutex<Vec<Running>>,
@@ -1850,8 +1880,12 @@ impl Prepared {
             scribe.writer.declare_nondeterminism(&what)?;
         }
 
+        let run = scribe.writer.run().to_owned();
+        let receiver = otlp::Receiver::start().await?;
+        let (open_run, spans) = receiver.open(&run);
         let (hub, events) = Hub::new(TokenKey::generate());
         let reports = Arc::new(Reports {
+            spans: Mutex::new(spans),
             rx: Mutex::new(events),
             scribe: scribe.clone(),
         });
@@ -1948,7 +1982,8 @@ impl Prepared {
                     .collect(),
                 ..environment.clone()
             };
-            let vars = environment.for_service(&planned)?;
+            let mut vars = environment.for_service(&planned)?;
+            vars.extend(receiver.variables(&run, &planned.name));
             starting.spawn(async move { (order, start(&planned, &vars, READY_TIMEOUT).await) });
         }
         let mut running = Vec::new();
@@ -1967,6 +2002,7 @@ impl Prepared {
             _pump: pump,
             hub,
             _listener: listener,
+            _receiver: (receiver, open_run),
             probe,
             gate: Arc::new(gate),
             running: Mutex::new(running.into_iter().map(|(_, service)| service).collect()),

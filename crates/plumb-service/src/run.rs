@@ -19,6 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
+use crate::otlp;
 use crate::plan::Planned;
 
 /// The trace of the requests that ask whether a service is ready. How many
@@ -144,7 +145,8 @@ fn lines(output: &Output) -> Vec<String> {
 }
 
 /// Starts `planned` with `vars` added to Plumb's own environment, less
-/// `PORT`, `DATABASE_URL` and every `PLUMB_` variable Plumb itself has, and
+/// `PORT`, `DATABASE_URL`, every `PLUMB_` variable Plumb itself has and
+/// those that would keep its spans from Plumb ([`otlp::OVERRIDES`]), and
 /// waits up to `limit` for it to be ready. A port already taken, a service
 /// that exits first or one not ready in time (which is stopped) is a tool
 /// error that quotes its output.
@@ -176,7 +178,11 @@ pub async fn start(
         .kill_on_drop(true);
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy();
-        if name == "PORT" || name == "DATABASE_URL" || name.starts_with("PLUMB_") {
+        if name == "PORT"
+            || name == "DATABASE_URL"
+            || name.starts_with("PLUMB_")
+            || otlp::OVERRIDES.contains(&&*name)
+        {
             command.env_remove(name.as_ref());
         }
     }
