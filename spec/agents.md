@@ -95,7 +95,7 @@ reply.
 
 | Capability | Lets the session |
 | --- | --- |
-| `pass_through` | reach the real network through declared pass-through hosts |
+| `pass_through` | reach the real network, through declared pass-through hosts or an open network |
 | `record` | record tapes |
 | `real_clock` | run on a real clock |
 | `promote` | write test code with `session.promote` |
@@ -103,9 +103,12 @@ reply.
 
 The daemon checks them at these points:
 
-- `session.new`: when the resolved world needs a real clock without
-  `real_clock`, or record mode without `record`, it fails with
-  `capability_denied` before the session starts.
+- `session.new`: it fails with `capability_denied` before the session
+  starts when the resolved world needs a real clock without `real_clock`,
+  record mode without `record`, or an uncontrolled network without
+  `pass_through`. A repository with no `[world]` table runs on a real
+  clock and an uncontrolled network, so it needs both `real_clock` and
+  `pass_through`; a world with `network = "open"` needs `pass_through`.
 - During a run: a world with pass-through hosts still starts in a session
   without `pass_through`, but those hosts are closed to it. A request to
   one is refused, in record mode too: it is a `refused` network event and
@@ -132,9 +135,13 @@ over. Forking a live run fails with `invalid_params`.
 If the replay cannot find an element it acted on, the fork fails with
 `not_found`, whose next call is `timeline.diverge` on the forked run. A
 forked session never has more capabilities than the session that made
-the run; asking for more fails with `capability_denied`. Its network
-answers from the run's tapes; a request they do not hold is refused, as
-in any replay, unless the fork was granted `record`.
+the run; asking for more fails with `capability_denied`. It runs in the
+run's test's world, but its run is not a run of that test: it never
+becomes the test's baseline. Its network answers from the test's tape,
+on a recording daemon too, and a fork never writes it: a request the
+tape does not hold is refused, as in any replay. A fork cannot
+`snapshot.save` (`invalid_params`): its state is a replay's, and saved
+under its test's key it would replace the snapshot the test starts from.
 
 `session.promote` (`SessionPromoteParams`) writes a session's actions and
 assertions as a test against `client/ts`, as the `e2e` suite writes them:
@@ -142,10 +149,15 @@ the `// @live` header, elements by role and name only, no sleeps, and a
 comment that links the session's run. It needs `promote` and must come
 before `session.end`, which forgets the session. A session that used
 pass-through network cannot be promoted, since its test could not
-replay: it fails with `invalid_params`. A promoted test runs on the daemon
-at `PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
-starts (replacing any it inherited), and opens its session with `dep_hash` set from `PLUMB_DEP_HASH`,
-so its run records the inputs it checked. A forked session's test starts
+replay: it fails with `invalid_params`, as does a session on a daemon
+that records tapes. The promoted test gets its own tape beside it,
+named in the result's `tape`: the entries that answered the session's
+requests, each tape's in its order, and promote never writes over an
+existing test or tape. A promoted test runs on the daemon at
+`PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
+starts (replacing any it inherited), and opens its session with
+`dep_hash` set from `PLUMB_DEP_HASH`, so its run records the inputs it
+checked. A forked session's test starts
 from the snapshot it was forked from, named in the result's `snapshot`
 for the test's `[world]` override, and replays the parent's actions after
 it.
