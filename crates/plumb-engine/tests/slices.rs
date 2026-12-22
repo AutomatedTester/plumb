@@ -104,7 +104,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "LAZY" in os.environ and not Handler.worker:
                 Handler.worker = asyncio.run_coroutine_threadsafe(self.later(), loop)
             return self.answer(200, {})
-        if self.path == "/up":
+        if self.path in ("/up", "/count", "/recount"):
             return self.answer(200, {})
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
@@ -162,6 +162,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for one in asks: one.start()
             for one in asks: one.join()
             return self.answer(200, got)
+        if self.path == "/stock":
+            try:
+                self.shop("/count")
+            except Exception:
+                pass
+            return self.answer(200, {"stock": 1})
+        if self.path == "/restock":
+            return self.answer(200, self.pricing("/stock"))
         if self.path == "/ask":
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
@@ -1009,6 +1017,233 @@ async fn a_test_whose_services_call_nobody_has_no_tape_to_keep() {
     api.send("shop", "GET", "/quick").await;
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
     assert!(!tape.exists());
+}
+
+/// `contract.check` of a service, as the daemon answers it.
+async fn check(dir: &Path, params: Value) -> Result<Value, Error> {
+    let result = call(&daemon(dir), Method::ContractCheck, params).await?;
+    let problems = errors(Schema::Protocol, "ContractCheckResult", &result);
+    assert!(problems.is_empty(), "{problems:?}\n{result:#}");
+    Ok(result)
+}
+
+fn pricing() -> Value {
+    json!({"service": "pricing", "direction": "receiver"})
+}
+
+/// Pricing's answer to a quote, from now on.
+fn answers(dir: &Path, quote: &str) {
+    let app = std::fs::read_to_string(dir.join("app.py")).unwrap();
+    let app = app.replace("self.answer(200, {\"total\": 40})", quote);
+    std::fs::write(dir.join("app.py"), app).unwrap();
+}
+
+#[tokio::test]
+async fn a_service_that_answers_another_shape_breaks_its_contract() {
+    for (quote, broken) in [
+        ("self.answer(200, {\"total\": 41, \"tax\": 1})", None),
+        (
+            "self.answer(200, {\"total\": \"40\"})",
+            Some("POST /quote: $.total was number, now string"),
+        ),
+        ("self.answer(200, {})", Some("POST /quote: $.total is gone")),
+        (
+            "self.answer(404, {\"total\": 40})",
+            Some("POST /quote: status was 200, now 404"),
+        ),
+        (
+            "self.connection.shutdown(socket.SHUT_RDWR)",
+            Some("POST /quote: no answer: connection reset"),
+        ),
+    ] {
+        let dir = repo(BOTH, "");
+        record(dir.path(), "/orders").await;
+        answers(dir.path(), quote);
+        let result = check(dir.path(), pricing()).await.unwrap();
+        assert_eq!(result["checked"], 1, "{result:#}");
+        let Some(line) = broken else {
+            assert_eq!(result["outcome"], "pass", "{result:#}");
+            continue;
+        };
+        assert_eq!(result["outcome"], "fail", "{result:#}");
+        let findings = result["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding["tape"], "web/tapes/orders.json");
+        assert_eq!(
+            (&finding["entry"], &finding["side"]),
+            (&json!(0), &json!("response"))
+        );
+        assert_eq!(finding["line"], line);
+        let store = Store::open(dir.path().join(".plumb/timelines")).unwrap();
+        let blob = |name: &str| {
+            let hash = finding[name].as_str()?;
+            Some(
+                store
+                    .blobs()
+                    .get(&plumb_timeline::Hash(hash.into()))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(blob("recorded").unwrap(), b"{\"total\": 40}");
+        assert_eq!(blob("actual").is_none(), line.contains("no answer"));
+
+        // Its run says the same, and names the run of the tape.
+        let run = result["run"].as_str().unwrap();
+        assert_eq!(store.run_info(run).unwrap().outcome, RunOutcome::Fail);
+        let events = store.events(run, &Query::default()).unwrap();
+        let item = events.iter().find(|e| e.body["item"].is_string()).unwrap();
+        assert_eq!(item.body["outcome"], "fail");
+        let of = store.run_info(item.body["run"].as_str().unwrap()).unwrap();
+        assert_eq!((of.outcome, of.test), (RunOutcome::Fail, None));
+    }
+}
+
+#[tokio::test]
+async fn a_checked_service_runs_alone_and_its_own_calls_come_from_the_tape() {
+    let dir = repo(BOTH, "");
+    let tape = record(dir.path(), "/restock").await;
+    let services = tape["entries"].as_array().unwrap().iter();
+    let services: Vec<_> = services.map(|e| &e["provenance"]["service"]).collect();
+    assert!(services.contains(&&json!("shop")), "{tape:#}");
+    let result = check(dir.path(), pricing()).await.unwrap();
+    assert_eq!(
+        (&result["outcome"], &result["checked"]),
+        (&json!("pass"), &json!(1))
+    );
+    let store = Store::open(dir.path().join(".plumb/timelines")).unwrap();
+    let run = result["run"].as_str().unwrap();
+    let events = store.events(run, &Query::default()).unwrap();
+    let item = events.iter().find(|e| e.body["item"].is_string()).unwrap();
+    let events = store
+        .events(item.body["run"].as_str().unwrap(), &Query::default())
+        .unwrap();
+    let answered: Vec<_> = events
+        .iter()
+        .filter(|e| e.body["phase"] == "response" && e.body["url"] == "http://shop/count")
+        .map(|e| &e.body["answered_by"]["kind"])
+        .collect();
+    assert_eq!(answered, [&json!("tape")]);
+
+    // One it did not make then has no answer, and pricing hides that.
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    let app = app.replace("self.shop(\"/count\")", "self.shop(\"/recount\")");
+    std::fs::write(dir.path().join("app.py"), app).unwrap();
+    let error = check(dir.path(), pricing()).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("http://shop/recount"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_service_that_hangs_breaks_its_contract() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    answers(dir.path(), "threading.Event().wait()");
+    let result = check(dir.path(), pricing()).await.unwrap();
+    assert_eq!(result["outcome"], "fail", "{result:#}");
+    let line = &result["findings"][0]["line"];
+    assert_eq!(line, "POST /quote: no answer while Plumb waited");
+}
+
+#[tokio::test]
+async fn a_daemon_that_stops_ends_the_check_and_its_run() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    answers(dir.path(), "threading.Event().wait()");
+    let daemon = std::sync::Arc::new(daemon(dir.path()));
+    let checking = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.call(Method::ContractCheck, pricing()).await }
+    });
+    let store = Store::open(dir.path().join(".plumb/timelines")).unwrap();
+    let begun = || {
+        let mut runs = store.runs().unwrap().into_iter();
+        // The check's own is `contract-<at>-<n>`.
+        runs.find(|r| r.id.starts_with("contract-") && r.id.matches('-').count() == 3)
+    };
+    for _ in 0..1000 {
+        if begun().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(begun().is_some());
+    daemon.shutdown().await;
+    let ended = store.runs().unwrap().into_iter();
+    let ended = ended.filter(|r| r.id.starts_with("contract-"));
+    let ended: Vec<_> = ended.map(|r| r.outcome).collect();
+    assert_eq!(ended, [RunOutcome::ToolError; 2]);
+    assert!(checking.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn an_answer_that_waited_for_the_clock_still_does() {
+    let dir = repo(BOTH, "");
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "GET", "/poll").await;
+    api.call(Method::ClockAdvance, json!({"ms": 1000}))
+        .await
+        .unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    let result = check(dir.path(), pricing()).await.unwrap();
+    assert_eq!(
+        (&result["outcome"], &result["checked"]),
+        (&json!("pass"), &json!(1))
+    );
+}
+
+#[tokio::test]
+async fn a_contract_check_that_checks_nothing_is_no_pass() {
+    let dir = repo(BOTH, "");
+    let refused = |params| async {
+        let error = check(dir.path(), params).await.unwrap_err();
+        (error.data.kind, error.message, error.data.choices)
+    };
+    let (kind, why, _) = refused(pricing()).await;
+    assert_eq!(kind, ErrorKind::ToolError);
+    assert!(
+        why.contains("no tape holds an answer of pricing's"),
+        "{why}"
+    );
+    record(dir.path(), "/orders").await;
+
+    let (kind, _, choices) = refused(json!({"service": "price", "direction": "receiver"})).await;
+    assert_eq!(kind, ErrorKind::NotFound);
+    let choices: Vec<_> = choices.unwrap().into_iter().map(|c| c.value).collect();
+    assert_eq!(choices, ["pricing", "shop"]);
+
+    let mut one = pricing();
+    one["tapes"] = json!(["web/tapes/order.json"]);
+    let (kind, why, _) = refused(one.clone()).await;
+    assert_eq!(kind, ErrorKind::NotFound);
+    assert!(why.contains("web/tapes/order.json"), "{why}");
+    one["tapes"] = json!(["../orders.json"]);
+    assert_eq!(refused(one.clone()).await.0, ErrorKind::InvalidParams);
+    one["tapes"] = json!(["web/tapes/orders.json"]);
+    assert_eq!(
+        check(dir.path(), one.clone()).await.unwrap()["outcome"],
+        "pass"
+    );
+
+    one["service"] = json!("shop");
+    assert_eq!(refused(one).await.0, ErrorKind::InvalidParams);
+
+    let (kind, _, _) = refused(json!({"service": "pricing", "direction": "sender"})).await;
+    assert_eq!(kind, ErrorKind::NotImplemented);
+
+    // The state the test starts from cannot be had yet.
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let from = format!("{BOTH}\nsnapshot = \"full\"\nsnapshots.full.setup = \"full.ts\"");
+    std::fs::write(dir.path().join("plumb.toml"), toml.replace(BOTH, &from)).unwrap();
+    assert_eq!(refused(pricing()).await.0, ErrorKind::NotImplemented);
+    std::fs::write(dir.path().join("plumb.toml"), toml).unwrap();
+
+    // One that does not start answers nothing.
+    std::fs::write(dir.path().join("app.py"), "raise SystemExit(1)").unwrap();
+    let (kind, why, _) = refused(pricing()).await;
+    assert_eq!(kind, ErrorKind::ToolError);
+    assert!(why.contains("web/tapes/orders.json"), "{why}");
 }
 
 /// A session with a page of the shop's, in front of the services, or `None`

@@ -229,6 +229,13 @@ pub struct Answer {
     pub body: Bytes,
 }
 
+impl Answer {
+    /// The answer as a tape keeps it.
+    pub fn taped(&self) -> TapeResponse {
+        taped_response(self)
+    }
+}
+
 /// How a service could not be asked: its failure, never Plumb's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -690,6 +697,11 @@ impl ServiceGate {
         let mut state = self.shared.lock();
         let recorded = state.take_recorded();
         state.report.tool_errors.is_empty().then_some(recorded)
+    }
+
+    /// Plumb's own failures so far.
+    pub fn tool_errors(&self) -> Vec<String> {
+        self.shared.lock().report.tool_errors.clone()
     }
 
     /// Stops the gate, ending the calls still under way, and says what it
@@ -1355,14 +1367,7 @@ fn taped_answer(entry: &TapeEntry) -> Result<Answer, String> {
         values.iter().map(move |v| (name.as_str(), v.as_str()))
     });
     let headers = header_map(pairs)?;
-    let body = r.body.clone().unwrap_or_default();
-    let body = match r.encoding {
-        Some(BodyEncoding::Base64) => base64::engine::general_purpose::STANDARD
-            .decode(&body)
-            .map_err(|e| format!("the tape's body is not base64: {e}"))?
-            .into(),
-        _ => Bytes::from(body),
-    };
+    let body = crate::tape::body(r.body.as_deref(), r.encoding)?.into();
     Ok(Answer {
         status: r.status,
         headers,

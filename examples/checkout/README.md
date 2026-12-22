@@ -59,6 +59,17 @@ write down what pricing answered the cart, each answer with the hash of the
 code that gave it. Those are `provisional` until someone who has read them
 says `"status": "accepted"` and who they are (`accepted_by`) in the tape.
 
+Those answers are also pricing's contract with the cart. Check it before
+the tests when pricing changes:
+
+```sh
+$PLUMB_BIN contract check --service pricing --direction receiver
+```
+
+It starts pricing alone, asks it each recorded request again and compares
+the shapes. Rename a key of its quote and this fails, naming the key, while
+the browser tests still pass from their tapes.
+
 ## The tests across both services
 
 `suite/services.e2e.ts` tests the two services together. Each `API: ...`
