@@ -2,7 +2,7 @@
 // and nothing they do not, so a skill that leaves something out fails.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Caller } from "../../../client/ts/src/index.ts";
+import { PlumbError, type Caller } from "../../../client/ts/src/index.ts";
 import { Agent, parseSkill, play, Stuck, withoutStep, type Moves } from "../harness/skill.ts";
 
 const SKILL = `---
@@ -111,4 +111,43 @@ test("a step the script has no move for, or a move for no step, is an error", as
   const moves: Moves = { "Run the tests": "", "Compare it": "" };
   await assert.rejects(play(SKILL, moves, new Agent(new Echo())), /no move for the step "Check the tapes"/);
   await assert.rejects(play(SKILL, { ...moves, "Check the tapes": "", Dance: "" }, new Agent(new Echo())), /no step "Dance"/);
+});
+
+test("what is for MCP alone is not there, and a fence ends only at its own kind", () => {
+  const steps = parseSkill(`## Steps
+
+{{only mcp}}
+1. **Connect.** {{tool session.new}}
+{{end}}
+{{only cli}}
+1. **Connect.** {{command up}}
+  {{only mcp}}
+  {{tool tree.get}}
+  {{end}}
+{{end}}
+
+   \`\`\`\`md
+   \`\`\`sh
+   \`\`\`
+2. **Not a step.**
+   \`\`\`\`
+2. **Go on.** {{call test.run
+   {"selection": "all"}}}
+`);
+  assert.deepEqual(steps.map((s) => [s.title, [...s.methods], s.commands]), [["Connect", [], ["up"]], ["Go on", ["test.run"], []]]);
+});
+
+test("a method its step names can be run as a command, with more variables", async () => {
+  const ran: unknown[] = [];
+  let reply: unknown = { outcome: "pass", run: "r-1", items: [] };
+  const agent = new Agent(new Echo(), (args, env) => {
+    ran.push([args, env]);
+    return Promise.resolve({ code: 0, stdout: JSON.stringify(reply), stderr: "" });
+  });
+  agent.at(parseSkill(SKILL)[0]!);
+  assert.deepEqual(await agent.shell("test.run", { selection: "affected", max_bytes: 900 }, { A: "1" }), reply);
+  assert.deepEqual(ran, [[["test", "run", "--selection", "affected", "--max-bytes", "900", "--json"], { A: "1" }]]);
+  await assert.rejects(agent.shell("tree.get", { session: "s-1" }), Stuck);
+  reply = { code: -32000, message: "no such run", data: { kind: "not_found", candidates: [], next: [] } };
+  await assert.rejects(agent.shell("test.run", { selection: "all" }), (e: unknown) => e instanceof PlumbError && e.kind === "not_found");
 });
