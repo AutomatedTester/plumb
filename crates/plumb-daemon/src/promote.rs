@@ -4,11 +4,12 @@
 //! no sleeps, and a comment that links the session's run.
 
 use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method, SessionClient};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// One call the session made that the test repeats: a call that changes
 /// the app or its world, or an assertion, that passed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub method: Method,
     pub params: Value,

@@ -10,10 +10,13 @@ use std::{
 
 use plumb_browser::browser::LaunchOptions;
 use plumb_build::driver::Driver;
-use plumb_daemon::{Daemon, Dispatch};
+use plumb_daemon::{
+    engine::{Engine, ForkPoint, Session},
+    Daemon, Dispatch,
+};
 use plumb_engine::Wired;
 use plumb_protocol::{
-    protocol::{Error, ErrorKind, Method, SessionClient},
+    protocol::{Capability, Error, ErrorKind, Method, SessionClient},
     timeline::{trace_context, Event, Run, RunOutcome, Stream},
     validate::{errors, Schema},
 };
@@ -1652,6 +1655,33 @@ async fn a_page_s_tape_is_recorded_from_its_slice_and_replays_without_it() {
     let none = toml.replace("tapes = { slice = \"both\" }", "");
     std::fs::write(dir.path().join("plumb.toml"), none).unwrap();
     assert_eq!(replayed(dir.path()).await, [stale]);
+}
+
+#[tokio::test]
+async fn a_fork_s_page_and_its_services_leave_the_test_s_tape_alone() {
+    let Some(options) = browser() else { return };
+    let dir = repo("slice = \"both\"", "");
+    // A recording daemon: a fork replays on it too.
+    let (path, engine) = recorder(dir.path());
+    let engine = engine.with_browser(Some(options));
+    let session = Session {
+        id: "s-fork".into(),
+        run: "r-fork".into(),
+        test: Some("@acme/shop::orders".into()),
+        capabilities: vec![Capability::Fork],
+        fork: Some(ForkPoint {
+            run: "r-parent".into(),
+            seq: 3,
+        }),
+        dep_hash: None,
+        client: SessionClient::Browser,
+    };
+    engine.session_started(&session).await.unwrap();
+    let params = json!({"session": "s-fork", "url": "http://shop/"});
+    let params = serde_json::from_value(params).unwrap();
+    engine.app_open(&session, params).await.unwrap();
+    engine.session_ended(&session).await.unwrap();
+    assert!(!path.exists(), "a fork wrote its test's tape");
 }
 
 #[tokio::test]
