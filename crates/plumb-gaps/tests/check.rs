@@ -134,6 +134,9 @@ impl Project {
     }
     /// Tests it, then says what its tests make of `path` going wrong.
     fn check(&self, path: &str) -> Vec<(String, Verdict)> {
+        verdicts(self.found(path))
+    }
+    fn found(&self, path: &str) -> Vec<Checked> {
         let root = self.0.path();
         let driver = Driver::for_repo(root);
         let params = TestRunParams {
@@ -154,7 +157,7 @@ impl Project {
             lines: vec![(1, usize::MAX)],
         }];
         let open = |copy: &Path| driver.for_copy(copy);
-        verdicts(check(root, &changed, &reached, LONG, &open))
+        check(root, &changed, &reached, LONG, &open)
     }
 }
 
@@ -577,4 +580,47 @@ fn an_edit_during_the_check_changes_nothing_it_says() {
             "{name}: {verdict:?}"
         );
     }
+}
+
+#[test]
+fn a_value_nothing_reads_is_no_finding_if_a_test_sees_what_is_done() {
+    let main = "export const items = [];\n\
+        export function add(x) { return items.push(x); }\n\
+        export function log(x) { return items.concat(x); }\n\
+        export const tax = (x) => x * 2;\n";
+    let test = npm_test(
+        "import { items, add, log, tax } from \"./main.js\";",
+        "add(1); assert.equal(items.length, 1); log(1); assert.ok(tax(2) !== undefined);",
+    );
+    let project = app(NODE_TEST, main, &test);
+    let found = project.found("app/main.js");
+    let of = |name: &str| found.iter().find(|c| c.name == name).unwrap();
+    assert_eq!(of("add").verdict, Verdict::Noticed);
+    // Nothing at all is seen of this one.
+    assert!(matches!(of("log").verdict, Verdict::Unnoticed { .. }));
+    assert!(!of("log").returns);
+    // This one is read, though never checked.
+    assert!(matches!(of("tax").verdict, Verdict::Unnoticed { .. }));
+    assert!(of("tax").returns);
+}
+
+#[test]
+fn a_linter_among_the_tests_does_not_notice_for_them() {
+    let lint = "node -e \"if (require('fs').readFileSync('main.js', 'utf8').split('\\n')[0].length > 60) process.exit(1)\"";
+    let scripts = format!(r#""test": {:?}"#, format!("node --test && {lint}"));
+    let test = npm_test("import { tax } from \"./main.js\";", "tax();");
+    let found = app(&scripts, TAX, &test).check("app/main.js");
+    assert!(why(&found[0].1).contains("linter"), "{found:?}");
+}
+
+#[test]
+fn what_a_test_that_passed_leaves_behind_is_not_taken_for_noticing() {
+    let main = "export function a() { return 1; }\nexport function b() { return 1; }\n";
+    // It keeps the first value it sees that is not 1, and fails over it later.
+    let test = npm_test(
+        "import { a, b } from \"./main.js\";\nimport fs from \"node:fs\";",
+        "b(); assert.ok(!fs.existsSync(\"kept\")); if (a() !== 1) fs.writeFileSync(\"kept\", \"\");",
+    );
+    let found = app(NODE_TEST, main, &test).check("app/main.js");
+    assert!(matches!(found[1].1, Verdict::Unnoticed { .. }), "{found:?}");
 }

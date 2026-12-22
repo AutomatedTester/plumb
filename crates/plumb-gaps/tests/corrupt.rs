@@ -269,3 +269,40 @@ class A:
     let ts = "class A {\n  @logged(1)\n  f() {\n    return 1;\n  }\n}\n";
     assert_eq!(names(Language::TypeScript, ts, &[(2, 2)]), ["A.f"]);
 }
+
+#[test]
+fn a_function_can_give_nothing_or_stay_the_same_too() {
+    // What each form of the first function gives, and what is said of it.
+    let forms = |language, source: &str, run: &dyn Fn(&str) -> String| {
+        let f = &all(language, source)[0];
+        let silent = f.silent.as_ref().unwrap();
+        [&f.same, &silent.after_all, &silent.at_once].map(|text| run(text))
+    };
+    let python = |text: &str| {
+        let code = format!("said = []\n{text}\nprint(f(1), said)\n");
+        output("python3", &["-c", &code])
+    };
+    let source = "def f(v):\n    return said.append(v) or v\n";
+    assert_eq!(
+        forms(Language::Python, source, &python),
+        ["1 [1]", "None [1]", "None []"]
+    );
+    let node = |text: &str| {
+        let code = format!("const said = [];\n{text}\nconsole.log(String(await f(1)), said);");
+        output("node", &["--input-type=module", "-e", &code])
+    };
+    for source in [
+        "function f(v) { return said.push(v), v; }",
+        "const f = (v) => (said.push(v), v);",
+        "async function f(v) { return Promise.resolve(said.push(v)); }",
+    ] {
+        assert_eq!(
+            forms(Language::JavaScript, source, &node),
+            ["1 [ 1 ]", "undefined [ 1 ]", "undefined []"],
+            "{source}"
+        );
+    }
+    // One that gives nothing anyway.
+    let f = &all(Language::JavaScript, "function f() { said.push(1); }")[0];
+    assert!(f.silent.is_none() && f.same != f.corrupted);
+}
