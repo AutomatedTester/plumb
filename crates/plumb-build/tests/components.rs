@@ -152,6 +152,10 @@ fn a_components_tapes_are_its_inputs() {
     assert_ne!(recorded, before);
     write(r, "web/tapes/component-badge--shows-it.json", "{ }");
     assert_ne!(hash(r), recorded);
+    // Any test of the package can be the one to build a snapshot.
+    let before = hash(r);
+    write(r, "web/tapes/snapshot-signed-in.json", "{}");
+    assert_ne!(hash(r), before);
     // An override can keep some tests' tapes elsewhere.
     let world = "[[world.overrides]]\ntests = \"component:badge::*\"\ntapes = { dir = \"kept\" }\n";
     write(r, "plumb.toml", &format!("{TOML}{world}"));

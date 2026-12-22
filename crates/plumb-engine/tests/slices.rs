@@ -1053,6 +1053,24 @@ fn pricing() -> Value {
     json!({"service": "pricing", "direction": "receiver"})
 }
 
+#[tokio::test]
+async fn contracts_are_on_a_components_tapes_at_the_root_too() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    let _ = std::fs::remove_file(dir.path().join("package.json"));
+    std::fs::create_dir(dir.path().join("tapes")).unwrap();
+    let (from, to) = ("web/tapes/orders.json", "tapes/component-order--sends.json");
+    std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
+    // Not every file there is a tape.
+    std::fs::write(dir.path().join("tapes/other.json"), "[]").unwrap();
+    let result = check(dir.path(), pricing()).await.unwrap();
+    assert_eq!(
+        (&result["outcome"], &result["checked"]),
+        (&json!("pass"), &json!(1)),
+        "{result:#}"
+    );
+}
+
 /// Pricing's answer to a quote, from now on.
 fn answers(dir: &Path, quote: &str) {
     let app = std::fs::read_to_string(dir.join("app.py")).unwrap();

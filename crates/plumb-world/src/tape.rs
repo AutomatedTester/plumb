@@ -236,6 +236,21 @@ pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_components_tape_names_it_and_a_snapshots_is_its_packages() {
+        let name = |test: &str| {
+            let path = tape_path_by_name(Path::new("web"), None, test).unwrap();
+            path.to_string_lossy().replace('\\', "/")
+        };
+        let badge = "component:badge::shows a::b";
+        assert_eq!(name(badge), "web/tapes/component-badge--shows-a--b.json");
+        assert_eq!(name("@x/web::shows a::b"), "web/tapes/shows-a--b.json");
+        for of in ["@x/web", "component:badge", "component:card"] {
+            let test = format!("{of}::snapshot signed-in");
+            assert_eq!(name(&test), "web/tapes/snapshot-signed-in.json");
+        }
+    }
+
     use std::collections::BTreeMap;
 
     use plumb_protocol::world::{HeaderValue, TapeProvenance, TapeRequest, TapeResponse};
