@@ -464,6 +464,10 @@ pub(crate) struct Live {
     /// How many timers each process had set when the slice last settled
     /// with nothing under way.
     idle_timers: Mutex<BTreeMap<(String, u64), u64>>,
+    /// What the hub's and the gate's changes read when the slice was last
+    /// sure to stand still. Until one moves on, or a timer runs, it still
+    /// does.
+    still_at: Mutex<Option<(u64, u64)>>,
 }
 
 impl Live {
@@ -491,22 +495,32 @@ impl Live {
         (busy, calls)
     }
 
-    /// Whether every request, job and piece of declared work under way that
-    /// waits for no other service has had a timer set in its service since
-    /// it began.
+    /// Whether each service has had as many timers set since the slice last
+    /// stood idle as it has requests, jobs and pieces of declared work under
+    /// way that wait for no other service: one of them each, as far as Plumb
+    /// can tell.
     fn timers_set(&self, states: &[(String, u64, ProbeClockState)], turn: bool) -> bool {
         let (busy, calls) = self.under_way(turn);
         let before = self.idle_timers.lock().expect("timers lock");
         let set = |service: &str| {
-            states.iter().any(|(name, pid, state)| {
+            let its = states.iter().filter(|(name, _, _)| name == service);
+            let set = its.map(|(name, pid, state)| {
                 let had = before.get(&(name.clone(), *pid)).copied().unwrap_or(0);
-                name == service && state.pending > had
-            })
+                state.pending.saturating_sub(had)
+            });
+            set.sum::<u64>() as usize
         };
-        busy.iter()
-            .filter(|(_, w)| matches!(w.kind, WorkKind::Request | WorkKind::Job | WorkKind::Other))
-            .filter(|(service, _)| !calls.iter().any(|c| c.from == *service))
-            .all(|(service, _)| set(service))
+        let mut work: BTreeMap<&str, usize> = BTreeMap::new();
+        for (service, w) in &busy {
+            if matches!(w.kind, WorkKind::Request | WorkKind::Job | WorkKind::Other) {
+                *work.entry(service).or_default() += 1;
+            }
+        }
+        let all = work.into_iter().all(|(service, work)| {
+            let asking = calls.iter().filter(|c| c.from == service).count();
+            set(service) >= work.saturating_sub(asking)
+        });
+        all
     }
 
     pub(crate) fn standing(&self) -> Standing {
@@ -582,14 +596,14 @@ impl Live {
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
         loop {
             // Seen from here on: any later change wakes the waits below.
-            work.borrow_and_update();
-            calls.borrow_and_update();
+            let seen = (*work.borrow_and_update(), *calls.borrow_and_update());
             let changed = async {
                 tokio::select! {
                     _ = work.changed() => {}
                     _ = calls.changed() => {}
                 }
             };
+            let was_still = *self.still_at.lock().expect("still lock") == Some(seen);
             let standing = self.standing_for(turn);
             if let Standing::Busy(what) = &standing {
                 if tokio::time::timeout_at(deadline, changed).await.is_err() {
@@ -608,6 +622,7 @@ impl Live {
             let states =
                 asked.map_err(|_| internal("the services' probes stopped answering"))??;
             let still = match standing {
+                Standing::Waiting if was_still => Duration::ZERO,
                 Standing::Waiting if self.timers_set(&states, turn) => STILL,
                 Standing::Waiting => STILL_UNSURE,
                 _ => Duration::ZERO,
@@ -623,6 +638,7 @@ impl Live {
                 let timers = states.into_iter().map(|(s, pid, c)| ((s, pid), c.pending));
                 *self.idle_timers.lock().expect("timers lock") = timers.collect();
             }
+            *self.still_at.lock().expect("still lock") = Some(seen);
             return Ok(());
         }
     }
@@ -669,6 +685,9 @@ impl Live {
         self.gate.set_now(stop);
         let states = self.hub.advance(&self.session, stop).await?;
         let mut fired = self.combined(&states).0;
+        if fired > 0 {
+            *self.still_at.lock().expect("still lock") = None;
+        }
         self.settle().await?;
         // Then each answer due by now, once what came before it settled.
         while self.gate.release_due(stop) {
@@ -1043,10 +1062,16 @@ impl Live {
         Ok(result)
     }
 
-    /// How many of the page's requests its services have yet to answer.
-    pub(crate) fn asked_by_page(&self) -> usize {
-        let calls = self.gate.open_calls();
-        calls.iter().filter(|c| c.from == BROWSER).count()
+    /// The page's requests its services have yet to answer.
+    pub(crate) fn asked_by_page(&self) -> Vec<OpenCall> {
+        let mut calls = self.gate.open_calls();
+        calls.retain(|c| c.from == BROWSER);
+        calls
+    }
+
+    /// The cause of what the next request sent in leads to.
+    pub(crate) fn next_send(&self) -> String {
+        format!("send-{}", self.sends.load(Ordering::SeqCst) + 1)
     }
 
     /// The gate its calls pass through.
@@ -1650,6 +1675,7 @@ impl Prepared {
             refusals_told: AtomicUsize::new(0),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             idle_timers: Mutex::new(BTreeMap::new()),
+            still_at: Mutex::new(None),
         };
         let ready = match failed {
             Some(e) => Err(e.into()),

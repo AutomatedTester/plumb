@@ -59,6 +59,12 @@ impl Traces {
     /// `<kind>-<n>`, the run's `n`th such call.
     pub(crate) fn calling(&mut self, kind: &'static str) {
         let cause = self.next(kind);
+        self.calling_as(cause);
+    }
+
+    /// Like [`calling`](Self::calling), for a call whose cause is named
+    /// elsewhere.
+    pub(crate) fn calling_as(&mut self, cause: String) {
         self.doing = Doing::Call(cause);
     }
 

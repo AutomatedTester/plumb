@@ -181,6 +181,9 @@ pub struct OpenCall {
     /// Whether it is a page's, and still waits for those before it (see
     /// [`Observer::asking`]).
     pub queued: bool,
+    /// Whether it is a page's, and follows a redirect: the page knows it by
+    /// the URL it asked for first.
+    pub redirected: bool,
 }
 
 /// What a held answer waits for.
@@ -211,6 +214,8 @@ pub struct PageRequest {
     pub method: String,
     /// The path and query, from `/`.
     pub path: String,
+    /// Whether the browser follows a redirect with it.
+    pub redirected: bool,
     /// As the browser sends them, `host` included.
     pub headers: HeaderMap,
     pub body: Bytes,
@@ -527,6 +532,9 @@ impl ServiceGate {
             path,
             origin,
         );
+        if let Some(open) = self.shared.lock().open.get_mut(&call.id) {
+            open.redirected = request.redirected;
+        }
         let mut headers = request.headers;
         // So that answers come as text.
         headers.remove("accept-encoding");
@@ -908,8 +916,10 @@ impl Shared {
     async fn answering(&self, service: &str) {
         let open = {
             let state = self.lock();
-            // One held was answered already.
-            let open = state.open.values().filter(|c| c.held.is_none());
+            // One held was answered already, and the service has yet to
+            // hear one that waits its turn.
+            let open = state.open.values();
+            let open = open.filter(|c| c.held.is_none() && !c.queued);
             open.filter(|c| c.to == service).count()
         };
         self.sink.answering(service, open).await;
@@ -1039,6 +1049,7 @@ impl<'a> Call<'a> {
             trace_id: base.origin.trace_id.clone(),
             held: None,
             queued: from == BROWSER && !base.periodic,
+            redirected: false,
         };
         state.open.insert(id, open);
         drop(state);
