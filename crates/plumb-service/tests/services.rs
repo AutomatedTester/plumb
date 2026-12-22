@@ -472,9 +472,10 @@ async fn a_service_that_exits_while_it_runs_says_how() {
 
 #[tokio::test]
 async fn a_poll_until_ready_carries_the_trace_that_marks_what_it_causes() {
+    // Said before it answers: it may be stopped as soon as it has.
     let server = SERVER.replace(
         "        self.end_headers()",
-        "        self.end_headers()\n        print(self.headers[\"traceparent\"], flush=True)",
+        "        print(self.headers[\"traceparent\"], flush=True)\n        self.end_headers()",
     );
     let (_dir, planned) = python_service(free_port(), Some("/healthz"), &server);
     let vars = Environment::default().for_service(&planned).unwrap();
