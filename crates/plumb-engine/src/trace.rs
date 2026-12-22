@@ -32,6 +32,8 @@ pub(crate) struct Traces {
     /// is written or sent on, whichever is first. So its header, its
     /// redirects and its responses all agree, however late they are.
     requests: HashMap<String, Option<String>>,
+    /// The cause behind each trace a request carried, by trace id.
+    causes: HashMap<String, String>,
     /// How many calls of each kind that name their own cause were made.
     calls: HashMap<&'static str, u64>,
 }
@@ -42,6 +44,7 @@ impl Traces {
             seed,
             doing: Doing::Nothing,
             requests: HashMap::new(),
+            causes: HashMap::new(),
             calls: HashMap::new(),
         }
     }
@@ -56,6 +59,12 @@ impl Traces {
     /// `<kind>-<n>`, the run's `n`th such call.
     pub(crate) fn calling(&mut self, kind: &'static str) {
         let cause = self.next(kind);
+        self.calling_as(cause);
+    }
+
+    /// Like [`calling`](Self::calling), for a call whose cause is named
+    /// elsewhere.
+    pub(crate) fn calling_as(&mut self, cause: String) {
         self.doing = Doing::Call(cause);
     }
 
@@ -82,9 +91,15 @@ impl Traces {
     pub(crate) fn traceparent(&mut self, request: &str) -> Option<String> {
         let now = self.now();
         let cause = self.requests.entry(request.to_owned()).or_insert(now);
-        cause
-            .as_ref()
-            .map(|c| trace_context(self.seed, c).traceparent())
+        let cause = cause.as_ref()?;
+        let trace = trace_context(self.seed, cause);
+        self.causes.insert(trace.trace_id.clone(), cause.clone());
+        Some(trace.traceparent())
+    }
+
+    /// What led to the request that carried this trace.
+    pub(crate) fn cause(&self, trace_id: &str) -> Option<String> {
+        self.causes.get(trace_id).cloned()
     }
 
     /// The cause and origin of the event numbered `seq`, given the ones its
