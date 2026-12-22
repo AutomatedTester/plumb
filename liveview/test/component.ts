@@ -20,11 +20,7 @@ import { PlumbClient, Session, toolErrorOf } from "../../client/ts/src/index.ts"
 
 const given = process.env["PLUMB_DAEMON"];
 const bin = process.env["PLUMB_BIN"];
-/** A daemon these tests start would record, as the one running them does. */
-const recording = !given && process.env["PLUMB_RECORD_TAPES"] === "1";
-const skip = !(given || bin)
-  ? "set PLUMB_BIN (or PLUMB_DAEMON) to run component tests"
-  : recording && "a component has no tape to record";
+const skip = given || bin ? false : "set PLUMB_BIN (or PLUMB_DAEMON) to run component tests";
 
 /** The repository: its plumb.toml declares the components and the world. */
 const repo = resolve(import.meta.dirname, "../..");
