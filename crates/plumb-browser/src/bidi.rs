@@ -401,4 +401,32 @@ mod tests {
         );
         assert!(taps.lock().unwrap().is_empty());
     }
+
+    fn favicon_event(url: &str, initiator_type: Value) -> Value {
+        json!({
+            "navigation": null,
+            "request": {"url": url, "destination": "image", "initiatorType": initiator_type},
+        })
+    }
+
+    #[test]
+    fn the_browsers_own_favicon_request_is_recognised() {
+        assert!(is_browser_favicon(&favicon_event(
+            "http://app.test/favicon.ico",
+            Value::Null
+        )));
+        // An <img> the page asked for is the app's.
+        assert!(!is_browser_favicon(&favicon_event(
+            "http://app.test/favicon.ico",
+            json!("img")
+        )));
+        assert!(!is_browser_favicon(&favicon_event(
+            "http://app.test/a/favicon.ico",
+            Value::Null
+        )));
+        assert!(!is_browser_favicon(&favicon_event(
+            "http://app.test/favicon.ico?v=2",
+            Value::Null
+        )));
+    }
 }
