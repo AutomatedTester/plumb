@@ -81,3 +81,34 @@ def test_an_exec_that_drops_pythonpath_is_left_alone(tmp_path):
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, env=env)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "None"
+
+
+THEIRS_AGAIN = """
+import os
+here = os.path.dirname(os.path.abspath(__file__))
+os.environ["LAUNCHER_SITE"] = "ran"
+# As opentelemetry-instrument's initialize() does when it is done.
+os.environ["PYTHONPATH"] = os.pathsep.join([here, os.environ.get("PYTHONPATH", "")])
+"""
+
+PARENT = """
+import os, subprocess, sys
+child = "import sys; print('child', 'plumb_probe._service' in sys.modules)"
+print(subprocess.run([sys.executable, "-c", child], capture_output=True, text=True).stdout.strip())
+"""
+
+
+def test_a_child_the_service_starts_loads_the_probe_after_a_launcher_put_its_directory_first_again(tmp_path):
+    launcher = tmp_path / "launcher"
+    launcher.mkdir()
+    (launcher / "launch.py").write_text(textwrap.dedent(LAUNCHER))
+    (launcher / "sitecustomize.py").write_text(textwrap.dedent(THEIRS_AGAIN))
+    app = tmp_path / "app.py"
+    app.write_text(textwrap.dedent(PARENT))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")}
+    env["PYTHONPATH"] = SRC
+    out = subprocess.run(
+        [sys.executable, str(launcher / "launch.py"), str(app)], capture_output=True, text=True, timeout=20, env=env
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "child True"
