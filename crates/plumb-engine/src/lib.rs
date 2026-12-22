@@ -763,9 +763,13 @@ impl Engine for Wired {
 
     async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        let world = self.world.clone();
+        let (world, tapes) = (self.world.clone(), self.browsers.tapes());
         tokio::task::spawn_blocking(move || {
-            gaps::gaps(&driver, &store, &root, world.as_ref(), &params)
+            let recorded = gaps::Recorded {
+                store: &store,
+                tapes,
+            };
+            gaps::gaps(&driver, recorded, &root, world.as_ref(), &params)
         })
         .await
         .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))

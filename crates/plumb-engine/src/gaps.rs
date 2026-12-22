@@ -41,18 +41,52 @@ use plumb_protocol::{
     world::World,
 };
 use plumb_timeline::{Hash, Query, Store};
+use plumb_world::gate::Mode;
 use serde_json::{json, Value};
 
 use crate::{
     components::closest,
     git::{self, History},
-    kept, world,
+    kept, snapshots, world,
 };
+
+/// What runs left behind, as this engine can use it.
+#[derive(Clone, Copy)]
+pub(crate) struct Recorded<'a> {
+    pub store: &'a Store,
+    /// Which of its snapshots this engine restores.
+    pub tapes: Mode,
+}
+
+impl Recorded<'_> {
+    /// Whether a fork of the run from there works: what it takes was kept,
+    /// the session that made the run could fork and promote, which no fork
+    /// can unless it could, and the snapshot it starts from is saved. The
+    /// daemon may still grant less.
+    fn can_fork(&self, shown: &Shown) -> bool {
+        let Some(kept) = kept::kept(self.store, &shown.run.id).ok().flatten() else {
+            return false;
+        };
+        let granted = |c: Capability| kept.capabilities.contains(&c);
+        let restored = kept.steps.iter().rfind(|s| {
+            s.method == Method::SnapshotRestore && s.end.is_some_and(|end| end <= shown.seq)
+        });
+        let snapshot = match restored {
+            Some(step) => step.params.get("id").and_then(Value::as_str),
+            None => kept.start.as_deref(),
+        };
+        granted(Capability::Fork)
+            && granted(Capability::Promote)
+            && snapshot.map_or(true, |id| {
+                snapshots::get(self.store, self.tapes, id).is_ok()
+            })
+    }
+}
 
 /// `graph.gaps`. Blocks: call it off the async threads.
 pub(crate) fn gaps(
     driver: &Driver,
-    store: &Store,
+    recorded: Recorded,
     root: &Path,
     world: Option<&World>,
     params: &GraphGapsParams,
@@ -69,7 +103,7 @@ pub(crate) fn gaps(
             why: Some("ask for the lists it does".into()),
         }]));
     }
-    let runs = store.runs()?;
+    let runs = recorded.store.runs()?;
     let base = match &params.base {
         Some(name) => git::resolve(root, name)?.ok_or_else(|| no_revision(root, name))?,
         None => nearest_baseline(root, &runs)?,
@@ -79,7 +113,9 @@ pub(crate) fn gaps(
     let mut unexercised = Vec::new();
     if asked(GapList::Unexercised) {
         for node in &reached {
-            unexercised.extend(unexercised_in(node, store, world, &runs, &history, &base)?);
+            unexercised.extend(unexercised_in(
+                node, recorded, world, &runs, &history, &base,
+            )?);
         }
         // What cannot be told yet goes after what can.
         unexercised.sort_by_key(|(told, _)| !told);
@@ -270,7 +306,7 @@ struct Shown<'a> {
 /// unexercised (or that this cannot be told yet).
 fn unexercised_in(
     node: &Reached,
-    store: &Store,
+    recordings: Recorded,
     world: Option<&World>,
     runs: &[Run],
     history: &History,
@@ -379,7 +415,7 @@ fn unexercised_in(
             continue;
         };
         baselines.insert(test, run.commit.as_deref().unwrap_or(base));
-        let (screens, _) = read(store, run)?;
+        let (screens, _) = read(recordings.store, run)?;
         for screen in screens {
             visit(&screen.root, None, &mut |n, _| {
                 known
@@ -404,7 +440,7 @@ fn unexercised_in(
     let mut acted: BTreeSet<Element> = BTreeSet::new();
     let mut shown: BTreeMap<Element, Vec<Shown>> = BTreeMap::new();
     for run in current.values() {
-        let (screens, acts) = read(store, run)?;
+        let (screens, acts) = read(recordings.store, run)?;
         acted.extend(acts);
         let mut seen: BTreeSet<Element> = BTreeSet::new();
         for (steps, screen) in screens.iter().enumerate() {
@@ -455,7 +491,9 @@ fn unexercised_in(
             };
             (
                 true,
-                unexercised(store, node, world, base, &element, new, &shows, &missing),
+                unexercised(
+                    recordings, node, world, base, &element, new, &shows, &missing,
+                ),
             )
         })
         .collect())
@@ -476,7 +514,7 @@ enum New<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn unexercised(
-    store: &Store,
+    recordings: Recorded,
     node: &Reached,
     world: Option<&World>,
     base: &str,
@@ -515,10 +553,9 @@ fn unexercised(
             rest.len()
         ),
     };
-    // The fork first: it takes the test's actions itself, and needs no
-    // snapshot saved.
+    // The fork first: it takes the test's actions itself.
     let mut next = Vec::new();
-    next.extend(shows.iter().find(|s| can_fork(store, s.run)).map(fork));
+    next.extend(shows.iter().find(|s| recordings.can_fork(s)).map(fork));
     next.extend(start(world, shows));
     GapFinding {
         id: id(base, &["unexercised", &node.node, role, name]),
@@ -530,13 +567,6 @@ fn unexercised(
         tests: Some(tests),
         next,
     }
-}
-
-/// Whether any daemon on this store can fork `run`: what that takes was
-/// kept, and the session that made it could fork.
-fn can_fork(store: &Store, run: &Run) -> bool {
-    let kept = kept::kept(store, &run.id).ok().flatten();
-    kept.is_some_and(|k| k.capabilities.contains(&Capability::Fork))
 }
 
 fn fork(shown: &Shown) -> NextCall {
