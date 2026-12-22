@@ -24,6 +24,7 @@ mod front;
 mod gaps;
 mod gate;
 mod git;
+mod kept;
 mod promote;
 mod slice;
 mod snapshots;
@@ -43,7 +44,7 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
-use plumb_daemon::engine::{Engine, EngineResult, PromoteTarget, Session, Written};
+use plumb_daemon::engine::{Engine, EngineResult, KeptRun, PromoteTarget, Session, Written};
 use plumb_protocol::protocol::{GraphGapsParams, GraphGapsResult};
 use plumb_protocol::{
     protocol::{
@@ -167,6 +168,7 @@ impl Wired {
             .map(|r| r.id.as_str())
             .collect();
         let removed = self.store.remove_runs(&gone, cutoff)?;
+        kept::forget_gone(&self.store);
         snapshots::keep(&self.store);
         let gc = self.store.collect_blobs(cutoff)?;
         Ok((removed, gc))
@@ -461,11 +463,21 @@ impl Engine for Wired {
     /// Opens the session's browser. When the test's world names a
     /// snapshot, restores it if it has been saved; if not, the session only
     /// builds it, so its run is not recorded as a run of the test.
+    ///
+    /// A fork runs in its test's world and replays its tape, but its run
+    /// is not the test's: the daemon replays the parent's snapshot.restore
+    /// itself, and the fork's partial run must never stand as the test's
+    /// baseline nor overwrite its tape.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
-        let key = self.snapshot_key(session).await?;
+        let forked = session.fork.is_some();
+        let key = if forked {
+            None
+        } else {
+            self.snapshot_key(session).await?
+        };
         let saved = match &key {
             None => false,
             Some(key) => match snapshots::get(&self.store, self.browsers.tapes(), &key.id()) {
@@ -476,7 +488,11 @@ impl Engine for Wired {
         };
         let building = key.is_some() && !saved;
         let run = RunOptions {
-            test: if building { None } else { session.test.clone() },
+            test: if building || forked {
+                None
+            } else {
+                session.test.clone()
+            },
             // The hash its test script gave, else the one this engine
             // was started on.
             dep_hash: session
@@ -624,6 +640,24 @@ impl Engine for Wired {
         self.browsers.component_mount(session, params, built).await
     }
 
+    async fn keep_run(&self, run: &str, kept: &KeptRun) -> EngineResult<()> {
+        let (store, run, kept) = (self.store.clone(), run.to_owned(), kept.clone());
+        tokio::task::spawn_blocking(move || kept::keep(&store, &run, &kept))
+            .await
+            .unwrap_or_else(|e| {
+                Err(ToolError::Internal(format!("keeping a run panicked: {e}")).into())
+            })
+    }
+
+    async fn kept_run(&self, run: &str) -> EngineResult<Option<KeptRun>> {
+        let (store, run) = (self.store.clone(), run.to_owned());
+        tokio::task::spawn_blocking(move || kept::kept(&store, &run))
+            .await
+            .unwrap_or_else(|e| {
+                Err(ToolError::Internal(format!("reading a kept run panicked: {e}")).into())
+            })
+    }
+
     async fn snapshot_save(
         &self,
         session: &Session,
@@ -631,6 +665,18 @@ impl Engine for Wired {
     ) -> EngineResult<SnapshotInfo> {
         if session.client == SessionClient::None {
             return Err(ToolError::NotImplemented("snapshots in a browserless session").into());
+        }
+        // A fork's state is a replay's: saved under its test's key, it
+        // would replace the snapshot the test's own runs start from.
+        if let Some(point) = &session.fork {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {:?} is a fork of run {:?}, so it cannot save snapshot {:?}: \
+                     save snapshots from a session.new",
+                    session.id, point.run, params.name
+                ),
+            ));
         }
         self.browsers
             .snapshot_save(&self.store, session, params)

@@ -9,6 +9,10 @@ inputs = ["spec"]
 [build.targets."cargo:plumb-mcp"]
 inputs = ["spec"]
 
+# Its tests compare the sample runs the live view is tested with.
+[build.targets."cargo:plumb-diverge"]
+inputs = ["testdata/timelines"]
+
 # The client's tests read spec/ and drive the plumb binary's mock server.
 [build.targets."npm:@plumb/client"]
 inputs = ["spec"]
