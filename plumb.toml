@@ -63,6 +63,10 @@ env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVE
 [build.targets."cargo:plumb-world"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
+# Its Postgres tests start a server of their own.
+[build.targets."cargo:plumb-service"]
+env = ["PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES"]
+
 [build.targets."cargo:plumb-engine"]
 env = ["PLUMB_BROWSER", "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER"]
 
