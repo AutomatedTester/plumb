@@ -86,8 +86,8 @@ impl Driver {
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
     /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
-    /// for any `pyproject.toml` project under the root, and components for
-    /// a `plumb.toml` with a `[components]` table.
+    /// for any `pyproject.toml` project under the root. The components
+    /// adapter is always there, as `plumb.toml` may declare one later.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         Driver::new(root).with_adapters_found()
     }
@@ -124,10 +124,9 @@ impl Driver {
         if python.has_projects() {
             driver = driver.with_adapter(python);
         }
-        if Components::declared_in(&root) {
-            driver = driver.with_adapter(Components::new(&root));
-        }
-        driver
+        // It reads its table each time, and a daemon's driver outlives the
+        // edit that adds the first component.
+        driver.with_adapter(Components::new(&root))
     }
 
     pub fn with_adapter(mut self, mut adapter: impl BuildAdapter + 'static) -> Driver {
@@ -1821,16 +1820,25 @@ mod tests {
     #[test]
     fn for_repo_picks_adapters_by_what_the_root_holds() {
         let t = tempfile::tempdir().unwrap();
-        assert!(Driver::for_repo(t.path()).adapters().is_empty());
+        assert_eq!(Driver::for_repo(t.path()).adapters(), ["components"]);
         fs::write(t.path().join("Cargo.toml"), "").unwrap();
         fs::write(t.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
-        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo"]);
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "components"]
+        );
         fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
-        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "components"]
+        );
         // A pyproject.toml that only configures tools is no project.
         fs::create_dir_all(t.path().join("svc")).unwrap();
         fs::write(t.path().join("svc/pyproject.toml"), "[tool.x]\n").unwrap();
-        assert_eq!(Driver::for_repo(t.path()).adapters(), ["cargo", "npm"]);
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "components"]
+        );
         fs::write(
             t.path().join("svc/pyproject.toml"),
             "[project]\nname = \"svc\"\n",
@@ -1838,7 +1846,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             Driver::for_repo(t.path()).adapters(),
-            ["cargo", "npm", "python"]
+            ["cargo", "npm", "python", "components"]
         );
     }
 }
