@@ -1,5 +1,6 @@
-//! `testdata/timelines/discount-fail/diverge.json`, a report the live view is
-//! tested with, is what comparing that run with `discount-pass` answers.
+//! The reports the live view is tested with, each failing sample run's
+//! `diverge.json` in `testdata/timelines`, are what comparing that run with
+//! the passing one answers.
 
 use std::{fs, path::PathBuf};
 
@@ -25,9 +26,18 @@ fn read(run: &str) -> (Run, Vec<Event>) {
 }
 
 #[test]
-fn the_sample_report_is_what_comparing_the_sample_runs_answers() {
-    let (run, events) = read("discount-fail");
-    let (baseline, baseline_events) = read("discount-pass");
+fn the_discount_sample_is_what_comparing_its_runs_answers() {
+    assert_sample("discount-fail", "discount-pass");
+}
+
+#[test]
+fn the_checkout_sample_is_what_comparing_its_runs_answers() {
+    assert_sample("checkout-fail", "checkout-pass");
+}
+
+fn assert_sample(failed: &str, passed: &str) {
+    let (run, events) = read(failed);
+    let (baseline, baseline_events) = read(passed);
     let blob = |hash: &str| {
         let name = hash.strip_prefix("sha256:")?;
         fs::read(timelines().join("blobs").join(name)).ok()
@@ -51,13 +61,13 @@ fn the_sample_report_is_what_comparing_the_sample_runs_answers() {
     })
     .unwrap();
 
-    let path = timelines().join("discount-fail/diverge.json");
+    let path = timelines().join(failed).join("diverge.json");
     let sample: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let answer = serde_json::to_value(answer).unwrap();
     assert_eq!(
         answer,
         sample,
-        "testdata/timelines/discount-fail/diverge.json should be:\n{}",
+        "testdata/timelines/{failed}/diverge.json should be:\n{}",
         serde_json::to_string_pretty(&answer).unwrap()
     );
 }
