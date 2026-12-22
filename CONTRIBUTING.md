@@ -168,24 +168,6 @@ A new skill or subagent file is picked up by itself. Renaming a method or a
 param fails these tests until the skills that use it follow, in the same pull
 request.
 
-### Skills for agents
-
-`skills/` holds what Plumb teaches the agents of a project that uses it, in
-the form [spec/skills.md](spec/skills.md) fixes: a folder with a `SKILL.md`
-for each skill, and the block for a project's AGENTS.md. They name methods
-and params only through references, such as `{{tool session.fork}}`, which
-`crates/plumb-skills` checks against the schema and writes out. To see what is
-wrong with one, by file and line:
-
-```sh
-cargo test -p plumb-skills
-cargo test -p plumb skills    # the plumb commands they name
-```
-
-A new skill or subagent file is picked up by itself. Renaming a method or a
-param fails these tests until the skills that use it follow, in the same pull
-request.
-
 ### Browser tests
 
 The browser tests drive a real headless browser over WebDriver BiDi:
