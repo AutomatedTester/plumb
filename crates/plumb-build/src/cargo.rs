@@ -14,7 +14,7 @@ use plumb_protocol::{
 };
 use serde::Deserialize;
 
-use crate::{files, junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
+use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every crate's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -38,6 +38,7 @@ pub enum TestRunner {
 pub struct Cargo {
     root: PathBuf,
     cargo: OsString,
+    commands: Commands,
     runner: TestRunner,
     #[cfg(test)]
     env_for_test: Option<(&'static str, &'static str)>,
@@ -64,6 +65,7 @@ impl Cargo {
         Cargo {
             root: root.into(),
             cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            commands: Commands::default(),
             runner,
             #[cfg(test)]
             env_for_test: None,
@@ -80,12 +82,17 @@ impl BuildAdapter for Cargo {
         "cargo"
     }
 
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
+    }
+
     fn targets(&self) -> ToolResult<Vec<Target>> {
         let mut targets = targets_from_metadata(&self.metadata()?)?;
-        let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("-vV")
-            .current_dir(&self.root)
-            .output()
+        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        rustc.arg("-vV").current_dir(&self.root);
+        let rustc = self
+            .commands
+            .output(&mut rustc, None)
             .map_err(|e| internal(format!("cannot run rustc: {e}")))?;
         let stamps = [
             String::from_utf8_lossy(&rustc.stdout).trim().to_string(),
@@ -357,7 +364,7 @@ impl Cargo {
             .args(args)
             .current_dir(&self.root)
             .stdin(Stdio::null());
-        crate::timing::output("cargo", &mut cmd)
+        crate::timing::output(&self.commands, "cargo", &mut cmd, None)
             .map_err(|e| internal(format!("cannot run cargo: {e}")))
     }
 
