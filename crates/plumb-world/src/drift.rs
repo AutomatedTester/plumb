@@ -9,8 +9,8 @@ use std::sync::Arc;
 use plumb_protocol::{
     tool::{ToolError, ToolResult},
     world::{
-        BodyEncoding, Fixture, FixtureResponse, HeaderValue, RequestMatch, Tape, TapeRequest,
-        TapeResponse, World,
+        BodyEncoding, Fixture, FixtureResponse, HeaderValue, RequestMatch, Tape, TapeEntry,
+        TapeRequest, TapeResponse, World,
     },
 };
 
@@ -314,8 +314,9 @@ pub struct Drifted {
 
 /// Compares each live response with its tape entry, in order. `live` gives
 /// the response for entry `i`, or an error saying why the request failed,
-/// which counts as drift. The app's own entries (`{app}`) are the code
-/// under test, not a source that drifts, and are skipped.
+/// which counts as drift. The app's own entries (`{app}`) and those its
+/// own services gave are the code under test, not a source that drifts,
+/// and are skipped.
 pub fn check(
     tape: &Tape,
     mut live: impl FnMut(usize) -> Result<TapeResponse, String>,
@@ -323,7 +324,7 @@ pub fn check(
     tape.entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| !crate::tape::is_app_url(&entry.request.url))
+        .filter(|(_, entry)| has_source(entry))
         .filter_map(|(i, entry)| {
             let changes = match live(i) {
                 Ok(response) => compare(&entry.response, &response),
@@ -339,6 +340,11 @@ pub fn check(
         .collect()
 }
 
+/// Whether an entry came from a source outside the repository.
+fn has_source(entry: &TapeEntry) -> bool {
+    entry.provenance.is_none() && !crate::tape::is_app_url(&entry.request.url)
+}
+
 /// Sends each of a tape's requests to the real source through the
 /// browser, in `context`, and reports the entries whose responses drifted.
 pub async fn replay<B: HasBidi>(
@@ -347,11 +353,7 @@ pub async fn replay<B: HasBidi>(
     tape: &Tape,
 ) -> ToolResult<Vec<Drifted>> {
     let mut live = Vec::with_capacity(tape.entries.len());
-    for entry in tape
-        .entries
-        .iter()
-        .filter(|e| !crate::tape::is_app_url(&e.request.url))
-    {
+    for entry in tape.entries.iter().filter(|entry| has_source(entry)) {
         live.push(replay_one(owner.clone(), context, &entry.request).await?);
     }
     let mut live = live.into_iter();
@@ -511,7 +513,7 @@ async fn replay_one<B: HasBidi>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumb_protocol::world::{TapeEntry, TapeRequest};
+    use plumb_protocol::world::{TapeProvenance, TapeStatus};
     use std::collections::BTreeMap;
 
     fn response(status: u16, kind: Option<&str>, body: &str) -> TapeResponse {
@@ -682,20 +684,33 @@ mod tests {
             response: json(r#"{"a":1}"#),
             provenance: None,
         };
+        let own_service = TapeEntry {
+            provenance: Some(TapeProvenance {
+                service: "pricing".into(),
+                code: format!("sha256:{}", "ab".repeat(32)),
+                status: TapeStatus::Provisional,
+                accepted_by: None,
+            }),
+            ..entry("http://pricing/quote")
+        };
         let tape = Tape {
             version: 1,
             test: "t".into(),
             recorded_at: "2026-12-20T15:00:00Z".into(),
-            entries: vec![entry("{app}/index.json"), entry("https://a.test/down")],
+            entries: vec![
+                entry("{app}/index.json"),
+                own_service,
+                entry("https://a.test/down"),
+            ],
         };
         let mut asked = Vec::new();
         let drifted = check(&tape, |i| {
             asked.push(i);
             Err("connection refused".into())
         });
-        assert_eq!(asked, vec![1]);
+        assert_eq!(asked, vec![2]);
         assert_eq!(drifted.len(), 1);
-        assert_eq!(drifted[0].entry, 1);
+        assert_eq!(drifted[0].entry, 2);
     }
 
     #[test]

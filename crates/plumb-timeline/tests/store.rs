@@ -2,6 +2,7 @@ mod common;
 
 use common::{stepped, store};
 use plumb_protocol::{
+    protocol::SessionClient,
     timeline::{Event, Origin, RunOutcome, Stream},
     tool::ToolError,
 };
@@ -357,6 +358,24 @@ fn runs_record_the_test_and_commit_they_checked() {
     store.create_run("r2", stepped()).unwrap();
     let run = store.run_info("r2").unwrap();
     assert_eq!((run.test, run.commit), (None, None));
+}
+
+#[test]
+fn a_run_records_what_drove_its_app() {
+    let (_d, store) = store();
+    let run = |id: &str, client| {
+        let options = RunOptions {
+            client,
+            ..stepped()
+        };
+        store.create_run(id, options).unwrap();
+        store.run_info(id).unwrap().client
+    };
+    assert_eq!(
+        run("a", Some(SessionClient::None)),
+        Some(SessionClient::None)
+    );
+    assert_eq!(run("b", None), None);
 }
 
 #[test]

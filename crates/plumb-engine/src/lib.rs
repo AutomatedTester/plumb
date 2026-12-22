@@ -41,8 +41,8 @@ use plumb_protocol::{
         AssertResult, AssertStateParams, BuildRunParams, Capability, ClockAdvanceParams,
         ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, DivergeParams,
         DivergeResult, Error, ErrorKind, ItemOutcome, Method, NextCall, Node, Outcome, RunItem,
-        SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey, SnapshotRestoreParams,
-        SnapshotSaveParams, TestRunParams, TimelineQueryParams,
+        SessionClient, SessionPromoteParams, SessionSnapshot, SnapshotInfo, SnapshotKey,
+        SnapshotRestoreParams, SnapshotSaveParams, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
@@ -422,6 +422,9 @@ impl Engine for Wired {
     /// snapshot, restores it if it has been saved; if not, the session only
     /// builds it, so its run is not recorded as a run of the test.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        if session.client == SessionClient::None {
+            return Err(ToolError::NotImplemented("browserless sessions").into());
+        }
         let key = self.snapshot_key(session).await?;
         let saved = match &key {
             None => false,
@@ -434,7 +437,13 @@ impl Engine for Wired {
         let building = key.is_some() && !saved;
         let run = RunOptions {
             test: if building { None } else { session.test.clone() },
-            dep_hash: self.dep_hash.clone(),
+            // The hash its test script gave, else the one this engine
+            // was started on.
+            dep_hash: session
+                .dep_hash
+                .clone()
+                .map(Hash)
+                .or_else(|| self.dep_hash.clone()),
             ..self.run_options().await
         };
         // The session that builds a snapshot has the snapshot's own tape,

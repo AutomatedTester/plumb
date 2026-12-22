@@ -10,7 +10,11 @@ match `spec/protocol.schema.json`.
 A new probe adds an entry there and a fixture that answers the paths in
 `fixtures/README.md`.
 
+The aiohttp service runs in the Python probe's environment,
+`probe/python/.venv` (see `probe/python/README.md`).
+
 ```sh
 npm run build -w probe/node
+plumb build py:plumb-probe
 npm test -w probe/conformance
 ```

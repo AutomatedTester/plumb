@@ -4,9 +4,9 @@ service runs without Plumb. The probe itself is in ``_service``; it starts
 from ``sitecustomize`` before the application runs.
 """
 
-from . import _service
+from . import _jobs, _service
 
-__all__ = ["declare", "connected"]
+__all__ = ["declare", "job", "connected"]
 
 
 def declare(id, detail=None):
@@ -18,6 +18,19 @@ def declare(id, detail=None):
     if probe is None or not probe.connected:
         return lambda: None
     return probe.work.declare(id, detail)
+
+
+def job(queue, job, id):
+    """A job on a queue the service runs, such as a row in a jobs table.
+    Call ``queued()`` once it is queued, and run it inside
+    ``with job(...).run():`` (or ``async with``): the job is work while
+    queued and while running, recorded at each step, and runs in the trace
+    it was queued in."""
+    _jobs.check(queue, job, id)
+    probe = _service.current
+    if probe is None or not probe.connected:
+        return _jobs.IdleJob()
+    return _jobs.Job(_service._Delegate(), queue, job, id)
 
 
 def connected():

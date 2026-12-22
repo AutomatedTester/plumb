@@ -231,8 +231,9 @@ export class Session {
 
   /** A new session that replays a finished run up to one of its events,
    * from the nearest snapshot before it. Needs the fork capability.
-   * SessionForkResult names neither platform nor client; the daemon forks
-   * only the browser runs it recorded, so the session is web, in a browser. */
+   * SessionForkResult names neither platform nor client, so the session
+   * says it is web, in a browser, though a browserless run's fork is
+   * browserless too. */
   static async fork(caller: Caller, params: SessionForkParams): Promise<Session> {
     const { session, run, from, capabilities } = await caller.call("session.fork", params);
     return new Session(caller, session, run, { name: "web" }, "browser", capabilities, from, undefined);
@@ -261,10 +262,19 @@ export class Session {
   }
 
   /** Sends one request in at the edge of the session's slice, through the
-   * world, and resolves once the whole slice has settled. See spec/services.md. */
-  send(service: string, request: DistributiveOmit<HttpSendParams, "session" | "service">): Promise<Methods["http.send"]["result"]> {
+   * world, and resolves once the whole slice has settled. A connection the
+   * service refused or reset is its failure, and throws PlumbFailure. See
+   * spec/services.md. */
+  async send(
+    service: string,
+    request: DistributiveOmit<HttpSendParams, "session" | "service">,
+  ): Promise<Exclude<Methods["http.send"]["result"], { outcome: "failed" }>> {
     const params: HttpSendParams = { session: this.id, service, ...request };
-    return this.caller.call("http.send", params);
+    const result = await this.caller.call("http.send", params);
+    if (result.outcome === "failed") {
+      throw new PlumbFailure(`${request.method} ${request.path} to ${service}: ${result.failure}`, [result.seq]);
+    }
+    return result;
   }
 
   /** Mounts one component from the [components] table alone, with props,

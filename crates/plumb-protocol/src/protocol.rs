@@ -787,6 +787,10 @@ pub struct SessionNewParams {
     /// What drives the app; a browser when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<SessionClient>,
+    /// The dependency hash of the code the session's test runs on,
+    /// recorded as its run's `dep_hash`; the daemon's own when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_hash: Option<String>,
 }
 
 /// Where a test runner's process loads the service probe, as `PLUMB_PROBE_URL`
@@ -1535,7 +1539,12 @@ pub struct HandleReadParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandleReadResult {
+    /// The part; for stored bytes (a frame's image), the bytes in base64.
     pub value: Value,
+    /// The format of stored bytes the handle read, such as `image/png`;
+    /// absent for any other part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
     pub bytes: u64,
     pub handles: Vec<String>,
 }
@@ -1660,6 +1669,9 @@ pub struct FrameRef {
     pub run: String,
     pub seq: u64,
     pub blob: String,
+    /// Reads the image through `handle.read`, where the daemon gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 /// Where a session's app runs, as a fact. See `spec/platforms.md`.
