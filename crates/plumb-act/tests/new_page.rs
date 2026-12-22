@@ -187,7 +187,7 @@ impl BrowserSession for Slow {
             self.browser.navigate(&self.next).await?;
             return self.browser.perform_input(second).await;
         }
-        self.browser.perform_input(actions).await?;
+        let performed = self.browser.perform_input(actions).await;
         let leaves = match self.arrives {
             Arrives::AfterTheMove => kind == "pointerMove",
             Arrives::FromThePress => kind == "pointerDown",
@@ -196,7 +196,7 @@ impl BrowserSession for Slow {
         if leaves {
             self.new_page().await;
         }
-        Ok(())
+        performed
     }
     async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
         self.browser.capture_frame().await
@@ -335,6 +335,23 @@ async fn act(
         }),
     )
     .await;
+    if arrives == Arrives::FromThePress {
+        // The button is no longer down: the new page's own takes a press.
+        let actor = Actor::new(browser.as_ref(), &tree, &Discard);
+        within(actor.perform(&ActPerformParams {
+            session: "s".into(),
+            intent: Intent::Tap,
+            locator: Locator {
+                role: Some("button".into()),
+                name: Some(next.into()),
+                ..Locator::default()
+            },
+            text: None,
+            max_bytes: None,
+        }))
+        .await
+        .unwrap();
+    }
     let (_, root) = within(tree.snapshot()).await.unwrap();
     let find = |role| find(&root, role).expect("the new page has a heading and a field");
     let heading = find("heading").name.clone();
@@ -408,6 +425,7 @@ async fn nothing_is_typed_into_a_page_that_pressing_the_field_loaded() {
         return;
     };
     assert_eq!(typed.note, "");
+    assert_eq!(typed.heading, "Pressed");
     let err = typed.reply.unwrap_err();
     assert_eq!(err.data.kind, ErrorKind::NotActionable, "{err:?}");
     assert!(err.message.contains("new page"), "{err:?}");

@@ -113,6 +113,9 @@ pub struct PageState {
     /// Set by a reaction: the input loads a new page, so after its mark the
     /// old probe reports leaving and the new one its load.
     pub navigates: bool,
+    /// Set by a reaction: the browser reports that the input failed, though
+    /// the page saw it.
+    pub input_error: Option<ToolError>,
     pub snapshots: usize,
     /// The page's virtual clock, when the clock probe is installed.
     pub clock: Option<FakeClock>,
@@ -180,6 +183,7 @@ impl FakePage {
                 after_mark: None,
                 probe_calls: vec![],
                 navigates: false,
+                input_error: None,
                 snapshots: 0,
                 clock: None,
                 frames: Vec::new(),
@@ -418,7 +422,7 @@ impl BrowserSession for FakePage {
                 }
             }
         }
-        Ok(())
+        s.input_error.take().map_or(Ok(()), Err)
     }
     async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
         Ok(vec![0x89, b'P', b'N', b'G'])
