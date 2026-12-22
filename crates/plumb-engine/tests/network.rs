@@ -16,7 +16,7 @@ use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{ErrorKind, Method},
     timeline::RunOutcome,
-    world::Tape,
+    world::{BodyEncoding, Tape},
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -764,4 +764,79 @@ async fn requests_that_come_in_another_order_get_their_own_answers() {
         c.differences(&run).await,
         [item("$.n is 3, was 1"), item("$.n is 1, was 4")]
     );
+}
+
+#[tokio::test]
+async fn a_request_the_page_gives_up_on_at_once_still_says_how_it_differs() {
+    let Some(options) = browser() else { return };
+    let requests = r#"['POST', '/kept', '{"n":1}']"#;
+    let taped = [
+        ("POST", "/gone", r#"{"n":1}"#, JSON),
+        ("POST", "/kept", r#"{"n":1}"#, JSON),
+    ];
+    let dir = sending(requests, "", &taped);
+    let path = dir.path().join("plumb.toml");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    let gives_up = "let got = ''; const c = new AbortController(); \
+                    fetch('/gone', {method: 'POST', body: '[]', signal: c.signal}).catch(() => {}); \
+                    c.abort();";
+    std::fs::write(&path, toml.replace("let got = '';", gives_up)).unwrap();
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    c.says(&s, "Sent 1").await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let events = c.network(&run).await;
+    let gone = steps(&events, "error", "http://app.test/gone");
+    assert_eq!(gone.len(), 1, "{events:#?}");
+    assert_eq!(gone[0]["differs"], "$ is array, was object");
+    assert_eq!(gone[0]["answered_by"]["entry"], 0);
+}
+
+#[tokio::test]
+async fn a_recorded_body_that_is_not_text_replays_as_the_same() {
+    let Some(options) = browser() else { return };
+    let page = sender(r#"['POST', '/api/data', new Uint8Array([255, 0, 254])]"#);
+    let origin = serve(page).await;
+    let dir = repo("");
+    let c = Client::new(dir.path(), options, true);
+    let (s, _) = c.open("@x/app::sends", &format!("{origin}/")).await;
+    c.says(&s, r#"Sent {"value":7}"#).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let tape = std::fs::read_to_string(dir.path().join("app/tapes/sends.json")).unwrap();
+    let tape: Tape = serde_json::from_str(&tape).unwrap();
+    let sent = &tape.entries[1].request;
+    assert_eq!(sent.body.as_deref(), Some("/wD+"));
+    assert_eq!(sent.encoding, Some(BodyEncoding::Base64));
+
+    let c = Client::new(dir.path(), browser().unwrap(), false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    c.says(&s, r#"Sent {"value":7}"#).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.differences(&run).await, []);
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_snapshot_s_build_follows_the_world_of_the_test_its_tape_is_named_after() {
+    for (tests, outcome) in [
+        ("@x/app::snapshot one", RunOutcome::Fail),
+        ("@x/app::sends", RunOutcome::Pass),
+    ] {
+        let Some(options) = browser() else { return };
+        let world = format!(
+            "snapshots = {{ one = {{ setup = \"app/one.ts#one\" }} }}\n\
+             overrides = [{{ tests = \"@x/app::sends\", snapshot = \"one\" }}, \
+                          {{ tests = \"{tests}\", tapes = {{ requests = \"fail\" }} }}]"
+        );
+        let requests = r#"['POST', '/item', '{"n":2}']"#;
+        let dir = sending(requests, &world, &[("POST", "/item", r#"{"n":1}"#, JSON)]);
+        std::fs::write(dir.path().join("app/one.ts"), "export function one() {}").unwrap();
+        let tapes = dir.path().join("app/tapes");
+        std::fs::rename(tapes.join("sends.json"), tapes.join("snapshot-one.json")).unwrap();
+        let c = Client::new(dir.path(), options, false);
+        let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+        c.says(&s, "Sent 0").await;
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        assert_eq!(c.outcome(&run), outcome, "{tests}");
+    }
 }
