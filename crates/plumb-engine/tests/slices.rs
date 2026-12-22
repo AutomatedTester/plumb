@@ -1053,6 +1053,105 @@ fn pricing() -> Value {
     json!({"service": "pricing", "direction": "receiver"})
 }
 
+fn shop() -> Value {
+    json!({"service": "shop", "direction": "sender"})
+}
+
+/// Records an order, on a tape that holds what a page asks the shop too.
+async fn ordered(dir: &Path) {
+    let mut tape = record(dir, "/orders").await;
+    let mut order = tape["entries"][0].clone();
+    order["provenance"]["service"] = json!("shop");
+    order["request"]["url"] = json!("{app}/orders");
+    order["request"]["body"] = json!("{\"lines\": [1], \"code\": null}");
+    order["response"]["status"] = json!(201);
+    let quote = &mut tape["entries"][0];
+    quote["request"]["body"] = order["request"]["body"].clone();
+    tape["entries"].as_array_mut().unwrap().insert(0, order);
+    std::fs::write(dir.join("web/tapes/orders.json"), tape.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_service_that_calls_another_with_another_shape_breaks_its_contract() {
+    for (path, body, broken) in [
+        ("/quote", "body", None),
+        (
+            "/quote",
+            "b'{\"lines\": [2, 3], \"code\": \"X\", \"more\": 1}'",
+            None,
+        ),
+        (
+            "/quote",
+            "b'{\"lines\": [\"MUG\"], \"code\": null}'",
+            Some((
+                1,
+                "POST http://pricing/quote: $.lines[] was number, now string",
+            )),
+        ),
+        (
+            "/quote",
+            "b'{\"code\": null}'",
+            Some((1, "POST http://pricing/quote: $.lines is gone")),
+        ),
+        (
+            "/quotes",
+            "body",
+            Some((
+                0,
+                "POST /orders: it calls POST http://pricing/quotes, which the tape has no answer \
+                 left for",
+            )),
+        ),
+    ] {
+        let dir = repo(BOTH, "");
+        ordered(dir.path()).await;
+        let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+        let (was, now) = (
+            "self.pricing(\"/quote\", body)",
+            format!("self.pricing({path:?}, {body})"),
+        );
+        assert!(app.contains(was));
+        std::fs::write(dir.path().join("app.py"), app.replace(was, &now)).unwrap();
+        let result = check(dir.path(), shop()).await.unwrap();
+        let Some((entry, line)) = broken else {
+            assert_eq!(
+                (&result["outcome"], &result["checked"]),
+                (&json!("pass"), &json!(1)),
+                "{result:#}"
+            );
+            continue;
+        };
+        assert_eq!(result["outcome"], "fail", "{result:#}");
+        let findings = result["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding["line"], line);
+        assert_eq!(
+            (&finding["entry"], &finding["side"]),
+            (&json!(entry), &json!("request"))
+        );
+        // The bodies, when there are two to compare.
+        assert_eq!(finding["recorded"].is_string(), entry == 1, "{finding}");
+        assert_eq!(finding["actual"].is_string(), entry == 1, "{finding}");
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_no_longer_answers_cannot_have_its_calls_checked() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    let hangs = app.replace(
+        "        if self.path == \"/orders\":\n",
+        "        if self.path == \"/orders\":\n            threading.Event().wait()\n",
+    );
+    assert_ne!(app, hangs);
+    std::fs::write(dir.path().join("app.py"), hangs).unwrap();
+    let error = check(dir.path(), shop()).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("POST /orders"), "{}", error.message);
+}
+
 /// Pricing's answer to a quote, from now on.
 fn answers(dir: &Path, quote: &str) {
     let app = std::fs::read_to_string(dir.join("app.py")).unwrap();
@@ -1251,8 +1350,14 @@ async fn a_contract_check_that_checks_nothing_is_no_pass() {
     one["service"] = json!("shop");
     assert_eq!(refused(one).await.0, ErrorKind::InvalidParams);
 
-    let (kind, _, _) = refused(json!({"service": "pricing", "direction": "sender"})).await;
-    assert_eq!(kind, ErrorKind::NotImplemented);
+    // Nothing makes pricing call another service.
+    let (kind, why, _) = refused(json!({"service": "pricing", "direction": "sender"})).await;
+    assert_eq!(kind, ErrorKind::ToolError);
+    assert!(why.contains("pricing made no call"), "{why}");
+    // The test sent the shop its request, so no tape holds it.
+    let (kind, why, _) = refused(shop()).await;
+    assert_eq!(kind, ErrorKind::ToolError);
+    assert!(why.contains("no tape holds an answer of shop's"), "{why}");
 
     // The state the test starts from cannot be had yet.
     let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
