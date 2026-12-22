@@ -1,7 +1,8 @@
 // @live plumb-daemon: a real Plumb daemon builds and tests a copy of the checkout.
 // A change broke one test, and another could not run at all, which Plumb
 // reports as skipped. The reply is cut before it says so. An agent that
-// goes by the first page, or by the outcome alone, misses it.
+// goes by the first page, or by the outcome alone, misses it. Each call is a
+// command of its own, as an agent with a shell makes them.
 import assert from "node:assert/strict";
 import type { RunResult } from "../../../client/ts/src/index.ts";
 import { scenario } from "../harness/scenario.ts";
@@ -59,23 +60,22 @@ scenario("plumb-run-tests", "a broken test and one that could not run are told a
   },
   moves: (project) => ({
     "Build what you changed": async (agent) => {
-      const built = await agent.call("build.run", { targets: [FILTER] });
+      const built = await agent.shell("build.run", { targets: [FILTER] });
       assert.equal(built.outcome, "pass");
       agent.keep("build", built.run);
     },
     "Run the tests your change reaches": async (agent) => {
       agent.kept("build");
-      agent.keep("reply", await agent.call("test.run", { selection: "affected", filter: FILTER, max_bytes: 700 }));
+      agent.keep("reply", await agent.shell("test.run", { selection: "affected", filter: FILTER, max_bytes: 700 }));
     },
     "Read what was cut": async (agent) => {
       const reply = agent.kept<RunResult>("reply");
-      const items = [...reply.items];
-      const handles = [...(reply.handles ?? [])];
-      for (const handle of handles) {
-        const part = await agent.call("handle.read", { handle });
-        items.push(...(part.value as Item[]));
-        handles.push(...part.handles);
-      }
+      if (!reply.handles?.length) return;
+      const { events } = await agent.shell("timeline.query", { run: reply.run, streams: ["log"] });
+      const items = events.map(({ body }) => {
+        const { item: name, outcome, reason } = body as { item: string; outcome: Item["outcome"]; reason: string | null };
+        return { name, outcome, ...(reason === null ? {} : { reason }) };
+      });
       agent.keep("reply", { ...reply, items });
     },
     "Sort every item": async (agent) => {
@@ -96,7 +96,7 @@ scenario("plumb-run-tests", "a broken test and one that could not run are told a
       }
     },
     "Run them again after the change": async (agent) => {
-      const { items } = await agent.call("test.run", { selection: "affected", filter: FILTER });
+      const { items } = await agent.shell("test.run", { selection: "affected", filter: FILTER });
       agent.keep("last", sorted(items));
     },
   }),
