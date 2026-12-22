@@ -65,16 +65,19 @@ stale`: record again, and review what changed on the tapes with the change
 that caused it. Record when the client asks for something new, too.
 
 Those answers are also the services' contracts: pricing's with the cart, and
-the cart's with the page. Check one before the tests when the service
-changes:
+the cart's with the page. `npm run e2e` checks them first
+(`suite/contracts.e2e.ts`) and runs no client test if one is broken. Check
+one by itself with:
 
 ```sh
 $PLUMB_BIN contract check --service pricing --direction receiver
+$PLUMB_BIN contract check --service cart --direction sender
 ```
 
-It starts pricing alone, asks it each recorded request again and compares
-the shapes. Rename a key of its quote and this fails, naming the key, while
-the browser tests still pass from their tapes.
+The first starts pricing alone, asks it each recorded request again and
+compares the shapes of its answers. Rename a key of its quote and it fails,
+naming the key, while the browser tests still pass from their tapes. The
+second does the same with the cart, and compares what the cart asks pricing.
 
 ## The tests across both services
 

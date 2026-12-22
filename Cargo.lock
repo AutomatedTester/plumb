@@ -854,6 +854,7 @@ dependencies = [
  "plumb-engine",
  "plumb-mcp",
  "plumb-protocol",
+ "plumb-skills",
  "plumb-world",
  "serde_json",
  "tempfile",
@@ -1026,6 +1027,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "plumb-skills"
+version = "0.1.0"
+dependencies = [
+ "plumb-protocol",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
 ]
 
 [[package]]

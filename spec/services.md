@@ -274,13 +274,36 @@ service's contracts without running any client test, in either direction:
   databases included), with only that service running, whatever slice the
   test names, and its own calls answered from that test's tape. Redacted headers are filled from `redact.fill`, or left out.
   Each response is compared with the recording.
-- `sender`: the tests whose tapes hold calls the service made are rerun in
-  their recording slices ([`world.md`](world.md)), and each call the service makes now is compared with the
-  recorded one.
+- `sender`: the service is started and sent its recorded requests as for
+  `receiver`, and what is compared is each call it makes to another service
+  as it starts and as it answers them. The tape answers each call with the
+  first entry not yet used with the same method and URL, and the call is
+  compared with that entry's request. A call that breaks the contract with
+  that entry still keeps it if another entry on the tape with the same
+  method and URL shows its whole shape: a tape does not say who called, and
+  calls can change order. An entry shows nothing of a key it lacks, of a
+  null, or of the items of an array it has empty.
+  - The service's own responses are not compared.
+  - A call the tape has no entry left for breaks the contract, since
+    nothing says its receiver accepts it, and ends the check of that tape.
+    Its finding names the entry of the request the service was answering,
+    or of the first it is to be sent when it was still starting. Where the
+    test's world declares faults it is a tool error instead, since a
+    faulted call is never on the tape.
+  - A call the service no longer makes breaks nothing, a call a fixture
+    answers is not compared, and one it makes later, when a timer is due
+    after its last answer, is not waited for.
+  - `checked` counts the calls the tape answered. When it answered none on
+    any tape, or the service does not answer a request, the check is a tool
+    error: there is nothing to say of its calls.
+  - A test that sends the service its requests itself (`http.send`) leaves
+    none on its tape to send again, so such a tape is not checked in this
+    direction.
 
-An exchange keeps its contract when the status is the same and the new
-body keeps the recorded body's shape: every key the recorded JSON had is
-still there with the same JSON type, and new keys are allowed. `null` on
+An exchange keeps its contract when the status, for a response, is the
+same and the new body keeps the recorded body's shape: every key the
+recorded JSON had is still there with the same JSON type, and new keys are
+allowed. `null` on
 either side matches any type; an array's items are compared with the
 shape of the recorded array's first item, and an empty array on either
 side matches any array. Values may differ, and redacted values compare as
