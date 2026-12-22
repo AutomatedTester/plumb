@@ -22,6 +22,7 @@ mod gate;
 mod promote;
 mod slice;
 mod snapshots;
+mod trace;
 mod verdict;
 pub mod view;
 pub mod world;
