@@ -37,7 +37,31 @@ impl Backend for Fake {
             Method::HandleRead if params["handle"] == "h:gone" => {
                 Err(Error::new(ErrorKind::NotFound, "no handle h:gone"))
             }
+            // Stored bytes are never cut: a read without room for them
+            // names the read that has it.
+            Method::HandleRead if params["handle"] == "h:f.1" => match params["max_bytes"].as_u64()
+            {
+                Some(n) if n >= 90 => Ok(
+                    json!({"value": "iVBORw0K", "media_type": "image/png", "bytes": 90, "handles": []}),
+                ),
+                _ => Err(
+                    Error::new(ErrorKind::InvalidParams, "max_bytes is too small").with_next(vec![
+                        NextCall {
+                            method: Method::HandleRead,
+                            params: Some(json!({"handle": "h:f.1", "max_bytes": 90})),
+                            why: Some("the same read with room for the whole of it".into()),
+                        },
+                    ]),
+                ),
+            },
             Method::HandleRead => Ok(json!({"value": [], "bytes": 2, "handles": []})),
+            Method::TimelineDiverge => Ok(json!({
+                "outcome": "diverged",
+                "first": {"frames": {
+                    "before": {"run": "r0", "seq": 3, "blob": "sha256:aa", "handle": "h:f.0"},
+                    "after": {"run": "r1", "seq": 4, "blob": "sha256:bb", "handle": "h:f.1"},
+                }},
+            })),
             Method::ClockNow => panic!("the backend failed"),
             Method::SessionFork => Err(Error::new(
                 ErrorKind::CapabilityDenied,
@@ -253,6 +277,55 @@ async fn what_a_reply_cut_is_linked_as_a_resource_and_read_through_handle_read()
     assert_eq!(
         backend.calls.lock().unwrap()[1],
         (Method::HandleRead, json!({"handle": "h:items.r2.1"}))
+    );
+}
+
+#[tokio::test]
+async fn a_frame_is_read_as_an_image() {
+    let backend = Arc::new(Fake::default());
+    let mut peer = Peer::start(backend.clone());
+    let uri = format!("{HANDLE_URI}h:f.1");
+    let read = peer.request(1, "resources/read", json!({"uri": uri})).await;
+    assert_eq!(
+        read["result"]["contents"],
+        json!([{"uri": uri, "mimeType": "image/png", "blob": "iVBORw0K"}]),
+        "{read}"
+    );
+    // The read the daemon named, with room for the whole image, once.
+    assert_eq!(
+        backend.calls.lock().unwrap().last().unwrap(),
+        &(
+            Method::HandleRead,
+            json!({"handle": "h:f.1", "max_bytes": 90})
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_divergences_frames_are_linked_as_images() {
+    let mut peer = Peer::start(Arc::default());
+    let reply = peer
+        .request(
+            1,
+            "tools/call",
+            json!({"name": "timeline_diverge", "arguments": {"run": "r1"}}),
+        )
+        .await;
+    let links: Vec<&Value> = reply["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "resource_link")
+        .collect();
+    let uris: Vec<&str> = links.iter().map(|l| l["uri"].as_str().unwrap()).collect();
+    assert_eq!(
+        uris,
+        [format!("{HANDLE_URI}h:f.0"), format!("{HANDLE_URI}h:f.1")],
+        "{reply}"
+    );
+    assert!(
+        links.iter().all(|l| l["mimeType"] == "image/png"),
+        "{reply}"
     );
 }
 
