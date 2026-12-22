@@ -140,7 +140,8 @@ new method needs no change in `crates/plumb-mcp`. Each call is forwarded to
 the daemon `--daemon` names (without it, one it starts for itself), which
 checks params and capabilities and cuts replies to `max_bytes`; an error
 comes back whole as a tool error, with its next calls. What a reply cut is
-the resource `plumb://handle/<handle>`, read through `handle.read`.
+the resource `plumb://handle/<handle>`, read through `handle.read`. Each
+skill in `skills/` is a prompt.
 
 ### Skills for agents
 
