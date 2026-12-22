@@ -187,15 +187,20 @@ arrived, so it may sit after the events it describes; its place is given
 by its trace instead. A root server span belongs under the request that
 caused it, the Plumb event whose span is its parent, and every other span
 under its parent span. A span whose trace Plumb did not start belongs to
-the run but to no event.
+the run but to no event. The requests that find a service ready are
+Plumb's own, so spans in their traces are left out, even those of work such
+a request started that goes on after it.
 
 Spans are detail, not evidence. They may be sampled, and their bounds come
 from whatever clock the service's SDK reads (the virtual clock, under the
 probe). So divergence skips them ([diverge.md](diverge.md)), history
-assertions cannot match them, and nothing settles on them. The exporter's
-traffic goes straight to the receiver, outside the world, and the probe
-counts the SDK's export timer as periodic work, so settling never waits for
-it. Spans that arrive after `session.end` are dropped. A run that saw a
+assertions cannot match them, and no span is itself something to settle on.
+The exporter's traffic goes straight to the receiver, outside the world.
+With a batch of one the SDK sets no timer between exports, so there is none
+for settling to wait for. A probe counts an export being sent as the outgoing
+call it is, so settling waits until the receiver has answered it, which it
+does at once. A service that sets a larger batch in its own code brings the
+timer back, and its spans may then wait for the clock to move. Spans that arrive after `session.end` are dropped. A run that saw a
 service only through its spans, with no probe, is declared
 nondeterministic, so its report shows the case for adding the probe.
 
