@@ -42,7 +42,7 @@ use plumb_protocol::{
         HttpSentEvent, NetworkBody, NetworkPhase, Origin, PlumbSource, RunOutcome, Stream,
     },
     tool::{ToolError, ToolResult},
-    world::{NetworkMode, Tape, World},
+    world::{NetworkMode, Tape, TapeRequest, World},
 };
 use plumb_service::{
     env::{Environment, ProbeLoad},
@@ -247,6 +247,7 @@ impl Scribe {
             answered_by: step.answered_by,
             periodic: step.periodic.then_some(true),
             faults: (!step.faults.is_empty()).then_some(step.faults),
+            differs: None,
             request_body: request_body.map(|h| h.0),
             response_body: response_body.map(|h| h.0),
         };
@@ -1362,7 +1363,6 @@ fn is_json(content_type: &str) -> bool {
 
 /// The slices an engine has running, one to a browserless session.
 pub(crate) struct Slices {
-    world: Option<World>,
     root: PathBuf,
     tapes: Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
@@ -1375,9 +1375,8 @@ pub(crate) struct Slices {
 }
 
 impl Slices {
-    pub(crate) fn new(world: Option<World>, root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         Slices {
-            world,
             root,
             tapes: Mode::Replay,
             live: Mutex::new(HashMap::new()),
@@ -1394,13 +1393,14 @@ impl Slices {
         }
     }
 
-    /// Starts the slice the session's test's world names, and its run. A
+    /// Starts the slice `world` names for the session's test, and its run. A
     /// forked session runs in the world of the run it was forked from.
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        world: Option<World>,
     ) -> EngineResult<()> {
         let test = match &session.fork {
             Some(fork) => self
@@ -1412,7 +1412,7 @@ impl Slices {
             None => session.test.clone(),
         };
         let test = test.as_deref();
-        let world = world::for_session(self.world.as_ref(), test);
+        let world = world::for_session(world.as_ref(), test);
         let admitted = world::admit(session, world, self.tapes)?;
         let world = admitted.world.clone().unwrap_or_default();
         world::check_recorded_from(&self.root, &world)?;
@@ -1517,16 +1517,27 @@ impl Slices {
     ) -> EngineResult<Option<Result<Answer, SendError>>> {
         let live = self.live_of(session)?;
         let answer = live.exchange(params, headers, body, &self.stopping).await?;
-        if let Some(call) = live.gate.refused().first() {
-            let why = format!(
-                "the tape has no answer for the service's own call {call}: record the test again"
-            );
-            return Err(internal(why).into());
-        }
         match live.gate.tool_errors().into_iter().next() {
             Some(why) => Err(internal(why).into()),
             None => Ok(answer),
         }
+    }
+
+    /// The first of the services' own calls that nothing answered, named
+    /// `METHOD url`.
+    pub(crate) fn refused(&self, session: &Session) -> EngineResult<Option<String>> {
+        let refused = self.live_of(session)?.gate.refused();
+        Ok(refused.into_iter().next())
+    }
+
+    /// The services' own calls that the tape answered, after the first
+    /// `seen`: each entry, and what the call asked.
+    pub(crate) fn asked_of_tape(
+        &self,
+        session: &Session,
+        seen: usize,
+    ) -> EngineResult<Vec<(usize, TapeRequest)>> {
+        Ok(self.live_of(session)?.gate.asked_of_tape(seen))
     }
 
     /// Fails the session's run, for what its caller found.

@@ -199,7 +199,9 @@ export class Project {
   runs(test: string): RunInfo[] {
     const dir = join(this.dir, "target/plumb/timelines/runs");
     const all = existsSync(dir) ? readdirSync(dir).map((id) => JSON.parse(readFileSync(join(dir, id, "run.json"), "utf8"))) : [];
-    return all.filter((r) => r.test === test).sort((a, b) => (a.started_at < b.started_at ? -1 : 1));
+    // Runs are timed to the second; a daemon numbers its own in order.
+    const number = (r: RunInfo) => Number(r.id.slice(r.id.lastIndexOf("-") + 1));
+    return all.filter((r) => r.test === test).sort((a, b) => a.started_at.localeCompare(b.started_at) || number(a) - number(b));
   }
 
   /** Stops the project's daemon, if it has one. */
@@ -263,8 +265,7 @@ function config(text: string): string {
     skipping = table.startsWith("[[world.overrides]]") && table.includes('"@plumb/e2e::');
     return !skipping && !LEFT_OUT.test(table);
   });
-  // Plumb's skills are an input of the scenarios, which a project leaves out.
-  return kept.join("").replace('"cargo:plumb", ', "").replace(/^inputs = \["skills"\]\n/m, "");
+  return kept.join("").replace('"cargo:plumb", ', "");
 }
 
 /** `env` without what names another repository, as in a git hook. */
