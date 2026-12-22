@@ -469,9 +469,20 @@ fn why(verdict: &Verdict) -> &str {
 fn a_test_that_runs_on_a_daemon_is_unknown_as_the_daemon_serves_the_original() {
     let test = "import { test } from \"node:test\";\nimport { tax } from \"./main.js\";\n\
         test(\"plain\", () => { tax(); });\n\
-        test(\"promoted\", (t) => { if (process.env.PLUMB_URL) t.todo(\"tool_error: refused\"); });\n";
+        test(\"promoted\", (t) => { const url = process.env.PLUMB_URL; if (url) t.todo(`tool_error: cannot connect to ${url}`); });\n";
     let found = app(NODE_TEST, TAX, test).check("app/main.js");
     assert!(why(&found[0].1).contains("daemon"), "{found:?}");
+
+    // One that cannot run in the original either is only skipped.
+    let test = test.replace(
+        "if (url) t.todo(`tool_error: cannot connect to ${url}`)",
+        "t.todo(`tool_error: ${url ? 1 : 2}`)",
+    );
+    let found = app(NODE_TEST, TAX, &test).check("app/main.js");
+    assert!(
+        matches!(found[0].1, Verdict::Unnoticed { skipped: 1, .. }),
+        "{found:?}"
+    );
 }
 
 #[cfg(unix)]
