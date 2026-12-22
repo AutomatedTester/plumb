@@ -73,7 +73,14 @@ impl Lead {
             return std::env::join_paths(led).unwrap_or_else(|_| value.to_owned());
         }
         match value.to_str() {
-            Some(text) => moved(text, &self.places).into(),
+            Some(text) => {
+                let there = moved(text, &self.places);
+                // A tool in what is not copied, such as `target`.
+                if Path::new(text).is_file() && !Path::new(&there).exists() {
+                    return value.to_owned();
+                }
+                there.into()
+            }
             None => value.to_owned(),
         }
     }
@@ -145,6 +152,22 @@ mod tests {
         let other = dir.path().join("app-2/bin");
         assert_eq!(led(other.clone()), other);
         assert_eq!(led("src".into()), PathBuf::from("src"));
+    }
+
+    #[test]
+    fn a_tool_that_was_not_copied_is_still_found() {
+        let (root, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = root.path().canonicalize().unwrap();
+        for file in ["tool", "both"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::fs::write(copy.path().join("both"), "").unwrap();
+        let lead = Lead::new(&root, copy.path());
+        let led = |file: &str| lead.value(OsStr::new("APP"), root.join(file).as_os_str());
+        assert_eq!(led("tool"), root.join("tool"));
+        assert_eq!(led("both"), copy.path().join("both"));
+        // One that is yet to be written is written in the copy.
+        assert_eq!(led("new"), copy.path().join("new"));
     }
 
     #[test]
