@@ -104,13 +104,9 @@ pub(crate) async fn perform(
         }
 
         let point = pick_point(actor, &root, target, session).await?;
-        actor
-            .browser
-            .perform_input(pointer(vec![json!({
-                "type": "pointerMove", "x": point.0, "y": point.1
-            })]))
-            .await?;
         if params.intent == Intent::Hover {
+            // The move is the hover itself: it waits for the action event,
+            // so all it sets off comes after that event and names it.
             break Aim {
                 target: target.id.clone(),
                 ancestors: ancestors(&root, &target.id),
@@ -120,6 +116,7 @@ pub(crate) async fn perform(
                 document,
             };
         }
+        move_to(actor, point).await?;
 
         // Press only if nothing changed since aiming. Reading the tree fails
         // if its page goes meanwhile, which is no error if another came.
@@ -171,6 +168,9 @@ pub(crate) async fn perform(
             settled.navigated || pressed_to_new_page
         }
         Intent::Hover => {
+            if let Some(point) = aim.point {
+                move_to(actor, point).await?;
+            }
             // The probe marks no pointer move, and the browser sends none
             // when the pointer is already there: ask it to mark this one.
             mark(actor).await?;
@@ -206,6 +206,12 @@ pub(crate) async fn perform(
         bytes: None,
         handles: None,
     })
+}
+
+async fn move_to(actor: &Actor<'_>, (x, y): (f64, f64)) -> ActResult<()> {
+    let to = json!({"type": "pointerMove", "x": x, "y": y});
+    actor.browser.perform_input(pointer(vec![to])).await?;
+    Ok(())
 }
 
 /// Asks the probe to mark an input it cannot see for itself.
@@ -592,7 +598,7 @@ fn not_actionable(message: String, session: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use super::*;
     use crate::fake::{self, by_role_name, node, page, FakePage, FakeTimeline};
@@ -601,6 +607,7 @@ mod tests {
         protocol::{ErrorKind, Intent, Locator, Method, Node, Outcome, ProbeMessage, TreeOp},
         timeline::Stream,
     };
+    use plumb_timeline::TimelineWriter;
     use serde_json::{json, Value};
 
     fn actor<'a>(p: &'a FakePage, t: &'a FakeTimeline) -> Actor<'a> {
@@ -1263,6 +1270,25 @@ mod tests {
             .unwrap();
         assert_eq!(r.outcome, Outcome::Pass);
         assert_eq!(kinds(&p), ["pointerMove"]);
+    }
+
+    #[tokio::test]
+    async fn a_hover_is_recorded_before_the_pointer_moves() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = Arc::new(FakeTimeline::default());
+        // What the move sets off is recorded as soon as it happens: after
+        // the hover that caused it, not on either side of it by luck.
+        let timeline = Arc::clone(&t);
+        p.on_input(move |_| {
+            let request = json!({"phase": "request", "url": "/api/menu"});
+            TimelineWriter::append(&*timeline, Stream::Network, None, request).unwrap();
+        });
+        actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+        let streams: Vec<Stream> = t.events.lock().unwrap().iter().map(|e| e.stream).collect();
+        assert_eq!(streams, [Stream::Action, Stream::Network, Stream::Tree]);
     }
 
     #[tokio::test]

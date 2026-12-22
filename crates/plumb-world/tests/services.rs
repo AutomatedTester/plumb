@@ -452,7 +452,7 @@ async fn a_call_is_open_until_it_is_answered_or_its_caller_goes_away() {
 }
 
 #[tokio::test]
-async fn an_answer_from_outside_the_slice_is_taped_without_naming_its_code() {
+async fn an_answer_from_outside_the_slice_is_not_taped() {
     let (port, _) = service("{}").await;
     let away = Service {
         port,
@@ -461,9 +461,30 @@ async fn an_answer_from_outside_the_slice_is_taped_without_naming_its_code() {
     let (gate, _) = gate(World::default(), Mode::Record, None, away).await;
     call(&gate.url(CART, PRICING).unwrap(), "GET", "/quote", "", "").await;
     let report = gate.stop().await;
-    assert_eq!(report.recorded.len(), 1);
-    assert_eq!(report.recorded[0].provenance, None);
-    assert!(report.tool_errors.is_empty(), "{report:?}");
+    assert!(report.recorded.is_empty() && report.incomplete.is_empty());
+    let errors = &report.tool_errors;
+    assert!(
+        errors.len() == 1 && errors[0].contains("the slice does not run pricing"),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_recording_ends_when_it_is_taken() {
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let (gate, _) = gate(World::default(), Mode::Record, None, live).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    call(&url, "GET", "/quote", "", "").await;
+    let recorded = gate.take_recorded().unwrap();
+    let urls: Vec<_> = recorded.entries.iter().map(|e| &*e.request.url).collect();
+    assert_eq!(urls, ["http://pricing/quote"]);
+    assert!(recorded.incomplete.is_empty());
+    call(&url, "GET", "/goodbye", "", "").await;
+    assert!(gate.stop().await.recorded.is_empty());
 }
 
 #[tokio::test]
