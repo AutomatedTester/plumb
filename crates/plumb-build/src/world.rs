@@ -139,14 +139,13 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
 /// The world nodes that the tests of `target` can use, sorted. Always
 /// includes `world:table`.
 pub fn used_by(world: &World, target: &str) -> Vec<String> {
-    let prefix = format!("{target}::");
     let mut out = BTreeSet::from([TABLE.to_string()]);
     if let Some(name) = &world.snapshot {
         out.insert(format!("{SNAPSHOT}{name}"));
     }
     for o in world.overrides.iter().flatten() {
         if let Some(name) = &o.snapshot {
-            if could_match_prefix(&o.tests, &prefix) {
+            if reaches(&o.tests, target) {
                 out.insert(format!("{SNAPSHOT}{name}"));
             }
         }
@@ -158,7 +157,7 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
         let reaches = base.contains(&name)
             || world.overrides.iter().flatten().any(|o| {
                 o.fixtures.as_ref().is_some_and(|f| f.contains_key(&name))
-                    && could_match_prefix(&o.tests, &prefix)
+                    && reaches(&o.tests, target)
             });
         if reaches {
             out.insert(format!("{FIXTURE}{name}"));
@@ -218,6 +217,15 @@ fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
 /// The module path of a `setup` declaration, without its `#export`.
 pub fn setup_module(setup: &str) -> &str {
     setup.split_once('#').map_or(setup, |(module, _)| module)
+}
+
+/// Whether a test of `target` can match an override's `tests` glob. Its
+/// tests go by the target's name, with or without its ecosystem's prefix.
+pub(crate) fn reaches(tests: &str, target: &str) -> bool {
+    let name = target.split_once(':').map_or(target, |(_, name)| name);
+    [target, name]
+        .iter()
+        .any(|t| could_match_prefix(tests, &format!("{t}::")))
 }
 
 /// Whether some string that starts with `prefix` matches `glob`, where `*`
