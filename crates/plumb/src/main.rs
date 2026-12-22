@@ -200,9 +200,9 @@ fn engine() -> Result<Wired, String> {
         .map_err(|e| format!("cannot open {}: {e}", root.display()))
 }
 
-/// Resolves when the process is asked to stop, by SIGTERM or SIGINT
-/// (Ctrl-C), with the exit code shells give a process that signal ended
-/// (143 or 130). The caller then shuts its daemon down, closing the
+/// Resolves when the process is asked to stop, by SIGTERM, SIGINT (Ctrl-C)
+/// or SIGHUP (its terminal closed), with the exit code shells give a
+/// process that signal ended (143, 130 or 129). The caller then shuts its daemon down, closing the
 /// browsers it keeps warm, which a process killed outright leaves behind.
 /// A second signal while that runs exits at once.
 ///
@@ -224,7 +224,11 @@ fn stopped() -> impl std::future::Future<Output = u8> {
 /// The signals that stop Plumb, listened for from when it is made.
 struct Signals {
     #[cfg(unix)]
-    both: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+    all: Option<(
+        tokio::signal::unix::Signal,
+        tokio::signal::unix::Signal,
+        tokio::signal::unix::Signal,
+    )>,
 }
 
 impl Signals {
@@ -232,14 +236,15 @@ impl Signals {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let both = match (
+            let all = match (
                 signal(SignalKind::terminate()),
                 signal(SignalKind::interrupt()),
+                signal(SignalKind::hangup()),
             ) {
-                (Ok(term), Ok(int)) => Some((term, int)),
+                (Ok(term), Ok(int), Ok(hup)) => Some((term, int, hup)),
                 _ => None,
             };
-            Self { both }
+            Self { all }
         }
         #[cfg(not(unix))]
         Self {}
@@ -249,11 +254,12 @@ impl Signals {
     async fn next(&mut self) -> u8 {
         #[cfg(unix)]
         {
-            match &mut self.both {
-                Some((term, int)) => {
+            match &mut self.all {
+                Some((term, int, hup)) => {
                     tokio::select! {
                         _ = term.recv() => 143,
                         _ = int.recv() => 130,
+                        _ = hup.recv() => 129,
                     }
                 }
                 // Without signal handlers, only an outright kill stops it.
