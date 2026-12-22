@@ -160,6 +160,7 @@ test("summary describes each step of a request", () => {
   assert.equal(net({ phase: "response", status: 200, duration_ms: 0, answered_by: { kind: "tape", tape: "e2e/tapes/t.json", entry: 3 } }), "GET /a 200 (0 ms) from tape e2e/tapes/t.json, entry 3");
   assert.equal(net({ phase: "response", status: 204, duration_ms: 0, answered_by: { kind: "fixture", name: "empty" } }), "GET /a 204 (0 ms) from fixture empty");
   assert.equal(net({ phase: "response", status: 200, duration_ms: 9, answered_by: { kind: "pass_through", host: "fonts.example" } }), "GET /a 200 (9 ms) from pass-through fonts.example");
+  assert.equal(net({ phase: "response", status: 200 }), "GET /a 200");
   assert.equal(net({ phase: "error", error: "net::ERR_ABORTED", duration_ms: 2 }), "GET /a failed: net::ERR_ABORTED");
   assert.equal(net({ phase: "refused" }), "GET /a refused: no fixture, tape or pass-through answers it");
 });
@@ -180,6 +181,10 @@ test("summary describes Plumb's own records on the action stream", () => {
   const { events } = fixture("runs-from-snapshot");
   assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (152 bytes)");
   assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "session.reaped", idle_ms: 5000 } }), "plumb: session.reaped");
+  assert.equal(
+    summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "http.sent", service: "cart", method: "PUT", path: "/api/carts/1/code" } }),
+    "send PUT /api/carts/1/code to cart",
+  );
 });
 
 const span = (seq: number, id: string, parent?: string, attributes?: Record<string, unknown>): TimelineEvent => ({
