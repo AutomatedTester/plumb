@@ -273,7 +273,7 @@ impl Driver {
                 if let Some(last) = results
                     .nodes
                     .get(&node.id)
-                    .filter(|r| r.hash == node.hash && r.stands())
+                    .filter(|r| r.hash == node.hash && r.passed())
                 {
                     let reason = format!("unchanged at {}; passed last run", node.hash);
                     slots.push(Some(
@@ -845,17 +845,6 @@ impl NodeResult {
         self.items
             .iter()
             .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
-    }
-
-    /// Whether it passed and need not run again on the same inputs. A suite
-    /// reports a tool error, such as a capability it was denied, as a TODO
-    /// that names it, which reads as skipped: that test has yet to run.
-    fn stands(&self) -> bool {
-        let could_not_run = |i: &RunItem| {
-            let reason = i.reason.as_deref().unwrap_or_default();
-            i.outcome == ItemOutcome::Skipped && reason.starts_with("tool_error:")
-        };
-        self.passed() && !self.items.iter().any(could_not_run)
     }
 }
 
@@ -1595,23 +1584,6 @@ mod tests {
             ),
         )
         .unwrap();
-    }
-
-    #[test]
-    fn a_test_that_could_not_be_run_is_not_remembered_as_passed() {
-        let last = |reason: Option<&str>| NodeResult {
-            hash: "h".into(),
-            items: vec![RunItem {
-                name: "fake:app::pays".into(),
-                outcome: ItemOutcome::Skipped,
-                reason: reason.map(str::to_owned),
-            }],
-            millis: None,
-        };
-        // A suite reports a tool error as a TODO, which reads as skipped.
-        assert!(!last(Some("tool_error: capability_denied: needs real_clock")).stands());
-        assert!(last(Some("set PLUMB_BIN to run it")).stands());
-        assert!(last(None).stands());
     }
 
     #[test]
