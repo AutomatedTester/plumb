@@ -6,22 +6,27 @@
 // service has one worker, and start() assumes so: it queues again every
 // job left running. A failed job waits for retryFailed, which the service
 // runs on a schedule (its periodic work), up to MAX_ATTEMPTS attempts.
+//
+// Each job is reported to Plumb's service probe with job("jobs", kind, id):
+// queued once it is due, then run through it, so a job is work while it
+// waits and while it runs, and runs in the trace it was queued in. Without
+// Plumb the report only runs the job.
 import type pg from "pg";
-
-/** What Plumb's service probe offers while it is loaded: a job reported to
- * it is work until it ends, so a test waits for it, and is recorded at each
- * step. Without Plumb nothing is reported. */
-interface Reported {
-  queued(): void;
-  run<T>(fn: () => Promise<T>): Promise<T>;
-}
-
-function reported(kind: string, id: string): Reported {
-  const probe = (globalThis as { __plumbService?: { job(queue: string, kind: string, id: string): Reported } }).__plumbService;
-  return probe?.job("jobs", kind, id) ?? { queued: () => {}, run: (fn) => fn() };
-}
+import { job, type Job } from "../../../../probe/node/src/index.ts";
 
 export type Handler = (payload: unknown) => Promise<void>;
+
+/** How a job is reported: the service probe's `job`. */
+export type Report = (queue: string, kind: string, id: string) => Job;
+
+/** A job that has been enqueued: its kind and the id of its row. */
+export interface Enqueued {
+  kind: string;
+  id: string;
+}
+
+/** The queue's name in reports: its table. */
+const NAME = "jobs";
 
 /** Anything that runs a query: the pool, or a client inside a transaction. */
 export interface Queryable {
@@ -34,35 +39,40 @@ export class Queue {
   readonly #pool: pg.Pool;
   readonly #handlers: Record<string, Handler>;
   readonly #now: () => Date;
+  readonly #report: Report;
   #draining: Promise<void> | undefined;
   #again = false;
 
-  constructor(pool: pg.Pool, handlers: Record<string, Handler>, now: () => Date = () => new Date()) {
+  constructor(pool: pg.Pool, handlers: Record<string, Handler>, now: () => Date = () => new Date(), report: Report = job) {
     this.#pool = pool;
     this.#handlers = handlers;
     this.#now = now;
+    this.#report = report;
   }
 
-  /** Adds a job and returns its id; it is due once `db`'s transaction
-   * commits, which the caller then says at once with `queued`. */
-  async enqueue(db: Queryable, kind: string, payload: unknown): Promise<string> {
+  /** Adds a job; it is due once `db`'s transaction commits. Pass what it
+   * gives back to `queued` after the commit. */
+  async enqueue(db: Queryable, kind: string, payload: unknown): Promise<Enqueued> {
+    const now = this.#now();
     const { rows } = await db.query(
       "INSERT INTO jobs (kind, payload, created_at, updated_at) VALUES ($1, $2, $3, $3) RETURNING id",
-      [kind, JSON.stringify(payload), this.#now()],
+      [kind, JSON.stringify(payload), now],
     );
-    return rows[0].id;
+    return { kind, id: String(rows[0].id) };
   }
 
-  /** Tells Plumb that the transaction that added job `id` has committed.
-   * Call it before awaiting anything else: from the commit on, a drain
-   * already under way can claim the job. */
-  queued(kind: string, id: string): void {
-    reported(kind, id).queued();
+  /** Reports jobs as queued: call it once the transaction that enqueued
+   * them has committed. */
+  queued(...jobs: Enqueued[]): void {
+    for (const { kind, id } of jobs) this.#report(NAME, kind, id).queued();
   }
 
-  /** Queues again the jobs a crash left running, then runs what is due. */
+  /** Queues again the jobs a crash left running, reports every queued
+   * job, then runs what is due. */
   async start(): Promise<void> {
     await this.#pool.query("UPDATE jobs SET status = 'queued', updated_at = $1 WHERE status = 'running'", [this.#now()]);
+    const { rows } = await this.#pool.query("SELECT id, kind FROM jobs WHERE status = 'queued' ORDER BY id");
+    this.queued(...rows.map(enqueued));
     await this.kick();
   }
 
@@ -98,7 +108,7 @@ export class Queue {
       "UPDATE jobs SET status = 'queued', updated_at = $2 WHERE status = 'failed' AND attempts < $1 RETURNING id, kind",
       [Queue.MAX_ATTEMPTS, this.#now()],
     );
-    for (const job of rows) reported(job.kind, job.id).queued();
+    this.queued(...rows.map(enqueued));
     await this.kick();
     return rows.length;
   }
@@ -115,15 +125,33 @@ export class Queue {
 
   async #run(job: { id: string; kind: string; payload: unknown }): Promise<void> {
     const handler = this.#handlers[job.kind];
+    // The row is marked inside the run, so the job is work until it says
+    // done or failed, and a service that looks idle has no job half-way.
+    let marked = false;
     try {
-      await reported(job.kind, job.id).run(async () => {
-        if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
-        await handler(job.payload);
-        await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
+      await this.#report(NAME, job.kind, String(job.id)).run(async () => {
+        try {
+          if (!handler) throw new Error(`no handler for ${job.kind} jobs`);
+          await handler(job.payload);
+          await this.#pool.query("UPDATE jobs SET status = 'done', last_error = NULL, updated_at = $2 WHERE id = $1", [job.id, this.#now()]);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await this.#pool.query("UPDATE jobs SET status = 'failed', last_error = $2, updated_at = $3 WHERE id = $1", [job.id, message, this.#now()]);
+          marked = true;
+          throw error;
+        }
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await this.#pool.query("UPDATE jobs SET status = 'failed', last_error = $2, updated_at = $3 WHERE id = $1", [job.id, message, this.#now()]);
+      // A failure the row records is the job's; one marking it failed is
+      // the queue's, and stops the drain.
+      if (!marked) {
+        console.error(`job ${job.id} (${job.kind}) could not be marked:`, error);
+        throw error;
+      }
     }
   }
+}
+
+function enqueued(row: { id: unknown; kind: string }): Enqueued {
+  return { kind: row.kind, id: String(row.id) };
 }
