@@ -363,11 +363,19 @@ fn a_repo_with_components_gets_the_adapter() {
         .unwrap();
     assert_eq!(report.items.len(), 1);
     assert_eq!(report.items[0].outcome, ItemOutcome::Pass);
+}
 
-    let bare = tempfile::tempdir().unwrap();
-    assert!(!Driver::for_repo(bare.path())
-        .adapters()
-        .contains(&"components"));
+#[test]
+fn the_first_component_declared_is_seen_by_a_driver_already_there() {
+    let t = repo();
+    let r = t.path();
+    fs::remove_file(r.join("plumb.toml")).unwrap();
+    // As a daemon has one: made when it starts, before anyone writes the table.
+    let driver = Driver::for_repo(r);
+    assert!(driver.graph().unwrap().node_of("component:badge").is_none());
+    let table = format!("{TOML}\n[build.targets.\"component:badge\"]\nworld = true\n");
+    write(r, "plumb.toml", &table);
+    assert!(driver.graph().unwrap().node_of("component:badge").is_some());
 }
 
 #[test]
