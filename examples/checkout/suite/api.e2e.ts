@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import type { Session } from "../../../client/ts/src/index.ts";
 import { apiSuite, apiTest as test } from "../harness/harness.ts";
 
-const start = apiSuite();
+const { start, finish, compare } = apiSuite();
 
 const receipt = { stream: "service", process: "service:cart", kind: "job", job: "order-email" } as const;
 
@@ -63,4 +63,21 @@ test("API: a code pricing refuses leaves the cart as it was", async () => {
   assert.equal(refused.body.error, "unknown_code");
   const { body } = await ask(session, "GET", cart);
   assert.equal(body.cart.code, null);
+});
+
+test("API: with pricing cut off, the cart says so and takes no payment, the same way every time", async () => {
+  const runs: string[] = [];
+  for (const _ of ["one run", "another"]) {
+    const session = await start();
+    const refused = await ask(session, "POST", "/api/carts");
+    assert.equal(refused.status, 502);
+    assert.equal(refused.body.error, "pricing_unavailable");
+    // What needs no prices still works.
+    assert.equal((await ask(session, "GET", "/api/cards")).status, 200);
+    await session.history.never({ stream: "service", process: "service:pricing", kind: "request" });
+    await session.history.never({ ...receipt });
+    runs.push(session.run!);
+    await finish();
+  }
+  assert.equal((await compare(runs[1]!, runs[0]!)).outcome, "same");
 });
