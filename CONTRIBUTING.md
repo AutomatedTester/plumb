@@ -156,6 +156,9 @@ cargo test -p plumb-skills
 cargo test -p plumb skills    # the plumb commands they name
 ```
 
+`plumb init` writes them into the repository it runs in, and `plumb init
+--check` says whether they are up to date.
+
 A new skill or subagent file is picked up by itself. Renaming a method or a
 param fails these tests until the skills that use it follow, in the same pull
 request.
