@@ -69,6 +69,8 @@ pub struct Silent {
     /// It does nothing. A second form gives a promise of nothing, for a
     /// caller that would fail on anything else.
     pub at_once: Vec<String>,
+    /// Whether that is so of all of it, and not only where it changed.
+    pub whole: bool,
 }
 
 /// What changed lines are in.
@@ -107,7 +109,8 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
         "function_definition" => matches!(named(*f, source), Some("__init__" | "__new__")),
         _ => false,
     };
-    let lines = changed;
+    // The changed lines that hold code.
+    let mut code = Vec::new();
     let mut changed = changed.to_vec();
     for (after, before) in &mut changed {
         if after <= before {
@@ -144,6 +147,7 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
         if node.is_some_and(is_comment) {
             continue;
         }
+        code.push(number);
         if let Some(of) = node.and_then(decorated) {
             match is_function(of) && !is_constructor(&of) {
                 true if found.contains(&of) => {}
@@ -163,8 +167,12 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
             .iter()
             .rfind(|f| f.start_position() < at && at < f.end_position());
         // `return { go: () => 1 }` is a line of both.
-        let returns = node.is_some_and(|n| n.kind() == "return");
-        let of_line: Vec<Node> = match starts.is_empty() || returns {
+        let mut returned = Vec::new();
+        if let Some(body) = around.and_then(|f| f.child_by_field_name("body")) {
+            returns(body, &mut returned);
+        }
+        let starts_here = |v: &Node| v.parent().is_some_and(|r| r.start_position().row == i);
+        let of_line: Vec<Node> = match starts.is_empty() || returned.iter().any(starts_here) {
             true => around.copied().into_iter().chain(starts).collect(),
             false => starts,
         };
@@ -182,7 +190,7 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
     Some(Found {
         functions: found
             .into_iter()
-            .filter_map(|f| corrupt(language, source, f, lines))
+            .filter_map(|f| corrupt(language, source, f, &code))
             .collect(),
         outside,
     })
@@ -202,13 +210,27 @@ fn runs(node: Node, root: Node) -> bool {
     }
     // The word itself: what it exports counts.
     if node.kind() == "export" {
-        let exports = node.parent().is_some_and(|of| {
-            let what = of.child_by_field_name("declaration");
-            what.map_or(of.child_by_field_name("value").is_some(), |d| {
-                matches!(d.kind(), "lexical_declaration" | "variable_declaration")
-            })
-        });
-        return exports;
+        let Some(of) = node.parent() else {
+            return false;
+        };
+        return match of.child_by_field_name("declaration") {
+            Some(what) => !matches!(
+                what.kind(),
+                "interface_declaration"
+                    | "type_alias_declaration"
+                    | "ambient_declaration"
+                    | "function_signature"
+                    | "function_declaration"
+                    | "generator_function_declaration"
+                    | "class_declaration"
+                    | "abstract_class_declaration"
+            ),
+            None => {
+                let mut cursor = of.walk();
+                let assigns = of.children(&mut cursor).any(|c| c.kind() == "=");
+                assigns || of.child_by_field_name("value").is_some()
+            }
+        };
     }
     let mut node = Some(node);
     while let Some(n) = node.filter(|n| *n != root) {
@@ -377,7 +399,7 @@ fn corrupt(
     language: Language,
     source: &str,
     function: Node,
-    changed: &[(usize, usize)],
+    changed: &[usize],
 ) -> Option<Function> {
     let name = named(function, source)?;
     let body = function.child_by_field_name("body")?;
@@ -392,17 +414,16 @@ fn corrupt(
         // From its `return`, which can be on a line before it.
         let of = value.parent().unwrap_or(*value);
         let (from, to) = (of.start_position().row + 1, value.end_position().row + 1);
-        changed
-            .iter()
-            .any(|(a, b)| a <= b && *a <= to && *b >= from)
+        changed.iter().any(|line| (from..=to).contains(line))
     };
     let mut line = function.start_position().row + 1;
     let new: Vec<Node> = returned.iter().copied().filter(is_changed).collect();
-    if !new.is_empty() && new.len() < returned.len() {
+    let yields = holds_yield(body);
+    let whole = yields || new.is_empty() || new.len() == returned.len();
+    if !whole {
         line = new[0].parent().unwrap_or(new[0]).start_position().row + 1;
         returned = new;
     }
-    let yields = holds_yield(body);
     let with = |edits: Vec<Edit>| {
         let mut text = source.to_owned();
         for edit in edits.iter().rev() {
@@ -423,9 +444,12 @@ fn corrupt(
     let (corrupted, same, silent) = if gives {
         let mut at_once = Vec::new();
         for value in nothing(language) {
-            at_once.push(match is_expression {
+            at_once.push(match is_expression || !whole {
                 // What it holds stays, or a compiler may say a name in it
                 // is not used.
+                true if language == Language::Python => {
+                    each(&|v| format!("({value} if True else ({v}))"))
+                }
                 true => each(&|v| format!("(Number(\"1\") ? {value} : ({v}))")),
                 false => with(vec![first(language, source, body, true, value)?]),
             });
@@ -433,6 +457,7 @@ fn corrupt(
         let silent = Silent {
             after_all: each(&|v| silenced(language, v)),
             at_once,
+            whole,
         };
         (
             each(&|v| wrong(language, v, false)),
@@ -615,20 +640,21 @@ fn javascript(v: &str, any: &str, same: bool) -> String {
         ""
     };
     format!(
-        "function w({v}, s{any} = new Set()){any} {{ {keep}\
+        "function w({v}, s{any} = new Map()){any} {{ {keep}\
          if (typeof v === \"number\") return v === 0 ? 1 : v === v ? -v : 0; \
          if (typeof v === \"bigint\") return ~v; \
          if (typeof v === \"string\") return [...v].reverse().join(\"\") + \"~\"; \
          if (typeof v === \"boolean\") return !v; \
          if (v == null) return \"~\"; \
-         if (s.has(v)) return v; \
-         s.add(v); \
-         if (Array.isArray(v)) return v.length ? v.map((x{any}) => w(x, s)) : [\"~\"]; \
+         if (s.has(v)) return s.get(v); \
+         if (Array.isArray(v)) {{ \
+         const a{any} = v.length ? [] : [\"~\"]; s.set(v, a); \
+         for (const x of v) a.push(w(x, s)); return a; }} \
          if (typeof v.then === \"function\") return v.then((x{any}) => w(x, s), () => \"~\"); \
          if (v.$$typeof) return null; \
          const p = Object.getPrototypeOf(v); \
          if (p !== null && Object.getPrototypeOf(p) !== null) return null; \
-         const e = Object.entries(v); \
-         return e.length ? Object.fromEntries(e.map(([k, x]{any}) => [k, w(x, s)])) : {{ \"~\": 1 }}; }}",
+         const o{any} = Object.keys(v).length ? {{}} : {{ \"~\": 1 }}; s.set(v, o); \
+         for (const k of Object.keys(v)) o[k] = w(v[k], s); return o; }}",
     )
 }

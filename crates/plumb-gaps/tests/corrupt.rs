@@ -112,6 +112,8 @@ fn what_a_javascript_function_returns_is_wrong_but_of_the_same_shape() {
     // One that holds itself, as what a framework makes can.
     let round = "function f() { const a = { n: 1 }; a.a = a; return a; }";
     assert_eq!(node(round, "f().n"), "-1");
+    let twice = "function f() { const a = { n: 1 }; return [a, a]; }";
+    assert_eq!(node(twice, "f()"), "[{\"n\":-1},{\"n\":-1}]");
     let element = "function f() { return { $$typeof: 1, props: {} }; }";
     assert_eq!(node(element, "f()"), "null");
     let nothing = "const said = []; const f = () => { said.push(1); };";
@@ -359,6 +361,8 @@ export function f(all) {
     assert_eq!(at(2), ["f"]);
     assert_eq!(at(3), ["kept"]);
     assert_eq!(at(4), ["f", "go"]);
+    let source = "function f(a) {\n  if (a) return { go: () => 1 };\n  return a;\n}\n";
+    assert_eq!(names(Language::JavaScript, source, &[(2, 2)]), ["f", "go"]);
 }
 
 #[test]
@@ -378,10 +382,39 @@ export * from \"./other\";
 ";
     let found = functions(Language::TypeScript, source, &[(1, 99)]).unwrap();
     assert_eq!(found.outside, None);
-    let source = "export const LIMIT = 5;\n";
-    let found = functions(Language::TypeScript, source, &[(1, 1)]).unwrap();
-    assert_eq!(found.outside, Some(1));
+    for source in [
+        "export const LIMIT = 5;\n",
+        "export enum Color { Red = 5 }\n",
+        "export default 5;\n",
+        "export = five;\n",
+    ] {
+        let found = functions(Language::TypeScript, source, &[(1, 1)]).unwrap();
+        assert_eq!(found.outside, Some(1), "{source}");
+    }
     let source = "class A:\n    def __init__(self):\n        self.a = 1\n";
     let found = functions(Language::Python, source, &[(3, 3)]).unwrap();
     assert_eq!((found.functions, found.outside), (vec![], Some(3)));
+}
+
+#[test]
+fn a_changed_comment_in_a_return_is_no_change_to_it() {
+    let source = "\
+function f(n) {
+  const m = n + 1;
+  if (n > 9) return {
+    // Many.
+    m,
+  };
+  return m;
+}
+";
+    let of = |lines: &[(usize, usize)]| {
+        let found = functions(Language::JavaScript, source, lines).unwrap();
+        found.functions[0].line
+    };
+    assert_eq!(of(&[(2, 2), (4, 4)]), 1);
+    assert_eq!(of(&[(2, 2), (5, 5)]), 3);
+    let yields = "def f():\n    yield 1\n    if x:\n        return 1\n    return 2\n";
+    let found = functions(Language::Python, yields, &[(5, 5)]).unwrap();
+    assert_eq!(found.functions[0].line, 1);
 }

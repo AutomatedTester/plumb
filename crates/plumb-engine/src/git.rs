@@ -174,7 +174,8 @@ pub(crate) fn changed_lines(
 }
 
 /// Where the lines a diff without context adds are, and where it takes some
-/// away and adds none.
+/// away and adds none. Code that became comments counts as taken away, if
+/// each line did: not what someone put between `/*` and `*/` lines.
 fn hunks(diff: &str) -> Vec<(usize, usize)> {
     // `@@ -12,3 +14,2 @@`: two lines from 14.
     let hunk = |line: &str| {
@@ -194,13 +195,15 @@ fn hunks(diff: &str) -> Vec<(usize, usize)> {
         let Some((start, count)) = hunk(line) else {
             continue;
         };
-        let (mut had, mut has, mut decorator) = (false, false, false);
+        let (mut had, mut has) = (false, false);
+        let (mut old_end, mut new_end) = (End::default(), End::default());
         while let Some(line) = lines.next_if(|l| hunk(l).is_none()) {
             if let Some(old) = line.strip_prefix('-') {
                 had |= is_code(old);
-                decorator |= old.trim().starts_with('@');
+                old_end.add(old);
             } else if let Some(new) = line.strip_prefix('+') {
                 has |= is_code(new);
+                new_end.add(new);
             }
         }
         if count > 0 {
@@ -215,12 +218,43 @@ fn hunks(diff: &str) -> Vec<(usize, usize)> {
         if count == 0 || had && !has {
             out.push((after, before));
         }
-        // What one was on comes next.
-        if decorator && !has {
+        // What a decorator was on comes next.
+        if old_end.decorates && !new_end.decorates {
             out.push((after, after));
         }
     }
     out
+}
+
+/// Whether some lines end with a decorator, so what it is on comes after.
+#[derive(Default)]
+struct End {
+    decorates: bool,
+    /// Its brackets that are still open.
+    open: isize,
+}
+
+impl End {
+    fn add(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let goes_on = self.decorates && self.open > 0;
+        if !goes_on {
+            self.open = 0;
+        }
+        for c in line.chars() {
+            self.open += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+        }
+        // `@Input() name = 1` is on what comes with it.
+        let alone = self.open > 0 || line.ends_with(')') || !line.contains(char::is_whitespace);
+        self.decorates = (goes_on || line.starts_with('@')) && alone;
+    }
 }
 
 #[cfg(test)]
@@ -244,5 +278,11 @@ mod tests {
             hunks("@@ -3 +3 @@\n-@cached\n+@kept\n@@ -9 +9 @@\n-a\n+b\n"),
             [(3, 3), (9, 9)]
         );
+        let gone = |lines: &str| hunks(&format!("@@ -3,2 +2,0 @@\n{lines}")).len() == 2;
+        assert!(gone("-@cached(\n-  5,\n-)\n"));
+        assert!(!gone("-@cached\n-def f():\n-    pass\n"));
+        assert!(!gone("-@Input() name = 1;\n"));
+        let moved = "@@ -1,2 +1 @@\n-import a\n-@cached\n+import b\n";
+        assert_eq!(hunks(moved), [(1, 1), (2, 2)]);
     }
 }
