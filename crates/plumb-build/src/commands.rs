@@ -6,7 +6,7 @@
 //! Plumb. A caller can limit how long they may take.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read, Write},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -25,6 +25,13 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 /// How often to look whether something has ended.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// How long a command past its limit, or what one left running, has to end
+/// by itself: a test may have a database or files of its own to clear up.
+const LIMIT_GRACE: Duration = Duration::from_secs(1);
+/// What is kept of each output of a command with a limit, half of it from
+/// the start and half from the end: broken code can print without end.
+const MOST_KEPT: usize = 16 << 20;
 
 /// How long after a command with a limit ends what it wrote is waited for.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -157,39 +164,111 @@ impl Commands {
         input: Option<&[u8]>,
         limit: Option<&Limit>,
     ) -> io::Result<Output> {
-        let stdout = read(child.stdout.take());
-        let stderr = read(child.stderr.take());
+        let most = limit.map(|_| MOST_KEPT);
+        let stdout = read(child.stdout.take(), most);
+        let stderr = read(child.stderr.take(), most);
         // On a thread of its own, as one that never reads would hold it up.
         let written = child.stdin.take().zip(input).map(|(mut stdin, input)| {
             let input = input.to_vec();
-            std::thread::spawn(move || stdin.write_all(&input))
+            let (tell, done) = mpsc::channel();
+            std::thread::spawn(move || tell.send(stdin.write_all(&input)));
+            done
         });
         let status = match limit {
-            Some(limit) => wait_until(child, limit)?,
+            Some(limit) => self.wait_until(child, limit)?,
             None => child.wait()?,
         };
         let ended = Instant::now();
-        let all = |said: Said| loop {
-            match said.done.recv_timeout(LOOK_EVERY) {
-                Ok(done) => return done.map(|()| said.so_far()),
+        let all = |done: &mpsc::Receiver<io::Result<()>>| loop {
+            match done.recv_timeout(LOOK_EVERY) {
+                Ok(done) => return done,
                 Err(mpsc::RecvTimeoutError::Timeout) if !self.lock().stopped => {
                     // What left the group can still hold the pipes open.
                     if limit.is_some() && ended.elapsed() >= DRAIN {
-                        return Ok(said.so_far());
+                        return Ok(());
                     }
                 }
                 Err(_) => return Err(stopped()),
             }
         };
-        let (stdout, stderr) = (all(stdout)?, all(stderr)?);
+        all(&stdout.done)?;
+        all(&stderr.done)?;
         if let Some(written) = written {
-            written.join().unwrap_or(Ok(()))?;
+            all(&written)?;
         }
         Ok(Output {
             status,
-            stdout,
-            stderr,
+            stdout: stdout.so_far(),
+            stderr: stderr.so_far(),
         })
+    }
+
+    /// Waits for `child` to end, and stops it when `limit` is up, which is an
+    /// error. Either way what it started is stopped too.
+    fn wait_until(&self, child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
+        let mut groups = BTreeSet::from([child.id()]);
+        let mut looked = Instant::now();
+        loop {
+            if looked.elapsed() >= LOOK_FOR_STARTED {
+                // While each still has its parent. Those that have gone are
+                // forgotten: another process can get their number.
+                groups = find_started(&mut groups);
+                groups.insert(child.id());
+                looked = Instant::now();
+            }
+            if let Some(status) = child.try_wait()? {
+                self.end(child, &mut groups);
+                return Ok(status);
+            }
+            if Instant::now() >= limit.until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        limit.stopped.store(true, Ordering::SeqCst);
+        self.end(child, &mut groups);
+        let _ = child.kill();
+        child.wait()?;
+        let why = "it took longer than it was given";
+        Err(io::Error::new(io::ErrorKind::TimedOut, why))
+    }
+
+    /// Ends what runs in `groups`: asks, and kills what is left soon after.
+    fn end(&self, child: &mut Child, groups: &mut BTreeSet<u32>) {
+        let deadline = Instant::now() + LIMIT_GRACE;
+        let own = child.id();
+        let mut told = BTreeSet::new();
+        loop {
+            // Asked after, `child` is gone once it has ended.
+            let _ = child.try_wait();
+            let left = find_started(groups);
+            // Those that have gone are forgotten here too.
+            groups.clone_from(&left);
+            {
+                // A stop has to reach these as well.
+                let mut running = self.lock();
+                running.groups.retain(|g| *g == own || !told.contains(g));
+                running.groups.extend(&left);
+            }
+            if left.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                signal(&left, "KILL");
+                self.lock()
+                    .groups
+                    .retain(|g| *g == own || !left.contains(g));
+                return;
+            }
+            let new: BTreeSet<u32> = left.difference(&told).copied().collect();
+            if !new.is_empty() {
+                signal(&new, "TERM");
+                // One stopped at the terminal has to go on to hear it.
+                signal(&new, "CONT");
+                told.extend(new);
+            }
+            std::thread::sleep(LOOK_EVERY);
+        }
     }
 
     /// Stops the commands that run, with all they started, and lets no more
@@ -241,58 +320,72 @@ impl Commands {
     }
 }
 
-/// Waits for `child` to end, and kills it when `limit` is up, which is an
-/// error. Either way what it started is killed too.
-fn wait_until(child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
-    let mut groups = BTreeSet::from([child.id()]);
-    let mut looked = Instant::now();
-    loop {
-        if looked.elapsed() >= LOOK_FOR_STARTED {
-            // While each still has its parent. Those that have gone are
-            // forgotten: another process can get their number.
-            groups = find_started(&mut groups);
-            groups.insert(child.id());
-            looked = Instant::now();
-        }
-        if let Some(status) = child.try_wait()? {
-            signal(&groups, "KILL");
-            return Ok(status);
-        }
-        if Instant::now() >= limit.until {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    limit.stopped.store(true, Ordering::SeqCst);
-    find_started(&mut groups);
-    signal(&groups, "KILL");
-    let _ = child.kill();
-    child.wait()?;
-    let why = "it took longer than it was given";
-    Err(io::Error::new(io::ErrorKind::TimedOut, why))
-}
-
 fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Plumb is shutting down")
 }
 
 /// What a command says on one of its outputs.
 struct Said {
-    text: Arc<Mutex<Vec<u8>>>,
+    text: Arc<Mutex<Kept>>,
     /// Told once nothing can write there any more.
     done: mpsc::Receiver<io::Result<()>>,
 }
 
 impl Said {
     fn so_far(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.text.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut text = self.text.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = Kept {
+            taken: true,
+            ..Kept::default()
+        };
+        std::mem::replace(&mut *text, taken).all()
     }
 }
 
-/// Reads `from` to its end on a thread of its own.
-fn read(from: Option<impl Read + Send + 'static>) -> Said {
+/// The start of a text and its end, with what is between left out if it is
+/// longer than `most`.
+#[derive(Debug, Default)]
+struct Kept {
+    most: Option<usize>,
+    start: Vec<u8>,
+    end: VecDeque<u8>,
+    left_out: usize,
+    /// Nobody asks for more.
+    taken: bool,
+}
+
+impl Kept {
+    fn add(&mut self, part: &[u8]) {
+        let Some(most) = self.most else {
+            self.start.extend_from_slice(part);
+            return;
+        };
+        let fits = part.len().min((most / 2).saturating_sub(self.start.len()));
+        self.start.extend_from_slice(&part[..fits]);
+        self.end.extend(&part[fits..]);
+        let over = self.end.len().saturating_sub(most / 2);
+        self.end.drain(..over);
+        self.left_out += over;
+    }
+
+    fn all(self) -> Vec<u8> {
+        let mut all = self.start;
+        if self.left_out > 0 {
+            let note = format!("\n[Plumb left out {} bytes here]\n", self.left_out);
+            all.extend(note.into_bytes());
+        }
+        all.extend(self.end);
+        all
+    }
+}
+
+/// Reads `from` to its end on a thread of its own, and keeps `most` of it.
+fn read(from: Option<impl Read + Send + 'static>, most: Option<usize>) -> Said {
     let (tell, done) = mpsc::channel();
-    let text = Arc::<Mutex<Vec<u8>>>::default();
+    let text = Arc::new(Mutex::new(Kept {
+        most,
+        ..Kept::default()
+    }));
     let to = text.clone();
     std::thread::spawn(move || {
         let mut part = [0; 8192];
@@ -305,7 +398,11 @@ fn read(from: Option<impl Read + Send + 'static>) -> Said {
                 Ok(0) => break Ok(()),
                 Ok(n) => {
                     let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
-                    to.extend_from_slice(&part[..n]);
+                    // What got away and still prints finds its pipe closed.
+                    if to.taken {
+                        break Ok(());
+                    }
+                    to.add(&part[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => break Err(e),
@@ -320,26 +417,10 @@ fn read(from: Option<impl Read + Send + 'static>) -> Said {
 /// Gives those of them in which a process still runs; one that ended and
 /// that its parent has not asked after does not.
 fn find_started(groups: &mut BTreeSet<u32>) -> BTreeSet<u32> {
-    let ps = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
-        .stdin(Stdio::null())
-        .output();
-    let Some(ps) = ps.ok().filter(|ps| ps.status.success()) else {
-        // Some containers have no `ps`.
+    let Some(running) = in_proc().or_else(in_ps) else {
         let reached = |g: &&u32| signal(&BTreeSet::from([**g]), "0");
         return groups.iter().filter(reached).copied().collect();
     };
-    let mut running = Vec::new();
-    for line in String::from_utf8_lossy(&ps.stdout).lines() {
-        let mut fields = line.split_whitespace();
-        let mut number = || fields.next()?.parse::<u32>().ok();
-        let (Some(pid), Some(parent), Some(group)) = (number(), number(), number()) else {
-            continue;
-        };
-        if !fields.next().is_some_and(|stat| stat.starts_with('Z')) {
-            running.push((pid, parent, group));
-        }
-    }
     let group_of: BTreeMap<u32, u32> = running.iter().map(|(pid, _, g)| (*pid, *g)).collect();
     loop {
         let before = groups.len();
@@ -354,6 +435,48 @@ fn find_started(groups: &mut BTreeSet<u32>) -> BTreeSet<u32> {
     }
     let left = running.iter().map(|(_, _, group)| *group);
     left.filter(|group| groups.contains(group)).collect()
+}
+
+/// The number, parent and group of each process that runs, from Linux's
+/// `/proc`: some containers have no `ps`.
+fn in_proc() -> Option<Vec<(u32, u32, u32)>> {
+    let mut running = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        // One that has ended since has none.
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        // After the name, which can hold anything, in brackets.
+        let stat = String::from_utf8_lossy(&stat);
+        let mut fields = stat.rsplit(')').next()?.split_whitespace();
+        let ended = matches!(fields.next()?, "Z" | "X");
+        let (parent, group) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+        if !ended {
+            running.push((pid, parent, group));
+        }
+    }
+    (!running.is_empty()).then_some(running)
+}
+
+/// The same from `ps`.
+fn in_ps() -> Option<Vec<(u32, u32, u32)>> {
+    let ps = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|ps| ps.status.success())?;
+    let process = |line: &str| {
+        let mut fields = line.split_whitespace();
+        let mut number = || fields.next()?.parse::<u32>().ok();
+        let process = (number()?, number()?, number()?);
+        (!fields.next()?.starts_with('Z')).then_some(process)
+    };
+    let said = String::from_utf8_lossy(&ps.stdout);
+    Some(said.lines().filter_map(process).collect())
 }
 
 /// Sends a signal to process groups with the shell's `kill` (the workspace
@@ -437,6 +560,109 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2200));
         assert!(!dir.path().join("left").exists());
         assert!(!limited.stopped());
+    }
+
+    #[test]
+    fn a_command_past_its_limit_can_clear_up_but_not_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let run = |script: &str| commands.output(sh(script).current_dir(dir.path()), None);
+        let short = commands.limit(Duration::from_secs(1));
+        run("trap 'touch cleared; exit' TERM; while :; do sleep 0.05; done").unwrap_err();
+        assert!(dir.path().join("cleared").exists());
+        let start = Instant::now();
+        run("trap '' TERM; while :; do sleep 0.05; done").unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(short);
+        let _limited = commands.limit(Duration::from_secs(60));
+        // Nor does what it leaves running, which can clear up too.
+        run("sh -c 'trap \"touch left; exit\" TERM; touch up; while :; do sleep 0.05; done' & while [ ! -e up ]; do sleep 0.01; done").unwrap();
+        assert!(dir.path().join("left").exists());
+    }
+
+    #[test]
+    fn a_command_with_a_limit_that_prints_without_end_is_kept_in_part() {
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_secs(60));
+        let out = commands
+            .output(
+                &mut sh("echo first; yes | head -c 50000000; echo last"),
+                None,
+            )
+            .unwrap()
+            .stdout;
+        assert!(out.len() < MOST_KEPT + 100, "{}", out.len());
+        assert!(out.starts_with(b"first\n") && out.ends_with(b"last\n"));
+        assert!(String::from_utf8_lossy(&out).contains("[Plumb left out"));
+        drop(limited);
+        // One without a limit is to be read whole.
+        let out = commands.output(&mut sh("yes | head -c 50000000"), None);
+        assert_eq!(out.unwrap().stdout.len(), 50_000_000);
+    }
+
+    #[test]
+    fn what_got_away_cannot_print_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("pid");
+        let commands = Commands::default();
+        let _limited = commands.limit(Duration::from_secs(60));
+        let yes = alone(&format!("echo $$ > {}; exec yes", at.display()));
+        // It leaves its group and its parent at once.
+        let script = format!(
+            "({yes} &); while [ ! -s {} ]; do sleep 0.01; done",
+            at.display()
+        );
+        commands.output(&mut sh(&script), None).unwrap();
+        let start = Instant::now();
+        while runs(&at) {
+            assert!(start.elapsed() < Duration::from_secs(5), "it still prints");
+            std::thread::sleep(LOOK_EVERY);
+        }
+    }
+
+    #[test]
+    fn a_stop_reaches_what_a_command_with_a_limit_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("pid");
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_secs(60));
+        let running = commands.clone();
+        let stubborn = alone(&format!(
+            "trap \"\" TERM; echo $$ > {}; while :; do sleep 0.05; done",
+            at.display()
+        ));
+        // Seen while its parent runs, which then ends.
+        let script = format!("{stubborn} & sleep 1");
+        let run = std::thread::spawn(move || running.output(&mut sh(&script), None));
+        while commands.lock().groups.len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        commands.stop_within(Duration::from_millis(100));
+        assert!(!runs(&at));
+        assert!(run.join().unwrap().is_err());
+        assert!(commands.lock().groups.is_empty());
+        drop(limited);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processes_are_found_with_and_without_ps() {
+        let mut child = sh("sleep 20").spawn().unwrap();
+        for all in [in_proc(), in_ps()] {
+            let mut all = all.unwrap().into_iter();
+            let (_, parent, _) = all.find(|(pid, ..)| *pid == child.id()).unwrap();
+            assert_eq!(parent, std::process::id());
+        }
+        child.kill().unwrap();
+        // Ended, though nobody has asked after it.
+        while in_proc()
+            .unwrap()
+            .iter()
+            .any(|(pid, ..)| *pid == child.id())
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait().unwrap();
     }
 
     /// A command that runs `script` in a group of its own.

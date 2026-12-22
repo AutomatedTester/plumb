@@ -87,6 +87,13 @@ pub async fn navigate(bidi: &BidiClient, context: &str, url: &str) {
     ))
     .await
     .unwrap();
+    // chromedriver asks each page that has loaded for its state, and hears
+    // nothing else until it answers. Chrome can call a page complete before
+    // that, and a page being left for one that an intercept holds does not
+    // answer: a second navigation at once can stop chromedriver for good.
+    let loaded = "new Promise((loaded) => document.readyState === 'complete' ? loaded('') \
+                  : addEventListener('load', () => loaded('')))";
+    eval(bidi, context, loaded).await;
 }
 
 /// Evaluates `expression` (awaiting a promise) in `context`; its value

@@ -40,27 +40,33 @@ restores it.
 
 ```sh
 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout                            # from tapes (needs a browser, as the browser tests do)
-PLUMB_CHECKOUT_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout    # re-record tapes/
+PLUMB_BIN=$PWD/target/debug/plumb npm run record -w @plumb/checkout                         # re-record tapes/
 ```
 
 Recording runs the pricing service from `pricing/.venv`, so build it first
 with `plumb build py:checkout-pricing`.
 
-Recording gives each test a fresh Postgres and both services, stopped
-when the test ends, and runs the daemon with `--record-tapes`. The client
-opens on the cart service's origin, but the world's fixtures still answer
-its page and script from `dist/web`, so only `/api` reaches the services
-and is taped. Re-record when the client starts asking for something
-new or a service's answers change, and review the tape changes with the
-change that needed them. Recording needs Postgres, so not as root.
+The daemon then runs with `--record-tapes`. For the `client: ...` and
+`API: ...` tests Plumb starts both services itself, each on a fresh
+database, and writes down what they answered: the page, and each other. The
+root `plumb.toml` says where a `client: ...` test's tape comes from
+(`tapes = { slice = "checkout" }`), since the test itself runs no service.
+The page and its script are not taped: the world's fixtures answer them from
+`dist/web`. The test that starts from a snapshot is the exception: the
+harness runs the services for it, as a slice cannot keep a snapshot's
+databases yet. Recording needs Postgres, so not as root.
 
-The `API: ...` tests below run the services anyway. When recording they
-write down what pricing answered the cart, each answer with the hash of the
-code that gave it. Those are `provisional` until someone who has read them
-says `"status": "accepted"` and who they are (`accepted_by`) in the tape.
+Each taped answer holds the hash of the code that gave it. It is
+`provisional` until someone who has read it says `"status": "accepted"` and
+who they are (`accepted_by`) in the tape. A test that replays such an answer
+still passes or fails as usual, and its run says `tape <path> is
+provisional`. Once a service's code has changed the run says `tape <path> is
+stale`: record again, and review what changed on the tapes with the change
+that caused it. Record when the client asks for something new, too.
 
-Those answers are also pricing's contract with the cart. Check it before
-the tests when pricing changes:
+Those answers are also the services' contracts: pricing's with the cart, and
+the cart's with the page. Check one before the tests when the service
+changes:
 
 ```sh
 $PLUMB_BIN contract check --service pricing --direction receiver

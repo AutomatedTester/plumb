@@ -520,7 +520,7 @@ impl Browsers {
                 json!({"tool_error": "the engine shut down before the session ended"}),
             );
             live.verdict.tool_error();
-            let _ = self.finish(live).await;
+            let _ = self.finish(live, false).await;
         }
         while closing.join_next().await.is_some() {}
     }
@@ -625,10 +625,22 @@ impl Browsers {
             )
         })?;
         let open_world = open;
+        if let Some(world) = &world {
+            world::check_recorded_from(&self.root, world)?;
+        }
+        // What an open world's services answer is never taped.
+        let services = world.as_ref().is_some_and(|w| w.slice.is_some());
+        let mode = match services && open {
+            true => plumb_world::gate::Mode::Replay,
+            false => tapes,
+        };
         let slice = match world.as_ref().and_then(|w| Some((w, w.slice.as_deref()?))) {
-            Some(_) if recording => return Err(slice::RECORDING.into()),
             Some((w, _)) if w.snapshot.is_some() => return Err(slice::SNAPSHOTS.into()),
-            Some((world, name)) => Some(Prepared::new(&self.root, name, tape, world, None).await?),
+            Some((world, name)) => {
+                let started_at =
+                    (mode == plumb_world::gate::Mode::Record).then_some(&*run.started_at);
+                Some(Prepared::new(&self.root, name, tape, world, started_at).await?)
+            }
             None => None,
         };
         // Chrome first: a session that cannot start leaves no run behind,
@@ -729,7 +741,7 @@ impl Browsers {
                         world,
                         &self.root,
                         tape,
-                        tapes,
+                        mode,
                         &started_at,
                         services,
                     )
@@ -815,7 +827,7 @@ impl Browsers {
             let _ = live
                 .writer
                 .append(Stream::Log, None, json!({"tool_error": why}));
-            let _ = self.finish(live).await;
+            let _ = self.finish(live, false).await;
             return Err(Error::new(ErrorKind::ToolError, why));
         }
         Ok(())
@@ -830,13 +842,16 @@ impl Browsers {
         else {
             return Ok(());
         };
-        self.finish(live).await
+        self.finish(live, true).await
     }
 
     /// Finishes a session taken out of the live map: its gate, recorder and
     /// run, then its tab, keeping its browser warm when the session ended
     /// cleanly.
-    async fn finish(&self, live: Arc<Live>) -> EngineResult<()> {
+    ///
+    /// `whole` says whether it ended as its caller meant it to: only then is
+    /// the tape of a page in front of services written.
+    async fn finish(&self, live: Arc<Live>, mut whole: bool) -> EngineResult<()> {
         let mut clean = true;
         // A slice is no longer listened to: what its services do as they
         // lose their callers is no part of the test.
@@ -853,7 +868,7 @@ impl Browsers {
             if !finished.refused.is_empty() {
                 live.verdict.fail();
             }
-            if let Some(what) = &finished.provisional {
+            for what in &finished.relies_on {
                 let _ = live.writer.declare_nondeterminism(what);
             }
             for e in &finished.tool_errors {
@@ -862,6 +877,7 @@ impl Browsers {
                     .append(Stream::Log, None, json!({"tool_error": e}));
             }
             if !finished.tool_errors.is_empty() {
+                whole = false;
                 live.verdict.tool_error();
                 // Its intercept or data collector may still be in the
                 // browser, which would hold up the next session's requests.
@@ -869,6 +885,11 @@ impl Browsers {
             }
         }
         if let Some(slice) = slice {
+            // All the page asked is on it now. A session that lost some of
+            // it leaves the tape there is as it was, however its test went.
+            if whole {
+                slice.keep_tape().await;
+            }
             match slice::alone(slice).await {
                 Ok(slice) => live.verdict.and(slice.stop().await),
                 Err(e) => {

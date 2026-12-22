@@ -678,7 +678,7 @@ async fn a_changed_function_no_test_checks_is_unverified() {
     let found = unverified().await;
     assert_eq!(
         lines(&found),
-        ["when tax (shop/main.js:1) returns the wrong thing, the 1 test that runs still passes"],
+        ["when tax (shop/main.js:1) does nothing, the 1 test that runs still passes"],
         "old did not change"
     );
     assert_eq!(found[0].target, "npm:shop");
@@ -737,7 +737,7 @@ async fn changed_code_that_no_test_reaches_is_unverified_and_lost_lines_are_a_ch
     assert_eq!(
         lines(&found),
         [
-            "when tax (shop/main.js:1) returns the wrong thing, the 1 test that runs still passes",
+            "when tax (shop/main.js:1) does nothing, the 1 test that runs still passes",
             "scripts/seed.py changed, and no target with tests here reads it",
         ]
     );
