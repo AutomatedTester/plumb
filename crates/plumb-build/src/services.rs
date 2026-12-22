@@ -114,12 +114,19 @@ pub fn targets(
     Ok(out)
 }
 
-/// The slices that the tests of `target` can name, sorted.
+/// The slices that the tests of `target` can name, to run or to record their
+/// tapes from, sorted.
 pub fn used_by(world: &World, config: &ServicesConfig, target: &str) -> ToolResult<Vec<String>> {
     let overrides = world.overrides.iter().flatten();
     let named = overrides.filter(|o| reaches(&o.tests, target));
-    let named = named.filter_map(|o| o.slice.as_ref());
-    let named: BTreeSet<&String> = world.slice.iter().chain(named).collect();
+    let named = named.map(|o| (&o.slice, &o.tapes));
+    let named: BTreeSet<&String> = named
+        .chain([(&world.slice, &world.tapes)])
+        .flat_map(|(slice, tapes)| {
+            let taped = tapes.as_ref().and_then(|t| t.slice.as_ref());
+            slice.iter().chain(taped)
+        })
+        .collect();
     named
         .into_iter()
         .map(|name| {
@@ -127,7 +134,7 @@ pub fn used_by(world: &World, config: &ServicesConfig, target: &str) -> ToolResu
                 return Ok(format!("{SLICE}{name}"));
             }
             Err(internal(format!(
-                "plumb.toml: [world] runs tests against slice {name}, which [slices] does not \
+                "plumb.toml: [world] names slice {name} for its tests, which [slices] does not \
                  declare"
             )))
         })

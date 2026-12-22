@@ -5,7 +5,7 @@ import { checkoutSuite, test } from "../harness/harness.ts";
 
 const open = checkoutSuite();
 
-test("paying with a saved card confirms the order and promises a receipt", async () => {
+test("client: paying with a saved card confirms the order and promises a receipt", async () => {
   const checkout = await open();
   await checkout.add("House blend beans, 250 g").tap();
   await expect(checkout.pay("£10.20")).toBeDisabled();
@@ -16,7 +16,7 @@ test("paying with a saved card confirms the order and promises a receipt", async
   await expect(checkout.note("A receipt is on its way to sam@example.com.")).toBeVisible();
 });
 
-test("an expired card is declined and another can be chosen", async () => {
+test("client: an expired card is declined and another can be chosen", async () => {
   const checkout = await open();
   await checkout.add("Enamel mug").tap();
   await checkout.card("Visa ending 0005, expired 11/2025").tap();

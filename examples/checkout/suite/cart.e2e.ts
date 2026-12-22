@@ -5,7 +5,7 @@ import { checkoutSuite, test } from "../harness/harness.ts";
 
 const open = checkoutSuite();
 
-test("the catalogue lists every product with its price", async () => {
+test("client: the catalogue lists every product with its price", async () => {
   const checkout = await open();
   await expect(checkout.title()).toBeVisible();
   await expect(checkout.add("House blend beans, 250 g")).toBeVisible();
@@ -15,7 +15,7 @@ test("the catalogue lists every product with its price", async () => {
   await expect(checkout.empty()).toBeVisible();
 });
 
-test("adding products fills the cart and prices it with VAT", async () => {
+test("client: adding products fills the cart and prices it with VAT", async () => {
   const checkout = await open();
   await checkout.add("Enamel mug").tap();
   await checkout.add("Enamel mug").tap();
@@ -27,7 +27,7 @@ test("adding products fills the cart and prices it with VAT", async () => {
   await expect(checkout.total("Total £39.00")).toBeVisible();
 });
 
-test("removing the last of a product takes its line away", async () => {
+test("client: removing the last of a product takes its line away", async () => {
   const checkout = await open();
   await checkout.add("Hand grinder").tap();
   await expect(checkout.line("1 × Hand grinder, £39.95")).toBeVisible();

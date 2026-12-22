@@ -219,6 +219,9 @@ pub struct PageRequest {
     /// As the browser sends them, `host` included.
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// In record mode, the URL to tape the request under; `None` when the
+    /// tape is not to hold it.
+    pub taped_as: Option<String>,
 }
 
 /// A service's whole answer.
@@ -500,12 +503,26 @@ impl ServiceGate {
             headers,
             body: out.body.into(),
         };
-        self.ended(call, asked).await
+        self.ended(call, asked, None).await
     }
 
-    /// Asks the service itself, and ends the call with what came of it.
-    async fn ended(&self, mut call: Call<'_>, asked: Asked) -> Result<Answer, SendError> {
-        let _ = call.asked(&asked, |_| Ok(Decision::Open));
+    /// Asks the service itself, and ends the call with what came of it. In
+    /// record mode the tape keeps it under the URL `taped_as`.
+    async fn ended(
+        &self,
+        mut call: Call<'_>,
+        asked: Asked,
+        taped_as: Option<String>,
+    ) -> Result<Answer, SendError> {
+        let recording = self.shared.options.mode == Mode::Record && taped_as.is_some();
+        let _ = call.asked(&asked, taped_as, |gate| {
+            let kept = recording && !gate.is_open();
+            Ok(if kept {
+                Decision::Record
+            } else {
+                Decision::Open
+            })
+        });
         let answer = self.shared.forward(&asked).await;
         self.shared.answering(&asked.to).await;
         match answer {
@@ -587,7 +604,7 @@ impl ServiceGate {
             }
             self.shared.notify();
         }
-        self.ended(call, asked).await
+        self.ended(call, asked, request.taped_as).await
     }
 
     /// The calls not answered yet, in the order they came.
@@ -688,6 +705,26 @@ impl ServiceGate {
     /// The calls refused so far, each named `METHOD url`.
     pub fn refused(&self) -> Vec<String> {
         self.shared.lock().report.refused.clone()
+    }
+
+    /// The place on the tape of a request asked now, among the calls this
+    /// gate tapes.
+    pub(crate) fn place(&self) -> u64 {
+        let mut state = self.shared.lock();
+        state.calls += 1;
+        state.calls
+    }
+
+    /// Adds what a page asked of others than the slice to the recording,
+    /// each at the place it was given.
+    pub(crate) fn tape(&self, page: Vec<(u64, TapeRequest, Option<TapeEntry>)>) {
+        let mut state = self.shared.lock();
+        if !state.taken {
+            let slots = page
+                .into_iter()
+                .map(|(at, asked, entry)| (at, (asked, entry)));
+            state.slots.extend(slots);
+        }
     }
 
     /// In record mode, ends the recording and gives it: what the services
@@ -879,7 +916,7 @@ impl Shared {
             body,
         };
         if too_long {
-            let _ = call.asked(&asked, |_| Ok(Decision::Open));
+            let _ = call.asked(&asked, None, |_| Ok(Decision::Open));
             call.tool_error(&format!("the request's body is over {MAX_BODY} bytes"));
             return Err(Closed);
         }
@@ -887,15 +924,18 @@ impl Shared {
         let in_slice = self.in_slice(&asked.to);
         let recording = self.options.mode == Mode::Record;
         let url = call.base.url.clone();
-        let decision = call.asked(&asked, |gate| {
+        let decision = call.asked(&asked, None, |gate| {
             if !in_slice {
-                gate.decide(&asked.method, &url)
-            } else if recording && !gate.is_open() {
-                // It answers for itself, and the tape keeps the answer.
-                Ok(Decision::Record)
-            } else {
-                Ok(Decision::Open)
+                return gate.decide(&asked.method, &url);
             }
+            // It answers for itself, and the tape keeps the answer, unless
+            // something else gives it in replay.
+            let kept = recording && gate.decide(&asked.method, &url)? == Decision::Record;
+            Ok(if kept {
+                Decision::Record
+            } else {
+                Decision::Open
+            })
         });
         if let Some(ending) = call.faults.ending {
             // Nothing went wrong with Plumb or the service: the test asked.
@@ -1118,10 +1158,11 @@ impl<'a> Call<'a> {
 
     /// Its whole request is here: tells the request step and decides what
     /// answers it, at once, so that calls are recorded and answered from
-    /// the tape in one order.
+    /// the tape in one order. It is taped under its own URL, or `taped_as`.
     fn asked(
         &mut self,
         asked: &Asked,
+        taped_as: Option<String>,
         decide: impl FnOnce(&mut Gate) -> Result<Decision, crate::WorldError>,
     ) -> Result<Decision, crate::WorldError> {
         self.asked = true;
@@ -1145,7 +1186,8 @@ impl<'a> Call<'a> {
         let decision = decide(&mut state.gate)?;
         // A tape keeps what the services do, not what a test did to them.
         if decision == Decision::Record && self.base.faults.is_empty() && !state.taken {
-            let request = taped_request(asked, &self.base.url);
+            let url = taped_as.as_ref().unwrap_or(&self.base.url);
+            let request = taped_request(asked, url);
             state.slots.insert(self.id, (request, None));
         }
         Ok(decision)

@@ -472,7 +472,7 @@ pub(crate) struct Live {
     started: Instant,
     /// The tape to write when it ends, in record mode.
     recording: Option<gate::Recording>,
-    provisional: gate::Provisional,
+    reliance: gate::Reliance,
     /// Requests sent in that may still be waiting for their answer.
     sending: Mutex<JoinSet<()>>,
     sends: AtomicU64,
@@ -1251,7 +1251,7 @@ impl Live {
             }
         }
         let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
-        if let Some(what) = self.provisional.among(&answers) {
+        for what in self.reliance.among(&answers).await {
             if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
                 self.scribe.lose(e.to_string());
             }
@@ -1267,7 +1267,7 @@ impl Live {
     /// Writes the test's tape, in record mode: once the test is done, before
     /// its services are told to stop. A session that did not get there, or
     /// that lacks an answer it needed, leaves the tape there is as it was.
-    async fn keep_tape(&self) {
+    pub(crate) async fn keep_tape(&self) {
         let Some(recording) = &self.recording else {
             return;
         };
@@ -1280,7 +1280,7 @@ impl Live {
         if none && !recording.exists() {
             return;
         }
-        for e in recording.write(recorded.entries, &recorded.incomplete) {
+        for e in recording.write_whole(recorded) {
             self.scribe.tool_error(&e);
         }
     }
@@ -1378,6 +1378,7 @@ impl Slices {
         let world = world::for_session(self.world.as_ref(), test);
         let admitted = world::admit(session, world, self.tapes)?;
         let world = admitted.world.clone().unwrap_or_default();
+        world::check_recorded_from(&self.root, &world)?;
         let slice = world.slice.as_deref().ok_or_else(|| {
             invalid(
                 "a browserless session runs its test's slice, and the test's world names none: \
@@ -1610,8 +1611,6 @@ pub(crate) async fn alone(live: Arc<Live>) -> EngineResult<Live> {
 }
 
 /// What a session that runs a slice cannot do yet.
-pub(crate) const RECORDING: ToolError =
-    ToolError::NotImplemented("recording tapes in front of services, in a browser");
 pub(crate) const SNAPSHOTS: ToolError =
     ToolError::NotImplemented("snapshots in a session that runs services");
 
@@ -1688,7 +1687,7 @@ async fn begin(
 
 /// The dependency hash of the code of `slice`, which its answers are taped
 /// with. It reads every source file, so off the async threads.
-async fn code_of(root: &Path, slice: &str) -> EngineResult<String> {
+pub(crate) async fn code_of(root: &Path, slice: &str) -> EngineResult<String> {
     let (root, slice) = (root.to_path_buf(), slice.to_owned());
     let code = move || Driver::for_repo(root).slice_code(&slice);
     tokio::task::spawn_blocking(code)
@@ -1707,6 +1706,7 @@ pub(crate) struct Prepared {
     planned: Vec<Planned>,
     tape: Option<Tape>,
     tape_path: Option<String>,
+    reliance: gate::Reliance,
     /// The tape to record, and the hash of the code it is recorded from.
     recording: Option<(gate::Recording, String)>,
     load: ProbeLoad,
@@ -1751,7 +1751,10 @@ impl Prepared {
             Some(test) if recording.is_none() => gate::replayed(root, world, test)?,
             _ => (None, None),
         };
-        Prepared::with(root, world, config, planned, (tape, tape_path), recording).await
+        let path = tape_path.as_deref().unwrap_or_default();
+        let reliance = gate::Reliance::on(root, world, tape.as_ref(), path);
+        let tape = (tape, tape_path, reliance);
+        Prepared::with(root, world, config, planned, tape, recording).await
     }
 
     /// One service alone, with a tape that answers for the others.
@@ -1764,7 +1767,8 @@ impl Prepared {
         let config = world::services(root)?;
         let mut planned = plan(&config, None, root)?;
         planned.retain(|p| p.name == service);
-        let tape = (Some(tape.clone()), Some(path.to_owned()));
+        let reliance = gate::Reliance::on_checked(Some(tape), path);
+        let tape = (Some(tape.clone()), Some(path.to_owned()), reliance);
         Prepared::with(root, world, config, planned, tape, None).await
     }
 
@@ -1773,7 +1777,7 @@ impl Prepared {
         world: &World,
         config: ServicesConfig,
         planned: Vec<Planned>,
-        (tape, tape_path): (Option<Tape>, Option<String>),
+        (tape, tape_path, reliance): (Option<Tape>, Option<String>, gate::Reliance),
         recording: Option<(gate::Recording, String)>,
     ) -> EngineResult<Prepared> {
         let load = probes(root, &planned)?;
@@ -1785,6 +1789,7 @@ impl Prepared {
             planned,
             tape,
             tape_path,
+            reliance,
             recording,
             load,
             postgres,
@@ -1801,11 +1806,11 @@ impl Prepared {
             planned,
             tape,
             tape_path,
+            reliance,
             recording,
             load,
             postgres,
         } = self;
-        let provisional = gate::Provisional::of(tape.as_ref(), tape_path.as_deref());
         let (recording, code) = recording.unzip();
         let Behind {
             session,
@@ -1978,7 +1983,7 @@ impl Prepared {
             idle_timers: Mutex::new(BTreeMap::new()),
             still_at: Mutex::new(None),
             recording,
-            provisional,
+            reliance,
         };
         let ready = match failed {
             Some(e) => Err(e.into()),
