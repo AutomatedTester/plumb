@@ -3,11 +3,11 @@
 // both services. They share this file because the services' ports are fixed
 // and the files of a suite run side by side.
 import assert from "node:assert/strict";
-import { expect, type Session } from "../../../client/ts/src/index.ts";
+import { expect, type Event, type Session } from "../../../client/ts/src/index.ts";
 import type { Checkout } from "../harness/checkout.ts";
 import { apiSuite, tapelessTest, test } from "../harness/harness.ts";
 
-const { start, startUnprobed, open, openSeeded, finish, finished, compare } = apiSuite();
+const { start, startUnprobed, startTraced, open, openSeeded, finish, finished, compare } = apiSuite();
 
 const receipt = { stream: "service", process: "service:cart", kind: "job", job: "order-email" } as const;
 
@@ -106,6 +106,50 @@ tapelessTest("API: with pricing's probe switched off, paying still works and the
   // never happened.
   assert.deepEqual(events.filter((e) => e.origin?.process === "service:pricing"), []);
   await assert.rejects(session.history.never({ stream: "service", process: "service:pricing" }), /service pricing runs without a probe/);
+  const { outcome, nondeterminism } = await finished();
+  assert.equal(outcome, "pass");
+  assert.deepEqual(nondeterminism, [UNPROBED]);
+});
+
+tapelessTest("API: with pricing's probe switched off, its own OpenTelemetry spans are under the call that led to them", async () => {
+  const session = await startTraced();
+  const cart = await cartOfMugs(session);
+  const { body: saved } = await ask(session, "GET", "/api/cards");
+  const paid = await ask(session, "POST", `${cart}/checkout`, { card: saved.cards[0].id });
+  assert.equal(paid.status, 201);
+  await session.history.once({ ...receipt, phase: "finished" });
+
+  // pricing exports its spans in the background, and with no probe Plumb
+  // cannot wait for that. Reading after the receipt and one more request
+  // gives the payment's spans time to come; nothing makes them.
+  assert.equal((await ask(session, "GET", `/api/orders/${paid.body.order.number}`)).status, 200);
+
+  const { events } = await session.timeline();
+  const spans = events.filter((e) => e.stream === "span");
+  assert.deepEqual([...new Set(spans.map((e) => e.origin!.process))], ["service:pricing"]);
+  const named = (name: string) => spans.filter((e) => (e.body as { name: string }).name === name);
+  /** Where `e` belongs: the event that led to it, its trace and its parent. */
+  const place = (e: Event, parent = e.origin!.parent_span_id) => ({ cause: e.cause, trace: e.origin!.trace_id, parent });
+
+  // Pricing's part in each call is under that call. Making the cart and
+  // filling it ask pricing too; paying asks last, and once. The two calls
+  // that filling it makes share a span, the one their request came with.
+  const calls = events.filter((e) => {
+    const { url, phase } = e.body as { url?: string; phase?: string };
+    return url === "http://pricing/quote" && phase === "request";
+  });
+  const quotes = named("POST /quote");
+  assert.deepEqual(quotes.map((e) => place(e)), calls.map((e) => place(e, e.origin!.span_id)));
+  const payment = events.find((e) => e.seq === paid.seq)!.origin!.trace_id;
+  assert.equal(quotes.filter((e) => e.origin!.trace_id === payment).length, 1);
+
+  // And the query for the prices is under each quote.
+  const queries = spans.filter((e) => {
+    const { attributes } = e.body as { attributes?: Record<string, unknown> };
+    return /FROM products/.test(String(attributes?.["db.query.text"] ?? attributes?.["db.statement"]));
+  });
+  assert.deepEqual(queries.map((e) => place(e)), quotes.map((e) => place(e, e.origin!.span_id)));
+
   const { outcome, nondeterminism } = await finished();
   assert.equal(outcome, "pass");
   assert.deepEqual(nondeterminism, [UNPROBED]);
