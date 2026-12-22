@@ -12,16 +12,20 @@
 //! for an API test,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
 //! browser state, and `component.mount`, which mounts a component from
-//! `plumb.toml`'s `[components]` alone in its harness page.
+//! `plumb.toml`'s `[components]` alone in its harness page, and
+//! `graph.gaps`, what a change leaves untested.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
 mod components;
+mod gaps;
 mod gate;
+mod git;
 mod promote;
 mod slice;
 mod snapshots;
+mod trace;
 mod verdict;
 pub mod view;
 pub mod world;
@@ -38,6 +42,7 @@ use std::{
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
 use plumb_daemon::engine::{Engine, EngineResult, PromoteTarget, Session, Written};
+use plumb_protocol::protocol::{GraphGapsParams, GraphGapsResult};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
@@ -61,6 +66,9 @@ pub const PRUNE_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 
 
 /// How often opening a repo prunes it, at most.
 const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long a shutdown waits for builds and tests: what they run is
+/// killed before this, and then they have only to hear of it.
+const STOP_CEILING: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// The engine `plumb up` and the built-in daemon run.
 pub struct Wired {
@@ -432,19 +440,39 @@ impl Wired {
 
 #[async_trait]
 impl Engine for Wired {
+    /// Stops what builds and tests run, the browsers and the services, and
+    /// waits a moment for the run that was cut off to let go of the driver. Its
+    /// timeline ends as a tool error, also when nobody is left to write
+    /// more there.
     async fn shutdown(&self) {
+        let (driver, turn) = (self.driver.clone(), self.turn.clone());
+        let stopping = tokio::task::spawn_blocking(move || {
+            driver.stop();
+            drop(turn.lock());
+        });
         self.browsers.shutdown().await;
         self.slices.shutdown().await;
+        let _ = tokio::time::timeout(STOP_CEILING, stopping).await;
     }
 
     /// Opens the session's browser. When the test's world names a
     /// snapshot, restores it if it has been saved; if not, the session only
     /// builds it, so its run is not recorded as a run of the test.
+    ///
+    /// A fork runs in its test's world and replays its tape, but its run
+    /// is not the test's: the daemon replays the parent's snapshot.restore
+    /// itself, and the fork's partial run must never stand as the test's
+    /// baseline nor overwrite its tape.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
-        let key = self.snapshot_key(session).await?;
+        let forked = session.fork.is_some();
+        let key = if forked {
+            None
+        } else {
+            self.snapshot_key(session).await?
+        };
         let saved = match &key {
             None => false,
             Some(key) => match snapshots::get(&self.store, self.browsers.tapes(), &key.id()) {
@@ -455,7 +483,11 @@ impl Engine for Wired {
         };
         let building = key.is_some() && !saved;
         let run = RunOptions {
-            test: if building { None } else { session.test.clone() },
+            test: if building || forked {
+                None
+            } else {
+                session.test.clone()
+            },
             // The hash its test script gave, else the one this engine
             // was started on.
             dep_hash: session
@@ -604,6 +636,18 @@ impl Engine for Wired {
         if session.client == SessionClient::None {
             return Err(ToolError::NotImplemented("snapshots in a browserless session").into());
         }
+        // A fork's state is a replay's: saved under its test's key, it
+        // would replace the snapshot the test's own runs start from.
+        if let Some(point) = &session.fork {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {:?} is a fork of run {:?}, so it cannot save snapshot {:?}: \
+                     save snapshots from a session.new",
+                    session.id, point.run, params.name
+                ),
+            ));
+        }
         self.browsers
             .snapshot_save(&self.store, session, params)
             .await
@@ -694,6 +738,16 @@ impl Engine for Wired {
             }]));
         }
         promote::target(&self.root, session, params)
+    }
+
+    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
+        let world = self.world.clone();
+        tokio::task::spawn_blocking(move || {
+            gaps::gaps(&driver, &store, &root, world.as_ref(), &params)
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))
     }
 
     async fn write_test(

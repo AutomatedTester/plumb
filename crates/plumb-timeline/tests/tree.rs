@@ -306,6 +306,16 @@ fn tree_at_every_event_matches_a_replayed_reference() {
         );
     }
 
+    // Every third event's tree, read in one go.
+    let some: Vec<u64> = (0..expected.len() as u64).step_by(3).collect();
+    let want: Vec<_> = expected.iter().step_by(3).cloned().collect();
+    assert_eq!(store.trees_at("r1", &some).unwrap(), want);
+    assert_eq!(
+        store.trees_at("r1", &[2, 2]).unwrap(),
+        [expected[2].clone(), expected[2].clone()]
+    );
+    assert!(store.trees_at("r1", &[2, 1]).is_err(), "read forwards only");
+
     // What changed between two events, applied to the earlier tree by the
     // reference, gives the later tree.
     let n = expected.len();

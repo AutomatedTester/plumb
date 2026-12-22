@@ -13,8 +13,9 @@ use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppLifecycleParams, AppLifecycleResult, AppOpenParams,
         AppOpenResult, AssertHistoryParams, AssertResult, AssertStateParams, ClockAdvanceParams,
-        ClockAdvanceResult, ClockState, Error, ErrorKind, Method, Outcome, SessionPromoteParams,
-        SnapshotInfo, SnapshotRestoreParams, TreeDiff,
+        ClockAdvanceResult, ClockState, ComponentMountParams, ComponentMountResult, Error,
+        ErrorKind, HttpOutcome, HttpSendParams, HttpSendResult, Method, Outcome,
+        SessionPromoteParams, SnapshotInfo, SnapshotRestoreParams, TreeDiff,
     },
     validate::{errors, Schema},
 };
@@ -104,6 +105,32 @@ impl Engine for App {
         Ok(AppLifecycleResult { version: 4, seq: 9 })
     }
 
+    async fn http_send(&self, _: &Session, _: HttpSendParams) -> EngineResult<HttpSendResult> {
+        Ok(HttpSendResult {
+            outcome: HttpOutcome::Answered,
+            status: Some(201),
+            headers: None,
+            body: None,
+            text: None,
+            failure: None,
+            seq: 11,
+            bytes: 0,
+            handles: vec![],
+        })
+    }
+
+    async fn component_mount(
+        &self,
+        _: &Session,
+        p: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        Ok(ComponentMountResult {
+            version: 5,
+            url: format!("http://localhost:8080/__plumb/components/{}", p.component),
+            seq: 12,
+        })
+    }
+
     async fn snapshot_restore(
         &self,
         _: &Session,
@@ -190,6 +217,18 @@ async fn checkout(daemon: &Daemon, s: &str) {
         (
             Method::AssertState,
             json!({"session": s, "locator": {"role": "status", "name": "Broken"}, "expect": {"visible": true}}),
+        ),
+        (
+            Method::HttpSend,
+            json!({"session": s, "service": "cart", "method": "POST", "path": "/items", "headers": {"x-shop": "tea"}, "body": {"sku": "tea", "qty": 3}, "max_bytes": 4096}),
+        ),
+        (
+            Method::ComponentMount,
+            json!({"session": s, "component": "CardForm", "props": {"saved": ["Visa"]}}),
+        ),
+        (
+            Method::ComponentMount,
+            json!({"session": s, "component": "Receipt"}),
         ),
         (
             Method::AppOpen,

@@ -9,7 +9,6 @@ use std::{
 
 use plumb_protocol::{
     timeline::{trace_context, AnsweredBy, NetworkPhase},
-    tool::ToolError,
     world::{
         BodyEncoding, Fixture, FixtureResponse, NetworkMode, RequestMatch, Tape, TapeEntry,
         TapeRequest, TapeResponse, TapeStatus, World,
@@ -132,6 +131,7 @@ fn options(world: World, mode: Mode, tape: Option<Tape>, pricing: Service) -> Op
             (PRICING.into(), pricing),
         ]),
         code: Some(format!("sha256:{}", "ab".repeat(32))),
+        now_ms: None,
     }
 }
 
@@ -542,24 +542,6 @@ async fn an_answer_the_world_cannot_give_is_plumbs_failure() {
     assert!(report.refused.is_empty());
 }
 
-#[tokio::test]
-async fn a_world_with_faults_is_not_run_without_them() {
-    let world: World = serde_json::from_value(json!({
-        "faults": [{"kind": "partition", "between": [CART, PRICING]}]
-    }))
-    .unwrap();
-    let away = Service {
-        port: 1,
-        in_slice: false,
-    };
-    let started = ServiceGate::start(
-        options(world, Mode::Replay, None, away),
-        Arc::new(|_: Step| {}),
-    )
-    .await;
-    assert!(matches!(started, Err(ToolError::NotImplemented(_))));
-}
-
 /// Hears what each service did only once the gate says to wait for it.
 #[derive(Default)]
 struct Waits(Mutex<Vec<String>>);
@@ -594,5 +576,223 @@ async fn the_observer_can_hear_what_a_service_did_before_each_step() {
     assert_eq!(
         *waits.0.lock().unwrap(),
         ["cart calls", "Request", "pricing answers 1", "Response"]
+    );
+}
+
+fn with_faults(faults: serde_json::Value) -> World {
+    serde_json::from_value(json!({"seed": 7, "faults": faults})).unwrap()
+}
+
+/// A gate over a live pricing on a virtual clock at 1000 ms.
+async fn faulty(faults: serde_json::Value) -> (Arc<ServiceGate>, Steps, Arc<Mutex<Vec<String>>>) {
+    let (port, got) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let steps: Steps = Arc::default();
+    let sink = steps.clone();
+    let options = Options {
+        now_ms: Some(1000.0),
+        ..options(with_faults(faults), Mode::Replay, None, live)
+    };
+    let gate = ServiceGate::start(
+        options,
+        Arc::new(move |step: Step| sink.lock().unwrap().push(step)),
+    )
+    .await
+    .unwrap();
+    gate.begin_faults();
+    (Arc::new(gate), steps, got)
+}
+
+/// Starts a call in the background and waits until its answer is held.
+async fn held(gate: &Arc<ServiceGate>, path: &'static str) -> tokio::task::JoinHandle<String> {
+    let url = gate.url(CART, PRICING).unwrap();
+    let mut changes = gate.changes();
+    let task = tokio::spawn(async move { call(&url, "GET", path, "", "").await });
+    let holds = |gate: &ServiceGate| {
+        let wanted = format!("http://pricing{path}");
+        let open = gate.open_calls();
+        open.iter().any(|c| c.url == wanted && c.held.is_some())
+    };
+    while !holds(gate) {
+        changes.changed().await.unwrap();
+    }
+    task
+}
+
+#[tokio::test]
+async fn a_partition_and_a_drop_end_a_call_before_it_reaches_its_service() {
+    let (gate, steps, got) = faulty(json!([
+        {"kind": "drop", "times": 1, "match": {"url": "http://pricing/quote"}}
+    ]))
+    .await;
+    let url = gate.url(CART, PRICING).unwrap();
+    assert_eq!(call(&url, "GET", "/quote", "", "").await, "");
+    assert!(got.lock().unwrap().is_empty());
+    assert!(!call(&url, "GET", "/quote", "", "").await.is_empty());
+    let steps = steps.lock().unwrap().clone();
+    let phases: Vec<_> = steps.iter().map(|s| (s.phase, s.faults.len())).collect();
+    assert_eq!(
+        phases,
+        [
+            (NetworkPhase::Request, 1),
+            (NetworkPhase::Error, 1),
+            (NetworkPhase::Request, 0),
+            (NetworkPhase::Response, 0)
+        ]
+    );
+    assert_eq!(steps[1].error.as_deref(), Some("connection reset"));
+
+    let split = json!([{"kind": "partition", "between": [PRICING, CART]}]);
+    let (gate, steps, got) = faulty(split).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    assert_eq!(call(&url, "GET", "/quote", "", "").await, "");
+    assert!(got.lock().unwrap().is_empty());
+    let error = steps.lock().unwrap()[1].error.clone();
+    assert_eq!(error.as_deref(), Some("unreachable"));
+    // A request a test sends in is no call between the two.
+    let out = Outgoing {
+        service: PRICING.into(),
+        method: "GET".into(),
+        path: "/quote".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        trace: trace_context(0, "a1"),
+    };
+    assert_eq!(gate.send(out).await.unwrap().status, 200);
+}
+
+#[tokio::test]
+async fn a_late_answer_waits_for_the_virtual_clock() {
+    let slow = json!([{"kind": "latency", "ms": 250, "match": {"url": "*"}}]);
+    let (gate, steps, got) = faulty(slow).await;
+    let task = held(&gate, "/quote").await;
+    assert_eq!(got.lock().unwrap().len(), 1, "the service answered");
+    assert_eq!(
+        steps.lock().unwrap().len(),
+        1,
+        "but its caller has not heard"
+    );
+    assert_eq!(gate.next_due(), Some(1250.0));
+    assert!(!gate.release_due(1249.0));
+    gate.set_now(1250.0);
+    assert!(gate.release_due(1250.0));
+    assert!(task.await.unwrap().ends_with("{}"));
+    assert_eq!(gate.next_due(), None);
+}
+
+#[tokio::test]
+async fn reordered_answers_go_out_one_by_one_in_an_order_the_seed_draws() {
+    // More of them than the window: which go out first is drawn too.
+    let mut orders = Vec::new();
+    for paths in [["/a", "/b", "/c"], ["/c", "/a", "/b"], ["/b", "/c", "/a"]] {
+        let mix = json!([{"kind": "reorder", "window": 2, "match": {"url": "*"}}]);
+        let (gate, steps, _) = faulty(mix).await;
+        let mut tasks = Vec::new();
+        for path in paths {
+            tasks.push(held(&gate, path).await);
+        }
+        let mut changes = gate.changes();
+        for left in (0..3).rev() {
+            assert!(gate.release_reordered());
+            while gate.open_calls().len() > left {
+                changes.changed().await.unwrap();
+            }
+        }
+        assert!(!gate.release_reordered());
+        for task in tasks {
+            assert!(!task.await.unwrap().is_empty());
+        }
+        let steps = steps.lock().unwrap();
+        let answered = steps.iter().filter(|s| s.phase == NetworkPhase::Response);
+        orders.push(answered.map(|s| s.url.clone()).collect::<Vec<_>>());
+    }
+    assert_eq!(orders[0], orders[1]);
+    assert_eq!(orders[0], orders[2]);
+}
+
+#[tokio::test]
+async fn a_faulted_call_is_never_taped() {
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let once = json!([{"kind": "latency", "ms": 1, "match": {"url": "*/slow"}}]);
+    let (gate, _) = gate(with_faults(once), Mode::Record, None, live).await;
+    gate.begin_faults();
+    let url = gate.url(CART, PRICING).unwrap();
+    // On real time it is only late.
+    assert!(!call(&url, "GET", "/slow", "", "").await.is_empty());
+    assert!(!call(&url, "GET", "/quote", "", "").await.is_empty());
+    let report = gate.stop().await;
+    let taped: Vec<_> = report.recorded.iter().map(|e| &*e.request.url).collect();
+    assert_eq!(taped, ["http://pricing/quote"]);
+    assert!(report.incomplete.is_empty() && report.tool_errors.is_empty());
+}
+
+#[tokio::test]
+async fn faults_begin_when_told_so_that_services_can_start() {
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    let first = json!([{"kind": "drop", "times": 1, "match": {"url": "*"}}]);
+    let (gate, _) = gate(with_faults(first), Mode::Replay, None, live).await;
+    let url = gate.url(CART, PRICING).unwrap();
+    assert!(!call(&url, "GET", "/healthz", "", "").await.is_empty());
+    gate.begin_faults();
+    assert_eq!(call(&url, "GET", "/quote", "", "").await, "");
+}
+
+#[tokio::test]
+async fn a_fault_that_names_no_declared_service_is_a_tool_error() {
+    let away = Service {
+        port: 1,
+        in_slice: false,
+    };
+    for fault in [
+        json!({"kind": "partition", "between": [CART, "pricng"]}),
+        json!({"kind": "drop", "match": {"url": "*", "from": "pricng"}}),
+    ] {
+        let options = options(with_faults(json!([fault])), Mode::Replay, None, away);
+        let started = ServiceGate::start(options, Arc::new(|_: Step| {})).await;
+        let error = started.err().unwrap().to_string();
+        assert!(error.contains("pricng"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn answers_due_together_go_by_what_was_asked_and_a_caller_that_leaves_is_forgotten() {
+    let slow = json!([{"kind": "latency", "ms": 10, "match": {"url": "*"}}]);
+    let (gate, steps, _) = faulty(slow).await;
+    let (b, a) = (held(&gate, "/b").await, held(&gate, "/a").await);
+    let gone = held(&gate, "/c").await;
+    let mut changes = gate.changes();
+    gone.abort();
+    while gate.held() == 3 {
+        changes.changed().await.unwrap();
+    }
+    gate.set_now(1010.0);
+    for left in [1, 0] {
+        assert!(gate.release_due(1010.0));
+        while gate.open_calls().len() > left {
+            changes.changed().await.unwrap();
+        }
+    }
+    assert!(!a.await.unwrap().is_empty() && !b.await.unwrap().is_empty());
+    let steps = steps.lock().unwrap();
+    let ends = steps.iter().filter(|s| s.phase != NetworkPhase::Request);
+    let ends: Vec<_> = ends.map(|s| (s.phase, &s.url[14..])).collect();
+    assert_eq!(
+        ends,
+        [
+            (NetworkPhase::Error, "/c"),
+            (NetworkPhase::Response, "/a"),
+            (NetworkPhase::Response, "/b")
+        ]
     );
 }

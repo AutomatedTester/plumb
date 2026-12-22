@@ -231,3 +231,18 @@ test("a finding read back from a handle that is not a finding is Plumb's failure
   );
   await assert.rejects(closeFinding(daemon, script), PlumbToolError);
 });
+
+test("the promoted test's run can be narrowed to its package", async () => {
+  // Without a filter, test.run reruns every affected test in the
+  // repository, which may be most of it.
+  const daemon = new FakeDaemon();
+  upToEnd(daemon);
+  daemon.answers.push(
+    { outcome: "pass", run: "r2", items: [{ name: "@x/app::pays by card", outcome: "pass" }] },
+    { base: BASE, unexercised: [elsewhere], bytes: 200, handles: [] },
+  );
+  const closed = await closeFinding(daemon, { ...script, filter: "npm:@x/app" });
+  assert.equal(closed.closed, true);
+  const run = daemon.calls.find((c) => c.method === "test.run");
+  assert.deepEqual(run?.params, { selection: "affected", filter: "npm:@x/app" });
+});

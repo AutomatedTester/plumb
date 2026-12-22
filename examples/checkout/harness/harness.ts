@@ -16,7 +16,7 @@ import { after, afterEach, before, test as nodeTest, type TestContext } from "no
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import { PlumbClient, Session, type Caller, type SessionSnapshot } from "../../../client/ts/src/index.ts";
+import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
 import { startApp, type App } from "./app.ts";
@@ -164,12 +164,20 @@ export function checkoutSuite(): () => Promise<Checkout> {
   };
 }
 
-/** Registers setup and teardown for tests of the services' API, and returns
- * how to start the running test's session: no browser, the slice its world
- * names in the root plumb.toml, and databases of its own. The services
- * listen on their declared ports, so each test ends its session before the
- * next starts one. */
-export function apiSuite(): () => Promise<Session> {
+export interface ApiSuite {
+  /** Starts the running test's session: no browser, the slice its world
+   * names in the root plumb.toml, and databases of its own. The services
+   * listen on their declared ports, so a test that starts a second one
+   * finishes the first. */
+  start(): Promise<Session>;
+  /** Ends the running session, before the test does. */
+  finish(): Promise<void>;
+  /** Where two finished runs first differ, if they do. */
+  compare(run: string, baseline: string): Promise<Methods["timeline.diverge"]["result"]>;
+}
+
+/** Registers setup and teardown for tests of the services' API. */
+export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
   let client: PlumbClient | undefined;
   let session: Session | undefined;
@@ -177,22 +185,27 @@ export function apiSuite(): () => Promise<Session> {
   before(async () => {
     if (!skipApi) client = await PlumbClient.connect(await startDaemon(bin!, children));
   });
-  afterEach(async () => {
+  const finish = async () => {
     const ending = session;
     session = undefined;
     await ending?.end();
-  });
+  };
+  afterEach(finish);
   after(() => {
     client?.close();
     for (const child of children) child.kill();
   });
 
-  return async () => {
-    const title = running.getStore();
-    if (title === undefined) throw new Error("start the API's session inside a suite test");
-    session = await Session.start(client!, { client: "none", test: `@plumb/checkout::${title}` });
-    opened = session;
-    return session;
+  return {
+    async start() {
+      const title = running.getStore();
+      if (title === undefined) throw new Error("start the API's session inside a suite test");
+      session = await Session.start(client!, { client: "none", test: `@plumb/checkout::${title}` });
+      opened = session;
+      return session;
+    },
+    finish,
+    compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
   };
 }
 
