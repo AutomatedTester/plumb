@@ -42,7 +42,7 @@ use plumb_protocol::{
         HttpSentEvent, NetworkBody, NetworkPhase, Origin, PlumbSource, RunOutcome, Stream,
     },
     tool::{ToolError, ToolResult},
-    world::{NetworkMode, Tape, World},
+    world::{NetworkMode, Tape, TapeRequest, World},
 };
 use plumb_service::{
     env::{Environment, ProbeLoad},
@@ -1517,16 +1517,27 @@ impl Slices {
     ) -> EngineResult<Option<Result<Answer, SendError>>> {
         let live = self.live_of(session)?;
         let answer = live.exchange(params, headers, body, &self.stopping).await?;
-        if let Some(call) = live.gate.refused().first() {
-            let why = format!(
-                "the tape has no answer for the service's own call {call}: record the test again"
-            );
-            return Err(internal(why).into());
-        }
         match live.gate.tool_errors().into_iter().next() {
             Some(why) => Err(internal(why).into()),
             None => Ok(answer),
         }
+    }
+
+    /// The first of the services' own calls that nothing answered, named
+    /// `METHOD url`.
+    pub(crate) fn refused(&self, session: &Session) -> EngineResult<Option<String>> {
+        let refused = self.live_of(session)?.gate.refused();
+        Ok(refused.into_iter().next())
+    }
+
+    /// The services' own calls that the tape answered, after the first
+    /// `seen`: each entry, and what the call asked.
+    pub(crate) fn asked_of_tape(
+        &self,
+        session: &Session,
+        seen: usize,
+    ) -> EngineResult<Vec<(usize, TapeRequest)>> {
+        Ok(self.live_of(session)?.gate.asked_of_tape(seen))
     }
 
     /// Fails the session's run, for what its caller found.
