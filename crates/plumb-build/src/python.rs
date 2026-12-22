@@ -29,7 +29,7 @@ use plumb_protocol::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{files, junit, BuildAdapter, Target, TargetKind};
+use crate::{files, junit, BuildAdapter, Commands, Target, TargetKind};
 
 const PREFIX: &str = "py:";
 
@@ -54,6 +54,7 @@ pub const SKIP_ALWAYS: &[&str] = &["__pycache__"];
 pub struct Python {
     root: PathBuf,
     python: OsString,
+    commands: Commands,
 }
 
 impl Python {
@@ -66,6 +67,7 @@ impl Python {
         Python {
             root: root.into(),
             python,
+            commands: Commands::default(),
         }
     }
 
@@ -97,6 +99,10 @@ impl Python {
 impl BuildAdapter for Python {
     fn name(&self) -> &str {
         "python"
+    }
+
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
@@ -177,7 +183,7 @@ impl BuildAdapter for Python {
                 .args(&sources)
                 .current_dir(&p.dir)
                 .stdin(Stdio::null());
-            let out = run(&mut cmd)?;
+            let out = run(&self.commands, &mut cmd)?;
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
@@ -428,7 +434,7 @@ impl Python {
                 .arg(&venv)
                 .current_dir(&p.dir)
                 .stdin(Stdio::null());
-            let out = run(&mut cmd).map_err(|e| e.to_string())?;
+            let out = run(&self.commands, &mut cmd).map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("cannot create {VENV}: {}", failure(&out)));
             }
@@ -461,7 +467,7 @@ impl Python {
             .args(&args)
             .current_dir(&p.dir)
             .stdin(Stdio::null());
-            let out = run(&mut cmd).map_err(|e| e.to_string())?;
+            let out = run(&self.commands, &mut cmd).map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("pip install failed: {}", failure(&out)));
             }
@@ -526,7 +532,7 @@ impl Python {
         for n in &p.nested {
             cmd.arg(format!("--ignore={}", n.display()));
         }
-        let out = run(&mut cmd)?;
+        let out = run(&self.commands, &mut cmd)?;
         // Exit code 5: no tests were collected.
         if out.status.code() == Some(5) {
             return Ok(Vec::new());
@@ -794,9 +800,10 @@ fn find<'a>(projects: &'a [Project], target: &str) -> ToolResult<&'a Project> {
         .ok_or_else(|| internal(format!("no Python project named {name}")))
 }
 
-fn run(cmd: &mut Command) -> ToolResult<Output> {
+fn run(commands: &Commands, cmd: &mut Command) -> ToolResult<Output> {
     let program = cmd.get_program().to_string_lossy().to_string();
-    crate::timing::output("python", cmd).map_err(|e| internal(format!("cannot run {program}: {e}")))
+    crate::timing::output(commands, "python", cmd, None)
+        .map_err(|e| internal(format!("cannot run {program}: {e}")))
 }
 
 fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {

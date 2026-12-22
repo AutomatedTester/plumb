@@ -56,6 +56,9 @@ pub const PRUNE_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 
 
 /// How often opening a repo prunes it, at most.
 const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long a shutdown waits for builds and tests: ten seconds for what they
+/// run to stop, and a moment for the run to be written.
+const STOP_CEILING: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The engine `plumb up` and the built-in daemon run.
 pub struct Wired {
@@ -413,8 +416,16 @@ impl Wired {
 
 #[async_trait]
 impl Engine for Wired {
+    /// Stops what builds and tests run, then the browsers, and waits a
+    /// moment for the run that was going to say how it ended.
     async fn shutdown(&self) {
+        let (driver, turn) = (self.driver.clone(), self.turn.clone());
+        let stopping = tokio::task::spawn_blocking(move || {
+            driver.stop();
+            drop(turn.lock());
+        });
         self.browsers.shutdown().await;
+        let _ = tokio::time::timeout(STOP_CEILING, stopping).await;
     }
 
     /// Opens the session's browser. When the test's world names a

@@ -20,7 +20,7 @@ use crate::components::Components;
 use crate::graph::Graph;
 use crate::npm::Npm;
 use crate::python::Python;
-use crate::{files, world, BuildAdapter, Target};
+use crate::{files, world, BuildAdapter, Commands, Target};
 
 /// What one build or test call did.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +59,8 @@ pub struct Driver {
     root: PathBuf,
     state_dir: PathBuf,
     adapters: Vec<Box<dyn BuildAdapter>>,
+    /// The commands the adapters run.
+    commands: Commands,
 }
 
 impl Driver {
@@ -69,6 +71,7 @@ impl Driver {
             state_dir: root.join("target").join("plumb"),
             root,
             adapters: Vec::new(),
+            commands: Commands::default(),
         }
     }
 
@@ -99,7 +102,8 @@ impl Driver {
         driver
     }
 
-    pub fn with_adapter(mut self, adapter: impl BuildAdapter + 'static) -> Driver {
+    pub fn with_adapter(mut self, mut adapter: impl BuildAdapter + 'static) -> Driver {
+        adapter.run_among(self.commands.clone());
         self.adapters.push(Box::new(adapter));
         self
     }
@@ -107,6 +111,13 @@ impl Driver {
     pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Driver {
         self.state_dir = dir.into();
         self
+    }
+
+    /// Stops the commands its adapters run, with all they started, and runs
+    /// no more. A build or test they were part of ends as a tool error.
+    /// Returns once they have gone, up to ten seconds later.
+    pub fn stop(&self) {
+        self.commands.stop();
     }
 
     pub fn root(&self) -> &Path {

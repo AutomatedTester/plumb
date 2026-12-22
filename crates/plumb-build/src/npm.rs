@@ -15,7 +15,7 @@ use plumb_protocol::{
 };
 use serde::Deserialize;
 
-use crate::{files, junit, BuildAdapter, Target, TargetKind};
+use crate::{files, junit, BuildAdapter, Commands, Target, TargetKind};
 
 /// Files at the workspace root that feed every package's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -32,6 +32,7 @@ pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx",
 pub struct Npm {
     root: PathBuf,
     npm: OsString,
+    commands: Commands,
 }
 
 impl Npm {
@@ -39,6 +40,7 @@ impl Npm {
         Npm {
             root: root.into(),
             npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
+            commands: Commands::default(),
         }
     }
 }
@@ -46,6 +48,10 @@ impl Npm {
 impl BuildAdapter for Npm {
     fn name(&self) -> &str {
         "npm"
+    }
+
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
@@ -304,7 +310,8 @@ impl Npm {
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
         }
-        crate::timing::output("npm", &mut cmd).map_err(|e| internal(format!("cannot run npm: {e}")))
+        crate::timing::output(&self.commands, "npm", &mut cmd, None)
+            .map_err(|e| internal(format!("cannot run npm: {e}")))
     }
 }
 

@@ -13,7 +13,7 @@ use plumb_protocol::{
 };
 use serde::Deserialize;
 
-use crate::{files, junit, BuildAdapter, Target, TargetKind};
+use crate::{files, junit, BuildAdapter, Commands, Target, TargetKind};
 
 /// Files at the workspace root that feed every crate's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -37,6 +37,7 @@ pub enum TestRunner {
 pub struct Cargo {
     root: PathBuf,
     cargo: OsString,
+    commands: Commands,
     runner: TestRunner,
     #[cfg(test)]
     env_for_test: Option<(&'static str, &'static str)>,
@@ -63,6 +64,7 @@ impl Cargo {
         Cargo {
             root: root.into(),
             cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            commands: Commands::default(),
             runner,
             #[cfg(test)]
             env_for_test: None,
@@ -77,6 +79,10 @@ impl Cargo {
 impl BuildAdapter for Cargo {
     fn name(&self) -> &str {
         "cargo"
+    }
+
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
@@ -339,7 +345,7 @@ impl Cargo {
             .args(args)
             .current_dir(&self.root)
             .stdin(Stdio::null());
-        crate::timing::output("cargo", &mut cmd)
+        crate::timing::output(&self.commands, "cargo", &mut cmd, None)
             .map_err(|e| internal(format!("cannot run cargo: {e}")))
     }
 
