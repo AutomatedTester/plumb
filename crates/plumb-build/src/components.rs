@@ -487,7 +487,7 @@ impl BuildAdapter for Components {
                 entries.push(self.file(name, "test", t)?);
             }
             for entry in &entries {
-                let (files, imported) = closure(&root, entry);
+                let (files, imported) = closure(&root, [entry.clone()]);
                 inputs.extend(files);
                 packages.extend(imported);
             }
@@ -815,7 +815,7 @@ fn compile(
 }
 
 /// The lockfiles that pin the packages a bundle takes.
-const LOCKFILES: &[&str] = &[
+pub(crate) const LOCKFILES: &[&str] = &[
     "package-lock.json",
     "npm-shrinkwrap.json",
     "yarn.lock",

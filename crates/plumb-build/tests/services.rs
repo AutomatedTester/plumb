@@ -13,8 +13,8 @@ use plumb_protocol::{
 };
 
 /// One suite, `npm:@shop/app`, a client library of its, and pricing's own
-/// Python package.
-struct Fake(PathBuf);
+/// Python package, made with a runtime of some version.
+struct Fake(PathBuf, &'static str);
 
 impl BuildAdapter for Fake {
     fn name(&self) -> &str {
@@ -26,11 +26,21 @@ impl BuildAdapter for Fake {
             kind: TargetKind::Library,
             inputs: inputs.iter().map(|i| self.0.join(i)).collect(),
             deps: deps.iter().map(|d| d.to_string()).collect(),
-            stamps: vec![],
+            stamps: vec![format!("runtime {}", self.1)],
         };
         Ok(vec![
-            target("npm:@shop/app", &["app/package.json"], &[]),
-            target("npm:@shop/lib", &["lib/index.ts"], &[]),
+            target("npm:@shop/app", &["app/package.json", "app/test.ts"], &[]),
+            target(
+                "npm:@shop/lib",
+                &[
+                    "lib/package.json",
+                    "lib/index.ts",
+                    "lib/tapes/a.json",
+                    "lib/kept/tapes/b.json",
+                ],
+                &["npm:@shop/deep"],
+            ),
+            target("npm:@shop/deep", &["deep.ts"], &["npm:@shop/lib"]),
             target("npm:@shop/other", &["lib/other.ts"], &[]),
             target(
                 "py:pricing",
@@ -100,7 +110,10 @@ fn repo() -> tempfile::TempDir {
             "import '../../shared.ts';\nimport '@shop/lib';\nimport '@shop/app';\n",
         ),
         ("app/cart/src/page.html", "<p>"),
-        ("app/cart/tapes/a.json", "{}"),
+        ("app/tapes/a.json", "{}"),
+        ("app/cart/tapes/code.ts", ""),
+        ("package-lock.json", "{}"),
+        ("pricing/poetry.lock", ""),
         ("app/cart/dist/built.js", "1"),
         ("app/shared.ts", "import './deeper.ts';"),
         ("app/deeper.ts", ""),
@@ -108,7 +121,11 @@ fn repo() -> tempfile::TempDir {
         ("app/db/001.sql", "create table a ();"),
         ("app/seed.ts", "import './rows.json';"),
         ("app/rows.json", "[]"),
+        ("lib/package.json", "{}"),
         ("lib/index.ts", ""),
+        ("lib/tapes/a.json", "{}"),
+        ("lib/kept/tapes/b.json", "{}"),
+        ("deep.ts", ""),
         ("lib/other.ts", ""),
         ("pricing/pyproject.toml", ""),
         ("pricing/app.py", ""),
@@ -127,7 +144,7 @@ fn write(root: &Path, path: &str, text: &str) {
 
 fn graph(root: &Path) -> ToolResult<Graph> {
     Driver::new(root)
-        .with_adapter(Fake(root.to_path_buf()))
+        .with_adapter(Fake(root.to_path_buf(), "1"))
         .graph()
 }
 
@@ -173,29 +190,114 @@ fn a_change_to_a_service_reaches_the_tests_that_run_it() {
         "app/shared.ts",
         "app/deeper.ts",
         "lib/index.ts",
+        "deep.ts",
+        "package-lock.json",
+        // A directory of its own that only sounds like a tape's.
+        "app/cart/tapes/code.ts",
     ] {
         assert_eq!(moved(path, "// changed"), ALL_OF_CART, "{path}");
     }
-    // Its tests' tapes, its output and what it does not import are no code
-    // of its own. The package it is part of has them as inputs, or not.
+    // What a tool writes there, and the tapes of a package it imports, are
+    // no code of its own.
     for path in [
-        "app/cart/tapes/a.json",
         "app/cart/dist/built.js",
-        "app/test.ts",
+        "app/cart/node_modules/pg/index.js",
+        "app/cart/.cache/x",
+        "lib/tapes/a.json",
+        "pricing/pricing.egg-info/PKG-INFO",
+        "pricing/build/lib/app.py",
+        "pricing/env/pyvenv.cfg",
     ] {
         assert_eq!(moved(path, "// changed"), [""; 0], "{path}");
     }
+    // Nor is the rest of the package it is part of.
+    assert_eq!(moved("app/test.ts", "// changed"), ["npm:@shop/app"]);
 }
 
 #[test]
 fn a_service_that_is_a_package_depends_on_what_that_package_needs() {
-    for path in ["pricing/app.py", "money.py"] {
+    for path in ["pricing/app.py", "money.py", "pricing/poetry.lock"] {
         assert_eq!(
             moved(path, "# changed"),
             ["npm:@shop/app", "service:pricing", "slice:all"],
             "{path}"
         );
     }
+}
+
+/// The hashes of the slices, with `toml` for `plumb.toml` and `edits` made.
+fn slices(toml: &str, runtime: &'static str, edits: &[(&str, &str)]) -> Vec<String> {
+    let dir = repo();
+    write(dir.path(), "plumb.toml", toml);
+    for (path, text) in edits {
+        write(dir.path(), path, text);
+    }
+    let driver = Driver::new(dir.path()).with_adapter(Fake(dir.path().to_path_buf(), runtime));
+    let code = |slice| driver.slice_code(slice).unwrap();
+    vec![code("all"), code("cart")]
+}
+
+#[test]
+fn a_slice_s_hash_is_the_same_on_every_machine() {
+    assert_eq!(slices(TOML, "1", &[]), slices(TOML, "2", &[]));
+}
+
+#[test]
+fn a_tapes_directory_is_where_the_world_or_an_override_puts_it() {
+    let tape = [("lib/kept/tapes/b.json", "[]")];
+    assert_ne!(slices(TOML, "1", &[]), slices(TOML, "1", &tape));
+    let world = "[world]\ntapes = { dir = \"./kept/tapes\" }\n";
+    let world = TOML.replace("[world]\n", world);
+    assert_eq!(slices(&world, "1", &[]), slices(&world, "1", &tape));
+    let one = "slice = \"all\"\ntapes = { dir = \"kept/tapes\" }";
+    let one = TOML.replace("slice = \"all\"", one);
+    assert_eq!(slices(&one, "1", &[]), slices(&one, "1", &tape));
+}
+
+#[test]
+fn a_service_in_part_of_a_python_project_depends_on_what_the_project_needs() {
+    let toml = TOML.replace("dir = \"pricing\"", "dir = \"pricing/src\"");
+    let app = ("pricing/src/app.py", "");
+    let before = slices(&toml, "1", &[app]);
+    let after = slices(&toml, "1", &[app, ("money.py", "# changed")]);
+    assert_ne!(before[0], after[0]);
+}
+
+#[test]
+fn a_service_without_a_directory_is_the_repository_s_code() {
+    let toml = TOML.replace("dir = \"pricing\"\n", "");
+    let before = slices(&toml, "1", &[]);
+    // Neither what is built in its packages, nor where a service listens.
+    let elsewhere = toml.replace("port = 4002", "port = 5002");
+    for path in [
+        "app/dist/x.js",
+        "app/node_modules/pg/index.js",
+        "app/tapes/a.json",
+    ] {
+        assert_eq!(slices(&elsewhere, "1", &[(path, "1")]), before, "{path}");
+    }
+    assert_ne!(slices(&toml, "1", &[("new.py", "")]), before);
+}
+
+#[test]
+fn a_service_run_from_what_its_package_builds_is_that_package_s_code() {
+    let toml = TOML.replace("dir = \"app/cart\"", "dir = \"app/dist/server\"");
+    // It need not be built yet.
+    let before = slices(&toml, "1", &[]);
+    let built = [("app/dist/server/main.js", "1")];
+    assert_eq!(slices(&toml, "1", &built), before);
+    assert_ne!(slices(&toml, "1", &[("app/test.ts", "1")]), before);
+}
+
+#[test]
+fn a_target_that_builds_a_fixture_stays_a_node_of_its_own() {
+    let dir = repo();
+    let page = "[world]\n[world.fixtures.page]\nmatch = { url = \"http://app/\" }\n\
+                response = { file = \"app/dist/index.html\" }\n";
+    write(dir.path(), "plumb.toml", &TOML.replace("[world]\n", page));
+    let graph = graph(dir.path()).unwrap();
+    assert!(graph.node("npm:@shop/app").is_some());
+    assert!(graph.node("world:fixture:page").is_some());
 }
 
 #[test]
@@ -256,7 +358,7 @@ fn a_table_that_names_what_is_not_there_is_refused() {
 #[test]
 fn a_slice_s_code_is_named_by_its_node() {
     let dir = repo();
-    let driver = Driver::new(dir.path()).with_adapter(Fake(dir.path().to_path_buf()));
+    let driver = Driver::new(dir.path()).with_adapter(Fake(dir.path().to_path_buf(), "1"));
     let graph = driver.graph().unwrap();
     let node = graph.node("slice:cart").unwrap();
     assert_eq!(driver.slice_code("cart").unwrap(), node.hash);
