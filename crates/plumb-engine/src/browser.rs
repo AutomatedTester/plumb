@@ -606,10 +606,22 @@ impl Browsers {
             )
         })?;
         let open_world = open;
+        if let Some(world) = &world {
+            world::check_recorded_from(&self.root, world)?;
+        }
+        // What an open world's services answer is never taped.
+        let services = world.as_ref().is_some_and(|w| w.slice.is_some());
+        let mode = match services && open {
+            true => plumb_world::gate::Mode::Replay,
+            false => self.tapes,
+        };
         let slice = match world.as_ref().and_then(|w| Some((w, w.slice.as_deref()?))) {
-            Some(_) if recording => return Err(slice::RECORDING.into()),
             Some((w, _)) if w.snapshot.is_some() => return Err(slice::SNAPSHOTS.into()),
-            Some((world, name)) => Some(Prepared::new(&self.root, name, tape, world, None).await?),
+            Some((world, name)) => {
+                let started_at =
+                    (mode == plumb_world::gate::Mode::Record).then_some(&*run.started_at);
+                Some(Prepared::new(&self.root, name, tape, world, started_at).await?)
+            }
             None => None,
         };
         // Chrome first: a session that cannot start leaves no run behind,
@@ -710,7 +722,7 @@ impl Browsers {
                         world,
                         &self.root,
                         tape,
-                        self.tapes,
+                        mode,
                         &started_at,
                         services,
                     )
@@ -834,7 +846,7 @@ impl Browsers {
             if !finished.refused.is_empty() {
                 live.verdict.fail();
             }
-            if let Some(what) = &finished.provisional {
+            for what in &finished.relies_on {
                 let _ = live.writer.declare_nondeterminism(what);
             }
             for e in &finished.tool_errors {
@@ -850,6 +862,11 @@ impl Browsers {
             }
         }
         if let Some(slice) = slice {
+            // All the page asked is on it now. A session that lost some of
+            // it leaves the tape there is as it was.
+            if live.verdict.outcome() != RunOutcome::ToolError {
+                slice.keep_tape();
+            }
             match slice::alone(slice).await {
                 Ok(slice) => live.verdict.and(slice.stop().await),
                 Err(e) => {

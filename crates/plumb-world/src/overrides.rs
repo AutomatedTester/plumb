@@ -21,9 +21,8 @@ pub fn for_test(world: &World, test: &str) -> World {
         }
         if let Some(tapes) = &o.tapes {
             let mine = out.tapes.get_or_insert_with(Default::default);
-            if tapes.dir.is_some() {
-                mine.dir.clone_from(&tapes.dir);
-            }
+            replace(&mut mine.dir, &tapes.dir);
+            replace(&mut mine.slice, &tapes.slice);
         }
         replace(&mut out.pass_through, &o.pass_through);
         replace(&mut out.polls, &o.polls);

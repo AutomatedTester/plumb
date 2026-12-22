@@ -196,6 +196,8 @@ struct State {
     added: Vec<(String, Fixture)>,
     /// Record mode: one slot per request sent, filled when it completes.
     slots: Vec<Option<TapeEntry>>,
+    /// In front of services, each slot's place on their recording.
+    places: Vec<u64>,
     waiting: HashMap<(String, u64), (usize, TapeRequest)>,
     /// Redirect hops due next, by request and redirect count: each is
     /// settled once the browser announces the hop, sends its response, or
@@ -347,6 +349,8 @@ pub struct Interceptor {
     subscription: Option<String>,
     task: Option<JoinHandle<()>>,
     stop: Option<oneshot::Sender<()>>,
+    /// The slice the page is in front of.
+    services: Option<Arc<ServiceGate>>,
 }
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
@@ -372,17 +376,14 @@ impl Interceptor {
 
     /// Starts gating in front of a slice: a request that names one of its
     /// services ([`ServiceGate::names`]) is answered by the service, before
-    /// any fixture or tape.
+    /// any fixture or tape. In record mode everything the page asked is on the
+    /// services' own recording once this has stopped
+    /// ([`ServiceGate::take_recorded`]), so the tape has one order.
     pub async fn before<B: HasBidi>(
         owner: Arc<B>,
         options: Options,
         services: Arc<ServiceGate>,
     ) -> ToolResult<Self> {
-        if options.mode == Mode::Record {
-            return Err(ToolError::NotImplemented(
-                "recording tapes in front of services",
-            ));
-        }
         Self::begin(owner, options, Some(services)).await
     }
 
@@ -402,6 +403,7 @@ impl Interceptor {
             subscription: None,
             task: None,
             stop: None,
+            services: services.clone(),
         };
         if options.world.network == Some(NetworkMode::Open) && services.is_none() {
             return Ok(me);
@@ -448,6 +450,8 @@ impl Interceptor {
                     request_bodies = true;
                     collector
                 }
+                // What a page sends to a service has to be handed on.
+                Err(e) if services.is_some() => return Err(e.into()),
                 Err(_) => collect(json!(["response"])).await?,
             };
             me.collector = collector["collector"].as_str().map(str::to_owned);
@@ -480,7 +484,7 @@ impl Interceptor {
         let (answers, answered) = mpsc::unbounded_channel();
         let task = Task {
             owner,
-            services,
+            services: services.clone(),
             answers,
             asking: JoinSet::new(),
             asked: HashMap::new(),
@@ -488,7 +492,8 @@ impl Interceptor {
             state,
             progress: me.progress.clone(),
             resume: me.resume.clone(),
-            holds: options.mode == Mode::Replay,
+            holds: options.mode == Mode::Replay || services.is_some(),
+            recording: options.mode == Mode::Record,
             queue: VecDeque::new(),
             released: None,
             gate,
@@ -638,19 +643,30 @@ impl Interceptor {
                 "{hop} reached the network without passing the gate (a browser gap)"
             ));
         }
-        let incomplete = state
-            .waiting
-            .values()
-            .map(|(slot, r)| (*slot, (r.method.clone(), r.url.clone())))
-            .collect::<BTreeMap<_, _>>()
-            .into_values()
-            .collect();
+        let mut waiting = BTreeMap::new();
+        for (slot, request) in state.waiting.values() {
+            waiting.insert(*slot, request.clone());
+        }
+        let mut slots: Vec<_> = state.slots.drain(..).collect();
+        if let Some(services) = &self.services {
+            let places = std::mem::take(&mut state.places);
+            let page = places.into_iter().zip(slots.drain(..)).enumerate();
+            let page = page.filter_map(|(slot, (place, entry))| {
+                let asked = match &entry {
+                    Some(entry) => entry.request.clone(),
+                    None => waiting.remove(&slot)?,
+                };
+                Some((place, asked, entry))
+            });
+            services.tape(page.collect());
+        }
+        let incomplete = waiting.into_values().map(|r| (r.method, r.url));
         tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
         Report {
             // Kept, not taken: `Verdicts` still answers after stop.
             handled: state.handled.clone(),
-            recorded: state.slots.drain(..).flatten().collect(),
-            incomplete,
+            recorded: slots.into_iter().flatten().collect(),
+            incomplete: incomplete.collect(),
             tool_errors,
         }
     }
@@ -1243,8 +1259,10 @@ struct Task {
     state: Arc<Mutex<State>>,
     progress: Arc<Notify>,
     resume: Arc<Notify>,
-    /// Whether responses the gate gives are held (replay).
+    /// Whether responses the gate gives are held: in replay, and in front
+    /// of services.
     holds: bool,
+    recording: bool,
     /// Held responses, in the order their requests were sent.
     queue: VecDeque<Held>,
     /// The released response the browser is still delivering, and when
@@ -1498,9 +1516,11 @@ impl Task {
                 onwards(),
             ),
             Ok(Decision::Record) => {
+                let place = self.services.as_ref().map(|s| s.place());
                 let mut state = lock(&self.state);
                 let slot = state.slots.len();
                 state.slots.push(None);
+                state.places.extend(place);
                 let headers = recorded_request_headers(&request["headers"]);
                 state.waiting.insert(
                     (id.clone(), redirect_count),
@@ -1533,6 +1553,7 @@ impl Task {
             ),
         };
         let what = format!("{method} {url}");
+        let asked = (method.clone(), url.clone());
         let handled = Handled {
             request: id.clone(),
             redirect_count,
@@ -1572,8 +1593,19 @@ impl Task {
             if navigation {
                 self.documents.insert(key.clone());
             }
-            let traceparent = traceparent.as_deref();
-            self.pass_on(services, named, request, traceparent, key.clone(), index)
+            // One a fixture answers in replay is not for the tape.
+            let taped = self.recording
+                && matches!(self.gate.decide(&asked.0, &asked.1), Ok(Decision::Record));
+            let asked = PageRequest {
+                service: named.0,
+                path: named.1,
+                redirected: redirect_count > 0,
+                headers: page_headers(&request["headers"], &asked.1, traceparent.as_deref()),
+                body: Bytes::new(),
+                taped_as: taped.then(|| tape::to_taped(&asked.1, app.as_deref())),
+                method: asked.0,
+            };
+            self.pass_on(services, asked, request, key.clone(), index)
                 .await;
             if navigation {
                 if continues {
@@ -1607,23 +1639,22 @@ impl Task {
         Ok(())
     }
 
-    /// Passes a request the browser holds on to the service it names. Its
-    /// answer comes back as [`Answered`].
+    /// Passes a request the browser holds on to the service it names, with
+    /// its body. Its answer comes back as [`Answered`].
     async fn pass_on(
         &mut self,
         services: Arc<ServiceGate>,
-        (service, path): (String, String),
+        mut asked: PageRequest,
         request: &Value,
-        traceparent: Option<&str>,
         key: (String, u64),
         index: usize,
     ) {
-        let method = request["method"].as_str().unwrap_or_default().to_owned();
-        let url = request["url"].as_str().unwrap_or_default();
-        let headers = page_headers(&request["headers"], url, traceparent);
-        let body = match self.request_body(request, &method, &headers).await {
-            Ok(body) => body,
+        let body = self.request_body(request, &asked.method, &asked.headers);
+        match body.await {
+            Ok(body) => asked.body = body,
             Err(why) => {
+                let method = &asked.method;
+                let url = request["url"].as_str().unwrap_or_default();
                 let e = format!("{method} {url}: {why}");
                 {
                     let mut state = lock(&self.state);
@@ -1634,15 +1665,7 @@ impl Task {
                 let _ = self.answers.send(Answered { key, answer, index });
                 return;
             }
-        };
-        let asked = PageRequest {
-            service,
-            method,
-            path,
-            redirected: key.1 > 0,
-            headers,
-            body,
-        };
+        }
         let (answers, of) = (self.answers.clone(), key.clone());
         let mut asking = Box::pin(async move {
             let answer = services.ask(asked).await;
@@ -2042,12 +2065,20 @@ impl Task {
         let mut state = lock(&self.state);
         let taped_url = tape::to_taped(&url, state.app_origin.as_deref());
         // A copy, so asking uses up no tape entry.
-        match self.gate.clone().decide(&method, &url) {
+        let decision = match &self.services {
+            // It went there without its services knowing.
+            Some(services) if services.names(&url).is_some() => Ok(Decision::Refused),
+            _ => self.gate.clone().decide(&method, &url),
+        };
+        match decision {
             // The gate would have sent it to the network as well.
             Ok(Decision::Open | Decision::PassThrough { .. }) => None,
             Ok(Decision::Record) => {
                 let slot = state.slots.len();
                 state.slots.push(None);
+                state
+                    .places
+                    .extend(self.services.as_ref().map(|s| s.place()));
                 Some((
                     slot,
                     TapeRequest {

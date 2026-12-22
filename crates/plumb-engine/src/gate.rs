@@ -13,6 +13,7 @@ use std::{
 
 use plumb_browser::browser::Browser;
 use plumb_build::npm::Npm;
+use plumb_daemon::engine::EngineResult;
 use plumb_protocol::{
     timeline::{AnsweredBy, NetworkPhase},
     tool::{ToolError, ToolResult},
@@ -26,6 +27,8 @@ use plumb_world::{
     tape,
 };
 use serde_json::{json, Value};
+
+use crate::{slice, world};
 
 /// Where a session's test keeps its tape.
 struct TapeFile {
@@ -108,35 +111,92 @@ impl Recording {
     }
 }
 
-/// The answers of a replayed tape that nobody has accepted yet.
+/// What a run that replays a tape depends on, for the answers services gave
+/// (`spec/world.md`, "Tape provenance").
 #[derive(Default)]
-pub(crate) struct Provisional {
+pub(crate) struct Reliance {
     path: String,
-    entries: Vec<usize>,
+    provisional: Vec<usize>,
+    /// Each answer with the hash of the code that gave it.
+    code: Vec<(usize, String)>,
+    /// What that code hashes to now.
+    now: Now,
 }
 
-impl Provisional {
-    pub(crate) fn of(tape: Option<&Tape>, path: Option<&str>) -> Provisional {
-        Provisional {
-            path: path.unwrap_or_default().to_owned(),
-            entries: tape
-                .map(|t| tape::provisional(t).collect())
-                .unwrap_or_default(),
+/// The hash now of the code a tape is recorded from.
+#[derive(Default)]
+enum Now {
+    /// The test names no slice to record from.
+    #[default]
+    Unnamed,
+    /// Hashed while the session runs, since it reads every source file.
+    Hashing(tokio::task::JoinHandle<EngineResult<String>>),
+    /// Not in question.
+    Unasked,
+}
+
+impl Reliance {
+    /// On the tape at `path`, which the world's slice was to record.
+    pub(crate) fn on(root: &Path, world: &World, tape: Option<&Tape>, path: &str) -> Reliance {
+        let mut on = Reliance::on_checked(tape, path);
+        let slice = world::recorded_from(world).filter(|_| !on.code.is_empty());
+        on.now = match slice {
+            Some(slice) => {
+                let (root, slice) = (root.to_path_buf(), slice.to_owned());
+                let hashing = async move { slice::code_of(&root, &slice).await };
+                Now::Hashing(tokio::spawn(hashing))
+            }
+            None => Now::Unnamed,
+        };
+        on
+    }
+
+    /// On a tape whose own answers are what is checked, so that they may be
+    /// stale is no news.
+    pub(crate) fn on_checked(tape: Option<&Tape>, path: &str) -> Reliance {
+        let entries = tape.iter().flat_map(|t| t.entries.iter().enumerate());
+        let code = entries.filter_map(|(at, e)| Some((at, e.provenance.as_ref()?.code.clone())));
+        Reliance {
+            path: path.to_owned(),
+            provisional: tape.iter().flat_map(|t| tape::provisional(t)).collect(),
+            code: code.collect(),
+            now: Now::Unasked,
         }
     }
 
-    /// What a run that was given `answers` depends on, if one of them is
-    /// provisional.
-    pub(crate) fn among<'a>(
-        &self,
-        answers: impl IntoIterator<Item = &'a AnsweredBy>,
-    ) -> Option<String> {
-        let ours = |answer: &AnsweredBy| match answer {
-            AnsweredBy::Tape { entry, .. } => self.entries.contains(&(*entry as usize)),
-            _ => false,
+    /// What a run that was given `answers` depends on, a line for each.
+    pub(crate) async fn among(self, answers: &[AnsweredBy]) -> EngineResult<Vec<String>> {
+        let used: Vec<usize> = answers
+            .iter()
+            .filter_map(|answer| match answer {
+                AnsweredBy::Tape { entry, .. } => Some(*entry as usize),
+                _ => None,
+            })
+            .collect();
+        let mut on = Vec::new();
+        if self.provisional.iter().any(|at| used.contains(at)) {
+            on.push(format!("tape {} is provisional", self.path));
+        }
+        let mut code = self.code.iter().filter(|(at, _)| used.contains(at));
+        let stale = match self.now {
+            Now::Unnamed => code.next().is_some(),
+            Now::Hashing(hashing) => {
+                let code: Vec<_> = code.collect();
+                if code.is_empty() {
+                    return Ok(on);
+                }
+                let now = hashing.await;
+                let now = now.map_err(|e| {
+                    ToolError::Internal(format!("hashing the code a tape is recorded from: {e}"))
+                })??;
+                code.iter().any(|(_, then)| *then != now)
+            }
+            Now::Unasked => false,
         };
-        let used = answers.into_iter().any(ours);
-        used.then(|| format!("tape {} is provisional", self.path))
+        if stale {
+            on.push(format!("tape {} is stale", self.path));
+        }
+        Ok(on)
     }
 }
 
@@ -145,7 +205,7 @@ pub(crate) struct SessionGate {
     interceptor: Interceptor,
     /// In record mode, the tape to write.
     recording: Option<Recording>,
-    provisional: Provisional,
+    reliance: Reliance,
     /// The world's declared polls.
     polls: Vec<RequestMatch>,
     /// The world's pass-through hosts.
@@ -159,15 +219,17 @@ pub(crate) struct Finished {
     /// Every request the gate refused, named `METHOD url`: each fails the
     /// test.
     pub refused: Vec<String>,
-    /// What the run depends on that a person has yet to accept.
-    pub provisional: Option<String>,
+    /// What the run depends on that a person has yet to accept, or that may
+    /// no longer be so.
+    pub relies_on: Vec<String>,
 }
 
 impl SessionGate {
     /// Starts gating `browser` with `world`, the session's world after its
     /// test's overrides. `test` is the session's test, which finds its
     /// tape; `started_at` is when the session started, for a recorded
-    /// tape's `recorded_at`. `services` is the slice it runs in front of.
+    /// tape's `recorded_at`. `services` is the slice it runs in front of,
+    /// which records the tape in its place.
     pub(crate) async fn start(
         browser: Arc<Browser>,
         world: &World,
@@ -178,6 +240,7 @@ impl SessionGate {
         services: Option<Arc<ServiceGate>>,
     ) -> ToolResult<SessionGate> {
         let (recording, (tape, tape_path)) = match (mode, test) {
+            (Mode::Record, _) if services.is_some() => (None, (None, None)),
             (Mode::Record, _) => {
                 let recording = Recording::new(root, world, test, started_at)?;
                 let path = recording.tape.as_ref().map(|t| t.name.clone());
@@ -186,7 +249,8 @@ impl SessionGate {
             (Mode::Replay, Some(test)) => (None, replayed(root, world, test)?),
             (Mode::Replay, None) => (None, (None, None)),
         };
-        let provisional = Provisional::of(tape.as_ref(), tape_path.as_deref());
+        let path = tape_path.as_deref().unwrap_or_default();
+        let reliance = Reliance::on(root, world, tape.as_ref(), path);
         let options = Options {
             world: world.clone(),
             mode,
@@ -202,7 +266,7 @@ impl SessionGate {
         Ok(SessionGate {
             interceptor,
             recording,
-            provisional,
+            reliance,
             polls: world.polls.clone().unwrap_or_default(),
             pass_through: world
                 .pass_through
@@ -263,18 +327,22 @@ impl SessionGate {
             .map(|h| format!("{} {}", h.method, h.url))
             .collect();
         let mut tool_errors = report.tool_errors;
-        let answers = report.handled.iter().filter_map(|h| match &h.verdict {
-            Verdict::Answered(by) => by.as_ref(),
+        let answers = report.handled.into_iter().filter_map(|h| match h.verdict {
+            Verdict::Answered(by) => by,
             _ => None,
         });
-        let provisional = self.provisional.among(answers);
+        let answers: Vec<_> = answers.collect();
+        let relies_on = self.reliance.among(&answers).await.unwrap_or_else(|e| {
+            tool_errors.push(e.message);
+            Vec::new()
+        });
         if let Some(recording) = &self.recording {
             tool_errors.extend(recording.write(report.recorded, &report.incomplete));
         }
         Finished {
             tool_errors,
             refused,
-            provisional,
+            relies_on,
         }
     }
 }

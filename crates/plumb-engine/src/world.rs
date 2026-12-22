@@ -202,6 +202,29 @@ pub(crate) fn for_session(world: Option<&World>, test: Option<&str>) -> Option<W
     })
 }
 
+/// The slice whose services answer while the tape of a test in `world` is
+/// recorded.
+pub(crate) fn recorded_from(world: &World) -> Option<&str> {
+    let named = world.tapes.as_ref().and_then(|t| t.slice.as_deref());
+    named.or(world.slice.as_deref())
+}
+
+/// Checks that the slice `world` has its tapes recorded from is declared,
+/// also in replay, which does not run it.
+pub(crate) fn check_recorded_from(root: &Path, world: &World) -> ToolResult<()> {
+    let Some(name) = world.tapes.as_ref().and_then(|t| t.slice.as_ref()) else {
+        return Ok(());
+    };
+    let slices = services(root)?.slices.unwrap_or_default();
+    if slices.contains_key(name) {
+        return Ok(());
+    }
+    Err(ToolError::Internal(format!(
+        "plumb.toml: the test's world records its tape from slice {name}, which [slices] does \
+         not declare"
+    )))
+}
+
 /// A session's world, once the session was found to hold every capability
 /// it needs.
 pub(crate) struct Admitted {
@@ -278,6 +301,9 @@ pub(crate) fn admit(
     let world = world.map(|mut w| {
         if !granted(Capability::PassThrough) {
             closed = w.pass_through.take().unwrap_or_default();
+        }
+        if recording {
+            w.slice = recorded_from(&w).map(str::to_owned);
         }
         w
     });

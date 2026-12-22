@@ -361,43 +361,35 @@ async fn a_redirect_s_target_says_what_led_to_it() {
 async fn recording_tapes_what_the_page_asked_its_services_and_others_in_order() {
     let fixture =
         json!({"match": {"method": "GET", "url": "http://*/pic"}, "response": {"body": "x"}});
-    let world = json!({"fixtures": {"pic": fixture}});
-    let Some(b) = recorded(world).await else {
+    let Some(b) = recorded(json!({"fixtures": {"pic": fixture}})).await else {
         return;
     };
     b.interceptor.set_app_origin("http://cart/");
-    let outside = echo().await;
-    b.eval(&format!(
-        "(async () => {{
-           await fetch('/one', {{method: 'POST', body: 'mugs', headers: {{'content-type': 'text/plain'}}}});
+    b.eval(
+        "(async () => {
+           const headers = {'content-type': 'text/plain'};
+           await fetch('/one', {method: 'POST', body: 'mugs', headers});
            await fetch('/pic');
-           await fetch('http://localhost:{outside}/two', {{mode: 'no-cors'}});
-           await fetch('/home');
            return '1';
-         }})()"
-    ))
+         })()",
+    )
     .await;
+    let outside = format!("http://localhost:{}/two", echo().await);
+    for url in [&*outside, "http://cart/home"] {
+        within(navigate(b.browser.bidi(), b.browser.context(), url)).await;
+    }
     let report = b.interceptor.stop().await;
     assert_eq!(report.tool_errors, Vec::<String>::new());
     assert!(report.recorded.is_empty(), "the services' gate has them");
     let recorded = b.gate.take_recorded().unwrap();
     assert!(recorded.incomplete.is_empty(), "{:?}", recorded.incomplete);
     let entries = &recorded.entries;
-    let two = format!("http://localhost:{outside}/two");
-    let mut wanted = vec![
-        "http://cart/",
-        "{app}/one",
-        &*two,
-        "{app}/away",
-        "{app}/home",
-    ];
     let urls: Vec<_> = entries.iter().map(|e| &*e.request.url).collect();
-    // The page itself, from before the app was open.
-    assert_eq!(urls[0], "http://cart/");
-    assert_eq!(urls[1..], wanted);
+    let wanted = ["http://cart/", "{app}/one", &*outside, "{app}/home"];
+    assert_eq!(urls, wanted);
     for entry in entries {
         let by = entry.provenance.as_ref().map(|p| (&*p.service, &*p.code));
-        let cart = entry.request.url != two;
+        let cart = entry.request.url != outside;
         assert_eq!(by, cart.then_some(("cart", "sha256:c0de")));
     }
     assert_eq!(entries[1].request.body.as_deref(), Some("mugs"));
