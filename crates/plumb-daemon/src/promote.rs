@@ -7,8 +7,10 @@ use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method, SessionClient}
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// One call the session made that the test repeats: a call that changes
-/// the app or its world, or an assertion, that passed.
+/// One call the session made that a fork or a promoted test repeats: a
+/// call that changes the app or its world, or an assertion, that passed;
+/// or a `component.mount` that failed after opening its harness page,
+/// which only a fork replays.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub method: Method,
@@ -17,6 +19,11 @@ pub struct Step {
     /// engine could tell: `session.fork` replays steps that end at or
     /// before its point.
     pub end: Option<u64>,
+    /// The call failed (`not_actionable`) but still changed the page: a
+    /// fork replays it whichever way it goes now, and a session holding
+    /// one cannot be promoted, since its test could not repeat it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 impl Step {

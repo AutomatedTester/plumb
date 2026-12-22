@@ -111,6 +111,13 @@ impl Engine for App {
         p: ComponentMountParams,
     ) -> EngineResult<ComponentMountResult> {
         self.log(s, format!("mount {}", p.component));
+        if p.component == "Broken" {
+            // The harness has opened its page, and the component throws.
+            return Err(Error::new(
+                ErrorKind::NotActionable,
+                "the harness's mount threw: Broken is not defined",
+            ));
+        }
         Ok(ComponentMountResult {
             version: 1,
             url: format!("http://shop.test/__plumb/components/{}", p.component),
@@ -835,4 +842,60 @@ async fn another_daemon_grants_a_fork_no_more_than_the_run_s_session_had() {
     .await
     .unwrap_err();
     assert_eq!(e.data.kind, ErrorKind::CapabilityDenied, "{e:?}");
+}
+
+#[tokio::test]
+async fn a_mount_that_failed_still_changed_the_page_so_a_fork_replays_it() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(
+        &daemon,
+        Method::SessionNew,
+        json!({"capabilities": ["fork", "promote"]}),
+    )
+    .await
+    .unwrap();
+    let s = r["session"].as_str().unwrap();
+    let e = call(
+        &daemon,
+        Method::ComponentMount,
+        json!({"session": s, "component": "Broken"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::NotActionable, "{e:?}");
+    call(
+        &daemon,
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Retry"}}),
+    )
+    .await
+    .unwrap();
+    // A test cannot repeat it: written, the mount would fail the test;
+    // left out, the tap would act on a page the test never opened.
+    let e = call(
+        &daemon,
+        Method::SessionPromote,
+        json!({"session": s, "name": "retries", "language": "typescript"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("Broken"), "{}", e.message);
+    assert_eq!(e.data.next[0].method, Method::SessionFork, "{e:?}");
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    // The fork mounts it again, failing again as the code has not changed,
+    // and goes on: the tap after it acted on the page the mount left.
+    let f = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f["replayed"], 2, "{f}");
+    let log = engine.events.lock().unwrap()[f["run"].as_str().unwrap()].clone();
+    assert_eq!(log, ["mount Broken", "tap Retry"]);
 }
