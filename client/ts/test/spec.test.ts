@@ -6,7 +6,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
-import { BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, FORMS, LIFECYCLE_EVENTS, OWNERS, PLATFORM_NAMES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
+import { BLOCK_MARKERS, BOUNDED_METHODS, BUSY_REASONS, CAPABILITIES, FORMS, LIFECYCLE_EVENTS, OWNERS, PLATFORM_NAMES, METHODS, cliCommand, mcpToolName, methodOfMcpTool, databaseInputs, foldDatabases, PROBE_CHANNEL, PROBE_GLOBAL, SERVICE_PROBE_ENV, request, snapshotId, snapshotInputs, traceContext } from "../src/index.ts";
+import type { Subagent } from "../src/index.ts";
 import type { DivergeResult, Run, SnapshotKey, SnapshotState } from "../src/index.ts";
 import type { ProbeClockConfig, ProbeClockState } from "../src/index.ts";
 import type { ClockBody, NetworkBody, SnapshotRestoredBody, Tape, World } from "../src/index.ts";
@@ -24,6 +25,7 @@ ajv.addSchema(read(join(spec, "timeline.schema.json")) as object);
 ajv.addSchema(read(join(spec, "world.schema.json")) as object);
 ajv.addSchema(read(join(spec, "services.schema.json")) as object);
 ajv.addSchema(read(join(spec, "components.schema.json")) as object);
+ajv.addSchema(read(join(spec, "skills.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
   const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
@@ -31,7 +33,7 @@ function validate(schema: string, def: string, value: unknown): boolean {
   return fn(value) as boolean;
 }
 
-for (const schema of ["protocol", "timeline", "world", "services", "components"]) {
+for (const schema of ["protocol", "timeline", "world", "services", "components", "skills"]) {
   for (const file of readdirSync(join(spec, "examples", schema)).filter((f) => f.endsWith(".json"))) {
     test(`${schema}/${file} is valid`, () => {
       const def = file.split(".")[0]!;
@@ -376,4 +378,22 @@ test("platform, owner and lifecycle names match the schema", () => {
   const open = request(18, "app.lifecycle", { session: "s2", event: "open_link", url: "checkout://cart" });
   assert.ok(validate("protocol", "Request", open));
   assert.ok(validate("protocol", "AppLifecycleParams", open.params));
+});
+
+test("the AGENTS.md block markers match the schema", () => {
+  const schema = read(join(spec, "skills.schema.json")) as { $defs: { BlockMarkers: { const: string[] } } };
+  assert.deepEqual([...BLOCK_MARKERS], schema.$defs.BlockMarkers.const);
+});
+
+test("a typed subagent is schema-valid", () => {
+  const subagent: Subagent = {
+    name: "plumb-gap-closer",
+    description: "Closes gaps.",
+    prompt: "Close one gap.",
+    skills: ["plumb-close-gap"],
+    methods: ["graph.gaps", "session.fork", "session.promote"],
+    capabilities: ["fork", "promote"],
+    started_by: "agent",
+  };
+  assert.ok(validate("skills", "Subagent", subagent));
 });
