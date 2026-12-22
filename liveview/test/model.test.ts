@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, parseEvents, summary, treeAt, type SemanticNode } from "../src/model.ts";
+import { applyDiff, clockAt, startingSnapshot, exchangesAt, frameAt, formatTime, lanesOf, parseEvents, summary, traceAt, treeAt, type SemanticNode, type TimelineEvent, type TraceStep } from "../src/model.ts";
 import { fixture } from "./helpers.ts";
 
 const names = (node: SemanticNode): string[] => [`${node.role} ${node.name}`, ...node.children.flatMap(names)];
@@ -160,6 +160,7 @@ test("summary describes each step of a request", () => {
   assert.equal(net({ phase: "response", status: 200, duration_ms: 0, answered_by: { kind: "tape", tape: "e2e/tapes/t.json", entry: 3 } }), "GET /a 200 (0 ms) from tape e2e/tapes/t.json, entry 3");
   assert.equal(net({ phase: "response", status: 204, duration_ms: 0, answered_by: { kind: "fixture", name: "empty" } }), "GET /a 204 (0 ms) from fixture empty");
   assert.equal(net({ phase: "response", status: 200, duration_ms: 9, answered_by: { kind: "pass_through", host: "fonts.example" } }), "GET /a 200 (9 ms) from pass-through fonts.example");
+  assert.equal(net({ phase: "response", status: 200 }), "GET /a 200");
   assert.equal(net({ phase: "error", error: "net::ERR_ABORTED", duration_ms: 2 }), "GET /a failed: net::ERR_ABORTED");
   assert.equal(net({ phase: "refused" }), "GET /a refused: no fixture, tape or pass-through answers it");
 });
@@ -180,4 +181,74 @@ test("summary describes Plumb's own records on the action stream", () => {
   const { events } = fixture("runs-from-snapshot");
   assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (152 bytes)");
   assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "session.reaped", idle_ms: 5000 } }), "plumb: session.reaped");
+  assert.equal(
+    summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "http.sent", service: "cart", method: "PUT", path: "/api/carts/1/code" } }),
+    "send PUT /api/carts/1/code to cart",
+  );
+});
+
+const span = (seq: number, id: string, parent?: string, attributes?: Record<string, unknown>): TimelineEvent => ({
+  seq,
+  t: 0,
+  stream: "span",
+  run: "r",
+  origin: { process: "service:a", trace_id: "t1", span_id: id, ...(parent === undefined ? {} : { parent_span_id: parent }) },
+  body: { name: id, kind: "server", start_unix_nano: "1", end_unix_nano: "2", ...(attributes ? { attributes } : {}) },
+});
+const sent = (seq: number, url: string): TimelineEvent => ({
+  seq,
+  t: 0,
+  stream: "network",
+  run: "r",
+  origin: { process: "browser", trace_id: "t1", span_id: "s0" },
+  body: { phase: "request", request: String(seq), method: "GET", url },
+});
+const shape = (steps: TraceStep[] | undefined): unknown => steps?.map((s) => (s.under.length ? [s.event.seq, shape(s.under)] : s.event.seq));
+
+test("a span goes under its parent whichever arrives first, and a root one under the request it names", () => {
+  const events = [sent(0, "http://a.test/one?x=1"), sent(1, "http://a.test/two"), span(2, "child", "root"), span(3, "root", "s0", { "url.path": "/one" })];
+  assert.deepEqual(shape(traceAt(events, 0)), [[0, [[3, [2]]]], 1]);
+});
+
+/** A request from a service, whose trace header names the action's span. */
+const call = (seq: number, method: string, url: string, process = "browser"): TimelineEvent => {
+  const event = sent(seq, url);
+  return { ...event, origin: { ...event.origin!, process }, body: { ...event.body, method } };
+};
+
+test("each of two calls to the same place gets its own span", () => {
+  const events = [call(0, "POST", "http://a.test/quote"), call(1, "POST", "http://a.test/quote"), span(2, "x", "s0", { "url.path": "/quote" }), span(3, "y", "s0", { "url.path": "/quote" })];
+  assert.deepEqual(shape(traceAt(events, 0)), [[0, [2]], [1, [3]]]);
+});
+
+test("a span goes under the call with its method and host too", () => {
+  const events = [call(0, "GET", "http://a.test/cart"), call(1, "PUT", "http://b.test/cart"), call(2, "PUT", "http://a.test/cart")];
+  const put = (attributes: Record<string, unknown>) => shape(traceAt([...events, span(3, "x", "s0", attributes)], 0));
+  assert.deepEqual(put({ "http.request.method": "PUT", "url.path": "/cart", "server.address": "a.test" }), [0, 1, [2, [3]]]);
+  assert.deepEqual(put({ "http.method": "PUT", "http.url": "http://a.test/cart?x=1" }), [0, 1, [2, [3]]]);
+});
+
+test("a call recorded with its trace alone takes its spans too", () => {
+  const first = call(0, "POST", "http://a.test/quote", "service:b");
+  const { span_id: _, ...origin } = first.origin!;
+  const events = [{ ...first, origin }, span(1, "x", "s0", { "http.method": "POST", "http.target": "/quote" })];
+  assert.deepEqual(shape(traceAt(events, 0)), [[0, [1]]]);
+});
+
+test("a span that names no call, or only one its own process sent, is under none", () => {
+  const events = [call(0, "PUT", "http://a.test/cart"), call(1, "POST", "http://b.test/quote", "service:a")];
+  assert.deepEqual(shape(traceAt([...events, span(2, "x", "s0")], 0)), [0, 1, 2]);
+  assert.deepEqual(shape(traceAt([...events, span(2, "x", "s0", { "url.path": "/quote" })], 0)), [0, 1, 2]);
+});
+
+test("a browserless run's test is its client, not a service", () => {
+  const run = (process: string): TimelineEvent => ({ ...sent(0, "/"), origin: { process } });
+  assert.deepEqual(lanesOf([run("test"), run("plumb")]), []);
+  assert.deepEqual(lanesOf([run("plumb"), run("service:a"), run("test")]).map((l) => l.process), ["test", "service:a", "plumb"]);
+});
+
+test("a span whose parent never arrived, or that is its own, still shows", () => {
+  assert.deepEqual(shape(traceAt([sent(0, "http://a.test/"), span(1, "x", "gone"), span(2, "y")], 0)), [0, 1, 2]);
+  assert.deepEqual(shape(traceAt([span(0, "a", "b"), span(1, "b", "a"), span(2, "c", "c")], 0)), [0, 1, 2]);
+  assert.equal(traceAt([{ ...sent(0, "/"), origin: { process: "browser" } }], 0), undefined);
 });
