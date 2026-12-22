@@ -42,7 +42,7 @@ use plumb_protocol::{
         HttpSentEvent, NetworkBody, NetworkPhase, Origin, PlumbSource, RunOutcome, Stream,
     },
     tool::{ToolError, ToolResult},
-    world::{NetworkMode, Tape, World},
+    world::{NetworkMode, Tape, TapeRequest, World},
 };
 use plumb_service::{
     env::{Environment, ProbeLoad},
@@ -163,8 +163,6 @@ struct Scribe {
     sent: Mutex<HashMap<String, Sent>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
-    /// What the test's tape answered.
-    answers: Mutex<Vec<AnsweredBy>>,
     /// Set once the slice is ready and has settled.
     ready: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
@@ -222,10 +220,6 @@ impl Scribe {
         }
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
-        }
-        if let Some(answer @ AnsweredBy::Tape { .. }) = &step.answered_by {
-            let mut answers = self.answers.lock().expect("answers lock");
-            answers.push(answer.clone());
         }
         if !refused && self.starting(&step.origin) {
             return;
@@ -1204,6 +1198,17 @@ impl Live {
         self.probe.clone()
     }
 
+    /// The tape entries given to the services' calls so far, by tape and
+    /// index: `None` when the session records its tape.
+    pub(crate) fn tape_entries(&self) -> Option<Vec<(String, u64)>> {
+        if self.recording.is_some() {
+            return None;
+        }
+        let used = self.gate.from_tape().into_iter();
+        let entry = |entry| (self.reliance.path().to_owned(), entry as u64);
+        Some(used.map(entry).collect())
+    }
+
     pub(crate) fn passed_through(&self) -> bool {
         self.scribe.passed_through.load(Ordering::SeqCst)
     }
@@ -1253,6 +1258,7 @@ impl Live {
     /// them, then its databases. Gives how its part of the run went.
     pub(crate) async fn stop(self) -> RunOutcome {
         self.close().await;
+        let used = self.gate.from_tape();
         self.hub.close(&self.session);
         let running = self.running.into_inner().expect("running lock");
         let mut stopping = JoinSet::new();
@@ -1282,8 +1288,7 @@ impl Live {
                 self.scribe.tool_error(&e.to_string());
             }
         }
-        let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
-        for what in self.reliance.among(&answers).await {
+        for what in self.reliance.among(&used).await {
             if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
                 self.scribe.lose(e.to_string());
             }
@@ -1533,16 +1538,27 @@ impl Slices {
     ) -> EngineResult<Option<Result<Answer, SendError>>> {
         let live = self.live_of(session)?;
         let answer = live.exchange(params, headers, body, &self.stopping).await?;
-        if let Some(call) = live.gate.refused().first() {
-            let why = format!(
-                "the tape has no answer for the service's own call {call}: record the test again"
-            );
-            return Err(internal(why).into());
-        }
         match live.gate.tool_errors().into_iter().next() {
             Some(why) => Err(internal(why).into()),
             None => Ok(answer),
         }
+    }
+
+    /// The first of the services' own calls that nothing answered, named
+    /// `METHOD url`.
+    pub(crate) fn refused(&self, session: &Session) -> EngineResult<Option<String>> {
+        let refused = self.live_of(session)?.gate.refused();
+        Ok(refused.into_iter().next())
+    }
+
+    /// The services' own calls that the tape answered, after the first
+    /// `seen`: each entry, and what the call asked.
+    pub(crate) fn asked_of_tape(
+        &self,
+        session: &Session,
+        seen: usize,
+    ) -> EngineResult<Vec<(usize, TapeRequest)>> {
+        Ok(self.live_of(session)?.gate.asked_of_tape(seen))
     }
 
     /// Fails the session's run, for what its caller found.
@@ -1567,6 +1583,14 @@ impl Slices {
     pub(crate) fn passed_through(&self, session: &Session) -> bool {
         let live = self.live_of(session);
         live.is_ok_and(|l| l.passed_through())
+    }
+
+    /// [`Live::tape_entries`]; empty for a session with no slice of its own.
+    pub(crate) fn tape_entries(&self, session: &Session) -> Option<Vec<(String, u64)>> {
+        match self.live_of(session) {
+            Ok(live) => live.tape_entries(),
+            Err(_) => Some(Vec::new()),
+        }
     }
 
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
@@ -1887,7 +1911,6 @@ impl Prepared {
             page: causes,
             sent: Mutex::new(HashMap::new()),
             passed_through: AtomicBool::new(false),
-            answers: Mutex::default(),
             ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             lost: Mutex::new(None),

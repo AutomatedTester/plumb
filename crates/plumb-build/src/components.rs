@@ -121,16 +121,6 @@ impl Components {
         }
     }
 
-    /// Whether `root`'s `plumb.toml` declares any component.
-    /// A table that does not parse counts, so its error is said rather
-    /// than the components skipped.
-    pub fn declared_in(root: &Path) -> bool {
-        std::fs::read_to_string(root.join("plumb.toml"))
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
-            .is_some_and(|table| table.contains_key("components"))
-    }
-
     /// The `[components]` table, by name.
     pub fn config(&self) -> ToolResult<BTreeMap<String, Component>> {
         let path = self.root.join("plumb.toml");

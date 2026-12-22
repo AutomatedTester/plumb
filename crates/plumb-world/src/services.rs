@@ -314,6 +314,9 @@ struct State {
     slots: BTreeMap<u64, (TapeRequest, Option<TapeEntry>)>,
     /// Set once the recording was taken: later calls are not on it.
     taken: bool,
+    /// The tape's entries given to a call so far, whether or not the call
+    /// has heard its answer, each with what the call asked.
+    from_tape: Vec<(usize, TapeRequest)>,
     faults: Faults,
     now_ms: Option<f64>,
     /// The held calls, each with what it asked and what lets it go on.
@@ -421,6 +424,7 @@ impl ServiceGate {
                 report: Report::default(),
                 slots: BTreeMap::new(),
                 taken: false,
+                from_tape: Vec::new(),
                 faults: Faults::new(Vec::new()),
                 now_ms: options.now_ms,
                 holding: BTreeMap::new(),
@@ -707,6 +711,18 @@ impl ServiceGate {
         self.shared.lock().report.refused.clone()
     }
 
+    /// The entries of the test's tape that calls were given so far.
+    pub fn from_tape(&self) -> Vec<usize> {
+        let state = self.shared.lock();
+        state.from_tape.iter().map(|(entry, _)| *entry).collect()
+    }
+
+    /// The same after the first `seen`, each with what its call asked.
+    pub fn asked_of_tape(&self, seen: usize) -> Vec<(usize, TapeRequest)> {
+        let state = self.shared.lock();
+        state.from_tape.iter().skip(seen).cloned().collect()
+    }
+
     /// The place on the tape of a request asked now, among the calls this
     /// gate tapes.
     pub(crate) fn place(&self) -> u64 {
@@ -960,6 +976,8 @@ impl Shared {
                 Some(AnsweredBy::Fixture { name }),
             ),
             Decision::Tape { entry } => {
+                let request = taped_request(&asked, &url);
+                self.lock().from_tape.push((entry, request));
                 let tape = self.options.tape.as_ref().expect("a tape decision has one");
                 (
                     given(taped_answer(&tape.entries[entry])),

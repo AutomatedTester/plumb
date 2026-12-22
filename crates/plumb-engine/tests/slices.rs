@@ -1053,6 +1053,202 @@ fn pricing() -> Value {
     json!({"service": "pricing", "direction": "receiver"})
 }
 
+fn shop() -> Value {
+    json!({"service": "shop", "direction": "sender"})
+}
+
+/// Records an order, on a tape that holds what a page asks the shop too.
+async fn ordered(dir: &Path) {
+    let mut tape = record(dir, "/orders").await;
+    let mut order = tape["entries"][0].clone();
+    order["provenance"]["service"] = json!("shop");
+    order["request"]["url"] = json!("{app}/orders");
+    order["request"]["body"] = json!("{\"lines\": [1], \"code\": null}");
+    order["response"]["status"] = json!(201);
+    let quote = &mut tape["entries"][0];
+    quote["request"]["body"] = order["request"]["body"].clone();
+    tape["entries"].as_array_mut().unwrap().insert(0, order);
+    std::fs::write(dir.join("web/tapes/orders.json"), tape.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_service_that_calls_another_with_another_shape_breaks_its_contract() {
+    for (path, body, broken) in [
+        ("/quote", "body", None),
+        (
+            "/quote",
+            "b'{\"lines\": [2, 3], \"code\": \"X\", \"more\": 1}'",
+            None,
+        ),
+        (
+            "/quote",
+            "b'{\"lines\": [\"MUG\"], \"code\": null}'",
+            Some((
+                1,
+                "POST http://pricing/quote: $.lines[] was number, now string",
+            )),
+        ),
+        (
+            "/quote",
+            "b'{\"code\": null}'",
+            Some((1, "POST http://pricing/quote: $.lines is gone")),
+        ),
+        (
+            "/quotes",
+            "body",
+            Some((
+                0,
+                "POST /orders: it calls POST http://pricing/quotes, which the tape has no answer \
+                 left for",
+            )),
+        ),
+    ] {
+        let dir = repo(BOTH, "");
+        ordered(dir.path()).await;
+        let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+        let (was, now) = (
+            "self.pricing(\"/quote\", body)",
+            format!("self.pricing({path:?}, {body})"),
+        );
+        assert!(app.contains(was));
+        std::fs::write(dir.path().join("app.py"), app.replace(was, &now)).unwrap();
+        let result = check(dir.path(), shop()).await.unwrap();
+        let Some((entry, line)) = broken else {
+            assert_eq!(
+                (&result["outcome"], &result["checked"]),
+                (&json!("pass"), &json!(1)),
+                "{result:#}"
+            );
+            continue;
+        };
+        assert_eq!(result["outcome"], "fail", "{result:#}");
+        let findings = result["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding["line"], line);
+        assert_eq!(
+            (&finding["entry"], &finding["side"]),
+            (&json!(entry), &json!("request"))
+        );
+        // The bodies, when there are two to compare.
+        assert_eq!(finding["recorded"].is_string(), entry == 1, "{finding}");
+        assert_eq!(finding["actual"].is_string(), entry == 1, "{finding}");
+    }
+}
+
+/// Replaces text of a file of the repository, which holds it.
+fn rewrite(dir: &Path, file: &str, was: &str, now: &str) {
+    let text = std::fs::read_to_string(dir.join(file)).unwrap();
+    assert!(text.contains(was), "{file} has no {was}");
+    std::fs::write(dir.join(file), text.replace(was, now)).unwrap();
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_contract_of_any_recorded_call_like_it() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    // The shop used to ask for another quote first, and no longer does: its
+    // one call is answered as that one was.
+    let path = dir.path().join("web/tapes/orders.json");
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut other = tape["entries"][1].clone();
+    other["request"]["body"] = json!("{\"code\": \"X\", \"customer\": 1}");
+    tape["entries"].as_array_mut().unwrap().insert(1, other);
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let result = check(dir.path(), shop()).await.unwrap();
+    assert_eq!(
+        (&result["outcome"], &result["checked"]),
+        (&json!("pass"), &json!(1)),
+        "{result:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_call_that_shows_less_excuses_no_other() {
+    // With no lines there is nothing to say of a line, without a code
+    // nothing of a code, and null is of no type.
+    for less in [
+        json!({"lines": [], "code": "X"}),
+        json!({"lines": null, "code": "X"}),
+        json!({"code": "X"}),
+        Value::Null,
+    ] {
+        let dir = repo(BOTH, "");
+        ordered(dir.path()).await;
+        let path = dir.path().join("web/tapes/orders.json");
+        let mut tape: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut other = tape["entries"][1].clone();
+        let request = other["request"].as_object_mut().unwrap();
+        if less.is_null() {
+            request.remove("body");
+        } else {
+            request.insert("body".into(), json!(less.to_string()));
+        }
+        tape["entries"].as_array_mut().unwrap().push(other);
+        std::fs::write(&path, tape.to_string()).unwrap();
+        let body = "b'{\"lines\": [\"MUG\"], \"code\": null}'";
+        rewrite(
+            dir.path(),
+            "app.py",
+            "self.pricing(\"/quote\", body)",
+            &format!("self.pricing(\"/quote\", {body})"),
+        );
+        let result = check(dir.path(), shop()).await.unwrap();
+        assert_eq!(result["outcome"], "fail", "{less}: {result:#}");
+        assert_eq!(
+            result["findings"][0]["line"],
+            "POST http://pricing/quote: $.lines[] was number, now string"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_a_service_makes_as_it_starts_is_not_blamed_on_a_request() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    let ready = "        if self.path == \"/healthz\":\n";
+    let asks = "            try: self.pricing(\"/up\")\n            except Exception: pass\n";
+    rewrite(dir.path(), "app.py", ready, &format!("{ready}{asks}"));
+    let result = check(dir.path(), shop()).await.unwrap();
+    assert_eq!(result["outcome"], "fail", "{result:#}");
+    let line =
+        "as it starts: it calls GET http://pricing/up, which the tape has no answer left for";
+    assert_eq!(result["findings"][0]["line"], line);
+    assert_eq!(result["findings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_call_a_fault_kept_off_the_tape_breaks_no_contract() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    let path = dir.path().join("web/tapes/orders.json");
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    tape["entries"].as_array_mut().unwrap().pop();
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let late = "faults = [{ kind = \"latency\", ms = 50, match = { url = \"http://pricing/*\" } }]";
+    rewrite(dir.path(), "plumb.toml", BOTH, &format!("{BOTH}\n{late}"));
+    let error = check(dir.path(), shop()).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("faults"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_service_that_no_longer_answers_cannot_have_its_calls_checked() {
+    let dir = repo(BOTH, "");
+    ordered(dir.path()).await;
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    let hangs = app.replace(
+        "        if self.path == \"/orders\":\n",
+        "        if self.path == \"/orders\":\n            threading.Event().wait()\n",
+    );
+    assert_ne!(app, hangs);
+    std::fs::write(dir.path().join("app.py"), hangs).unwrap();
+    let error = check(dir.path(), shop()).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("POST /orders"), "{}", error.message);
+}
+
 /// Pricing's answer to a quote, from now on.
 fn answers(dir: &Path, quote: &str) {
     let app = std::fs::read_to_string(dir.join("app.py")).unwrap();
@@ -1251,8 +1447,14 @@ async fn a_contract_check_that_checks_nothing_is_no_pass() {
     one["service"] = json!("shop");
     assert_eq!(refused(one).await.0, ErrorKind::InvalidParams);
 
-    let (kind, _, _) = refused(json!({"service": "pricing", "direction": "sender"})).await;
-    assert_eq!(kind, ErrorKind::NotImplemented);
+    // Nothing makes pricing call another service.
+    let (kind, why, _) = refused(json!({"service": "pricing", "direction": "sender"})).await;
+    assert_eq!(kind, ErrorKind::ToolError);
+    assert!(why.contains("pricing made no call"), "{why}");
+    // The test sent the shop its request, so no tape holds it.
+    let (kind, why, _) = refused(shop()).await;
+    assert_eq!(kind, ErrorKind::ToolError);
+    assert!(why.contains("no tape holds an answer of shop's"), "{why}");
 
     // The state the test starts from cannot be had yet.
     let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
@@ -1771,4 +1973,85 @@ async fn the_spans_a_service_exports_are_in_its_run_under_the_request_that_led_t
     let exported = |e: &&Event| e.body.to_string().contains("/v1/traces");
     let all = api.store.events(&api.run, &Query::default()).unwrap();
     assert!(!all.iter().any(|e| exported(&e) && e.stream != Stream::Span));
+}
+
+/// A repository whose shop runs alone, on a tape of what pricing answered.
+async fn taped_shop(world: &str) -> tempfile::TempDir {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    let path = dir.path().join("plumb.toml");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, toml.replace(BOTH, world)).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_promoted_test_has_the_answers_its_services_replayed() {
+    let dir = taped_shop("slice = \"shop\"").await;
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+
+    let params = json!({"client": "none", "test": promoted["test"]});
+    let daemon = daemon(dir.path());
+    let new = call(&daemon, Method::SessionNew, params).await.unwrap();
+    let send = json!({"session": new["session"], "service": "shop", "method": "POST",
+                      "path": "/orders", "body": {"lines": [1]}});
+    let reply = call(&daemon, Method::HttpSend, send).await.unwrap();
+    assert_eq!(reply["body"], json!({"total": 40}), "{reply:#}");
+    let end = json!({"session": new["session"]});
+    call(&daemon, Method::SessionEnd, end).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_promoted_test_has_an_answer_that_is_still_held_back() {
+    let world = "slice = \"shop\"\nclock = { start = \"2026-01-01T00:00:00Z\" }\n\
+                 faults = [{ kind = \"latency\", ms = 2000, match = { url = \"http://pricing/*\" } }]";
+    let dir = taped_shop(world).await;
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["outcome"], "pending", "{reply:#}");
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    // Nor does the run hide that it was given an answer nobody accepted.
+    let run = api.end().await;
+    let said = "tape web/tapes/orders.json is provisional".to_owned();
+    assert!(
+        run.nondeterminism.contains(&said),
+        "{:?}",
+        run.nondeterminism
+    );
+}
+
+#[tokio::test]
+async fn a_promoted_page_has_the_answers_the_services_behind_it_replayed() {
+    let dir = taped_shop("slice = \"shop\"\nclock = { start = \"2026-01-01T00:00:00Z\" }").await;
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Order").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    let tape = std::fs::read_to_string(dir.path().join("web/tapes/orders-again.json")).unwrap();
+    let tape: Value = serde_json::from_str(&tape).unwrap();
+    assert_eq!(tape["entries"][0]["request"]["url"], "http://pricing/quote");
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_session_that_records_its_services_cannot_be_promoted() {
+    let dir = repo(BOTH, "");
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let error = api.call(Method::SessionPromote, promote).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    assert!(error.message.contains("records its tape"), "{error:?}");
+    api.end().await;
 }
