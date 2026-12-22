@@ -140,3 +140,47 @@ pub(crate) fn edits(root: &Path, base: &str) -> ToolResult<Edits> {
         .map(|text| String::from_utf8_lossy(&text).into_owned());
     Ok(Edits { files, config })
 }
+
+/// Where the file at `path` in the working tree at `root` differs from
+/// `base`: the first and last line of each change, from 1. Where lines only
+/// went, the last is the line before them and the first the line after. A file `base` does not have changed
+/// throughout.
+pub(crate) fn changed_lines(
+    root: &Path,
+    base: &str,
+    path: &str,
+) -> ToolResult<Vec<(usize, usize)>> {
+    let had = git(root, &["cat-file", "-e", &format!("{base}:./{path}")])?;
+    if had.is_none() {
+        return Ok(vec![(1, usize::MAX)]);
+    }
+    let args = [
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        "--relative",
+        base,
+        "--",
+        path,
+    ];
+    let out = git(root, &args)?
+        .ok_or_else(|| ToolError::Internal(format!("git diff {base} {path} failed")))?;
+    // `@@ -12,3 +14,2 @@`: two lines from 14.
+    let hunk = |line: &str| {
+        let new = line.strip_prefix("@@ ")?.split(' ').nth(1)?;
+        let new = new.strip_prefix('+')?;
+        let (start, count) = new.split_once(',').unwrap_or((new, "1"));
+        let (start, count): (usize, usize) = (start.parse().ok()?, count.parse().ok()?);
+        Some(match count {
+            // Git gives the line before.
+            0 => (start + 1, start),
+            _ => (start, start + count - 1),
+        })
+    };
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(hunk)
+        .collect())
+}

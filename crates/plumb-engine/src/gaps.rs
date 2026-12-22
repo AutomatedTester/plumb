@@ -16,21 +16,24 @@
 //! - `blocked` has one finding for each failure that kept tests from
 //!   running, while it stands: `test.run` of the affected tests does not
 //!   run those that drive an app over code whose own tests just failed.
-//! - `unverified` is not worked out yet: asked for by name it is
-//!   `not_implemented`, and otherwise the reply leaves the list out, which
-//!   is not the same as finding nothing.
+//! - `unverified` is worked out only when asked for by name, as it alone
+//!   runs tests: those the change reaches, again for each changed function
+//!   (see `plumb_gaps`). Otherwise the reply leaves the list out, which is
+//!   not the same as finding nothing.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
+    time::Duration,
 };
 
 use plumb_build::{
     driver::Driver,
-    impact::{Cause, Reached},
+    impact::{Cause, Edits, Reached},
 };
 use plumb_daemon::engine::EngineResult;
 use plumb_diverge::baseline::{self, Git};
+use plumb_gaps::{corrupt::Language, Verdict};
 use plumb_protocol::{
     protocol::{
         Error, ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, Method, NextCall,
@@ -49,6 +52,10 @@ use crate::{
     world,
 };
 
+/// How long the unverified list may take before the functions left are only
+/// named: the caller waits for the whole reply.
+const BUDGET: Duration = Duration::from_secs(300);
+
 /// `graph.gaps`. Blocks: call it off the async threads.
 pub(crate) fn gaps(
     driver: &Driver,
@@ -58,24 +65,14 @@ pub(crate) fn gaps(
     params: &GraphGapsParams,
 ) -> EngineResult<GraphGapsResult> {
     let asked = |list| params.lists.as_ref().map_or(true, |l| l.contains(&list));
-    if params.lists.is_some() && asked(GapList::Unverified) {
-        return Err(Error::new(
-            ErrorKind::NotImplemented,
-            "graph.gaps does not work out the unverified list yet",
-        )
-        .with_next(vec![NextCall {
-            method: Method::GraphGaps,
-            params: Some(json!({"lists": ["run", "unexercised", "blocked"]})),
-            why: Some("ask for the lists it does".into()),
-        }]));
-    }
     let runs = store.runs()?;
     let base = match &params.base {
         Some(name) => git::resolve(root, name)?.ok_or_else(|| no_revision(root, name))?,
         None => nearest_baseline(root, &runs)?,
     };
     let history = History::behind(root, &base)?;
-    let reached = driver.reached(&git::edits(root, &base)?)?;
+    let edits = git::edits(root, &base)?;
+    let reached = driver.reached(&edits)?;
     let mut unexercised = Vec::new();
     if asked(GapList::Unexercised) {
         for node in &reached {
@@ -88,7 +85,10 @@ pub(crate) fn gaps(
         run: asked(GapList::Run).then(|| reached.iter().map(|r| to_run(r, &base)).collect()),
         unexercised: asked(GapList::Unexercised)
             .then(|| unexercised.into_iter().map(|(_, f)| f).collect()),
-        unverified: None,
+        unverified: match params.lists.is_some() && asked(GapList::Unverified) {
+            true => Some(unverified(driver, root, &edits, &reached, &base)?),
+            false => None,
+        },
         blocked: asked(GapList::Blocked).then(|| blocked(&reached, &base)),
         base,
         // The daemon measures and cuts the reply.
@@ -146,6 +146,131 @@ fn id(base: &str, about: &[&str]) -> String {
     let hash = Hash::of(&named);
     let hex = hash.0.trim_start_matches("sha256:");
     format!("g:{}", &hex[..16])
+}
+
+/// The changed functions that can go wrong without a test the change
+/// reaches failing, then those that cannot be told.
+fn unverified(
+    driver: &Driver,
+    root: &Path,
+    edits: &Edits,
+    reached: &[Reached],
+    base: &str,
+) -> EngineResult<Vec<GapFinding>> {
+    let reaches = |path: &str| reached.iter().find(|n| n.changes.iter().any(|c| c == path));
+    let mut changed = Vec::new();
+    let mut rust = Vec::new();
+    let mut unreached = Vec::new();
+    for file in &edits.files {
+        let path = file.to_string_lossy().into_owned();
+        let is_code = plumb_gaps::is_rust(&path) || Language::of(&path).is_some();
+        if reaches(&path).is_none() {
+            if is_code && !plumb_gaps::is_test(&path) && root.join(file).is_file() {
+                unreached.push(path);
+            }
+            continue;
+        }
+        if plumb_gaps::is_rust(&path) {
+            rust.push(path);
+        } else if Language::of(&path).is_some() {
+            let lines = git::changed_lines(root, base, &path)?;
+            changed.push(plumb_gaps::Changed { path, lines });
+        }
+    }
+    let open = |copy: &Path| driver.for_copy(copy);
+    let checked = plumb_gaps::check(root, &changed, reached, BUDGET, &open);
+    let mut found = Vec::new();
+    // Functions with one thing in the way of telling share a finding.
+    let mut untold: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    // A getter and its setter share a name: the second's id says so.
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for c in checked {
+        let nth = seen.entry((c.path.clone(), c.name.clone())).or_default();
+        *nth += 1;
+        let nth = nth.to_string();
+        let at = format!("{} ({}:{})", c.name, c.path, c.line);
+        let (node, passed, skipped) = match c.verdict {
+            Verdict::Noticed => continue,
+            Verdict::Unknown { node, why } => {
+                untold.entry((node, why)).or_default().push(at);
+                continue;
+            }
+            Verdict::Unnoticed {
+                node,
+                passed,
+                skipped,
+            } => (node, passed, skipped),
+        };
+        let wrong = match c.returns {
+            true => "returns the wrong thing",
+            false => "does nothing",
+        };
+        let skipped = match skipped {
+            0 => String::new(),
+            n => format!(" ({n} more were skipped)"),
+        };
+        let line = match passed.len() {
+            1 => format!("when {at} {wrong}, the 1 test that runs still passes{skipped}"),
+            n => format!("when {at} {wrong}, all {n} tests that run still pass{skipped}"),
+        };
+        found.push(GapFinding {
+            id: id(base, &["unverified", &c.path, &c.name, &nth]),
+            target: node,
+            line,
+            tests: Some(passed),
+            next: vec![NextCall {
+                method: Method::TestRun,
+                params: Some(json!({"selection": "affected"})),
+                why: Some(format!("once a test checks what {} does", c.name)),
+            }],
+        });
+    }
+    for ((node, why), functions) in untold {
+        let named = match functions.as_slice() {
+            [one] => one.clone(),
+            [one, rest @ ..] => format!("{one} and {} more", rest.len()),
+            [] => continue,
+        };
+        let at = reached.iter().find(|n| n.node == node);
+        found.push(GapFinding {
+            id: id(base, &["unverified", &node, &why]),
+            line: format!("{node}: {why}, so whether a test checks {named} is not known"),
+            tests: None,
+            next: at
+                .filter(|n| !n.passed)
+                .map(|n| run_node(n, "see them pass first"))
+                .into_iter()
+                .collect(),
+            target: node,
+        });
+    }
+    if let [first, rest @ ..] = unreached.as_slice() {
+        let (named, them) = match rest.len() {
+            0 => (first.clone(), "it"),
+            n => (format!("{first} and {n} more"), "them"),
+        };
+        found.push(GapFinding {
+            id: id(base, &["unverified", "unreached"]),
+            target: first.clone(),
+            line: format!("{named} changed, and no target with tests here reads {them}"),
+            tests: None,
+            next: vec![],
+        });
+    }
+    if let Some(node) = rust.first().and_then(|path| reaches(path)) {
+        found.push(GapFinding {
+            id: id(base, &["unverified", "rust"]),
+            target: node.node.clone(),
+            line: format!(
+                "{} of Rust changed, which is not checked this way yet, so whether a test \
+                 checks what changed is not known",
+                count(rust.len(), "file")
+            ),
+            tests: None,
+            next: vec![],
+        });
+    }
+    Ok(found)
 }
 
 /// One finding for each failure that kept some of `reached` from running,
