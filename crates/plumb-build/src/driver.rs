@@ -65,7 +65,8 @@ pub struct Driver {
     pub(crate) commands: Commands,
 }
 
-/// The `PLUMB_URL` tests in a copy get: nothing listens there.
+/// The `PLUMB_URL` tests in a copy without a daemon get: nothing listens
+/// there.
 pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
 
 impl Driver {
@@ -91,13 +92,35 @@ impl Driver {
     /// A driver for a copy of this one's repository at `root`. Stopping
     /// this one stops what that one runs too. What that one runs is led to
     /// the copy where the environment names this repository, or one of the
-    /// other `places` that were copied, and to no
-    /// daemon: one that serves this repository would not show it the copy.
-    pub fn for_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
+    /// other `places` that were copied, and to `daemon`, by its URL, or to
+    /// none: one that serves this repository would not show it the copy.
+    pub fn for_copy(
+        &self,
+        root: &Path,
+        places: &[(PathBuf, PathBuf)],
+        daemon: Option<&str>,
+    ) -> Driver {
+        let lead = Lead::new(&self.root, root, places);
+        let lead = lead.set("PLUMB_URL", daemon.unwrap_or(NO_DAEMON));
         let mut driver = Driver::new(root);
-        let lead = Lead::new(&self.root, &driver.root, places);
-        driver.commands = self.commands.apart(lead.set("PLUMB_URL", NO_DAEMON));
+        driver.commands = self.commands.apart(lead);
         driver.with_adapters_found()
+    }
+
+    /// The driver of a daemon that serves the copy at `root`. It is led as
+    /// [`Driver::for_copy`]'s is, and stopping it stops nothing else: the
+    /// daemon does when it goes, and this one may go on.
+    pub fn for_daemon_of_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
+        let lead = Lead::new(&self.root, root, places).set("PLUMB_URL", NO_DAEMON);
+        let mut driver = Driver::new(root);
+        driver.commands = Commands::led(lead);
+        driver.with_adapters_found()
+    }
+
+    /// Whether what this driver runs is led to a copy where this process's
+    /// variable `name` leads to the original.
+    pub fn leads_from(&self, name: &str) -> bool {
+        self.commands.lead_from(name)
     }
 
     fn with_adapters_found(self) -> Driver {

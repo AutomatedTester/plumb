@@ -101,6 +101,17 @@ impl Commands {
         }
     }
 
+    /// Commands that stop on their own, led to a copy.
+    pub(crate) fn led(lead: Lead) -> Commands {
+        Commands::default().apart(lead)
+    }
+
+    /// Whether they are led away from what this process's variable of that
+    /// name says.
+    pub(crate) fn lead_from(&self, name: &str) -> bool {
+        self.lead.as_ref().is_some_and(|l| l.leads(name))
+    }
+
     /// Commands started from now on are stopped once `limit` is up, for as
     /// long as the result is kept; there is one limit at a time. What one
     /// of them started does not outlive it either: a server a test leaves

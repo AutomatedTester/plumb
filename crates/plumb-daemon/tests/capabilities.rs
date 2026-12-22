@@ -380,7 +380,11 @@ struct Gaps;
 
 #[async_trait]
 impl Engine for Gaps {
-    async fn graph_gaps(&self, _: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    async fn graph_gaps(
+        &self,
+        _: GraphGapsParams,
+        _: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         let call = |method, params| NextCall {
             method,
             params: Some(params),

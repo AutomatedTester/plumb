@@ -168,7 +168,10 @@ impl Repo {
     }
 
     async fn gaps(&self, params: GraphGapsParams) -> GraphGapsResult {
-        self.engine.graph_gaps(params).await.unwrap()
+        self.engine
+            .graph_gaps(params, &Capability::ALL)
+            .await
+            .unwrap()
     }
 
     /// Keeps what forking run `id` takes, as the daemon does once its
@@ -601,7 +604,7 @@ async fn without_a_base_it_is_the_nearest_commit_a_test_passed_at() {
     let r = Repo::new();
     let err = r
         .engine
-        .graph_gaps(GraphGapsParams::default())
+        .graph_gaps(GraphGapsParams::default(), &Capability::ALL)
         .await
         .unwrap_err();
     assert_eq!(err.data.kind, ErrorKind::NotFound);
@@ -619,7 +622,11 @@ async fn without_a_base_it_is_the_nearest_commit_a_test_passed_at() {
 async fn a_base_that_names_nothing_lists_the_ones_that_would() {
     let r = Repo::new();
     for name in ["trnk", "--output=x", "^trunk"] {
-        let err = r.engine.graph_gaps(against(name, &[])).await.unwrap_err();
+        let err = r
+            .engine
+            .graph_gaps(against(name, &[]), &Capability::ALL)
+            .await
+            .unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotFound, "{name}");
         assert_eq!(err.data.choices.unwrap()[0].value, "trunk");
     }
@@ -659,7 +666,12 @@ async fn a_changed_function_no_test_checks_is_unverified() {
     };
     let unverified = || async {
         let params = against("trunk", &[GapList::Unverified]);
-        engine.graph_gaps(params).await.unwrap().unverified.unwrap()
+        engine
+            .graph_gaps(params, &Capability::ALL)
+            .await
+            .unwrap()
+            .unverified
+            .unwrap()
     };
 
     let edited = app.replace("n / 5", "n * 0.2");
@@ -692,7 +704,14 @@ async fn a_changed_function_no_test_checks_is_unverified() {
         lists: None,
         ..against("trunk", &[])
     };
-    assert_eq!(engine.graph_gaps(all).await.unwrap().unverified, None);
+    assert_eq!(
+        engine
+            .graph_gaps(all, &Capability::ALL)
+            .await
+            .unwrap()
+            .unverified,
+        None
+    );
 
     write("shop/main.test.js", &test("assert.equal(shop.tax(5), 1);"));
     engine.test("t2", affected()).await.unwrap();
@@ -733,7 +752,12 @@ async fn changed_code_that_no_test_reaches_is_unverified_and_lost_lines_are_a_ch
     };
     engine.test("t1", all).await.unwrap();
     let params = against("trunk", &[GapList::Unverified]);
-    let found = engine.graph_gaps(params).await.unwrap().unverified.unwrap();
+    let found = engine
+        .graph_gaps(params, &Capability::ALL)
+        .await
+        .unwrap()
+        .unverified
+        .unwrap();
     assert_eq!(
         lines(&found),
         [
@@ -787,7 +811,7 @@ async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
     let asked = engine.clone();
     let looking = tokio::spawn(async move {
         let params = against("trunk", &[GapList::Unverified]);
-        asked.graph_gaps(params).await
+        asked.graph_gaps(params, &Capability::ALL).await
     });
     let started = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while !pid.exists() {
@@ -923,11 +947,24 @@ response = { file = "shop/main.js", headers = { content-type = "text/javascript;
         "{ran:?}"
     );
     let params = against("trunk", &[GapList::Unverified]);
-    let found = engine.graph_gaps(params).await.unwrap().unverified.unwrap();
+    let found = engine
+        .graph_gaps(params, &Capability::ALL)
+        .await
+        .unwrap()
+        .unverified
+        .unwrap();
     // It noticed that what the page shows was wrong, and no more.
     assert_eq!(
         lines(&found),
         ["when log (shop/main.js:5) does nothing, all 2 tests that run still pass"]
     );
-    assert!(grants.is_file());
+    let granted = || std::fs::read_to_string(&grants).unwrap();
+    assert!(granted().contains("pass_through"), "{}", granted());
+
+    // Nor may its session do more there than on the daemon that was asked.
+    let params = against("trunk", &[GapList::Unverified]);
+    let ceiling = [Capability::Fork];
+    let again = engine.graph_gaps(params, &ceiling).await.unwrap();
+    assert_eq!(lines(&again.unverified.unwrap()), lines(&found));
+    assert_eq!(granted(), "[\"fork\"]");
 }

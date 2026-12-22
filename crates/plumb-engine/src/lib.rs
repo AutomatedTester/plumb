@@ -17,6 +17,7 @@
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
+mod beside;
 mod browser;
 mod components;
 mod contracts;
@@ -795,17 +796,27 @@ impl Engine for Wired {
         promote::target(&self.root, session, params)
     }
 
-    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    async fn graph_gaps(
+        &self,
+        params: GraphGapsParams,
+        ceiling: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
         let (world, tapes) = (self.world.clone(), self.browsers.tapes());
+        let (browser, ceiling) = (self.browsers.options(), ceiling.to_vec());
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
             let _asking = asking.read();
+            let beside = beside::Beside {
+                store: &store,
+                browser,
+                ceiling: &ceiling,
+            };
             let recorded = gaps::Recorded {
                 store: &store,
                 tapes,
             };
-            gaps::gaps(&driver, recorded, &root, world.as_ref(), &params)
+            gaps::gaps(&driver, recorded, &beside, &root, world.as_ref(), &params)
         })
         .await
         .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))

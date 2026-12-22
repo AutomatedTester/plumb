@@ -120,7 +120,7 @@ impl Repo {
             &changed,
             &self.reached(),
             budget,
-            &|copy: &Copy| Repo::driver(copy.root()),
+            &|copy: &Copy| Repo::driver(copy.root()).into(),
         )
     }
 }
@@ -162,7 +162,7 @@ impl Project {
             path: path.into(),
             lines: vec![(1, usize::MAX)],
         }];
-        let open = |copy: &Copy| driver.for_copy(copy.root(), copy.places());
+        let open = |copy: &Copy| driver.for_copy(copy.root(), copy.places(), None).into();
         check(root, &changed, &reached, LONG, &open)
     }
 }
@@ -391,7 +391,7 @@ fn functions_corrupted_within_one_second_are_not_mistaken_for_each_other() {
         &changed,
         &repo.reached(),
         LONG,
-        &|copy: &Copy| Repo::driver(copy.root()),
+        &|copy: &Copy| Repo::driver(copy.root()).into(),
     ));
     let noticed: Vec<bool> = found.iter().map(|(_, v)| *v == Verdict::Noticed).collect();
     assert_eq!(
@@ -479,7 +479,7 @@ fn why(verdict: &Verdict) -> &str {
 }
 
 #[test]
-fn a_test_that_runs_on_a_daemon_is_unknown_as_the_daemon_serves_the_original() {
+fn a_test_that_runs_on_a_daemon_is_unknown_when_none_serves_the_copy() {
     let test = "import { test } from \"node:test\";\nimport { tax } from \"./main.js\";\n\
         test(\"plain\", () => { tax(); });\n\
         test(\"promoted\", (t) => { const url = process.env.PLUMB_URL; if (url) t.todo(`tool_error: cannot connect to ${url}`); });\n";
@@ -605,7 +605,7 @@ fn an_edit_during_the_check_changes_nothing_it_says() {
     let open = |copy: &Copy| {
         let edited = format!("import \"./new.js\";\n{two}");
         fs::write(root.join("app/two.js"), edited).unwrap();
-        driver.for_copy(copy.root(), copy.places())
+        driver.for_copy(copy.root(), copy.places(), None).into()
     };
     let found = verdicts(check(root, &changed, &reached, LONG, &open));
     assert_eq!(found.len(), 2);
@@ -917,7 +917,7 @@ fn a_changed_return_no_test_reaches_is_told_from_the_others() {
             path: "app.py".into(),
             lines: vec![(line, line)],
         }];
-        let open = |copy: &Copy| Repo::driver(copy.root());
+        let open = |copy: &Copy| Repo::driver(copy.root()).into();
         let mut found = check(repo.0.path(), &changed, &repo.reached(), LONG, &open);
         found.remove(0)
     };

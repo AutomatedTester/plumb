@@ -551,6 +551,10 @@ impl Browsers {
         }
     }
 
+    pub(crate) fn options(&self) -> Option<LaunchOptions> {
+        self.options.clone()
+    }
+
     pub(crate) fn with_options(self, options: Option<LaunchOptions>) -> Self {
         Browsers { options, ..self }
     }

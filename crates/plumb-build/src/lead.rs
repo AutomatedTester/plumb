@@ -75,6 +75,12 @@ impl Lead {
         cmd.envs(self.set.iter().map(|(name, value)| (name, value)));
     }
 
+    /// Whether this process has a variable of that name which leads to the
+    /// original.
+    pub(crate) fn leads(&self, name: &str) -> bool {
+        std::env::var_os(name).is_some_and(|v| self.value(OsStr::new(name), &v) != v)
+    }
+
     fn value(&self, name: &OsStr, value: &OsStr) -> OsString {
         if LISTS.iter().any(|l| name == *l) {
             let led = std::env::split_paths(value).map(|p| led(p, &self.places));

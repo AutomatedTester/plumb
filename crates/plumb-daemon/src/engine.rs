@@ -279,8 +279,13 @@ pub trait Engine: Send + Sync + 'static {
         ni("session.promote")
     }
 
-    /// What a change leaves untested.
-    async fn graph_gaps(&self, _: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    /// What a change leaves untested. No session a test it runs opens may
+    /// be granted more than `ceiling`, the daemon's.
+    async fn graph_gaps(
+        &self,
+        _: GraphGapsParams,
+        _ceiling: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         ni("graph.gaps")
     }
 }
