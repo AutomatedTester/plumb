@@ -62,6 +62,10 @@ pub struct Session {
     /// engine runs it in that run's world, its network answered from that
     /// run's tapes, before the daemon replays the run's actions into it.
     pub fork: Option<ForkPoint>,
+    /// The dependency hash of the code the session's test runs on
+    /// (`session.new`'s `dep_hash`), recorded as its run's; the engine's
+    /// own when absent.
+    pub dep_hash: Option<String>,
 }
 
 /// A point in a finished run that a session was forked from.
