@@ -300,11 +300,16 @@ async fn a_running_daemon_sees_a_changed_world() {
     let started = || call(&daemon, Method::SessionNew, params.clone());
     let error = started().await.unwrap_err();
     assert!(error.message.contains("names none"), "{}", error.message);
-    // Saved half way.
-    std::fs::write(&config, format!("{whole}\n[world")).unwrap();
+    // Saved half way, a session has no world to gate it.
+    for half in [&format!("{whole}\n[world"), "", "# Plumb\n", "[serv"] {
+        std::fs::write(&config, half).unwrap();
+        let error = started().await.unwrap_err();
+        assert_eq!(error.data.kind, ErrorKind::ToolError, "{half:?}");
+        assert!(error.message.contains("plumb.toml"), "{}", error.message);
+    }
+    std::fs::remove_file(&config).unwrap();
     let error = started().await.unwrap_err();
     assert_eq!(error.data.kind, ErrorKind::ToolError);
-    assert!(error.message.contains("plumb.toml"), "{}", error.message);
     std::fs::write(&config, &whole).unwrap();
     let new = started().await.unwrap();
     let params = json!({"session": new["session"]});
