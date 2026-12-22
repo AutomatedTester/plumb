@@ -195,6 +195,7 @@ async fn a_call_to_a_service_in_the_slice_reaches_it_and_is_recorded_in_its_trac
     for step in &steps {
         assert_eq!(step.origin.process, "service:cart");
         assert_eq!(step.origin.trace_id.as_deref(), Some(&*trace.trace_id));
+        assert_eq!(step.origin.span_id.as_deref(), Some(&*trace.span_id));
         assert_eq!(step.request, "w1");
         assert_eq!(step.url, "http://pricing/quote?x=1");
         assert_eq!(step.method, "POST");

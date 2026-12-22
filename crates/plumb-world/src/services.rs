@@ -531,8 +531,14 @@ impl Shared {
             .map_or("/", |p| p.as_str())
             .to_owned();
         let method = parts.method.as_str().to_owned();
+        let (trace_id, span_id) = parts
+            .headers
+            .get("traceparent")
+            .and_then(trace_and_span)
+            .unzip();
         let origin = Origin {
-            trace_id: parts.headers.get("traceparent").and_then(trace_id),
+            trace_id,
+            span_id,
             ..Origin::process(format!("service:{from}"))
         };
         // Open from its first byte, so settling waits for a slow upload.
@@ -901,8 +907,8 @@ fn not_empty(body: &Bytes) -> Option<Bytes> {
     (!body.is_empty()).then(|| body.clone())
 }
 
-/// The trace id of a `traceparent` header, when it is a valid one.
-fn trace_id(header: &HttpValue) -> Option<String> {
+/// The trace and span ids of a `traceparent` header, when it is a valid one.
+fn trace_and_span(header: &HttpValue) -> Option<(String, String)> {
     let text = header.to_str().ok()?.trim().to_ascii_lowercase();
     let mut parts = text.split('-');
     let (version, trace, span) = (parts.next()?, parts.next()?, parts.next()?);
@@ -912,7 +918,7 @@ fn trace_id(header: &HttpValue) -> Option<String> {
         && hex(trace, 32)
         && hex(span, 16)
         && trace.bytes().any(|b| b != b'0');
-    valid.then(|| trace.to_owned())
+    valid.then(|| (trace.to_owned(), span.to_owned()))
 }
 
 /// `answer` as the gate gives it to the caller.
