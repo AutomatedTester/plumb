@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::{
     bound::{self, DEFAULT_MAX_BYTES},
     capability_denied,
-    engine::{Engine, EngineResult, ForkPoint, Session},
+    engine::{Engine, EngineResult, ForkPoint, KeptRun, Session},
     handle::{Handle, Part, Stash},
     promote::{self, Header, Step},
     Dispatch,
@@ -71,8 +71,8 @@ pub struct Daemon {
 }
 
 /// The most runs whose grant the daemon remembers. Past this the oldest
-/// is forgotten, and forking it is held to the ceiling like any run this
-/// daemon did not start.
+/// is forgotten, and forking it goes by what the engine kept beside it,
+/// like any run this daemon did not start.
 pub const REMEMBERED_RUNS: usize = 4096;
 
 /// What each run's session was granted, oldest first.
@@ -131,7 +131,15 @@ impl Daemon {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let epoch = format!("{millis:x}p{:x}", std::process::id());
+        // Daemons in one process (an in-process daemon beside plumb up's,
+        // or tests) can start in the same millisecond: the second and later
+        // say which they are, so their ids never collide in a shared store.
+        static STARTED: AtomicU64 = AtomicU64::new(0);
+        let nth = STARTED.fetch_add(1, Ordering::Relaxed);
+        let epoch = match nth {
+            0 => format!("{millis:x}p{:x}", std::process::id()),
+            n => format!("{millis:x}n{n:x}p{:x}", std::process::id()),
+        };
         Daemon {
             engine: Arc::new(engine),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -338,18 +346,29 @@ impl Daemon {
     }
 
     /// A fork may do no more than the session that made its run, which
-    /// must have been granted `fork`. Only runs whose steps this daemon
-    /// recorded can be forked; any other is checked against the ceiling,
-    /// then not found.
+    /// must have been granted `fork`. A run this daemon did not record is
+    /// forked from what the engine kept beside it (held to that session's
+    /// grants and this daemon's ceiling); with nothing kept it is checked
+    /// against the ceiling, then not found.
     async fn session_fork(&self, params: SessionForkParams) -> EngineResult<Value> {
-        let parent = self
+        let here = self
             .runs
             .lock()
             .expect("run map lock")
             .grants
             .get(&params.run)
-            .cloned()
-            .unwrap_or_else(|| self.ceiling.clone());
+            .cloned();
+        // A run another daemon made, kept beside it: no fork of it gets
+        // more than its session had, nor more than this daemon's ceiling.
+        let kept = match here {
+            Some(_) => None,
+            None => self.engine.kept_run(&params.run).await?,
+        };
+        let parent = match (here, &kept) {
+            (Some(grants), _) => grants,
+            (None, Some(kept)) => grant(Some(&kept.capabilities), &self.ceiling),
+            (None, None) => self.ceiling.clone(),
+        };
         if !parent.contains(&Capability::Fork) {
             return Err(capability_denied(
                 &[Capability::Fork],
@@ -373,7 +392,8 @@ impl Daemon {
             ));
         }
         let granted = grant(Some(wanted), &parent);
-        let finished = self.finished_steps(&params.run)?;
+        let kept_browserless = kept.as_ref().is_some_and(|k| k.browserless);
+        let finished = self.finished_steps(&params.run, kept)?;
         let point = ForkPoint {
             run: params.run.clone(),
             seq: params.seq,
@@ -423,7 +443,7 @@ impl Daemon {
         let browserless = {
             let runs = self.runs.lock().expect("run map lock");
             runs.browserless.contains(&params.run)
-        };
+        } || kept_browserless;
         let client = if browserless {
             SessionClient::None
         } else {
@@ -508,11 +528,19 @@ impl Daemon {
         })
     }
 
-    /// The steps of a finished run: `not_found` for a run this daemon does
-    /// not know, `invalid_params` for one whose session is still open.
-    fn finished_steps(&self, run: &str) -> EngineResult<Arc<Finished>> {
+    /// The steps of a finished run, this daemon's or `kept` beside it:
+    /// `not_found` for a run neither knows, `invalid_params` for one whose
+    /// session is still open.
+    fn finished_steps(&self, run: &str, kept: Option<KeptRun>) -> EngineResult<Arc<Finished>> {
         if let Some(steps) = self.runs.lock().expect("run map lock").steps.get(run) {
             return Ok(steps.clone());
+        }
+        if let Some(kept) = kept {
+            return Ok(Arc::new(Finished {
+                test: kept.test,
+                start: kept.start,
+                steps: kept.steps,
+            }));
         }
         let live = self
             .sessions
@@ -543,7 +571,7 @@ impl Daemon {
             }]),
             None => Error::new(
                 ErrorKind::NotFound,
-                format!("this daemon knows no finished run {run:?} to fork"),
+                format!("no finished run {run:?} to fork, here or kept beside the runs"),
             ),
         })
     }
@@ -1362,19 +1390,40 @@ async fn end(
     let _turn = entry.turn.lock().await;
     entry.ended.store(true, Ordering::SeqCst);
     let steps = entry.steps.lock().expect("steps lock").clone();
-    {
+    let kept = {
         let mut runs = runs.lock().expect("run map lock");
-        if runs.grants.contains_key(&entry.session.run) {
+        let grants = runs.grants.get(&entry.session.run).cloned();
+        grants.map(|capabilities| {
             let finished = Finished {
                 test: entry.session.test.clone(),
                 start: entry.start.clone(),
                 steps,
             };
+            let kept = KeptRun {
+                test: finished.test.clone(),
+                start: finished.start.clone(),
+                capabilities,
+                steps: finished.steps.clone(),
+                browserless: runs.browserless.contains(&entry.session.run),
+            };
             runs.steps
                 .insert(entry.session.run.clone(), Arc::new(finished));
+            kept
+        })
+    };
+    let ended = engine.session_ended(&entry.session).await;
+    // Beside the run, once the store has it finished, for a daemon that
+    // did not run it. Failing to keep it costs only forks from elsewhere,
+    // so the session still ends.
+    if let Some(kept) = kept {
+        if let Err(e) = engine.keep_run(&entry.session.run, &kept).await {
+            eprintln!(
+                "plumb: run {} can be forked only by this daemon: {}",
+                entry.session.run, e.message
+            );
         }
     }
-    engine.session_ended(&entry.session).await
+    ended
 }
 
 /// Ends a forked session whose replay did not finish, unless disarmed,
