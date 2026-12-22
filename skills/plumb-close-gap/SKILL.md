@@ -6,14 +6,14 @@ description: Find what a code change leaves untested with Plumb, and turn each g
 # Close a gap
 
 A gap is something a change added that no test checks, such as a new button
-no test presses. A gap is closed when a test passes on the change and fails
-once the code behind it is broken. A test that only touches the code hides
-the gap instead.
+no test presses. It is closed when a test passes on the change and fails once
+the code behind it is broken. A test that only touches the code hides it.
 
 {{only cli}}
 A session lives in a daemon, and a command without `--daemon` starts one that
-ends with it. So first run `{{command up}}` in the background, and add
-`--daemon ws://127.0.0.1:7777` to every command below.
+ends with it. So first run `{{command up --listen 127.0.0.1:0}}` in the
+background, and add `--daemon` with the address it prints to every command
+below. Stop it when you are done.
 
 {{end}}
 ## Steps
@@ -26,7 +26,10 @@ ends with it. So first run `{{command up}}` in the background, and add
    {{call test.run {"selection": "affected"}}}
    ```
 
-   If a test fails, stop and use {{skill plumb-read-divergence}}.
+   If a test fails, stop and use {{skill plumb-read-divergence}}. If one is
+   skipped with a tool error as its reason, fix the cause and run once with
+   `{{value test.run selection all}}`: `{{value test.run selection affected}}`
+   would now skip it as unchanged.
 
 2. **List the gaps.** Give the branch or commit the change started from:
 
@@ -34,78 +37,85 @@ ends with it. So first run `{{command up}}` in the background, and add
    {{call graph.gaps {"base": "<base>"}}}
    ```
 
-   Keep the reply's `{{field graph.gaps base}}` and each finding's
-   `{{field GapFinding id}}`. If `{{field graph.gaps handles}}` is not empty,
-   the lists were cut: read the rest with `{{tool handle.read}}`. Then, by list:
+   Keep `{{field graph.gaps base}}` and each finding's `{{field GapFinding id}}`.
+   If `{{field graph.gaps handles}}` is not empty, read the rest of the lists with
+   `{{tool handle.read}}`. Then, by list:
 
    - `{{value GapList run}}`: unless the line says `no failures on this code`,
      make its `{{field GapFinding next}}` call and list again.
    - `{{value GapList blocked}}`: fix the failure it names, and list again.
    - `{{value GapList unexercised}}`: take each through the steps below. A line
      that says something is not known, or cannot be told, is not a gap yet:
-     make its `{{field GapFinding next}}` call, or report it if it has none.
+     make its `{{field GapFinding next}}` call once. If that does not settle
+     it, or it has none, report it.
 
 3. **Start where it is on screen.** Make the finding's first
    `{{field GapFinding next}}` call, exactly as given. `{{tool session.fork}}`
-   replays a test up to where the element shows. `{{tool session.new}}` starts
-   in that test's world with nothing open: `{{tool app.open}}` the URL the test
-   opens, and take its actions first with `{{tool act.perform}}`. Then look:
+   replays a test up to where the element shows. `{{tool session.new}}` opens
+   nothing: `{{tool app.open}}` the URL its test opens, and take that test's
+   actions first with `{{tool act.perform}}`. Then look:
 
    ```sh
    {{call tree.get {"session": "<session>"}}}
    ```
 
-4. **Use it as a person would.** Find it by role and name, with the element
-   around it where two match:
+4. **Use it as a person would.** Find it by role and name, and where two match
+   add the element around it as `{{param act.perform locator.within}}`:
 
    ```sh
    {{call act.perform {"session": "<session>", "intent": "tap", "locator": {"role": "button", "name": "Empty cart"}}}}
    ```
 
-   The reply's `{{field act.perform diff}}` is what changed on screen.
-
-5. **Assert what it is for.** Work out what should happen from the change's
+5. **Assert what it is for.** `{{field act.perform diff}}` is what changed. Work out what should happen from the change's
    purpose, not from the screen, and check that:
 
    ```sh
    {{call assert.state {"session": "<session>", "locator": {"role": "text", "name": "Your cart is empty."}, "expect": {"visible": true}}}}
    ```
 
-   `{{tool assert.history}}` checks that a request was sent once, or never. If
-   an assertion fails:
+   `{{tool assert.history}}` checks how often a request was sent. On a failure:
 
    - its `{{field assert.state detail}}` says nothing in [world] answers a
      request: this test's tape lacks it. `{{tool session.end}}`, then
      `{{tool session.new}}` as another of the finding's
      `{{field GapFinding tests}}`, one that makes the same request. In it,
      `{{tool app.open}}` and `{{tool act.perform}}` as that test does, then use
-     the element and assert again. If no test makes the request, use
-     {{skill plumb-refresh-tapes}}.
+     the element and assert again. If no test makes the request, it is new:
+     write the test file by hand, as step 6 would, and have its tape recorded
+     with {{skill plumb-refresh-tapes}}, or report the gap as open.
    - the app is wrong: you found a bug. End the session, fix the app and go
      back to step 1. Never change the assertion to match the bug.
 
-6. **Promote it to a test.** Name what a person would see happen, then end the
-   session:
+6. **Promote it to a test.** Name what a person would see happen. The world's
+   overrides in `plumb.toml` go by test name, so begin it as the test you
+   started from begins, such as `client: `. Then end the session:
 
    ```sh
-   {{call session.promote {"session": "<session>", "name": "emptying the cart takes every line away", "language": "typescript"}}}
+   {{call session.promote {"session": "<session>", "name": "client: emptying the cart takes every line away", "language": "typescript"}}}
    {{call session.end {"session": "<session>"}}}
    ```
 
    The reply's `{{field session.promote code}}` holds only the assertions that
-   passed: check that yours is there. Keep the file at
-   `{{field session.promote path}}` together with the one at
-   `{{field session.promote tape}}`.
+   passed: check that yours is there. If it restores a snapshot, the test works
+   on this machine only: delete it, and start again with `{{tool session.new}}`
+   as a test that has none. Keep the file at `{{field session.promote path}}`
+   together with the one at `{{field session.promote tape}}`.
 
 7. **See it fail.** Break the code the test is about: make the function do
    nothing, or return the wrong thing. Then `{{tool build.run}}` and
-   `{{tool test.run}}` as in step 1. In
-   `{{field test.run items}}`, the test that promoting gave you as
-   `{{field session.promote test}}` must be
-   `{{value test.run items.outcome fail}}`. If it passes, it does not check the
-   change: put the code back, delete the test and its tape, and go back to
-   step 3 for a better assertion. If you cannot edit code, say this was not
-   checked.
+   `{{tool test.run}}` as in step 1. In `{{field test.run items}}`, find the
+   test that promoting gave you as `{{field session.promote test}}`:
+
+   - `{{value test.run items.outcome fail}}`: it checks the change. Go on.
+   - `{{value test.run items.outcome pass}}`: it does not. Put the code back,
+     delete the test and its tape, and go back to step 3 to assert more.
+   - `{{value test.run items.outcome skipped}}`, blocked by another failure: run
+     it with `{{value test.run selection all}}` and its package as the
+     `{{param test.run filter}}`.
+   - missing: the package's test script does not look where it is. Promote it
+     again with a `{{param session.promote path}}` that the script runs.
+
+   If you cannot edit files, say that this was not checked.
 
 8. **Check that the gap is gone.** Put the code back, `{{tool build.run}}` and
    `{{tool test.run}}` once more, then `{{tool graph.gaps}}` with the
@@ -114,35 +124,29 @@ ends with it. So first run `{{command up}}` in the background, and add
 
 ## Changed code no test would notice breaking
 
-`{{value GapList unverified}}` is not in the reply unless asked for by name.
+`{{value GapList unverified}}` is in the reply only when asked for by name.
 **Ask for it only when a person asked you to.** Plumb then breaks each changed
-function in a copy of the repository and runs its tests, as this user and with
-the daemon's environment. The files are a copy. The databases and services are
-the ones the tests always use, and the check that is broken may be the one that
-stops a test from deleting something. To name other services first, see
+function in a copy of the repository and runs its tests, with the daemon's
+environment and the databases and services the tests always use. What it breaks
+may be the check that stops a test from deleting something. To use others, see
 https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md.
 
 ```sh
 {{call graph.gaps {"base": "<base>", "lists": ["unverified"]}}}
 ```
 
-For each function it names, write a test of what that function is for: through
-steps 3 to 6 if it shows on screen, or a unit test beside the others if not.
-Then do steps 7 and 8. Where the line says it is not known whether a test
-checks a function, as in a package with a promoted test, step 7 is how to tell.
-
-## What a tape cannot show
-
-A tape answers by a request's method and URL, and ignores its body. An app that
-sends the wrong quantity still gets the right answer, so the test passes. When
-the body is what changed, test it with the service running: use a test whose
-[world] names a slice, or say that the gap is still open.
+For each function it names, write a test of what the function is for: steps 3
+to 6 if it shows on screen, else a unit test. Then do steps 7 and 8. Where it
+says a function is not known to be checked, step 7 is how to tell.
 
 ## Never
 
-- Never promote a session with no assertion of what the change does.
+- Never take a pass as proof that a request was right. A tape ignores the
+  request's body, so a wrong quantity still gets the right answer. If the body
+  is what changed, test with the service running, or report the gap as open.
+- Never promote a session with no assertion of what the change does, nor edit a
+  promoted test until it passes.
 - Never find an element by CSS, XPath or test id, and never add a sleep, a wait
   or a retry. Every call answers once the app has settled.
-- Never count a tool error as a pass or a fail. If a session is refused with
-  `{{value ErrorKind capability_denied}}`, report it.
-- Never edit a promoted test until it passes. Start again from the finding.
+- Never count a tool error, or a refusal with
+  `{{value ErrorKind capability_denied}}`, as a pass or a fail. Report it.

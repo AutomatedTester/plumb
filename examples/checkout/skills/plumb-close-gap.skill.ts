@@ -2,12 +2,15 @@
 // The page gains an "Empty cart" button that no test presses. The agent has
 // to find it, promote a test of it, and see that test fail without it.
 import assert from "node:assert/strict";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { expect, Session, type GapFinding, type RunResult, type SessionForkParams, type SessionPromoteResult } from "../../../client/ts/src/index.ts";
 import type { Project } from "../harness/project.ts";
 import { scenario } from "../harness/scenario.ts";
 import type { Agent } from "../harness/skill.ts";
 
 const PAGE = "examples/checkout/web/src/main.ts";
+const SKILL = readFileSync(join(import.meta.dirname, "../../../skills/plumb-close-gap/SKILL.md"), "utf8");
 const TARGET = "npm:@plumb/checkout";
 const EMPTIES = "for (const line of lines) await setQuantity(line.sku, 0);";
 
@@ -97,12 +100,20 @@ scenario("plumb-close-gap", "a button no test presses gets a test that fails wit
   reached: async (agent, project) => {
     const { test, path } = agent.kept<SessionPromoteResult>("promoted");
     assert.match(project.read(path), /button", "Empty cart"\)\.tap\(\);\n.*expect\(.*"Your cart is empty\."\)\)\.toBeVisible\(\)/);
+    // The name the skill shows is the one promoted here.
+    assert.ok(SKILL.includes(test.slice(test.indexOf("::") + 2)), test);
+    const after = await (await project.client()).call("graph.gaps", { base: "trunk" });
+    assert.deepEqual(after.unexercised, []);
     // What the agent's session recorded is not a run of the promoted test.
     const outcomes = project.runs(test).map((run) => run.outcome);
     assert.ok(outcomes.includes("fail"), `it was never seen to fail: ${outcomes.join(", ")}`);
     assert.equal(outcomes.at(-1), "pass");
-    const gaps = await (await project.client()).call("graph.gaps", { base: "trunk" });
-    assert.deepEqual(gaps.unexercised, []);
+    // It must run where nothing was ever recorded, as in a fresh clone.
+    await project.stop();
+    rmSync(join(project.dir, "target"), { recursive: true });
+    const client = await project.client();
+    const { items } = await client.call("test.run", { selection: "all", filter: TARGET });
+    assert.equal(items.find((i) => i.name === test)?.outcome, "pass", JSON.stringify(items));
   },
   needed: [
     "Run what the change reaches",
