@@ -268,8 +268,15 @@ async fn up_reports_its_address_and_answers_the_protocol() {
 #[tokio::test]
 async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
     // Shutting down closes the browsers the daemon keeps warm, which a
-    // process killed outright leaves running, with their profiles.
-    for signal in ["TERM", "INT"] {
+    // process killed outright leaves running, with their profiles. A
+    // closed terminal (HUP) stops it the same way, where Plumb can tell
+    // hangups were not ignored when it started (Linux, and this test run
+    // not under nohup).
+    let mut signals = vec!["TERM", "INT"];
+    if hangups_reach_children() {
+        signals.push("HUP");
+    }
+    for signal in signals {
         let repo = tempfile::tempdir().unwrap();
         let mut child = plumb()
             .current_dir(repo.path())
@@ -292,6 +299,76 @@ async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
             .unwrap();
         assert_eq!(status.code(), Some(0), "SIG{signal}: {status:?}");
     }
+}
+
+/// Whether a child of this test starts with hangups not ignored, and on a
+/// system where Plumb can tell (Linux's /proc).
+#[cfg(unix)]
+fn hangups_reach_children() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+            u64::from_str_radix(mask.trim(), 16).ok()
+        })
+        .is_some_and(|mask| mask & 1 == 0)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn up_under_nohup_keeps_running_when_its_terminal_closes() {
+    // nohup starts Plumb with hangups ignored; Plumb leaves them ignored.
+    let repo = tempfile::tempdir().unwrap();
+    let mut child = KillOnDrop(
+        Command::new("nohup")
+            .arg(env!("CARGO_BIN_EXE_plumb"))
+            .current_dir(repo.path())
+            .args(["up", "--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line
+        .trim()
+        .strip_prefix("plumb daemon listening on ")
+        .unwrap_or_else(|| panic!("{line:?}"))
+        .to_string();
+    let kill = |signal: &str| {
+        let sent = Command::new("kill")
+            .args([format!("-{signal}"), child.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    kill("HUP");
+    // Still answering after the hangup.
+    let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .expect("the daemon outlived the hangup");
+    socket
+        .send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "clock.now", "params": {"session": "none"}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = loop {
+        if let Message::Text(t) = socket.next().await.unwrap().unwrap() {
+            break serde_json::from_str::<Value>(&t).unwrap();
+        }
+    };
+    assert_eq!(reply["id"], 1, "{reply}");
+    kill("TERM");
+    let status = tokio::task::spawn_blocking(move || child.0.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status:?}");
 }
 
 /// Starts `plumb up` with `args` in a repo of its own and returns it with
