@@ -1772,3 +1772,84 @@ async fn the_spans_a_service_exports_are_in_its_run_under_the_request_that_led_t
     let all = api.store.events(&api.run, &Query::default()).unwrap();
     assert!(!all.iter().any(|e| exported(&e) && e.stream != Stream::Span));
 }
+
+/// A repository whose shop runs alone, on a tape of what pricing answered.
+async fn taped_shop(world: &str) -> tempfile::TempDir {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    let path = dir.path().join("plumb.toml");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, toml.replace(BOTH, world)).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_promoted_test_has_the_answers_its_services_replayed() {
+    let dir = taped_shop("slice = \"shop\"").await;
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+
+    let params = json!({"client": "none", "test": promoted["test"]});
+    let daemon = daemon(dir.path());
+    let new = call(&daemon, Method::SessionNew, params).await.unwrap();
+    let send = json!({"session": new["session"], "service": "shop", "method": "POST",
+                      "path": "/orders", "body": {"lines": [1]}});
+    let reply = call(&daemon, Method::HttpSend, send).await.unwrap();
+    assert_eq!(reply["body"], json!({"total": 40}), "{reply:#}");
+    let end = json!({"session": new["session"]});
+    call(&daemon, Method::SessionEnd, end).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_promoted_test_has_an_answer_that_is_still_held_back() {
+    let world = "slice = \"shop\"\nclock = { start = \"2026-01-01T00:00:00Z\" }\n\
+                 faults = [{ kind = \"latency\", ms = 2000, match = { url = \"http://pricing/*\" } }]";
+    let dir = taped_shop(world).await;
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["outcome"], "pending", "{reply:#}");
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    // Nor does the run hide that it was given an answer nobody accepted.
+    let run = api.end().await;
+    let said = "tape web/tapes/orders.json is provisional".to_owned();
+    assert!(
+        run.nondeterminism.contains(&said),
+        "{:?}",
+        run.nondeterminism
+    );
+}
+
+#[tokio::test]
+async fn a_promoted_page_has_the_answers_the_services_behind_it_replayed() {
+    let dir = taped_shop("slice = \"shop\"\nclock = { start = \"2026-01-01T00:00:00Z\" }").await;
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Order").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let promoted = api.call(Method::SessionPromote, promote).await.unwrap();
+    assert_eq!(promoted["tape"], "web/tapes/orders-again.json");
+    let tape = std::fs::read_to_string(dir.path().join("web/tapes/orders-again.json")).unwrap();
+    let tape: Value = serde_json::from_str(&tape).unwrap();
+    assert_eq!(tape["entries"][0]["request"]["url"], "http://pricing/quote");
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_session_that_records_its_services_cannot_be_promoted() {
+    let dir = repo(BOTH, "");
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let promote = json!({"name": "orders again", "language": "typescript"});
+    let error = api.call(Method::SessionPromote, promote).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    assert!(error.message.contains("records its tape"), "{error:?}");
+    api.end().await;
+}
