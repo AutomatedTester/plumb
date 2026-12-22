@@ -1075,14 +1075,18 @@ impl Daemon {
                 // The engine left large bodies as blob references; what is
                 // left to cut is the chain of causes, read back by handle.
                 if reply["bytes"].as_u64().unwrap_or(0) > budget {
-                    self.cut_lists(&mut reply, &["/first/causes"], Vec::new(), budget);
+                    let engines =
+                        serde_json::from_value(reply["handles"].take()).unwrap_or_default();
+                    self.cut_lists(&mut reply, &["/first/causes"], engines, budget);
                 }
                 let n = reply["bytes"].as_u64().unwrap_or(0);
                 if n > budget {
                     // Cut as far as it goes, the reply is still n bytes:
                     // the call asked for less than any reply can be.
+                    // Room for a stash handle a few digits longer than
+                    // this one, as other cuts may come between the calls.
                     let mut retry = to_value(&params)?;
-                    retry["max_bytes"] = Value::from(n);
+                    retry["max_bytes"] = Value::from(n + 8);
                     return Err(Error::new(
                         ErrorKind::InvalidParams,
                         format!(
