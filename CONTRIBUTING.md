@@ -173,7 +173,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
 | `crates/plumb-engine`, `.github/workflows` | Integration: the wired engine and CI |
 | `crates/plumb-diverge` | First divergence |
-| `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`), and browser state and device (`context`, `device`, `snapshot`) |
+| `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
