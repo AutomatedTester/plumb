@@ -49,6 +49,13 @@ const CEILING: Duration = Duration::from_secs(10);
 const STYLE: &str = "<style>button { position: fixed; left: 40px; top: 40px; \
                      width: 200px; height: 80px }</style>";
 
+/// Makes a page send itself key presses all the time, as no user does: they
+/// must not be taken for the pipeline's own input.
+const NOISE: &str = "<script>setInterval(() => { \
+                     for (const type of ['keydown', 'keyup']) \
+                     document.dispatchEvent(new KeyboardEvent(type, {bubbles: true})) \
+                     }, 5)</script>";
+
 /// A timeline that keeps nothing: these tests read the page, not the run.
 struct Discard;
 
@@ -200,7 +207,7 @@ async fn serve(next: &'static str) -> String {
                         ""
                     };
                     format!(
-                        "<!doctype html><title>First</title>{STYLE}\
+                        "<!doctype html><title>First</title>{STYLE}{NOISE}\
                          <button onmouseover=\"{over}\">Pay</button>"
                     )
                 };
