@@ -155,7 +155,10 @@ enum Command {
         /// each changed function in a copy of the repository and run its
         /// tests there. The broken code runs as you, with your environment,
         /// network and databases, so a check that keeps a test from doing
-        /// harm may be what is broken.
+        /// harm may be what is broken. To use other services, set the
+        /// variables that name them on this command or, with --daemon, on
+        /// the `plumb up` that started the daemon. More:
+        /// https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md
         #[arg(long)]
         unverified: bool,
         /// Byte budget for the reply.
