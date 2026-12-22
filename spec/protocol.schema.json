@@ -1125,7 +1125,7 @@
       "items": { "type": "string" }
     },
     "DivergeParams": {
-      "description": "Aligns a run's timeline with a baseline's, event by event, and reports the first event that differs. baseline defaults to the accepted baseline: the last passing run of the same test at the nearest ancestor commit of the run's commit. With no baseline to compare against, it fails with not_found. max_bytes bounds the reply as in tree.get: an event body that does not fit is replaced by a BlobRef. spec/diverge.md says which events and fields are compared.",
+      "description": "Aligns a run's timeline with a baseline's, event by event, and reports the first event that differs. baseline defaults to the accepted baseline: the last passing run of the same test at the nearest ancestor commit of the run's commit. With no baseline to compare against, it fails with not_found. max_bytes bounds the reply as in tree.get: an event body that does not fit is replaced by a BlobRef. spec/diverge.md says which events and fields are compared. Cut that far, it cuts its chain of causes, read back by handle; a max_bytes below the smallest reply fails with invalid_params whose next call has room for it.",
       "type": "object",
       "required": ["run"],
       "properties": { "run": { "type": "string" }, "baseline": { "type": "string" }, "max_bytes": { "type": "integer", "minimum": 1 } },
@@ -1211,11 +1211,12 @@
       "additionalProperties": false
     },
     "HandleReadResult": {
-      "description": "The part: value is what the cut reply left out at that place, in the shape it would have had there (a Node for a subtree, an array of events, of run items or of findings). Cut again to fit max_bytes, it lists handles of its own.",
+      "description": "The part: value is what the cut reply left out at that place, in the shape it would have had there (a Node for a subtree, an array of events, of run items or of findings). Cut again to fit max_bytes, it lists handles of its own. A handle to stored bytes, such as a frame's image, reads them whole: value is the bytes in base64 and media_type is their format (image/png for a frame). Bytes are never cut; ones that do not fit max_bytes fail with invalid_params, whose next call has room for them.",
       "type": "object",
       "required": ["value", "bytes", "handles"],
       "properties": {
         "value": {},
+        "media_type": { "type": "string" },
         "bytes": { "type": "integer", "minimum": 0 },
         "handles": { "type": "array", "items": { "$ref": "#/$defs/Handle" } }
       },
@@ -1320,13 +1321,14 @@
       "additionalProperties": false
     },
     "FrameRef": {
-      "description": "A frame event of a run: its run, its seq and the blob holding the image.",
+      "description": "A frame event of a run: its run, its seq and the blob holding the image. handle, where the daemon gives one, reads the image through handle.read, whose media_type says its format.",
       "type": "object",
       "required": ["run", "seq", "blob"],
       "properties": {
         "run": { "type": "string" },
         "seq": { "type": "integer", "minimum": 0 },
-        "blob": { "$ref": "timeline.schema.json#/$defs/Hash" }
+        "blob": { "$ref": "timeline.schema.json#/$defs/Hash" },
+        "handle": { "$ref": "#/$defs/Handle" }
       },
       "additionalProperties": false
     }
