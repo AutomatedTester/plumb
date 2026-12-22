@@ -18,7 +18,7 @@ includes requests that change something, such as an order or an email.
 ## Steps
 
 1. **Find what no tape answers.** A failed test's
-   {{field test.run items.reason}} names its run. Read its network events:
+   `{{field test.run items.reason}}` names its run. Read its network events:
 
    ```text
    {{call timeline.query {"run": "<run>", "streams": ["network"]}}}
@@ -51,8 +51,8 @@ includes requests that change something, such as an order or an email.
    hide later ones.
 
 3. **Record.** First check that `git status` shows no change under the
-   packages' `tapes/`: recording writes over them. Stop if it does. A daemon records when it was started to, and a session cannot
-   turn it on. Name the package that owns the test, such as
+   packages' `tapes/`: recording writes over them. Stop if it does. A daemon
+   records when it was started to, and a session cannot turn it on. Name the package that owns the test, such as
    `npm:@acme/shop`:
 
 {{only cli}}
@@ -70,26 +70,25 @@ includes requests that change something, such as an order or an email.
    suite starts a daemon of its own that does not record.
 {{end}}
 
-   Use
-   {{value test.run selection all}}, since
-   {{value test.run selection affected}} skips a package that has not
+   Use `{{value test.run selection all}}`, since
+   `{{value test.run selection affected}}` skips a package that has not
    changed. The suite needs what it always needs, such as a database.
 
    A test whose services Plumb can start names their slice in its
    `[[world.overrides]]`, so that they answer and not the real network:
    `slice`, or `tapes = { slice = "<slice>" }` for a test of the client
-   alone. {{value ErrorKind capability_denied}} naming
-   {{value Capability record}} means that you may not record here: report it.
+   alone. `{{value ErrorKind capability_denied}}` naming
+   `{{value Capability record}}` means that you may not record here: report it.
 
 4. **Read what was recorded.** A tape can be written even where its test then
    failed, so look before you trust it:
 
-   - Every item is {{value test.run items.outcome pass}}. If one is not, find
+   - Every item is `{{value test.run items.outcome pass}}`. If one is not, find
      out why before you keep its tape.
 {{only cli}}
    - Every run it made ended well. In `target/plumb/timelines/runs`, each
-     new `run.json` names its `test`, and its `outcome` is `pass`. For any
-     other, the run's log says what went wrong, such as an answer that did
+     new `run.json` names its `{{literal test}}`, and its `outcome` is
+     `pass`. For any other, the run's log says what went wrong, such as an answer that did
      not make it onto the tape:
 
      ```text
@@ -120,7 +119,7 @@ includes requests that change something, such as an order or an email.
    start Plumb without `--record-tapes` and run the package's tests there.
 {{end}}
 
-   Every item must be {{value test.run items.outcome pass}}. If a request is
+   Every item must be `{{value test.run items.outcome pass}}`. If a request is
    refused now, the app asks for something else each time, such as a URL with
    the time in it. Look in `[world]` for a real clock, and on the run's
    `clock` stream for an `escaped` event. Do not record until it happens to
@@ -134,8 +133,8 @@ includes requests that change something, such as an order or an email.
 ## Never
 
 - Write or edit a tape by hand, its `status` included.
-- Set `network = "open"`, or add a host to `{{literal pass_through}}`, to get past a
-  refused request. The test would then depend on the real service.
+- Set `network = "open"`, or add a host to `{{literal pass_through}}`, to
+  get past a refused request. The test would then depend on the real service.
 - Record because a test is red. If the app broke, the new tape makes the
   failure the expected answer.
 - Hand over tapes nobody asked for. Nobody can review a change to all of
