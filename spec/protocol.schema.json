@@ -542,7 +542,11 @@
           "uniqueItems": true
         },
         "test": { "description": "The test this session checks, as RunItem.name gives it (for example \"@plumb/e2e::shows a failed run\"). The daemon records it as the session's run's test, so divergence can find the run's accepted baseline.", "type": "string" },
-        "client": { "$ref": "#/$defs/SessionClient" }
+        "client": { "$ref": "#/$defs/SessionClient" },
+        "dep_hash": {
+          "description": "The dependency hash of the code the session's test runs on, recorded as its run's dep_hash: which inputs the run checked, as timeline.diverge's same_inputs compares them. A test script that test.run starts has it as PLUMB_DEP_HASH. Absent: the hash the daemon itself was started with, if any.",
+          "$ref": "timeline.schema.json#/$defs/Hash"
+        }
       },
       "additionalProperties": false
     },

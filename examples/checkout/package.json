@@ -13,9 +13,12 @@
     "e2e": "node --test --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\""
   },
   "dependencies": {
+    "@plumb/probe-node": "0.1.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "ws": "^8.21.0"
   }
 }
