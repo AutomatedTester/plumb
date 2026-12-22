@@ -54,6 +54,14 @@ test("the fixtures include a run in a gated world on a virtual clock", () => {
   assert.match(events, /"phase":"refused"/);
 });
 
+test("the fixtures include a run whose services, queries and spans share an action's trace", () => {
+  const events = readFileSync(join(timelines, "discount-fail", "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { stream: string; origin: { process: string; trace_id?: string } });
+  const processes = new Set(events.map((e) => e.origin.process));
+  assert.deepEqual([...processes].sort(), ["browser", "plumb", "service:cart", "service:pricing"]);
+  const traces = new Set(events.filter((e) => e.stream === "service" || e.stream === "span").map((e) => e.origin.trace_id));
+  assert.equal(traces.size, 1);
+});
+
 test("the fixtures cover every outcome a run can have", () => {
   const index = read(join(timelines, "index.json")) as Index;
   const outcomes = new Set(index.runs.map((id) => (read(join(timelines, id, "run.json")) as { outcome: string }).outcome));
@@ -150,11 +158,16 @@ interface Ev {
   body: Record<string, unknown>;
 }
 
+/** A difference in a run with services is followed across processes, which
+ * only plumb-diverge does: their diverge.json is its output, not checked
+ * against the plain walk below. */
+const hasServices = (run: string): boolean => eventsOf(run).some((e) => e.stream === "service");
+
 const eventsOf = (run: string): Ev[] =>
   readFileSync(join(timelines, run, "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Ev);
 
 test("each diverge.json says what the divergence contract gives for its two runs", () => {
-  for (const id of index.runs.filter((r) => existsSync(join(timelines, r, "diverge.json")))) {
+  for (const id of index.runs.filter((r) => existsSync(join(timelines, r, "diverge.json")) && !hasServices(r))) {
     const result = read(join(timelines, id, "diverge.json")) as { baseline: string; outcome: string; aligned: number; first?: { kind: string; event?: { seq: number } } };
     const want = firstDivergence(eventsOf(id), eventsOf(result.baseline));
     assert.deepEqual(

@@ -2,12 +2,14 @@
 //! ([`plan`]), the environment Plumb gives each ([`env`]), the tokens that
 //! admit their probes ([`token`]), and starting them until they are ready,
 //! then stopping them ([`run`]), the Postgres server their databases live
-//! on ([`postgres`]), and the hub their probes connect to ([`hub`]).
+//! on ([`postgres`]), the hub their probes connect to ([`hub`]), and the
+//! receiver of their OpenTelemetry spans ([`otlp`]).
 //!
 //! Not yet: warm reset and template database clones.
 
 pub mod env;
 pub mod hub;
+pub mod otlp;
 pub mod plan;
 pub mod postgres;
 pub mod run;

@@ -1,6 +1,8 @@
 //! JUnit XML, the machine format both `cargo nextest` and `node --test`
 //! report in, read into run items.
 
+use std::time::Duration;
+
 use plumb_protocol::{
     protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
@@ -14,6 +16,25 @@ pub fn parse(xml: &str) -> ToolResult<Vec<RunItem>> {
         Some(class) if !class.is_empty() => format!("{class}::{}", case.name),
         _ => case.name.to_string(),
     })
+}
+
+/// How long each `<testcase>` took, by the name [`parse`] gives it. A case
+/// that does not say is left out.
+pub fn times(xml: &str) -> ToolResult<Vec<(String, Duration)>> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| ToolError::Internal(format!("unreadable JUnit report: {e}")))?;
+    let cases = doc.descendants().filter(|n| n.has_tag_name("testcase"));
+    Ok(cases
+        .filter_map(|case| {
+            let secs: f64 = case.attribute("time")?.parse().ok()?;
+            let took = Duration::try_from_secs_f64(secs).ok()?;
+            let name = case.attribute("name").unwrap_or_default();
+            Some(match case.attribute("classname") {
+                Some(class) if !class.is_empty() => (format!("{class}::{name}"), took),
+                _ => (name.to_string(), took),
+            })
+        })
+        .collect())
 }
 
 /// What a test case is called in the report.
@@ -169,6 +190,23 @@ mod tests {
                     ItemOutcome::Skipped,
                     None
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_how_long_each_case_took() {
+        let xml = r#"<testsuites><testsuite name="a">
+    <testcase name="x::ok" classname="a" time="1.5"/>
+    <testcase name="bare" time="0.002"/>
+    <testcase name="silent" classname="a"/>
+    <testcase name="odd" classname="a" time="-1"/>
+</testsuite></testsuites>"#;
+        assert_eq!(
+            times(xml).unwrap(),
+            [
+                ("a::x::ok".to_string(), Duration::from_millis(1500)),
+                ("bare".to_string(), Duration::from_millis(2)),
             ]
         );
     }
