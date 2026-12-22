@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 
 /// One call the session made that a fork or a promoted test repeats: a
 /// call that changes the app or its world, or an assertion, that passed;
-/// or a `component.mount` that failed after opening its harness page.
+/// or a `component.mount` that failed after opening its harness page,
+/// which only a fork replays.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub method: Method,
@@ -19,8 +20,8 @@ pub struct Step {
     /// before its point.
     pub end: Option<u64>,
     /// The call failed (`not_actionable`) but still changed the page: a
-    /// fork replays it whichever way it goes now, and a promoted test,
-    /// which holds only calls that passed, leaves it out.
+    /// fork replays it whichever way it goes now, and a session holding
+    /// one cannot be promoted, since its test could not repeat it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
 }
@@ -279,7 +280,7 @@ pub struct Header<'a> {
 /// The test code for `steps`.
 pub fn typescript(header: &Header, steps: &[Step]) -> Result<String, Error> {
     let mut body = Vec::new();
-    for step in steps.iter().filter(|s| !s.failed) {
+    for step in steps {
         body.extend(line(step)?);
     }
     let uses_expect = steps.iter().any(|s| s.method == Method::AssertState);

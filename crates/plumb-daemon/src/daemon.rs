@@ -1190,6 +1190,28 @@ impl Daemon {
                 }
                 let params: SessionPromoteParams = decode(method, params)?;
                 let steps = entry.steps.lock().expect("steps lock").clone();
+                if let Some(step) = steps.iter().find(|s| s.failed) {
+                    // Written, the call would fail the test; left out, what
+                    // came after it would act on a page the test never had.
+                    let what = step
+                        .params
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    return Err(Error::new(
+                        ErrorKind::InvalidParams,
+                        format!(
+                            "session {} cannot be promoted: its {} of {what:?} failed, and a test cannot repeat a call that failed; fix it, fork the run and promote the fork",
+                            session.id,
+                            step.method.as_str()
+                        ),
+                    )
+                    .with_next(vec![NextCall {
+                        method: Method::SessionFork,
+                        params: Some(json!({"run": session.run, "seq": step.end.unwrap_or(0)})),
+                        why: Some("replay the session against the fixed code, then promote that".into()),
+                    }]));
+                }
                 let target = engine.promote_to(session, &params).await?;
                 let code = promote::typescript(
                     &Header {
