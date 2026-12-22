@@ -5,7 +5,8 @@
 //!   ecosystem's own tools; [`components::Components`] builds the harness
 //!   pages of the components `plumb.toml` declares and runs their tests.
 //! - [`graph::Graph`] joins their targets into one acyclic graph, hashing
-//!   each node over its inputs and its dependencies' hashes.
+//!   each node over its inputs and its dependencies' hashes. [`world`] and
+//!   [`services`] add what `plumb.toml` declares, from snapshots to slices.
 //! - [`driver::Driver`] builds and tests through the adapters, skipping a
 //!   node whose hash and last (passing) result are unchanged, and
 //!   [`driver::Watcher`] reruns what a change affects.
@@ -25,6 +26,7 @@ pub mod junit;
 pub mod npm;
 pub mod python;
 pub mod rerun;
+pub mod services;
 mod timing;
 pub mod world;
 

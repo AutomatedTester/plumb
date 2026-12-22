@@ -495,7 +495,7 @@ impl BuildAdapter for Components {
                 entries.push(self.file(name, "test", t)?);
             }
             for entry in &entries {
-                let (files, imported) = closure(&root, entry);
+                let (files, imported) = closure(&root, [entry.clone()]);
                 inputs.extend(files);
                 packages.extend(imported);
             }

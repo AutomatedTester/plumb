@@ -31,6 +31,47 @@ pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The manifests of the packages Plumb builds: what a package is and needs.
+pub const MANIFESTS: &[&str] = &["package.json", "pyproject.toml", "Cargo.toml"];
+
+/// Every file under `dir`, nested packages included, sorted: code as
+/// someone wrote it. Skips what tools write at any depth: hidden
+/// directories, dependencies and environments, Python's caches and package
+/// metadata, and the build output beside a manifest or directly under `dir`.
+pub fn walk_code(dir: &Path) -> ToolResult<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        let package = at == dir || MANIFESTS.iter().any(|m| at.join(m).is_file());
+        let python = at.join("pyproject.toml").is_file();
+        for entry in std::fs::read_dir(&at).map_err(|e| io(&at, e))? {
+            let entry = entry.map_err(|e| io(&at, e))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| io(&path, e))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                let written = name.starts_with('.')
+                    || matches!(name.as_ref(), "node_modules" | "__pycache__")
+                    || name.ends_with(".egg-info")
+                    || (package && SKIP_DIRS.contains(&name.as_ref()))
+                    || (python && name == "build")
+                    || path.join("pyvenv.cfg").is_file();
+                if !written {
+                    todo.push(path);
+                }
+            } else if kind.is_file()
+                // Follow links to files; links to directories could loop.
+                || (kind.is_symlink() && std::fs::metadata(&path).is_ok_and(|m| m.is_file()))
+            {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
     for entry in entries {
