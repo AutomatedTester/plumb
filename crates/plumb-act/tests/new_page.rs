@@ -187,6 +187,13 @@ impl BrowserSession for Slow {
             self.browser.navigate(&self.next).await?;
             return self.browser.perform_input(second).await;
         }
+        let mut actions = actions;
+        if kind == "pointerDown" && self.arrives == Arrives::FromThePress {
+            // The button is released about when the old page has gone and
+            // the new one is not up, where Firefox fails the input.
+            let press = actions[0]["actions"].as_array_mut().unwrap();
+            press.insert(1, json!({"type": "pause", "duration": 12}));
+        }
         let performed = self.browser.perform_input(actions).await;
         let leaves = match self.arrives {
             Arrives::AfterTheMove => kind == "pointerMove",

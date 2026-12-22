@@ -314,7 +314,8 @@ fn webdriver_key(c: char) -> String {
 ///
 /// Firefox cannot release a button or key on a page that has gone, and says
 /// that the whole input failed. If the page saw every press and another page
-/// came, the input did its work.
+/// came, the action goes on. That page may have come by itself and not from
+/// the press, which no browser tells apart.
 async fn perform_and_settle(
     actor: &Actor<'_>,
     actions: Value,
