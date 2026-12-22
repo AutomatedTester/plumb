@@ -108,11 +108,16 @@ queue (`cart/src/queue.ts`) is a Postgres table: a job is claimed with
 `FOR UPDATE SKIP LOCKED` and runs at least once (a receipt already
 recorded is not sent again), and a failed job waits for the service's
 periodic work, `order-email-retry`, every 10 minutes
-(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. The queue reports each job to
-Plumb's probe when it is loaded, so a request settles once the receipt it
-queued is sent. The retry is still a plain `setInterval`, which the cart
-does not yet tell the probe is its periodic work, so advancing the clock to
-the next timer can stop at it. Times come from the service's
+(`ORDER_EMAIL_RETRY_MS`), up to 5 attempts. The retry is still a plain
+`setInterval`, which the cart does not yet tell the Node.js service probe is
+its periodic work, so advancing the clock to the next timer can stop at it.
+
+The queue reports each job to that probe with `job("jobs", kind, id)`
+(`probe/node`): queued once the transaction that made it due commits, or the
+retry or a restart queues it again, and run through it, up to marking its
+row done or failed. So under Plumb a receipt is work from the order until it
+is sent, in the checkout's trace, and settling waits for it, though it runs
+after the response. Without Plumb the report only runs the job. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa
@@ -192,3 +197,8 @@ The tests against Postgres start a throwaway server of their own (see
 `scripts/postgres.ts`): Postgres from `PLUMB_POSTGRES_BIN`, `pg_config` or
 `/usr/lib/postgresql/<version>/bin`. Postgres will not run as root. Without
 a usable Postgres those tests skip, unless `PLUMB_REQUIRE_POSTGRES=1`.
+
+`test/probe.test.ts` runs the cart with the Node.js service probe loaded
+(`probe/node/dist/probe.js`, from `npm run build -w @plumb/probe-node`)
+against a small fake daemon, and checks that a paid order's receipt is
+work, in the checkout's trace, until its job is marked done.
