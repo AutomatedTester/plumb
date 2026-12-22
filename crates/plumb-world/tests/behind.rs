@@ -15,13 +15,14 @@ use plumb_protocol::world::World;
 use plumb_world::{
     gate::Mode,
     network::{Interceptor, Options, Verdict},
-    services::{self, Service, ServiceGate, Step},
+    services::{self, Observer, Service, ServiceGate, Step},
 };
 use serde_json::{json, Value};
 use support::{eval, launch, navigate, within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::Semaphore,
 };
 
 /// A service that answers with the request it was sent. `/slow` takes its
@@ -59,7 +60,7 @@ async fn echo() -> u16 {
                 match path.as_str() {
                     "/slow" => tokio::time::sleep(Duration::from_millis(300)).await,
                     "/cut" => return,
-                    "/never" => std::future::pending().await,
+                    p if p.starts_with("/never") => std::future::pending().await,
                     _ => {}
                 }
                 let body = json!({"head": asked, "body": got[head..].to_vec()}).to_string();
@@ -90,12 +91,21 @@ struct Behind {
 
 /// The echo service as `cart`, in the slice, behind a page of its own.
 async fn behind(world: Value) -> Option<Behind> {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let told = steps.clone();
+    let observer = Arc::new(move |step: Step| told.lock().unwrap().push(step));
+    behind_with(world, steps, observer).await
+}
+
+async fn behind_with(
+    world: Value,
+    steps: Arc<Mutex<Vec<Step>>>,
+    observer: Arc<dyn Observer>,
+) -> Option<Behind> {
     let browser = Arc::new(launch().await?);
     let port = echo().await;
     let world: World = serde_json::from_value(world).unwrap();
     let service = |port, in_slice| Service { port, in_slice };
-    let steps = Arc::new(Mutex::new(Vec::new()));
-    let told = steps.clone();
     let gate = ServiceGate::start(
         services::Options {
             world: world.clone(),
@@ -110,7 +120,7 @@ async fn behind(world: Value) -> Option<Behind> {
             code: None,
             now_ms: Some(0.0),
         },
-        Arc::new(move |step: Step| told.lock().unwrap().push(step)),
+        observer,
     )
     .await
     .unwrap();
@@ -236,6 +246,71 @@ async fn answers_reach_the_page_in_the_order_it_asked() {
     let report = within(b.interceptor.stop()).await;
     assert_eq!(report.tool_errors, Vec::<String>::new());
     assert!(b.gate.open_calls().is_empty());
+}
+
+/// Lets the page's requests through one permit at a time.
+struct Turns(Semaphore);
+
+#[async_trait::async_trait]
+impl Observer for Turns {
+    fn step(&self, _: Step) {}
+    async fn asking(&self) {
+        self.0.acquire().await.unwrap().forget();
+    }
+}
+
+#[tokio::test]
+async fn services_hear_the_page_s_requests_one_after_another() {
+    // The first is the page itself.
+    let turns = Arc::new(Turns(Semaphore::new(1)));
+    let world = json!({"polls": [{"url": "http://cart/never?poll"}]});
+    let Some(b) = behind_with(world, Arc::default(), turns.clone()).await else {
+        return;
+    };
+    b.eval("(fetch('/never?poll'), ['a', 'b', 'c'].forEach(n => fetch('/never?' + n)), '1')")
+        .await;
+    let waiting = |n: usize| {
+        let open = b.gate.open_calls();
+        let mut queued = open.iter().filter(|c| c.queued);
+        open.len() == 4 && queued.clone().count() == n && queued.all(|c| !c.periodic)
+    };
+    for left in [3, 2, 1, 0] {
+        within(async {
+            while !waiting(left) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        turns.0.add_permits(1);
+    }
+    let report = within(b.interceptor.stop()).await;
+    assert_eq!(report.tool_errors, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn answers_can_be_let_by_one_whose_service_waits() {
+    let Some(b) = behind(json!({})).await else {
+        return;
+    };
+    b.eval(
+        "(fetch('/never'), window.quick = fetch('/quick').then(() => 'answered'),\
+         window.later = fetch('/slow').then(() => 'answered'), '1')",
+    )
+    .await;
+    within(b.interceptor.until_held(3)).await;
+    within(async {
+        while b.gate.open_calls().len() > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let state = "Promise.race([window.later, new Promise(r => setTimeout(r, 100, 'held'))])\
+                 .then(JSON.stringify)";
+    assert_eq!(b.eval(state).await, "held");
+    within(b.interceptor.holder().let_by()).await;
+    assert_eq!(b.eval(state).await, "answered");
+    assert_eq!(b.gate.open_calls().len(), 1);
+    b.interceptor.stop().await;
 }
 
 #[tokio::test]
