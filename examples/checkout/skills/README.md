@@ -48,7 +48,10 @@ script there runs the suite only.
 
 `needed` lists the steps the end state cannot be reached without. The
 harness plays the skill again without each of them, and that play must fall
-short. List each step whose move something else depends on.
+short. Each costs a play, so list the steps whose loss would show only in what
+the agent ends up with. A step that is gone from the skill is found without
+that: the scenario still has a move for it. These plays are for one browser,
+and Firefox leaves them out.
 
 `harness/scenario.ts` has the whole interface, and `test/scenario.test.ts` a
 small example.
