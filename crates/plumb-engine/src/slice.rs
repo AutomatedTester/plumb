@@ -86,6 +86,9 @@ const ANSWER_CEILING: Duration = Duration::from_secs(5);
 /// service binds its port, so only its hello can still be on its way.
 const PROBE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a service whose probe has gone has to exit.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
 /// How long one `clock.advance` may take, on real time.
 const ADVANCE_CEILING: Duration = Duration::from_secs(120);
 
@@ -967,7 +970,16 @@ impl Live {
     async fn finish(self) -> EngineResult<()> {
         self.reports.drain();
         let mut running = self.running;
+        let connected = self.hub.connected(&self.session);
         for service in &mut running {
+            // One whose probe is gone is on its way out: the connection
+            // closes a moment before the process can be seen to have exited.
+            if self.probed.contains(&service.name) && !connected.contains(&service.name) {
+                let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+                while service.exited().is_none() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
             // Nothing but the service itself ends it while the run goes on.
             if let Some(status) = service.exited() {
                 let text = format!("the service exited while the test ran: {status}");
