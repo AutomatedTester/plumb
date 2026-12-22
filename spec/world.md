@@ -133,7 +133,12 @@ is the test's name with each character outside `A-Za-z0-9._-` replaced by
 `-`. When a test's name does not say which suite file it is in (the names
 `node:test` reports, such as `@plumb/e2e::runs > lists them`, do not), the
 tape is `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of
-the name after `::`. Two tests that map to the same tape path are a tool
+the name after `::`. A component's test, `component:<name>::<title>`
+([`components.md`](components.md)), is owned by the package its `module`
+is in, the nearest directory at or above it with a `package.json`, or else
+the repository's root. Its tape keeps the component in its name:
+`<package>/<tapes.dir>/component-<name>--<title>.json`. The tape a snapshot
+is built from (below) is the package's, whichever of its tests builds it. Two tests that map to the same tape path are a tool
 error when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
 
