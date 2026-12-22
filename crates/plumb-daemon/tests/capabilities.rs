@@ -428,3 +428,17 @@ async fn a_session_that_never_started_leaves_no_run_to_fork() {
     .unwrap_err();
     assert_eq!(daemon.known_runs(), 0);
 }
+
+#[tokio::test]
+async fn a_session_records_the_dep_hash_it_was_given() {
+    let engine = Recorder::default();
+    let daemon = Daemon::new(engine.clone());
+    let hash = format!("sha256:{}", "a".repeat(64));
+    call(&daemon, Method::SessionNew, json!({"dep_hash": hash}))
+        .await
+        .unwrap();
+    call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let started = engine.started.lock().unwrap();
+    assert_eq!(started[0].dep_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(started[1].dep_hash, None);
+}

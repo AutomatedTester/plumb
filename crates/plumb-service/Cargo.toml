@@ -1,6 +1,6 @@
 [package]
 name = "plumb-service"
-description = "Plumb's services: planning a slice, the environment Plumb gives each service, probe tokens, and starting services until they are ready"
+description = "Plumb's services: planning a slice, the environment Plumb gives each service, probe tokens, and starting services and their Postgres until they are ready"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.14"
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-tungstenite.workspace = true
 
