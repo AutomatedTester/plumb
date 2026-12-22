@@ -14,6 +14,9 @@ import workerThreads from "node:worker_threads";
 import nodeCrypto from "node:crypto";
 import { installClock, installRandom, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
 import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, type RequestBody, type Trace } from "./http.ts";
+import { onModule } from "./modules.ts";
+import { idleJob, jobs, type Job, type JobBody, type JobProbe } from "./jobs.ts";
+import { instrumentPg, type QueryBody, type QueryProbe } from "./pg.ts";
 import { connect as wsConnect, type Socket } from "./ws.ts";
 import { Work, type WorkItem } from "./work.ts";
 
@@ -40,6 +43,11 @@ export interface ServiceApi {
    * work is periodic.
    */
   declare(id: string, detail?: string): () => void;
+  /**
+   * A job on a queue, which the application reports as it queues and runs
+   * it: work while queued and while running, recorded at each step.
+   */
+  job(queue: string, kind: string, id: string): Job;
   /** Whether the probe is connected to the daemon. */
   readonly connected: boolean;
 }
@@ -48,7 +56,7 @@ const API_KEY = "__plumbService";
 
 /** The API with no daemon: declaring work does nothing. */
 function idleApi(): ServiceApi {
-  return { declare: () => () => {}, connected: false };
+  return { declare: () => () => {}, job: (queue, kind, id) => idleJob(queue, kind, id), connected: false };
 }
 
 export interface StartOptions {
@@ -77,6 +85,10 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
   const token = options.env.PLUMB_PROBE_TOKEN;
   const service = options.env.PLUMB_SERVICE;
   if (!url || !token || !service) return undefined;
+  // A worker thread shares its process's pid, and Node.js runs --import in
+  // it too; the main thread's probe is the process's, and covers its
+  // workers (their clocks are reported as escaped).
+  if (!workerThreads.isMainThread) return undefined;
   const own = options.natives ?? natives();
   // Node.js loads fetch's HTTP client on first use; load it now, so the
   // timers it keeps for itself are the runtime's, not the virtual clock's.
@@ -208,11 +220,11 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
 
   const process_ = `service:${service}`;
   const now = clock ? () => clock.now : () => performance.now();
-  const httpProbe: HttpProbe = {
+  const httpProbe: HttpProbe & QueryProbe & JobProbe = {
     work,
     trace: new AsyncLocalStorage<Trace | undefined>(),
     now,
-    record(body: RequestBody, trace: Trace | undefined) {
+    record(body: RequestBody | QueryBody | JobBody, trace: Trace | undefined) {
       const origin = trace ? { process: process_, trace_id: trace.trace_id, span_id: trace.span_id } : { process: process_ };
       send({ type: "record", origin, body });
     },
@@ -223,6 +235,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
   instrumentClient(https as never, "https", httpProbe);
   instrumentFetch(globalThis as { fetch?: typeof fetch }, httpProbe);
   syncBuiltinESMExports();
+  onModule("pg", (pg: { Client: { prototype: object } }) => instrumentPg(pg, httpProbe));
 
   // Commands, one at a time, in the order they came.
   let queue = Promise.resolve();
@@ -276,6 +289,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
 
   const api: ServiceApi = {
     declare: (id, detail) => work.declare(id, detail),
+    job: jobs(httpProbe),
     get connected() {
       return open;
     },

@@ -813,6 +813,8 @@ dependencies = [
  "plumb-protocol",
  "plumb-semantic",
  "plumb-timeline",
+ "plumb-world",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -975,8 +977,13 @@ dependencies = [
 name = "plumb-world"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64",
+ "bytes",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "plumb-browser",
  "plumb-protocol",
  "serde",
