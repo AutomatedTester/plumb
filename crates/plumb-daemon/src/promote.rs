@@ -31,6 +31,7 @@ impl Step {
                 | Method::SnapshotRestore
                 | Method::AppLifecycle
                 | Method::HttpSend
+                | Method::ComponentMount
         )
     }
 }
@@ -43,9 +44,11 @@ pub fn kept(method: Method, result: &Value) -> bool {
         Method::ActPerform | Method::AssertState | Method::AssertHistory => {
             result.get("outcome").and_then(Value::as_str) == Some("pass")
         }
-        Method::AppOpen | Method::ClockAdvance | Method::SnapshotRestore | Method::AppLifecycle => {
-            true
-        }
+        Method::AppOpen
+        | Method::ClockAdvance
+        | Method::SnapshotRestore
+        | Method::AppLifecycle
+        | Method::ComponentMount => true,
         // One still pending passed: it waits for a later clock.advance.
         Method::HttpSend => result.get("outcome").and_then(Value::as_str) != Some("failed"),
         _ => false,
@@ -222,6 +225,14 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
                 text("predicate")
             )]
         }
+        Method::ComponentMount => match p.get("props") {
+            Some(props) => vec![format!(
+                "await session.mount({}, {});",
+                lit(text("component")),
+                js(props)
+            )],
+            None => vec![format!("await session.mount({});", lit(text("component")))],
+        },
         Method::AppLifecycle => {
             vec![format!(
                 "await session.lifecycle({});",
