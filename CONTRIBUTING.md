@@ -57,7 +57,9 @@ records the run as a timeline under `target/plumb/timelines`. With
 `PLUMB_TIMINGS=1` it also logs how long each cargo, npm and Python command took,
 as CI does.
 `plumb test --affected` skips tests whose dependency hash has not changed
-since they last passed, and `plumb query <run>` prints a run's events.
+since they last passed. It runs tests that need no world before those that
+drive an app in it, and skips those of the second kind, as `blocked`, that
+depend on something whose tests failed among the first. `plumb query <run>` prints a run's events.
 `plumb diverge <run>` compares a run with its baseline (`--baseline`, or
 the last passing run of the same test at the nearest ancestor commit) and
 prints the first event that differs, in one line. A run records its commit
