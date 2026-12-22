@@ -133,7 +133,12 @@ impl Engine for App {
         })
     }
 
-    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
+    async fn write_test(
+        &self,
+        _: &Session,
+        target: &PromoteTarget,
+        code: &str,
+    ) -> EngineResult<Written> {
         self.written
             .lock()
             .unwrap()
