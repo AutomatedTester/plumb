@@ -7,7 +7,7 @@
 
 use plumb_protocol::{
     protocol::HistoryPredicate,
-    timeline::{Event, RunOutcome, Stream},
+    timeline::{Event, Origin, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
 use serde_json::Value;
@@ -46,8 +46,19 @@ pub struct Query {
 pub trait TimelineWriter: Send + Sync {
     /// The run this writer appends to.
     fn run(&self) -> &str;
-    /// Appends an event and returns its sequence number.
-    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64>;
+    /// Appends an event with no origin and returns its sequence number.
+    fn append(&self, stream: Stream, cause: Option<&str>, body: Value) -> ToolResult<u64> {
+        self.append_from(stream, cause, None, body)
+    }
+    /// Appends an event that happened in `origin` (the process, and the
+    /// trace it belongs to) and returns its sequence number.
+    fn append_from(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        origin: Option<&Origin>,
+        body: Value,
+    ) -> ToolResult<u64>;
     /// Stores bytes once, however many runs refer to them.
     fn put_blob(&self, bytes: &[u8]) -> ToolResult<Hash>;
     /// Declares a source of nondeterminism, such as `wall-clock`.
@@ -81,7 +92,13 @@ impl TimelineWriter for Unimplemented {
     fn run(&self) -> &str {
         ""
     }
-    fn append(&self, _: Stream, _: Option<&str>, _: Value) -> ToolResult<u64> {
+    fn append_from(
+        &self,
+        _: Stream,
+        _: Option<&str>,
+        _: Option<&Origin>,
+        _: Value,
+    ) -> ToolResult<u64> {
         Err(NI)
     }
     fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
