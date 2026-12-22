@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
-import { PRICING, PYCACHE, VENV_PYTHON } from "./python.ts";
+import { PRICING, venvPython } from "./pricing.ts";
 
 export interface Running {
   name: string;
@@ -51,7 +51,7 @@ export async function startService(
 
 /** The Python pricing service, on its own database. */
 export function startPricing(databaseUrl: string): Promise<Running> {
-  return startService("pricing", VENV_PYTHON, ["-m", "pricing"], PRICING, { DATABASE_URL: databaseUrl, PYTHONPYCACHEPREFIX: PYCACHE });
+  return startService("pricing", venvPython(), ["-m", "pricing"], PRICING, { DATABASE_URL: databaseUrl });
 }
 
 export const CHECKOUT = join(import.meta.dirname, "..");
@@ -59,9 +59,9 @@ export const CHECKOUT = join(import.meta.dirname, "..");
 export const CART = join(CHECKOUT, "cart");
 
 /** The Node.js cart service, on its own database, calling pricing and,
- * when given, a mail provider. */
-export function startCart(databaseUrl: string, pricingUrl: string, mailUrl?: string): Promise<Running> {
-  const env: Record<string, string> = { DATABASE_URL: databaseUrl, PLUMB_SERVICE_PRICING_URL: pricingUrl };
+ * when given, a mail provider, with `extra` added to its environment. */
+export function startCart(databaseUrl: string, pricingUrl: string, mailUrl?: string, extra: Record<string, string> = {}): Promise<Running> {
+  const env: Record<string, string> = { ...extra, DATABASE_URL: databaseUrl, PLUMB_SERVICE_PRICING_URL: pricingUrl };
   if (mailUrl !== undefined) env["MAIL_URL"] = mailUrl;
   return startService("cart", process.execPath, ["src/server.ts"], CART, env);
 }

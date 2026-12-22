@@ -115,7 +115,7 @@ async fn a_probe_with_its_token_is_welcomed_with_the_session_s_clock_and_its_per
 }
 
 #[tokio::test]
-async fn a_wrong_token_another_service_s_token_or_a_reused_one_is_refused() {
+async fn a_wrong_token_or_another_service_s_token_is_refused() {
     let (hub, _events, url) = hub().await;
     for (service, token) in [
         ("cart", "nope".to_string()),
@@ -129,9 +129,6 @@ async fn a_wrong_token_another_service_s_token_or_a_reused_one_is_refused() {
         assert!(refused.contains("token"), "{service}/{token}: {refused}");
     }
     let (_first, _) = connect(&url, &hub, "cart", 7).await;
-    let (mut again, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    send(&mut again, hello("cart", 7, &hub.key().sign("s1", "cart"))).await;
-    assert!(next(&mut again).await.unwrap_err().contains("already used"));
     let (_worker, welcome) = connect(&url, &hub, "cart", 8).await;
     assert_eq!(
         welcome["type"], "welcome",
@@ -345,4 +342,130 @@ async fn closing_a_session_disconnects_its_probes() {
         .unwrap_err()
         .contains("session ended"));
     assert!(hub.advance("s1", START).await.is_err());
+}
+
+#[tokio::test]
+async fn a_later_hello_from_the_same_process_replaces_its_connection() {
+    // A launcher loaded the probe, then exec'd the service, which keeps
+    // its pid: the service's own probe says hello again.
+    let (hub, mut events, url) = hub().await;
+    let (mut launcher, _) = connect(&url, &hub, "cart", 7).await;
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        HubEvent::Connected { pid: 7, .. }
+    ));
+    send(&mut launcher, json!({ "type": "work", "items": [{ "kind": "other", "id": "launching" }], "next_due_ms": null })).await;
+    until(&hub, || !hub.idle("s1")).await;
+    let (mut service, welcome) = connect(&url, &hub, "cart", 7).await;
+    assert_eq!(welcome["type"], "welcome");
+    assert!(
+        next(&mut launcher).await.is_err(),
+        "the earlier connection is closed"
+    );
+    assert!(
+        matches!(
+            events.recv().await.unwrap(),
+            HubEvent::Connected { pid: 7, .. }
+        ),
+        "the replaced connection's end is not a disconnect"
+    );
+    // Until the new connection reports its work, the process is busy; the
+    // launcher's work is gone with it.
+    send(
+        &mut service,
+        json!({ "type": "work", "items": [], "next_due_ms": null }),
+    )
+    .await;
+    until(&hub, || hub.idle("s1")).await;
+    assert_eq!(
+        hub.connected("s1").into_iter().collect::<Vec<_>>(),
+        ["cart"]
+    );
+    drop(service);
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        HubEvent::Disconnected { pid: 7, .. }
+    ));
+}
+
+#[tokio::test]
+async fn an_advance_waiting_on_a_connection_that_is_replaced_is_a_tool_error() {
+    let (hub, _events, url) = hub().await;
+    let (mut launcher, _) = connect(&url, &hub, "cart", 7).await;
+    let advancing = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.advance("s1", START + 1000.0).await })
+    };
+    // The launcher has the command but execs before it answers.
+    let command = next(&mut launcher).await.unwrap();
+    assert_eq!(command["type"], "clock.advance");
+    let (_service, welcome) = connect(&url, &hub, "cart", 7).await;
+    assert_eq!(
+        welcome["now_ms"], START,
+        "the session's clock has not moved"
+    );
+    let result = advancing.await.unwrap();
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("replaced")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn now_answers_after_every_work_report_sent_before_it() {
+    let (hub, _events, url) = hub().await;
+    let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
+    tokio::spawn(async move {
+        let ask = next(&mut probe).await.unwrap();
+        assert_eq!(ask["type"], "clock.now");
+        // The probe flushes its work before it replies.
+        send(
+            &mut probe,
+            json!({"type": "work", "items": [{"kind": "job", "id": "7"}], "next_due_ms": null}),
+        )
+        .await;
+        let state = json!({"now_ms": START, "fired": 0, "pending": 2, "next_due_ms": START + 5.0});
+        send(
+            &mut probe,
+            json!({"type": "reply", "id": ask["id"], "result": state}),
+        )
+        .await;
+        std::future::pending::<()>().await;
+    });
+    let states = hub.now("s1").await.unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!((states[0].0.as_str(), states[0].1), ("cart", 1));
+    assert_eq!(states[0].2.pending, 2);
+    assert_eq!(hub.busy("s1")[0].1.id, "7");
+}
+
+#[tokio::test]
+async fn caught_up_waits_for_the_processes_of_that_service_alone() {
+    let (hub, _events, url) = hub().await;
+    let (mut cart, _) = connect(&url, &hub, "cart", 1).await;
+    // Never answers, so waiting for it would take the hub's whole deadline.
+    let (_pricing, _) = connect(&url, &hub, "pricing", 2).await;
+    tokio::spawn(async move {
+        let ask = next(&mut cart).await.unwrap();
+        assert_eq!(ask["type"], "clock.now");
+        send(
+            &mut cart,
+            json!({"type": "work", "items": [{"kind": "job", "id": "7"}], "next_due_ms": null}),
+        )
+        .await;
+        let state = json!({"now_ms": START, "fired": 0, "pending": 0, "next_due_ms": null});
+        send(
+            &mut cart,
+            json!({"type": "reply", "id": ask["id"], "result": state}),
+        )
+        .await;
+        std::future::pending::<()>().await;
+    });
+    hub.caught_up("s1", "cart").await.unwrap();
+    let busy = hub.busy("s1");
+    let cart: Vec<_> = busy.iter().filter(|(s, _)| s == "cart").collect();
+    assert_eq!(cart.len(), 1);
+    assert_eq!(cart[0].1.id, "7");
 }
