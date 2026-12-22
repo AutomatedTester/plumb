@@ -427,7 +427,7 @@ var __plumbIdle = (() => {
     const leaving = /* @__PURE__ */ new WeakMap();
     navigation.addEventListener("navigate", (e) => {
       if (e.destination.sameDocument) {
-        if (e.hashChange) settingOff?.();
+        if (e.hashChange || e.navigationType === "traverse") settingOff?.();
         return;
       }
       settingOff?.();
@@ -456,6 +456,19 @@ var __plumbIdle = (() => {
       setTimeout(mine, SETTING_OFF_MS);
       return mine;
     };
+    for (const [target, names] of [
+      [win.History?.prototype, ["back", "forward", "go"]],
+      [win.Navigation?.prototype, ["back", "forward", "traverseTo"]]
+    ]) {
+      for (const name of names) {
+        const move = target?.[name];
+        if (!target || !move) continue;
+        target[name] = function(...args) {
+          mayLeave("history");
+          return move.apply(this, args);
+        };
+      }
+    }
     const capture = { capture: true, passive: true };
     win.addEventListener("formdata", () => void mayLeave("form"), capture);
     win.addEventListener(
@@ -512,8 +525,8 @@ var __plumbIdle = (() => {
         );
       }
     };
-    held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
-    held("keydown", ["keyup"], "key pressed");
+    held("pointerdown", ["pointerup", "pointercancel", "pagehide"], "pointer pressed");
+    held("keydown", ["keyup", "pagehide"], "key pressed");
     const quietEnds = isGecko(win);
     let scroll;
     const endScroll = () => {
@@ -583,10 +596,11 @@ var __plumbIdle = (() => {
     );
     win.addEventListener(
       "pageshow",
-      () => {
+      (e) => {
         if (!navigating) return;
         navigating();
         navigating = void 0;
+        if (!isChild && e?.persisted) tracker.loading()();
         tracker.announce();
       },
       capture

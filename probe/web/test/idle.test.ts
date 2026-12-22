@@ -218,6 +218,13 @@ function navigable() {
     intercept(_options?: unknown) {}
   }
   w.win.NavigateEvent = NavigateEvent;
+  w.win.History = {
+    prototype: {
+      back(this: unknown) {
+        return `${this} went back`;
+      },
+    },
+  };
   w.win.navigation = {
     addEventListener: (_: string, cb: (e?: unknown) => void) => navigates.push(cb),
   };
@@ -232,9 +239,10 @@ function navigable() {
     /** Runs the timers set for this long. */
     after: (ms: number) => timers.filter((timer) => timer.ms === ms).forEach((timer) => timer.cb()),
     /** Sets off for a URL; the event returned aborts it or takes it over. */
-    navigate: (url: string, more: { sameDocument?: boolean; hashChange?: boolean; downloadRequest?: string } = {}) => {
+    navigate: (url: string, more: { sameDocument?: boolean; hashChange?: boolean; navigationType?: string; downloadRequest?: string } = {}) => {
       const event = Object.assign(new NavigateEvent(), {
         hashChange: more.hashChange ?? false,
+        navigationType: more.navigationType ?? "push",
         destination: { url, sameDocument: more.sameDocument ?? false },
         downloadRequest: more.downloadRequest ?? null,
         abort: () => {},
@@ -283,6 +291,37 @@ test("a page the back-forward cache restores is no longer leaving", async () => 
   p.fire("pageshow");
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
+});
+
+test("a restored page is marked as a new one, with no key or button held", async () => {
+  const p = navigable();
+  p.fire("keydown");
+  p.fire("pointerdown");
+  p.fire("pagehide", { persisted: true });
+  await tick();
+  p.sent.length = 0;
+  p.fire("pageshow", { persisted: true });
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["load"] }, IDLE]);
+});
+
+test("a move in the history is busy until it sets off, or a while if it cannot", async () => {
+  const p = navigable();
+  const history = (p.win.History as { prototype: Record<string, () => unknown> }).prototype;
+  assert.equal(history["back"]!.call("history"), "history went back");
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["history"] }]);
+  p.after(SETTING_OFF_MS);
+  await tick();
+  assert.deepEqual(p.sent.at(-1), IDLE);
+  history["back"]!.call("history");
+  p.navigate("http://a.test/", { sameDocument: true, navigationType: "traverse" });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), IDLE);
+  history["back"]!.call("history");
+  p.navigate("http://a.test/x", { navigationType: "traverse" });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), LEAVING);
 });
 
 test("a form is busy from gathering its data until it sets off", async () => {

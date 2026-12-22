@@ -67,6 +67,47 @@ const PROBE_CALL: &str = "(json) => {\
       .then((reply) => JSON.stringify(reply === undefined ? null : reply));\
     }";
 
+/// Wraps a preload script so that every probe of a page sends over one link,
+/// which [`RECONNECT`] can renew: a page that the back-forward cache puts
+/// aside loses its BiDi channels for good. What the page says from then on is
+/// kept for its new channel.
+fn over_the_link(source: &str) -> String {
+    format!(
+        "(send) => {{\
+           if (!globalThis.__plumbLink) {{\
+             const link = {{ send, kept: undefined }};\
+             Object.defineProperty(globalThis, '__plumbLink', {{ value: link }});\
+             addEventListener('pagehide', (e) => {{\
+               if (e.persisted) link.kept ??= [];\
+             }}, {{ capture: true, passive: true }});\
+           }}\
+           const link = globalThis.__plumbLink;\
+           return ({source}\n)((message) => {{\
+             link.kept?.push(message);\
+             link.send(message);\
+           }});\
+         }}"
+    )
+}
+
+/// Gives a page that was shown again a new channel, and sends what it kept.
+/// Any other page keeps the channel it has.
+const RECONNECT: &str = "(send) => {\
+    const link = globalThis.__plumbLink;\
+    if (!link?.kept) return;\
+    const kept = link.kept;\
+    Object.assign(link, { send, kept: undefined });\
+    kept.forEach((message) => send(message));\
+    }";
+
+/// The channel a probe's `send` posts to.
+fn probe_channel() -> Value {
+    json!({"type": "channel", "value": {
+        "channel": PROBE_CHANNEL,
+        "serializationOptions": {"maxObjectDepth": null},
+    }})
+}
+
 /// Calls the probe hook in one browsing context with a command.
 fn probe_call_params(context: &str, command: &Value) -> Value {
     json!({
@@ -357,6 +398,7 @@ pub struct Browser {
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     navigations: Mutex<Navigations>,
+    realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     /// Which frame input goes to.
     input: crate::input::Router,
     // Field order matters: the browser is stopped before its driver.
@@ -613,6 +655,7 @@ impl Browser {
         let probe =
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
         let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
+        let realms = realms(&bidi);
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -646,6 +689,7 @@ impl Browser {
             context,
             probe,
             navigations,
+            realms,
             input: crate::input::Router::default(),
             browser,
             server,
@@ -712,6 +756,7 @@ pub struct Tab {
     context: String,
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     navigations: Mutex<Navigations>,
+    realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     input: crate::input::Router,
     closed: bool,
 }
@@ -740,6 +785,7 @@ impl Browser {
                     .events_where(move |e| is_probe_message_from(e, &owned)),
             ),
             navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
+            realms: realms(&self.bidi),
             user_context,
             context: String::new(),
             input: crate::input::Router::default(),
@@ -807,6 +853,7 @@ impl Tab {
             scope: json!({"userContexts": [self.user_context]}),
             probe: &self.probe,
             navigations: &self.navigations,
+            realms: &self.realms,
             input: &self.input,
         }
     }
@@ -966,10 +1013,35 @@ fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
 /// session drives.
 const DEFAULT_USER_CONTEXT: &str = "default";
 
-/// The events a session listens to: its probe's messages, and what tells
-/// that a page is staying.
+/// The events a session listens to: its probe's messages, what tells that a
+/// page is staying, and [`REALM_CREATED`].
 fn session_events(kind: BrowserKind) -> Vec<&'static str> {
-    [&["script.message"], leaving::events(kind)].concat()
+    [&["script.message", REALM_CREATED], leaving::events(kind)].concat()
+}
+
+/// The event that says a context shows another page. It is all both browsers
+/// say of one shown again.
+const REALM_CREATED: &str = "script.realmCreated";
+
+/// The realms a connection's browser creates.
+fn realms(bidi: &BidiClient) -> Mutex<mpsc::UnboundedReceiver<BidiEvent>> {
+    Mutex::new(bidi.events_where(|e| e.method == REALM_CREATED))
+}
+
+/// Waits until `context` shows another page, and names its realm.
+/// Cancel-safe.
+async fn next_page(realms: &mut mpsc::UnboundedReceiver<BidiEvent>, context: &str) -> String {
+    while let Some(event) = realms.recv().await {
+        let params = &event.params;
+        // A sandbox shares the page, not its globals.
+        if params["context"] == context && params["sandbox"].is_null() {
+            if let Some(realm) = params["realm"].as_str() {
+                return realm.to_owned();
+            }
+        }
+    }
+    // The connection closed; the probe's queue says so.
+    std::future::pending().await
 }
 
 /// Whether an event is a message from the probe in a page of
@@ -1214,6 +1286,7 @@ struct Driving<'a> {
     scope: Value,
     probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     navigations: &'a Mutex<Navigations>,
+    realms: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     /// Which frame input goes to.
     input: &'a crate::input::Router,
 }
@@ -1237,11 +1310,8 @@ impl Driving<'_> {
             .bidi
             .command("script.addPreloadScript", {
                 let mut params = json!({
-                    "functionDeclaration": source,
-                    "arguments": [{"type": "channel", "value": {
-                        "channel": PROBE_CHANNEL,
-                        "serializationOptions": {"maxObjectDepth": null},
-                    }}],
+                    "functionDeclaration": over_the_link(source),
+                    "arguments": [probe_channel()],
                 });
                 if let (Value::Object(p), Value::Object(scope)) = (&mut params, &self.scope) {
                     p.extend(scope.clone());
@@ -1321,6 +1391,7 @@ impl Driving<'_> {
     async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
         let mut probe = self.probe.lock().await;
         let mut navigations = self.navigations.lock().await;
+        let mut realms = self.realms.lock().await;
         let event = loop {
             tokio::select! {
                 biased;
@@ -1331,6 +1402,17 @@ impl Driving<'_> {
                     self.bidi.send_and_forget(
                         "script.callFunction",
                         probe_call_params(self.context, &json!(ended)),
+                    );
+                }
+                realm = next_page(&mut realms, self.context) => {
+                    self.bidi.send_and_forget(
+                        "script.callFunction",
+                        json!({
+                            "functionDeclaration": RECONNECT,
+                            "arguments": [probe_channel()],
+                            "target": {"realm": realm},
+                            "awaitPromise": false,
+                        }),
                     );
                 }
             }
@@ -1439,6 +1521,7 @@ impl Browser {
             scope: json!({"contexts": [self.context]}),
             probe: &self.probe,
             navigations: &self.navigations,
+            realms: &self.realms,
             input: &self.input,
         }
     }
