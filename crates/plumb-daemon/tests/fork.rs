@@ -9,13 +9,14 @@ use std::{
 
 use async_trait::async_trait;
 use plumb_daemon::{
-    engine::{Engine, EngineResult, ForkPoint, PromoteTarget, Session, Written},
+    engine::{Engine, EngineResult, ForkPoint, KeptRun, PromoteTarget, Session, Written},
     Daemon, Dispatch,
 };
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertResult,
-        AssertStateParams, Error, ErrorKind, Method, Outcome, SessionPromoteParams,
+        AssertStateParams, ComponentMountParams, ComponentMountResult, Error, ErrorKind,
+        HttpOutcome, HttpSendParams, HttpSendResult, Method, Outcome, SessionPromoteParams,
         SessionSnapshot, SnapshotInfo, SnapshotRestoreParams, TimelineQueryParams, TreeDiff,
     },
     timeline::{Event, Stream},
@@ -31,6 +32,8 @@ struct App {
     events: Arc<Mutex<HashMap<String, Vec<String>>>>,
     started: Arc<Mutex<Vec<Session>>>,
     ended: Arc<Mutex<Vec<String>>>,
+    /// Beside the runs, as an engine's store keeps it.
+    kept: Arc<Mutex<HashMap<String, KeptRun>>>,
 }
 
 impl App {
@@ -68,9 +71,51 @@ impl Engine for App {
         Ok(())
     }
 
+    async fn keep_run(&self, run: &str, kept: &KeptRun) -> EngineResult<()> {
+        self.kept.lock().unwrap().insert(run.into(), kept.clone());
+        Ok(())
+    }
+
+    async fn kept_run(&self, run: &str) -> EngineResult<Option<KeptRun>> {
+        Ok(self.kept.lock().unwrap().get(run).cloned())
+    }
+
     async fn app_open(&self, s: &Session, p: AppOpenParams) -> EngineResult<AppOpenResult> {
         self.log(s, format!("open {}", p.url));
         Ok(AppOpenResult { version: 1 })
+    }
+
+    async fn http_send(&self, s: &Session, p: HttpSendParams) -> EngineResult<HttpSendResult> {
+        self.log(s, format!("send {} {} {}", p.service, p.method, p.path));
+        Ok(HttpSendResult {
+            outcome: HttpOutcome::Answered,
+            status: Some(201),
+            // Headers no small budget holds, so the answer cannot fit.
+            headers: (p.path == "/big").then(|| {
+                [("x-pad".to_string(), "x".repeat(500))]
+                    .into_iter()
+                    .collect()
+            }),
+            body: None,
+            text: None,
+            failure: None,
+            seq: 0,
+            bytes: 0,
+            handles: vec![],
+        })
+    }
+
+    async fn component_mount(
+        &self,
+        s: &Session,
+        p: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        self.log(s, format!("mount {}", p.component));
+        Ok(ComponentMountResult {
+            version: 1,
+            url: format!("http://shop.test/__plumb/components/{}", p.component),
+            seq: 0,
+        })
     }
 
     async fn act(&self, s: &Session, p: ActPerformParams) -> EngineResult<ActPerformResult> {
@@ -599,6 +644,69 @@ async fn a_replayed_action_that_fails_ends_the_fork_and_points_to_divergence() {
 }
 
 #[tokio::test]
+async fn a_fork_replays_requests_sent_and_components_mounted() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    for (method, params) in [
+        (
+            Method::HttpSend,
+            json!({"session": s, "service": "cart", "method": "POST", "path": "/items", "body": {"sku": "tea"}}),
+        ),
+        (
+            Method::ComponentMount,
+            json!({"session": s, "component": "Basket", "props": {"items": 1}}),
+        ),
+    ] {
+        call(&daemon, method, params).await.unwrap();
+    }
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let f = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f["replayed"], 2, "{f}");
+    let log = engine.events.lock().unwrap()[f["run"].as_str().unwrap()].clone();
+    assert_eq!(log, ["send cart POST /items", "mount Basket"]);
+}
+
+#[tokio::test]
+async fn a_request_whose_answer_did_not_fit_was_still_sent_so_a_fork_sends_it() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    let e = call(
+        &daemon,
+        Method::HttpSend,
+        json!({"session": s, "service": "cart", "method": "POST", "path": "/big", "max_bytes": 100}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    // Replayed without the run's max_bytes, the answer fits.
+    let f = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f["replayed"], 1, "{f}");
+    let log = engine.events.lock().unwrap()[f["run"].as_str().unwrap()].clone();
+    assert_eq!(log, ["send cart POST /big"]);
+}
+
+#[tokio::test]
 async fn a_fork_starts_in_its_run_s_test_so_it_gets_that_test_s_world_and_tape() {
     let engine = App::default();
     let daemon = Daemon::new(engine.clone());
@@ -677,4 +785,54 @@ async fn a_fork_starts_from_the_snapshot_its_run_s_test_started_from() {
             "open http://shop.test/".into()
         ]
     );
+}
+
+#[tokio::test]
+async fn another_daemon_on_the_same_store_can_fork_a_finished_run() {
+    // A test script's own daemon ran the session; the agent's daemon,
+    // sharing its store, forks it.
+    let engine = App::default();
+    let ran_it = Daemon::new(engine.clone());
+    let run = finished_run(&ran_it).await;
+    let agents = Daemon::new(engine.clone());
+    let r = call(&agents, Method::SessionFork, json!({"run": run, "seq": 3}))
+        .await
+        .unwrap();
+    assert_eq!(r["replayed"], 3, "{r}");
+    assert_eq!(r["snapshot"], snapshot_id());
+    let forked_run = r["run"].as_str().unwrap();
+    assert_eq!(
+        engine.events.lock().unwrap()[forked_run],
+        [
+            format!("restore {}", snapshot_id()),
+            "open http://shop.test/".to_string(),
+            "tap Cart".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn another_daemon_grants_a_fork_no_more_than_the_run_s_session_had() {
+    let engine = App::default();
+    let ran_it = Daemon::new(engine.clone());
+    let r = call(
+        &ran_it,
+        Method::SessionNew,
+        json!({"capabilities": ["promote"]}),
+    )
+    .await
+    .unwrap();
+    let s = r["session"].as_str().unwrap();
+    call(&ran_it, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let agents = Daemon::new(engine.clone());
+    let e = call(
+        &agents,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 0}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::CapabilityDenied, "{e:?}");
 }

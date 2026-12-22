@@ -914,6 +914,7 @@ name = "plumb-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "futures-util",
  "plumb-protocol",
  "serde",

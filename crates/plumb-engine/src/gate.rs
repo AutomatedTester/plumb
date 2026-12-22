@@ -22,6 +22,7 @@ use plumb_world::{
     gate::{fits, Mode},
     host::HostPattern,
     network::{Holder, Interceptor, Options, Verdict, Verdicts},
+    services::ServiceGate,
     tape,
 };
 use serde_json::{json, Value};
@@ -61,7 +62,7 @@ impl SessionGate {
     /// Starts gating `browser` with `world`, the session's world after its
     /// test's overrides. `test` is the session's test, which finds its
     /// tape; `started_at` is when the session started, for a recorded
-    /// tape's `recorded_at`.
+    /// tape's `recorded_at`. `services` is the slice it runs in front of.
     pub(crate) async fn start(
         browser: Arc<Browser>,
         world: &World,
@@ -69,6 +70,7 @@ impl SessionGate {
         test: Option<&str>,
         mode: Mode,
         started_at: &str,
+        services: Option<Arc<ServiceGate>>,
     ) -> ToolResult<SessionGate> {
         let tape = match test {
             Some(test) => tape_file(root, world, test, mode)?,
@@ -78,18 +80,18 @@ impl SessionGate {
             (Some(file), Mode::Replay) => tape::read(&file.path)?,
             _ => None,
         };
-        let interceptor = Interceptor::start(
-            browser,
-            Options {
-                world: world.clone(),
-                mode,
-                tape: replayed,
-                tape_path: tape.as_ref().map(|t| t.name.clone()),
-                root: root.to_path_buf(),
-                contexts: None,
-            },
-        )
-        .await?;
+        let options = Options {
+            world: world.clone(),
+            mode,
+            tape: replayed,
+            tape_path: tape.as_ref().map(|t| t.name.clone()),
+            root: root.to_path_buf(),
+            contexts: None,
+        };
+        let interceptor = match services {
+            Some(services) => Interceptor::before(browser, options, services).await?,
+            None => Interceptor::start(browser, options).await?,
+        };
         Ok(SessionGate {
             interceptor,
             mode,

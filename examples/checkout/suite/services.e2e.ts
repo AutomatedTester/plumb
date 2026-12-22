@@ -1,10 +1,12 @@
-// @live plumb-daemon: a real Plumb daemon runs both services, on Postgres databases of their own, with no browser.
-// The checkout's HTTP API, end to end across its services.
+// @live plumb-daemon: a real Plumb daemon runs both services, on Postgres databases of their own.
+// The checkout's HTTP API with no browser, and its web client in front of
+// both services. They share this file because the services' ports are fixed
+// and the files of a suite run side by side.
 import assert from "node:assert/strict";
-import type { Session } from "../../../client/ts/src/index.ts";
+import { expect, type Session } from "../../../client/ts/src/index.ts";
 import { apiSuite, apiTest as test } from "../harness/harness.ts";
 
-const { start, finish, compare } = apiSuite();
+const { start, open, finish, compare } = apiSuite();
 
 const receipt = { stream: "service", process: "service:cart", kind: "job", job: "order-email" } as const;
 
@@ -79,4 +81,33 @@ test("API: with pricing cut off, the cart says so, the same way every time", asy
     await finish();
   }
   assert.equal((await compare(runs[1]!, runs[0]!)).outcome, "same");
+});
+
+test("whole: paying in the browser reaches both services, the same way every time", async () => {
+  const runs: string[] = [];
+  for (const _ of ["one run", "another"]) {
+    const checkout = await open();
+    await checkout.add("Enamel mug").tap();
+    await checkout.card("Visa ending 4242, expires 12/2030").tap();
+    await checkout.pay("£14.40").tap();
+    await expect(checkout.confirmed(1001)).toBeVisible();
+
+    const { history } = checkout.session;
+    const paid = { stream: "service", process: "service:cart", kind: "request", phase: "answered", path: "/api/carts/*/checkout" } as const;
+    await history.once(paid);
+    await history.once({ ...receipt, phase: "finished" });
+    runs.push(checkout.session.run!);
+    await finish();
+  }
+  const diverged = await compare(runs[1]!, runs[0]!);
+  assert.equal(diverged.outcome, "same", diverged.first?.line);
+});
+
+test("whole: an expired card is declined, and no receipt is queued", async () => {
+  const checkout = await open();
+  await checkout.add("Enamel mug").tap();
+  await checkout.card("Visa ending 0005, expired 11/2025").tap();
+  await checkout.pay("£14.40").tap();
+  await expect(checkout.problem("Your Visa ending 0005 expired in 11/2025. Choose another card.")).toBeVisible();
+  await checkout.session.history.never({ ...receipt });
 });

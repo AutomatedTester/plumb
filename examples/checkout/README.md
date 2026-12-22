@@ -7,7 +7,7 @@ behind the client written in more than one language.
 | Part | Here | What it is |
 | --- | --- | --- |
 | Web client | `web/` | TypeScript, no framework. Add items, apply a discount code, choose a saved card, pay, see the confirmation. Built into `dist/web`, which the cart service serves. |
-| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Plumb, by role and name only, with both services answered from tapes. |
+| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Plumb, by role and name only, with both services answered from tapes. `suite/services.e2e.ts` runs both services instead. |
 | Cart service | `cart/` | Node.js (`node:http`, `pg`). Carts, saved cards, orders, and a job queue in Postgres that emails each order's receipt. Calls pricing for every price. |
 | Pricing service | `pricing/` | Python (asyncio, aiohttp, asyncpg). Quotes a cart's lines: the catalogue, discount codes with tiers, VAT. |
 | Databases | `db/<name>/migrations` | One Postgres database per service, built by applying its `.sql` files in name order. |
@@ -54,20 +54,24 @@ and is taped. Re-record when the client starts asking for something
 new or a service's answers change, and review the tape changes with the
 change that needed them. Recording needs Postgres, so not as root.
 
-## The API tests
+## The tests across both services
 
-`suite/api.e2e.ts` tests the two services together, with no browser. Each
+`suite/services.e2e.ts` tests the two services together. Each `API: ...`
 test starts a browserless session: Plumb starts the cart with its Node.js
 probe and pricing with its Python one, each on a Postgres database built
 from its migrations, on the world's virtual clock. A request goes in with
 `session.send`, which resolves once both services have settled, the
 receipt's job included, and `session.history` checks what each of them did.
-The root `plumb.toml` declares them (`[services]`, `[databases]`) and gives
-the tests named `API: ...` the `checkout` slice.
+The `whole: ...` tests open the web client the cart serves in a browser
+instead, in front of the same two services: a tap settles once the page and
+both services have, and the run holds what each did, in one trace. The root
+`plumb.toml` declares the services (`[services]`, `[databases]`) and gives
+both sets of tests the `checkout` slice.
 
 They need `pricing/.venv` and the Node.js probe
 (`plumb build py:checkout-pricing npm:@plumb/probe-node`) and Postgres, so
-not root, and ports 4001 and 4002 free.
+not root, and ports 4001 and 4002 free. The `whole: ...` tests also need
+`dist/web` and a browser.
 
 ## The cart service
 

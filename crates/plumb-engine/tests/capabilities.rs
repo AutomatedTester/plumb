@@ -12,7 +12,7 @@ use std::{path::Path, time::Duration};
 use plumb_browser::chromium::LaunchOptions;
 use plumb_build::driver::Driver;
 use plumb_daemon::{
-    engine::{Engine, Session},
+    engine::{Engine, ForkPoint, Session},
     Daemon, Dispatch,
 };
 use plumb_engine::Wired;
@@ -186,6 +186,53 @@ async fn recording_tapes_needs_record() {
         .await
         .unwrap_err();
     denied(&e, "record");
+}
+
+// ---------------------------------------------------------------- forks
+
+fn fork(test: &str, capabilities: &[Capability]) -> Session {
+    Session {
+        id: "s-fork".into(),
+        run: "r-fork".into(),
+        test: Some(test.into()),
+        capabilities: capabilities.to_vec(),
+        fork: Some(ForkPoint {
+            run: "r-parent".into(),
+            seq: 3,
+        }),
+        dep_hash: None,
+        client: plumb_protocol::protocol::SessionClient::Browser,
+    }
+}
+
+#[tokio::test]
+async fn a_fork_on_a_recording_daemon_replays_and_needs_no_record() {
+    // A fork answers from its test's tape and never writes it: past the
+    // check, it needs a browser this engine was not given.
+    let dir = repo(VIRTUAL);
+    let wired = engine(dir.path(), None).recording_tapes();
+    let e = wired
+        .session_started(&fork("@x/app::pays", &[Capability::Fork]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::ToolError, "{e:?}");
+}
+
+#[tokio::test]
+async fn a_fork_cannot_save_over_its_test_s_snapshot() {
+    let dir = repo(VIRTUAL);
+    let wired = engine(dir.path(), None);
+    let e = wired
+        .snapshot_save(
+            &fork("@x/app::pays", &Capability::ALL),
+            serde_json::from_value(json!({"session": "s-fork", "name": "cart",
+                "setup": "setup", "inputs": format!("sha256:{}", "c".repeat(64))}))
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+    assert!(e.message.contains("fork"), "{}", e.message);
 }
 
 // ---------------------------------------------------------------- promotion
@@ -554,6 +601,128 @@ fetch("/api/data").then(r => r.json()).then(
         }
         ok(&daemon, Method::SessionEnd, json!({"session": s})).await;
     }
+}
+
+// ---------------------------------------------------------------- forks from elsewhere
+
+#[tokio::test]
+async fn what_forking_a_run_needs_is_kept_beside_it_in_the_store() {
+    use plumb_daemon::{engine::KeptRun, promote::Step};
+    let dir = repo(VIRTUAL);
+    let kept = KeptRun {
+        test: Some("@x/app::pays".into()),
+        start: None,
+        capabilities: vec![Capability::Fork, Capability::Promote],
+        steps: vec![Step {
+            method: Method::AppOpen,
+            params: json!({"url": "http://app.test/"}),
+            end: Some(0),
+        }],
+        browserless: false,
+    };
+    engine(dir.path(), None)
+        .keep_run("r-1", &kept)
+        .await
+        .unwrap();
+    // Another engine on the same store, as a test script's daemon and an
+    // agent's share one.
+    let other = engine(dir.path(), None);
+    assert_eq!(other.kept_run("r-1").await.unwrap(), Some(kept));
+    assert_eq!(other.kept_run("r-2").await.unwrap(), None);
+    // A run id is never a path, and no run has one.
+    assert_eq!(other.kept_run("../r-1").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_run_still_running_elsewhere_cannot_be_forked_yet() {
+    let dir = repo(VIRTUAL);
+    let store = plumb_timeline::Store::open(dir.path().join("timelines")).unwrap();
+    let _running = store
+        .create_run("r-live", plumb_timeline::RunOptions::default())
+        .unwrap();
+    let e = engine(dir.path(), None)
+        .kept_run("r-live")
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+}
+
+#[tokio::test]
+async fn pruning_forgets_what_runs_no_longer_in_the_store_kept() {
+    use plumb_daemon::engine::KeptRun;
+    let dir = repo(VIRTUAL);
+    let kept = KeptRun {
+        test: None,
+        start: None,
+        capabilities: vec![Capability::Fork],
+        steps: vec![],
+        browserless: false,
+    };
+    let wired = engine(dir.path(), None);
+    // Kept by a daemon whose store lost the run before it could forget it.
+    wired.keep_run("r-gone", &kept).await.unwrap();
+    wired.prune(Duration::from_secs(3600)).unwrap();
+    assert_eq!(wired.kept_run("r-gone").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_fork_runs_in_its_test_s_world_but_is_not_a_run_of_that_test() {
+    let Some(options) = browser() else { return };
+    // The page is a fixture only the test's override serves.
+    let page = "<p>Checkout</p>";
+    let dir = repo(&format!(
+        "[world]\n[[world.overrides]]\ntests = \"@x/app::*\"\n\
+         [world.overrides.fixtures.page]\nmatch = {{ url = \"http://app.test/\" }}\n\
+         response = {{ headers = {{ content-type = \"text/html\" }}, body = {page:?} }}\n"
+    ));
+    // A recording daemon: the fork must still leave the test's tape alone.
+    let wired = engine(dir.path(), Some(options)).recording_tapes();
+    let session = fork("@x/app::pays", &Capability::ALL);
+    wired.session_started(&session).await.unwrap();
+    wired
+        .app_open(
+            &session,
+            serde_json::from_value(json!({"session": "s-fork", "url": "http://app.test/"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let seen = wired
+        .assert_state(
+            &session,
+            serde_json::from_value(json!({"session": "s-fork",
+                "locator": {"role": "text", "name": "Checkout"}, "expect": {"visible": true}}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.outcome,
+        plumb_protocol::protocol::Outcome::Pass,
+        "{seen:?}"
+    );
+    wired.session_ended(&session).await.unwrap();
+    assert_eq!(wired.run_info("r-fork").unwrap().test, None);
+    let tapes: Vec<_> = walk(dir.path())
+        .into_iter()
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "json") && p.to_string_lossy().contains("tapes")
+        })
+        .collect();
+    assert!(tapes.is_empty(), "a fork wrote {tapes:?}");
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
 }
 
 #[tokio::test]
