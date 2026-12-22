@@ -47,32 +47,41 @@ pub fn render(context: &Context, source: &str, target: Target) -> Rendered {
         let nth = kept[..offset].matches('\n').count();
         lines.get(nth).copied().unwrap_or(0)
     };
-    // The source with each reference as a hole, on the same lines.
+    // The source with each reference as a hole, and the line each of its
+    // lines came from: a reference may take up several.
     let mut bare = String::new();
+    let mut from = vec![line_at(0)];
+    let mut copy = |start: usize, end: usize, text: &mut String, bare: &mut String| {
+        text.push_str(&kept[start..end]);
+        bare.push_str(&kept[start..end]);
+        let breaks = kept[start..end].match_indices('\n');
+        from.extend(breaks.map(|(i, _)| line_at(start + i + 1)));
+    };
     let mut at = 0;
     while let Some(found) = kept[at..].find("{{") {
         let start = at + found;
-        out.text.push_str(&kept[at..start]);
-        bare.push_str(&kept[at..start]);
+        copy(at, start, &mut out.text, &mut bare);
+        bare.push(HOLE);
         let line = line_at(start);
-        match reference(context, &kept[start + 2..], target, line, &mut out) {
+        let rest = &kept[start + 2..];
+        at = start + 2;
+        match reference(context, rest, target, line, &mut out) {
             Ok((text, length)) => {
                 out.text.push_str(&text);
-                bare.push(HOLE);
-                at = start + 2 + length;
-                let inside = kept[start..at].matches('\n').count();
-                bare.push_str(&"\n".repeat(inside));
+                at += length;
             }
             Err(message) => {
                 out.problems.push((line, message));
-                bare.push(HOLE);
-                at = start + 2;
+                // Past it, so that what it holds is not reported again.
+                if let Some(end) = rest.find("}}") {
+                    let more = rest[end + 2..].chars().take_while(|c| *c == '}');
+                    at += end + 2 + more.count();
+                }
             }
         }
     }
-    out.text.push_str(&kept[at..]);
-    bare.push_str(&kept[at..]);
-    names(context.protocol, &bare, &lines, &mut out.problems);
+    copy(at, kept.len(), &mut out.text, &mut bare);
+    names(context.protocol, &bare, &from, &mut out.problems);
     out
 }
 
@@ -119,10 +128,11 @@ fn reference(
     out: &mut Rendered,
 ) -> Result<(String, usize), String> {
     let protocol = context.protocol;
-    if let Some(after) = rest.strip_prefix("call ") {
+    let after = rest.trim_start().strip_prefix("call");
+    if let Some(after) = after.filter(|a| a.starts_with(char::is_whitespace)) {
         let (text, length, method) = call(protocol, after, target)?;
         out.tools.push(method.as_str().into());
-        return Ok((text, "call ".len() + length));
+        return Ok((text, rest.len() - after.len() + length));
     }
     let end = rest.find("}}").ok_or("{{ with no }} after it")?;
     let inside = &rest[..end];
@@ -283,12 +293,15 @@ fn names(protocol: &Protocol, bare: &str, lines: &[usize], problems: &mut Vec<(u
             [
                 m.to_string(),
                 m.replace('.', "_"),
-                format!("plumb {}", m.replace('.', " ")),
+                format!("mcp__plumb__{}", m.replace('.', "_")),
             ]
             .map(|written| (written, reference.clone()))
         })
         .collect();
     let reserved = protocol.reserved();
+    // Every checked word and its line, with an empty one where a sentence
+    // or a command cannot go on: a command may be written across lines.
+    let mut words: Vec<(usize, &str)> = Vec::new();
     // The fence that is open: what closes it, and whether it is checked.
     let mut fence: Option<(String, bool)> = None;
     for (i, line) in bare.lines().enumerate() {
@@ -298,28 +311,29 @@ fn names(protocol: &Protocol, bare: &str, lines: &[usize], problems: &mut Vec<(u
         if let Some((closes, _)) = &fence {
             if trimmed.starts_with(closes.as_str()) && trimmed.chars().all(|c| closes.contains(c)) {
                 fence = None;
+                words.push((at, ""));
                 continue;
             }
-        } else if let Some(mark) = ['`', '~']
-            .into_iter()
-            .find(|c| trimmed.chars().take_while(|t| t == c).count() >= 3)
-        {
-            let run: String = trimmed.chars().take_while(|t| *t == mark).collect();
-            let language = trimmed[run.len()..].split_whitespace().next().unwrap_or("");
-            fence = Some((run, CHECKED.contains(&language)));
+        } else if let Some((run, info)) = opens(trimmed) {
+            let language = info.split_whitespace().next().unwrap_or("");
+            fence = Some((run.into(), CHECKED.contains(&language)));
+            words.push((at, ""));
             continue;
         }
         if matches!(fence, Some((_, false))) {
             continue;
         }
+        if trimmed.is_empty() {
+            words.push((at, ""));
+        }
+        words.extend(shell_words(line).map(|word| (at, word)));
         for (written, reference) in &methods {
             if holds(line, written) {
                 problem(format!("{written} is written out: use {reference}"));
             }
         }
-        let is_method = |text: &str| methods.iter().any(|(written, _)| holds(text, written));
         if fence.is_some() {
-            if runs_plumb(line) && !is_method(line) {
+            if runs_plumb(line, protocol) {
                 problem("a plumb command is written out: use {{command ...}}".into());
             }
             continue;
@@ -334,11 +348,41 @@ fn names(protocol: &Protocol, bare: &str, lines: &[usize], problems: &mut Vec<(u
                     "`{span}` is written out: use {reference}, or {{{{literal {span}}}}} if it is \
                      not Plumb's"
                 ));
-            } else if runs_plumb(span) && !is_method(span) {
+            } else if runs_plumb(span, protocol) {
                 problem(format!("`{span}` is written out: use {{{{command ...}}}}"));
             }
         }
     }
+    let known = protocol.methods();
+    for three in words.windows(3) {
+        let [(line, "plumb"), (_, noun), (_, verb)] = *three else {
+            continue;
+        };
+        let method = format!("{noun}.{verb}");
+        if known.contains(&method.as_str()) {
+            problems.push((
+                line,
+                format!("plumb {noun} {verb} is written out: use {{{{tool {method}}}}}"),
+            ));
+        }
+    }
+}
+
+/// What a fence that opens on this line is made of, and what follows it. An
+/// info string of a fence of backticks has none itself, or it is a code span.
+fn opens(line: &str) -> Option<(&str, &str)> {
+    let mark = line.chars().next().filter(|c| "`~".contains(*c))?;
+    let info = line.trim_start_matches(mark);
+    let run = &line[..line.len() - info.len()];
+    (run.len() >= 3 && !(mark == '`' && info.contains('`'))).then_some((run, info))
+}
+
+/// The words of `text`, apart from what quotes them or joins commands in a
+/// shell or ends a sentence.
+fn shell_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || "`$();&|\"'".contains(c))
+        .map(|word| word.trim_end_matches(['.', ',', ':', '!', '?']))
+        .filter(|word| !word.is_empty() && *word != "\\")
 }
 
 /// Whether `text` has `word` with no more of a name on either side.
@@ -348,18 +392,28 @@ fn holds(text: &str, word: &str) -> bool {
         let after = text[at + word.len()..].chars().next();
         !before.is_some_and(|c| c.is_alphanumeric() || "_.-/".contains(c))
             && !after.is_some_and(|c| c.is_alphanumeric() || "_-".contains(c))
+            && !is_dotted(&text[at + word.len()..])
     })
 }
 
-/// Whether `text` runs `plumb` with a command or option after it.
-fn runs_plumb(text: &str) -> bool {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words.windows(2).any(|pair| {
-        pair[0] == "plumb"
-            && pair[1]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_lowercase() || c == '-')
+/// Whether `text` goes on with a dot and more of a name, as a file's does.
+fn is_dotted(text: &str) -> bool {
+    text.strip_prefix('.')
+        .and_then(|t| t.chars().next())
+        .is_some_and(char::is_alphanumeric)
+}
+
+/// Whether `text` runs `plumb` with an option, or a command that is no
+/// method (those are found across lines).
+fn runs_plumb(text: &str, protocol: &Protocol) -> bool {
+    let words: Vec<&str> = shell_words(text).collect();
+    let methods = protocol.methods();
+    (0..words.len()).any(|i| {
+        let next = words.get(i + 1).copied().unwrap_or_default();
+        let verb = words.get(i + 2).copied().unwrap_or_default();
+        words[i] == "plumb"
+            && next.starts_with(|c: char| c.is_ascii_lowercase() || c == '-')
+            && !methods.contains(&format!("{next}.{verb}").as_str())
     })
 }
 

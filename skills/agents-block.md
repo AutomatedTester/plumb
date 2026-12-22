@@ -1,7 +1,7 @@
+<!-- Plumb writes this block and edits inside it are replaced. Put your own rules outside it. -->
 ## Testing with Plumb
 
-This project builds and tests with Plumb. Plumb wrote this block
-and replaces it, so put your own rules outside it.
+This project builds and tests with Plumb.
 
 - Run tests with `{{call test.run {"selection": "affected"}}}`, never with the
   test runner itself. Build with `{{call build.run}}`.
