@@ -27,9 +27,7 @@ and stop it at the end.
    ```
 
    If a test fails, stop and use {{skill plumb-read-divergence}}. If one is
-   skipped for a tool error, fix the cause and run it once with
-   `{{value test.run selection all}}`, as `{{value test.run selection affected}}`
-   would now skip it.
+   skipped for a tool error, it has not run: fix the cause and test again.
 
 2. **List the gaps.** Give the branch or commit the change started from:
 
