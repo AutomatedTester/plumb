@@ -3,15 +3,21 @@
 //! `spec/services.md`).
 //!
 //! - `service:<name>` stands for a service's code: the files of its `dir`,
-//!   the nearest package manifest, what its modules import by relative path
-//!   from elsewhere, and how it is started. It depends on its database, and
-//!   on the targets its code depends on. Files outside its `dir` that it
-//!   reads in another way are not seen.
+//!   the nearest package manifest and lockfile, what its modules import by
+//!   relative path from elsewhere, the files of the workspace's packages it
+//!   needs, and how it is started. It depends on its database. Files outside
+//!   its `dir` that it reads in another way are not seen: name them in
+//!   `[build.targets."service:<name>"]`, as `inputs`.
 //! - `database:<name>` stands for a database as each test finds it: its
 //!   migrations, and its seed module with what that imports.
 //! - `slice:<name>` stands for the services that run in it. Its hash is
 //!   what a tape's provenance names as the `code` that answered, since an
 //!   answer can depend on each of them.
+//!
+//! That hash is kept in tapes, which are committed. So it is the same on
+//! every machine, whatever versions of Node.js or Python run the code, and
+//! recording a tape does not move it: tapes are left out, and the files of
+//! a package count here rather than its target, whose hash has both.
 //!
 //! A target whose tests run in the world depends on each slice its tests
 //! can name, as it does on snapshots (see [`world`](crate::world)). These
@@ -23,10 +29,10 @@ use std::path::{Path, PathBuf};
 use plumb_protocol::{
     services::{Database, Service, ServicesConfig},
     tool::{ToolError, ToolResult},
-    world::World,
+    world::{TapesDecl, World},
 };
 
-use crate::world::{closure, normalize, reaches, setup_module};
+use crate::world::{building_package, closure, normalize, reaches, setup_module};
 use crate::{files, Target, TargetKind};
 
 /// The id prefix of a service's node.
@@ -36,22 +42,45 @@ pub const DATABASE: &str = "database:";
 /// The id prefix of a slice's node.
 pub const SLICE: &str = "slice:";
 
-/// Files that say what a package is and needs.
-const MANIFESTS: &[&str] = &["package.json", "pyproject.toml", "Cargo.toml"];
+/// The lockfiles that pin what each kind of package takes, by manifest.
+const LOCKFILES: &[(&str, &[&str])] = &[
+    ("package.json", crate::components::LOCKFILES),
+    (
+        "pyproject.toml",
+        &["uv.lock", "poetry.lock", "pdm.lock", "pylock.toml"],
+    ),
+    ("Cargo.toml", &["Cargo.lock"]),
+];
+
+/// What the nodes are made from.
+struct Repo<'a> {
+    root: PathBuf,
+    /// The adapters' targets, by id: the packages a service can need.
+    built: BTreeMap<&'a str, &'a Target>,
+    /// Where a package's tapes are, from its directory.
+    tapes: BTreeSet<PathBuf>,
+}
 
 /// The nodes of the three tables, sorted by id. `built` are the adapters'
-/// targets, which a service's code can depend on. Tapes, under a directory
-/// named `tapes`, are no code: they are recorded from it.
+/// targets, whose files a service's code can need.
 pub fn targets(
     root: &Path,
     config: &ServicesConfig,
-    tapes: &str,
+    world: Option<&World>,
     built: &[Target],
 ) -> ToolResult<Vec<Target>> {
-    let root = &normalize(root);
+    let overrides = world.iter().flat_map(|w| w.overrides.iter().flatten());
+    let tapes = overrides.map(|o| o.tapes.as_ref());
+    let tapes = tapes.chain([world.and_then(|w| w.tapes.as_ref())]);
+    let dir = |t: Option<&TapesDecl>| t.and_then(|t| t.dir.clone()).unwrap_or("tapes".into());
+    let repo = &Repo {
+        root: normalize(root),
+        built: built.iter().map(|t| (t.id.as_str(), t)).collect(),
+        tapes: tapes.map(|t| normalize(Path::new(&dir(t)))).collect(),
+    };
     let mut out = Vec::new();
     for (name, database) in config.databases.iter().flatten() {
-        out.push(database_node(root, name, database, built)?);
+        out.push(database_node(repo, name, database)?);
     }
     for (name, service) in config.services.iter().flatten() {
         if let Some(wanted) = &service.database {
@@ -62,7 +91,7 @@ pub fn targets(
                 )));
             }
         }
-        out.push(service_node(root, name, service, tapes, built)?);
+        out.push(service_node(repo, name, service)?);
     }
     for (name, slice) in config.slices.iter().flatten() {
         for service in &slice.services {
@@ -109,55 +138,100 @@ fn declares<T>(table: &Option<BTreeMap<String, T>>, name: &str) -> bool {
     table.as_ref().is_some_and(|t| t.contains_key(name))
 }
 
-fn service_node(
-    root: &Path,
-    name: &str,
-    service: &Service,
-    tapes: &str,
-    built: &[Target],
-) -> ToolResult<Target> {
-    let what = format!("the directory of service {name}");
-    let dir = inside(root, service.dir.as_deref().unwrap_or("."), &what)?;
-    if !dir.is_dir() {
-        return Err(missing(&what, service.dir.as_deref().unwrap_or(".")));
-    }
-    let mut inputs: BTreeSet<PathBuf> = files::walk(&dir, &[])?.into_iter().collect();
-    inputs.retain(|file| {
-        let within = file.strip_prefix(&dir).unwrap_or(file).parent();
-        !within.is_some_and(|w| w.components().any(|c| c.as_os_str() == tapes))
-    });
-    let mut deps = BTreeSet::new();
-    let own: Vec<PathBuf> = inputs.iter().cloned().collect();
-    let mut packages = BTreeSet::new();
-    for file in own {
-        let (reached, imported) = closure(root, &file);
-        inputs.extend(reached);
-        packages.extend(imported);
-    }
-    let imported = packages.into_iter().map(|p| format!("npm:{p}"));
-    let manifests: Vec<PathBuf> = dir
-        .ancestors()
-        .take_while(|d| d.starts_with(root))
-        .map(|d| MANIFESTS.iter().map(|m| d.join(m)).collect::<Vec<_>>())
-        .map(|all| all.into_iter().filter(|m| m.is_file()).collect())
-        .find(|all: &Vec<PathBuf>| !all.is_empty())
-        .unwrap_or_default();
-    deps.extend(imported.filter(|id| built.iter().any(|t| t.id == *id)));
-    // Its package, when it is one, says which others it needs. The package
-    // it is part of is no dependency itself: its hash covers its tests and
-    // their tapes as well. (Every npm package has the root's manifest.)
-    for package in built {
-        let has = |m: &&PathBuf| m.parent() != Some(root) && package.inputs.contains(*m);
-        if let Some(manifest) = manifests.iter().find(has) {
-            deps.remove(&package.id);
-            if manifest.parent() == Some(&dir) {
-                let others = package.deps.iter().filter(|d| **d != package.id);
-                deps.extend(others.cloned());
+impl Repo<'_> {
+    /// The files of packages `ids` and of those they need, without the
+    /// tapes of their tests.
+    fn packages(&self, ids: impl IntoIterator<Item = String>, own: Option<&str>) -> Vec<PathBuf> {
+        let mut seen = BTreeSet::new();
+        let mut files = Vec::new();
+        let mut todo: Vec<String> = ids.into_iter().collect();
+        while let Some(id) = todo.pop() {
+            let Some(package) = self.built.get(id.as_str()) else {
+                continue;
+            };
+            if own != Some(id.as_str()) && seen.insert(id) {
+                files.extend(package.inputs.iter().map(|f| normalize(f)));
+                todo.extend(package.deps.iter().cloned());
             }
+        }
+        files.retain(|f| !self.is_tape(f));
+        files
+    }
+
+    /// Whether `file` is under the tapes directory of an npm package, which
+    /// are the packages that have tapes.
+    fn is_tape(&self, file: &Path) -> bool {
+        let above = file.ancestors().skip(1);
+        above
+            .take_while(|dir| dir.starts_with(&self.root))
+            .filter(|dir| self.tapes.iter().any(|t| file.starts_with(dir.join(t))))
+            .any(|dir| dir.join("package.json").is_file())
+    }
+
+    /// The manifests of the package that `dir` is in.
+    fn manifests(&self, dir: &Path) -> Vec<PathBuf> {
+        self.up_from(dir, files::MANIFESTS)
+    }
+
+    /// Those of `names` that are in the first directory, from `dir` up to
+    /// the root, that has any of them.
+    fn up_from(&self, dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+        dir.ancestors()
+            .take_while(|d| d.starts_with(&self.root))
+            .map(|d| names.iter().map(|n| d.join(n)).filter(|f| f.is_file()))
+            .map(|found| found.collect::<Vec<_>>())
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// The package that builds `path`, if it is build output.
+    fn builds(&self, path: &Path) -> Option<String> {
+        let known = self.built.keys().map(|id| id.to_string()).collect();
+        building_package(&self.root, path, &known)
+    }
+}
+
+fn service_node(repo: &Repo, name: &str, service: &Service) -> ToolResult<Target> {
+    let what = format!("the directory of service {name}");
+    let named = service.dir.as_deref().unwrap_or(".");
+    let dir = inside(&repo.root, named, &what)?;
+    let manifests = repo.manifests(&dir);
+    let mut inputs: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(package) = repo.builds(&dir.join("built")) {
+        // Built from that package's files, and perhaps not built yet.
+        inputs.extend(repo.packages([package], None));
+    } else {
+        if !dir.is_dir() {
+            return Err(missing(&what, named));
+        }
+        let (reached, imported) = closure(&repo.root, files::walk_code(&dir)?);
+        inputs.extend(reached);
+        // The package it is part of. Its other files are its tests, more
+        // often than not. (Every npm package has the root's manifest.)
+        let own = repo.built.values().find(|p| {
+            let has = |m: &&PathBuf| m.parent() != Some(&repo.root) && p.inputs.contains(*m);
+            manifests.iter().any(|m| has(&m))
+        });
+        let mut needs: Vec<String> = imported.into_iter().map(|p| format!("npm:{p}")).collect();
+        // What it says it needs counts too, unless it is only a part of an
+        // npm package, where its imports say which of them it takes.
+        let whole = manifests.iter().any(|m| m.parent() == Some(&dir));
+        if let Some(own) = own.filter(|p| whole || !p.id.starts_with("npm:")) {
+            needs.extend(own.deps.iter().cloned());
+        }
+        inputs.extend(repo.packages(needs, own.map(|p| p.id.as_str())));
+    }
+    for (manifest, locks) in LOCKFILES {
+        if manifests.iter().any(|m| m.ends_with(manifest)) {
+            inputs.extend(repo.up_from(&dir, locks));
         }
     }
     inputs.extend(manifests);
-    deps.extend(service.database.iter().map(|d| format!("{DATABASE}{d}")));
+    inputs.retain(|file| !repo.is_tape(file));
+    // What matters of it is below, and in the database's node.
+    inputs.remove(&repo.root.join("plumb.toml"));
+    let deps = service.database.iter().map(|d| format!("{DATABASE}{d}"));
+    let deps = deps.collect();
     // Where it listens and how Plumb asks whether it is ready change no
     // answer it gives.
     let how = Service {
@@ -174,33 +248,32 @@ fn service_node(
     ))
 }
 
-fn database_node(
-    root: &Path,
-    name: &str,
-    database: &Database,
-    built: &[Target],
-) -> ToolResult<Target> {
+fn database_node(repo: &Repo, name: &str, database: &Database) -> ToolResult<Target> {
     let what = format!("the migrations of database {name}");
-    let dir = inside(root, &database.migrations, &what)?;
+    let dir = inside(&repo.root, &database.migrations, &what)?;
     if !dir.is_dir() {
         return Err(missing(&what, &database.migrations));
     }
-    let mut inputs: BTreeSet<PathBuf> = files::walk(&dir, &[])?.into_iter().collect();
-    let mut deps = BTreeSet::new();
+    let mut inputs: BTreeSet<PathBuf> = files::walk_code(&dir)?.into_iter().collect();
     let mut stamps = vec![format!("engine {:?}", database.engine)];
     if let Some(seed) = &database.seed {
         let what = format!("the seed module of database {name}");
-        let module = inside(root, setup_module(seed), &what)?;
+        let module = inside(&repo.root, setup_module(seed), &what)?;
         if !module.is_file() {
             return Err(missing(&what, setup_module(seed)));
         }
-        let (reached, packages) = closure(root, &module);
+        let (reached, packages) = closure(&repo.root, [module]);
         inputs.extend(reached);
         let packages = packages.into_iter().map(|p| format!("npm:{p}"));
-        deps.extend(packages.filter(|id| built.iter().any(|t| t.id == *id)));
+        inputs.extend(repo.packages(packages, None));
         stamps.push(format!("seed {seed}"));
     }
-    Ok(node(format!("{DATABASE}{name}"), inputs, deps, stamps))
+    Ok(node(
+        format!("{DATABASE}{name}"),
+        inputs,
+        BTreeSet::new(),
+        stamps,
+    ))
 }
 
 fn node(

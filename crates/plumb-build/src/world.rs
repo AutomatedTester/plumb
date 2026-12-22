@@ -79,7 +79,7 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
                 "plumb.toml: the setup module of snapshot {name}, {module}, does not exist"
             )));
         }
-        let (inputs, packages) = closure(&normalize(root), &entry);
+        let (inputs, packages) = closure(&normalize(root), [entry]);
         out.push(Target {
             id: format!("{SNAPSHOT}{name}"),
             kind: TargetKind::Library,
@@ -169,7 +169,11 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
 /// The known npm target (`npm:<name>`) whose package builds `path`: the
 /// nearest package directory above it, below the repository root, when
 /// `path` sits in its `dist/` output.
-fn building_package(root: &Path, path: &Path, known: &BTreeSet<String>) -> Option<String> {
+pub(crate) fn building_package(
+    root: &Path,
+    path: &Path,
+    known: &BTreeSet<String>,
+) -> Option<String> {
     let root = normalize(root);
     let path = normalize(path);
     let mut dir = path.parent()?;
@@ -239,14 +243,20 @@ pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
     }
 }
 
-/// Every file under `root` a module reaches through relative imports,
-/// itself included, sorted, and the packages they import by name. Files
+/// Every file under `root` the `entries` reach through relative imports,
+/// themselves included, sorted, and the packages they import by name. Files
 /// outside the repository are left out, so no hash depends on where it is
 /// checked out.
-pub(crate) fn closure(root: &Path, entry: &Path) -> (Vec<PathBuf>, BTreeSet<String>) {
+pub(crate) fn closure(
+    root: &Path,
+    entries: impl IntoIterator<Item = PathBuf>,
+) -> (Vec<PathBuf>, BTreeSet<String>) {
     let mut seen = BTreeSet::new();
     let mut packages = BTreeSet::new();
-    let mut todo = vec![normalize(entry)];
+    let mut todo = entries
+        .into_iter()
+        .map(|e| normalize(&e))
+        .collect::<Vec<_>>();
     while let Some(file) = todo.pop() {
         if !seen.insert(file.clone()) {
             continue;

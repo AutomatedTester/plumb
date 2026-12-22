@@ -377,9 +377,8 @@ impl Driver {
             }
         }
         let config = self.config()?;
-        let tapes = config.world.as_ref().and_then(|w| w.tapes.as_ref());
-        let tapes = tapes.and_then(|t| t.dir.as_deref()).unwrap_or("tapes");
-        let services = services::targets(&self.root, &config.services(), tapes, &targets)?;
+        let world = config.world.as_ref();
+        let services = services::targets(&self.root, &config.services(), world, &targets)?;
         targets.extend(services);
         if config.uses_world() {
             let known: BTreeSet<String> = owner.keys().cloned().collect();
@@ -552,7 +551,9 @@ impl<'a> Watcher<'a> {
 /// ```
 ///
 /// The `[world]` table (`spec/world.md`) adds the world's nodes; see
-/// [`crate::world`].
+/// [`crate::world`]. `[services]`, `[databases]` and `[slices]`
+/// (`spec/services.md`) add theirs; see [`crate::services`]. A
+/// `[build.targets]` entry can name any of these nodes too.
 #[derive(Debug, Default, Deserialize)]
 struct Config {
     #[serde(default)]
@@ -604,6 +605,10 @@ impl Config {
     }
 
     fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
+        // A fixture that a target builds needs no edge back to it: that
+        // would make one node of the two.
+        let builds = |t: &Target| t.id.starts_with(world::FIXTURE) && !t.deps.is_empty();
+        let fixtures: Vec<Target> = targets.iter().filter(|t| builds(t)).cloned().collect();
         for (id, extra) in &self.build.targets {
             let t = targets.iter_mut().find(|t| &t.id == id).ok_or_else(|| {
                 ToolError::Internal(format!("plumb.toml names unknown target {id}"))
@@ -624,7 +629,16 @@ impl Config {
             t.deps.extend(extra.deps.iter().cloned());
             if extra.world {
                 let world = self.world.clone().unwrap_or_default();
-                t.deps.extend(world::used_by(&world, id));
+                let mut used = world::used_by(&world, id);
+                for fixture in fixtures.iter().filter(|f| f.deps.contains(id)) {
+                    if used.contains(&fixture.id) {
+                        used.retain(|u| *u != fixture.id);
+                        t.inputs.extend(fixture.inputs.iter().cloned());
+                        t.deps
+                            .extend(fixture.deps.iter().filter(|d| *d != id).cloned());
+                    }
+                }
+                t.deps.extend(used);
                 let slices = services::used_by(&world, &self.services(), id)?;
                 t.deps.extend(slices);
             }
