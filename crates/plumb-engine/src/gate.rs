@@ -192,6 +192,19 @@ impl SessionGate {
     }
 }
 
+/// The tape that answers `test`'s requests in replay, and its path as
+/// events name it. A test with no tape yet still has the path.
+pub(crate) fn replayed(
+    root: &Path,
+    world: &World,
+    test: &str,
+) -> ToolResult<(Option<Tape>, Option<String>)> {
+    Ok(match tape_file(root, world, test, Mode::Replay)? {
+        Some(file) => (tape::read(&file.path)?, Some(file.name)),
+        None => (None, None),
+    })
+}
+
 /// The tape of `test`, a `<package>::<title>` name; `None` when the name
 /// names no package. When replaying in a repository with no npm package
 /// of that name, the test has no tape, so its requests go unanswered;

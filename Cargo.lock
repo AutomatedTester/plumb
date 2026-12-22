@@ -872,6 +872,7 @@ dependencies = [
  "plumb-diverge",
  "plumb-protocol",
  "plumb-semantic",
+ "plumb-service",
  "plumb-timeline",
  "plumb-world",
  "serde",
