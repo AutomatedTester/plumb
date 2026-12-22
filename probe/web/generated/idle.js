@@ -26,6 +26,7 @@ var __plumbIdle = (() => {
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
+    SETTING_OFF_MS: () => SETTING_OFF_MS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
@@ -72,6 +73,8 @@ var __plumbIdle = (() => {
     #checks = [];
     #nextId = 1;
     #scheduled = false;
+    /** Where the page has set off for, and what ends each wait. */
+    #leaving = /* @__PURE__ */ new Set();
     /** What was last reported: "idle", the busy reasons, or nothing yet. */
     #last = "idle";
     /**
@@ -120,6 +123,26 @@ var __plumbIdle = (() => {
       this.#send({ type: "busy", reasons: [LOAD] });
       this.#last = JSON.stringify([LOAD]);
       return this.begin(LOAD);
+    }
+    /**
+     * Marks the page as on its way to `url`. Call the returned function if
+     * the page hears that this navigation is over.
+     */
+    leaving(url) {
+      const leaving = { url, end: this.begin("navigation") };
+      this.#leaving.add(leaving);
+      return () => {
+        leaving.end();
+        this.#leaving.delete(leaving);
+      };
+    }
+    /** Ends the wait for `url`, or for every URL. */
+    staying(url) {
+      for (const leaving of this.#leaving) {
+        if (url !== void 0 && leaving.url !== url) continue;
+        leaving.end();
+        this.#leaving.delete(leaving);
+      }
     }
     /** App-declared work. Periodic work is ignored. */
     register(work, periodic) {
@@ -188,6 +211,8 @@ var __plumbIdle = (() => {
     doc.addEventListener?.("error", settled, { capture: true });
   }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
+  var SETTING_OFF_MS = 64;
+  var BRINGS_A_PAGE = /^(https?|file|blob|about):/i;
   var WHEEL_FRAMES = 2;
   var WHEEL_SCROLL_FRAMES = 60;
   var SCROLL_QUIET_FRAMES = 5;
@@ -334,7 +359,7 @@ var __plumbIdle = (() => {
         return running ? ["animation"] : [];
       });
     }
-    installInputs(win, tracker, isChild, later);
+    installInputs(win, tracker, isChild, later, setTimeout);
   }
   function trackTimers(win, tracker, setTimeout, clearTimeout, raf) {
     const timers = /* @__PURE__ */ new Map();
@@ -395,7 +420,64 @@ var __plumbIdle = (() => {
       cancelAnimationFrame(id);
     };
   }
-  function installInputs(win, tracker, isChild, later) {
+  function trackLeaving(win, tracker, setTimeout) {
+    const navigation = win.navigation;
+    if (!navigation) return;
+    let settingOff;
+    const leaving = /* @__PURE__ */ new WeakMap();
+    navigation.addEventListener("navigate", (e) => {
+      if (e.destination.sameDocument) {
+        if (e.hashChange) settingOff?.();
+        return;
+      }
+      settingOff?.();
+      if (typeof e.downloadRequest === "string" || !BRINGS_A_PAGE.test(e.destination.url)) return;
+      const over = tracker.leaving(e.destination.url);
+      leaving.set(e, over);
+      e.signal.addEventListener("abort", over);
+    });
+    const event = win.NavigateEvent?.prototype;
+    const intercept = event?.intercept;
+    if (event && intercept) {
+      event.intercept = function(...options) {
+        intercept.apply(this, options);
+        leaving.get(this)?.();
+      };
+    }
+    win.addEventListener("pagehide", () => tracker.staying(), { capture: true, passive: true });
+    const mayLeave = (reason) => {
+      settingOff?.();
+      const end = tracker.begin(reason);
+      const mine = () => {
+        end();
+        if (settingOff === mine) settingOff = void 0;
+      };
+      settingOff = mine;
+      setTimeout(mine, SETTING_OFF_MS);
+      return mine;
+    };
+    const capture = { capture: true, passive: true };
+    win.addEventListener("formdata", () => void mayLeave("form"), capture);
+    win.addEventListener(
+      "click",
+      (e) => {
+        const click = e;
+        if (!click?.composedPath().some(isLinkHere)) return;
+        const stayHere = mayLeave("link");
+        setTimeout(() => {
+          if (click.defaultPrevented) stayHere();
+        }, 0);
+      },
+      capture
+    );
+  }
+  function isLinkHere(n) {
+    const link = n;
+    if (link.localName !== "a" && link.localName !== "area") return false;
+    if (!link.hasAttribute?.("href") || link.hasAttribute("download")) return false;
+    return typeof link.target !== "string" || /^(_self|_top|_parent)?$/i.test(link.target);
+  }
+  function installInputs(win, tracker, isChild, later, setTimeout) {
     const capture = { capture: true, passive: true };
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(
@@ -406,7 +488,10 @@ var __plumbIdle = (() => {
         capture
       );
     }
-    if (!isChild) trackFrames(win, tracker, later);
+    if (!isChild) {
+      trackFrames(win, tracker, later);
+      trackLeaving(win, tracker, setTimeout);
+    }
     const held = (press, releases, reason) => {
       let release;
       win.addEventListener(
@@ -615,6 +700,10 @@ var __plumbIdle = (() => {
   function registerIdleHandlers(probe, tracker) {
     probe.handlers["mark"] = () => {
       tracker.input();
+      return null;
+    };
+    probe.handlers["navigation.ended"] = (command) => {
+      tracker.staying(command.url);
       return null;
     };
   }

@@ -1,0 +1,307 @@
+//! Actions that send the page to another one, in a real browser (Chrome, or
+//! Firefox with `PLUMB_BROWSER=firefox`), through the whole action pipeline:
+//! each settles on the page it leads to, however slow the server, and on the
+//! same page when no other comes.
+//!
+//! These need that browser (see `LaunchOptions::try_from_env`). Without it
+//! a test says so and passes, unless `PLUMB_REQUIRE_BROWSER` is set, as it
+//! is in CI.
+
+use std::{sync::Arc, time::Duration};
+
+use plumb_act::{settle, Actor, SettleFrom};
+use plumb_browser::{
+    browser::{Browser, LaunchOptions},
+    BrowserSession,
+};
+use plumb_protocol::{
+    protocol::{ActPerformParams, Intent, Locator},
+    timeline::{Origin, RunOutcome, Stream},
+    tool::ToolResult,
+};
+use plumb_semantic::{web::WebTree, TreeSource};
+use plumb_timeline::{Hash, TimelineWriter};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::timeout,
+};
+
+const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
+
+/// The ceiling an action settles within.
+const CEILING: Duration = Duration::from_secs(10);
+
+/// How long the server thinks before it answers: not at all, about as long
+/// as a page takes to go quiet, and far longer.
+const DELAYS_MS: [u64; 4] = [0, 20, 60, 500];
+
+/// A timeline that keeps nothing: these tests read the page, not the run.
+struct Discard;
+
+impl TimelineWriter for Discard {
+    fn run(&self) -> &str {
+        "leaving"
+    }
+    fn append_from(
+        &self,
+        _: Stream,
+        _: Option<&str>,
+        _: Option<&Origin>,
+        _: Value,
+    ) -> ToolResult<u64> {
+        Ok(0)
+    }
+    fn put_blob(&self, _: &[u8]) -> ToolResult<Hash> {
+        Ok(Hash(format!("sha256:{:064x}", 0)))
+    }
+    fn declare_nondeterminism(&self, _: &str) -> ToolResult<()> {
+        Ok(())
+    }
+    fn finish(&self, _: RunOutcome) -> ToolResult<()> {
+        Ok(())
+    }
+}
+
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    timeout(Duration::from_secs(60), f)
+        .await
+        .expect("timed out")
+}
+
+/// Serves, after the delay its path names (`/receipt/60`), a receipt, a
+/// download or no content; and at `/` a page that leads to each.
+async fn serve() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or("/");
+                let mut parts = path.trim_start_matches('/').split(['/', '?']);
+                let what = parts.next().unwrap_or_default();
+                let delay = parts.next().and_then(|d| d.parse().ok()).unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let (status, more, html) = match what {
+                    "receipt" => (
+                        "200 OK",
+                        "",
+                        "<!doctype html><title>Receipt</title>".to_owned(),
+                    ),
+                    "file" => (
+                        "200 OK",
+                        "content-disposition: attachment; filename=receipt.txt\r\n",
+                        "Paid".to_owned(),
+                    ),
+                    "nothing" => ("204 No Content", "", String::new()),
+                    "mail" => (
+                        "302 Found",
+                        "location: mailto:shop@a.test\r\n",
+                        String::new(),
+                    ),
+                    _ => ("200 OK", "", home()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html\r\n{more}content-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// A page with a link, a script's button and a form for each delay, and
+/// actions that bring no page here.
+fn home() -> String {
+    let mut html = "<!doctype html><title>Home</title>\
+                    <a href='/file/60'>Download</a> <a href='/nothing/60'>Ping</a>\
+                    <a href='/mail/60'>Mail</a> <a href='data:text/html,x'>Blocked</a>\
+                    <a href='/refused'>Refused</a> <a href='/routed'>Routed</a>\
+                    <a href='/called'>Called</a>\
+                    <form action='/receipt/60' target=_blank><button>New tab</button></form>\
+                    <script>navigation.addEventListener('navigate', (e) => {\
+                      if (e.destination.url.endsWith('/routed'))\
+                        e.intercept({handler: () => new Promise(() => {})});\
+                      if (e.destination.url.endsWith('/called'))\
+                        NavigateEvent.prototype.intercept.call(e, {handler: () => new Promise(() => {})});\
+                    })</script>\
+                    <button onclick='this.textContent = \"Pressed\"'>Press</button>"
+        .to_owned();
+    for delay in DELAYS_MS {
+        html += &format!(
+            "<p><a href='/receipt/{delay}'>Link {delay}</a>\
+             <button onclick=\"location.href = '/receipt/{delay}'\">Script {delay}</button>\
+             <button onclick=\"location.href = '/other/{delay}'; \
+             location.href = '/receipt/{delay}'\">Twice {delay}</button>\
+             <button onclick=\"location.href = '/receipt/{delay}'; \
+             setTimeout(() => location.href = '/receipt/{delay}', 10)\">Again {delay}</button>\
+             <form action='/receipt/{delay}'><input name=q aria-label='Form {delay}'></form>"
+        );
+    }
+    html
+}
+
+/// A browser with both probes in every page.
+struct App {
+    browser: Arc<Browser>,
+    tree: WebTree,
+    url: String,
+}
+
+impl App {
+    async fn launch() -> Option<App> {
+        let options = match LaunchOptions::try_from_env() {
+            Ok(options) => options,
+            Err(missing) => {
+                assert!(
+                    std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                    "PLUMB_REQUIRE_BROWSER is set but {missing}"
+                );
+                eprintln!("skipped: {missing}");
+                return None;
+            }
+        };
+        let browser = Arc::new(within(Browser::launch(&options)).await.unwrap());
+        let tree = within(WebTree::install(browser.clone())).await.unwrap();
+        within(browser.add_preload_script(&format!(
+            "(send) => {{\n{IDLE_PROBE}\n\
+             const plumb = (globalThis.__plumbProbe ??= {{\n\
+               handlers: {{}},\n\
+               call(command) {{ return this.handlers[command.type](command); }},\n\
+             }});\n\
+             __plumbIdle.startIdle(window, send, () => plumb.version ?? 1);\n}}"
+        )))
+        .await
+        .unwrap();
+        let url = serve().await;
+        Some(App { browser, tree, url })
+    }
+
+    async fn open(&self) {
+        within(self.browser.navigate(&self.url)).await.unwrap();
+        within(settle(self.browser.as_ref(), SettleFrom::Load, CEILING))
+            .await
+            .unwrap();
+    }
+
+    /// Refuses requests for a path, as a gated world does.
+    async fn refuse(&self, path: &str) {
+        let (browser, path) = (Arc::clone(&self.browser), path.to_owned());
+        let bidi = browser.bidi();
+        let mut requests = bidi.events_where(|e| e.method == "network.beforeRequestSent");
+        let events = json!({"events": ["network.beforeRequestSent"]});
+        within(bidi.command("session.subscribe", events))
+            .await
+            .unwrap();
+        let pattern = json!({"type": "pattern", "pathname": path});
+        let intercept = json!({"phases": ["beforeRequestSent"], "urlPatterns": [pattern]});
+        within(bidi.command("network.addIntercept", intercept))
+            .await
+            .unwrap();
+        let browser = Arc::downgrade(&browser);
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let Some(browser) = browser.upgrade() else {
+                    return;
+                };
+                if request.params["isBlocked"] == true {
+                    let id = &request.params["request"]["request"];
+                    browser
+                        .bidi()
+                        .send_and_forget("network.failRequest", json!({"request": id}));
+                }
+            }
+        });
+    }
+
+    /// Performs an action, which must pass, and says which page it settled
+    /// on.
+    async fn act(&self, intent: Intent, role: &str, name: &str, text: Option<&str>) -> String {
+        let actor = Actor::new(self.browser.as_ref(), &self.tree, &Discard);
+        within(actor.perform(&ActPerformParams {
+            session: "s".into(),
+            intent,
+            locator: Locator {
+                role: Some(role.into()),
+                name: Some(name.into()),
+                ..Locator::default()
+            },
+            text: text.map(str::to_owned),
+            max_bytes: None,
+        }))
+        .await
+        .unwrap_or_else(|e| panic!("{intent:?} {name}: {e:?}"));
+        within(self.tree.snapshot()).await.unwrap().1.name
+    }
+
+    async fn close(self) {
+        drop(self.tree);
+        let browser =
+            Arc::try_unwrap(self.browser).unwrap_or_else(|_| panic!("browser still shared"));
+        within(browser.close()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_action_that_leads_to_another_page_settles_there() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    for delay in DELAYS_MS {
+        app.open().await;
+        let page = app
+            .act(Intent::Tap, "link", &format!("Link {delay}"), None)
+            .await;
+        assert_eq!(page, "Receipt", "link, {delay} ms");
+
+        for script in ["Script", "Twice", "Again"] {
+            app.open().await;
+            let page = app
+                .act(Intent::Tap, "button", &format!("{script} {delay}"), None)
+                .await;
+            assert_eq!(page, "Receipt", "{script}, {delay} ms");
+        }
+
+        app.open().await;
+        let field = format!("Form {delay}");
+        let page = app
+            .act(Intent::Type, "textbox", &field, Some("tea\n"))
+            .await;
+        assert_eq!(page, "Receipt", "form, {delay} ms");
+    }
+    app.close().await;
+}
+
+#[tokio::test]
+async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.refuse("/refused").await;
+    for (role, name) in [
+        ("link", "Download"),
+        ("link", "Ping"),
+        ("link", "Mail"),
+        ("link", "Blocked"),
+        ("link", "Refused"),
+        ("link", "Routed"),
+        ("link", "Called"),
+        ("button", "New tab"),
+    ] {
+        app.open().await;
+        let page = app.act(Intent::Tap, role, name, None).await;
+        if name == "Refused" && page != "Home" {
+            continue; // Chrome shows an error page instead.
+        }
+        assert_eq!(page, "Home", "{name}");
+        // The page still settles after the next action.
+        assert_eq!(app.act(Intent::Tap, "button", "Press", None).await, "Home");
+    }
+    app.close().await;
+}

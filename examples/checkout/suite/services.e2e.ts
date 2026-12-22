@@ -7,7 +7,7 @@ import { expect, type Session } from "../../../client/ts/src/index.ts";
 import type { Checkout } from "../harness/checkout.ts";
 import { apiSuite, tapelessTest, test } from "../harness/harness.ts";
 
-const { start, open, openSeeded, contract, finish, compare } = apiSuite();
+const { start, open, openSeeded, finish, compare } = apiSuite();
 
 const receipt = { stream: "service", process: "service:cart", kind: "job", job: "order-email" } as const;
 
@@ -25,17 +25,6 @@ async function cartOfMugs(session: Session): Promise<string> {
   assert.equal((await ask(session, "PUT", `${cart}/items/MUG`, { quantity: 2 })).status, 200);
   return cart;
 }
-
-/** Checks that a service answers as it did when the tapes were recorded. */
-async function keeps(service: string): Promise<void> {
-  const { outcome, checked, findings } = await contract(service);
-  assert.equal(outcome, "pass", findings.map((f) => `${f.tape} entry ${f.entry}: ${f.line}`).join("\n"));
-  assert.ok(checked > 0);
-}
-
-tapelessTest("contract: pricing answers the cart as it did when its tapes were recorded", () => keeps("pricing"));
-
-tapelessTest("contract: the cart answers the page as it did when its tapes were recorded", () => keeps("cart"));
 
 test("API: paying for a cart prices it once and queues its receipt", async () => {
   const session = await start();

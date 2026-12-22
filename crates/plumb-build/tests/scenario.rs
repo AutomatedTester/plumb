@@ -91,7 +91,7 @@ fn ran(items: &[RunItem]) -> Vec<&str> {
 fn skips_unchanged_tests_and_reruns_dependents_of_an_edit() {
     let t = repo();
     let d = Driver::for_repo(t.path());
-    assert_eq!(d.adapters(), ["cargo", "npm"]);
+    assert_eq!(d.adapters(), ["cargo", "npm", "components"]);
 
     let build = d.build(&BuildRunParams::default()).unwrap();
     assert_eq!(build.outcome, Outcome::Pass, "{build:?}");
