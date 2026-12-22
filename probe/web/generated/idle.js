@@ -26,6 +26,7 @@ var __plumbIdle = (() => {
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
+    SUBMIT_FRAMES: () => SUBMIT_FRAMES,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
@@ -72,6 +73,8 @@ var __plumbIdle = (() => {
     #checks = [];
     #nextId = 1;
     #scheduled = false;
+    /** Where the page has set off for, and what ends the wait for it. */
+    #leaving;
     /** What was last reported: "idle", the busy reasons, or nothing yet. */
     #last = "idle";
     /**
@@ -120,6 +123,25 @@ var __plumbIdle = (() => {
       this.#send({ type: "busy", reasons: [LOAD] });
       this.#last = JSON.stringify([LOAD]);
       return this.begin(LOAD);
+    }
+    /**
+     * Marks the page as on its way to `url`. Call the returned function if
+     * the page hears that it is staying after all.
+     */
+    leaving(url) {
+      this.#leaving?.end();
+      const leaving = { url, end: this.begin("navigation") };
+      this.#leaving = leaving;
+      return () => {
+        leaving.end();
+        if (this.#leaving === leaving) this.#leaving = void 0;
+      };
+    }
+    /** Ends the wait for `url`, if that is still where the page is going. */
+    staying(url) {
+      if (this.#leaving?.url !== url) return;
+      this.#leaving.end();
+      this.#leaving = void 0;
     }
     /** App-declared work. Periodic work is ignored. */
     register(work, periodic) {
@@ -188,6 +210,7 @@ var __plumbIdle = (() => {
     doc.addEventListener?.("error", settled, { capture: true });
   }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
+  var SUBMIT_FRAMES = 4;
   var WHEEL_FRAMES = 2;
   var WHEEL_SCROLL_FRAMES = 60;
   var SCROLL_QUIET_FRAMES = 5;
@@ -395,6 +418,37 @@ var __plumbIdle = (() => {
       cancelAnimationFrame(id);
     };
   }
+  function trackLeaving(win, tracker, later) {
+    let stay;
+    let sending;
+    win.navigation?.addEventListener("navigate", (e) => {
+      if (e.destination.sameDocument || typeof e.downloadRequest === "string") return;
+      const mine = tracker.leaving(e.destination.url);
+      stay = mine;
+      sending?.();
+      sending = void 0;
+      e.signal.addEventListener("abort", mine);
+    });
+    win.navigation?.addEventListener("navigatesuccess", () => stay?.());
+    if (!win.navigation) return;
+    win.addEventListener(
+      "formdata",
+      () => {
+        sending?.();
+        const mine = tracker.begin("form");
+        sending = mine;
+        let frames = 0;
+        const wait = () => {
+          if (sending !== mine) return;
+          if (++frames < SUBMIT_FRAMES) return later(wait);
+          mine();
+          sending = void 0;
+        };
+        later(wait);
+      },
+      { capture: true, passive: true }
+    );
+  }
   function installInputs(win, tracker, isChild, later) {
     const capture = { capture: true, passive: true };
     for (const type of COMMITTING_INPUTS) {
@@ -406,7 +460,10 @@ var __plumbIdle = (() => {
         capture
       );
     }
-    if (!isChild) trackFrames(win, tracker, later);
+    if (!isChild) {
+      trackFrames(win, tracker, later);
+      trackLeaving(win, tracker, later);
+    }
     const held = (press, releases, reason) => {
       let release;
       win.addEventListener(
@@ -615,6 +672,10 @@ var __plumbIdle = (() => {
   function registerIdleHandlers(probe, tracker) {
     probe.handlers["mark"] = () => {
       tracker.input();
+      return null;
+    };
+    probe.handlers["navigation.ended"] = (command) => {
+      tracker.staying(command.url);
       return null;
     };
   }

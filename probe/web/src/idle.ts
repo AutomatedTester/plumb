@@ -26,7 +26,8 @@
 // a page the probe never reaches stays pending until the ceiling. While a
 // frame is pending, a hidden page looks again on a timer Chrome may
 // throttle to a second or more. Leaving the page is
-// busy until the next page's probe takes over. A fetch stays pending until
+// busy from the moment it sets off until the next page's probe takes over,
+// or the daemon says that no page is coming. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
@@ -64,6 +65,8 @@ export class IdleTracker {
   readonly #checks: Array<() => string[]> = [];
   #nextId = 1;
   #scheduled = false;
+  /** Where the page has set off for, and what ends the wait for it. */
+  #leaving: { url: string; end: () => void } | undefined;
   /** What was last reported: "idle", the busy reasons, or nothing yet. */
   #last: string | undefined = "idle";
 
@@ -122,6 +125,27 @@ export class IdleTracker {
     this.#send({ type: "busy", reasons: [LOAD] });
     this.#last = JSON.stringify([LOAD]);
     return this.begin(LOAD);
+  }
+
+  /**
+   * Marks the page as on its way to `url`. Call the returned function if
+   * the page hears that it is staying after all.
+   */
+  leaving(url: string): () => void {
+    this.#leaving?.end();
+    const leaving = { url, end: this.begin("navigation") };
+    this.#leaving = leaving;
+    return () => {
+      leaving.end();
+      if (this.#leaving === leaving) this.#leaving = undefined;
+    };
+  }
+
+  /** Ends the wait for `url`, if that is still where the page is going. */
+  staying(url: string): void {
+    if (this.#leaving?.url !== url) return;
+    this.#leaving.end();
+    this.#leaving = undefined;
   }
 
   /** App-declared work. Periodic work is ignored. */
@@ -187,6 +211,7 @@ interface IdleWindow {
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   top?: unknown;
   closed?: boolean;
+  navigation?: { addEventListener: (type: string, cb: (e: NavigateLike) => void) => void };
   CSS?: { supports?: (property: string, value: string) => boolean };
   getComputedStyle?: (el: never) => { overflowX: string; overflowY: string };
   document?: {
@@ -202,6 +227,14 @@ interface IdleWindow {
       effect: { getComputedTiming?: () => { iterations?: number | null } } | null;
     }>;
   };
+}
+
+/** The Navigation API's `navigate` event. */
+interface NavigateLike {
+  destination: { url: string; sameDocument: boolean };
+  /** The file name a download link asks for; null if it is not one. */
+  downloadRequest?: string | null;
+  signal: { addEventListener: (type: string, cb: () => void) => void };
 }
 
 /** How much of an image's URL its busy reason keeps (a `data:` URL can be huge). */
@@ -241,6 +274,9 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
 
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
+
+/** How many frames a form that has gathered its data has to set off. */
+export const SUBMIT_FRAMES = 4;
 
 /** How many quiet frames a wheel that has scrolled nothing stays pending. */
 export const WHEEL_FRAMES = 2;
@@ -544,6 +580,48 @@ function trackTimers(
 }
 
 /**
+ * The page is busy from the moment it sets off for another one: it goes on
+ * running until the server answers, with nothing else pending. It hears of
+ * a navigation that was aborted or that it handles itself, but not of one
+ * that brings no page (a download, a 204), which the daemon passes on.
+ */
+function trackLeaving(win: IdleWindow, tracker: IdleTracker, later: (cb: () => void) => void): void {
+  let stay: (() => void) | undefined;
+  let sending: (() => void) | undefined;
+  win.navigation?.addEventListener("navigate", (e) => {
+    if (e.destination.sameDocument || typeof e.downloadRequest === "string") return;
+    const mine = tracker.leaving(e.destination.url);
+    stay = mine;
+    sending?.();
+    sending = undefined;
+    e.signal.addEventListener("abort", mine);
+  });
+  // The page took the navigation over and has shown the result itself.
+  win.navigation?.addEventListener("navigatesuccess", () => stay?.());
+  if (!win.navigation) return;
+  // A form gathers its data at once but sets off in a later task, and the
+  // page can go idle in between. Data gathered for a script (`new
+  // FormData(form)`) or another tab never sets off, so this wait is short.
+  win.addEventListener(
+    "formdata",
+    () => {
+      sending?.();
+      const mine = tracker.begin("form");
+      sending = mine;
+      let frames = 0;
+      const wait = () => {
+        if (sending !== mine) return;
+        if (++frames < SUBMIT_FRAMES) return later(wait);
+        mine();
+        sending = undefined;
+      };
+      later(wait);
+    },
+    { capture: true, passive: true },
+  );
+}
+
+/**
  * Inputs, scrolling, frames and navigation: everything the idle probe
  * watches that is not a timer.
  */
@@ -566,7 +644,10 @@ function installInputs(
     );
   }
   // Frames post their inputs and their work here, to be counted as ours.
-  if (!isChild) trackFrames(win, tracker, later);
+  if (!isChild) {
+    trackFrames(win, tracker, later);
+    trackLeaving(win, tracker, later);
+  }
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.
   const held = (press: string, releases: string[], reason: string) => {
@@ -879,12 +960,17 @@ export type ProbeHandlers = ProbeGlobal;
 
 /**
  * Adds the idle probe's commands to the shared probe object: `mark` marks
- * an input the page may not have seen as one, such as a hover, and replies
+ * an input the page may not have seen as one, such as a hover, and
+ * `navigation.ended` says that no page is coming from a URL. Both reply
  * null.
  */
 export function registerIdleHandlers(probe: ProbeHandlers, tracker: IdleTracker): void {
   probe.handlers["mark"] = () => {
     tracker.input();
+    return null;
+  };
+  probe.handlers["navigation.ended"] = (command) => {
+    tracker.staying((command as { url: string }).url);
     return null;
   };
 }
