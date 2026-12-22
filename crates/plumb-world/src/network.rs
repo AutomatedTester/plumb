@@ -682,7 +682,7 @@ impl Interceptor {
         for (slot, request) in state.waiting.values() {
             waiting.insert(*slot, request.clone());
         }
-        let mut slots: Vec<_> = state.slots.drain(..).collect();
+        let mut slots = std::mem::take(&mut state.slots);
         let places = std::mem::take(&mut state.places);
         tool_errors.splice(0..0, std::mem::take(&mut state.tool_errors));
         let handled = state.handled.clone();
