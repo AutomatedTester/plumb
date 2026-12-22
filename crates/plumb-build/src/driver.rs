@@ -63,6 +63,24 @@ pub struct Driver {
     pub(crate) commands: Commands,
 }
 
+/// Where `path` is in `copy`, if it is in `root` and was copied.
+fn led(path: PathBuf, root: &Path, copy: &Path) -> PathBuf {
+    // A relative one is read from where a command runs, in the copy.
+    if !path.is_absolute() {
+        return path;
+    }
+    let real = |p: &Path| p.canonicalize().ok();
+    let named = path.strip_prefix(root).ok().map(Path::to_path_buf);
+    let rest = named.or_else(|| {
+        let real = real(&path)?.strip_prefix(real(root)?).ok()?.to_path_buf();
+        Some(real)
+    });
+    match rest.map(|rest| copy.join(rest)) {
+        Some(at) if at.exists() => at,
+        _ => path,
+    }
+}
+
 impl Driver {
     /// A driver with no adapters, keeping its state in `target/plumb`.
     pub fn new(root: impl Into<PathBuf>) -> Driver {
@@ -84,10 +102,22 @@ impl Driver {
     }
 
     /// A driver for a copy of this one's repository at `root`. Stopping
-    /// this one stops what that one runs too.
+    /// this one stops what that one runs too. What that one runs is led to
+    /// the copy where the environment names this repository, and to no
+    /// daemon: one that serves this repository would not show it the copy.
     pub fn for_copy(&self, root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
-        driver.commands = self.commands.apart();
+        let mut env = vec![("PLUMB_URL".into(), "ws://127.0.0.1:1".into())];
+        for name in ["PATH", "VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"] {
+            let Some(paths) = std::env::var_os(name) else {
+                continue;
+            };
+            let led = std::env::split_paths(&paths).map(|p| led(p, &self.root, &driver.root));
+            if let Ok(led) = std::env::join_paths(led) {
+                env.push((name.into(), led));
+            }
+        }
+        driver.commands = self.commands.apart(env);
         driver.with_adapters_found()
     }
 
@@ -1725,5 +1755,20 @@ mod tests {
             Driver::for_repo(t.path()).adapters(),
             ["cargo", "npm", "python"]
         );
+    }
+
+    #[test]
+    fn a_path_into_the_repository_leads_to_what_was_copied_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, copy) = (dir.path().join("app"), dir.path().join("copy"));
+        for d in ["app/.venv/bin", "app/target", "copy/.venv/bin", "app-2/bin"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let led = |path: PathBuf| led(path, &root, &copy);
+        assert_eq!(led(root.join(".venv/bin")), copy.join(".venv/bin"));
+        assert_eq!(led(root.join("target")), root.join("target"), "not copied");
+        let other = dir.path().join("app-2/bin");
+        assert_eq!(led(other.clone()), other);
+        assert_eq!(led("src".into()), PathBuf::from("src"));
     }
 }

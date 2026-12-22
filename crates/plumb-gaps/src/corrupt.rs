@@ -65,9 +65,11 @@ pub struct Found {
 }
 
 /// The named functions of `source` that hold a line of `changed` (first and
-/// last lines, from 1), and the code that is in none. A line in a callback belongs to the named function around it;
-/// blank lines and comments belong to none. `None` when `source` does not
-/// parse.
+/// last lines, from 1), and the code that is in none. Where lines went, a
+/// change is the line after them and then the one before, and belongs to the
+/// function around both. A line in a callback belongs to the named function
+/// around it, a decorator's to what it decorates; blank lines and comments
+/// belong to none. `None` when `source` does not parse.
 pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -> Option<Found> {
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).ok()?;
@@ -80,6 +82,33 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
     named_in(root, source, &mut all);
     let mut found: Vec<Node> = Vec::new();
     let mut outside = None;
+    // A class cannot be made without its constructor, so doing nothing
+    // is not an output it could have.
+    let is_constructor =
+        |f: &Node| f.kind() == "method_definition" && named(*f, source) == Some("constructor");
+    let mut changed = changed.to_vec();
+    for (after, before) in &mut changed {
+        if after <= before {
+            continue;
+        }
+        let around =
+            |f: &&Node| f.start_position().row < *before && f.end_position().row + 1 >= *after;
+        match all.iter().rfind(around) {
+            Some(f) if is_constructor(f) => outside = outside.or(Some(*before)),
+            Some(f) if !found.contains(f) => found.push(*f),
+            Some(_) => {}
+            // A Python function ends with its last statement, which may be
+            // what went: then it is around the line before.
+            None if language == Language::Python => {
+                let lines: Vec<&str> = source.lines().take(*before).collect();
+                let comment = |l: &&&str| l.starts_with([' ', '\t']) && l.trim().starts_with('#');
+                let up = lines.iter().rev().take_while(comment).count();
+                *before -= up;
+                *after = *before;
+            }
+            None => {}
+        }
+    }
     for (i, line) in source.lines().enumerate() {
         let number = i + 1;
         let is_changed = changed.iter().any(|(a, b)| (*a..=*b).contains(&number));
@@ -91,6 +120,14 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
         // A line inside a comment, or a Python docstring, is no code.
         let node = root.descendant_for_point_range(at, at);
         if node.is_some_and(is_comment) {
+            continue;
+        }
+        if let Some(of) = node.and_then(decorated) {
+            match is_function(of) && !is_constructor(&of) {
+                true if found.contains(&of) => {}
+                true => found.push(of),
+                false => outside = outside.or(Some(number)),
+            }
             continue;
         }
         // The functions that start on the line, else the innermost around
@@ -107,10 +144,6 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
             true => around.copied().into_iter().collect(),
             false => starts,
         };
-        // A class cannot be made without its constructor, so doing nothing
-        // is not an output it could have.
-        let is_constructor =
-            |f: &Node| f.kind() == "method_definition" && named(*f, source) == Some("constructor");
         let does_something = of_line.is_empty() && node.is_some_and(|n| runs(n, root));
         if does_something || of_line.iter().any(is_constructor) {
             outside = outside.or(Some(number));
@@ -149,7 +182,6 @@ fn runs(node: Node, root: Node) -> bool {
                 | "type_alias_declaration"
                 | "ambient_declaration"
                 | "export_clause"
-                | "decorator"
         ) {
             return false;
         }
@@ -167,6 +199,19 @@ fn named_in<'a>(node: Node<'a>, source: &str, out: &mut Vec<Node<'a>>) {
     for child in node.named_children(&mut cursor) {
         named_in(child, source, out);
     }
+}
+
+/// What the decorator that `node` is in decorates.
+fn decorated(node: Node) -> Option<Node> {
+    let mut decorator = node;
+    while decorator.kind() != "decorator" {
+        decorator = decorator.parent()?;
+    }
+    let mut next = decorator.next_named_sibling();
+    while let Some(n) = next.filter(|n| matches!(n.kind(), "decorator" | "comment")) {
+        next = n.next_named_sibling();
+    }
+    next
 }
 
 fn is_comment(node: Node) -> bool {

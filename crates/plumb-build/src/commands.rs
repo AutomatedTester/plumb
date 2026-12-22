@@ -7,6 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     io::{self, Read, Write},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -26,12 +27,16 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How long after a command with a limit ends what it wrote is waited for.
 const DRAIN: Duration = Duration::from_secs(2);
+/// How often to look for what a command with a limit has started.
+const LOOK_FOR_STARTED: Duration = Duration::from_millis(100);
 
 /// The commands running now. Clones are handles to the same ones.
 #[derive(Debug, Clone, Default)]
 pub struct Commands {
     running: Arc<Mutex<Running>>,
     limit: Arc<Mutex<Option<Limit>>>,
+    /// Variables each one gets, over those it was given.
+    env: Arc<Vec<(OsString, OsString)>>,
 }
 
 #[derive(Debug, Default)]
@@ -78,18 +83,21 @@ impl Commands {
         self.limit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The same commands to stop, with a limit of their own.
-    pub(crate) fn apart(&self) -> Commands {
+    /// The same commands to stop, with a limit of their own and these
+    /// variables.
+    pub(crate) fn apart(&self, env: Vec<(OsString, OsString)>) -> Commands {
         Commands {
             running: self.running.clone(),
             limit: Arc::default(),
+            env: Arc::new(env),
         }
     }
 
     /// Commands started from now on are stopped once `limit` is up, for as
-    /// long as the result is kept; there is one limit at a time. Nothing
-    /// one of them started outlives it either: a server a test leaves
-    /// running would answer the next one.
+    /// long as the result is kept; there is one limit at a time. What one
+    /// of them started does not outlive it either: a server a test leaves
+    /// running would answer the next one. Only what leaves both its group
+    /// and its parent within [`LOOK_FOR_STARTED`] gets away.
     pub(crate) fn limit(&self, limit: Duration) -> Limited {
         let stopped = Arc::<AtomicBool>::default();
         *self.limited() = Some(Limit {
@@ -108,6 +116,7 @@ impl Commands {
     /// is up.
     pub(crate) fn output(&self, cmd: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
         cmd.stdin(match input {
             Some(_) => Stdio::piped(),
             None => Stdio::null(),
@@ -147,29 +156,32 @@ impl Commands {
     ) -> io::Result<Output> {
         let stdout = read(child.stdout.take());
         let stderr = read(child.stderr.take());
-        let written = match (input, child.stdin.take()) {
-            (Some(input), Some(mut stdin)) => stdin.write_all(input),
-            _ => Ok(()),
-        };
+        // On a thread of its own, as one that never reads would hold it up.
+        let written = child.stdin.take().zip(input).map(|(mut stdin, input)| {
+            let input = input.to_vec();
+            std::thread::spawn(move || stdin.write_all(&input))
+        });
         let status = match limit {
             Some(limit) => wait_until(child, limit)?,
             None => child.wait()?,
         };
         let ended = Instant::now();
-        let all = |said: mpsc::Receiver<io::Result<Vec<u8>>>| loop {
-            match said.recv_timeout(LOOK_EVERY) {
-                Ok(said) => return said,
+        let all = |said: Said| loop {
+            match said.done.recv_timeout(LOOK_EVERY) {
+                Ok(done) => return done.map(|()| said.so_far()),
                 Err(mpsc::RecvTimeoutError::Timeout) if !self.lock().stopped => {
                     // What left the group can still hold the pipes open.
                     if limit.is_some() && ended.elapsed() >= DRAIN {
-                        return Ok(Vec::new());
+                        return Ok(said.so_far());
                     }
                 }
                 Err(_) => return Err(stopped()),
             }
         };
         let (stdout, stderr) = (all(stdout)?, all(stderr)?);
-        written?;
+        if let Some(written) = written {
+            written.join().unwrap_or(Ok(()))?;
+        }
         Ok(Output {
             status,
             stdout,
@@ -230,7 +242,15 @@ impl Commands {
 /// error. Either way what it started is killed too.
 fn wait_until(child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
     let mut groups = BTreeSet::from([child.id()]);
+    let mut looked = Instant::now();
     loop {
+        if looked.elapsed() >= LOOK_FOR_STARTED {
+            // While each still has its parent. Those that have gone are
+            // forgotten: another process can get their number.
+            groups = find_started(&mut groups);
+            groups.insert(child.id());
+            looked = Instant::now();
+        }
         if let Some(status) = child.try_wait()? {
             signal(&groups, "KILL");
             return Ok(status);
@@ -241,7 +261,6 @@ fn wait_until(child: &mut Child, limit: &Limit) -> io::Result<ExitStatus> {
         std::thread::sleep(Duration::from_millis(10));
     }
     limit.stopped.store(true, Ordering::SeqCst);
-    // Looked for while each process still has its parent.
     find_started(&mut groups);
     signal(&groups, "KILL");
     let _ = child.kill();
@@ -254,15 +273,44 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Plumb is shutting down")
 }
 
+/// What a command says on one of its outputs.
+struct Said {
+    text: Arc<Mutex<Vec<u8>>>,
+    /// Told once nothing can write there any more.
+    done: mpsc::Receiver<io::Result<()>>,
+}
+
+impl Said {
+    fn so_far(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.text.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 /// Reads `from` to its end on a thread of its own.
-fn read(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    let (tell, said) = mpsc::channel();
+fn read(from: Option<impl Read + Send + 'static>) -> Said {
+    let (tell, done) = mpsc::channel();
+    let text = Arc::<Mutex<Vec<u8>>>::default();
+    let to = text.clone();
     std::thread::spawn(move || {
-        let mut all = Vec::new();
-        let done = from.map_or(Ok(0), |mut from| from.read_to_end(&mut all));
-        let _ = tell.send(done.map(|_| all));
+        let mut part = [0; 8192];
+        let mut from = from;
+        let read = loop {
+            let Some(from) = from.as_mut() else {
+                break Ok(());
+            };
+            match from.read(&mut part) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+                    to.extend_from_slice(&part[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tell.send(read);
     });
-    said
+    Said { text, done }
 }
 
 /// Adds to `groups` those of every process that one in them started.

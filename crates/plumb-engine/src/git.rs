@@ -143,7 +143,7 @@ pub(crate) fn edits(root: &Path, base: &str) -> ToolResult<Edits> {
 
 /// Where the file at `path` in the working tree at `root` differs from
 /// `base`: the first and last line of each change, from 1. Where lines only
-/// went, it is the line before them. A file `base` does not have changed
+/// went, the last is the line before them and the first the line after. A file `base` does not have changed
 /// throughout.
 pub(crate) fn changed_lines(
     root: &Path,
@@ -173,7 +173,11 @@ pub(crate) fn changed_lines(
         let new = new.strip_prefix('+')?;
         let (start, count) = new.split_once(',').unwrap_or((new, "1"));
         let (start, count): (usize, usize) = (start.parse().ok()?, count.parse().ok()?);
-        Some((start, start + count.max(1) - 1))
+        Some(match count {
+            // Git gives the line before.
+            0 => (start + 1, start),
+            _ => (start, start + count - 1),
+        })
     };
     Ok(String::from_utf8_lossy(&out)
         .lines()

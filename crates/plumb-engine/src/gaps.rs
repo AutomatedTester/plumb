@@ -160,9 +160,14 @@ fn unverified(
     let reaches = |path: &str| reached.iter().find(|n| n.changes.iter().any(|c| c == path));
     let mut changed = Vec::new();
     let mut rust = Vec::new();
+    let mut unreached = Vec::new();
     for file in &edits.files {
         let path = file.to_string_lossy().into_owned();
+        let is_code = plumb_gaps::is_rust(&path) || Language::of(&path).is_some();
         if reaches(&path).is_none() {
+            if is_code && !plumb_gaps::is_test(&path) && root.join(file).is_file() {
+                unreached.push(path);
+            }
             continue;
         }
         if plumb_gaps::is_rust(&path) {
@@ -237,6 +242,19 @@ fn unverified(
                 .into_iter()
                 .collect(),
             target: node,
+        });
+    }
+    if let [first, rest @ ..] = unreached.as_slice() {
+        let (named, them) = match rest.len() {
+            0 => (first.clone(), "it"),
+            n => (format!("{first} and {n} more"), "them"),
+        };
+        found.push(GapFinding {
+            id: id(base, &["unverified", "unreached"]),
+            target: first.clone(),
+            line: format!("{named} changed, and no target with tests here reads {them}"),
+            tests: None,
+            next: vec![],
         });
     }
     if let Some(node) = rust.first().and_then(|path| reaches(path)) {

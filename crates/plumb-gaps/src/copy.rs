@@ -74,7 +74,22 @@ impl Copy {
         text.replace(&*self.dir.path().to_string_lossy(), ".")
     }
 
-    /// Writes `text` over the file at `path`, relative to the root. Each
+    /// What the file at `path`, relative to the root, holds. An error if it
+    /// is a link that leads out of the copy: to write there would change
+    /// something that is not a copy.
+    pub fn read(&self, path: &str) -> ToolResult<String> {
+        let at = self.root.join(path);
+        let real = fs::canonicalize(&at).map_err(|e| io(&at, &e))?;
+        if !real.starts_with(&self.root) {
+            return Err(ToolError::Internal(format!(
+                "{path} leads outside the repository"
+            )));
+        }
+        fs::read_to_string(&at).map_err(|e| io(&at, &e))
+    }
+
+    /// Writes `text` over the file at `path`, relative to the root, once
+    /// [`Copy::read`] has read it. Each
     /// write is dated at least two seconds after the one before, as Python
     /// tells a changed file by its size and the second it changed in, and
     /// never in the past, as others tell it by being newer than a build.
@@ -207,9 +222,8 @@ impl Copying {
     fn lead_to_copy(&self, environment: &Path) -> ToolResult<()> {
         let mut todo = vec![environment.to_path_buf()];
         while let Some(dir) = todo.pop() {
-            let scripts = dir
-                .file_name()
-                .is_some_and(|n| n == "bin" || n == "Scripts");
+            let is = |name: &str| dir.file_name().is_some_and(|n| n == name);
+            let (scripts, packages) = (is("bin") || is("Scripts"), is("site-packages"));
             for entry in entries(&dir)? {
                 let (path, kind) = (entry.path(), kind(&entry)?);
                 let name = entry.file_name();
@@ -221,8 +235,14 @@ impl Copying {
                 ) || name.starts_with("python");
                 if kind.is_dir() && on_the_way {
                     todo.push(path);
+                // A module that stands alone there may be what an editable
+                // install finds its project with.
                 } else if kind.is_file()
-                    && (scripts || name.ends_with(".pth") || name.starts_with("__editable__"))
+                    && (scripts
+                        || packages
+                            && [".pth", ".py", ".egg-link"]
+                                .iter()
+                                .any(|end| name.ends_with(end)))
                 {
                     self.rename_root(&path)?;
                 }
