@@ -237,6 +237,9 @@ export interface ApiSuite {
   openSeeded(sql: string): Promise<Checkout>;
   /** `start`, with pricing run without its probe (`probe = false`). */
   startUnprobed(): Promise<Session>;
+  /** The same, with pricing run under OpenTelemetry's own launcher, as a
+   * service that uses it already would be. */
+  startTraced(): Promise<Session>;
   /** Whether what `service` answers (receiver), or asks other services
    * (sender), still has the shape the tapes hold. */
   contract(service: string, direction: Methods["contract.check"]["params"]["direction"]): Promise<Methods["contract.check"]["result"]>;
@@ -295,12 +298,19 @@ export function apiSuite(): ApiSuite {
     clients.push(client);
     return client;
   };
+  const pricing = "[services.pricing]\nstart = [";
+  const launcher = '".venv/bin/opentelemetry-instrument", ';
   let unprobed: Promise<PlumbClient> | undefined;
+  let traced: Promise<PlumbClient> | undefined;
   return {
     start: () => begin(true),
     async startUnprobed() {
       unprobed ??= elsewhere((dir) => linkRepo(dir, "[services.pricing]\n", "[services.pricing]\nprobe = false\n"));
       return begin(true, await unprobed);
+    },
+    async startTraced() {
+      traced ??= elsewhere((dir) => linkRepo(dir, pricing, pricing.replace("\n", "\nprobe = false\n") + launcher));
+      return begin(true, await traced);
     },
     open: () => inBrowser(),
     async openSeeded(sql) {
