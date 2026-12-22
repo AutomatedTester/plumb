@@ -502,6 +502,7 @@ fn frames_around(events: &[&Event], seq: u64) -> (Option<FrameRef>, Option<Frame
             run: e.run.clone(),
             seq: e.seq,
             blob: blob.to_string(),
+            handle: None,
         })
     };
     let before = events

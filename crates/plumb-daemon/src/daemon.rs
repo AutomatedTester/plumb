@@ -169,7 +169,9 @@ impl Daemon {
                 "a browserless session needs test: the test's world names the slice it runs",
             ));
         }
-        let (session, snapshot) = self.open(params.test, client, capabilities, None).await?;
+        let (session, snapshot) = self
+            .open(params.test, client, capabilities, None, params.dep_hash)
+            .await?;
         let probe = self.engine.probe(&session);
         to_value(SessionNewResult {
             session: session.id.clone(),
@@ -191,6 +193,7 @@ impl Daemon {
         client: SessionClient,
         capabilities: Vec<Capability>,
         fork: Option<ForkPoint>,
+        dep_hash: Option<String>,
     ) -> EngineResult<(Session, Option<SessionSnapshot>)> {
         let session = Session {
             id: self.next_id("s"),
@@ -199,6 +202,7 @@ impl Daemon {
             client,
             capabilities,
             fork,
+            dep_hash,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
@@ -399,7 +403,7 @@ impl Daemon {
             SessionClient::Browser
         };
         let (session, _) = self
-            .open(None, client, granted.clone(), Some(point))
+            .open(None, client, granted.clone(), Some(point), None)
             .await?;
         let mut guard = EndUnlessKept {
             engine: self.engine.clone(),
