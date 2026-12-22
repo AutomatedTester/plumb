@@ -40,14 +40,21 @@ impl Rules {
         now: &TapeRequest,
         app: Option<&str>,
     ) -> Option<String> {
-        if is(taped, "multipart/form-data") || is(now, "multipart/form-data") {
-            return None;
-        }
-        // One Plumb cannot read off its own tape is not the app's doing.
-        let was = tape::body(taped.body.as_deref(), taped.encoding).ok()?;
-        let is_now = tape::body(now.body.as_deref(), now.encoding).ok()?;
+        let read = |r: &TapeRequest| tape::body(r.body.as_deref(), r.encoding);
+        let (was, is_now) = match (read(taped), read(now)) {
+            (Ok(was), Ok(now)) => (was, now),
+            // Nothing is the same as a body that cannot be read.
+            (Err(why), _) | (_, Err(why)) => return Some(why),
+        };
         if was == is_now {
             return None;
+        }
+        // Its boundary is random. One that is gone is a difference still.
+        let multipart = |r: &TapeRequest| is(r, "multipart/form-data");
+        if multipart(taped) || multipart(now) {
+            let gone =
+                (was.is_empty() && !multipart(taped)) || (is_now.is_empty() && !multipart(now));
+            return gone.then(|| "body differs".into());
         }
         // JSON whatever it is called: some clients call every body a form.
         let sides = [(taped, &was), (now, &is_now)];
@@ -275,9 +282,8 @@ fn same_text(was: &str, now: &str, app: Option<&str>) -> bool {
             return false;
         }
         (was, now) = (&was[at..], &now[at + app.len()..]);
-        let taped = was
-            .strip_prefix(tape::APP)
-            .or_else(|| was.strip_prefix(app));
+        let same = was.strip_prefix(app).filter(|rest| ends_origin(rest));
+        let taped = was.strip_prefix(tape::APP).or(same);
         let Some(rest) = taped.or_else(|| after_local_origin(was)) else {
             return false;
         };
@@ -476,14 +482,30 @@ mod tests {
         ] {
             assert!(how(was, now).is_some(), "{was} {now}");
         }
+        // An app at the start of the taped one's origin.
+        let app = Some("http://localhost");
+        let (was, now) = ("http://localhost:3000/a", "http://localhost/a");
+        let body = |text| request("text/plain", text);
+        let how = Rules::default().differs(&body(was), &body(now), app);
+        assert_eq!(how, None);
         let text = |was: &str, now: &str| differs(&Rules::default(), "text/plain", was, now);
         assert_eq!(text("at http://localhost:1/", "at http://app.test/"), None);
+    }
+
+    #[test]
+    fn a_taped_body_that_cannot_be_read_is_no_body_s_equal() {
+        let mut taped = request("text/plain", "?");
+        taped.encoding = Some(plumb_protocol::world::BodyEncoding::Base64);
+        let how = Rules::default().differs(&taped, &request("text/plain", "?"), None);
+        assert!(how.unwrap().contains("base64"));
     }
 
     #[test]
     fn a_multipart_body_is_not_compared_and_a_long_value_is_cut() {
         let kind = "multipart/form-data; boundary=x";
         assert_eq!(differs(&Rules::default(), kind, "--x", "--y"), None);
+        let gone = Rules::default().differs(&request(kind, "--x"), &request("", ""), None);
+        assert_eq!(gone.as_deref(), Some("body differs"));
         let long = "é".repeat(2000);
         let difference = how(r#"{"a":1}"#, &format!(r#"{{"a":"{long}"}}"#)).unwrap();
         assert!(difference.ends_with("é…, was 1"), "{difference}");

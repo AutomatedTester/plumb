@@ -205,6 +205,11 @@ struct State {
     app_origin: Option<String>,
     /// Names the trace of each request that goes to the network.
     tracer: Option<Tracer>,
+    /// The requests, by id and redirect count, whose bodies are being read to
+    /// decide what answers them.
+    reading: HashSet<(String, u64)>,
+    /// Told once one of those has its verdict.
+    decided: Option<Decided>,
     /// Fixtures added while gating, for the task to hand its gate before
     /// it decides the next request.
     added: Vec<(String, Fixture)>,
@@ -254,6 +259,16 @@ pub struct Verdicts(Arc<Mutex<State>>);
 #[derive(Clone)]
 struct Tracer(Arc<TraceOf>);
 
+/// See [`Interceptor::on_decided`].
+#[derive(Clone)]
+struct Decided(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Decided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Decided")
+    }
+}
+
 type TraceOf = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 impl std::fmt::Debug for Tracer {
@@ -274,6 +289,14 @@ impl Verdicts {
             .rev()
             .find(|h| h.request == request && h.redirect_count == redirect_count)
             .cloned()
+    }
+
+    /// Whether the gate is reading a request's body to decide what answers it.
+    /// The page can give up on it meanwhile, so its error can come before its
+    /// verdict: see [`Interceptor::on_decided`].
+    pub fn deciding(&self, request: &str, redirect_count: u64) -> bool {
+        let key = (request.to_owned(), redirect_count);
+        lock(&self.0).reading.contains(&key)
     }
 
     /// The requests so far that differ from the taped ones whose answers they
@@ -588,6 +611,7 @@ impl Interceptor {
             fixtures: Fixtures { root: options.root },
             bodies: JoinSet::new(),
             seen: HashMap::new(),
+            sizes: HashMap::new(),
             done: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
@@ -650,6 +674,28 @@ impl Interceptor {
     /// records the header.
     pub fn trace_requests(&self, of: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
         lock(&self.state).tracer = Some(Tracer(Arc::new(of)));
+    }
+
+    /// Calls `then` each time a request that was [`Verdicts::deciding`] has its
+    /// verdict.
+    pub fn on_decided(&self, then: impl Fn() + Send + Sync + 'static) {
+        lock(&self.state).decided = Some(Decided(Arc::new(then)));
+    }
+
+    /// Waits until no request is [`Verdicts::deciding`].
+    pub async fn decided(&self) {
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let state = lock(&self.state);
+                if state.reading.is_empty() || state.ended {
+                    return;
+                }
+            }
+            progress.await;
+        }
     }
 
     /// A handle that holds and resumes this gate's responses, usable
@@ -999,6 +1045,13 @@ fn continue_with(request: &str, headers: &Value, traceparent: Option<&str>) -> V
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// Whether `network.getData` failed because the request has no body: each
+/// browser says so in its own way.
+fn has_no_body(e: &BidiError) -> bool {
+    matches!(e, BidiError::Command { error, message, .. }
+        if error == "no such network data" || message.contains("No post data available"))
 }
 
 /// Whether a replay of `tape` can be asked for something with a body.
@@ -1370,6 +1423,9 @@ struct Task {
     /// Every request and redirect hop the browser announced with
     /// `network.beforeRequestSent`, ours or not, with its method and URL.
     seen: HashMap<(String, u64), (String, String)>,
+    /// What each request's body weighs, by its id: Chrome says so only as the
+    /// request is sent.
+    sizes: HashMap<String, usize>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
 }
@@ -1502,6 +1558,10 @@ impl Task {
             params["redirectCount"].as_u64().unwrap_or(0),
         );
         lock(&self.state).next_hops.remove(&hop);
+        let size = params["request"]["bodySize"].as_u64().unwrap_or(0) as usize;
+        if size > 0 {
+            self.sizes.insert(hop.0.clone(), size);
+        }
         self.seen.insert(
             hop,
             (
@@ -1560,6 +1620,8 @@ impl Task {
             // Nothing else answers for it.
             Some(_) => Ok(Decision::Open),
             None if self.gate.asks_tape(&method, &url) => {
+                let key = (id.clone(), redirect_count);
+                lock(&self.state).reading.insert(key);
                 let sent = self.sent(request, &method, &url).await;
                 unread = sent.is_none();
                 self.gate.decide_sent(&method, &url, sent.as_ref())
@@ -1669,8 +1731,16 @@ impl Task {
             if let Verdict::ToolError(e) = &handled.verdict {
                 state.tool_errors.push(format!("{what}: {e}"));
             }
+            let key = (handled.request.clone(), redirect_count);
+            let decided = state.decided.clone();
+            let decided = decided.filter(|_| state.reading.remove(&key));
             state.handled.push(handled);
-            state.handled.len() - 1
+            let index = state.handled.len() - 1;
+            drop(state);
+            if let Some(decided) = decided {
+                (decided.0)();
+            }
+            index
         };
         let given = matches!(
             &lock(&self.state).handled[index].verdict,
@@ -1829,8 +1899,8 @@ impl Task {
             Ok(Ok(got)) => page_body(&got["bytes"], size, content_type)
                 .ok_or_else(|| "the browser does not say how it encoded the body".into()),
             // A request without a body has no data to get.
-            Ok(Err(_)) if size == 0 => Ok(Bytes::new()),
-            Ok(Err(e)) => Err(format!("its {size}-byte body could not be passed on: {e}")),
+            Ok(Err(e)) if size == 0 && has_no_body(&e) => Ok(Bytes::new()),
+            Ok(Err(e)) => Err(format!("its body could not be read: {e}")),
             Err(_) => Err("the browser did not hand over its body".into()),
         }
     }
@@ -2095,7 +2165,9 @@ impl Task {
             data
         };
         // Only a request that carries a body has request data.
-        let body_size = params["request"]["bodySize"].as_u64().unwrap_or(0);
+        let body_size = self.sizes.get(id).copied().unwrap_or(0);
+        let kind = header(&params["request"]["headers"], "content-type");
+        let kind = kind.unwrap_or_default().to_owned();
         let request_data = (self.request_bodies && has_request_body(&entry.request.method))
             .then(|| data("request", false));
         let response_data = (!redirect).then(|| data("response", true));
@@ -2107,19 +2179,21 @@ impl Task {
             let get = |data: Value| {
                 let owner = owner.clone();
                 async move {
-                    match owner.bidi().command("network.getData", data).await {
-                        Ok(got) => {
-                            let (body, encoding) = tape_body(&got["bytes"]);
-                            (body.filter(|b| !b.is_empty()), encoding)
-                        }
-                        Err(_) => (None, None),
-                    }
+                    let got = owner.bidi().command("network.getData", data).await;
+                    got.ok().map(|got| got["bytes"].clone())
                 }
             };
             if let Some(data) = request_data {
-                (entry.request.body, entry.request.encoding) = get(data).await;
+                if let Some(bytes) = get(data).await {
+                    // One whose encoding the browser does not tell is taped as
+                    // it gave it.
+                    (entry.request.body, entry.request.encoding) =
+                        match page_body(&bytes, body_size, &kind) {
+                            Some(body) => services::tape_body(&body),
+                            None => tape_body(&bytes),
+                        };
+                }
                 if entry.request.body.is_none() {
-                    entry.request.encoding = None;
                     // Too big to keep, or gone: a replay would send no body.
                     if body_size > 0 {
                         lock(&state).tool_errors.push(format!(
@@ -2129,7 +2203,11 @@ impl Task {
                 }
             }
             if let Some(data) = response_data {
-                (entry.response.body, entry.response.encoding) = get(data).await;
+                let (body, encoding) = get(data).await.map_or((None, None), |b| tape_body(&b));
+                (entry.response.body, entry.response.encoding) = (body, encoding);
+                if entry.response.body.as_ref().is_some_and(|b| b.is_empty()) {
+                    entry.response.body = None;
+                }
                 if entry.response.body.is_none() {
                     entry.response.encoding = None;
                 }

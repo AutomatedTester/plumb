@@ -341,6 +341,12 @@ impl SessionGate {
         self.interceptor.trace_requests(of);
     }
 
+    /// Calls `then` once a request has its verdict that
+    /// [`Annotator::deciding`] was asked about too early.
+    pub(crate) fn on_decided(&self, then: impl Fn() + Send + Sync + 'static) {
+        self.interceptor.on_decided(then);
+    }
+
     /// The session is opening its app at `url`: the first such origin is
     /// the app's, which tapes write as `{app}` (`spec/world.md`, "Tapes").
     pub(crate) fn opening_app(&self, url: &str) {
@@ -364,10 +370,11 @@ impl SessionGate {
 
     /// The requests so far that fail the test because its tape did not
     /// record them, each named with how it differs.
-    pub(crate) fn unrecorded(&self) -> Vec<String> {
+    pub(crate) async fn unrecorded(&self) -> Vec<String> {
         if !self.reliance.fails() {
             return Vec::new();
         }
+        self.interceptor.decided().await;
         self.interceptor.verdicts().unrecorded()
     }
 
@@ -465,6 +472,15 @@ pub(crate) struct Annotator {
 }
 
 impl Annotator {
+    /// Whether a network event is the error of a request the gate is still
+    /// deciding: the page gave up on it before its body was read.
+    pub(crate) fn deciding(&self, body: &Value) -> bool {
+        let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
+        let request = body["request"].as_str().unwrap_or_default();
+        body["phase"] == json!(NetworkPhase::Error)
+            && self.verdicts.deciding(request, redirect_count)
+    }
+
     /// The session's requests so far that its tape did not record, each named
     /// with how it differs from the one whose answer it was given.
     pub(crate) fn unrecorded(&self) -> Vec<String> {

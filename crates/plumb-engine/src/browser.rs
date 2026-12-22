@@ -111,6 +111,9 @@ struct Tracked {
     /// The gate's decisions, once the session's network is gated: network
     /// events are written with them (see [`gate::Annotator`]).
     annotator: std::sync::OnceLock<gate::Annotator>,
+    /// The network events that wait for the gate's decision, each with its
+    /// cause.
+    undecided: Mutex<Vec<(Option<String>, Value)>>,
     /// Set while a snapshot is restored: the restore's own pages are
     /// Plumb's, not the app's, so their network and log events are not
     /// the run's.
@@ -122,6 +125,16 @@ struct Tracked {
 }
 
 impl Tracked {
+    /// Writes the events that waited for a decision the gate has made since.
+    fn decided(&self) {
+        let waited = std::mem::take(&mut *self.undecided.lock().expect("undecided lock"));
+        for (cause, body) in waited {
+            // One the run cannot take fails its next event too, which the
+            // recorder reports.
+            let _ = self.append_from(Stream::Network, cause.as_deref(), None, body);
+        }
+    }
+
     fn trace(&self, change: impl FnOnce(&mut Traces)) {
         change(&mut self.traces.lock().expect("traces lock").0);
     }
@@ -145,6 +158,14 @@ impl TimelineWriter for Tracked {
         let mut body = body;
         if stream == Stream::Network {
             if let Some(annotator) = self.annotator.get() {
+                // Locked while the gate is asked, so that `decided` finds it.
+                let mut undecided = self.undecided.lock().expect("undecided lock");
+                if annotator.deciding(&body) {
+                    undecided.push((cause.map(str::to_owned), body));
+                    // Not written yet; the recorder ignores its number.
+                    return Ok(0);
+                }
+                drop(undecided);
                 annotator.annotate(&mut body);
             }
         }
@@ -701,6 +722,7 @@ impl Browsers {
             inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
             annotator: std::sync::OnceLock::new(),
+            undecided: Mutex::default(),
             quiet: std::sync::atomic::AtomicBool::new(false),
             traces: Mutex::new((Traces::new(seed), 0)),
         });
@@ -752,9 +774,16 @@ impl Browsers {
             // Before any page loads: every request of the test is gated.
             let gate = match &world {
                 Some(world) => {
+                    let mut world = world.clone();
+                    if tape != session.test.as_deref() {
+                        // A snapshot's own tape follows the world of the test
+                        // it is named after, whichever test has it built.
+                        let named = world::for_session(self.world.as_ref(), tape);
+                        world.tapes = named.and_then(|w| w.tapes);
+                    }
                     let gate = SessionGate::start(
                         browser.clone(),
-                        world,
+                        &world,
                         &self.root,
                         tape,
                         mode,
@@ -769,6 +798,12 @@ impl Browsers {
                         let writer = traced.upgrade()?;
                         let mut traces = writer.traces.lock().expect("traces lock");
                         traces.0.traceparent(id)
+                    });
+                    let waiting = Arc::downgrade(&writer);
+                    gate.on_decided(move || {
+                        if let Some(writer) = waiting.upgrade() {
+                            writer.decided();
+                        }
                     });
                     Some(gate)
                 }
@@ -1626,7 +1661,7 @@ impl Live {
             slice.with_refusals(&mut assert);
         }
         if let Some(gate) = self.gate.lock().await.as_ref() {
-            let (refused, unrecorded) = (gate.refused(), gate.unrecorded());
+            let (refused, unrecorded) = (gate.refused(), gate.unrecorded().await);
             self.told.fail(&mut assert, &refused, &unrecorded);
         }
         Ok(assert)
