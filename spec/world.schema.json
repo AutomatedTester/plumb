@@ -210,7 +210,7 @@
       "additionalProperties": false
     },
     "SliceName": {
-      "description": "The slice (a key of [slices], spec/services.md) whose services run for real in each test. With none, every service is answered by the world.",
+      "description": "The name of a slice: a key of [slices] (spec/services.md). As the world's slice, its services run for real in each test, and with none every service is answered by the world. As tapes.slice, its services answer while a tape is recorded.",
       "$ref": "services.schema.json#/$defs/Name"
     },
     "Faults": {

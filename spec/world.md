@@ -73,7 +73,9 @@ A request that reaches the network without passing the gate (a gap in the
 browser's interception) is a tool error naming it, never a pass.
 
 In record mode, fixtures and pass-through hosts answer as above, and every
-other request goes to the real network and is written to the test's tape.
+other request goes to the service it names, when the recording slice runs
+it (see "Services in the world"), or else to the real network, and is
+written to the test's tape.
 
 `polls` declares periodic work: settling never waits for a matching
 request, and divergence does not count them. A poll still needs an answer
@@ -159,15 +161,16 @@ then holds only the test's requests, and replay can build the snapshot from
 an empty store. A snapshot saved while recording is kept apart from those
 saved in replay, and lasts only as long as the daemon that recorded it: its
 setup saw the live network, and often the app at another origin, so neither
-mode restores the other's.
+mode restores the other's. The slice it is recorded from is the one the
+world of the test `<package>::snapshot <name>` names, not that of the test
+that happened to build it.
 
 ### Overrides
 
 `overrides` is a list of per-test changes (`WorldOverride`). Each applies to
 the tests whose names match its `tests` glob, in the order listed, on top of
-the table: a later value wins field by field (`tapes` field by field too),
-`fixtures` merge by name, and
-`pass_through`, `polls` and `faults` replace the list. `network`,
+the table: a later value wins field by field, inside `tapes`, `clock` and
+`device` too, `fixtures` merge by name, and `pass_through`, `polls` and `faults` replace the list. `network`,
 `snapshots` and `redact` hold for the whole repository and cannot be
 overridden.
 
@@ -181,11 +184,27 @@ the test's tape, or refused. A call a service makes to the outside world
 is gated the same way.
 
 A test that replays what services answered runs without them, so its `slice`
-does not say where its tape came from. `tapes.slice` does: record mode runs
-that slice for the test, in place of `slice`, with a browser in front or
-none, and replay runs `slice` as ever. A test of the client alone names no
-`slice` and `tapes = { slice = "checkout" }`; a test of one service with
-its neighbours taped names both.
+does not say where its tape came from. `tapes.slice` does. The *recording
+slice* of a test is `tapes.slice`, or else `slice`: record mode runs it for
+the test, in place of `slice`, whether or not the session has a browser.
+Replay runs `slice` as ever. A test of the client alone names no `slice` and
+`tapes = { slice = "checkout" }`; a test of one service with its neighbours
+taped names both. An override cannot clear a `slice` the table sets, so a
+repository with tests of the client alone sets `tapes.slice` in the table,
+and `slice` in the overrides of the tests that run services.
+
+In record mode a service in the recording slice answers the calls made to
+it, and each such exchange is written to the tape with its provenance. That
+includes calls to services that are in `slice` too: replay does not use
+those entries, and `contract.check` does. A call to a declared service that
+the recording slice does not run is answered by a fixture, or is a tool
+error; it never goes to the real network. A request a test sends in with
+`http.send` is never taped, so a test that sends one names a `slice` that
+runs its service.
+
+Naming a slice that `[slices]` does not declare, in `slice` or
+`tapes.slice`, is a tool error when the session starts, in replay as in
+record mode.
 
 ### Faults
 
@@ -243,16 +262,19 @@ the replayed request. `redact` holds for the whole repository.
 A tape entry answered by a service carries its provenance
 (`TapeProvenance`): the service that answered it, the dependency hash the
 build graph gave the code of the slice it was recorded in (every service
-in it, since an answer can depend on each), and its `status`. The slice is
-the one the test's world names now: `tapes.slice`, or else `slice`. When its
-hash is no longer the entry's, the entry is stale: Plumb re-records the test's tape from a
-slice run before any client-only test uses it, writes its service entries
-as `provisional`, and the change shows in the same pull request. A person
-accepting it in review sets `accepted` and `accepted_by`. A client-only
-test that replays a provisional entry passes or fails as usual, and its
-run lists `tape <path> is provisional` in `nondeterminism`. One that
-replays a stale entry, because nothing re-recorded it yet, lists `tape
-<path> is stale` as well.
+in it, since an answer can depend on each), and its `status`. When the hash
+of the test's recording slice is no longer the entry's, the entry is stale,
+whatever its `status`: Plumb re-records the test's tape from a run of that
+slice and writes its service entries as `provisional`, and the change shows
+in the same pull request. A person accepting it in review sets `accepted`
+and `accepted_by`. An entry with provenance whose test no longer names a
+recording slice is stale too, and cannot be re-recorded until it does. An
+entry without provenance is never stale.
+
+A test can replay an entry before any of that happens. It passes or fails as
+usual, and its run lists in `nondeterminism`, once for each tape, `tape
+<path> is provisional` if it replayed a provisional entry, and `tape <path>
+is stale` if it replayed a stale one. One tape can earn both.
 
 ### Snapshots
 
@@ -314,7 +336,11 @@ has its cookies, each for the time it had left. `snapshot.restore` answers
 ### Database snapshots
 
 A snapshot can capture databases too: `databases` in its `SnapshotDecl`
-lists keys of `[databases]` ([`services.md`](services.md)). Its setup
+lists keys of `[databases]` ([`services.md`](services.md)). In record mode
+the slice below is the recording slice. In replay, a database that no
+service in `slice` uses is neither captured nor restored, since the tape
+holds what its services answered; the snapshot's key folds in every database
+it declares all the same, in both modes. Its setup
 function then runs in a session whose slice's services are up, on
 databases fresh from their migrations and seed, so it can build server
 state through the app as a user would. A database's inputs are the hashes
