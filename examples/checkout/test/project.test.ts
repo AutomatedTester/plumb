@@ -65,6 +65,19 @@ test("a project goes when it cannot be made, and when its process is stopped", (
   }
 });
 
+test("runs of one second are listed in the order they started", (t) => {
+  // Runs are timed to the second, and several can fit in one.
+  const project = Project.make({ suites: ["discount.e2e.ts"] });
+  t.after(() => project.remove());
+  const ids = Array.from({ length: 12 }, (_, i) => `r-1a29f812d02pb9e-${i + 1}`);
+  for (const id of ids.toReversed()) {
+    project.write(`target/plumb/timelines/runs/${id}/run.json`, JSON.stringify({ id, test: "a", outcome: "pass", started_at: "2026-12-22T20:00:01Z" }));
+  }
+  const id = "r-1a29f812a00pb00-40";
+  project.write(`target/plumb/timelines/runs/${id}/run.json`, JSON.stringify({ id, test: "a", outcome: "pass", started_at: "2026-12-22T20:00:00Z" }));
+  assert.deepEqual(project.runs("a").map((r) => r.id), [id, ...ids]);
+});
+
 test("Plumb builds and tests a project, and tells its tests' runs apart by commit", { skip: bin ? false : "set PLUMB_BIN" }, async (t) => {
   const project = Project.make({ suites: ["discount.e2e.ts"] });
   t.after(() => project.remove());
