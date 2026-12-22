@@ -636,7 +636,8 @@ impl Browsers {
         world: Option<World>,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        let world = world::for_session(world.as_ref(), session.test.as_deref());
+        let table = world;
+        let world = world::for_session(table.as_ref(), session.test.as_deref());
         // A fork only replays its test's tape: it never writes it.
         let tapes = if session.fork.is_some() {
             plumb_world::gate::Mode::Replay
@@ -774,7 +775,7 @@ impl Browsers {
                     if tape != session.test.as_deref() {
                         // A snapshot's own tape follows the world of the test
                         // it is named after, whichever test has it built.
-                        let named = world::for_session(self.world.as_ref(), tape);
+                        let named = world::for_session(table.as_ref(), tape);
                         world.tapes = named.and_then(|w| w.tapes);
                     }
                     let gate = SessionGate::start(
