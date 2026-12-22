@@ -7,9 +7,11 @@
 // Its openSeeded starts a second daemon, on a copy of the repository made
 // of links, for a database with a bug in it.
 //
-// PLUMB_CHECKOUT_RECORD=1 (npm run record) records the tapes instead: the
-// daemon runs with --record-tapes, starts the services of the slice each
-// test's world names behind it, and writes its tape when its session ends.
+// PLUMB_RECORD_TAPES=1 (npm run record) records the tapes instead. A daemon
+// that records sets it for the scripts its test.run runs, so those record
+// too. The suite's daemon records when it finds it: it starts the services
+// of the slice each test's world names behind it, and writes the test's
+// tape when its session ends.
 // A slice cannot hold a snapshot's databases yet, so for the test that
 // starts from one the harness runs the services itself.
 //
@@ -28,7 +30,7 @@ import { Checkout } from "./checkout.ts";
 import { startApp, type App } from "./app.ts";
 
 const bin = process.env["PLUMB_BIN"];
-const recording = process.env["PLUMB_CHECKOUT_RECORD"] === "1";
+const recording = process.env["PLUMB_RECORD_TAPES"] === "1";
 /** Where the client opens when tapes answer it: an origin nothing serves. */
 const TAPED = "http://checkout.test/";
 /** Where it opens when the cart serves it, running behind the page. */
@@ -79,7 +81,7 @@ async function recorded(session: Session): Promise<void> {
 }
 
 async function startDaemon(path: string, children: ChildProcess[], cwd = repo): Promise<string> {
-  const args = ["up", "--listen", "127.0.0.1:0", ...(recording ? ["--record-tapes"] : [])];
+  const args = ["up", "--listen", "127.0.0.1:0"];
   const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {

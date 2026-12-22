@@ -9,29 +9,25 @@
 // as the component's build node: `plumb test --affected` skips them while
 // the component, its harness and these files are unchanged.
 //
-// A tool error (Plumb failed, or the daemon does not mount components yet)
-// is neither a pass nor a fail: the test is reported as a TODO naming it.
+// A tool error (Plumb failed, the daemon does not mount components yet, or
+// it grants less than the test needs) is neither a pass nor a fail: the test
+// is reported as a TODO naming it.
 import { after, before, test as nodeTest } from "node:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import { PlumbClient, PlumbError, PlumbToolError, Session, type ErrorKind } from "../../client/ts/src/index.ts";
+import { PlumbClient, Session, toolErrorOf } from "../../client/ts/src/index.ts";
 
 const given = process.env["PLUMB_DAEMON"];
 const bin = process.env["PLUMB_BIN"];
-const skip = given || bin ? false : "set PLUMB_BIN (or PLUMB_DAEMON) to run component tests";
+/** A daemon these tests start would record, as the one running them does. */
+const recording = !given && process.env["PLUMB_RECORD_TAPES"] === "1";
+const skip = !(given || bin)
+  ? "set PLUMB_BIN (or PLUMB_DAEMON) to run component tests"
+  : recording && "a component has no tape to record";
 
 /** The repository: its plumb.toml declares the components and the world. */
 const repo = resolve(import.meta.dirname, "../..");
-
-/** Daemon error kinds that are Plumb's failures, not the component's. */
-const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle"]);
-
-function toolErrorOf(error: unknown): string | undefined {
-  if (error instanceof PlumbToolError) return error.message;
-  if (error instanceof PlumbError && TOOL_KINDS.has(error.kind)) return error.message;
-  return undefined;
-}
 
 /** Starts `plumb up` in the repository and gives its ws:// URL. */
 async function up(path: string, children: ChildProcess[]): Promise<string> {

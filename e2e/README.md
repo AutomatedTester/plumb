@@ -36,7 +36,7 @@ PLUMB_E2E_DAEMON=mock PLUMB_BIN=target/debug/plumb npm run e2e -w e2e
 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # a real daemon in real Chrome (needs PLUMB_CHROMEDRIVER),
                                              # or Firefox with PLUMB_BROWSER=firefox (see CONTRIBUTING.md);
                                              # its runs land in target/plumb/timelines
-PLUMB_E2E_RECORD=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # re-record e2e/tapes
+PLUMB_RECORD_TAPES=1 PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e   # re-record e2e/tapes
 PLUMB_E2E_DAEMON=ws://127.0.0.1:7777 PLUMB_LIVEVIEW_URL=http://127.0.0.1:7778/ npm run e2e -w e2e
 node e2e/src/lint.ts e2e/suite               # the lint on its own
 ```
@@ -68,10 +68,12 @@ which nothing serves. A request no fixture or tape answers fails the test
 with its name.
 
 When the live view starts fetching something new, or `testdata/timelines`
-changes, re-record: `PLUMB_E2E_RECORD=1` runs the daemon with
-`--record-tapes` and serves `testdata/timelines` from a local live view
-server, and each test's session writes its tape when it ends. Review the
-tape changes with the change that needed them.
+changes, re-record: with `PLUMB_RECORD_TAPES=1` the suite's daemon records
+(`spec/agents.md`, "Capabilities"), the harness serves `testdata/timelines`
+from a local live view server, and each test's session writes its tape when
+it ends. Suite files run one at a time then, since each starts a daemon, and
+a recording daemon forgets the snapshots an earlier recording saved. Review
+the tape changes with the change that needed them.
 
 ### Snapshots
 

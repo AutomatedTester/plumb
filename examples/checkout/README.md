@@ -46,7 +46,11 @@ PLUMB_BIN=$PWD/target/debug/plumb npm run record -w @plumb/checkout             
 Recording runs the pricing service from `pricing/.venv`, so build it first
 with `plumb build py:checkout-pricing`.
 
-The daemon then runs with `--record-tapes`. For the `client: ...` and
+That sets `PLUMB_RECORD_TAPES=1`, with which the suite's daemon records, and
+its files run one at a time, since the services have fixed ports. A daemon
+started with `--record-tapes` sets it too, so
+`plumb mcp --record-tapes` and its `test_run` re-record these tapes as well.
+For the `client: ...` and
 `API: ...` tests Plumb starts both services itself, each on a fresh
 database, and writes down what they answered: the page, and each other. The
 root `plumb.toml` says where a `client: ...` test's tape comes from
