@@ -1,15 +1,22 @@
 //! A copy of the repository to corrupt, so the working tree is never
-//! touched: nothing a person or a watcher sees changes, and nothing is left
-//! behind if Plumb stops half way.
+//! touched: nothing a person or a watcher sees changes.
+//!
+//! What builds and tests write in the copy stays there: installed packages
+//! are copied, and so is what a link outside the repository leads to. Only
+//! a Python environment keeps such links, which lead to its interpreter.
+//!
+//! The copy is removed when dropped. One left by a Plumb that was killed is
+//! removed when the next is made, once it is too old to be in use.
 
 use std::{
     cell::Cell,
     ffi::OsStr,
     fs,
-    path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
 
+use plumb_build::moved;
 use plumb_protocol::tool::{ToolError, ToolResult};
 
 /// Left out at any depth: history, and what is only a cache.
@@ -24,7 +31,13 @@ const SKIP: &[&str] = &[
 ];
 
 /// What a copy may take: past it the repository holds data, not code.
-const MOST_BYTES: u64 = 2 << 30;
+const MOST_BYTES: u64 = 4 << 30;
+/// How many files and directories it may have.
+const MOST_ENTRIES: usize = 1_000_000;
+
+const PREFIX: &str = "plumb-gaps-";
+/// No check takes this long, so a copy this old was left behind.
+const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 
 /// A copy of a repository, removed when dropped.
 pub struct Copy {
@@ -35,28 +48,39 @@ pub struct Copy {
 }
 
 impl Copy {
-    /// Copies the working tree at `root` as it is: sources, build output and
-    /// Python environments, as a build may write to them. Installed npm
-    /// packages are linked. Cargo's `target` is left out: it is large, and
-    /// only Rust builds read it.
-    pub fn of(root: &Path) -> ToolResult<Copy> {
-        let dir = tempfile::Builder::new()
-            .prefix("plumb-gaps-")
-            .tempdir()
-            .map_err(|e| io(&std::env::temp_dir(), &e))?;
+    /// Copies the working tree at `root` as it is: sources, build output,
+    /// installed packages and Python environments, as a build may write to
+    /// them. Cargo's `target` is left out: it is large, and only Rust
+    /// builds read it. An error once it is `until`.
+    pub fn of(root: &Path, until: Instant) -> ToolResult<Copy> {
+        let temp = std::env::temp_dir();
+        remove_left_behind(&temp);
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(PREFIX);
+        // Others may not read here what they cannot read there.
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = builder.tempdir().map_err(|e| io(&temp, &e))?;
         // Tools report the real path, on macOS a longer one.
         let to = fs::canonicalize(dir.path()).map_err(|e| io(dir.path(), &e))?;
         let from = fs::canonicalize(root).map_err(|e| io(root, &e))?;
+        if to.starts_with(&from) {
+            // Tools that look upwards, as git does, would find it.
+            return Err(ToolError::Internal(
+                "the temporary directory is inside it".into(),
+            ));
+        }
         let mut copying = Copying {
-            to: to.clone(),
             places: vec![(from.clone(), to.clone())],
             bytes: 0,
+            entries: 0,
+            until,
         };
         // Tools may have written the root down as it was given.
         if root.is_absolute() && root != from {
             copying.places.push((root.to_path_buf(), to.clone()));
         }
-        copying.dir(&from, &to)?;
+        copying.dir(&from, &to, false)?;
         Ok(Copy {
             dir,
             root: to,
@@ -114,42 +138,77 @@ impl Copy {
     }
 }
 
+impl Drop for Copy {
+    fn drop(&mut self) {
+        remove(self.dir.path());
+    }
+}
+
+/// Removes the directory at `dir`, also where a test made part of it
+/// read-only.
+fn remove(dir: &Path) {
+    if fs::remove_dir_all(dir).is_ok() {
+        return;
+    }
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+        todo.extend(
+            entries
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path()),
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn remove_left_behind(temp: &Path) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
+        // Not through a link.
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let old = || {
+            let made = entry.metadata().and_then(|m| m.modified()).ok()?;
+            made.elapsed().ok()
+        };
+        if ours && is_dir && old().is_some_and(|age| age > LEFT_BEHIND) {
+            remove(&entry.path());
+        }
+    }
+}
+
 struct Copying {
-    to: PathBuf,
-    /// What is copied, and where to: the repository, and each Python
-    /// environment outside it that it links to.
+    /// What is copied, and where to: the repository, and each directory
+    /// outside it that it links to.
     places: Vec<(PathBuf, PathBuf)>,
     bytes: u64,
+    entries: usize,
+    until: Instant,
 }
 
 impl Copying {
-    fn dir(&mut self, from: &Path, to: &Path) -> ToolResult<()> {
+    /// Copies what is in `from` to `to`, which is in a Python environment if
+    /// `kept` says so.
+    fn dir(&mut self, from: &Path, to: &Path, kept: bool) -> ToolResult<()> {
         let environment = from.join("pyvenv.cfg").is_file();
+        let packages = from.file_name() == Some(OsStr::new("node_modules"));
         for entry in entries(from)? {
             let (path, name) = (entry.path(), entry.file_name());
-            // The temporary directory may be inside the repository.
             if SKIP.iter().any(|s| name == OsStr::new(s))
                 || is_cargo_output(&path)
-                || path == self.to
+                || packages && name == ".cache"
             {
                 continue;
             }
+            self.count(0)?;
             let (at, kind) = (to.join(&name), kind(&entry)?);
-            if kind.is_symlink() && !path.join("pyvenv.cfg").is_file() {
-                self.link(&path, &at)?;
-            } else if path.is_dir() {
-                // A link to a Python environment is followed: a build may
-                // write to one.
+            if kind.is_symlink() {
+                self.link(&path, &at, kept || environment)?;
+            } else if kind.is_dir() {
                 make(&at)?;
-                if kind.is_symlink() {
-                    let real = fs::canonicalize(&path).map_err(|e| io(&path, &e))?;
-                    self.places.push((real, at.clone()));
-                }
-                if name == "node_modules" {
-                    self.packages(&path, &at)?;
-                } else {
-                    self.dir(&path, &at)?;
-                }
+                self.dir(&path, &at, kept || environment)?;
             } else if kind.is_file() {
                 self.file(&path, &at)?;
             }
@@ -160,59 +219,64 @@ impl Copying {
         Ok(())
     }
 
-    fn file(&mut self, from: &Path, to: &Path) -> ToolResult<()> {
-        self.bytes += fs::copy(from, to).map_err(|e| io(from, &e))?;
-        if self.bytes > MOST_BYTES {
-            return Err(ToolError::Internal(
-                "the repository is too large to copy".into(),
-            ));
-        }
-        Ok(())
+    /// Counts one more entry of `bytes`, before it is copied.
+    fn count(&mut self, bytes: u64) -> ToolResult<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries += 1;
+        let too = if self.bytes > MOST_BYTES || self.entries > MOST_ENTRIES {
+            "it is too large"
+        } else if Instant::now() >= self.until {
+            "it takes too long"
+        } else {
+            return Ok(());
+        };
+        Err(ToolError::Internal(too.into()))
     }
 
-    /// Links each package of a `node_modules`. A workspace's own packages
-    /// are links there, which lead to the copy from it. Directories tools
-    /// keep there for themselves, such as `.cache`, are left out.
-    fn packages(&mut self, from: &Path, to: &Path) -> ToolResult<()> {
-        for entry in entries(from)? {
-            let (path, at) = (entry.path(), to.join(entry.file_name()));
-            let kind = kind(&entry)?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if kind.is_symlink() {
-                self.link(&path, &at)?;
-            } else if kind.is_file() {
-                self.file(&path, &at)?;
-            } else if name.starts_with('@') || name == ".bin" {
-                make(&at)?;
-                self.packages(&path, &at)?;
-            } else if name == ".pnpm" || !name.starts_with('.') {
-                symlink(&path, &at)?;
-            }
-        }
+    fn file(&mut self, from: &Path, to: &Path) -> ToolResult<()> {
+        self.count(fs::metadata(from).map_err(|e| io(from, &e))?.len())?;
+        fs::copy(from, to).map_err(|e| io(from, &e))?;
         Ok(())
     }
 
     /// The link at `path` again at `at`: to the same place in the copy if it
-    /// leads to something copied, else to where it leads.
-    fn link(&self, path: &Path, at: &Path) -> ToolResult<()> {
+    /// leads to something copied. Else what it leads to is copied there,
+    /// unless it is `kept`.
+    fn link(&mut self, path: &Path, at: &Path, kept: bool) -> ToolResult<()> {
         let to = fs::read_link(path).map_err(|e| io(path, &e))?;
         // One step only: what it leads to may be a link as well.
         let next = path.parent().unwrap_or(path).join(&to);
         let real = |p: &Path| Some(fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?));
         let next = real(&next).or_else(|| fs::canonicalize(&next).ok());
         let Some(next) = next else {
-            // It leads nowhere, and still does.
-            return symlink(&to, at);
+            // It leads nowhere, and still does, but not into the original.
+            let text = to.to_string_lossy();
+            return symlink(Path::new(&moved(&text, &self.places)), at);
         };
         let inside = |(from, copy): &(PathBuf, PathBuf)| {
             let rest = next.strip_prefix(from).ok()?;
             Some(copy.join(rest))
         };
-        match self.places.iter().find_map(inside) {
-            Some(_) if to.is_relative() => symlink(&to, at),
-            Some(copied) => symlink(&copied, at),
-            None => symlink(&next, at),
+        if let Some(copied) = self.places.iter().find_map(inside) {
+            let same = to.is_relative() && plain(&at.parent().unwrap_or(at).join(&to)) == copied;
+            return symlink(if same { &to } else { &copied }, at);
+        }
+        let Ok(there) = fs::metadata(path) else {
+            return symlink(&next, at);
+        };
+        if there.is_dir() && (!kept || path.join("pyvenv.cfg").is_file()) {
+            let real = fs::canonicalize(path).map_err(|e| io(path, &e))?;
+            if self.places.iter().any(|(from, _)| from.starts_with(&real)) {
+                let why = format!("{} leads to what it is in", path.display());
+                return Err(ToolError::Internal(why));
+            }
+            self.places.push((real.clone(), at.to_path_buf()));
+            make(at)?;
+            self.dir(&real, at, kept)
+        } else if there.is_file() && !kept {
+            self.file(path, at)
+        } else {
+            symlink(&next, at)
         }
     }
 
@@ -264,41 +328,25 @@ impl Copying {
     }
 }
 
-/// `text` with each path into one of `places` leading to its copy. A path
-/// that only starts with the same letters, `/x/app-lib` for `/x/app`, is
-/// another place.
-fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
-    let places: Vec<_> = places
-        .iter()
-        .map(|(from, to)| (from.to_string_lossy(), to.to_string_lossy()))
-        .collect();
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let here = places.iter().find(|(from, _)| {
-            rest.strip_prefix(&**from).is_some_and(|after| {
-                let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
-                !after.starts_with(goes_on)
-            })
-        });
-        match here {
-            Some((from, to)) => {
-                out.push_str(to);
-                rest = &rest[from.len()..];
-            }
-            None => {
-                out.push(c);
-                rest = &rest[c.len_utf8()..];
-            }
-        }
-    }
-    out
-}
-
 /// Whether `dir` is where cargo builds: it marks it as a cache.
 fn is_cargo_output(dir: &Path) -> bool {
     dir.file_name() == Some(OsStr::new("target"))
         && (dir.join("CACHEDIR.TAG").is_file() || dir.join("plumb").is_dir())
+}
+
+/// `path` with each `..` taken with what is before it.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 #[cfg(unix)]

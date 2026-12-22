@@ -257,7 +257,7 @@ enum Said<'a> {
 
 impl Bench {
     fn new(root: &Path, until: Instant, open: &dyn Fn(&Path) -> Driver) -> ToolResult<Bench> {
-        let copy = Copy::of(root)?;
+        let copy = Copy::of(root, until)?;
         Ok(Bench {
             driver: open(copy.root()),
             copy,
