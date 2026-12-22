@@ -15,6 +15,7 @@ plumb-protocol = { workspace = true, features = ["validate"] }
 plumb-browser.workspace = true
 plumb-world.workspace = true
 plumb-mcp.workspace = true
+plumb-skills.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 tokio.workspace = true
@@ -23,7 +24,6 @@ futures-util.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-plumb-skills.workspace = true
 tempfile.workspace = true
 
 [lints]

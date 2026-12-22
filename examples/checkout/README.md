@@ -95,7 +95,9 @@ run's first divergence names the call to pricing and the query behind the
 wrong total. Two run the same slice with pricing's probe switched off
 (`probe = false`): the call to pricing still goes through Plumb, in the
 payment's trace and subject to the world's faults, and the run declares
-`service:pricing has no probe` instead of failing. The root
+`service:pricing has no probe` instead of failing. A third starts that
+pricing with OpenTelemetry's `opentelemetry-instrument`, and checks that the
+spans it exports are under the cart's calls that led to them. The root
 `plumb.toml` declares the services (`[services]`, `[databases]`) and gives
 both sets of tests the `checkout` slice.
 
@@ -103,6 +105,13 @@ They need `pricing/.venv` and the Node.js probe
 (`plumb build py:checkout-pricing npm:@plumb/probe-node`) and Postgres, so
 not root, and ports 4001 and 4002 free. The `whole: ...` tests also need
 `dist/web` and a browser.
+
+## Scenarios for Plumb's skills
+
+`skills/` holds a scenario for each skill Plumb ships for agents: a scripted
+agent follows the skill in a copy of the checkout with a seeded bug, and must
+reach the end state. [skills/README.md](skills/README.md) says how to write
+one. `npm test` runs them after the suite.
 
 ## The cart service
 

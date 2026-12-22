@@ -140,7 +140,8 @@ new method needs no change in `crates/plumb-mcp`. Each call is forwarded to
 the daemon `--daemon` names (without it, one it starts for itself), which
 checks params and capabilities and cuts replies to `max_bytes`; an error
 comes back whole as a tool error, with its next calls. What a reply cut is
-the resource `plumb://handle/<handle>`, read through `handle.read`.
+the resource `plumb://handle/<handle>`, read through `handle.read`. Each
+skill in `skills/` is a prompt.
 
 ### Skills for agents
 
@@ -155,6 +156,9 @@ wrong with one, by file and line:
 cargo test -p plumb-skills
 cargo test -p plumb skills    # the plumb commands they name
 ```
+
+`plumb init` writes them into the repository it runs in, and `plumb init
+--check` says whether they are up to date.
 
 A new skill or subagent file is picked up by itself. Renaming a method or a
 param fails these tests until the skills that use it follow, in the same pull
