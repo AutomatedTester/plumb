@@ -562,6 +562,7 @@ async fn what_forking_a_run_needs_is_kept_beside_it_in_the_store() {
             params: json!({"url": "http://app.test/"}),
             end: Some(0),
         }],
+        browserless: false,
     };
     engine(dir.path(), None)
         .keep_run("r-1", &kept)
@@ -599,6 +600,7 @@ async fn pruning_forgets_what_runs_no_longer_in_the_store_kept() {
         start: None,
         capabilities: vec![Capability::Fork],
         steps: vec![],
+        browserless: false,
     };
     let wired = engine(dir.path(), None);
     // Kept by a daemon whose store lost the run before it could forget it.
