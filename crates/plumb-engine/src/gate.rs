@@ -16,7 +16,7 @@ use plumb_build::npm::Npm;
 use plumb_protocol::{
     timeline::{AnsweredBy, NetworkPhase},
     tool::{ToolError, ToolResult},
-    world::{RequestMatch, Tape, World},
+    world::{RequestMatch, Tape, TapeEntry, World},
 };
 use plumb_world::{
     gate::{fits, Mode},
@@ -35,16 +35,119 @@ struct TapeFile {
     test: String,
 }
 
+/// The tape a recording session writes, if its test says where.
+pub(crate) struct Recording {
+    tape: Option<TapeFile>,
+    recorded_at: String,
+    test: Option<String>,
+}
+
+impl Recording {
+    /// The recording of `test`'s tape, by a session that started at
+    /// `started_at`.
+    pub(crate) fn new(
+        root: &Path,
+        world: &World,
+        test: Option<&str>,
+        started_at: &str,
+    ) -> ToolResult<Recording> {
+        let tape = match test {
+            Some(test) => tape_file(root, world, test, Mode::Record)?,
+            None => None,
+        };
+        Ok(Recording {
+            tape,
+            recorded_at: started_at.to_owned(),
+            test: test.map(str::to_owned),
+        })
+    }
+
+    /// Writes the tape. Gives Plumb's failures.
+    pub(crate) fn write(
+        &self,
+        mut entries: Vec<TapeEntry>,
+        incomplete: &[(String, String)],
+    ) -> Vec<String> {
+        let unanswered = incomplete.iter().map(|(method, url)| {
+            format!(
+                "{method} {url} had no response when the session ended, so it is not on the tape"
+            )
+        });
+        let mut tool_errors: Vec<String> = unanswered.collect();
+        let Some(file) = &self.tape else {
+            tool_errors.push(match &self.test {
+                Some(test) => format!(
+                    "record mode puts a test's tape in its npm package, but the test {test:?} \
+                     names none: name it `<package>::<title>`"
+                ),
+                None => "record mode needs the session's test (session.new's test) to know \
+                         where its tape goes"
+                    .to_owned(),
+            });
+            return tool_errors;
+        };
+        // One that cannot be read is written over, as it always was.
+        if let Ok(Some(before)) = tape::read(&file.path) {
+            tape::keep_accepted(&before, &mut entries);
+        }
+        let tape = Tape {
+            version: 1,
+            test: file.test.clone(),
+            recorded_at: self.recorded_at.clone(),
+            entries,
+        };
+        if let Err(e) = tape::write(&file.path, &tape) {
+            tool_errors.push(e.to_string());
+        }
+        tool_errors
+    }
+
+    /// Whether there is a tape there already.
+    pub(crate) fn exists(&self) -> bool {
+        self.tape.as_ref().is_some_and(|file| file.path.exists())
+    }
+}
+
+/// The answers of a replayed tape that nobody has accepted yet.
+#[derive(Default)]
+pub(crate) struct Provisional {
+    path: String,
+    entries: Vec<usize>,
+}
+
+impl Provisional {
+    pub(crate) fn of(tape: Option<&Tape>, path: Option<&str>) -> Provisional {
+        Provisional {
+            path: path.unwrap_or_default().to_owned(),
+            entries: tape
+                .map(|t| tape::provisional(t).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// What a run that was given `answers` depends on, if one of them is
+    /// provisional.
+    pub(crate) fn among<'a>(
+        &self,
+        answers: impl IntoIterator<Item = &'a AnsweredBy>,
+    ) -> Option<String> {
+        let ours = |answer: &AnsweredBy| match answer {
+            AnsweredBy::Tape { entry, .. } => self.entries.contains(&(*entry as usize)),
+            _ => false,
+        };
+        let used = answers.into_iter().any(ours);
+        used.then(|| format!("tape {} is provisional", self.path))
+    }
+}
+
 /// One session's gate.
 pub(crate) struct SessionGate {
     interceptor: Interceptor,
-    mode: Mode,
-    tape: Option<TapeFile>,
-    recorded_at: String,
+    /// In record mode, the tape to write.
+    recording: Option<Recording>,
+    provisional: Provisional,
     /// The world's declared polls.
     polls: Vec<RequestMatch>,
-    /// The session's test, when it named one.
-    test: Option<String>,
     /// The world's pass-through hosts.
     pass_through: Vec<HostPattern>,
 }
@@ -56,6 +159,8 @@ pub(crate) struct Finished {
     /// Every request the gate refused, named `METHOD url`: each fails the
     /// test.
     pub refused: Vec<String>,
+    /// What the run depends on that a person has yet to accept.
+    pub provisional: Option<String>,
 }
 
 impl SessionGate {
@@ -72,19 +177,21 @@ impl SessionGate {
         started_at: &str,
         services: Option<Arc<ServiceGate>>,
     ) -> ToolResult<SessionGate> {
-        let tape = match test {
-            Some(test) => tape_file(root, world, test, mode)?,
-            None => None,
+        let (recording, (tape, tape_path)) = match (mode, test) {
+            (Mode::Record, _) => {
+                let recording = Recording::new(root, world, test, started_at)?;
+                let path = recording.tape.as_ref().map(|t| t.name.clone());
+                (Some(recording), (None, path))
+            }
+            (Mode::Replay, Some(test)) => (None, replayed(root, world, test)?),
+            (Mode::Replay, None) => (None, (None, None)),
         };
-        let replayed = match (&tape, mode) {
-            (Some(file), Mode::Replay) => tape::read(&file.path)?,
-            _ => None,
-        };
+        let provisional = Provisional::of(tape.as_ref(), tape_path.as_deref());
         let options = Options {
             world: world.clone(),
             mode,
-            tape: replayed,
-            tape_path: tape.as_ref().map(|t| t.name.clone()),
+            tape,
+            tape_path,
             root: root.to_path_buf(),
             contexts: None,
         };
@@ -94,11 +201,9 @@ impl SessionGate {
         };
         Ok(SessionGate {
             interceptor,
-            mode,
-            tape,
-            recorded_at: started_at.to_owned(),
+            recording,
+            provisional,
             polls: world.polls.clone().unwrap_or_default(),
-            test: test.map(str::to_owned),
             pass_through: world
                 .pass_through
                 .iter()
@@ -158,38 +263,18 @@ impl SessionGate {
             .map(|h| format!("{} {}", h.method, h.url))
             .collect();
         let mut tool_errors = report.tool_errors;
-        if self.mode == Mode::Record {
-            for (method, url) in &report.incomplete {
-                tool_errors.push(format!(
-                    "{method} {url} had no response when the session ended, so it is not on the tape"
-                ));
-            }
-            match &self.tape {
-                Some(file) => {
-                    let tape = Tape {
-                        version: 1,
-                        test: file.test.clone(),
-                        recorded_at: self.recorded_at.clone(),
-                        entries: report.recorded,
-                    };
-                    if let Err(e) = tape::write(&file.path, &tape) {
-                        tool_errors.push(e.to_string());
-                    }
-                }
-                None => tool_errors.push(match &self.test {
-                    Some(test) => format!(
-                        "record mode puts a test's tape in its npm package, but the test \
-                         {test:?} names none: name it `<package>::<title>`"
-                    ),
-                    None => "record mode needs the session's test (session.new's test) to \
-                             know where its tape goes"
-                        .to_owned(),
-                }),
-            }
+        let answers = report.handled.iter().filter_map(|h| match &h.verdict {
+            Verdict::Answered(by) => by.as_ref(),
+            _ => None,
+        });
+        let provisional = self.provisional.among(answers);
+        if let Some(recording) = &self.recording {
+            tool_errors.extend(recording.write(report.recorded, &report.incomplete));
         }
         Finished {
             tool_errors,
             refused,
+            provisional,
         }
     }
 }

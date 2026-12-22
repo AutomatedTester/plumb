@@ -609,7 +609,7 @@ impl Browsers {
         let slice = match world.as_ref().and_then(|w| Some((w, w.slice.as_deref()?))) {
             Some(_) if recording => return Err(slice::RECORDING.into()),
             Some((w, _)) if w.snapshot.is_some() => return Err(slice::SNAPSHOTS.into()),
-            Some((world, name)) => Some(Prepared::new(&self.root, name, tape, world).await?),
+            Some((world, name)) => Some(Prepared::new(&self.root, name, tape, world, None).await?),
             None => None,
         };
         // Chrome first: a session that cannot start leaves no run behind,
@@ -833,6 +833,9 @@ impl Browsers {
             let finished = gate.finish().await;
             if !finished.refused.is_empty() {
                 live.verdict.fail();
+            }
+            if let Some(what) = &finished.provisional {
+                let _ = live.writer.declare_nondeterminism(what);
             }
             for e in &finished.tool_errors {
                 let _ = live

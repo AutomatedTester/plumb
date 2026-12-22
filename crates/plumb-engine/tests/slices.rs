@@ -238,7 +238,7 @@ struct Api {
 }
 
 fn daemon(dir: &Path) -> Daemon {
-    Daemon::new(Wired::new(Driver::new(dir), dir.join("timelines")).unwrap())
+    Daemon::new(Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap())
 }
 
 async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
@@ -259,7 +259,7 @@ async fn start_on(daemon: Daemon, dir: &Path) -> Result<Api, Error> {
         session: reply["session"].as_str().unwrap().into(),
         run: reply["run"].as_str().unwrap().into(),
         reply,
-        store: Store::open(dir.join("timelines")).unwrap(),
+        store: Store::open(dir.join(".plumb/timelines")).unwrap(),
     })
 }
 
@@ -885,7 +885,7 @@ fn recording(dir: &Path) -> (std::path::PathBuf, Daemon) {
         std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
         std::fs::write(dir.join(path), text).unwrap();
     }
-    let engine = Wired::new(Driver::new(dir), dir.join("timelines")).unwrap();
+    let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
     let daemon = Daemon::new(engine.recording_tapes());
     (dir.join("web/tapes/orders.json"), daemon)
 }
@@ -972,7 +972,7 @@ async fn a_test_whose_services_call_nobody_has_no_tape_to_keep() {
 /// without a browser.
 async fn behind(dir: &Path) -> Option<Api> {
     let options = browser()?;
-    let engine = Wired::new(Driver::new(dir), dir.join("timelines")).unwrap();
+    let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
     let daemon = Daemon::new(engine.with_browser(Some(options)));
     let params = json!({"test": "@acme/shop::orders"});
     let reply = call(&daemon, Method::SessionNew, params).await.unwrap();
@@ -981,7 +981,7 @@ async fn behind(dir: &Path) -> Option<Api> {
         session: reply["session"].as_str().unwrap().into(),
         run: reply["run"].as_str().unwrap().into(),
         reply,
-        store: Store::open(dir.join("timelines")).unwrap(),
+        store: Store::open(dir.join(".plumb/timelines")).unwrap(),
     };
     let params = json!({"url": "http://shop/"});
     api.call(Method::AppOpen, params).await.unwrap();
@@ -1216,7 +1216,7 @@ async fn snapshots_in_front_of_services_are_refused() {
 async fn a_shutdown_as_a_session_starts_stops_its_services() {
     let Some(options) = browser() else { return };
     let dir = repo(TIMED, "env = { LISTENS_LATE = \"1\" }");
-    let engine = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")).unwrap();
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join(".plumb/timelines")).unwrap();
     let daemon = std::sync::Arc::new(Daemon::new(engine.with_browser(Some(options))));
     let starting = daemon.clone();
     let params = json!({"test": "@acme/shop::orders"});

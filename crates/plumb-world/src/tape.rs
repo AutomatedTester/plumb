@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use plumb_protocol::world::Tape;
+use plumb_protocol::world::{Tape, TapeEntry, TapeStatus};
 
 use crate::WorldError;
 
@@ -148,6 +148,50 @@ pub fn read(path: &Path) -> Result<Option<Tape>, WorldError> {
     serde_json::from_value::<Tape>(value)
         .map(Some)
         .map_err(|e| bad(e.to_string()))
+}
+
+/// Marks each entry recorded now as accepted that gives the answer a person
+/// accepted before, whatever code gives it now: they accepted the answer.
+/// An answer's `date` says only when it was recorded.
+pub fn keep_accepted(before: &Tape, now: &mut [TapeEntry]) {
+    let answer = |entry: &TapeEntry| {
+        let mut response = entry.response.clone();
+        if let Some(headers) = &mut response.headers {
+            headers.remove("date");
+        }
+        (entry.request.clone(), response)
+    };
+    let mut accepted: Vec<_> = before
+        .entries
+        .iter()
+        .filter_map(|e| Some((e.provenance.as_ref()?, answer(e))))
+        .filter(|(p, _)| p.status == TapeStatus::Accepted)
+        .collect();
+    for entry in now {
+        let given = answer(entry);
+        let Some(provenance) = &mut entry.provenance else {
+            continue;
+        };
+        let same = accepted
+            .iter()
+            .position(|(p, before)| p.service == provenance.service && *before == given);
+        if let Some(at) = same {
+            let (by, _) = accepted.swap_remove(at);
+            provenance.status = TapeStatus::Accepted;
+            provenance.accepted_by = by.accepted_by.clone();
+        }
+    }
+}
+
+/// The entries of `tape` a service gave that nobody has accepted yet.
+pub fn provisional(tape: &Tape) -> impl Iterator<Item = usize> + '_ {
+    let entries = tape.entries.iter().enumerate();
+    entries
+        .filter(|(_, e)| {
+            let status = e.provenance.as_ref().map(|p| p.status);
+            status == Some(TapeStatus::Provisional)
+        })
+        .map(|(at, _)| at)
 }
 
 /// Writes a tape, creating its directories. The JSON is pretty-printed
