@@ -156,7 +156,9 @@ impl Daemon {
     /// daemon has forgotten.
     async fn session_new(&self, params: SessionNewParams) -> EngineResult<Value> {
         let capabilities = grant(params.capabilities.as_deref(), &self.ceiling);
-        let (session, snapshot) = self.open(params.test, capabilities, None).await?;
+        let (session, snapshot) = self
+            .open(params.test, capabilities, None, params.dep_hash)
+            .await?;
         to_value(SessionNewResult {
             session: session.id.clone(),
             run: Some(session.run.clone()),
@@ -176,6 +178,7 @@ impl Daemon {
         test: Option<String>,
         capabilities: Vec<Capability>,
         fork: Option<ForkPoint>,
+        dep_hash: Option<String>,
     ) -> EngineResult<(Session, Option<SessionSnapshot>)> {
         let session = Session {
             id: self.next_id("s"),
@@ -183,6 +186,7 @@ impl Daemon {
             test,
             capabilities,
             fork,
+            dep_hash,
         };
         let engine = self.engine.clone();
         let sessions = self.sessions.clone();
@@ -372,7 +376,7 @@ impl Daemon {
             .and_then(|s| s.params.get("id"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let (session, _) = self.open(None, granted.clone(), Some(point)).await?;
+        let (session, _) = self.open(None, granted.clone(), Some(point), None).await?;
         let mut guard = EndUnlessKept {
             engine: self.engine.clone(),
             runs: self.runs.clone(),
