@@ -9,7 +9,10 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, MutexGuard, PoisonError,
+};
 use std::time::{Duration, Instant};
 
 /// Runs `cmd` like [`Command::output`], logging its time when
@@ -17,7 +20,7 @@ use std::time::{Duration, Instant};
 pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
     let start = Instant::now();
     let out = match limit_of(cmd) {
-        Some(until) => output_until(cmd, until),
+        Some(limit) => output_until(cmd, &limit),
         None => cmd.output(),
     };
     if std::env::var_os("PLUMB_TIMINGS").is_some_and(|v| !v.is_empty()) {
@@ -34,40 +37,63 @@ pub(crate) fn output(tool: &str, cmd: &mut Command) -> io::Result<Output> {
 }
 
 /// The repositories whose commands have a limit, and when it is up.
-static LIMITS: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+static LIMITS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+#[derive(Clone)]
+struct Entry {
+    root: PathBuf,
+    until: Instant,
+    /// Whether a command was stopped for it.
+    stopped: Arc<AtomicBool>,
+}
 
 /// Commands run in `root` or below are stopped once `limit` is up, for as
 /// long as the result is kept.
 pub(crate) fn limit(root: &Path, limit: Duration) -> Limited {
-    let entry = (root.to_path_buf(), Instant::now() + limit);
+    let entry = Entry {
+        root: root.to_path_buf(),
+        until: Instant::now() + limit,
+        stopped: Arc::default(),
+    };
     limits().push(entry.clone());
     Limited(entry)
 }
 
-pub(crate) struct Limited((PathBuf, Instant));
+pub(crate) struct Limited(Entry);
 
-impl Drop for Limited {
-    fn drop(&mut self) {
-        limits().retain(|l| *l != self.0);
+impl Limited {
+    /// Whether a command was stopped because the limit was up.
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::SeqCst)
     }
 }
 
-fn limits() -> MutexGuard<'static, Vec<(PathBuf, Instant)>> {
+impl Drop for Limited {
+    fn drop(&mut self) {
+        limits().retain(|l| !Arc::ptr_eq(&l.stopped, &self.0.stopped));
+    }
+}
+
+fn limits() -> MutexGuard<'static, Vec<Entry>> {
     LIMITS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn limit_of(cmd: &Command) -> Option<Instant> {
+fn limit_of(cmd: &Command) -> Option<Entry> {
     let dir = cmd.get_current_dir()?;
     limits()
         .iter()
-        .filter(|(root, _)| dir.starts_with(root))
-        .map(|(_, until)| *until)
-        .min()
+        .filter(|l| dir.starts_with(&l.root))
+        .min_by_key(|l| l.until)
+        .cloned()
 }
 
-/// [`Command::output`], but at `until` the command and all it started are
-/// killed, and that is an error.
-fn output_until(cmd: &mut Command, until: Instant) -> io::Result<Output> {
+/// How long after a command ends what it wrote is waited for.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// [`Command::output`], but when the limit is up the command is stopped, and
+/// that is an error. Either way, nothing it started outlives it: a server a
+/// test leaves running would answer the next one.
+fn output_until(cmd: &mut Command, limit: &Entry) -> io::Result<Output> {
     // A group of its own, so that what it starts can be killed with it.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
@@ -75,22 +101,27 @@ fn output_until(cmd: &mut Command, until: Instant) -> io::Result<Output> {
     let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
     let status = loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            break Some(status);
         }
-        if Instant::now() >= until {
-            #[cfg(unix)]
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.kill();
-            child.wait()?;
-            let why = "it took longer than it was given";
-            return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+        if Instant::now() >= limit.until {
+            break None;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let all = |from: mpsc::Receiver<Vec<u8>>| from.recv().unwrap_or_default();
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
+        .status();
+    let Some(status) = status else {
+        limit.stopped.store(true, Ordering::SeqCst);
+        let _ = child.kill();
+        child.wait()?;
+        let why = "it took longer than it was given";
+        return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+    };
+    // What left the group can still hold the pipes open.
+    let all = |from: mpsc::Receiver<Vec<u8>>| from.recv_timeout(DRAIN).unwrap_or_default();
     Ok(Output {
         status,
         stdout: all(stdout),
@@ -237,9 +268,20 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         std::thread::sleep(Duration::from_millis(1200));
         assert!(!dir.path().join("late").exists());
+        assert!(limited.stopped());
         drop(limited);
         assert_eq!(sh("printf ok").unwrap().stdout, b"ok");
-        let _limited = limit(dir.path(), Duration::from_secs(60));
+        let limited = limit(dir.path(), Duration::from_secs(60));
         assert_eq!(sh("printf ok").unwrap().stdout, b"ok");
+        // What it leaves running is stopped too, and is not waited for.
+        let start = Instant::now();
+        assert_eq!(
+            sh("(sleep 1; touch left) & printf ok").unwrap().stdout,
+            b"ok"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!dir.path().join("left").exists());
+        assert!(!limited.stopped());
     }
 }

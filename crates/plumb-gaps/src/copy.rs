@@ -30,10 +30,8 @@ const MOST_BYTES: u64 = 2 << 30;
 pub struct Copy {
     dir: tempfile::TempDir,
     root: PathBuf,
-    /// How many files have been written over.
-    writes: Cell<u64>,
-    /// When the first was.
-    first: SystemTime,
+    /// The date of the last file written over.
+    last: Cell<SystemTime>,
 }
 
 impl Copy {
@@ -50,17 +48,19 @@ impl Copy {
         let to = fs::canonicalize(dir.path()).map_err(|e| io(dir.path(), &e))?;
         let from = fs::canonicalize(root).map_err(|e| io(root, &e))?;
         let mut copying = Copying {
-            given: root.to_path_buf(),
-            from: from.clone(),
             to: to.clone(),
+            places: vec![(from.clone(), to.clone())],
             bytes: 0,
         };
+        // Tools may have written the root down as it was given.
+        if root.is_absolute() && root != from {
+            copying.places.push((root.to_path_buf(), to.clone()));
+        }
         copying.dir(&from, &to)?;
         Ok(Copy {
             dir,
             root: to,
-            writes: Cell::new(0),
-            first: SystemTime::now(),
+            last: Cell::new(SystemTime::now()),
         })
     }
 
@@ -75,8 +75,9 @@ impl Copy {
     }
 
     /// Writes `text` over the file at `path`, relative to the root. Each
-    /// write is dated two seconds after the one before: Python and others
-    /// tell a changed file by its size and the second it changed in.
+    /// write is dated at least two seconds after the one before, as Python
+    /// tells a changed file by its size and the second it changed in, and
+    /// never in the past, as others tell it by being newer than a build.
     pub fn write(&self, path: &str, text: &str) -> ToolResult<()> {
         let at = self.root.join(path);
         let write = || {
@@ -87,8 +88,8 @@ impl Copy {
                 fs::set_permissions(&at, mode)?;
             }
             fs::write(&at, text)?;
-            self.writes.set(self.writes.get() + 1);
-            let date = self.first + Duration::from_secs(2 * self.writes.get());
+            let date = SystemTime::now().max(self.last.get() + Duration::from_secs(2));
+            self.last.set(date);
             fs::File::options()
                 .write(true)
                 .open(&at)?
@@ -99,10 +100,10 @@ impl Copy {
 }
 
 struct Copying {
-    /// The root as it was given, and its real path.
-    given: PathBuf,
-    from: PathBuf,
     to: PathBuf,
+    /// What is copied, and where to: the repository, and each Python
+    /// environment outside it that it links to.
+    places: Vec<(PathBuf, PathBuf)>,
     bytes: u64,
 }
 
@@ -125,6 +126,10 @@ impl Copying {
                 // A link to a Python environment is followed: a build may
                 // write to one.
                 make(&at)?;
+                if kind.is_symlink() {
+                    let real = fs::canonicalize(&path).map_err(|e| io(&path, &e))?;
+                    self.places.push((real, at.clone()));
+                }
                 if name == "node_modules" {
                     self.packages(&path, &at)?;
                 } else {
@@ -174,17 +179,25 @@ impl Copying {
     }
 
     /// The link at `path` again at `at`: to the same place in the copy if it
-    /// leads into the repository, else to where it leads.
+    /// leads to something copied, else to where it leads.
     fn link(&self, path: &Path, at: &Path) -> ToolResult<()> {
         let to = fs::read_link(path).map_err(|e| io(path, &e))?;
-        let Ok(end) = fs::canonicalize(path) else {
+        // One step only: what it leads to may be a link as well.
+        let next = path.parent().unwrap_or(path).join(&to);
+        let real = |p: &Path| Some(fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?));
+        let next = real(&next).or_else(|| fs::canonicalize(&next).ok());
+        let Some(next) = next else {
             // It leads nowhere, and still does.
             return symlink(&to, at);
         };
-        match end.strip_prefix(&self.from) {
-            Ok(_) if to.is_relative() => symlink(&to, at),
-            Ok(inside) => symlink(&self.to.join(inside), at),
-            Err(_) => symlink(&end, at),
+        let inside = |(from, copy): &(PathBuf, PathBuf)| {
+            let rest = next.strip_prefix(from).ok()?;
+            Some(copy.join(rest))
+        };
+        match self.places.iter().find_map(inside) {
+            Some(_) if to.is_relative() => symlink(&to, at),
+            Some(copied) => symlink(&copied, at),
+            None => symlink(&next, at),
         }
     }
 
@@ -223,16 +236,43 @@ impl Copying {
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(());
         };
-        let to = self.to.to_string_lossy();
-        let mut renamed = text.replace(&*self.from.to_string_lossy(), &to);
-        if self.given.is_absolute() {
-            renamed = renamed.replace(&*self.given.to_string_lossy(), &to);
-        }
+        let renamed = moved(&text, &self.places);
         if renamed != text {
             fs::write(path, renamed).map_err(|e| io(path, &e))?;
         }
         Ok(())
     }
+}
+
+/// `text` with each path into one of `places` leading to its copy. A path
+/// that only starts with the same letters, `/x/app-lib` for `/x/app`, is
+/// another place.
+fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
+    let places: Vec<_> = places
+        .iter()
+        .map(|(from, to)| (from.to_string_lossy(), to.to_string_lossy()))
+        .collect();
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let here = places.iter().find(|(from, _)| {
+            rest.strip_prefix(&**from).is_some_and(|after| {
+                let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+                !after.starts_with(goes_on)
+            })
+        });
+        match here {
+            Some((from, to)) => {
+                out.push_str(to);
+                rest = &rest[from.len()..];
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
 }
 
 /// Whether `dir` is where cargo builds: it marks it as a cache.

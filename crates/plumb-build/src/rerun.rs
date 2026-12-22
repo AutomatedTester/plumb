@@ -15,6 +15,14 @@ use crate::{
     timing,
 };
 
+/// What the tests of one node did.
+#[derive(Debug)]
+pub struct Alone {
+    pub items: ToolResult<Vec<RunItem>>,
+    /// Whether they, or the build before them, were stopped at the limit.
+    pub stopped: bool,
+}
+
 impl Driver {
     /// The targets a change to `files` reaches that another such target
     /// depends on, each after those it depends on itself. The tests of the
@@ -59,15 +67,20 @@ impl Driver {
     pub fn build_alone(&self, target: &str, limit: Duration) -> ToolResult<bool> {
         let (_, owner) = self.targets()?;
         let adapter = &self.adapters[*owner.get(target).ok_or_else(|| unknown(target))?];
-        let _limit = timing::limit(self.root(), limit);
+        let limited = timing::limit(self.root(), limit);
         let items = adapter.build(&[target.to_owned()])?;
+        if limited.stopped() {
+            return Err(ToolError::Internal(format!(
+                "building {target} took longer than it was given"
+            )));
+        }
         Ok(items
             .iter()
             .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped)))
     }
 
     /// Runs the tests of the node `id` alone, and remembers nothing.
-    pub fn test_alone(&self, id: &str, limit: Duration) -> ToolResult<Vec<RunItem>> {
+    pub fn test_alone(&self, id: &str, limit: Duration) -> ToolResult<Alone> {
         let (graph, owner) = self.plan()?;
         let node = graph.node(id).ok_or_else(|| unknown(id))?;
         let index = node.members.iter().find_map(|m| owner.get(m)).copied();
@@ -78,8 +91,11 @@ impl Driver {
             .filter(|m| owner.get(*m) == Some(&index))
             .cloned()
             .collect();
-        let _limit = timing::limit(self.root(), limit);
-        self.adapters[index].test(&members)
+        let limited = timing::limit(self.root(), limit);
+        Ok(Alone {
+            items: self.adapters[index].test(&members),
+            stopped: limited.stopped(),
+        })
     }
 }
 

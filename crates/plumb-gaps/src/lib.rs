@@ -29,7 +29,7 @@ use corrupt::{Function, Language};
 use plumb_build::{driver::Driver, impact::Reached};
 use plumb_protocol::{
     protocol::{ItemOutcome, RunItem},
-    tool::ToolResult,
+    tool::{ToolError, ToolResult},
 };
 
 /// A changed file of the repository, and where it changed.
@@ -94,9 +94,13 @@ enum Ran {
         skipped: usize,
     },
     Failed,
+    /// They were stopped at their limit.
+    Stopped,
     /// They could not tell.
     Broken(String),
 }
+
+const TIME_UP: &str = "the time for checking was up";
 
 /// Corrupts each function `changed` touches and says whether the tests of
 /// the nodes it reaches notice. `open` makes the driver for the copy.
@@ -159,7 +163,7 @@ pub fn check(
             let unfit = nodes.iter().find_map(|n| unfit(n));
             let verdict = unfit.unwrap_or_else(|| {
                 if Instant::now() >= until {
-                    return unknown(&format!("the {} s for checking were up", budget.as_secs()));
+                    return unknown(TIME_UP);
                 }
                 let bench = bench.get_or_insert_with(|| {
                     leads_back(root)?;
@@ -195,7 +199,10 @@ fn leads_back(root: &Path) -> Result<(), String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     for name in ["PYTHONPATH", "NODE_PATH"] {
         let paths = std::env::var_os(name).unwrap_or_default();
-        let into = |p: std::path::PathBuf| p.canonicalize().is_ok_and(|p| p.starts_with(&root));
+        // A relative one is read from where a test runs, in the copy.
+        let into = |p: std::path::PathBuf| {
+            p.is_absolute() && p.canonicalize().is_ok_and(|p| p.starts_with(&root))
+        };
         if std::env::split_paths(&paths).any(into) {
             return Err(format!("{name} would lead its tests to the original"));
         }
@@ -239,22 +246,30 @@ impl Bench {
         source: &str,
         function: &Function,
     ) -> ToolResult<Verdict> {
-        if self.stale.as_deref().is_some_and(|stale| stale != path) {
-            let stale = self.stale.take().expect("just seen");
-            self.build(&stale)?;
+        let another = |stale: &String| stale != path;
+        let again = "the code as it is does not build again in a copy of the repository";
+        if self.stale.as_ref().is_some_and(another) && !self.rebuild()? {
+            return Ok(Verdict::Unknown {
+                node: nodes[0].node.clone(),
+                why: again.into(),
+            });
         }
         // A test that fails in the copy anyway would seem to notice
         // everything.
         for node in nodes {
             if !self.sound.contains_key(&node.node) {
                 // Built from the last corruption of this same file.
-                if let Some(stale) = self.stale.take() {
-                    self.build(&stale)?;
+                if !self.rebuild()? {
+                    return Ok(Verdict::Unknown {
+                        node: node.node.clone(),
+                        why: again.into(),
+                    });
                 }
                 let start = Instant::now();
                 let works = match self.run(node, self.left()) {
                     Ran::Passed { .. } => Ok(start.elapsed()),
                     Ran::Failed => Err("its tests fail in a copy of the repository".into()),
+                    Ran::Stopped => Err(TIME_UP.into()),
                     Ran::Broken(why) => Err(format!("in a copy of the repository, {why}")),
                 };
                 self.sound.insert(node.node.clone(), works);
@@ -287,14 +302,15 @@ impl Bench {
             // Wrong code can wait for ever; a test that does has noticed.
             let took = self.sound[&node.node].clone().unwrap_or_default();
             let limit = took * 3 + Duration::from_secs(10);
-            let start = Instant::now();
-            match self.run(node, limit.min(self.left())) {
+            let left = self.left();
+            match self.run(node, limit.min(left)) {
                 Ran::Passed { passed, skipped } => {
                     all.0.extend(passed);
                     all.1 += skipped;
                 }
                 Ran::Failed => return Ok(Verdict::Noticed),
-                Ran::Broken(_) if start.elapsed() >= limit => return Ok(Verdict::Noticed),
+                Ran::Stopped if limit < left => return Ok(Verdict::Noticed),
+                Ran::Stopped => return Ok(unknown(node, TIME_UP.into())),
                 Ran::Broken(why) => return Ok(unknown(node, format!("with it wrong, {why}"))),
             }
         }
@@ -303,6 +319,17 @@ impl Bench {
             passed: all.0,
             skipped: all.1,
         })
+    }
+
+    /// Builds again what was built from corrupted code: whether it built.
+    fn rebuild(&mut self) -> ToolResult<bool> {
+        if let Some(stale) = &self.stale {
+            if !self.build(stale)? {
+                return Ok(false);
+            }
+        }
+        self.stale = None;
+        Ok(true)
     }
 
     /// Builds what the tests a change to `path` reaches read from other
@@ -322,18 +349,28 @@ impl Bench {
 
     /// Runs `node`'s tests in the copy.
     fn run(&self, node: &Reached, limit: Duration) -> Ran {
-        let items = match self.driver.test_alone(&node.node, limit) {
-            Ok(items) => items,
-            Err(e) => {
-                let why = self.copy.unplaced(&e.to_string());
-                return Ran::Broken(format!("its tests did not run ({why})"));
-            }
+        let broken = |e: ToolError| {
+            let why = self.copy.unplaced(&e.to_string());
+            Ran::Broken(format!("its tests did not run ({why})"))
+        };
+        let ran = match self.driver.test_alone(&node.node, limit) {
+            Ok(ran) => ran,
+            Err(e) => return broken(e),
         };
         let unbuilt = |i: &RunItem| {
             i.outcome == ItemOutcome::Fail
                 && i.reason
                     .as_deref()
                     .is_some_and(|r| r.starts_with("build failed"))
+        };
+        let items = match ran.items {
+            // A build that ran out of time says nothing of the tests.
+            Ok(items) if ran.stopped && items.iter().any(unbuilt) => {
+                return Ran::Broken("building it took too long".into())
+            }
+            _ if ran.stopped => return Ran::Stopped,
+            Ok(items) => items,
+            Err(e) => return broken(e),
         };
         if items.iter().any(|i| i.outcome == ItemOutcome::ToolError) {
             return Ran::Broken("its tests did not run".into());
