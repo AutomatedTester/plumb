@@ -737,6 +737,14 @@ fn what_links_lead_to_keeps_what_is_around_it() {
             "repo/dist -> ../out",
             "repo/two.js -> ../out/main.js",
             "repo/temp -> /",
+            // A package of another workspace, with what is hoisted there.
+            "ws/node_modules/hoisted/index.js",
+            "ws/packages/lib/index.js",
+            "repo/node_modules/lib -> ../../ws/packages/lib",
+            // One file, which needs another.
+            "shared/help.js",
+            "shared/one.js",
+            "repo/shared.js -> ../shared/one.js",
             "repo/yet.log -> ../out/yet.log",
         ],
     );
@@ -746,6 +754,9 @@ fn what_links_lead_to_keeps_what_is_around_it() {
     let read = |p: PathBuf| fs::read_to_string(p).unwrap();
     assert!(read(real("node_modules/a").join("../b/index.js")).contains("b@1"));
     assert!(read(real("node_modules/.bin/t.js").with_file_name("../lib.js")).contains("lib"));
+    let hoisted = real("node_modules/lib").join("../../node_modules/hoisted/index.js");
+    assert!(read(hoisted).contains("hoisted"));
+    assert!(read(real("shared.js").with_file_name("help.js")).contains("help"));
     assert_eq!(read(root.join("node_modules/up/index.js")), "index.js");
     assert_eq!(real("node_modules/up/repo"), real("."));
     fs::write(root.join("dist/main.js"), "new").unwrap();
@@ -777,7 +788,10 @@ fn a_python_environment_leads_out_only_to_its_interpreter() {
     );
     let packages = "env/lib/python3/site-packages";
     let lib = all.join("lib").display().to_string();
-    fs::write(all.join("repo").join(packages).join("lib.pth"), &lib).unwrap();
+    let pth = all.join("repo").join(packages).join("lib.pth");
+    fs::write(&pth, &lib).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
+    fs::set_permissions(&pth, mode).unwrap();
     let copy = Copy::of(&all.join("repo"), soon()).unwrap();
     let real = |p: &str| copy.root().join(p).canonicalize().unwrap();
     assert_eq!(real("env/bin/python"), all.join("python/bin/python3"));
@@ -785,4 +799,17 @@ fn a_python_environment_leads_out_only_to_its_interpreter() {
     assert!(!all.join("cache/package/new").exists());
     let path = fs::read_to_string(real(packages).join("lib.pth")).unwrap();
     assert_eq!(Path::new(&path), real("lib"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_named_through_a_link_is_copied_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    lay_out(
+        dir.path(),
+        &["real/a.js", "named -> real", "real/me -> ../named"],
+    );
+    let copy = Copy::of(&dir.path().join("named"), soon()).unwrap();
+    let text = fs::read_to_string(copy.root().join("me/a.js"));
+    assert_eq!(text.unwrap(), "real/a.js");
 }

@@ -2,6 +2,7 @@
 //! environment names the original.
 
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Command,
@@ -9,7 +10,16 @@ use std::{
 
 /// Lists of directories, each led only where it was copied: the original's
 /// `target` is not, and may hold a tool that is needed.
-const LISTS: [&str; 4] = ["PATH", "VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"];
+const LISTS: [&str; 8] = [
+    "PATH",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "NODE_PATH",
+    "CLASSPATH",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "PKG_CONFIG_PATH",
+];
 
 /// From what was copied to its copy.
 #[derive(Debug)]
@@ -72,7 +82,7 @@ impl Lead {
         }
         match value.to_str() {
             Some(text) => {
-                let there = moved(text, &self.places);
+                let there = moved_through_links(&moved(text, &self.places), &self.places);
                 // A tool in what is not copied, such as `target`. Data there
                 // could be written.
                 if is_program(Path::new(text)) && !Path::new(&there).exists() {
@@ -83,6 +93,44 @@ impl Lead {
             None => value.to_owned(),
         }
     }
+}
+
+/// `text` with each path that leads into one of `places` through links, as
+/// one through `~/app` to `/data/app` does, leading to its copy.
+fn moved_through_links(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
+    let splits = |c: char| c.is_whitespace() || ":=,;?&'\"()<>|".contains(c);
+    let mut out = String::new();
+    for piece in text.split_inclusive(splits) {
+        let path = piece.trim_end_matches(splits);
+        // `///x` comes after `file:`, and `//x` names a host.
+        let slashes = path.len() - path.trim_start_matches('/').len();
+        let from = if slashes > 2 { slashes - 1 } else { 0 };
+        let copy = (slashes > 0 && slashes != 2)
+            .then(|| copy_of(Path::new(&path[from..]), places))
+            .flatten();
+        match copy {
+            Some(copy) => {
+                out.push_str(&path[..from]);
+                out.push_str(&copy.to_string_lossy());
+                out.push_str(&piece[path.len()..]);
+            }
+            None => out.push_str(piece),
+        }
+    }
+    out
+}
+
+/// Where in the copy `path`, of which the end may not be there yet, is.
+fn copy_of(path: &Path, places: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    let (there, real) = path
+        .ancestors()
+        .find_map(|a| Some((a, a.canonicalize().ok()?)))?;
+    let rest = path.strip_prefix(there).ok()?;
+    places.iter().find_map(|(from, to)| {
+        let inside = real.strip_prefix(from).ok()?.join(rest);
+        // Not joined to nothing, which would end it in a `/`.
+        Some(to.components().chain(inside.components()).collect())
+    })
 }
 
 /// Where the copy of `path` is, if it was copied.
@@ -121,17 +169,26 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
         .iter()
         .map(|(from, to)| (from.to_string_lossy(), to.to_string_lossy()))
         .collect();
+    let firsts: BTreeSet<char> = places
+        .iter()
+        .filter_map(|(f, _)| f.chars().next())
+        .collect();
     let mut out = String::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let here = places.iter().find(|(from, _)| {
-            let before = &text[..text.len() - rest.len()];
-            starts_a_path(before)
-                && rest.strip_prefix(&**from).is_some_and(|after| {
-                    let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
-                    !after.starts_with(goes_on)
-                })
+        // Most places start alike, and most of a text is in none.
+        let at = if firsts.contains(&c) {
+            &places[..]
+        } else {
+            &[]
+        };
+        let here = at.iter().find(|(from, _)| {
+            rest.strip_prefix(&**from).is_some_and(|after| {
+                let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+                !after.starts_with(goes_on)
+            })
         });
+        let here = here.filter(|_| starts_a_path(&text[..text.len() - rest.len()]));
         match here {
             Some((from, to)) => {
                 out.push_str(to);
@@ -244,5 +301,34 @@ mod tests {
         ] {
             assert_eq!(moved(text, &places), text);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_is_led_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (real, link) = (dir.join("data/app"), dir.join("app"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let lead = Lead::new(&real, Path::new("/c"), &[]);
+        let led = |text: String| lead.value(OsStr::new("OUT"), OsStr::new(&text));
+        let link = link.display();
+        assert_eq!(led(format!("{link}")), "/c");
+        assert_eq!(led(format!("{link}/new/out.txt")), "/c/new/out.txt");
+        assert_eq!(led(format!("file:{link}/db?mode=rw")), "file:/c/db?mode=rw");
+        assert_eq!(led(format!("file://{link}/a,{link}/b")), "file:///c/a,/c/b");
+        assert_eq!(led(format!("http:/{link}")), *format!("http:/{link}"));
+    }
+
+    #[test]
+    fn a_long_text_is_gone_through_once() {
+        let places: Vec<_> = (0..2000)
+            .map(|n| (format!("/app/{n}").into(), "/c".into()))
+            .collect();
+        let start = std::time::Instant::now();
+        moved(&"x".repeat(300_000), &places);
+        moved(&"x/app".repeat(2_000), &places);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 }
