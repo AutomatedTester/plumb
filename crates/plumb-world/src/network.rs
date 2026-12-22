@@ -212,6 +212,10 @@ struct State {
     flushing: bool,
     /// How many responses are held, waiting their turn.
     held: usize,
+    /// How many of those are still at their services.
+    pending: usize,
+    /// Asks the task to let the others go ahead of those.
+    let_by: bool,
     /// Whether the task is telling the browser a released response.
     sending: bool,
     /// Whether a released response is still on its way to the page.
@@ -287,6 +291,32 @@ impl Holder {
             {
                 let state = lock(&self.state);
                 if state.flushing || state.ended || (!state.sending && !state.delivering) {
+                    return;
+                }
+            }
+            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Lets the responses the gate has go ahead of those it still waits
+    /// for: call it when the services those are at wait for the clock.
+    /// Returns once each has been delivered (or [`RESPONSE_GRACE`] has
+    /// passed).
+    pub async fn let_by(&self) {
+        lock(&self.state).let_by = true;
+        self.resume.notify_one();
+        let deadline = tokio::time::Instant::now() + RESPONSE_GRACE;
+        loop {
+            let progress = self.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let state = lock(&self.state);
+                let ready = state.held > state.pending;
+                let going = state.let_by || ready || state.sending || state.delivering;
+                if state.ended || !going {
                     return;
                 }
             }
@@ -1187,8 +1217,9 @@ struct Held {
     key: (String, u64),
     /// How to tell the browser; `None` until its service answers.
     tell: Option<(&'static str, Value)>,
-    /// Whether it answers a declared poll, which holds nothing else up.
-    periodic: bool,
+    /// Whether it holds nothing else up while it is at its service: it
+    /// answers a declared poll, or was let by (see [`Holder::let_by`]).
+    aside: bool,
     what: String,
     /// Its place in `State::handled`.
     index: usize,
@@ -1550,7 +1581,7 @@ impl Task {
             let held = Held {
                 key,
                 tell: service.is_none().then_some((command, args)),
-                periodic,
+                aside: periodic,
                 what,
                 index,
             };
@@ -1560,7 +1591,7 @@ impl Task {
             } else {
                 self.queue.push_back(held);
             }
-            lock(&self.state).held = self.queue.len();
+            self.count();
             self.release().await;
             return Ok(());
         }
@@ -1662,6 +1693,7 @@ impl Task {
         let (command, args) = from_service(&key.0, answer);
         if let Some(held) = self.queue.iter_mut().find(|h| h.key == key) {
             held.tell = Some((command, args));
+            self.count();
         } else if self.documents.remove(&key) {
             let what = {
                 let state = lock(&self.state);
@@ -1685,6 +1717,10 @@ impl Task {
     /// before has been delivered, unless an action's input is being
     /// dispatched; all of them when the gate is stopping.
     async fn release(&mut self) {
+        if std::mem::take(&mut lock(&self.state).let_by) {
+            let pending = self.queue.iter_mut().filter(|h| h.tell.is_none());
+            pending.for_each(|h| h.aside = true);
+        }
         loop {
             let held = {
                 let mut state = lock(&self.state);
@@ -1694,7 +1730,7 @@ impl Task {
                 // One still at its service holds up those after it, except
                 // a poll. When the gate stops, none is waited for.
                 let ready = |h: &Held| h.tell.is_some() || state.flushing;
-                let next = self.queue.iter().position(|h| ready(h) || !h.periodic);
+                let next = self.queue.iter().position(|h| ready(h) || !h.aside);
                 let Some(held) = next
                     .filter(|&at| ready(&self.queue[at]))
                     .and_then(|at| self.queue.remove(at))
@@ -1702,6 +1738,7 @@ impl Task {
                     return;
                 };
                 state.held = self.queue.len();
+                state.pending -= usize::from(held.tell.is_none());
                 // Under the same lock as the check: `hold_responses` waits
                 // for this send.
                 state.sending = true;
@@ -1749,9 +1786,16 @@ impl Task {
         let before = self.queue.len();
         self.queue.retain(|h| h.key != key);
         if self.queue.len() != before {
-            lock(&self.state).held = self.queue.len();
+            self.count();
         }
         self.release().await;
+    }
+
+    /// Says how many responses are held.
+    fn count(&self) {
+        let mut state = lock(&self.state);
+        state.held = self.queue.len();
+        state.pending = self.queue.iter().filter(|h| h.tell.is_none()).count();
     }
 
     fn set_released(&mut self, key: Option<(String, u64)>) {

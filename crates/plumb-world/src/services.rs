@@ -144,6 +144,11 @@ pub trait Observer: Send + Sync {
     /// what the service did before it called.
     async fn calling(&self, _service: &str) {}
 
+    /// Before a page's request reaches its service: the time for what the
+    /// page asked for before it to settle, so that services hear a page's
+    /// requests one after another, in the order it sent them.
+    async fn asking(&self) {}
+
     /// Before the step that ends a call `service` was asked: the time to
     /// hear what it did to answer. `open` counts the calls to it that are
     /// still open, this one included.
@@ -173,6 +178,9 @@ pub struct OpenCall {
     pub trace_id: Option<String>,
     /// What its answer waits for, when a fault holds it.
     pub held: Option<Held>,
+    /// Whether it is a page's, and still waits for those before it (see
+    /// [`Observer::asking`]).
+    pub queued: bool,
 }
 
 /// What a held answer waits for.
@@ -321,6 +329,8 @@ struct Shared {
     state: Mutex<State>,
     sink: Sink,
     changed: watch::Sender<u64>,
+    /// Held by the page's request whose turn is next.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Shared {
@@ -380,6 +390,7 @@ impl ServiceGate {
             options,
             sink,
             changed,
+            turn: tokio::sync::Mutex::new(()),
         });
         let mut me = ServiceGate {
             shared: shared.clone(),
@@ -527,6 +538,15 @@ impl ServiceGate {
             headers,
             body: request.body,
         };
+        // A poll's place among the rest says nothing.
+        if !call.base.periodic {
+            let _turn = self.shared.turn.lock().await;
+            self.shared.sink.asking().await;
+            if let Some(open) = self.shared.lock().open.get_mut(&call.id) {
+                open.queued = false;
+            }
+            self.shared.notify();
+        }
         self.ended(call, asked).await
     }
 
@@ -1018,6 +1038,7 @@ impl<'a> Call<'a> {
             periodic: base.periodic,
             trace_id: base.origin.trace_id.clone(),
             held: None,
+            queued: from == BROWSER && !base.periodic,
         };
         state.open.insert(id, open);
         drop(state);
