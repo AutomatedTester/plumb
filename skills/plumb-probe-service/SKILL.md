@@ -5,21 +5,27 @@ description: Give a service its Plumb probe, so that runs record what it does an
 
 # Give a service its probe
 
-A slice is the set of services that run for real in a test. Without a probe,
-Plumb sees only a service's traffic: not its queries or its jobs, not when it
-is done, and its clock is the real one. So checks on it are refused, and two
-runs on the same inputs can differ. The probe is loaded when Plumb starts the
-service. The service's code does not change.
+Without a probe, Plumb sees only a service's traffic: not its queries, its
+jobs or when it is done, and its clock is the real one. So checks on it are
+refused, and two runs on the same inputs can differ. Plumb loads the probe
+when it starts the service, whose code does not change.
 
-You need a service declared in `[services]` in `plumb.toml`, in Node.js
-(20.6 or later) or Python (3.10 or later). No other runtime has a probe yet:
-leave such a service as it is, check its calls on the `network` stream, and
-say so.
+The service must be in `[services]` in `plumb.toml`. What its probe sees:
+
+| Runtime | Clock and random numbers | Requests served | Queries |
+| --- | --- | --- | --- |
+| Node.js 20.6 or later | yes | `http` and `https`, and so Express and the like | `pg` |
+| Python 3.10 or later | yes | aiohttp, `http.server`, `wsgiref`; not ASGI servers or gunicorn | asyncpg |
+| any other | no probe | | |
+
+What it does not see, check on the `network` stream, and tell the person. Do
+not change the service to suit the probe.
 
 {{only cli}}
 A session lives as long as its daemon. Start one with {{command up}} in the
 background, and add `--daemon` with the address it prints to every command
-below.
+below. Start it again after a change to `[world]` or to an environment
+variable: it reads both once.
 {{end}}
 
 ## Steps
@@ -36,23 +42,20 @@ below.
    ```
 
    {{value ErrorKind invalid_params}} with "runs without a probe" is what
-   this skill fixes. If the check passes or fails instead, the probe is
-   there: stop here.
+   this skill fixes. If the check is answered with a pass or a fail, the
+   service has its probe already: go to step 4.
 
 2. **Turn the probe on.** In `plumb.toml`, under `[services.<service>]`, set
    `runtime` to what the service runs on, and take out `probe = false`:
 
    ```toml
-   [services.pricing]
-   start = [".venv/bin/python", "-m", "pricing"]
    runtime = "python" # or "node"; "other" has no probe
    ```
 
-   A comment beside `probe = false` may say why it is off. If it does, ask
-   before you change it.
+   If a comment says why it is off, ask before you change it.
 
-3. **Prove that it records.** Start a new session as in step 1. Plumb reads
-   `plumb.toml` again for each one. Send a request that reaches the service,
+3. **Prove that it records.** Start a new session, which reads `[services]`
+   again. Send a request that reaches the service,
    either to it or to one that calls it, then ask again:
 
    ```text
@@ -62,8 +65,9 @@ below.
    {{call session.end {"session": "<session>"}}}
    ```
 
-   {{field assert.history outcome}} must be {{value Outcome pass}}. If the
-   session does not start, see "When the probe does not load".
+   {{field assert.history outcome}} must be {{value Outcome pass}}. If it
+   is not, look for its server in the table above. If the session does not
+   start, see "When the probe does not load".
 
 4. **Look for what the probe cannot see.** Read what that session recorded,
    by the {{field session.new run}} its first reply gave:
@@ -76,8 +80,8 @@ below.
      stays on real time. Tell the person which. Do not hide it.
    - A job from a queue, or a message the service waits on, is missing until
      the service's code reports it. See "Work the probe cannot see".
-   - Work on a schedule belongs in `periodic` in `plumb.toml`, so that no
-     test waits for it.
+   - Work on a schedule needs a name in `periodic` in `plumb.toml`, and the
+     service has to declare it under that name. Then no test waits for it.
 
 5. **Check that its answers are the same.** The service now runs on the
    test's clock and seeded random numbers:
@@ -110,20 +114,25 @@ below.
 
 | Plumb says | Why | Do |
 | --- | --- | --- |
-| "its probe never connected" | The start command drops the variables Plumb loads the probe with: `NODE_OPTIONS` for Node.js, `PYTHONPATH` for Python. `python -E`, `python -I`, `env -i` and a script that sets them again all do | Change `start`, or have the script add to the variable |
-| the same, and `start` is fine | `PLUMB_PROBE_NODE` or `PLUMB_PROBE_PYTHON` is set to a path with no probe | Correct it or unset it |
+| "its probe never connected" | The start command drops the variable that loads the probe: `NODE_OPTIONS` for Node.js, `PYTHONPATH` for Python. `python -E` does, and so does a script that sets it again | Change `start`, or have the script add to the variable |
+| the same, and `start` is fine | `PLUMB_PROBE_PYTHON` names a directory with no probe | Correct it or unset it |
 | "needs the Node.js probe" or "needs the Python probe" | Plumb cannot find its probe | Set `PLUMB_PROBE_NODE` to the built `dist/probe.js`, or `PLUMB_PROBE_PYTHON` to the directory that holds `plumb_probe` |
-| "exited (…) before it was ready" | The service itself failed. Its output is in the message | Fix that first |
+| "exited (…) before it was ready" | The service failed, and its output is in the message. If that says the probe's file was not found, `PLUMB_PROBE_NODE` is wrong | Fix that first |
+
+Those two variables are read where Plumb starts, not from the service's `env`.
 
 ## Work the probe cannot see
 
-The service says when such work starts and ends. In Node.js:
+The service says when such work starts and ends. In Node.js, with no package
+to install:
 
 ```ts
-import { declare, job } from "@plumb/probe-node";
-job("jobs", "order-email", id).queued(); // once the queueing is committed
-await job("jobs", "order-email", id).run(() => send(email));
-const done = declare("stock-feed"); // any other work; call done() when it ends
+const plumb = globalThis.__plumbService; // undefined without Plumb
+const email = plumb?.job("jobs", "order-email", id);
+email?.queued(); // once the queueing is committed
+await (email ? email.run(() => send(message)) : send(message));
+const done = plumb?.declare("stock-feed"); // any other work
+done?.(); // when it ends
 ```
 
 Python has the same two in `plumb_probe`, with `async with job(...).run():`.
@@ -133,9 +142,8 @@ process runs the job. Otherwise the service never settles.
 
 ## Never
 
-- Set `probe = false` to get past an error. It hides the service again.
-- Add a sleep, a retry or a longer timeout because a service is slow to
-  settle. Declare the work instead.
+- Set `probe = false` to get past an error.
+- Add a sleep or a retry because a service is slow to settle. Declare its work.
 - Read a {{value ErrorKind tool_error}} as a pass or a fail of the service.
 
 ## Done when

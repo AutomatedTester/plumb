@@ -17,7 +17,8 @@ includes requests that change something, such as an order or an email.
 
 ## Steps
 
-1. **Find what no tape answers.** Read the network events of the failed run:
+1. **Find what no tape answers.** A failed test's
+   {{field test.run items.reason}} names its run. Read its network events:
 
    ```text
    {{call timeline.query {"run": "<run>", "streams": ["network"]}}}
@@ -32,8 +33,8 @@ includes requests that change something, such as an order or an email.
    - It is always the same and not what is under test, such as a script or
      an image: a fixture in `[world.fixtures]` in `plumb.toml` is better.
 
-   A run that says `tape <file> is stale` has no refused request. The code
-   that answered has changed since, and the test still replays the old
+   A run that says `tape <file> is stale` may have no refused request. The
+   code that answered has changed since, and the test still replays the old
    answers. It is worth recording again if the change can alter an answer.
 
 {{only cli}}
@@ -41,12 +42,16 @@ includes requests that change something, such as an order or an email.
    `target/plumb/timelines/runs/<run>/run.json`.
 {{end}}
 
-2. **Get a person's word.** Unless a person asked for this recording, stop
-   and ask, naming the tests, each host outside `[services]` that will be
-   called, and any request that is not a `GET`. A refused request is not
-   permission to send it.
+2. **Get a person's word.** Recording runs every test of a package, not one,
+   and of each package whose name contains the text you give. So all of
+   their requests are sent for real. Unless a person asked for exactly that,
+   stop and ask. Name the packages, each host outside `[services]` that will
+   be called, and each request that is not a `GET`: those on the packages'
+   tapes now, and those that were refused. Say that a refused request can
+   hide later ones.
 
-3. **Record.** A daemon records when it was started to, and a session cannot
+3. **Record.** First check that `git status` shows no change under the
+   packages' `tapes/`: recording writes over them. Stop if it does. A daemon records when it was started to, and a session cannot
    turn it on. Name the package that owns the test, such as
    `npm:@acme/shop`:
 
@@ -61,11 +66,11 @@ includes requests that change something, such as an order or an email.
    ```
 
    This records only if Plumb was started with `--record-tapes`. If step 4
-   finds no changed tape, it was not: ask the person to start it so.
+   finds no changed tape, ask the person whether it was, and whether the
+   suite starts a daemon of its own that does not record.
 {{end}}
 
-   This runs every test of the package, so it rewrites every tape of the
-   package: step 4 puts the others back. Use
+   Use
    {{value test.run selection all}}, since
    {{value test.run selection affected}} skips a package that has not
    changed. The suite needs what it always needs, such as a database.
@@ -76,19 +81,25 @@ includes requests that change something, such as an order or an email.
    alone. {{value ErrorKind capability_denied}} naming
    {{value Capability record}} means that you may not record here: report it.
 
-4. **Read what was recorded.** A tape is written when its session ends, even
-   where the test then failed, so look before you trust it:
+4. **Read what was recorded.** A tape can be written even where its test then
+   failed, so look before you trust it:
 
-   - The run passed. If not, `git checkout` the tape and find out why.
-   - The run's `log` stream has no {{value ErrorKind tool_error}}: that is a request whose
-     answer did not make it onto the tape.
+   - Every item is {{value test.run items.outcome pass}}. If one is not, find
+     out why before you keep its tape.
+{{only cli}}
+   - Every run it made ended well. In `target/plumb/timelines/runs`, each
+     new `run.json` names its `test`, and its `outcome` is `pass`. For any
+     other, the run's log says what went wrong, such as an answer that did
+     not make it onto the tape:
 
      ```text
      {{call timeline.query {"run": "<run>", "streams": ["log"]}}}
      ```
 
-   - Which tapes changed. Put back each one nobody asked for, or list them for
-     the person if you cannot.
+{{end}}
+   - Which tapes changed. Put back each one nobody asked for: `git restore`
+     one that was committed, and delete one this recording made. If you
+     cannot, list them for the person.
    - Each changed status or body follows from a change in the code. One that
      does not is a bug the recording found: report it, and do not keep the
      tape.
@@ -96,17 +107,24 @@ includes requests that change something, such as an order or an email.
      it saw, whatever `[world.redact]` says. If there is any, do not commit
      the tape. Tell the person.
 
-5. **Replay it.** Run the same tests as they normally run, on a daemon that
-   does not record:
+5. **Replay it.** Run the same tests from their tapes, on a Plumb that does
+   not record.
 
-   ```text
+{{only cli}}
+   ```sh
    {{call test.run {"selection": "all", "filter": "<package>"}}}
    ```
+{{end}}
+{{only mcp}}
+   Not on this one: it would send every request again. Ask the person to
+   start Plumb without `--record-tapes` and run the package's tests there.
+{{end}}
 
    Every item must be {{value test.run items.outcome pass}}. If a request is
    refused now, the app asks for something else each time, such as a URL with
-   the time in it. Give the test's world a virtual clock and a seed. Do not
-   record until it happens to pass.
+   the time in it. Look in `[world]` for a real clock, and on the run's
+   `clock` stream for an `escaped` event. Do not record until it happens to
+   pass.
 
 6. **Hand it over for review.** Commit the tape with the change that needed
    it. An answer from a service is `provisional` until a person has read it.
@@ -126,5 +144,5 @@ includes requests that change something, such as an order or an email.
 ## Done when
 
 The tests pass from their tapes with nothing refused, the only changed tapes
-are the ones asked for, their answers are still `provisional`, and the person
-knows what changed on each.
+are the ones asked for, no `status` was edited by hand, and the person knows
+what changed on each.
