@@ -42,6 +42,13 @@ test("a promoted test runs in a session named after it and ends it", async () =>
   assert.deepEqual(todos, []);
 });
 
+test("a promoted browserless test starts a browserless session", async () => {
+  const caller = new Fake();
+  const { t } = context();
+  await runPromoted(t, caller, "prices", { test: "@app::prices", client: "none" }, async () => {});
+  assert.deepEqual(caller.calls[0]?.params, { test: "@app::prices", client: "none" });
+});
+
 test("an app failure fails the test, and the session still ends", async () => {
   const caller = new Fake();
   const { t } = context();

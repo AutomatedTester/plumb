@@ -96,6 +96,9 @@ pub enum HubEvent {
 /// A probe's answer to a command: its result, or why it could not.
 type Reply = oneshot::Receiver<Result<Value, String>>;
 
+/// What each process answered a clock command with, or why one could not.
+type States = ToolResult<Vec<(String, u64, ProbeClockState)>>;
+
 /// One connected process.
 struct Process {
     /// Tells this connection from a later one with the same service and
@@ -288,11 +291,50 @@ impl Hub {
     /// and waits for each to answer, all within one deadline. A refusal or
     /// a probe that does not answer in time is a tool error, and leaves the
     /// session's clock (which later processes start from) where it was.
-    pub async fn advance(
+    pub async fn advance(&self, session: &str, to_ms: f64) -> States {
+        let states = self
+            .ask(session, None, "move", |id| {
+                ServiceProbeCommand::ClockAdvance { id, to_ms }
+            })
+            .await?;
+        if let Some(s) = self.lock().sessions.get_mut(session) {
+            s.clock.now_ms = to_ms;
+        }
+        Ok(states)
+    }
+
+    /// Reads the clock of every process in `session`. A probe sends the
+    /// work it has to report before it replies, so once this returns no
+    /// work report sent before it is still on its way: settling asks this
+    /// before it believes [`Hub::idle`].
+    pub async fn now(&self, session: &str) -> States {
+        self.ask(session, None, "read", |id| ServiceProbeCommand::ClockNow {
+            id,
+        })
+        .await
+    }
+
+    /// Waits until every report the processes of one service had on their
+    /// way has arrived, as [`Hub::now`] does for all of them.
+    pub async fn caught_up(&self, session: &str, service: &str) -> ToolResult<()> {
+        self.ask(session, Some(service), "read", |id| {
+            ServiceProbeCommand::ClockNow { id }
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Sends every process in `session`, or only those of `service`, one
+    /// command and collects their
+    /// answers, all within one deadline. `verb` says in an error what a
+    /// probe could not do to its clock.
+    async fn ask(
         &self,
         session: &str,
-        to_ms: f64,
-    ) -> ToolResult<Vec<(String, u64, ProbeClockState)>> {
+        service: Option<&str>,
+        verb: &str,
+        command: impl FnOnce(u64) -> ServiceProbeCommand,
+    ) -> States {
         let (id, waiting) = {
             let mut state = self.lock();
             let id = state.next_id;
@@ -300,10 +342,13 @@ impl Hub {
             let s = state.sessions.get_mut(session).ok_or_else(|| {
                 ToolError::Internal(format!("no session {session} in the service hub"))
             })?;
-            let command = serde_json::to_string(&ServiceProbeCommand::ClockAdvance { id, to_ms })
-                .expect("a command");
+            let command = serde_json::to_string(&command(id)).expect("a command");
             let mut waiting = Vec::new();
+            let asked = |name: &str| service.map_or(true, |only| only == name);
             for ((service, pid), process) in s.processes.iter_mut() {
+                if !asked(service) {
+                    continue;
+                }
                 let (tx, rx) = oneshot::channel();
                 process.replies.insert(id, tx);
                 let _ = process.commands.send(Message::Text(command.clone().into()));
@@ -313,44 +358,41 @@ impl Hub {
         };
         let deadline =
             Instant::now() + Duration::from_millis(self.reply_timeout_ms.load(Ordering::Relaxed));
-        let result = self.collect(waiting, deadline).await;
+        let states = self.collect(waiting, verb, deadline).await;
         // Whatever happened, no process keeps waiting to answer this id.
-        let mut state = self.lock();
-        if let Some(s) = state.sessions.get_mut(session) {
+        if let Some(s) = self.lock().sessions.get_mut(session) {
             for process in s.processes.values_mut() {
                 process.replies.remove(&id);
             }
-            if result.is_ok() {
-                s.clock.now_ms = to_ms;
-            }
         }
-        result
+        states
     }
 
     async fn collect(
         &self,
         waiting: Vec<(String, u64, Reply)>,
+        verb: &str,
         deadline: Instant,
-    ) -> ToolResult<Vec<(String, u64, ProbeClockState)>> {
+    ) -> States {
         let mut states = Vec::new();
         for (service, pid, rx) in waiting {
             let result = match timeout_at(deadline, rx).await {
                 Ok(Ok(Ok(value))) => value,
                 Ok(Ok(Err(e))) => {
                     return Err(ToolError::Internal(format!(
-                        "service {service} (pid {pid}) could not move its clock: {e}"
+                        "service {service} (pid {pid}) could not {verb} its clock: {e}"
                     )))
                 }
                 Ok(Err(_)) => continue, // It went away: nothing left to move.
                 Err(_) => {
                     return Err(ToolError::Internal(format!(
-                        "service {service} (pid {pid}) did not move its clock in time"
+                        "service {service} (pid {pid}) did not {verb} its clock in time"
                     )))
                 }
             };
             let clock: ProbeClockState = serde_json::from_value(result).map_err(|e| {
                 ToolError::Internal(format!(
-                    "service {service} (pid {pid}) answered clock.advance with {e}"
+                    "service {service} (pid {pid}) answered a clock command with {e}"
                 ))
             })?;
             states.push((service, pid, clock));
