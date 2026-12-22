@@ -21,7 +21,7 @@ use plumb_protocol::{
 };
 use serde_json::{json, Value};
 
-pub use mark::{is_ours, MARK};
+pub use mark::{add as mark, is_ours, MARK};
 pub use protocol::Protocol;
 pub use render::Target;
 use render::{Context, Rendered};
