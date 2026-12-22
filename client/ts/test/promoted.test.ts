@@ -42,6 +42,13 @@ test("a promoted test runs in a session named after it and ends it", async () =>
   assert.deepEqual(todos, []);
 });
 
+test("a promoted browserless test starts a browserless session", async () => {
+  const caller = new Fake();
+  const { t } = context();
+  await runPromoted(t, caller, "prices", { test: "@app::prices", client: "none" }, async () => {});
+  assert.deepEqual(caller.calls[0]?.params, { test: "@app::prices", client: "none" });
+});
+
 test("an app failure fails the test, and the session still ends", async () => {
   const caller = new Fake();
   const { t } = context();
@@ -89,4 +96,12 @@ test("a session that fails to end after a passing body is a TODO", async () => {
   await runPromoted(t, caller, "pays", {}, async () => {});
   assert.equal(todos.length, 1);
   assert.match(todos[0] ?? "", /daemon gone/);
+});
+
+test("a promoted test's session records the inputs its test script runs on", async () => {
+  const caller = new Fake();
+  const { t } = context();
+  const depHash = `sha256:${"a".repeat(64)}`;
+  await runPromoted(t, caller, "pays", { test: "@app::pays", depHash }, async () => {});
+  assert.deepEqual(caller.calls[0]?.params, { test: "@app::pays", dep_hash: depHash });
 });

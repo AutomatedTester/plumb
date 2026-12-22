@@ -1636,6 +1636,7 @@ mod tests {
                 crate::cargo::TestRunner::Libtest,
             ))
             .with_adapter(Npm::new(root.canonicalize().unwrap()))
+            .with_adapter(Python::new(root.canonicalize().unwrap()))
             .with_adapter(Components::new(root.canonicalize().unwrap()));
         let g = d.graph().unwrap();
         let client = g.node("npm:@plumb/client").unwrap();
