@@ -398,7 +398,13 @@ var __plumbIdle = (() => {
   function installInputs(win, tracker, isChild, later) {
     const capture = { capture: true, passive: true };
     for (const type of COMMITTING_INPUTS) {
-      win.addEventListener(type, () => tracker.input(), capture);
+      win.addEventListener(
+        type,
+        (e) => {
+          if (e?.isTrusted !== false) tracker.input();
+        },
+        capture
+      );
     }
     if (!isChild) trackFrames(win, tracker, later);
     const held = (press, releases, reason) => {
