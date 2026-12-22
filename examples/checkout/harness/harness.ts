@@ -4,6 +4,8 @@
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
+// Its openSeeded starts a second daemon, on a copy of the repository made
+// of links, for a database with a bug in it.
 //
 // PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
 // fresh Postgres, the pricing and cart services, and the daemon runs with
@@ -86,20 +88,22 @@ async function startDaemon(path: string, children: ChildProcess[], cwd = repo): 
   return Promise.race([listening, exited]);
 }
 
-/** A repository like this one, but for `sql` as pricing's last migration:
- * everything else is a link to the real thing, its recorded runs included. */
-function seededRepo(sql: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "checkout-seeded-"));
+/** The migration `openSeeded` adds: last, as they apply in name order. */
+const SEEDED = "999_seeded.sql";
+
+/** Makes the empty directory `dir` a repository like this one, but for
+ * `sql` as pricing's last migration: everything else is a link to the real
+ * thing, its recorded runs included. */
+function seedRepo(dir: string, sql: string): void {
   for (const entry of readdirSync(repo)) {
     if (entry !== "plumb.toml") symlinkSync(join(repo, entry), join(dir, entry));
   }
   const migrations = "examples/checkout/db/pricing/migrations";
   cpSync(join(repo, migrations), join(dir, "seeded-migrations"), { recursive: true });
-  writeFileSync(join(dir, "seeded-migrations/999_seeded.sql"), sql);
+  writeFileSync(join(dir, "seeded-migrations", SEEDED), sql);
   const config = readFileSync(join(repo, "plumb.toml"), "utf8");
   if (!config.includes(`"${migrations}"`)) throw new Error(`plumb.toml does not name ${migrations}`);
   writeFileSync(join(dir, "plumb.toml"), config.replace(`"${migrations}"`, '"seeded-migrations"'));
-  return dir;
 }
 
 /** A caller that remembers the snapshot each new session reports. */
@@ -203,7 +207,9 @@ export interface ApiSuite {
 /** Registers setup and teardown for tests of the services' API. */
 export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
-  const seeded: { dir: string; client: PlumbClient }[] = [];
+  /** What `openSeeded` made: its repositories, and clients of their daemons. */
+  const dirs: string[] = [];
+  const clients: PlumbClient[] = [];
   let client: PlumbClient | undefined;
   let session: Session | undefined;
 
@@ -218,9 +224,9 @@ export function apiSuite(): ApiSuite {
   afterEach(finish);
   after(() => {
     client?.close();
-    for (const { client } of seeded) client.close();
+    for (const client of clients) client.close();
     for (const child of children) child.kill();
-    for (const { dir } of seeded) rmSync(dir, { recursive: true });
+    for (const dir of dirs) rmSync(dir, { recursive: true });
   });
 
   const begin = async (browserless: boolean, caller = client!) => {
@@ -240,10 +246,18 @@ export function apiSuite(): ApiSuite {
     start: () => begin(true),
     open: () => inBrowser(),
     async openSeeded(sql) {
-      const dir = seededRepo(sql);
+      const dir = mkdtempSync(join(tmpdir(), "checkout-seeded-"));
+      dirs.push(dir);
+      seedRepo(dir, sql);
       const client = await PlumbClient.connect(await startDaemon(bin!, children, dir));
-      seeded.push({ dir, client });
-      return inBrowser(client);
+      clients.push(client);
+      return inBrowser(client).catch((error: unknown) => {
+        // The test's own SQL is wrong, so the test fails: as a tool error it
+        // would only be a TODO, and stop checking anything unnoticed.
+        const detail = toolErrorOf(error);
+        if (detail?.includes(SEEDED)) throw new Error(`the seeded SQL did not apply: ${detail}`);
+        throw error;
+      });
     },
     finish,
     compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
