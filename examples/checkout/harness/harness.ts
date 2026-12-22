@@ -220,8 +220,9 @@ export interface ApiSuite {
   /** The same, with `sql` applied to pricing's database after its
    * migrations: a bug the test puts there on purpose. */
   openSeeded(sql: string): Promise<Checkout>;
-  /** Whether `service` still answers what the tapes say it answered. */
-  contract(service: string): Promise<Methods["contract.check"]["result"]>;
+  /** Whether what `service` answers (receiver), or asks other services
+   * (sender), still has the shape the tapes hold. */
+  contract(service: string, direction: Methods["contract.check"]["params"]["direction"]): Promise<Methods["contract.check"]["result"]>;
   /** Ends the running session, before the test does. */
   finish(): Promise<void>;
   /** Where two finished runs first differ, if they do. */
@@ -283,7 +284,7 @@ export function apiSuite(): ApiSuite {
         throw error;
       });
     },
-    contract: (service) => client!.call("contract.check", { service, direction: "receiver" }),
+    contract: (service, direction) => client!.call("contract.check", { service, direction }),
     finish,
     compare: (run, baseline) => client!.call("timeline.diverge", { run, baseline }),
   };
