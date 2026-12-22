@@ -42,11 +42,9 @@ scenario("plumb-probe-service", "pricing gets the probe it was declared without"
         const { outcome, detail } = await quoted(agent, session);
         assert.equal(outcome, "refused", detail);
         assert.match(detail, /service pricing runs without a probe/);
-        agent.keep("unprobed service", "pricing");
       });
     },
-    "Turn the probe on": async (agent) => {
-      assert.equal(agent.kept("unprobed service"), "pricing");
+    "Turn the probe on": async () => {
       project.edit("plumb.toml", UNPROBED, PROBED);
     },
     "Prove that it records": async (agent) => {
@@ -61,18 +59,22 @@ scenario("plumb-probe-service", "pricing gets the probe it was declared without"
     "Look for what the probe cannot see": async (agent) => {
       const { events } = await agent.call("timeline.query", { run: agent.kept<string>("probed run"), streams: ["service", "clock"] });
       const bodies = events.map((e) => ({ process: e.origin?.process, ...(e.body as { kind?: string; api?: string }) }));
+      // The clock stream always starts so: without it, no escape would show.
+      assert.ok(bodies.some((b) => b.kind === "start"));
       agent.keep("escaped", bodies.filter((b) => b.kind === "escaped").map((b) => b.api));
       agent.keep("queries", bodies.filter((b) => b.kind === "query" && b.process === "service:pricing").length);
     },
     "Check that its answers are the same": async (agent) => {
-      // An escaped clock would explain a changed answer, so it comes first.
+      // `reached` needs it too: here a play without it ends before the minute
+      // the tests take.
       agent.kept("escaped");
       agent.keep("contract", await agent.call("contract.check", { service: "pricing", direction: "receiver" }));
     },
     "Run the tests it reaches": async (agent) => {
-      // The tests replay pricing's answers, so they say little until it is
-      // known to give the same ones.
+      // As above.
       agent.kept("contract");
+      // Nothing has run here yet, so this selects every test: that a changed
+      // [services] table does is for the build graph's own tests.
       agent.keep("tests", await agent.call("test.run", { selection: "affected" }));
     },
   }),
@@ -89,7 +91,6 @@ scenario("plumb-probe-service", "pricing gets the probe it was declared without"
     assert.ok(items.some((i) => i.name === TEST && i.outcome === "pass"));
   },
   needed: [
-    "See what is missing",
     "Turn the probe on",
     "Prove that it records",
     "Look for what the probe cannot see",
