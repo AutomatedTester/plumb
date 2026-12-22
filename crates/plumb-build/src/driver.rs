@@ -68,6 +68,10 @@ pub struct Driver {
 /// The `PLUMB_URL` tests in a copy get: nothing listens there.
 pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
 
+/// `1` where a daemon records tapes, and for all it runs (`spec/agents.md`,
+/// "Capabilities").
+const RECORD_TAPES: &str = "PLUMB_RECORD_TAPES";
+
 impl Driver {
     /// A driver with no adapters, keeping its state in `target/plumb`.
     pub fn new(root: impl Into<PathBuf>) -> Driver {
@@ -93,10 +97,13 @@ impl Driver {
     /// the copy where the environment names this repository, or one of the
     /// other `places` that were copied, and to no
     /// daemon: one that serves this repository would not show it the copy.
+    /// It records no tapes: what runs in a copy may be broken on purpose, and
+    /// recording asks the real services.
     pub fn for_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
         let mut driver = Driver::new(root);
         let lead = Lead::new(&self.root, &driver.root, places);
-        driver.commands = self.commands.apart(lead.set("PLUMB_URL", NO_DAEMON));
+        let lead = lead.set("PLUMB_URL", NO_DAEMON).set(RECORD_TAPES, "");
+        driver.commands = self.commands.apart(lead);
         driver.with_adapters_found()
     }
 
@@ -267,7 +274,7 @@ impl Driver {
                 if let Some(last) = results
                     .nodes
                     .get(&node.id)
-                    .filter(|r| r.hash == node.hash && r.passed())
+                    .filter(|r| r.hash == node.hash && r.stands())
                 {
                     let reason = format!("unchanged at {}; passed last run", node.hash);
                     slots.push(Some(
@@ -457,7 +464,8 @@ impl Driver {
             let world = config.world.clone().unwrap_or_default();
             targets.extend(world::targets(&self.root, &world, &known)?);
         }
-        config.apply(&self.root, &mut targets)?;
+        let recording = std::env::var_os(RECORD_TAPES).is_some_and(|v| v == "1");
+        config.apply(&self.root, &mut targets, recording)?;
         Ok((targets, owner))
     }
 
@@ -706,7 +714,8 @@ impl Config {
         }
     }
 
-    fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
+    /// `recording`: the daemon the tests run on, or start, records tapes.
+    fn apply(&self, root: &Path, targets: &mut [Target], recording: bool) -> ToolResult<()> {
         // A fixture that a target builds needs no edge back to it: that
         // would make one node of the two.
         let builds = |t: &Target| t.id.starts_with(world::FIXTURE) && !t.deps.is_empty();
@@ -743,6 +752,11 @@ impl Config {
                 t.deps.extend(used);
                 let slices = services::used_by(&world, &self.services(), id)?;
                 t.deps.extend(slices);
+                // Real services answer its tests, or they skip, so what
+                // they find says nothing of a run from tapes.
+                if recording {
+                    t.stamps.push("records tapes".into());
+                }
             }
             for var in &extra.env {
                 t.stamps.push(match std::env::var(var) {
@@ -832,6 +846,17 @@ impl NodeResult {
         self.items
             .iter()
             .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
+    }
+
+    /// Whether it passed and need not run again on the same inputs. A suite
+    /// reports a tool error, such as a capability it was denied, as a TODO
+    /// that names it, which reads as skipped: that test has yet to run.
+    fn stands(&self) -> bool {
+        let could_not_run = |i: &RunItem| {
+            let reason = i.reason.as_deref().unwrap_or_default();
+            i.outcome == ItemOutcome::Skipped && reason.starts_with("tool_error:")
+        };
+        self.passed() && !self.items.iter().any(could_not_run)
     }
 }
 
