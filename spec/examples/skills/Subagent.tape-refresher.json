@@ -1,0 +1,10 @@
+{
+  "name": "plumb-tape-refresher",
+  "description": "Records tapes again from the real services. Use only when a person asks for it.",
+  "prompt": "Record the tapes you were asked for with {{tool test.run}}, then list what changed in them.\n",
+  "skills": ["plumb-refresh-tapes"],
+  "methods": ["test.run", "contract.check", "handle.read"],
+  "capabilities": ["record", "pass_through"],
+  "started_by": "person",
+  "record_tapes": true
+}

@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plumb.dev/spec/skills.schema.json",
+  "title": "Plumb agent skills",
+  "description": "What Plumb ships for the agents of a project that uses it: skills, subagents and the managed block in AGENTS.md. See spec/skills.md.",
+  "$defs": {
+    "Name": {
+      "description": "A skill's or subagent's name: plumb- and then lowercase words joined by single hyphens, so it never collides with a project's own. A skill's is also its folder's name and its MCP prompt's.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^plumb(-[a-z0-9]+)+$"
+    },
+    "Description": {
+      "description": "What it does and when to use it, on one line. An agent reads only this when it decides, so it names the situation.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\r\\n]+$"
+    },
+    "SkillHeader": {
+      "description": "The front matter of a skill's source, skills/<name>/SKILL.md.",
+      "type": "object",
+      "required": ["name", "description"],
+      "properties": {
+        "name": { "$ref": "#/$defs/Name" },
+        "description": { "$ref": "#/$defs/Description" }
+      },
+      "additionalProperties": false
+    },
+    "Subagent": {
+      "description": "One subagent's source, skills/subagents/<name>.toml. prompt is its instructions, with references as in a skill. skills are the skills it is given, written out for MCP after the prompt. methods are the protocol methods its host lets it call. capabilities are the most any of its sessions may be granted, which the daemon enforces. started_by says whether an agent may start it on its own or only a person who asks for it. record_tapes starts its daemon recording tapes, which needs the record capability.",
+      "type": "object",
+      "required": ["name", "description", "prompt", "skills", "methods", "capabilities", "started_by"],
+      "properties": {
+        "name": { "$ref": "#/$defs/Name" },
+        "description": { "$ref": "#/$defs/Description" },
+        "prompt": { "type": "string", "minLength": 1 },
+        "skills": { "type": "array", "items": { "$ref": "#/$defs/Name" }, "uniqueItems": true },
+        "methods": {
+          "type": "array",
+          "items": { "$ref": "protocol.schema.json#/$defs/Method" },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "capabilities": {
+          "type": "array",
+          "items": { "$ref": "protocol.schema.json#/$defs/Capability" },
+          "uniqueItems": true
+        },
+        "started_by": { "enum": ["agent", "person"] },
+        "record_tapes": { "type": "boolean" }
+      },
+      "if": { "properties": { "record_tapes": { "const": true } }, "required": ["record_tapes"] },
+      "then": { "properties": { "capabilities": { "contains": { "const": "record" } } } },
+      "additionalProperties": false
+    },
+    "BlockMarkers": {
+      "description": "The lines that open and close the block plumb init manages in AGENTS.md and CLAUDE.md, in that order. Each is a whole line.",
+      "const": ["<!-- plumb:begin -->", "<!-- plumb:end -->"]
+    }
+  }
+}
