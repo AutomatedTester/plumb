@@ -13,7 +13,8 @@
 //! In record mode a `network.addDataCollector` keeps request and response
 //! bodies, and
 //! each recorded exchange is written once its `network.responseCompleted`
-//! arrives. An open world (`network = "open"`) intercepts nothing.
+//! arrives. In replay one keeps the bodies of requests, for the gate to compare
+//! with the taped ones. An open world (`network = "open"`) intercepts nothing.
 //!
 //! In replay the responses the gate gives itself (fixtures, tapes) are
 //! held and released one at a time in request order, and none while
@@ -60,7 +61,7 @@ use tokio::{
 
 use crate::{
     gate::{Decision, Gate, Mode},
-    services::{Answer, PageRequest, SendError, ServiceGate, BROWSER},
+    services::{self, Answer, PageRequest, SendError, ServiceGate, BROWSER},
     tape,
 };
 
@@ -166,6 +167,19 @@ pub struct Handled {
     pub verdict: Verdict,
     /// True when it matched a declared poll.
     pub periodic: bool,
+    /// How it differs from the taped request whose answer it was given.
+    pub differs: Option<String>,
+    /// Whether a tape answered it though its body could not be read, so the
+    /// two were not compared.
+    pub unread: bool,
+}
+
+impl Handled {
+    /// The request and how it differs from the taped one, if it does.
+    fn unrecorded(&self) -> Option<String> {
+        let how = self.differs.as_ref()?;
+        Some(format!("{} {} ({how})", self.method, self.url))
+    }
 }
 
 /// What the interceptor did, once stopped.
@@ -260,6 +274,22 @@ impl Verdicts {
             .rev()
             .find(|h| h.request == request && h.redirect_count == redirect_count)
             .cloned()
+    }
+
+    /// The requests so far that differ from the taped ones whose answers they
+    /// were given, each `METHOD url (how)`.
+    pub fn unrecorded(&self) -> Vec<String> {
+        let state = lock(&self.0);
+        state
+            .handled
+            .iter()
+            .filter_map(Handled::unrecorded)
+            .collect()
+    }
+
+    /// Whether a tape answered a request so far whose body could not be read.
+    pub fn unread(&self) -> bool {
+        lock(&self.0).handled.iter().any(|h| h.unread)
     }
 }
 
@@ -501,8 +531,9 @@ impl Interceptor {
                 Err(_) => collect(json!(["response"])).await?,
             };
             me.collector = collector["collector"].as_str().map(str::to_owned);
-        } else if services.is_some() {
-            // What a page sends to a service has to be handed on.
+        } else if services.is_some() || sends_bodies(options.tape.as_ref()) {
+            // What a page sends to a service has to be handed on, and what a
+            // tape answers is compared with what the tape recorded.
             let collector = bidi
                 .command(
                     "network.addDataCollector",
@@ -511,8 +542,16 @@ impl Interceptor {
                         "maxEncodedDataSize": MAX_RECORDED_BODY,
                     })),
                 )
-                .await?;
-            me.collector = collector["collector"].as_str().map(str::to_owned);
+                .await;
+            match collector {
+                Ok(collector) => {
+                    request_bodies = true;
+                    me.collector = collector["collector"].as_str().map(str::to_owned);
+                }
+                Err(e) if services.is_some() => return Err(e.into()),
+                // The run says that bodies could not be read.
+                Err(_) => {}
+            }
         }
         let subscribed = bidi
             .command("session.subscribe", scope(json!({"events": wanted})))
@@ -571,9 +610,15 @@ impl Interceptor {
     /// first URL with a network origin sets it, and later calls change
     /// nothing; one with none, such as `about:blank`, sets nothing.
     pub fn set_app_origin(&self, url: &str) {
-        let mut state = lock(&self.state);
-        if state.app_origin.is_none() {
-            state.app_origin = tape::app_origin(url);
+        let app = {
+            let mut state = lock(&self.state);
+            if state.app_origin.is_none() {
+                state.app_origin = tape::app_origin(url);
+            }
+            state.app_origin.clone()
+        };
+        if let (Some(services), Some(app)) = (&self.services, app) {
+            services.set_app_origin(&app);
         }
     }
 
@@ -954,6 +999,12 @@ fn continue_with(request: &str, headers: &Value, traceparent: Option<&str>) -> V
 fn escaped(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
+}
+
+/// Whether a replay of `tape` can be asked for something with a body.
+fn sends_bodies(tape: Option<&Tape>) -> bool {
+    let mut entries = tape.iter().flat_map(|t| &t.entries);
+    entries.any(|e| has_request_body(&e.request.method))
 }
 
 /// The value of a BiDi header list's first header named `name`, as text.
@@ -1504,9 +1555,15 @@ impl Task {
             // The browser's own favicon request is no part of the page.
             .filter(|_| !is_browser_favicon(params))
             .and_then(|s| s.names(&url).map(|named| (s, named)));
+        let (mut differs, mut unread) = (None, false);
         let decision = match &service {
             // Nothing else answers for it.
             Some(_) => Ok(Decision::Open),
+            None if self.gate.asks_tape(&method, &url) => {
+                let sent = self.sent(request, &method, &url).await;
+                unread = sent.is_none();
+                self.gate.decide_sent(&method, &url, sent.as_ref())
+            }
             None => self.gate.decide(&method, &url),
         };
         let favicon = is_browser_favicon(params)
@@ -1531,7 +1588,11 @@ impl Task {
                     ),
                 }
             }
-            Ok(Decision::Tape { entry }) => {
+            Ok(Decision::Tape {
+                entry,
+                differs: how,
+            }) => {
+                differs = how;
                 let tape = self.tape.as_ref().expect("a tape decision has a tape");
                 (
                     Verdict::Answered(Some(AnsweredBy::Tape {
@@ -1598,6 +1659,8 @@ impl Task {
             url,
             verdict,
             periodic,
+            differs,
+            unread,
         };
         // In place before the browser hears it, so a recorder that sees the
         // request's response or error finds it (see `Verdicts::of`).
@@ -1693,7 +1756,9 @@ impl Task {
         key: (String, u64),
         index: usize,
     ) {
-        let body = self.request_body(request, &asked.method, &asked.headers);
+        let kind = asked.headers.get("content-type");
+        let kind = kind.and_then(|k| k.to_str().ok()).unwrap_or_default();
+        let body = self.request_body(request, &asked.method, kind);
         match body.await {
             Ok(body) => asked.body = body,
             Err(why) => {
@@ -1726,12 +1791,30 @@ impl Task {
         }
     }
 
+    /// A request the browser holds as a tape would keep it, for the gate to
+    /// compare: `None` when its body cannot be read.
+    async fn sent(&self, request: &Value, method: &str, url: &str) -> Option<TapeRequest> {
+        if has_request_body(method) && !self.request_bodies {
+            return None;
+        }
+        let kind = header(&request["headers"], "content-type");
+        let body = self.request_body(request, method, kind.unwrap_or_default());
+        let (body, encoding) = services::tape_body(&body.await.ok()?);
+        Some(TapeRequest {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: recorded_request_headers(&request["headers"]),
+            body,
+            encoding,
+        })
+    }
+
     /// The body of a request the browser holds, or why it cannot be had.
     async fn request_body(
         &self,
         request: &Value,
         method: &str,
-        headers: &HeaderMap,
+        content_type: &str,
     ) -> Result<Bytes, String> {
         if !has_request_body(method) {
             return Ok(Bytes::new());
@@ -1743,11 +1826,8 @@ impl Task {
         }
         let got = self.owner.bidi().command("network.getData", data);
         match tokio::time::timeout(REQUEST_BODY_WAIT, got).await {
-            Ok(Ok(got)) => {
-                let kind = headers.get("content-type").and_then(|k| k.to_str().ok());
-                page_body(&got["bytes"], size, kind.unwrap_or_default())
-                    .ok_or_else(|| "the browser does not say how it encoded the body".into())
-            }
+            Ok(Ok(got)) => page_body(&got["bytes"], size, content_type)
+                .ok_or_else(|| "the browser does not say how it encoded the body".into()),
             // A request without a body has no data to get.
             Ok(Err(_)) if size == 0 => Ok(Bytes::new()),
             Ok(Err(e)) => Err(format!("its {size}-byte body could not be passed on: {e}")),

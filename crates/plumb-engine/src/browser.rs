@@ -198,8 +198,8 @@ struct Live {
     gate: tokio::sync::Mutex<Option<SessionGate>>,
     /// The services running behind the page, if its world names a slice.
     slice: Mutex<Option<Arc<slice::Live>>>,
-    /// How many refused requests a check has already failed for.
-    refusals_told: std::sync::atomic::AtomicUsize,
+    /// Which requests that fail the test a check has already named.
+    told: verdict::Told,
     /// The URL the session last opened its app at, whose origin a
     /// component's harness page opens on.
     app_url: Mutex<Option<String>>,
@@ -581,6 +581,18 @@ impl Browsers {
         })
     }
 
+    /// The session's requests so far, and the calls of the services behind it,
+    /// that its tape did not record: each named with how it differs.
+    pub(crate) fn unrecorded(&self, session: &Session) -> Vec<String> {
+        let Some(live) = self.live_of(&session.id) else {
+            return Vec::new();
+        };
+        let page = live.writer.annotator.get().map(|a| a.unrecorded());
+        let mut all = page.unwrap_or_default();
+        all.extend(live.slice().iter().flat_map(|s| s.unrecorded()));
+        all
+    }
+
     /// The tape entries that answered the session's requests so far, and
     /// the calls of the services behind it: empty for a session with no
     /// browser or no gate, `None` when its gate records.
@@ -808,7 +820,7 @@ impl Browsers {
             clock,
             gate: tokio::sync::Mutex::new(gate),
             slice: running,
-            refusals_told: std::sync::atomic::AtomicUsize::new(0),
+            told: verdict::Told::default(),
             app_url: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
             open_world,
@@ -864,12 +876,13 @@ impl Browsers {
             slice.close().await;
         }
         // The gate first: it answers what it still holds, and the recorder
-        // then writes those answers. A refused request fails the test,
+        // then writes those answers. A refused request fails the test, as
+        // one its tape did not record can,
         // whether or not a check saw it.
         let gate = live.gate.lock().await.take();
         if let Some(gate) = gate {
             let finished = gate.finish().await;
-            if !finished.refused.is_empty() {
+            if finished.failed {
                 live.verdict.fail();
             }
             for what in &finished.relies_on {
@@ -1599,9 +1612,9 @@ fn to_body(value: &impl serde::Serialize) -> ToolResult<Value> {
 /// A failed check names the frame and tree it failed on, after any events
 /// it already named; a failed lookup leaves them as the run's last events.
 impl Live {
-    /// Fails a passing check when the app asked for requests nothing in
-    /// `[world]` answers since the last check that said so: the test fails
-    /// with their names (`spec/world.md`).
+    /// Fails a passing check when the app made requests that fail the test,
+    /// such as those nothing in `[world]` answers, since the last check that
+    /// said so: the test fails with their names (`spec/world.md`).
     async fn with_refusals(
         &self,
         result: EngineResult<AssertResult>,
@@ -1612,13 +1625,10 @@ impl Live {
         if let Some(slice) = self.slice() {
             slice.with_refusals(&mut assert);
         }
-        let refused = match self.gate.lock().await.as_ref() {
-            Some(gate) => gate.refused(),
-            None => return Ok(assert),
-        };
-        let told = self.refusals_told.swap(refused.len(), Ordering::SeqCst);
-        let new = refused.get(told..).unwrap_or_default();
-        verdict::with_refusals(&mut assert, new);
+        if let Some(gate) = self.gate.lock().await.as_ref() {
+            let (refused, unrecorded) = (gate.refused(), gate.unrecorded());
+            self.told.fail(&mut assert, &refused, &unrecorded);
+        }
         Ok(assert)
     }
 }

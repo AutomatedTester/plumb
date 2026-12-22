@@ -761,7 +761,9 @@ impl Engine for Wired {
     }
 
     /// A session whose app reached a pass-through host cannot be promoted:
-    /// its test would need the real network, which no tape replays.
+    /// its test would need the real network, which no tape replays. Nor can
+    /// one that asked its tape for what that did not record: the answer was to
+    /// another request.
     async fn promote_to(
         &self,
         session: &Session,
@@ -791,6 +793,18 @@ impl Engine for Wired {
                 }),
                 why: Some("a session whose requests are all fixtures or tape".into()),
             }]));
+        }
+        let mut unrecorded = self.browsers.unrecorded(session);
+        unrecorded.extend(self.slices.unrecorded(session));
+        if let Some(first) = unrecorded.first() {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "the session's tape answered {first}, a request it did not record, so a test \
+                     made from it would hold an answer to another one: record the tape again, or \
+                     undo what changed the request, and repeat the session's steps"
+                ),
+            ));
         }
         promote::target(&self.root, session, params)
     }

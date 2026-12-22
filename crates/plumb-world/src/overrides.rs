@@ -23,6 +23,8 @@ pub fn for_test(world: &World, test: &str) -> World {
             let mine = out.tapes.get_or_insert_with(Default::default);
             replace(&mut mine.dir, &tapes.dir);
             replace(&mut mine.slice, &tapes.slice);
+            replace(&mut mine.requests, &tapes.requests);
+            replace(&mut mine.varies, &tapes.varies);
         }
         replace(&mut out.pass_through, &o.pass_through);
         replace(&mut out.polls, &o.polls);
