@@ -15,7 +15,8 @@ use plumb_daemon::{
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertResult,
-        AssertStateParams, Error, ErrorKind, Method, Outcome, SessionPromoteParams,
+        AssertStateParams, ComponentMountParams, ComponentMountResult, Error, ErrorKind,
+        HttpOutcome, HttpSendParams, HttpSendResult, Method, Outcome, SessionPromoteParams,
         SessionSnapshot, SnapshotInfo, SnapshotRestoreParams, TimelineQueryParams, TreeDiff,
     },
     timeline::{Event, Stream},
@@ -59,6 +60,34 @@ impl Engine for App {
     async fn app_open(&self, s: &Session, p: AppOpenParams) -> EngineResult<AppOpenResult> {
         self.log(s, format!("open {}", p.url));
         Ok(AppOpenResult { version: 1 })
+    }
+
+    async fn http_send(&self, s: &Session, p: HttpSendParams) -> EngineResult<HttpSendResult> {
+        self.log(s, format!("send {} {} {}", p.service, p.method, p.path));
+        Ok(HttpSendResult {
+            outcome: HttpOutcome::Answered,
+            status: Some(201),
+            headers: None,
+            body: None,
+            text: None,
+            failure: None,
+            seq: 0,
+            bytes: 0,
+            handles: vec![],
+        })
+    }
+
+    async fn component_mount(
+        &self,
+        s: &Session,
+        p: ComponentMountParams,
+    ) -> EngineResult<ComponentMountResult> {
+        self.log(s, format!("mount {}", p.component));
+        Ok(ComponentMountResult {
+            version: 1,
+            url: format!("http://shop.test/__plumb/components/{}", p.component),
+            seq: 0,
+        })
     }
 
     async fn act(&self, s: &Session, p: ActPerformParams) -> EngineResult<ActPerformResult> {
@@ -584,4 +613,37 @@ async fn a_replayed_action_that_fails_ends_the_fork_and_points_to_divergence() {
     assert_eq!(e.data.next[0].method, Method::TimelineDiverge);
     let started = engine.0.started.lock().unwrap().last().unwrap().id.clone();
     assert!(engine.0.ended.lock().unwrap().contains(&started));
+}
+
+#[tokio::test]
+async fn a_fork_replays_requests_sent_and_components_mounted() {
+    let engine = App::default();
+    let daemon = Daemon::new(engine.clone());
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = r["session"].as_str().unwrap();
+    for (method, params) in [
+        (
+            Method::HttpSend,
+            json!({"session": s, "service": "cart", "method": "POST", "path": "/items", "body": {"sku": "tea"}}),
+        ),
+        (
+            Method::ComponentMount,
+            json!({"session": s, "component": "Basket", "props": {"items": 1}}),
+        ),
+    ] {
+        call(&daemon, method, params).await.unwrap();
+    }
+    call(&daemon, Method::SessionEnd, json!({"session": s}))
+        .await
+        .unwrap();
+    let f = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f["replayed"], 2, "{f}");
+    let log = engine.events.lock().unwrap()[f["run"].as_str().unwrap()].clone();
+    assert_eq!(log, ["send cart POST /items", "mount Basket"]);
 }
