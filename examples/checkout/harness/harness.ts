@@ -4,9 +4,9 @@
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
-// Its openSeeded and startUnprobed start another daemon, on a copy of the
-// repository made of links: with a bug in a database, or without pricing's
-// probe.
+// Its openSeeded, startUnprobed and startTraced start another daemon, on a
+// copy of the repository made of links: with a bug in a database, without
+// pricing's probe, or with OpenTelemetry in its place.
 //
 // PLUMB_CHECKOUT_RECORD=1 (npm run record) records the tapes instead: the
 // daemon runs with --record-tapes, starts the services of the slice each
@@ -218,6 +218,9 @@ export interface ApiSuite {
   openSeeded(sql: string): Promise<Checkout>;
   /** `start`, with pricing run without its probe (`probe = false`). */
   startUnprobed(): Promise<Session>;
+  /** The same, with pricing run under OpenTelemetry's own launcher, as a
+   * service that uses it already would be. */
+  startTraced(): Promise<Session>;
   /** Whether what `service` answers (receiver), or asks other services
    * (sender), still has the shape the tapes hold. */
   contract(service: string, direction: Methods["contract.check"]["params"]["direction"]): Promise<Methods["contract.check"]["result"]>;
@@ -276,12 +279,26 @@ export function apiSuite(): ApiSuite {
     clients.push(client);
     return client;
   };
+  const pricing = "[services.pricing]\nstart = [";
+  const launcher = '".venv/bin/opentelemetry-instrument", ';
   let unprobed: Promise<PlumbClient> | undefined;
+  let traced: Promise<PlumbClient> | undefined;
   return {
     start: () => begin(true),
     async startUnprobed() {
       unprobed ??= elsewhere((dir) => linkRepo(dir, "[services.pricing]\n", "[services.pricing]\nprobe = false\n"));
       return begin(true, await unprobed);
+    },
+    async startTraced() {
+      traced ??= elsewhere((dir) => linkRepo(dir, pricing, pricing.replace("\n", "\nprobe = false\n") + launcher));
+      return begin(true, await traced).catch((error: unknown) => {
+        // OpenTelemetry comes with pricing's test extra. Without it pricing
+        // does not start: as a tool error that would only be a TODO, and
+        // nobody would notice that no span is checked any more.
+        const detail = toolErrorOf(error);
+        if (detail && /cannot start service pricing|service pricing exited/.test(detail)) throw new Error(`pricing did not start under OpenTelemetry (plumb build py:checkout-pricing installs it): ${detail}`);
+        throw error;
+      });
     },
     open: () => inBrowser(),
     async openSeeded(sql) {

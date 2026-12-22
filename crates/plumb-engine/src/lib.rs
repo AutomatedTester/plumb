@@ -764,6 +764,11 @@ impl Engine for Wired {
 
     /// A session whose app reached a pass-through host cannot be promoted:
     /// its test would need the real network, which no tape replays.
+    fn starts_empty(&self, test: Option<&str>) -> EngineResult<bool> {
+        let world = world::for_session(self.world.now()?.as_ref(), test);
+        Ok(world.map_or(true, |w| w.snapshot.is_none()))
+    }
+
     async fn promote_to(
         &self,
         session: &Session,
@@ -803,7 +808,7 @@ impl Engine for Wired {
         ceiling: &[Capability],
     ) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        let (world, tapes) = (self.world.now()?, self.browsers.tapes());
+        let world = self.world.now()?;
         let (browser, ceiling) = (self.browsers.options(), ceiling.to_vec());
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
@@ -812,10 +817,7 @@ impl Engine for Wired {
                 browser,
                 ceiling: &ceiling,
             };
-            let recorded = gaps::Recorded {
-                store: &store,
-                tapes,
-            };
+            let recorded = gaps::Recorded { store: &store };
             gaps::gaps(&driver, recorded, &beside, &root, world.as_ref(), &params)
         })
         .await

@@ -864,3 +864,23 @@ async fn a_session_s_run_records_the_dep_hash_it_was_given() {
     wired.session_ended(&session).await.unwrap();
     assert_eq!(wired.run_info("r-1").unwrap().dep_hash, Some(hash));
 }
+
+#[tokio::test]
+async fn a_session_starts_empty_unless_its_world_names_a_snapshot() {
+    let one = "[world]\n[[world.overrides]]\ntests = \"@x/app::cart*\"\nsnapshot = \"full\"\n[world.snapshots.full]\nsetup = \"full.ts\"\n";
+    let all = "[world]\nsnapshot = \"full\"\n[world.snapshots.full]\nsetup = \"full.ts\"\n";
+    for (toml, cart, pays, none) in [
+        ("", true, true, true),
+        (one, false, true, true),
+        (all, false, false, false),
+    ] {
+        let dir = repo(toml);
+        let engine = engine(dir.path(), None);
+        assert_eq!(
+            engine.starts_empty(Some("@x/app::cart opens")).unwrap(),
+            cart
+        );
+        assert_eq!(engine.starts_empty(Some("@x/app::pays")).unwrap(), pays);
+        assert_eq!(engine.starts_empty(None).unwrap(), none);
+    }
+}

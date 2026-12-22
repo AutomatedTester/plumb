@@ -253,6 +253,12 @@ pub trait Engine: Send + Sync + 'static {
         ni("contract.check")
     }
 
+    /// Whether a browser session for `test`, or for no test, starts empty:
+    /// plumb.toml's `[world]` names no snapshot for it to start from.
+    fn starts_empty(&self, _test: Option<&str>) -> EngineResult<bool> {
+        Ok(true)
+    }
+
     /// Where `session.promote` writes a session's test: its path relative
     /// to plumb.toml (`params.path` when given, else one beside the
     /// package's other suites), its name as `RunItem::name` will give it,

@@ -1201,6 +1201,15 @@ impl Daemon {
                 }
                 let params: SessionPromoteParams = decode(method, params)?;
                 let steps = entry.steps.lock().expect("steps lock").clone();
+                // Before a failed step, whose fork would be restored as well.
+                let restored = steps
+                    .iter()
+                    .find(|s| s.method == Method::SnapshotRestore)
+                    .and_then(|s| s.params.get("id")?.as_str())
+                    .or(entry.start.as_deref());
+                if let Some(id) = restored {
+                    return Err(from_snapshot(&**engine, session, id)?);
+                }
                 if let Some(step) = steps.iter().find(|s| s.failed) {
                     // Written, the call would fail the test; left out, what
                     // came after it would act on a page the test never had.
@@ -1224,6 +1233,17 @@ impl Daemon {
                     }]));
                 }
                 let target = engine.promote_to(session, &params).await?;
+                if session.client == SessionClient::Browser
+                    && !engine.starts_empty(Some(&target.test))?
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidParams,
+                        format!(
+                            "plumb.toml's [world] starts {:?} from a snapshot, and this session did not start from it, so the test would repeat its steps on top of it: promote it under a name whose world names no snapshot",
+                            target.test
+                        ),
+                    ));
+                }
                 let code = promote::typescript(
                     &Header {
                         name: &params.name,
@@ -1261,6 +1281,47 @@ impl Daemon {
             _ => unreachable!("{} is not a session call", method.as_str()),
         }
     }
+}
+
+/// Why a session restored from snapshot `id` is not promoted: only this
+/// machine has the snapshot, and only the project's own harness can build
+/// it again. The next call starts a session that is not restored again.
+fn from_snapshot<E: Engine + ?Sized>(
+    engine: &E,
+    session: &Session,
+    id: &str,
+) -> EngineResult<Error> {
+    let refused = format!(
+        "session {} cannot be promoted: it was restored from snapshot {id}, which is saved on this machine only, so its test would fail on any other",
+        session.id
+    );
+    let test = match session.test.as_deref() {
+        Some(test) if engine.starts_empty(Some(test))? => Some(test),
+        _ => None,
+    };
+    if test.is_none() && !engine.starts_empty(None)? {
+        return Ok(Error::new(
+            ErrorKind::InvalidParams,
+            format!("{refused}; plumb.toml's [world] starts every session from a snapshot, so write the test by hand"),
+        ));
+    }
+    let mut params = json!({"capabilities": session.capabilities});
+    let why = match test {
+        Some(test) => {
+            params["test"] = json!(test);
+            "start empty, in the same test's world"
+        }
+        None => "start empty; to have a test's fixtures and tape, name one whose world names no snapshot",
+    };
+    Ok(Error::new(
+        ErrorKind::InvalidParams,
+        format!("{refused}; repeat its steps in a session that starts empty"),
+    )
+    .with_next(vec![NextCall {
+        method: Method::SessionNew,
+        params: Some(params),
+        why: Some(why.into()),
+    }]))
 }
 
 /// Whether a call works on the session's page, which a browserless session
