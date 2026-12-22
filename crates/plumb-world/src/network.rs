@@ -41,7 +41,7 @@ use hyper::{
     header::{HeaderMap, HeaderName, HeaderValue as HttpValue},
 };
 use plumb_browser::{
-    bidi::{BidiClient, BidiError, BidiEvent},
+    bidi::{is_browser_favicon, BidiClient, BidiError, BidiEvent},
     browser::Browser,
 };
 use plumb_protocol::{
@@ -947,22 +947,6 @@ fn continue_with(request: &str, headers: &Value, traceparent: Option<&str>) -> V
         "value": {"type": "string", "value": traceparent},
     }));
     json!({"request": request, "headers": headers})
-}
-
-/// Whether a `network.beforeRequestSent` is the browser's own favicon
-/// request: an image fetch of `/favicon.ico` that no element, script or
-/// navigation started.
-fn is_browser_favicon(params: &Value) -> bool {
-    let request = &params["request"];
-    let url = request["url"].as_str().unwrap_or_default();
-    let path = url
-        .split_once("://")
-        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
-        .unwrap_or_default();
-    path == "/favicon.ico"
-        && request["destination"].as_str() == Some("image")
-        && request["initiatorType"].is_null()
-        && params["navigation"].is_null()
 }
 
 /// Whether a `network.beforeRequestSent` is a network request that no
@@ -2282,34 +2266,6 @@ mod tests {
         for status in 100..=599 {
             assert!(!reason(status).is_empty(), "{status} has no reason phrase");
         }
-    }
-
-    fn favicon_event(url: &str, initiator_type: Value) -> Value {
-        json!({
-            "navigation": null,
-            "request": {"url": url, "destination": "image", "initiatorType": initiator_type},
-        })
-    }
-
-    #[test]
-    fn the_browsers_own_favicon_request_is_recognised() {
-        assert!(is_browser_favicon(&favicon_event(
-            "http://app.test/favicon.ico",
-            Value::Null
-        )));
-        // An <img> the page asked for is the app's.
-        assert!(!is_browser_favicon(&favicon_event(
-            "http://app.test/favicon.ico",
-            json!("img")
-        )));
-        assert!(!is_browser_favicon(&favicon_event(
-            "http://app.test/a/favicon.ico",
-            Value::Null
-        )));
-        assert!(!is_browser_favicon(&favicon_event(
-            "http://app.test/favicon.ico?v=2",
-            Value::Null
-        )));
     }
 
     #[test]

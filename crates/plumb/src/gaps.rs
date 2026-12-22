@@ -10,19 +10,23 @@ use serde_json::Value;
 
 use crate::client::{command_line, quote, Client, Failure};
 
-/// Prints the lists that need no tests run and then, unless `quick`, the
-/// one that does, on the same base.
+/// Prints the lists that need no tests run and then, with `unverified`, the
+/// one that does, on the same base. That one runs broken code, so it is
+/// never looked for unasked.
 pub async fn gaps(
     client: &mut Client,
     params: GraphGapsParams,
-    quick: bool,
+    unverified: bool,
     daemon: Option<&str>,
 ) -> Result<u8, Failure> {
     let first = [GapList::Run, GapList::Unexercised, GapList::Blocked];
     let result = ask(client, &params, &first).await?;
     print!("{}", report(&result, &names(&first), daemon));
-    if quick {
-        println!("\nunverified: not looked for, as --quick was given");
+    if !unverified {
+        println!(
+            "\nunverified: not looked for; --unverified breaks changed code in a copy and runs \
+             its tests to find out"
+        );
         return Ok(0);
     }
     // The rest can take minutes: show what is known first.

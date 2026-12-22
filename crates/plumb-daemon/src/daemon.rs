@@ -423,6 +423,7 @@ impl Daemon {
                     method: Method::SnapshotRestore,
                     params: json!({ "id": id }),
                     end: Some(0),
+                    failed: false,
                 },
             );
         }
@@ -487,6 +488,9 @@ impl Daemon {
                 )
             };
             let failed = match self.call_on(entry.clone(), step.method, call).await {
+                // It failed in the run too; mounting now, the code is fixed.
+                Ok(_) if step.failed => None,
+                Err(e) if step.failed && e.data.kind == ErrorKind::NotActionable => None,
                 Ok(result) if promote::kept(step.method, &result) => None,
                 Ok(result) => Some(Error::new(
                     ErrorKind::NotActionable,
@@ -1063,13 +1067,27 @@ impl Daemon {
             method,
             params: params.clone(),
             end: None,
+            failed: false,
         };
         // How much of a reply this caller reads is no part of the step.
         let budget = match step.params.as_object_mut() {
             Some(p) if method == Method::HttpSend => p.remove("max_bytes"),
             _ => None,
         };
-        let result = self.dispatch_on(&entry, method, params).await?;
+        let result = match self.dispatch_on(&entry, method, params).await {
+            Ok(result) => result,
+            // The harness page opened before the component's mount threw:
+            // what the session does next acts on that page.
+            Err(e)
+                if method == Method::ComponentMount && e.data.kind == ErrorKind::NotActionable =>
+            {
+                step.end = self.last_seq(&entry).await;
+                step.failed = true;
+                entry.steps.lock().expect("steps lock").push(step);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if promote::kept(method, &result) {
             if step.replayed() {
                 step.end = self.last_seq(&entry).await;
@@ -1172,6 +1190,28 @@ impl Daemon {
                 }
                 let params: SessionPromoteParams = decode(method, params)?;
                 let steps = entry.steps.lock().expect("steps lock").clone();
+                if let Some(step) = steps.iter().find(|s| s.failed) {
+                    // Written, the call would fail the test; left out, what
+                    // came after it would act on a page the test never had.
+                    let what = step
+                        .params
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    return Err(Error::new(
+                        ErrorKind::InvalidParams,
+                        format!(
+                            "session {} cannot be promoted: its {} of {what:?} failed, and a test cannot repeat a call that failed; fix it, fork the run and promote the fork",
+                            session.id,
+                            step.method.as_str()
+                        ),
+                    )
+                    .with_next(vec![NextCall {
+                        method: Method::SessionFork,
+                        params: Some(json!({"run": session.run, "seq": step.end.unwrap_or(0)})),
+                        why: Some("replay the session against the fixed code, then promote that".into()),
+                    }]));
+                }
                 let target = engine.promote_to(session, &params).await?;
                 let code = promote::typescript(
                     &Header {
@@ -1337,7 +1377,13 @@ impl Daemon {
             Method::GraphGaps => {
                 let params: plumb_protocol::protocol::GraphGapsParams = decode(method, params)?;
                 let budget = params.max_bytes;
-                let result = self.engine.graph_gaps(params).await?;
+                let mut result = self.engine.graph_gaps(params).await?;
+                // The engine does not know what this daemon grants.
+                if !self.ceiling.contains(&Capability::Fork) {
+                    for finding in result.unexercised.iter_mut().flatten() {
+                        finding.next.retain(|c| c.method != Method::SessionFork);
+                    }
+                }
                 self.bounded(
                     result,
                     &["/run", "/unexercised", "/unverified", "/blocked"],
