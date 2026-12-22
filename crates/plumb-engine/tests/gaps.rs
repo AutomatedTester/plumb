@@ -816,3 +816,118 @@ async fn a_shutdown_stops_the_tests_that_look_for_unverified_functions() {
     let looking = tokio::time::timeout(std::time::Duration::from_secs(5), looking);
     let _ = looking.await.expect("the list ends");
 }
+
+/// What a promoted test does: a session of its own on the daemon at
+/// `PLUMB_URL`, and a TODO if there is none. `$BODY` is what it does there.
+#[cfg(unix)]
+const PROMOTED: &str = r#"import { test } from "node:test";
+import assert from "node:assert";
+test("promoted", async (t) => {
+  const socket = new WebSocket(process.env.PLUMB_URL ?? "ws://127.0.0.1:1");
+  const open = await new Promise((done) => {
+    socket.onopen = () => done(true);
+    socket.onerror = () => done(false);
+  });
+  if (!open) return t.todo(`tool_error: cannot connect to ${socket.url}`);
+  const call = (method, params) => new Promise((done, failed) => {
+    socket.onmessage = ({ data }) => {
+      const reply = JSON.parse(data);
+      reply.error ? failed(new Error(reply.error.message)) : done(reply.result);
+    };
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  });
+  const { session, capabilities } = await call("session.new", { test: "shop::promoted" });
+  try {
+    await call("app.open", { session, url: "http://shop.test/" });
+    const seen = JSON.stringify(await call("tree.get", { session }));
+    assert.match(seen, /Tax 1\b/);
+    $BODY
+  } finally {
+    await call("session.end", { session });
+    socket.close();
+  }
+});
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_promoted_test_runs_on_a_daemon_that_serves_the_copy() {
+    let options = plumb_browser::browser::LaunchOptions::from_env();
+    if options.is_none() {
+        assert!(
+            std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+            "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.join(path), text).unwrap();
+    };
+    write("package.json", r#"{"workspaces": ["shop"]}"#);
+    write(
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "scripts": {"test": "node --test"}}"#,
+    );
+    write(".gitignore", "/target\n");
+    write(
+        "plumb.toml",
+        r#"
+[world.fixtures.page]
+match = { method = "GET", url = "http://*/" }
+response = { file = "shop/index.html", headers = { content-type = "text/html; charset=utf-8" } }
+
+[world.fixtures.script]
+match = { method = "GET", url = "http://*/main.js" }
+response = { file = "shop/main.js", headers = { content-type = "text/javascript; charset=utf-8" } }
+"#,
+    );
+    write(
+        "shop/index.html",
+        "<!doctype html><title>Shop</title><button>Tax</button><script type=module src=/main.js></script>",
+    );
+    let app = "export function tax(n) {\n  return n / 5;\n}\n\n\
+               export function log(n) {\n  return n;\n}\n\n\
+               const button = globalThis.document?.querySelector(\"button\");\n\
+               if (button) button.textContent = `Tax ${tax(5)}`;\nlog(5);\n";
+    write("shop/main.js", app);
+    write(
+        "shop/plain.test.js",
+        "import { test } from \"node:test\";\nimport \"./main.js\";\ntest(\"loads\", () => {});\n",
+    );
+    let grants = d.join("target/grants");
+    let note = format!(
+        "(await import(\"node:fs\")).writeFileSync({grants:?}, JSON.stringify(capabilities));"
+    );
+    write("shop/promoted.test.js", &PROMOTED.replace("$BODY", &note));
+    git(d, &["init", "-q", "-b", "trunk"]);
+    git(d, &["add", "."]);
+    git(d, &["commit", "-q", "-m", "base"]);
+    let edited = app
+        .replace("n / 5", "n * 0.2")
+        .replace("return n;", "return n + 0;");
+    write("shop/main.js", &edited);
+
+    let engine = Wired::for_repo(d).unwrap().with_browser(options);
+    let all = TestRunParams {
+        selection: Selection::All,
+        filter: None,
+        max_bytes: None,
+    };
+    let ran = engine.test("t1", all).await.unwrap();
+    assert!(
+        ran.iter().all(|i| i.outcome != ItemOutcome::Fail),
+        "{ran:?}"
+    );
+    let params = against("trunk", &[GapList::Unverified]);
+    let found = engine.graph_gaps(params).await.unwrap().unverified.unwrap();
+    // It noticed that what the page shows was wrong, and no more.
+    assert_eq!(
+        lines(&found),
+        ["when log (shop/main.js:5) does nothing, all 2 tests that run still pass"]
+    );
+    assert!(grants.is_file());
+}
