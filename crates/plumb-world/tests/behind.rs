@@ -95,13 +95,19 @@ async fn behind(world: Value) -> Option<Behind> {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let told = steps.clone();
     let observer = Arc::new(move |step: Step| told.lock().unwrap().push(step));
-    behind_with(world, steps, observer).await
+    behind_with(world, steps, observer, Mode::Replay).await
+}
+
+/// The same, recording.
+async fn recorded(world: Value) -> Option<Behind> {
+    behind_with(world, Arc::default(), Arc::new(|_| {}), Mode::Record).await
 }
 
 async fn behind_with(
     world: Value,
     steps: Arc<Mutex<Vec<Step>>>,
     observer: Arc<dyn Observer>,
+    mode: Mode,
 ) -> Option<Behind> {
     let browser = Arc::new(launch().await?);
     let port = echo().await;
@@ -110,7 +116,7 @@ async fn behind_with(
     let gate = ServiceGate::start(
         services::Options {
             world: world.clone(),
-            mode: Mode::Replay,
+            mode,
             tape: None,
             tape_path: None,
             root: PathBuf::from("."),
@@ -118,7 +124,7 @@ async fn behind_with(
                 ("cart".into(), service(port, true)),
                 ("pricing".into(), service(1, false)),
             ]),
-            code: None,
+            code: (mode == Mode::Record).then(|| "sha256:c0de".into()),
             now_ms: Some(0.0),
         },
         observer,
@@ -128,7 +134,7 @@ async fn behind_with(
     let gate = Arc::new(gate);
     let options = Options {
         world,
-        mode: Mode::Replay,
+        mode,
         tape: None,
         tape_path: None,
         root: PathBuf::from("."),
@@ -279,7 +285,7 @@ async fn services_hear_the_page_s_requests_one_after_another() {
     // The first is the page itself.
     let turns = Arc::new(Turns(Semaphore::new(1), Mutex::default()));
     let world = json!({"polls": [{"url": "http://cart/never?poll"}]});
-    let Some(b) = behind_with(world, Arc::default(), turns.clone()).await else {
+    let Some(b) = behind_with(world, Arc::default(), turns.clone(), Mode::Replay).await else {
         return;
     };
     b.eval("(fetch('/never?poll'), ['a', 'b', 'c'].forEach(n => fetch('/never?' + n)), '1')")
@@ -305,7 +311,7 @@ async fn services_hear_the_page_s_requests_one_after_another() {
 #[tokio::test]
 async fn a_request_its_service_has_not_heard_does_not_count_as_open_to_it() {
     let turns = Arc::new(Turns(Semaphore::new(2), Mutex::default()));
-    let Some(b) = behind_with(json!({}), Arc::default(), turns.clone()).await else {
+    let Some(b) = behind_with(json!({}), Arc::default(), turns.clone(), Mode::Replay).await else {
         return;
     };
     let page = "(fetch('/slow'), fetch('/next'), fetch('/next2'), '1')";
@@ -352,22 +358,49 @@ async fn a_redirect_s_target_says_what_led_to_it() {
 }
 
 #[tokio::test]
-async fn tapes_are_not_recorded_in_front_of_services() {
-    let Some(b) = behind(json!({})).await else {
+async fn recording_tapes_what_the_page_asked_its_services_and_others_in_order() {
+    let fixture =
+        json!({"match": {"method": "GET", "url": "http://*/pic"}, "response": {"body": "x"}});
+    let world = json!({"fixtures": {"pic": fixture}});
+    let Some(b) = recorded(world).await else {
         return;
     };
-    let options = Options {
-        world: World::default(),
-        mode: Mode::Record,
-        tape: None,
-        tape_path: None,
-        root: PathBuf::from("."),
-        contexts: None,
-    };
-    let recording = Interceptor::before(b.browser.clone(), options, b.gate.clone()).await;
-    let error = recording.err().expect("it is refused").to_string();
-    assert!(error.contains("recording"), "{error}");
-    b.interceptor.stop().await;
+    b.interceptor.set_app_origin("http://cart/");
+    let outside = echo().await;
+    b.eval(&format!(
+        "(async () => {{
+           await fetch('/one', {{method: 'POST', body: 'mugs', headers: {{'content-type': 'text/plain'}}}});
+           await fetch('/pic');
+           await fetch('http://localhost:{outside}/two', {{mode: 'no-cors'}});
+           await fetch('/home');
+           return '1';
+         }})()"
+    ))
+    .await;
+    let report = b.interceptor.stop().await;
+    assert_eq!(report.tool_errors, Vec::<String>::new());
+    assert!(report.recorded.is_empty(), "the services' gate has them");
+    let recorded = b.gate.take_recorded().unwrap();
+    assert!(recorded.incomplete.is_empty(), "{:?}", recorded.incomplete);
+    let entries = &recorded.entries;
+    let two = format!("http://localhost:{outside}/two");
+    let mut wanted = vec![
+        "http://cart/",
+        "{app}/one",
+        &*two,
+        "{app}/away",
+        "{app}/home",
+    ];
+    let urls: Vec<_> = entries.iter().map(|e| &*e.request.url).collect();
+    // The page itself, from before the app was open.
+    assert_eq!(urls[0], "http://cart/");
+    assert_eq!(urls[1..], wanted);
+    for entry in entries {
+        let by = entry.provenance.as_ref().map(|p| (&*p.service, &*p.code));
+        let cart = entry.request.url != two;
+        assert_eq!(by, cart.then_some(("cart", "sha256:c0de")));
+    }
+    assert_eq!(entries[1].request.body.as_deref(), Some("mugs"));
 }
 
 #[tokio::test]

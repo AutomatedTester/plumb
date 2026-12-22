@@ -57,8 +57,8 @@ fn replace<T: Clone>(mine: &mut Option<T>, theirs: &Option<T>) {
 mod tests {
     use super::*;
     use plumb_protocol::world::{
-        ClockDecl, ClockMode, Device, Fault, Fixture, FixtureResponse, RequestMatch, Viewport,
-        WorldOverride,
+        ClockDecl, ClockMode, Device, Fault, Fixture, FixtureResponse, RequestMatch, TapesDecl,
+        Viewport, WorldOverride,
     };
     use std::collections::BTreeMap;
 
@@ -167,6 +167,29 @@ mod tests {
         let b = for_test(&table, "b");
         assert_eq!(b.slice.as_deref(), Some("everything"));
         assert_eq!(b.faults, None);
+    }
+
+    #[test]
+    fn an_override_picks_the_slice_a_tape_is_recorded_from() {
+        let mut table = world();
+        let from = |slice: &str| TapesDecl {
+            slice: Some(slice.into()),
+            ..Default::default()
+        };
+        table.tapes = Some(TapesDecl {
+            dir: Some("kept".into()),
+            ..from("everything")
+        });
+        table.overrides = Some(vec![WorldOverride {
+            tests: "a*".into(),
+            tapes: Some(from("checkout")),
+            ..Default::default()
+        }]);
+        let a = for_test(&table, "a").tapes.unwrap();
+        assert_eq!(a.slice.as_deref(), Some("checkout"));
+        assert_eq!(a.dir.as_deref(), Some("kept"));
+        let b = for_test(&table, "b").tapes.unwrap();
+        assert_eq!(b.slice.as_deref(), Some("everything"));
     }
 
     #[test]

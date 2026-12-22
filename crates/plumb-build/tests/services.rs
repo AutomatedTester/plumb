@@ -319,6 +319,17 @@ fn how_a_service_starts_is_part_of_it_and_where_it_listens_is_not() {
 }
 
 #[test]
+fn a_tape_s_slice_is_one_its_tests_depend_on() {
+    let dir = repo();
+    let toml = TOML.replacen("slice = \"all\"", "tapes = { slice = \"all\" }", 1);
+    write(dir.path(), "plumb.toml", &toml);
+    let graph = graph(dir.path()).unwrap();
+    let app = graph.node_of("npm:@shop/app").unwrap();
+    let slice = graph.node_of("slice:all").unwrap();
+    assert!(app.deps.contains(&slice.id), "{:?}", app.deps);
+}
+
+#[test]
 fn a_table_that_names_what_is_not_there_is_refused() {
     for (from, to, wanted) in [
         (
@@ -332,6 +343,11 @@ fn a_table_that_names_what_is_not_there_is_refused() {
             "service prices",
         ),
         ("slice = \"all\"", "slice = \"most\"", "slice most"),
+        (
+            "slice = \"all\"",
+            "tapes = { slice = \"most\" }",
+            "slice most",
+        ),
         ("dir = \"pricing\"", "dir = \"prices\"", "prices"),
         (
             "dir = \"pricing\"",

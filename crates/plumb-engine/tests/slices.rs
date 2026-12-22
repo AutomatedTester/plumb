@@ -886,6 +886,11 @@ fn browser() -> Option<LaunchOptions> {
 
 /// The tape of the tests' one test, and an engine that records it.
 fn recording(dir: &Path) -> (std::path::PathBuf, Daemon) {
+    let (tape, engine) = recorder(dir);
+    (tape, Daemon::new(engine))
+}
+
+fn recorder(dir: &Path) -> (std::path::PathBuf, Wired) {
     for (path, text) in [
         ("package.json", r#"{"workspaces": ["web"]}"#),
         ("web/package.json", r#"{"name": "@acme/shop"}"#),
@@ -894,8 +899,7 @@ fn recording(dir: &Path) -> (std::path::PathBuf, Daemon) {
         std::fs::write(dir.join(path), text).unwrap();
     }
     let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
-    let daemon = Daemon::new(engine.recording_tapes());
-    (dir.join("web/tapes/orders.json"), daemon)
+    (dir.join("web/tapes/orders.json"), engine.recording_tapes())
 }
 
 async fn record(dir: &Path, path: &str) -> Value {
@@ -1233,9 +1237,12 @@ async fn a_contract_check_that_checks_nothing_is_no_pass() {
 /// A session with a page of the shop's, in front of the services, or `None`
 /// without a browser.
 async fn behind(dir: &Path) -> Option<Api> {
-    let options = browser()?;
     let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
-    let daemon = Daemon::new(engine.with_browser(Some(options)));
+    behind_on(engine, dir).await
+}
+
+async fn behind_on(engine: Wired, dir: &Path) -> Option<Api> {
+    let daemon = Daemon::new(engine.with_browser(Some(browser()?)));
     let params = json!({"test": "@acme/shop::orders"});
     let reply = call(&daemon, Method::SessionNew, params).await.unwrap();
     let api = Api {
@@ -1527,4 +1534,113 @@ async fn a_service_that_calls_what_nothing_answers_fails_the_page_s_next_check()
     let detail = checked["detail"].as_str().unwrap();
     assert!(detail.contains("GET http://pricing/healthz"), "{detail}");
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+const TAPED: &str = "tapes = { slice = \"both\" }\nclock = { start = \"2026-01-01T00:00:00Z\" }";
+
+/// Replays the shop's page from its tape, orders, and gives what the run
+/// depends on.
+async fn replayed(dir: &Path) -> Vec<String> {
+    let api = behind(dir).await.unwrap();
+    api.tap("Order").await;
+    assert_eq!(api.says().await, ["Total 40 at 0"]);
+    // No service ran.
+    assert_eq!(service_events(&api), [""; 0]);
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    let tape = run.nondeterminism.into_iter();
+    tape.filter(|n| n.starts_with("tape ")).collect()
+}
+
+#[tokio::test]
+async fn a_page_s_tape_is_recorded_from_its_slice_and_replays_without_it() {
+    let dir = repo(TAPED, "");
+    let (path, engine) = recorder(dir.path());
+    let Some(api) = behind_on(engine, dir.path()).await else {
+        return;
+    };
+    api.tap("Order").await;
+    assert_eq!(api.says().await, ["Total 40 at 0"]);
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+
+    let mut tape: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let problems = errors(Schema::World, "Tape", &tape);
+    assert!(problems.is_empty(), "{problems:?}");
+    let entries = tape["entries"].as_array().unwrap();
+    let asked: Vec<_> = entries
+        .iter()
+        .map(|e| (e["request"]["url"].as_str().unwrap(), &e["provenance"]))
+        .collect();
+    let code = Driver::for_repo(dir.path()).slice_code("both").unwrap();
+    let by = |service| json!({"service": service, "code": code, "status": "provisional"});
+    let (shop, pricing) = (by("shop"), by("pricing"));
+    assert_eq!(
+        asked,
+        [
+            ("{app}/", &shop),
+            ("{app}/orders", &shop),
+            ("http://pricing/quote", &pricing),
+        ]
+    );
+
+    let provisional = "tape web/tapes/orders.json is provisional";
+    let stale = "tape web/tapes/orders.json is stale";
+    assert_eq!(replayed(dir.path()).await, [provisional]);
+
+    // A person accepts it, and then a service changes.
+    for entry in tape["entries"].as_array_mut().unwrap() {
+        entry["provenance"]["status"] = json!("accepted");
+        entry["provenance"]["accepted_by"] = json!("sam");
+    }
+    std::fs::write(&path, tape.to_string()).unwrap();
+    assert_eq!(replayed(dir.path()).await, [""; 0]);
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    std::fs::write(dir.path().join("app.py"), format!("{app}\n# changed\n")).unwrap();
+    assert_eq!(replayed(dir.path()).await, [stale]);
+
+    // Nothing says which code answers now.
+    std::fs::write(dir.path().join("app.py"), app).unwrap();
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let none = toml.replace("tapes = { slice = \"both\" }", "");
+    std::fs::write(dir.path().join("plumb.toml"), none).unwrap();
+    assert_eq!(replayed(dir.path()).await, [stale]);
+}
+
+#[tokio::test]
+async fn a_service_s_own_calls_are_replayed_from_a_stale_tape_and_say_so() {
+    // Recorded from both, and replayed with pricing taped.
+    let world = "slice = \"shop\"\ntapes = { slice = \"both\" }";
+    let dir = repo(world, "");
+    record(dir.path(), "/orders").await;
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    std::fs::write(dir.path().join("app.py"), format!("{app}\n# changed\n")).unwrap();
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    for what in ["provisional", "stale"] {
+        let said = format!("tape web/tapes/orders.json is {what}");
+        assert!(run.nondeterminism.contains(&said), "{said}: {run:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_tape_s_slice_that_is_not_declared_is_a_tool_error_in_replay_too() {
+    let dir = repo("slice = \"shop\"\ntapes = { slice = \"most\" }", "");
+    let error = start(dir.path()).await.err().unwrap();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    assert!(error.message.contains("most"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_page_s_recording_that_did_not_work_leaves_the_tape_as_it_was() {
+    let dir = repo(TAPED, "");
+    let (path, engine) = recorder(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "before").unwrap();
+    let Some(api) = behind_on(engine, dir.path()).await else {
+        return;
+    };
+    api.daemon.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
 }
