@@ -1,5 +1,5 @@
 {
-  "slice": "checkout",
+  "tapes": { "slice": "checkout" },
   "snapshots": {
     "cart-with-3-items": { "setup": "examples/checkout/snapshots/cart.ts#cartWith3Items", "databases": ["checkout"] }
   },
@@ -15,5 +15,8 @@
     "fields": ["password", "card.number"],
     "fill": { "authorization": "CHECKOUT_TOKEN" }
   },
-  "overrides": [{ "tests": "npm:checkout::pricing is down*", "slice": "cart-only", "faults": [] }]
+  "overrides": [
+    { "tests": "npm:checkout::API: *", "slice": "checkout" },
+    { "tests": "npm:checkout::API: pricing is down*", "slice": "cart-only", "faults": [] }
+  ]
 }
