@@ -8,7 +8,7 @@
 // The steps are the numbered items under the skill's "## Steps" heading,
 // each starting with a bold title. The agent reads the source, with its
 // references still in it, so a scenario needs no rendered skill.
-import type { Caller, Method, Methods } from "../../../client/ts/src/index.ts";
+import { cliCommand, PlumbError, type Caller, type Method, type Methods, type ProtocolError } from "../../../client/ts/src/index.ts";
 
 /** One step of a skill, and what it tells an agent to use. */
 export interface Step {
@@ -36,16 +36,28 @@ interface Item {
 
 const HEADING = "## Steps";
 
+/** The skill's lines as an agent with a shell reads them: without the parts
+ * for MCP alone. */
+function forShell(source: string): string[] {
+  return source.replace(/^[ \t]*\{\{only mcp\}\}[ \t]*\r?$[^]*?^[ \t]*\{\{end\}\}[ \t]*\r?\n?/gm, "").split(/\r?\n/);
+}
+
 function items(lines: string[]): Item[] {
   const start = lines.indexOf(HEADING);
   if (start === -1) throw new Error(`the skill has no "${HEADING}" heading`);
   const found: Item[] = [];
-  let fenced = false;
+  let fence: string | undefined;
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i++) {
     const line = lines[i]!;
-    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
-    if (fenced) continue;
+    const [, mark, info] = /^\s*(`{3,}|~{3,})(.*)/.exec(line) ?? [];
+    // A fence ends at a bare one of its own kind, at least as long.
+    if (fence === undefined) fence = mark;
+    else if (mark?.startsWith(fence) && info?.trim() === "") {
+      fence = undefined;
+      continue;
+    }
+    if (fence !== undefined) continue;
     if (/^##? /.test(line)) {
       end = i;
       break;
@@ -62,9 +74,9 @@ function items(lines: string[]): Item[] {
 
 /** The skill's steps, as an agent with a shell reads them. */
 export function parseSkill(source: string): Step[] {
-  const lines = source.split(/\r?\n/);
+  const lines = forShell(source);
   return items(lines).map(({ title, from, to }) => {
-    const text = lines.slice(from, to).join("\n").replace(/^\{\{only mcp\}\}$[^]*?^\{\{end\}\}$/gm, "");
+    const text = lines.slice(from, to).join("\n");
     // `{{value` and `{{field` may name a definition instead, which has no dot.
     const methods = [...text.matchAll(/\{\{(?:tool|param|call|field|value)\s+([a-z]+\.[a-z]+)/g)].map((m) => m[1] as Method);
     const commands = [...text.matchAll(/\{\{command\s+([^}]+?)\s*\}\}/g)].map((m) => m[1]!.replace(/\s+/g, " "));
@@ -72,9 +84,9 @@ export function parseSkill(source: string): Step[] {
   });
 }
 
-/** The skill without one of its steps. */
+/** The skill, as an agent with a shell reads it, without one of its steps. */
 export function withoutStep(source: string, title: string): string {
-  const lines = source.split(/\r?\n/);
+  const lines = forShell(source);
   const item = items(lines).find((s) => s.title === title);
   if (item === undefined) throw new Error(`the skill has no step "${title}"`);
   lines.splice(item.from, item.to - item.from);
@@ -87,16 +99,18 @@ export interface Ran {
   stderr: string;
 }
 
+/** Runs the plumb binary with some arguments and more variables. */
+export type Run = (args: string[], env?: Record<string, string>) => Promise<Ran>;
+
 /** The agent. It is a Caller, so a move can give it to Session.start or
  * Session.fork and drive the app as a test does. */
 export class Agent implements Caller {
   readonly #caller: Caller;
-  readonly #run: ((args: string[]) => Promise<Ran>) | undefined;
+  readonly #run: Run | undefined;
   readonly #kept = new Map<string, unknown>();
   #step: Step | undefined;
 
-  /** `run` runs the plumb binary with some arguments. */
-  constructor(caller: Caller, run?: (args: string[]) => Promise<Ran>) {
+  constructor(caller: Caller, run?: Run) {
     this.#caller = caller;
     this.#run = run;
   }
@@ -107,15 +121,43 @@ export class Agent implements Caller {
   }
 
   async call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]> {
-    if (!this.#step?.methods.has(method)) throw new Stuck(`the step "${this.#step?.title}" does not name ${method}`);
+    this.#names(method);
     return this.#caller.call(method, params);
+  }
+
+  #names(method: Method): void {
+    if (!this.#step?.methods.has(method)) throw new Stuck(`the step "${this.#step?.title}" does not name ${method}`);
+  }
+
+  /** The same call as a command in a process of its own, `plumb <noun>
+   * <verb> ... --json`, with more variables: for a step that needs another
+   * daemon than the agent's, since the command runs its own. */
+  async shell<M extends Method>(method: M, params: Methods[M]["params"], env?: Record<string, string>): Promise<Methods[M]["result"]> {
+    this.#names(method);
+    const options = Object.entries(params).flatMap(([name, value]) => [
+      `--${name.replaceAll("_", "-")}`,
+      typeof value === "string" ? value : JSON.stringify(value),
+    ]);
+    const { code, stdout, stderr } = await this.#plumb([...cliCommand(method), ...options, "--json"], env);
+    let reply: unknown;
+    try {
+      reply = JSON.parse(stdout);
+    } catch {
+      throw new Error(`plumb for ${method} exited with ${code} and printed no JSON: ${stderr || stdout}`);
+    }
+    if (typeof reply === "object" && reply !== null && "code" in reply && "data" in reply) throw new PlumbError(reply as ProtocolError);
+    return reply as Methods[M]["result"];
+  }
+
+  #plumb(args: string[], env?: Record<string, string>): Promise<Ran> {
+    if (this.#run === undefined) throw new Error("this agent has no plumb to run");
+    return this.#run(args, env);
   }
 
   /** Runs `plumb <args>`, for a command that is no method. */
   async command(...args: string[]): Promise<Ran> {
     if (!this.#step?.commands.some((c) => begins(args, c))) throw new Stuck(`the step "${this.#step?.title}" does not name plumb ${args.join(" ")}`);
-    if (this.#run === undefined) throw new Error("this agent has no plumb to run");
-    return this.#run(args);
+    return this.#plumb(args);
   }
 
   /** Remembers what a later step needs, or what the scenario checks. */

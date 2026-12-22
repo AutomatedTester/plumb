@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { after } from "node:test";
 import { PlumbFailure, Session } from "../../../client/ts/src/index.ts";
+import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { tapelessTest } from "./harness.ts";
 import { Project, type ProjectOptions } from "./project.ts";
 import { Agent, play, Stuck, withoutStep, type Moves } from "./skill.ts";
@@ -56,12 +57,14 @@ export function scenario(skill: string, what: string, script: Scenario): void {
   const follow = async (source: string, cut?: string): Promise<void> => {
     const project = (await (seeded ??= seed())).copy();
     projects.push(project);
-    const agent = new Agent(await project.client(...(script.daemon ?? [])), (args) => project.plumb(args));
+    const agent = new Agent(await project.client(...(script.daemon ?? [])), (args, env) => project.plumb(args, env));
     const moves = script.moves(project);
     if (cut !== undefined) delete moves[cut];
     try {
       await play(source, moves, agent);
       await script.reached(agent, project);
+    } catch (error) {
+      throw ledTo(error);
     } finally {
       await project.stop();
     }
@@ -75,6 +78,13 @@ export function scenario(skill: string, what: string, script: Scenario): void {
       fellShort(step, failed);
     });
   }
+}
+
+/** What a play's `error` says of the skill. To the suite's harness a tool
+ * error is neither a pass nor a fail; here the skill led the agent to it. */
+export function ledTo(error: unknown): unknown {
+  const detail = toolErrorOf(error);
+  return detail === undefined ? error : new Error(`the skill led the agent to a tool error: ${detail}`, { cause: error });
 }
 
 /** Checks that a play without `step` ended in `failed` for want of it.
