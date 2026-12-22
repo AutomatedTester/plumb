@@ -1,10 +1,13 @@
 // The throwaway repository a skill's scenario runs in: harness/project.ts.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { Project } from "../harness/project.ts";
 
+const repo = resolve(import.meta.dirname, "../../..");
 const bin = process.env["PLUMB_BIN"];
 
 test("a project is a repository of its own, holding what an adopter's would", (t) => {
@@ -34,6 +37,32 @@ test("a change to a project stays in it, and in its copies", (t) => {
   assert.equal(project.git("status", "--porcelain"), "");
   assert.match(copy.read(page), /Nothing here yet/);
   assert.doesNotMatch(readFileSync(join(import.meta.dirname, "../web/src/main.ts"), "utf8"), /Nothing here yet/);
+});
+
+test("what is built in a project is its own", { skip: existsSync(join(repo, "probe/node/dist")) ? false : "build the probe" }, (t) => {
+  const project = Project.make();
+  t.after(() => project.remove());
+  const copy = project.copy();
+  t.after(() => copy.remove());
+  for (const { dir } of [project, copy]) {
+    for (const path of ["probe/node/dist", "node_modules/@plumb/probe-node", "node_modules/@plumb/client"]) {
+      assert.ok(realpathSync(join(dir, path)).startsWith(realpathSync(dir)), `${path} is outside its project`);
+    }
+  }
+});
+
+test("a project goes when it cannot be made, and when its process is stopped", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "checkout-tmp-"));
+  try {
+    for (const code of ["Project.make({ suites: ['nonesuch.e2e.ts'] })", "Project.make(); process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000)"]) {
+      const module = join(import.meta.dirname, "../harness/project.ts");
+      const { status } = spawnSync(process.execPath, ["--input-type=module", "-e", `const { Project } = await import(${JSON.stringify(module)}); ${code}`], { env: { ...process.env, TMPDIR: tmp } });
+      assert.equal(status, 1);
+      assert.deepEqual(readdirSync(tmp), []);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true });
+  }
 });
 
 test("Plumb builds and tests a project, and tells its tests' runs apart by commit", { skip: bin ? false : "set PLUMB_BIN" }, async (t) => {

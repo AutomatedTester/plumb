@@ -4,8 +4,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { RunResult } from "../../../client/ts/src/index.ts";
-import { fellShort, scenario } from "../harness/scenario.ts";
+import { PlumbToolError, type RunResult } from "../../../client/ts/src/index.ts";
+import { fellShort, ledTo, scenario } from "../harness/scenario.ts";
+import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Stuck } from "../harness/skill.ts";
 
 const PAGE = "examples/checkout/web/src/main.ts";
@@ -36,4 +37,13 @@ test("a play without a needed step has to fall short, and for want of it", () =>
   assert.throws(() => fellShort("Dance", undefined), /got there without the step "Dance"/);
   fellShort("Dance", new Stuck("no step so far gave the agent the music"));
   assert.throws(() => fellShort("Dance", new TypeError("x is undefined")), TypeError);
+});
+
+test("a tool error the skill leads to is a failure, not a TODO", () => {
+  const led = ledTo(new PlumbToolError("fork was not granted"));
+  assert.equal(toolErrorOf(led), undefined);
+  assert.match(String(led), /led the agent to a tool error: fork was not granted/);
+  assert.throws(() => fellShort("Dance", led), /fork was not granted/);
+  const stuck = new Stuck("no way on");
+  assert.equal(ledTo(stuck), stuck);
 });

@@ -2,23 +2,25 @@
 // checkout, the client its tests use and the service probes, with a
 // plumb.toml that names only those. None of Plumb's own crates are in it, so
 // it is what a project that uses Plumb looks like. It takes its files from
-// this repository as they are now, committed or not, and what is built or
-// installed (node_modules, the Python environments, the probes) is linked.
+// this repository as they are now, committed or not, with what is built or
+// installed. Nothing a build or a test writes there reaches this repository.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { PlumbClient } from "../../../client/ts/src/index.ts";
 import { startDaemon } from "./daemon.ts";
 import type { Ran } from "./skill.ts";
 
 const repo = resolve(import.meta.dirname, "../../..");
 
-/** What is copied; a directory with everything in it that git knows. */
+/** What is copied, less what tools write. */
 const PARTS = ["package.json", "tsconfig.base.json", "client/ts", "e2e/src", "examples/checkout", "probe/node", "probe/python", "spec"];
 const WORKSPACES = ["client/ts", "probe/node", "examples/checkout"];
-/** What is linked, where it is there: ignored by git, and slow to make. */
-const LINKED = ["node_modules", "probe/node/dist", "probe/python/.venv", "examples/checkout/pricing/.venv"];
+const WRITTEN = new Set(["node_modules", "dist", "target", ".venv", "__pycache__", ".pytest_cache"]);
+/** What tools wrote that a project needs, copied as it is where it is there:
+ * a project's own build writes to it. */
+const BUILT = ["probe/node/dist", "probe/python/.venv", "examples/checkout/pricing/.venv"];
 /** The tables of plumb.toml that are about the parts left out. */
 const LEFT_OUT = /^\[(build\.targets\."(cargo:|component:|npm:@plumb\/(client|e2e|probe-conformance)")|components\.|world\.snapshots\.chose-checkout-fail\])/;
 
@@ -40,6 +42,29 @@ export interface RunInfo {
   dep_hash?: string;
 }
 
+/** The projects there are, for when the process ends without `remove`: a
+ * test that ran out of time, or Ctrl-C. */
+const standing = new Set<Project>();
+
+function clearUp(): void {
+  for (const project of standing) {
+    try {
+      project.drop();
+    } catch (error) {
+      console.error(`${project.dir} is left behind:`, error);
+    }
+  }
+}
+
+/** Makes the directory of a project, and sees that it goes. */
+function directory(): string {
+  if (process.listenerCount("exit", clearUp) === 0) {
+    process.on("exit", clearUp);
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => process.exit(1));
+  }
+  return mkdtempSync(join(tmpdir(), "checkout-project-"));
+}
+
 export class Project {
   readonly dir: string;
   readonly #children: ChildProcess[] = [];
@@ -48,31 +73,57 @@ export class Project {
 
   private constructor(dir: string) {
     this.dir = dir;
+    standing.add(this);
+  }
+
+  /** A new project that `fill` fills, or none if it throws. */
+  static #filled(fill: (project: Project) => void): Project {
+    const project = new Project(directory());
+    try {
+      fill(project);
+    } catch (error) {
+      project.drop();
+      throw error;
+    }
+    return project;
   }
 
   static make(options: ProjectOptions = {}): Project {
-    const project = new Project(mkdtempSync(join(tmpdir(), "checkout-project-")));
-    const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...PARTS], { cwd: repo, encoding: "utf8" });
-    for (const file of listed.split("\0")) {
-      // One deleted but not committed is still listed.
-      if (file && existsSync(join(repo, file))) project.#place(file, (to) => cpSync(join(repo, file), to));
-    }
-    for (const link of LINKED) {
-      if (existsSync(join(repo, link))) project.#place(link, (to) => symlinkSync(join(repo, link), to));
-    }
-    project.write("plumb.toml", config(readFileSync(join(repo, "plumb.toml"), "utf8")));
-    project.write("package.json", json({ ...JSON.parse(project.read("package.json")), workspaces: WORKSPACES }));
-    const checkout = JSON.parse(project.read(CHECKOUT));
-    // In full, not `npm run e2e`: a promoted test goes where its globs look.
-    project.write(CHECKOUT, json({ ...checkout, scripts: { ...checkout.scripts, test: checkout.scripts.e2e } }));
-    if (options.suites) project.#keep(options.suites);
+    return Project.#filled((project) => project.#fill(options));
+  }
 
-    project.git("init", "--quiet", "--initial-branch=trunk");
-    // A link is no directory, so .gitignore's `node_modules/` misses it.
-    project.write(".git/info/exclude", [...LINKED, "target"].map((l) => `/${l}\n`).join(""));
-    project.write(".gitignore", readFileSync(join(repo, ".gitignore"), "utf8"));
-    project.commit("The checkout");
-    return project;
+  #fill(options: ProjectOptions): void {
+    for (const part of PARTS) {
+      this.#place(part, (to) => cpSync(join(repo, part), to, { recursive: true, filter: (from) => !WRITTEN.has(basename(from)) }));
+    }
+    for (const built of BUILT) {
+      if (existsSync(join(repo, built))) this.#place(built, (to) => cpSync(join(repo, built), to, { recursive: true, verbatimSymlinks: true }));
+    }
+    this.#modules();
+    this.write("plumb.toml", config(readFileSync(join(repo, "plumb.toml"), "utf8")));
+    this.write("package.json", json({ ...JSON.parse(this.read("package.json")), workspaces: WORKSPACES }));
+    const checkout = JSON.parse(this.read(CHECKOUT));
+    // In full, not `npm run e2e`: a promoted test goes where its globs look.
+    this.write(CHECKOUT, json({ ...checkout, scripts: { ...checkout.scripts, test: checkout.scripts.e2e } }));
+    if (options.suites) this.#keep(options.suites);
+
+    this.git("init", "--quiet", "--initial-branch=trunk");
+    this.write(".gitignore", readFileSync(join(repo, ".gitignore"), "utf8"));
+    this.commit("The checkout");
+  }
+
+  /** The packages installed here, linked one by one, with the workspace's
+   * own packages the project's. */
+  #modules(): void {
+    const from = join(repo, "node_modules");
+    if (!existsSync(from)) return;
+    for (const entry of readdirSync(from)) {
+      if (entry !== "@plumb") this.#place(`node_modules/${entry}`, (to) => symlinkSync(join(from, entry), to));
+    }
+    for (const workspace of WORKSPACES) {
+      const { name } = JSON.parse(this.read(`${workspace}/package.json`)) as { name: string };
+      this.#place(`node_modules/${name}`, (to) => symlinkSync(join(this.dir, workspace), to));
+    }
   }
 
   #place(path: string, put: (to: string) => void): void {
@@ -106,10 +157,8 @@ export class Project {
   }
 
   git(...args: string[]): string {
-    // A git hook or a caller may name another repository in these.
-    const { GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...env } = process.env;
     const settings = ["-c", "user.name=Checkout", "-c", "user.email=checkout@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath="];
-    return execFileSync("git", [...settings, ...args], { cwd: this.dir, env, encoding: "utf8" }).trim();
+    return execFileSync("git", [...settings, ...args], { cwd: this.dir, env: ownRepository(process.env), encoding: "utf8" }).trim();
   }
 
   /** Commits everything, and gives the commit. */
@@ -130,9 +179,11 @@ export class Project {
     return this.#client;
   }
 
-  /** Runs `plumb <args>` in the project, and waits for it to end. */
-  plumb(args: string[]): Promise<Ran> {
-    const child = spawn(plumb(), args, { cwd: this.dir, env: environment(), stdio: ["ignore", "pipe", "pipe"] });
+  /** Runs `plumb <args>` in the project, with some more variables, and waits
+   * for it to end. */
+  plumb(args: string[], env: Record<string, string> = {}): Promise<Ran> {
+    const child = spawn(plumb(), args, { cwd: this.dir, env: { ...environment(), ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    this.#children.push(child);
     const ran: Ran = { code: -1, stdout: "", stderr: "" };
     child.stdout.setEncoding("utf8").on("data", (text: string) => (ran.stdout += text));
     child.stderr.setEncoding("utf8").on("data", (text: string) => (ran.stderr += text));
@@ -160,14 +211,24 @@ export class Project {
    * one's daemon first: a copy of a store being written is no store. */
   copy(): Project {
     if (this.#client) throw new Error("stop the project before copying it");
-    const dir = mkdtempSync(join(tmpdir(), "checkout-project-"));
-    cpSync(this.dir, dir, { recursive: true, verbatimSymlinks: true });
-    return new Project(dir);
+    return Project.#filled((copy) => {
+      cpSync(this.dir, copy.dir, { recursive: true, verbatimSymlinks: true });
+      // Its packages are its own, not this one's.
+      rmSync(join(copy.dir, "node_modules"), { recursive: true, force: true });
+      copy.#modules();
+    });
   }
 
   async remove(): Promise<void> {
     await this.stop();
+    this.drop();
+  }
+
+  /** The same, without waiting for what it started to end. */
+  drop(): void {
+    for (const child of this.#children.splice(0)) child.kill();
     rmSync(this.dir, { recursive: true, force: true });
+    standing.delete(this);
   }
 }
 
@@ -203,11 +264,19 @@ function config(text: string): string {
   return kept.join("").replace('"cargo:plumb", ', "");
 }
 
+/** `env` without what names another repository, as in a git hook. */
+function ownRepository(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const { GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...rest } = env;
+  return rest;
+}
+
 /** The environment without what the test run around this one put there: its
- * daemon, its hash, and its reporters, which would report a project's tests
- * as its own. Recording is for the suite's own tapes, not a project's. */
+ * daemon, its hash, its logs, and its reporters, which would report a
+ * project's tests as its own. Recording is for the suite's own tapes, not a
+ * project's. */
 function environment(): NodeJS.ProcessEnv {
-  const { PLUMB_URL, PLUMB_DEP_HASH, PLUMB_CHECKOUT_RECORD, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } = process.env;
+  const { PLUMB_URL, PLUMB_DEP_HASH, PLUMB_LOG_DIR, PLUMB_TIMINGS, PLUMB_CHECKOUT_RECORD, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
+    ownRepository(process.env);
   const options = NODE_OPTIONS?.replace(/"?--test-reporter(-destination)?=[^\s"]*"?/g, "").trim();
   return { ...env, ...(options ? { NODE_OPTIONS: options } : {}), PLUMB_BIN: plumb() };
 }
