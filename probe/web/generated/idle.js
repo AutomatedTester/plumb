@@ -26,7 +26,7 @@ var __plumbIdle = (() => {
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
-    SUBMIT_FRAMES: () => SUBMIT_FRAMES,
+    SETTING_OFF_MS: () => SETTING_OFF_MS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
@@ -210,7 +210,8 @@ var __plumbIdle = (() => {
     doc.addEventListener?.("error", settled, { capture: true });
   }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
-  var SUBMIT_FRAMES = 4;
+  var SETTING_OFF_MS = 64;
+  var BRINGS_A_PAGE = /^(https?|file|blob|about):/i;
   var WHEEL_FRAMES = 2;
   var WHEEL_SCROLL_FRAMES = 60;
   var SCROLL_QUIET_FRAMES = 5;
@@ -357,7 +358,7 @@ var __plumbIdle = (() => {
         return running ? ["animation"] : [];
       });
     }
-    installInputs(win, tracker, isChild, later);
+    installInputs(win, tracker, isChild, later, setTimeout);
   }
   function trackTimers(win, tracker, setTimeout, clearTimeout, raf) {
     const timers = /* @__PURE__ */ new Map();
@@ -418,38 +419,59 @@ var __plumbIdle = (() => {
       cancelAnimationFrame(id);
     };
   }
-  function trackLeaving(win, tracker, later) {
+  function trackLeaving(win, tracker, setTimeout) {
+    const navigation = win.navigation;
+    if (!navigation) return;
     let stay;
-    let sending;
-    win.navigation?.addEventListener("navigate", (e) => {
+    let settingOff;
+    navigation.addEventListener("navigate", (e) => {
+      settingOff?.();
       if (e.destination.sameDocument || typeof e.downloadRequest === "string") return;
+      if (!BRINGS_A_PAGE.test(e.destination.url)) return;
       const mine = tracker.leaving(e.destination.url);
       stay = mine;
-      sending?.();
-      sending = void 0;
       e.signal.addEventListener("abort", mine);
+      const intercept = e.intercept;
+      if (!intercept) return;
+      e.intercept = (...options) => {
+        intercept.apply(e, options);
+        mine();
+      };
     });
-    win.navigation?.addEventListener("navigatesuccess", () => stay?.());
-    if (!win.navigation) return;
+    win.addEventListener("pagehide", () => stay?.(), { capture: true, passive: true });
+    const mayLeave = (reason) => {
+      settingOff?.();
+      const end = tracker.begin(reason);
+      const mine = () => {
+        end();
+        if (settingOff === mine) settingOff = void 0;
+      };
+      settingOff = mine;
+      setTimeout(mine, SETTING_OFF_MS);
+      return mine;
+    };
+    const capture = { capture: true, passive: true };
+    win.addEventListener("formdata", () => void mayLeave("form"), capture);
     win.addEventListener(
-      "formdata",
-      () => {
-        sending?.();
-        const mine = tracker.begin("form");
-        sending = mine;
-        let frames = 0;
-        const wait = () => {
-          if (sending !== mine) return;
-          if (++frames < SUBMIT_FRAMES) return later(wait);
-          mine();
-          sending = void 0;
-        };
-        later(wait);
+      "click",
+      (e) => {
+        const click = e;
+        if (!click?.composedPath().some(isLinkHere)) return;
+        const stayHere = mayLeave("link");
+        setTimeout(() => {
+          if (click.defaultPrevented) stayHere();
+        }, 0);
       },
-      { capture: true, passive: true }
+      capture
     );
   }
-  function installInputs(win, tracker, isChild, later) {
+  function isLinkHere(n) {
+    const link = n;
+    if (link.localName !== "a" && link.localName !== "area") return false;
+    if (!link.hasAttribute?.("href") || link.hasAttribute("download")) return false;
+    return typeof link.target !== "string" || /^(_self|_top|_parent)?$/i.test(link.target);
+  }
+  function installInputs(win, tracker, isChild, later, setTimeout) {
     const capture = { capture: true, passive: true };
     for (const type of COMMITTING_INPUTS) {
       win.addEventListener(
@@ -462,7 +484,7 @@ var __plumbIdle = (() => {
     }
     if (!isChild) {
       trackFrames(win, tracker, later);
-      trackLeaving(win, tracker, later);
+      trackLeaving(win, tracker, setTimeout);
     }
     const held = (press, releases, reason) => {
       let release;

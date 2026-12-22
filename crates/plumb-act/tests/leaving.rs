@@ -21,7 +21,7 @@ use plumb_protocol::{
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, TimelineWriter};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -98,6 +98,11 @@ async fn serve() -> String {
                         "Paid".to_owned(),
                     ),
                     "nothing" => ("204 No Content", "", String::new()),
+                    "mail" => (
+                        "302 Found",
+                        "location: mailto:shop@a.test\r\n",
+                        String::new(),
+                    ),
                     _ => ("200 OK", "", home()),
                 };
                 let reply = format!(
@@ -112,10 +117,17 @@ async fn serve() -> String {
 }
 
 /// A page with a link, a script's button and a form for each delay, and
-/// links that bring no page.
+/// actions that bring no page here.
 fn home() -> String {
     let mut html = "<!doctype html><title>Home</title>\
                     <a href='/file/60'>Download</a> <a href='/nothing/60'>Ping</a>\
+                    <a href='/mail/60'>Mail</a> <a href='data:text/html,x'>Blocked</a>\
+                    <a href='/refused'>Refused</a> <a href='/routed'>Routed</a>\
+                    <form action='/receipt/60' target=_blank><button>New tab</button></form>\
+                    <script>navigation.addEventListener('navigate', (e) => {\
+                      if (e.destination.url.endsWith('/routed'))\
+                        e.intercept({handler: () => new Promise(() => {})});\
+                    })</script>\
                     <button onclick='this.textContent = \"Pressed\"'>Press</button>"
         .to_owned();
     for delay in DELAYS_MS {
@@ -169,6 +181,36 @@ impl App {
         within(settle(self.browser.as_ref(), SettleFrom::Load, CEILING))
             .await
             .unwrap();
+    }
+
+    /// Refuses requests for a path, as a gated world does.
+    async fn refuse(&self, path: &str) {
+        let (browser, path) = (Arc::clone(&self.browser), path.to_owned());
+        let bidi = browser.bidi();
+        let mut requests = bidi.events_where(|e| e.method == "network.beforeRequestSent");
+        let events = json!({"events": ["network.beforeRequestSent"]});
+        within(bidi.command("session.subscribe", events))
+            .await
+            .unwrap();
+        let pattern = json!({"type": "pattern", "pathname": path});
+        let intercept = json!({"phases": ["beforeRequestSent"], "urlPatterns": [pattern]});
+        within(bidi.command("network.addIntercept", intercept))
+            .await
+            .unwrap();
+        let browser = Arc::downgrade(&browser);
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let Some(browser) = browser.upgrade() else {
+                    return;
+                };
+                if request.params["isBlocked"] == true {
+                    let id = &request.params["request"]["request"];
+                    browser
+                        .bidi()
+                        .send_and_forget("network.failRequest", json!({"request": id}));
+                }
+            }
+        });
     }
 
     /// Performs an action, which must pass, and says which page it settled
@@ -232,9 +274,22 @@ async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
     let Some(app) = App::launch().await else {
         return;
     };
-    for link in ["Download", "Ping"] {
+    app.refuse("/refused").await;
+    for (role, name) in [
+        ("link", "Download"),
+        ("link", "Ping"),
+        ("link", "Mail"),
+        ("link", "Blocked"),
+        ("link", "Refused"),
+        ("link", "Routed"),
+        ("button", "New tab"),
+    ] {
         app.open().await;
-        assert_eq!(app.act(Intent::Tap, "link", link, None).await, "Home");
+        let page = app.act(Intent::Tap, role, name, None).await;
+        if name == "Refused" && page != "Home" {
+            continue; // Chrome shows an error page instead.
+        }
+        assert_eq!(page, "Home", "{name}");
         // The page still settles after the next action.
         assert_eq!(app.act(Intent::Tap, "button", "Press", None).await, "Home");
     }

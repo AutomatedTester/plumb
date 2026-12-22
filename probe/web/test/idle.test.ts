@@ -6,7 +6,7 @@ import {
   WHEEL_SCROLL_FRAMES,
   installIdle,
   registerIdleHandlers,
-  SUBMIT_FRAMES,
+  SETTING_OFF_MS,
   type ProbeHandlers,
   type IdleMessage,
 } from "../src/idle.ts";
@@ -213,27 +213,41 @@ test("an event the page dispatches itself is not marked as an input", async () =
 /** A window with the Navigation API, and what fires its events. */
 function navigable() {
   const w = fakeWindow();
-  const listeners = new Map<string, (e?: unknown) => void>();
+  const navigates: Array<(e?: unknown) => void> = [];
   w.win.navigation = {
-    addEventListener: (type: string, cb: (e?: unknown) => void) => listeners.set(type, cb),
+    addEventListener: (_: string, cb: (e?: unknown) => void) => navigates.push(cb),
   };
+  const timers: Array<{ cb: () => void; ms: number }> = [];
+  w.win.setTimeout = (cb, ms = 0) => timers.push({ cb, ms });
   const { t, sent } = tracker();
   installIdle(w.win as never, t);
   return {
     ...w,
     t,
     sent,
-    /** Sets off for a URL; the function returned aborts it. */
+    /** Runs the timers set for this long. */
+    after: (ms: number) => timers.filter((timer) => timer.ms === ms).forEach((timer) => timer.cb()),
+    /** Sets off for a URL; the event returned aborts it or takes it over. */
     navigate: (url: string, more: { sameDocument?: boolean; downloadRequest?: string } = {}) => {
-      let abort = () => {};
-      listeners.get("navigate")!({
+      const event = {
         destination: { url, sameDocument: more.sameDocument ?? false },
         downloadRequest: more.downloadRequest ?? null,
-        signal: { addEventListener: (_: string, cb: () => void) => (abort = cb) },
-      });
-      return () => abort();
+        abort: () => {},
+        signal: { addEventListener: (_: string, cb: () => void) => (event.abort = cb) },
+        intercept: (_options?: unknown) => {},
+      };
+      navigates.forEach((cb) => cb(event));
+      return event;
     },
-    succeed: () => listeners.get("navigatesuccess")!(),
+    /** Clicks a link. */
+    click: (more: { target?: string; defaultPrevented?: boolean } = {}) =>
+      w.fire("click", {
+        defaultPrevented: more.defaultPrevented ?? false,
+        composedPath: () => [
+          { localName: "span" },
+          { localName: "a", target: more.target ?? "", hasAttribute: (n: string) => n === "href" },
+        ],
+      }),
   };
 }
 
@@ -242,17 +256,27 @@ const IDLE = { type: "idle", version: 1 };
 
 test("a page on its way to another is busy until it hears it is staying", async () => {
   const p = navigable();
-  const abort = p.navigate("http://a.test/x");
+  const event = p.navigate("http://a.test/x");
   await tick();
   assert.deepEqual(p.sent, [LEAVING]);
-  abort();
+  event.abort();
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
+});
 
-  p.navigate("http://a.test/y");
+test("a page that takes a navigation over is not leaving", async () => {
+  const p = navigable();
+  p.navigate("http://a.test/x").intercept({ handler: () => new Promise(() => {}) });
   await tick();
-  assert.deepEqual(p.sent.at(-1), LEAVING);
-  p.succeed();
+  assert.deepEqual(p.sent.at(-1), IDLE);
+});
+
+test("a page the back-forward cache restores is no longer leaving", async () => {
+  const p = navigable();
+  p.navigate("http://a.test/x");
+  await tick();
+  p.fire("pagehide");
+  p.fire("pageshow");
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
 });
@@ -267,16 +291,31 @@ test("a form is busy from gathering its data until it sets off", async () => {
   assert.deepEqual(p.sent.at(-1), LEAVING);
 });
 
-test("form data that sends the page nowhere is let go after a few frames", async () => {
+test("form data that sends the page nowhere is let go after a while", async () => {
   const p = navigable();
   p.fire("formdata");
-  for (let i = 0; i < SUBMIT_FRAMES; i++) {
-    await tick();
-    assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["form"] });
-    p.runFrames();
-  }
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["form"] });
+  p.after(SETTING_OFF_MS);
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
+});
+
+test("a clicked link is busy until it sets off, or the page cancels it", async () => {
+  const p = navigable();
+  p.click();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["link"] });
+  p.navigate("http://a.test/x");
+  await tick();
+  assert.deepEqual(p.sent.at(-1), LEAVING);
+
+  const q = navigable();
+  q.click({ defaultPrevented: true });
+  q.after(0);
+  q.click({ target: "_blank" });
+  await tick();
+  assert.deepEqual(q.sent.at(-1), IDLE);
 });
 
 test("navigation.ended ends the wait for its own URL only", async () => {
@@ -297,17 +336,19 @@ test("navigation.ended ends the wait for its own URL only", async () => {
 
 test("a navigation that another replaces does not end the wait for that one", async () => {
   const p = navigable();
-  const abortFirst = p.navigate("http://a.test/x");
+  const first = p.navigate("http://a.test/x");
   p.navigate("http://a.test/y");
-  abortFirst();
+  first.abort();
   await tick();
   assert.deepEqual(p.sent, [LEAVING]);
 });
 
-test("a change within the document and a download link are not leaving", async () => {
+test("a change within the document, a download and another program are not leaving", async () => {
   const p = navigable();
   p.navigate("http://a.test/#x", { sameDocument: true });
   p.navigate("http://a.test/file", { downloadRequest: "" });
+  p.navigate("mailto:a@b.test");
+  p.navigate("data:text/html,x");
   await tick();
   assert.deepEqual(p.sent.filter((m) => m.type === "busy"), []);
 });

@@ -25,9 +25,10 @@
 // top document: a frame inside a frame, or inside a shadow root, that shows
 // a page the probe never reaches stays pending until the ceiling. While a
 // frame is pending, a hidden page looks again on a timer Chrome may
-// throttle to a second or more. Leaving the page is
-// busy from the moment it sets off until the next page's probe takes over,
-// or the daemon says that no page is coming. A fetch stays pending until
+// throttle to a second or more. Leaving the page is busy from the moment it
+// sets off until the next page's probe takes over, or the daemon says that
+// no page is coming; going back in the history is seen only once the page
+// goes. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
@@ -235,6 +236,7 @@ interface NavigateLike {
   /** The file name a download link asks for; null if it is not one. */
   downloadRequest?: string | null;
   signal: { addEventListener: (type: string, cb: () => void) => void };
+  intercept?: (...options: unknown[]) => void;
 }
 
 /** How much of an image's URL its busy reason keeps (a `data:` URL can be huge). */
@@ -275,8 +277,14 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
-/** How many frames a form that has gathered its data has to set off. */
-export const SUBMIT_FRAMES = 4;
+/** How long a form that has gathered its data, or a clicked link, has to set off. */
+export const SETTING_OFF_MS = 64;
+
+/**
+ * The URLs a page can be left for. Browsers block the rest (`data:`), or
+ * hand them to another program (`mailto:`).
+ */
+const BRINGS_A_PAGE = /^(https?|file|blob|about):/i;
 
 /** How many quiet frames a wheel that has scrolled nothing stays pending. */
 export const WHEEL_FRAMES = 2;
@@ -505,7 +513,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
       return running ? ["animation"] : [];
     });
   }
-  installInputs(win, tracker, isChild, later);
+  installInputs(win, tracker, isChild, later, setTimeout);
 }
 
 /**
@@ -584,41 +592,75 @@ function trackTimers(
  * running until the server answers, with nothing else pending. It hears of
  * a navigation that was aborted or that it handles itself, but not of one
  * that brings no page (a download, a 204), which the daemon passes on.
+ *
+ * `setTimeout` must not be tracked work, and must run in a hidden page: a
+ * form that opens a tab hides this one.
  */
-function trackLeaving(win: IdleWindow, tracker: IdleTracker, later: (cb: () => void) => void): void {
+function trackLeaving(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  setTimeout: (cb: () => void, ms: number) => unknown,
+): void {
+  const navigation = win.navigation;
+  if (!navigation) return;
   let stay: (() => void) | undefined;
-  let sending: (() => void) | undefined;
-  win.navigation?.addEventListener("navigate", (e) => {
+  let settingOff: (() => void) | undefined;
+  navigation.addEventListener("navigate", (e) => {
+    settingOff?.();
     if (e.destination.sameDocument || typeof e.downloadRequest === "string") return;
+    if (!BRINGS_A_PAGE.test(e.destination.url)) return;
     const mine = tracker.leaving(e.destination.url);
     stay = mine;
-    sending?.();
-    sending = undefined;
     e.signal.addEventListener("abort", mine);
+    // A page that takes the navigation over is not leaving. What its
+    // handler starts is tracked like any other work.
+    const intercept = e.intercept;
+    if (!intercept) return;
+    e.intercept = (...options) => {
+      intercept.apply(e, options);
+      mine();
+    };
   });
-  // The page took the navigation over and has shown the result itself.
-  win.navigation?.addEventListener("navigatesuccess", () => stay?.());
-  if (!win.navigation) return;
-  // A form gathers its data at once but sets off in a later task, and the
-  // page can go idle in between. Data gathered for a script (`new
-  // FormData(form)`) or another tab never sets off, so this wait is short.
+  // From here on installInputs holds the page, until it is shown again.
+  win.addEventListener("pagehide", () => stay?.(), { capture: true, passive: true });
+
+  // A form gathers its data at once, and a link hears its click, but the
+  // browser can set off in a later task, and the page go idle in between.
+  // Neither has to lead anywhere, so the wait for that task is short.
+  const mayLeave = (reason: string) => {
+    settingOff?.();
+    const end = tracker.begin(reason);
+    const mine = () => {
+      end();
+      if (settingOff === mine) settingOff = undefined;
+    };
+    settingOff = mine;
+    setTimeout(mine, SETTING_OFF_MS);
+    return mine;
+  };
+  const capture = { capture: true, passive: true };
+  win.addEventListener("formdata", () => void mayLeave("form"), capture);
   win.addEventListener(
-    "formdata",
-    () => {
-      sending?.();
-      const mine = tracker.begin("form");
-      sending = mine;
-      let frames = 0;
-      const wait = () => {
-        if (sending !== mine) return;
-        if (++frames < SUBMIT_FRAMES) return later(wait);
-        mine();
-        sending = undefined;
-      };
-      later(wait);
+    "click",
+    (e?: unknown) => {
+      const click = e as { composedPath: () => unknown[]; defaultPrevented: boolean } | undefined;
+      if (!click?.composedPath().some(isLinkHere)) return;
+      const stayHere = mayLeave("link");
+      // Once every handler has run: most apps handle their links themselves.
+      setTimeout(() => {
+        if (click.defaultPrevented) stayHere();
+      }, 0);
     },
-    { capture: true, passive: true },
+    capture,
   );
+}
+
+/** Whether a node of a click's path is a link that opens in this window. */
+function isLinkHere(n: unknown): boolean {
+  const link = n as { localName?: string; target?: unknown; hasAttribute?: (name: string) => boolean };
+  if (link.localName !== "a" && link.localName !== "area") return false;
+  if (!link.hasAttribute?.("href") || link.hasAttribute("download")) return false;
+  return typeof link.target !== "string" || /^(_self|_top|_parent)?$/i.test(link.target);
 }
 
 /**
@@ -630,6 +672,7 @@ function installInputs(
   tracker: IdleTracker,
   isChild: boolean,
   later: (cb: () => void) => void,
+  setTimeout: (cb: () => void, ms: number) => unknown,
 ): void {
   const capture = { capture: true, passive: true };
   for (const type of COMMITTING_INPUTS) {
@@ -646,7 +689,7 @@ function installInputs(
   // Frames post their inputs and their work here, to be counted as ours.
   if (!isChild) {
     trackFrames(win, tracker, later);
-    trackLeaving(win, tracker, later);
+    trackLeaving(win, tracker, setTimeout);
   }
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.

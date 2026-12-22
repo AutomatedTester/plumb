@@ -14,9 +14,8 @@ use crate::{
 
 /// The events that say a page set off, or that it is staying.
 ///
-/// Chrome reports `navigationFailed` for a download and a 204 too. Firefox
-/// reports only the download, and a 204 only as a response that starts and
-/// never completes.
+/// Chrome reports `navigationFailed` whenever no page comes. Firefox reports
+/// a download, and tells of the rest only in its network events.
 pub(crate) fn events(kind: BrowserKind) -> &'static [&'static str] {
     match kind {
         BrowserKind::Chrome => &[
@@ -29,6 +28,7 @@ pub(crate) fn events(kind: BrowserKind) -> &'static [&'static str] {
             "browsingContext.navigationFailed",
             "browsingContext.downloadWillBegin",
             "network.responseStarted",
+            "network.fetchError",
         ],
     }
 }
@@ -90,8 +90,33 @@ impl Navigations {
 
 /// Whether an event of a navigation, not its start, says it brings no page.
 fn brings_no_page(event: &BidiEvent) -> bool {
-    event.method != "network.responseStarted"
-        || matches!(event.params["response"]["status"].as_u64(), Some(204 | 205))
+    if event.method != "network.responseStarted" {
+        return true;
+    }
+    // Firefox says nothing more once a redirect hands over to another
+    // program, such as `mailto:`.
+    let response = &event.params["response"];
+    let redirects = matches!(response["status"].as_u64(), Some(300..=399));
+    let headers = response["headers"].as_array().into_iter().flatten();
+    let is_location = |name: &str| name.eq_ignore_ascii_case("location");
+    redirects
+        && headers
+            .filter(|h| h["name"].as_str().is_some_and(is_location))
+            .filter_map(|h| h["value"]["value"].as_str())
+            .any(leaves_the_browser)
+}
+
+/// Whether a redirect's target is an absolute URL the browser hands to
+/// another program. A relative one stays on the server.
+fn leaves_the_browser(location: &str) -> bool {
+    let Some((scheme, _)) = location.trim().split_once(':') else {
+        return false;
+    };
+    let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    is_scheme && !["http", "https"].contains(&scheme.to_ascii_lowercase().as_str())
 }
 
 #[cfg(test)]
@@ -152,17 +177,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_response_with_no_content_brings_no_page() {
-        let response = |status: u64| {
+    async fn only_a_redirect_out_of_the_browser_brings_no_page() {
+        let response = |status: u64, location: &str| {
+            let location =
+                json!({"name": "Location", "value": {"type": "string", "value": location}});
             event(
                 "network.responseStarted",
                 "1",
-                json!({"response": {"status": status}}),
+                json!({"response": {"status": status, "headers": [location]}}),
             )
         };
-        assert_eq!(after(vec![started("1", "/x"), response(200)]).await, None);
-        let url = after(vec![started("1", "/x"), response(204)]).await;
-        assert_eq!(url.as_deref(), Some("/x"));
+        for (status, location) in [
+            (200, "mailto:a@b.test"),
+            (302, "http://a.test/"),
+            (302, "HTTPS://a.test/"),
+            (302, "/at/10:30"),
+            (302, "next?at=10:30"),
+        ] {
+            let events = vec![started("1", "/x"), response(status, location)];
+            assert_eq!(after(events).await, None, "{status} {location}");
+        }
+        let events = vec![started("1", "/x"), response(302, "mailto:a@b.test")];
+        assert_eq!(after(events).await.as_deref(), Some("/x"));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_fails_brings_no_page() {
+        let events = vec![
+            started("1", "/x"),
+            event("network.fetchError", "1", json!({})),
+        ];
+        assert_eq!(after(events).await.as_deref(), Some("/x"));
     }
 
     #[tokio::test]
