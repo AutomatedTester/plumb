@@ -1,11 +1,15 @@
 //! The `[world]` table of `plumb.toml` (see `spec/world.md`), as the engine
-//! reads it at startup, and the world each session's test runs in: the
+//! reads it for each session, and the world each session's test runs in: the
 //! table with the overrides that name the test applied. The clock, the seed
 //! and the device are used. The network is read but not yet applied, and
 //! so is `snapshot`: a client restores the snapshot a test starts from
 //! with `snapshot.restore`.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use plumb_act::wall_ms;
 use plumb_daemon::{
@@ -78,6 +82,45 @@ pub fn load(root: &Path) -> ToolResult<Option<World>> {
         .try_into()
         .map_err(|e| ToolError::Internal(format!("bad plumb.toml: [world]: {e}")))?;
     Ok(config.world)
+}
+
+/// The `[world]` table of a repository, as it is now. A session or a check
+/// reads it once, as it starts, so a change needs no restart and never
+/// reaches one that is running.
+pub(crate) struct Table {
+    root: PathBuf,
+    /// Whether there was one when it was last read.
+    seen: AtomicBool,
+}
+
+impl Table {
+    /// The table of the repository at `root`, which must be good.
+    pub(crate) fn new(root: &Path) -> ToolResult<Table> {
+        let table = Table {
+            root: root.to_owned(),
+            seen: AtomicBool::new(false),
+        };
+        table.now()?;
+        Ok(table)
+    }
+
+    /// The table, checked. One that is gone is a tool error: an editor may
+    /// be saving the file, and without a world nothing would gate a session,
+    /// which could then pass on the real network.
+    pub(crate) fn now(&self) -> ToolResult<Option<World>> {
+        let world = load(&self.root)?;
+        check(world.as_ref())?;
+        if world.is_some() {
+            self.seen.store(true, Ordering::SeqCst);
+        } else if self.seen.load(Ordering::SeqCst) {
+            return Err(ToolError::Internal(
+                "plumb.toml has no [world] table that can be read, and had one before: if it was \
+                 taken out on purpose, restart the daemon"
+                    .into(),
+            ));
+        }
+        Ok(world)
+    }
 }
 
 /// Each service's declared periodic work, by name, from the `[services]`

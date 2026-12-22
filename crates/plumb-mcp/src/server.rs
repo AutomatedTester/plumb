@@ -14,6 +14,7 @@ use std::{
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use plumb_protocol::protocol::{Error, ErrorKind, Method};
+use plumb_skills::Library;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
@@ -47,7 +48,7 @@ Start with session_new, drive the app with app_open, tree_get and act_perform, c
 assert_state, and end with session_end. A failed call returns Plumb's error: its kind, and the \
 next calls that would work, each with why. A reply cut to fit max_bytes lists handles; read \
 each as the resource plumb://handle/<handle>, or with handle_read. A divergence's frames are \
-resources too, read as images.";
+resources too, read as images. Each prompt is a skill: how to do one job with these tools.";
 
 /// Answers protocol calls, normally by forwarding them to a daemon.
 #[async_trait]
@@ -221,6 +222,8 @@ async fn request(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools(structured)})),
         "tools/call" => tools_call(params, structured, backend).await,
+        "prompts/list" => Ok(prompts_list()),
+        "prompts/get" => prompts_get(&params),
         "resources/list" => Ok(json!({"resources": []})),
         "resources/templates/list" => Ok(json!({"resourceTemplates": [{
             "uriTemplate": format!("{HANDLE_URI}{{handle}}"),
@@ -253,7 +256,7 @@ fn initialize(params: &Value) -> Value {
     let version = agreed(params);
     json!({
         "protocolVersion": version,
-        "capabilities": {"tools": {"listChanged": false}, "resources": {}},
+        "capabilities": {"tools": {"listChanged": false}, "resources": {}, "prompts": {"listChanged": false}},
         "serverInfo": {"name": "plumb", "title": "Plumb", "version": env!("CARGO_PKG_VERSION")},
         "instructions": INSTRUCTIONS,
     })
@@ -362,6 +365,33 @@ const FRAMES: [(&str, &str); 4] = [
 
 /// What a frame's handle reads, as `spec/agents.md` says.
 const FRAME_MEDIA_TYPE: &str = "image/png";
+
+/// Every skill Plumb ships, as a prompt (`spec/skills.md`).
+fn prompts_list() -> Value {
+    let prompts: Vec<Value> = Library::shipped()
+        .skills
+        .iter()
+        .map(|skill| json!({"name": skill.name, "description": skill.description}))
+        .collect();
+    json!({ "prompts": prompts })
+}
+
+fn prompts_get(params: &Value) -> Result<Value, RpcError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(INVALID_PARAMS, "prompts/get needs a prompt name"))?;
+    let skills = &Library::shipped().skills;
+    let skill = skills.iter().find(|s| s.name == name).ok_or_else(|| {
+        RpcError::new(INVALID_PARAMS, format!("no prompt named {name:?}")).with_data(json!({
+            "prompts": skills.iter().map(|s| &s.name).collect::<Vec<_>>()
+        }))
+    })?;
+    Ok(json!({
+        "description": skill.description,
+        "messages": [{"role": "user", "content": {"type": "text", "text": skill.prompt}}],
+    }))
+}
 
 async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, RpcError> {
     let uri = params

@@ -980,6 +980,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "plumb-protocol",
+ "plumb-skills",
  "serde_json",
  "tokio",
 ]
