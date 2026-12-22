@@ -7,7 +7,7 @@ use plumb_daemon::engine::Engine;
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{DivergeOutcome, DivergeParams, DivergenceKind, ErrorKind},
-    timeline::{RunOutcome, Stream},
+    timeline::{Origin, RunOutcome, Stream},
 };
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
 use serde_json::json;
@@ -451,4 +451,104 @@ async fn a_passing_test_whose_timeline_changed_on_the_same_inputs_says_so() {
     let runs = ["x1", "x2"].map(String::from);
     let items = r.engine.first_divergences(vec![passed("x")], &runs).await;
     assert_eq!(items[0].reason, None, "compared with x0, not with x1");
+}
+
+/// Records a checkout applying a discount code on a virtual clock: the
+/// pricing service's query, its answer to the cart, and the total shown.
+fn record_checkout(store: &Store, id: &str, rows: u64, total: u64, outcome: RunOutcome) {
+    struct Still;
+    impl plumb_timeline::Clock for Still {
+        fn now(&self) -> u64 {
+            0
+        }
+    }
+    let w = store
+        .create_run(
+            id,
+            RunOptions {
+                started_at: "2026-12-21T10:00:00Z".into(),
+                clock: Some(Box::new(Still)),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let from = |process: &str| Origin {
+        // Trace ids differ between runs whose causes do.
+        trace_id: Some(plumb_protocol::timeline::trace_context(0, id).trace_id),
+        ..Origin::process(process)
+    };
+    let add = |process: &str, stream, body| {
+        w.append_from(stream, Some("1"), Some(&from(process)), body)
+            .unwrap();
+    };
+    w.append(
+        Stream::Clock,
+        None,
+        json!({"kind": "start", "mode": "virtual", "wall": "2026-12-21T09:00:00Z", "seed": 0}),
+    )
+    .unwrap();
+    add(
+        "browser",
+        Stream::Action,
+        json!({"intent": "tap", "role": "button", "name": "Apply"}),
+    );
+    add(
+        "service:pricing",
+        Stream::Service,
+        json!({"kind": "query", "database": "pricing", "statement": "SELECT percent FROM tiers", "rows": rows}),
+    );
+    let body = w
+        .put_blob(json!({"total_cents": total}).to_string().as_bytes())
+        .unwrap();
+    add(
+        "service:cart",
+        Stream::Network,
+        json!({"phase": "response", "request": id, "method": "POST",
+            "url": "http://127.0.0.1:4002/quote", "status": 200, "response_body": body.0}),
+    );
+    if outcome == RunOutcome::Fail {
+        // The queue's retry happened to run: it is declared periodic.
+        add(
+            "service:cart",
+            Stream::Service,
+            json!({"kind": "job", "phase": "started", "queue": "jobs", "job": "order-email-retry", "id": "3"}),
+        );
+    }
+    add(
+        "browser",
+        Stream::Tree,
+        json!({"diff": {"from_version": 1, "to_version": 2,
+            "ops": [{"op": "change", "id": "n12", "fields": {"name": format!("Total {total}")}}]}}),
+    );
+    w.finish(outcome).unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_total_is_followed_to_the_query_behind_it() {
+    let r = repo();
+    std::fs::write(
+        r.dir.path().join("plumb.toml"),
+        r#"
+[services.cart]
+start = ["node", "server.js"]
+runtime = "node"
+port = 4001
+periodic = [{ name = "order-email-retry", every_ms = 600000 }]
+"#,
+    )
+    .unwrap();
+    record_checkout(&r.store, "r7", 1, 4000, RunOutcome::Pass);
+    record_checkout(&r.store, "r9", 2, 4200, RunOutcome::Fail);
+    let result = r.engine.diverge(&params("r9", Some("r7"))).await.unwrap();
+    let first = result.first.unwrap();
+    assert_eq!(first.process.as_deref(), Some("browser"));
+    assert_eq!(
+        first.line,
+        "event 5 (tree): diff.ops[0].fields.name is \"Total 4200\"; \
+         the baseline r7 had \"Total 4000\" at event 4, \
+         because service:cart's POST http://127.0.0.1:4002/quote: \
+         response_body.total_cents is 4200, was 4000, \
+         because service:pricing's query SELECT percent FROM tiers: rows is 2, was 1"
+    );
+    assert_eq!(first.causes.unwrap().len(), 2);
 }
