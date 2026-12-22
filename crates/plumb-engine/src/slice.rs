@@ -24,6 +24,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use plumb_build::driver::Driver;
 use plumb_daemon::{
     engine::{EngineResult, Session},
     handle::Handle,
@@ -159,6 +160,8 @@ struct Scribe {
     sent: Mutex<HashMap<String, Sent>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
+    /// What the test's tape answered.
+    answers: Mutex<Vec<AnsweredBy>>,
     /// Set once the slice is ready and has settled.
     ready: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
@@ -211,13 +214,20 @@ impl Scribe {
     fn step(&self, mut step: Step) {
         // A refused call fails the test, so the run always says which.
         let refused = step.phase == NetworkPhase::Refused;
-        if self.closed.load(Ordering::SeqCst) || (!refused && self.starting(&step.origin)) {
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        step.origin = without_ready_trace(step.origin);
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
         }
+        if let Some(answer @ AnsweredBy::Tape { .. }) = &step.answered_by {
+            let mut answers = self.answers.lock().expect("answers lock");
+            answers.push(answer.clone());
+        }
+        if !refused && self.starting(&step.origin) {
+            return;
+        }
+        step.origin = without_ready_trace(step.origin);
         let blob = step.body.as_ref().and_then(|b| {
             let stored = self.writer.put_blob(b);
             stored.map_err(|e| self.lose(e.to_string())).ok()
@@ -458,6 +468,9 @@ pub(crate) struct Live {
     clock: Option<Arc<Position>>,
     seed: u32,
     started: Instant,
+    /// The tape to write when it ends, in record mode.
+    recording: Option<gate::Recording>,
+    provisional: gate::Provisional,
     /// Requests sent in that may still be waiting for their answer.
     sending: Mutex<JoinSet<()>>,
     sends: AtomicU64,
@@ -1150,7 +1163,8 @@ impl Live {
         sending.shutdown().await;
         match Arc::try_unwrap(self.gate) {
             Ok(gate) => {
-                for e in &gate.stop().await.tool_errors {
+                let report = gate.stop().await;
+                for e in &report.tool_errors {
                     self.scribe.tool_error(e);
                 }
             }
@@ -1163,12 +1177,39 @@ impl Live {
                 self.scribe.tool_error(&e.to_string());
             }
         }
+        let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
+        if let Some(what) = self.provisional.among(&answers) {
+            if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
+                self.scribe.lose(e.to_string());
+            }
+        }
         let lost = self.scribe.lost.lock().expect("lost lock").take();
         if let Some(why) = lost {
             self.scribe
                 .tool_error(&format!("part of the run is missing: {why}"));
         }
         self.scribe.verdict.outcome()
+    }
+
+    /// Writes the test's tape, in record mode: once the test is done, before
+    /// its services are told to stop. A session that did not get there, or
+    /// that lacks an answer it needed, leaves the tape there is as it was.
+    async fn keep_tape(&self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        self.close().await;
+        let Some(recorded) = self.gate.take_recorded() else {
+            return;
+        };
+        // Services that call nobody need no tape.
+        let none = recorded.entries.is_empty() && recorded.incomplete.is_empty();
+        if none && !recording.exists() {
+            return;
+        }
+        for e in recording.write(recorded.entries, &recorded.incomplete) {
+            self.scribe.tool_error(&e);
+        }
     }
 
     /// Ends a browserless session's slice, and its run.
@@ -1247,9 +1288,6 @@ impl Slices {
                  set slice in [world] or in one of its overrides",
             )
         })?;
-        if admitted.recording {
-            return Err(RECORDING.into());
-        }
         if world.snapshot.is_some() {
             return Err(SNAPSHOTS.into());
         }
@@ -1306,7 +1344,11 @@ impl Slices {
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
         let live = self.live.lock().expect("slices lock").remove(&session.id);
         match live {
-            Some(live) => end(live).await,
+            Some(live) => {
+                let live = alone(live).await?;
+                live.keep_tape().await;
+                live.finish().await
+            }
             None => Ok(()),
         }
     }
@@ -1393,7 +1435,7 @@ pub(crate) async fn alone(live: Arc<Live>) -> EngineResult<Live> {
 
 /// What a session that runs a slice cannot do yet.
 pub(crate) const RECORDING: ToolError =
-    ToolError::NotImplemented("recording tapes in a session that runs services");
+    ToolError::NotImplemented("recording tapes in front of services, in a browser");
 pub(crate) const SNAPSHOTS: ToolError =
     ToolError::NotImplemented("snapshots in a session that runs services");
 
@@ -1409,8 +1451,13 @@ async fn begin(
     world: &World,
     admitted: &Admitted,
 ) -> EngineResult<Arc<Live>> {
-    let prepared = Prepared::new(root, slice, test, world).await?;
     let started_at = run.started_at.clone();
+    // A fork is not a run of its test, so it records nothing for it.
+    // An open world's requests are never taped.
+    let open = world.network == Some(NetworkMode::Open);
+    let recording = admitted.recording && session.fork.is_none() && !open;
+    let recording = recording.then_some(&*started_at);
+    let prepared = Prepared::new(root, slice, test, world, recording).await?;
     let (clock, start_body) = match &admitted.clock {
         SessionClock::Virtual(config) => {
             let position = Arc::new(Position::new(config.start_ms));
@@ -1425,7 +1472,7 @@ async fn begin(
         _ => {
             let start = ClockBody::Start {
                 mode: ClockMode::Real,
-                wall: started_at,
+                wall: started_at.clone(),
                 seed: None,
             };
             (None, start)
@@ -1438,7 +1485,7 @@ async fn begin(
     let live = async {
         writer.append(Stream::Clock, None, json!(start_body))?;
         if !admitted.closed.is_empty() {
-            let note = world::closed_hosts(&admitted.closed, false);
+            let note = world::closed_hosts(&admitted.closed, recording.is_some());
             writer.append(Stream::Log, None, note)?;
         }
         let behind = Behind {
@@ -1460,6 +1507,17 @@ async fn begin(
     live
 }
 
+/// The dependency hash of the code of `slice`, which its answers are taped
+/// with. It reads every source file, so off the async threads.
+async fn code_of(root: &Path, slice: &str) -> EngineResult<String> {
+    let (root, slice) = (root.to_path_buf(), slice.to_owned());
+    let code = move || Driver::for_repo(root).slice_code(&slice);
+    tokio::task::spawn_blocking(code)
+        .await
+        .unwrap_or_else(|e| Err(internal(format!("hashing the slice's code: {e}"))))
+        .map_err(Into::into)
+}
+
 /// A slice ready to start: its tables read, its probes found and its
 /// databases built, so that what is wrong with them is said before the
 /// session has a run.
@@ -1470,6 +1528,8 @@ pub(crate) struct Prepared {
     planned: Vec<Planned>,
     tape: Option<plumb_protocol::world::Tape>,
     tape_path: Option<String>,
+    /// The tape to record, and the hash of the code it is recorded from.
+    recording: Option<(gate::Recording, String)>,
     load: ProbeLoad,
     postgres: Option<Postgres>,
 }
@@ -1490,18 +1550,27 @@ pub(crate) struct Behind<'a> {
 
 impl Prepared {
     /// `test` finds the tape that answers for the services the slice does
-    /// not run.
+    /// not run. With `recording`, when the session started, it is the one
+    /// to record instead.
     pub(crate) async fn new(
         root: &Path,
         slice: &str,
         test: Option<&str>,
         world: &World,
+        recording: Option<&str>,
     ) -> EngineResult<Prepared> {
         let config = world::services(root)?;
         let planned = plan(&config, Some(slice), root)?;
+        let recording = match recording {
+            Some(started_at) => {
+                let recording = gate::Recording::new(root, world, test, started_at)?;
+                Some((recording, code_of(root, slice).await?))
+            }
+            None => None,
+        };
         let (tape, tape_path) = match test {
-            Some(test) => gate::replayed(root, world, test)?,
-            None => (None, None),
+            Some(test) if recording.is_none() => gate::replayed(root, world, test)?,
+            _ => (None, None),
         };
         let load = probes(root, &planned)?;
         let postgres = databases(root, &config, &planned).await?;
@@ -1512,6 +1581,7 @@ impl Prepared {
             planned,
             tape,
             tape_path,
+            recording,
             load,
             postgres,
         })
@@ -1527,9 +1597,12 @@ impl Prepared {
             planned,
             tape,
             tape_path,
+            recording,
             load,
             postgres,
         } = self;
+        let provisional = gate::Provisional::of(tape.as_ref(), tape_path.as_deref());
+        let (recording, code) = recording.unzip();
         let Behind {
             session,
             writer,
@@ -1548,6 +1621,7 @@ impl Prepared {
             page: causes,
             sent: Mutex::new(HashMap::new()),
             passed_through: AtomicBool::new(false),
+            answers: Mutex::default(),
             ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             lost: Mutex::new(None),
@@ -1626,12 +1700,15 @@ impl Prepared {
         let gate = ServiceGate::start(
             Options {
                 world: gated,
-                mode: Mode::Replay,
+                mode: match &recording {
+                    Some(_) => Mode::Record,
+                    None => Mode::Replay,
+                },
                 tape,
                 tape_path,
                 root,
                 services: services.collect(),
-                code: None,
+                code,
                 now_ms: clock.as_ref().map(|c| c.now()),
             },
             Arc::new(steps),
@@ -1696,6 +1773,8 @@ impl Prepared {
             turn: Arc::new(tokio::sync::Mutex::new(())),
             idle_timers: Mutex::new(BTreeMap::new()),
             still_at: Mutex::new(None),
+            recording,
+            provisional,
         };
         let ready = match failed {
             Some(e) => Err(e.into()),

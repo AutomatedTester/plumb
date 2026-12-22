@@ -254,7 +254,7 @@ struct Api {
 }
 
 fn daemon(dir: &Path) -> Daemon {
-    Daemon::new(Wired::new(Driver::new(dir), dir.join("timelines")).unwrap())
+    Daemon::new(Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap())
 }
 
 async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
@@ -264,7 +264,10 @@ async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, E
 }
 
 async fn start(dir: &Path) -> Result<Api, Error> {
-    let daemon = daemon(dir);
+    start_on(daemon(dir), dir).await
+}
+
+async fn start_on(daemon: Daemon, dir: &Path) -> Result<Api, Error> {
     let params = json!({"client": "none", "test": "@acme/shop::orders"});
     let reply = call(&daemon, Method::SessionNew, params).await?;
     Ok(Api {
@@ -272,7 +275,7 @@ async fn start(dir: &Path) -> Result<Api, Error> {
         session: reply["session"].as_str().unwrap().into(),
         run: reply["run"].as_str().unwrap().into(),
         reply,
-        store: Store::open(dir.join("timelines")).unwrap(),
+        store: Store::open(dir.join(".plumb/timelines")).unwrap(),
     })
 }
 
@@ -889,11 +892,130 @@ fn browser() -> Option<LaunchOptions> {
     options
 }
 
+/// The tape of the tests' one test, and an engine that records it.
+fn recording(dir: &Path) -> (std::path::PathBuf, Daemon) {
+    for (path, text) in [
+        ("package.json", r#"{"workspaces": ["web"]}"#),
+        ("web/package.json", r#"{"name": "@acme/shop"}"#),
+    ] {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(path), text).unwrap();
+    }
+    let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
+    let daemon = Daemon::new(engine.recording_tapes());
+    (dir.join("web/tapes/orders.json"), daemon)
+}
+
+async fn record(dir: &Path, path: &str) -> Value {
+    let (tape, daemon) = recording(dir);
+    let api = start_on(daemon, dir).await.unwrap();
+    api.send("shop", if path == "/orders" { "POST" } else { "GET" }, path)
+        .await;
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    serde_json::from_str(&std::fs::read_to_string(tape).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_recorded_tape_names_the_code_behind_each_answer() {
+    let dir = repo(BOTH, "");
+    let tape = record(dir.path(), "/orders").await;
+    let problems = errors(Schema::World, "Tape", &tape);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(tape["test"], "@acme/shop::orders");
+    // The request the test sent is its own, and no service's.
+    let entries = tape["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{tape:#}");
+    assert_eq!(entries[0]["request"]["url"], "http://pricing/quote");
+    let code = Driver::for_repo(dir.path()).slice_code("both").unwrap();
+    let provenance = json!({"service": "pricing", "code": code, "status": "provisional"});
+    assert_eq!(entries[0]["provenance"], provenance);
+
+    // It answers for pricing in a slice without it.
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let alone = toml.replace(BOTH, "slice = \"shop\"");
+    std::fs::write(dir.path().join("plumb.toml"), alone).unwrap();
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["body"], json!({"total": 40}), "{reply:#}");
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    // The code it runs now is not in question, but nobody accepted that.
+    let said = "tape web/tapes/orders.json is provisional".to_owned();
+    assert!(
+        run.nondeterminism.contains(&said),
+        "{:?}",
+        run.nondeterminism
+    );
+}
+
+#[tokio::test]
+async fn recording_again_keeps_what_a_person_accepted_of_the_same_code() {
+    let dir = repo(BOTH, "");
+    let mut tape = record(dir.path(), "/orders").await;
+    let accepted = json!({"service": "pricing", "code": tape["entries"][0]["provenance"]["code"],
+                          "status": "accepted", "accepted_by": "sam"});
+    tape["entries"][0]["provenance"] = accepted.clone();
+    let path = dir.path().join("web/tapes/orders.json");
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let again = record(dir.path(), "/orders").await;
+    assert_eq!(again["entries"][0]["provenance"], accepted);
+
+    // Nobody has accepted what changed code answers.
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    std::fs::write(dir.path().join("app.py"), format!("{app}\n# changed\n")).unwrap();
+    let again = record(dir.path(), "/orders").await;
+    let provenance = &again["entries"][0]["provenance"];
+    assert_eq!(provenance["status"], "provisional");
+    assert_ne!(provenance["code"], accepted["code"]);
+}
+
+#[tokio::test]
+async fn a_recording_that_did_not_work_leaves_the_tape_as_it_was() {
+    let dir = repo(BOTH, "");
+    record(dir.path(), "/orders").await;
+    let path = dir.path().join("web/tapes/orders.json");
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    // The daemon stops before the test is done.
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.daemon.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // The slice lacks a service the test needs.
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let alone = toml.replace(BOTH, "slice = \"shop\"");
+    std::fs::write(dir.path().join("plumb.toml"), alone).unwrap();
+    let (_, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "POST", "/orders").await;
+    assert_eq!(api.end().await.outcome, RunOutcome::ToolError);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // A service does not start.
+    std::fs::write(dir.path().join("plumb.toml"), toml).unwrap();
+    std::fs::write(dir.path().join("app.py"), "raise SystemExit(1)").unwrap();
+    let (_, daemon) = recording(dir.path());
+    assert!(start_on(daemon, dir.path()).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_test_whose_services_call_nobody_has_no_tape_to_keep() {
+    // Nor is what one asks as it is told to stop for the tape.
+    let dir = repo(BOTH, "env = { SAYS_GOODBYE = \"1\" }");
+    let (tape, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "GET", "/quick").await;
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    assert!(!tape.exists());
+}
+
 /// A session with a page of the shop's, in front of the services, or `None`
 /// without a browser.
 async fn behind(dir: &Path) -> Option<Api> {
     let options = browser()?;
-    let engine = Wired::new(Driver::new(dir), dir.join("timelines")).unwrap();
+    let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
     let daemon = Daemon::new(engine.with_browser(Some(options)));
     let params = json!({"test": "@acme/shop::orders"});
     let reply = call(&daemon, Method::SessionNew, params).await.unwrap();
@@ -902,7 +1024,7 @@ async fn behind(dir: &Path) -> Option<Api> {
         session: reply["session"].as_str().unwrap().into(),
         run: reply["run"].as_str().unwrap().into(),
         reply,
-        store: Store::open(dir.join("timelines")).unwrap(),
+        store: Store::open(dir.join(".plumb/timelines")).unwrap(),
     };
     let params = json!({"url": "http://shop/"});
     api.call(Method::AppOpen, params).await.unwrap();
@@ -1150,7 +1272,7 @@ async fn snapshots_in_front_of_services_are_refused() {
 async fn a_shutdown_as_a_session_starts_stops_its_services() {
     let Some(options) = browser() else { return };
     let dir = repo(TIMED, "env = { LISTENS_LATE = \"1\" }");
-    let engine = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")).unwrap();
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join(".plumb/timelines")).unwrap();
     let daemon = std::sync::Arc::new(Daemon::new(engine.with_browser(Some(options))));
     let starting = daemon.clone();
     let params = json!({"test": "@acme/shop::orders"});

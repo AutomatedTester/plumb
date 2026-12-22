@@ -32,7 +32,7 @@ const TAPED = "http://checkout.test/";
 /** The repository whose plumb.toml declares the world. */
 const repo = resolve(import.meta.dirname, "../../..");
 const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
-const skipApi = skip || (recording && "the API's tests run the services: there is no tape to record");
+const skipWhole = skip || (recording && "a browser in front of the services has no tape to record");
 
 const running = new AsyncLocalStorage<string>();
 let opened: Session | undefined;
@@ -42,9 +42,9 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   suiteTest(skip, name, fn);
 }
 
-/** The same, of the services' API: it has no tape to record. */
-export function apiTest(name: string, fn: (t: TestContext) => Promise<void>): void {
-  suiteTest(skipApi, name, fn);
+/** The same, of a browser in front of the services: it has no tape. */
+export function wholeTest(name: string, fn: (t: TestContext) => Promise<void>): void {
+  suiteTest(skipWhole, name, fn);
 }
 
 function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => Promise<void>): void {
@@ -214,7 +214,7 @@ export function apiSuite(): ApiSuite {
   let session: Session | undefined;
 
   before(async () => {
-    if (!skipApi) client = await PlumbClient.connect(await startDaemon(bin!, children));
+    if (!skip) client = await PlumbClient.connect(await startDaemon(bin!, children));
   });
   const finish = async () => {
     const ending = session;

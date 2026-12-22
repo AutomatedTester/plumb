@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use plumb_protocol::world::Tape;
+use plumb_protocol::world::{Tape, TapeEntry, TapeStatus};
 
 use crate::WorldError;
 
@@ -150,6 +150,50 @@ pub fn read(path: &Path) -> Result<Option<Tape>, WorldError> {
         .map_err(|e| bad(e.to_string()))
 }
 
+/// Marks each entry recorded now as accepted that a person accepted before:
+/// the same answer to the same request, from the same code. An answer's
+/// `date` says only when it was recorded.
+pub fn keep_accepted(before: &Tape, now: &mut [TapeEntry]) {
+    let answer = |entry: &TapeEntry| {
+        let mut response = entry.response.clone();
+        if let Some(headers) = &mut response.headers {
+            headers.remove("date");
+        }
+        (entry.request.clone(), response)
+    };
+    let mut accepted: Vec<_> = before
+        .entries
+        .iter()
+        .filter_map(|e| Some((e.provenance.as_ref()?, answer(e))))
+        .filter(|(p, _)| p.status == TapeStatus::Accepted)
+        .collect();
+    for entry in now {
+        let given = answer(entry);
+        let Some(provenance) = &mut entry.provenance else {
+            continue;
+        };
+        let same = accepted.iter().position(|(p, before)| {
+            (&p.service, &p.code) == (&provenance.service, &provenance.code) && *before == given
+        });
+        if let Some(at) = same {
+            let (by, _) = accepted.swap_remove(at);
+            provenance.status = TapeStatus::Accepted;
+            provenance.accepted_by = by.accepted_by.clone();
+        }
+    }
+}
+
+/// The entries of `tape` a service gave that nobody has accepted yet.
+pub fn provisional(tape: &Tape) -> impl Iterator<Item = usize> + '_ {
+    let entries = tape.entries.iter().enumerate();
+    entries
+        .filter(|(_, e)| {
+            let status = e.provenance.as_ref().map(|p| p.status);
+            status == Some(TapeStatus::Provisional)
+        })
+        .map(|(at, _)| at)
+}
+
 /// Writes a tape, creating its directories. The JSON is pretty-printed
 /// with a final newline, so a re-recorded tape diffs line by line.
 pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
@@ -175,7 +219,9 @@ pub fn write(path: &Path, tape: &Tape) -> Result<(), WorldError> {
 mod tests {
     use super::*;
 
-    use plumb_protocol::world::{TapeEntry, TapeRequest, TapeResponse};
+    use std::collections::BTreeMap;
+
+    use plumb_protocol::world::{HeaderValue, TapeProvenance, TapeRequest, TapeResponse};
 
     fn tape() -> Tape {
         Tape {
@@ -199,6 +245,46 @@ mod tests {
                 provenance: None,
             }],
         }
+    }
+
+    #[test]
+    fn what_was_accepted_is_the_same_answer_of_the_same_code() {
+        let entry = |service: &str, code: &str, date: &str| {
+            let mut entry = tape().entries.remove(0);
+            entry.response.headers = Some(BTreeMap::from([(
+                "date".into(),
+                HeaderValue::One(date.into()),
+            )]));
+            entry.provenance = Some(TapeProvenance {
+                service: service.into(),
+                code: code.into(),
+                status: TapeStatus::Provisional,
+                accepted_by: None,
+            });
+            entry
+        };
+        let mut before = tape();
+        before.entries = vec![entry("cart", "a", "then")];
+        let by = before.entries[0].provenance.as_mut().unwrap();
+        by.status = TapeStatus::Accepted;
+        by.accepted_by = Some("sam".into());
+        let mut other = entry("cart", "a", "now");
+        other.response.status = 500;
+        // The last is a second one, which nobody has seen.
+        let mut now = vec![
+            entry("pricing", "a", "now"),
+            entry("cart", "b", "now"),
+            other,
+            entry("cart", "a", "now"),
+            entry("cart", "a", "now"),
+        ];
+        keep_accepted(&before, &mut now);
+        let accepted = now.iter().map(|e| e.provenance.as_ref().unwrap());
+        let accepted: Vec<_> = accepted.map(|p| p.accepted_by.as_deref()).collect();
+        assert_eq!(accepted, [None, None, None, Some("sam"), None]);
+        now[3].provenance.as_mut().unwrap().status = TapeStatus::Provisional;
+        before.entries = now;
+        assert_eq!(provisional(&before).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
     }
 
     #[test]
