@@ -12,6 +12,7 @@ import {
   type ClockMessage,
   type ClockWindow,
 } from "../src/clock.ts";
+import { taskQueue } from "../src/probe.ts";
 import { IdleTracker, installIdle, startIdle, type IdleMessage } from "../src/idle.ts";
 import { clockLink, probeGlobal } from "../src/probe.ts";
 
@@ -571,4 +572,28 @@ test("with the clock first, the idle probe still looks again on real frames", as
   w.realFrames.splice(0).forEach((cb) => cb());
   await ticks();
   assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a task whose message the browser dropped runs once the page is shown again", () => {
+  const listeners: Array<(e?: unknown) => void> = [];
+  const posted: number[] = [];
+  const port1: { onmessage?: () => void } = {};
+  class Channel {
+    port1 = port1;
+    port2 = { postMessage: () => posted.push(1) };
+  }
+  const task = taskQueue({
+    MessageChannel: Channel as never,
+    addEventListener: (_, cb) => listeners.push(cb),
+  });
+  const ran: string[] = [];
+  task(() => ran.push("a"));
+  task(() => ran.push("b"));
+  posted.length = 0; // Dropped.
+  listeners.forEach((cb) => cb({ persisted: true }));
+  posted.forEach(() => port1.onmessage!());
+  assert.deepEqual(ran, ["a", "b"]);
+  // One that was not dropped after all does no harm.
+  port1.onmessage!();
+  assert.deepEqual(ran, ["a", "b"]);
 });

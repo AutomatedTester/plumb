@@ -311,11 +311,15 @@ test("a move in the history is busy until it sets off, or a while if it cannot",
   assert.equal(history["back"]!.call("history"), "history went back");
   await tick();
   assert.deepEqual(p.sent, [{ type: "busy", reasons: ["history"] }]);
+  p.after(0); // Counted from the task after the handlers.
   p.after(SETTING_OFF_MS);
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
   history["back"]!.call("history");
   p.navigate("http://a.test/", { sameDocument: true, navigationType: "traverse" });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["history"] });
+  p.fire("popstate");
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
   history["back"]!.call("history");
@@ -359,6 +363,7 @@ test("form data that sends the page nowhere is let go after a while", async () =
   p.fire("formdata");
   await tick();
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["form"] });
+  p.after(0); // Counted from the task after the handlers.
   p.after(SETTING_OFF_MS);
   await tick();
   assert.deepEqual(p.sent.at(-1), IDLE);
