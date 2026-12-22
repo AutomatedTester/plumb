@@ -21,6 +21,28 @@ use plumb_protocol::{
     timeline::Event,
     tool::ToolError,
 };
+use serde::{Deserialize, Serialize};
+
+use crate::promote::Step;
+
+/// What `session.fork` needs of a finished run, which the daemon gives
+/// the engine to keep beside the run ([`Engine::keep_run`]), so a daemon
+/// that did not run it, such as the one a test script started, can fork it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptRun {
+    /// The test the run checked, whose world and tape a fork starts in.
+    pub test: Option<String>,
+    /// The snapshot the engine restored as the session started.
+    pub start: Option<String>,
+    /// What the session that made the run was granted: no fork of it may
+    /// have more.
+    pub capabilities: Vec<Capability>,
+    /// The calls the session made, in order, that a fork replays.
+    pub steps: Vec<Step>,
+    /// Whether the session was browserless, as its forks are then.
+    #[serde(default)]
+    pub browserless: bool,
+}
 
 /// An engine answers with a protocol [`Error`], so it can say `not_found` or
 /// `ambiguous` as well as fail. A [`ToolError`] converts with `?` or `.into()`.
@@ -105,6 +127,18 @@ pub trait Engine: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Keeps what forking `run` needs beside it, once its session ended.
+    /// An engine that keeps nothing leaves its runs forkable only by the
+    /// daemon that ran them.
+    async fn keep_run(&self, _run: &str, _kept: &KeptRun) -> EngineResult<()> {
+        Ok(())
+    }
+
+    /// What [`Engine::keep_run`] kept for `run`, if anything.
+    async fn kept_run(&self, _run: &str) -> EngineResult<Option<KeptRun>> {
+        Ok(None)
+    }
+
     /// The daemon is stopping. Engines close what they keep warm between
     /// sessions, such as browsers, while there is still time to do it
     /// cleanly.
@@ -139,6 +173,12 @@ pub trait Engine: Send + Sync + 'static {
     /// sequence order. The daemon applies `max_bytes`.
     async fn events(&self, _: &TimelineQueryParams) -> EngineResult<Vec<Event>> {
         ni("timeline.query")
+    }
+
+    /// The bytes stored under `hash` in the blob store, such as a frame's
+    /// image: `not_found` when there are none.
+    async fn blob(&self, _hash: &str) -> EngineResult<Vec<u8>> {
+        ni("reading stored bytes")
     }
 
     /// Builds under a run id the daemon allocated.

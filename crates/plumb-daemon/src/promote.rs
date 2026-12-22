@@ -4,11 +4,12 @@
 //! no sleeps, and a comment that links the session's run.
 
 use plumb_protocol::protocol::{Error, ErrorKind, Locator, Method, SessionClient};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// One call the session made that the test repeats: a call that changes
 /// the app or its world, or an assertion, that passed.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub method: Method,
     pub params: Value,
@@ -30,6 +31,7 @@ impl Step {
                 | Method::SnapshotRestore
                 | Method::AppLifecycle
                 | Method::HttpSend
+                | Method::ComponentMount
         )
     }
 }
@@ -42,9 +44,11 @@ pub fn kept(method: Method, result: &Value) -> bool {
         Method::ActPerform | Method::AssertState | Method::AssertHistory => {
             result.get("outcome").and_then(Value::as_str) == Some("pass")
         }
-        Method::AppOpen | Method::ClockAdvance | Method::SnapshotRestore | Method::AppLifecycle => {
-            true
-        }
+        Method::AppOpen
+        | Method::ClockAdvance
+        | Method::SnapshotRestore
+        | Method::AppLifecycle
+        | Method::ComponentMount => true,
         // One still pending passed: it waits for a later clock.advance.
         Method::HttpSend => result.get("outcome").and_then(Value::as_str) != Some("failed"),
         _ => false,
@@ -221,6 +225,14 @@ fn line(step: &Step) -> Result<Vec<String>, Error> {
                 text("predicate")
             )]
         }
+        Method::ComponentMount => match p.get("props") {
+            Some(props) => vec![format!(
+                "await session.mount({}, {});",
+                lit(text("component")),
+                js(props)
+            )],
+            None => vec![format!("await session.mount({});", lit(text("component")))],
+        },
         Method::AppLifecycle => {
             vec![format!(
                 "await session.lifecycle({});",
