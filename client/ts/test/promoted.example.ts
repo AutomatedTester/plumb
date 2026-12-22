@@ -5,7 +5,6 @@ import { expect, promoted } from "../src/index.ts";
 promoted(
   "pays by card",
   async (session) => {
-    await session.caller.call("snapshot.restore", { session: session.id, id: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
     await session.app.role("combobox", "Saved card").choose("Visa \\ 4242");
     await session.lifecycle({ event: "push", payload: { ["__proto__"]: { x: true }, "a-b": [1, null], title: "Paid" } });
     await session.lifecycle({ event: "background" });
