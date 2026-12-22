@@ -92,7 +92,10 @@ instead, in front of the same two services: a tap settles once the page and
 both services have, and the run holds what each did, in one trace. One of
 them puts a wrong discount tier in pricing's database and checks that the
 run's first divergence names the call to pricing and the query behind the
-wrong total. The root
+wrong total. Two run the same slice with pricing's probe switched off
+(`probe = false`): the call to pricing still goes through Plumb, in the
+payment's trace and subject to the world's faults, and the run declares
+`service:pricing has no probe` instead of failing. The root
 `plumb.toml` declares the services (`[services]`, `[databases]`) and gives
 both sets of tests the `checkout` slice.
 
