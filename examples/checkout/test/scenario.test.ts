@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PlumbToolError, type RunResult } from "../../../client/ts/src/index.ts";
+import { PlumbError, PlumbToolError, type RunResult } from "../../../client/ts/src/index.ts";
 import { fellShort, ledTo, scenario } from "../harness/scenario.ts";
 import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Stuck } from "../harness/skill.ts";
@@ -36,6 +36,9 @@ scenario("plumb-sample", "a reworded refusal breaks its test", {
 test("a play without a needed step has to fall short, and for want of it", () => {
   assert.throws(() => fellShort("Dance", undefined), /got there without the step "Dance"/);
   fellShort("Dance", new Stuck("no step so far gave the agent the music"));
+  const error = (kind: "not_found" | "invalid_params") => new PlumbError({ code: -32000, message: kind, data: { kind, candidates: [], next: [] } });
+  fellShort("Dance", error("not_found"));
+  assert.throws(() => fellShort("Dance", error("invalid_params")), PlumbError);
   assert.throws(() => fellShort("Dance", new TypeError("x is undefined")), TypeError);
 });
 
