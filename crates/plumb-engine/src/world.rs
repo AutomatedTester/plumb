@@ -8,13 +8,20 @@
 use std::{collections::BTreeMap, path::Path};
 
 use plumb_act::wall_ms;
+use plumb_daemon::{
+    capability_denied,
+    engine::{EngineResult, Session},
+};
 use plumb_protocol::{
-    services::Service,
+    protocol::Capability,
+    services::{Service, ServicesConfig},
     timeline::ClockMode,
     tool::{ToolError, ToolResult},
-    world::{World, DEFAULT_CLOCK_START},
+    world::{NetworkMode, World, DEFAULT_CLOCK_START},
 };
+use plumb_world::gate::Mode;
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 /// `plumb.toml`, for the tables the engine reads. Other tables belong to
 /// other parts of Plumb (`[build]` to the build driver) and are ignored.
@@ -22,6 +29,22 @@ use serde::Deserialize;
 struct Config {
     #[serde(default)]
     world: Option<World>,
+}
+
+/// The `[services]`, `[slices]` and `[databases]` tables of the repository
+/// at `root`, empty when there are none. Read when a session needs them, so
+/// a table that does not match `spec/services.schema.json` stops only the
+/// sessions that run services.
+pub(crate) fn services(root: &Path) -> ToolResult<ServicesConfig> {
+    let path = root.join("plumb.toml");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| ToolError::Internal(format!("cannot read {}: {e}", path.display())))?;
+    let mut table: toml::Table =
+        toml::from_str(&text).map_err(|e| ToolError::Internal(format!("bad plumb.toml: {e}")))?;
+    table.retain(|key, _| matches!(key, "services" | "slices" | "databases"));
+    table
+        .try_into()
+        .map_err(|e| ToolError::Internal(format!("bad plumb.toml: {e}")))
 }
 
 /// The `[world]` table of the repository at `root`, or `None` when there
@@ -176,6 +199,115 @@ pub(crate) fn for_session(world: Option<&World>, test: Option<&str>) -> Option<W
             overrides: None,
             ..world.clone()
         },
+    })
+}
+
+/// A session's world, once the session was found to hold every capability
+/// it needs.
+pub(crate) struct Admitted {
+    pub world: Option<World>,
+    pub clock: SessionClock,
+    /// The world's pass-through hosts, closed because the session was not
+    /// granted `pass_through`: their requests are refused by name, like any
+    /// undeclared request.
+    pub closed: Vec<String>,
+    /// Whether the session's tape is recorded.
+    pub recording: bool,
+    /// Whether the world is open, so nothing gates its network.
+    pub open: bool,
+}
+
+/// Checks what `session` was granted against `world`, before anything
+/// starts: a denial is the caller's to fix, not Plumb's failure.
+pub(crate) fn admit(
+    session: &Session,
+    world: Option<World>,
+    tapes: Mode,
+) -> EngineResult<Admitted> {
+    let clock = clock(world.as_ref())?;
+    let granted = |c: Capability| session.capabilities.contains(&c);
+    let open = world
+        .as_ref()
+        .is_some_and(|w| w.network == Some(NetworkMode::Open));
+    let uncontrolled = open || world.is_none();
+    let real_clock = !matches!(clock, SessionClock::Virtual(_));
+    // Without a world nothing is gated, so nothing is recorded.
+    let recording = tapes == Mode::Record && world.is_some();
+    // One denial names every capability the session lacks, in
+    // Capability::ALL order, each with its reason.
+    let needs = [
+        (
+            Capability::PassThrough,
+            uncontrolled,
+            if world.is_none() {
+                "the repository's plumb.toml has no [world], so every request goes to the \
+                 real network"
+            } else {
+                "the session's world is open (network = \"open\"), so every request goes \
+                 to the real network"
+            },
+        ),
+        (
+            Capability::Record,
+            recording,
+            "this daemon records tapes from the real network",
+        ),
+        (
+            Capability::RealClock,
+            real_clock,
+            if world.is_none() {
+                "the repository's plumb.toml has no [world], so the session runs on a real \
+                 clock"
+            } else {
+                "the session's world runs on a real clock"
+            },
+        ),
+    ];
+    let lacking: Vec<(Capability, &str)> = needs
+        .into_iter()
+        .filter(|&(c, needed, _)| needed && !granted(c))
+        .map(|(c, _, why)| (c, why))
+        .collect();
+    if !lacking.is_empty() {
+        let capabilities: Vec<Capability> = lacking.iter().map(|&(c, _)| c).collect();
+        let why = lacking
+            .iter()
+            .map(|&(_, why)| why)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(capability_denied(
+            &capabilities,
+            &session.capabilities,
+            &why,
+        ));
+    }
+    let mut closed = Vec::new();
+    let world = world.map(|mut w| {
+        if !granted(Capability::PassThrough) {
+            closed = w.pass_through.take().unwrap_or_default();
+        }
+        w
+    });
+    Ok(Admitted {
+        world,
+        clock,
+        closed,
+        recording,
+        open,
+    })
+}
+
+/// The run's note that `closed` pass-through hosts are closed.
+pub(crate) fn closed_hosts(closed: &[String], recording: bool) -> Value {
+    json!({
+        "level": "info",
+        "source": "plumb",
+        "text": format!(
+            "pass-through hosts {} are closed, so their requests are {}: the session was not \
+             granted the pass_through capability",
+            closed.join(", "),
+            if recording { "recorded to the tape" } else { "refused by name" },
+        ),
     })
 }
 
