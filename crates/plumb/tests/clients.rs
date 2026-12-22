@@ -17,8 +17,8 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, ItemOutcome, RunItem,
-        TestRunParams, TimelineQueryParams,
+        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, GapList, GraphGapsParams,
+        GraphGapsResult, ItemOutcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Stream},
 };
@@ -136,6 +136,59 @@ impl Engine for Shared {
             }))
             .unwrap()
         })
+    }
+    async fn graph_gaps(&self, p: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("graph.gaps {}", serde_json::to_string(&p).unwrap()));
+        if p.base.as_deref() == Some("nope") {
+            return Err(Error::new(ErrorKind::NotFound, "no revision \"nope\""));
+        }
+        if p.lists.as_deref() == Some(&[GapList::Unverified]) {
+            if p.max_bytes.is_none() {
+                return Err(Error::new(ErrorKind::NotImplemented, "not yet"));
+            }
+            return Ok(serde_json::from_value(json!({
+                "base": p.base, "unverified": [{
+                    "id": "g:3", "target": "py:pricing",
+                    "line": "when tax returns the wrong thing, all 9 tests still pass",
+                    "next": []
+                }], "bytes": 0, "handles": []
+            }))
+            .unwrap());
+        }
+        let asked = |list| p.lists.as_ref().map_or(true, |l| l.contains(&list));
+        let finding = |id: &str, target: &str, line: &str, next: Value| json!({"id": id, "target": target, "line": line, "next": [next]});
+        let mut reply: GraphGapsResult = serde_json::from_value(json!({
+            "base": "0123456789abcdef0123456789abcdef01234567",
+            "run": [],
+            "unexercised": [finding(
+                "g:1",
+                "button \"Empty cart\"",
+                "the new button \"Empty cart\" is on screen in 8 tests and no test acts on it",
+                json!({"method": "session.new", "params": {"test": "a b"}, "why": "it shows it"}),
+            )],
+            "blocked": [finding(
+                "g:2",
+                "py:pricing",
+                "pricing::quote failed, so not run: 9 tests of npm:shop",
+                json!({"method": "test.run", "params": {"selection": "affected"}}),
+            )],
+            "bytes": 0,
+            "handles": []
+        }))
+        .unwrap();
+        if !asked(GapList::Run) {
+            reply.run = None;
+        }
+        if !asked(GapList::Unexercised) {
+            reply.unexercised = None;
+        }
+        if !asked(GapList::Blocked) {
+            reply.blocked = None;
+        }
+        Ok(reply)
     }
 }
 
@@ -609,6 +662,95 @@ fn diverge_without_a_baseline_is_a_usage_error() {
     let (code, _, err) = run(&["diverge", "r1", "--daemon", &url]);
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("no baseline for run \"r1\""), "{err}");
+}
+
+// ------------------------------------------------------------------- gaps
+
+const GAPS: &str = r#"changes since 0123456789ab
+
+run: none
+
+unexercised: new elements no test acts on
+  the new button "Empty cart" is on screen in 8 tests and no test acts on it
+    plumb session new --test 'a b' --daemon URL  # it shows it
+
+blocked: tests an earlier failure kept from running
+  pricing::quote failed, so not run: 9 tests of npm:shop
+    plumb test run --selection affected --daemon URL
+"#;
+
+const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn gaps_prints_each_list_with_the_commands_that_act_on_it() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let (code, out, err) = run(&["gaps", "--base", "trunk", "--daemon", &url]);
+    assert_eq!(code, 0, "gaps are not a failure: {err}");
+    let printed = GAPS.replace("URL", &url);
+    assert_eq!(out, format!("{printed}\nunverified: not worked out\n"));
+    // The list that runs tests is asked for last, on the same commit.
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        [
+            r#"graph.gaps {"base":"trunk","lists":["run","unexercised","blocked"]}"#.to_owned(),
+            format!(r#"graph.gaps {{"base":"{BASE}","lists":["unverified"]}}"#),
+        ]
+    );
+}
+
+#[test]
+fn gaps_prints_what_no_test_would_notice_last_and_quick_leaves_it_out() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let ask = ["gaps", "--max-bytes", "9000", "--daemon", &url];
+    let (code, out, err) = run(&ask);
+    assert_eq!(code, 0, "{err}");
+    let last = "\nunverified: changed code no test would notice breaking\n  \
+                when tax returns the wrong thing, all 9 tests still pass\n";
+    assert!(out.ends_with(last), "{out}");
+    assert_eq!(fake.calls.lock().unwrap().len(), 2);
+
+    let (code, out, err) = run(&[&ask[..], &["--quick"]].concat());
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("unverified: not looked for"), "{out}");
+    assert_eq!(fake.calls.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn gaps_never_reads_a_cut_reply_as_nothing_found() {
+    let fake = Arc::new(Fake::default());
+    let url = daemon(fake.clone());
+    let (code, out, err) = run(&["gaps", "--quick", "--max-bytes", "400", "--daemon", &url]);
+    assert_eq!(code, 0, "{err}");
+    // The reply does not fit, so the daemon sends the last list empty.
+    assert!(!out.contains("blocked: none\n"), "{out}");
+    assert!(
+        out.contains("blocked: none shown, as the reply was cut"),
+        "{out}"
+    );
+    assert!(out.contains("larger --max-bytes"), "{out}");
+    assert_eq!(
+        fake.calls.lock().unwrap().as_slice(),
+        [r#"graph.gaps {"lists":["run","unexercised","blocked"],"max_bytes":400}"#]
+    );
+}
+
+#[test]
+fn graph_gaps_prints_only_the_lists_asked_for() {
+    let url = daemon(Arc::new(Fake::default()));
+    let ask = ["graph", "gaps", "--lists", r#"["run"]"#, "--daemon", &url];
+    let (code, out, err) = run(&ask);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "changes since 0123456789ab\n\nrun: none\n");
+}
+
+#[test]
+fn gaps_since_an_unknown_revision_is_a_usage_error() {
+    let url = daemon(Arc::new(Fake::default()));
+    let (code, _, err) = run(&["gaps", "--base", "nope", "--daemon", &url]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("no revision \"nope\""), "{err}");
 }
 
 // ---------------------------------------------------------------- the daemon itself

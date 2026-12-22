@@ -29,10 +29,14 @@ The live view shows `diverge.json` when it is there; a run without one
 | `search-running` | running | A run still in progress |
 | `runs-gated` | fail | The live view in a gated world on a virtual clock. Requests answered by a tape and a fixture, one refused, a poll answered after the clock advances 30 s, a worker timer that escaped the clock |
 | `runs-from-snapshot` | pass | A run that starts from the snapshot `two-runs-one-failed`, recorded as a `snapshot.restored` action before the app opens; its state is in the blob store |
+| `discount-pass` | pass | A discount applied in a checkout with two services behind it, on a virtual clock: the cart's call to pricing, pricing's query and the spans it exported, all in the tap's trace |
+| `discount-fail` | fail | The same tap; the discount query returns two rows, so the total is wrong |
 
 `checkout-pass` and `checkout-fail` share frames, so their blobs are stored once.
 `checkout-fail/diverge.json` records its first divergence from `checkout-pass`:
 the payment answered 502 where the baseline's answered 200.
+`discount-fail/diverge.json` is what `plumb timeline diverge` answers for it
+against `discount-pass`: the total on screen, and the three events behind it (`spec/diverge.md`).
 
 ## Event bodies
 
@@ -48,3 +52,5 @@ understands:
 | `log` | `{level, source, text}` |
 | `clock` | `ClockBody`: `start`, `advance` or `escaped` |
 | `frame` | `{blob, media_type}` |
+| `service` | `ServiceBody`: a request a service received or answered, a query or a job |
+| `span` | `SpanBody`: an OpenTelemetry span a service exported |
