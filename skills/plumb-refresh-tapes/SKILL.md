@@ -52,8 +52,8 @@ includes requests that change something, such as an order or an email.
 
 3. **Record.** First check that `git status` shows no change under the
    packages' `tapes/`: recording writes over them. Stop if it does. A daemon
-   records when it was started to, and a session cannot turn it on. Name the package that owns the test, such as
-   `npm:@acme/shop`:
+   records when it was started to, and a session cannot turn it on. Name the
+   package that owns the test, such as `npm:@acme/shop`:
 
 {{only cli}}
    ```sh
@@ -88,8 +88,8 @@ includes requests that change something, such as an order or an email.
 {{only cli}}
    - Every run it made ended well. In `target/plumb/timelines/runs`, each
      new `run.json` names its `{{literal test}}`, and its `outcome` is
-     `pass`. For any other, the run's log says what went wrong, such as an answer that did
-     not make it onto the tape:
+     `pass`. For any other, the run's log says what went wrong, such as an
+     answer that did not make it onto the tape:
 
      ```text
      {{call timeline.query {"run": "<run>", "streams": ["log"]}}}
