@@ -9,10 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use plumb_protocol::{protocol::ItemOutcome, tool::ToolResult};
+use plumb_protocol::{
+    protocol::{ItemOutcome, RunItem},
+    tool::ToolResult,
+};
 
-use crate::driver::{Config, Driver};
-use crate::graph::Graph;
+use crate::driver::{Config, Driver, Results};
+use crate::graph::{Graph, Node};
 use crate::{cargo, components, npm, services, world, Target};
 
 /// How the working tree differs from a base commit.
@@ -47,6 +50,41 @@ pub struct Reached {
     pub ran: bool,
     /// Whether every one of them passed, or was skipped, when they did.
     pub passed: bool,
+    /// What kept them from running on the working tree as it is, while it
+    /// still fails. Empty once they have run.
+    pub blocked: Vec<Cause>,
+}
+
+/// A failure that kept tests above it from running.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cause {
+    pub node: String,
+    /// The first of the node's tests that failed.
+    pub test: String,
+}
+
+/// The failures that keep `node` from running, of those last recorded: the
+/// ones that still stand on the code as it is.
+fn causes(node: &Node, graph: &Graph, results: &Results) -> Vec<Cause> {
+    let current = |id: &str, hash: &str| results.nodes.get(id).filter(|r| r.hash == hash);
+    if current(&node.id, &node.hash).is_some() {
+        return vec![];
+    }
+    let Some(blocked) = results.blocked.get(&node.id) else {
+        return vec![];
+    };
+    if blocked.hash != node.hash {
+        return vec![];
+    }
+    let still = |by: &String| {
+        let last = current(by, &graph.node(by)?.hash)?;
+        let failed = |i: &&RunItem| i.outcome == ItemOutcome::Fail;
+        Some(Cause {
+            node: by.clone(),
+            test: last.items.iter().find(failed)?.name.clone(),
+        })
+    };
+    blocked.by.iter().filter_map(still).collect()
 }
 
 impl Driver {
@@ -109,6 +147,7 @@ impl Driver {
                                 && r.items.iter().any(|i| i.outcome == ItemOutcome::Pass)
                                 && r.passed()
                         }),
+                        blocked: causes(node, &graph, &results),
                     },
                 ));
             }
