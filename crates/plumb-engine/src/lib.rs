@@ -12,17 +12,21 @@
 //! for an API test,
 //! and snapshots (`snapshot.save`, `snapshot.restore`) of a session's
 //! browser state, and `component.mount`, which mounts a component from
-//! `plumb.toml`'s `[components]` alone in its harness page.
+//! `plumb.toml`'s `[components]` alone in its harness page, and
+//! `graph.gaps`, what a change leaves untested.
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
 mod browser;
 mod components;
+mod gaps;
 mod gate;
+mod git;
 mod kept;
 mod promote;
 mod slice;
 mod snapshots;
+mod trace;
 mod verdict;
 pub mod view;
 pub mod world;
@@ -39,6 +43,7 @@ use std::{
 use async_trait::async_trait;
 use plumb_build::driver::{Driver, Report};
 use plumb_daemon::engine::{Engine, EngineResult, KeptRun, PromoteTarget, Session, Written};
+use plumb_protocol::protocol::{GraphGapsParams, GraphGapsResult};
 use plumb_protocol::{
     protocol::{
         ActPerformParams, ActPerformResult, AppOpenParams, AppOpenResult, AssertHistoryParams,
@@ -62,6 +67,9 @@ pub const PRUNE_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 
 
 /// How often opening a repo prunes it, at most.
 const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long a shutdown waits for builds and tests: what they run is
+/// killed before this, and then they have only to hear of it.
+const STOP_CEILING: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// The engine `plumb up` and the built-in daemon run.
 pub struct Wired {
@@ -434,9 +442,19 @@ impl Wired {
 
 #[async_trait]
 impl Engine for Wired {
+    /// Stops what builds and tests run, the browsers and the services, and
+    /// waits a moment for the run that was cut off to let go of the driver. Its
+    /// timeline ends as a tool error, also when nobody is left to write
+    /// more there.
     async fn shutdown(&self) {
+        let (driver, turn) = (self.driver.clone(), self.turn.clone());
+        let stopping = tokio::task::spawn_blocking(move || {
+            driver.stop();
+            drop(turn.lock());
+        });
         self.browsers.shutdown().await;
         self.slices.shutdown().await;
+        let _ = tokio::time::timeout(STOP_CEILING, stopping).await;
     }
 
     /// Opens the session's browser. When the test's world names a
@@ -716,14 +734,63 @@ impl Engine for Wired {
         promote::target(&self.root, session, params)
     }
 
-    async fn write_test(&self, target: &PromoteTarget, code: &str) -> EngineResult<Written> {
-        let (root, target, code) = (self.root.clone(), target.clone(), code.to_owned());
-        tokio::task::spawn_blocking(move || promote::write(&root, &target, &code))
-            .await
-            .unwrap_or_else(|e| {
-                Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
-            })?;
-        Ok(Written::default())
+    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+        let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
+        let world = self.world.clone();
+        tokio::task::spawn_blocking(move || {
+            gaps::gaps(&driver, &store, &root, world.as_ref(), &params)
+        })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))
+    }
+
+    async fn write_test(
+        &self,
+        session: &Session,
+        target: &PromoteTarget,
+        code: &str,
+    ) -> EngineResult<Written> {
+        // The entries the session's requests were answered from, which
+        // the promoted test replays under its own name.
+        let Some(used) = self.browsers.tape_entries(session) else {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "session {:?} records its tape from the real network, and the tape is \
+                     written only when the session ends, so a promoted test would have none of \
+                     its requests: promote a session on a daemon that replays tapes",
+                    session.id
+                ),
+            ));
+        };
+        let (root, world, target, code) = (
+            self.root.clone(),
+            self.world.clone(),
+            target.clone(),
+            code.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let tape = promote::tape(&root, world.as_ref(), &used, &target.test)?;
+            // The tape first, never over one already there: a refusal
+            // leaves nothing, and a test is never left without its tape.
+            if let Some(tape) = &tape {
+                promote::write_tape(tape)?;
+            }
+            if let Err(e) = promote::write(&root, &target, &code) {
+                if let Some(tape) = &tape {
+                    let _ = std::fs::remove_file(&tape.path);
+                }
+                return Err(e);
+            }
+            Ok(Written {
+                tape: tape.map(|t| t.name),
+                snapshot: None,
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(ToolError::Internal(format!("writing the test panicked: {e}")).into())
+        })
     }
 }
 
@@ -780,7 +847,8 @@ fn diverge_among(
     let all = Query::default();
     let events = store.query(&run.id, &all)?.events;
     let baseline_events = store.query(&baseline.id, &all)?.events;
-    let result = plumb_diverge::compare(
+    let blob = |hash: &str| store.blobs().get(&Hash(hash.to_string())).ok();
+    let result = plumb_diverge::compare_with(
         plumb_diverge::Side {
             run: &run,
             events: &events,
@@ -788,6 +856,10 @@ fn diverge_among(
         plumb_diverge::Side {
             run: &baseline,
             events: &baseline_events,
+        },
+        &plumb_diverge::Options {
+            periodic: Some(&world::periodic_work(root)),
+            blob: Some(&blob),
         },
     );
     let max = params

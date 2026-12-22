@@ -26,7 +26,6 @@
 //! their sessions record say which inputs they ran on.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -39,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::npm::{Npm, Reports};
 use crate::world::{closure, normalize};
-use crate::{junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
+use crate::{junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// The id prefix of a component's node.
 pub const PREFIX: &str = "component:";
@@ -111,11 +110,15 @@ const CSS: &str = "text/css; charset=utf-8";
 #[derive(Debug, Clone)]
 pub struct Components {
     root: PathBuf,
+    commands: Commands,
 }
 
 impl Components {
     pub fn new(root: impl Into<PathBuf>) -> Components {
-        Components { root: root.into() }
+        Components {
+            root: root.into(),
+            commands: Commands::default(),
+        }
     }
 
     /// Whether `root`'s `plumb.toml` declares any component.
@@ -256,7 +259,7 @@ impl Components {
         let base = page_url(name);
         let url_of = |file: &Path| format!("{base}/{}", encode(&rel(root, file)));
         let mut files = BTreeMap::new();
-        let compiled = match compile(root, dir, &base, module, harness)? {
+        let compiled = match compile(&self.commands, root, dir, &base, module, harness)? {
             Ok(compiled) => compiled,
             Err(why) => return Ok(Err(why)),
         };
@@ -411,7 +414,7 @@ impl Components {
         if let Some(hash) = dep_hash {
             cmd.env("PLUMB_DEP_HASH", hash);
         }
-        let out = crate::timing::output("node", &mut cmd)
+        let out = crate::timing::output(&self.commands, "node", &mut cmd, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let mut found = Vec::new();
         for xml in reports.read() {
@@ -461,6 +464,10 @@ impl BuildAdapter for Components {
         "components"
     }
 
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
+    }
+
     fn targets(&self) -> ToolResult<Vec<Target>> {
         let components = self.config()?;
         if components.is_empty() {
@@ -468,10 +475,11 @@ impl BuildAdapter for Components {
         }
         let root = normalize(&self.root);
         let npm = Npm::new(&self.root);
-        let node = Command::new("node")
-            .arg("--version")
-            .current_dir(&self.root)
-            .output()
+        let mut node = Command::new("node");
+        node.arg("--version").current_dir(&self.root);
+        let node = self
+            .commands
+            .output(&mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let bundler = bundler(&root);
@@ -767,6 +775,7 @@ enum Compiled {
 const BUNDLE: &str = "__plumb/bundle";
 
 fn compile(
+    commands: &Commands,
     root: &Path,
     out: &Path,
     base: &str,
@@ -781,28 +790,17 @@ fn compile(
         "harness": harness,
     }))
     .map_err(|e| internal(e.to_string()))?;
-    let mut child = Command::new("node")
-        .args([
-            "--experimental-vm-modules",
-            "--no-warnings",
-            "--input-type=module",
-            "-e",
-            COMPILE,
-        ])
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| internal(format!("cannot run node: {e}")))?;
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(&input)
-        .map_err(|e| internal(format!("cannot write to node: {e}")))?;
-    let done = child
-        .wait_with_output()
+    let mut cmd = Command::new("node");
+    cmd.args([
+        "--experimental-vm-modules",
+        "--no-warnings",
+        "--input-type=module",
+        "-e",
+        COMPILE,
+    ])
+    .current_dir(root);
+    let done = commands
+        .output(&mut cmd, Some(&input))
         .map_err(|e| internal(format!("cannot run node: {e}")))?;
     match done.status.code() {
         Some(0) => serde_json::from_slice(&done.stdout)

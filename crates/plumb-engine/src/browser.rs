@@ -43,6 +43,7 @@ use serde_json::{json, Value};
 use crate::{
     components::Built,
     gate::{self, SessionGate},
+    trace::Traces,
     verdict::{self, Verdict},
     world::{self, Admitted, SessionClock},
 };
@@ -108,6 +109,16 @@ struct Tracked {
     /// Plumb's, not the app's, so their network and log events are not
     /// the run's.
     quiet: std::sync::atomic::AtomicBool,
+    /// Which action events come from, and the number the next event gets.
+    /// Locked for each append, so events are numbered as it says; nothing
+    /// else writes to the run.
+    traces: Mutex<(Traces, u64)>,
+}
+
+impl Tracked {
+    fn trace(&self, change: impl FnOnce(&mut Traces)) {
+        change(&mut self.traces.lock().expect("traces lock").0);
+    }
 }
 
 impl TimelineWriter for Tracked {
@@ -131,7 +142,17 @@ impl TimelineWriter for Tracked {
                 annotator.annotate(&mut body);
             }
         }
-        let seq = self.inner.append_from(stream, cause, origin, body)?;
+        let mut traces = self.traces.lock().expect("traces lock");
+        let (traces, next) = &mut *traces;
+        // A writer that knows its event's origin (a service's) says so.
+        let seq = if origin.is_some() {
+            self.inner.append_from(stream, cause, origin, body)?
+        } else {
+            let (cause, origin) = traces.of(*next, stream, cause, &body);
+            self.inner
+                .append_from(stream, cause.as_deref(), Some(&origin), body)?
+        };
+        *next = seq + 1;
         if stream == Stream::Action {
             *self.last_action.lock().expect("last action lock") = Some(seq);
         }
@@ -225,6 +246,13 @@ struct LiveClock {
 }
 
 impl Live {
+    /// Ends the call that events come from now: every event the browser has
+    /// sent already is written as its first.
+    async fn end_trace(&self) {
+        self.recorder.set_cause(None).await;
+        self.writer.trace(Traces::done);
+    }
+
     /// Records the page as it is now: a PNG frame, then a tree snapshot.
     /// Returns their sequence numbers.
     async fn evidence(&self, cause: Option<&str>) -> ToolResult<[u64; 2]> {
@@ -484,6 +512,19 @@ impl Browsers {
             .unwrap_or(false)
     }
 
+    /// The tape entries that answered the session's requests so far:
+    /// empty for a session with no browser or no gate, `None` when its
+    /// gate records.
+    pub(crate) fn tape_entries(&self, session: &Session) -> Option<Vec<(String, u64)>> {
+        match self
+            .live_of(&session.id)
+            .and_then(|live| live.writer.annotator.get().map(|a| a.tape_entries()))
+        {
+            Some(entries) => entries,
+            None => Some(Vec::new()),
+        }
+    }
+
     /// Starts the session's browser and run. `tape` names the test whose
     /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
@@ -544,6 +585,7 @@ impl Browsers {
             }
             _ => None,
         };
+        let seed = world.as_ref().and_then(|w| w.seed).unwrap_or(0);
         let started_at = run.started_at.clone();
         let started = Instant::now();
         let writer = Arc::new(Tracked {
@@ -551,6 +593,7 @@ impl Browsers {
             last_action: Mutex::new(None),
             annotator: std::sync::OnceLock::new(),
             quiet: std::sync::atomic::AtomicBool::new(false),
+            traces: Mutex::new((Traces::new(seed), 0)),
         });
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let probes = async {
@@ -571,6 +614,13 @@ impl Browsers {
                     )
                     .await?;
                     let _ = writer.annotator.set(gate.annotator());
+                    // Weak: the writer holds the gate's annotator.
+                    let traced = Arc::downgrade(&writer);
+                    gate.trace_requests(move |id| {
+                        let writer = traced.upgrade()?;
+                        let mut traces = writer.traces.lock().expect("traces lock");
+                        traces.0.traceparent(id)
+                    });
                     Some(gate)
                 }
                 None => None,
@@ -740,6 +790,7 @@ impl Browsers {
         }
         *live.app_url.lock().expect("app url lock") = Some(params.url.clone());
         *live.mounted.lock().await = None;
+        live.writer.trace(|t| t.calling("open"));
         let result = async {
             live.tab.navigate(&params.url).await?;
             settle_recording(
@@ -758,6 +809,7 @@ impl Browsers {
             Ok(AppOpenResult { version })
         }
         .await;
+        live.end_trace().await;
         live.note(&result, |_| Outcome::Pass);
         result
     }
@@ -768,6 +820,7 @@ impl Browsers {
         params: ActPerformParams,
     ) -> EngineResult<ActPerformResult> {
         let live = self.get(session).await?;
+        live.writer.trace(Traces::acting);
         let result = {
             // Only borrowed while the holder is taken: the gate stays free
             // for the rest of the session while the action runs.
@@ -780,6 +833,7 @@ impl Browsers {
                 .perform(&params)
                 .await
         };
+        live.end_trace().await;
         live.note(&result, |r| r.outcome);
         let cause = live
             .writer
@@ -952,6 +1006,8 @@ impl Browsers {
             return Err(real_clock());
         };
         let mut preload = clock.preload.lock().await;
+        // What the timers that fall due lead to.
+        live.writer.trace(|t| t.calling("clock"));
         let result = clock
             .clock
             .advance(
@@ -961,6 +1017,7 @@ impl Browsers {
                 LOAD_CEILING,
             )
             .await;
+        live.end_trace().await;
         let replaced = replace_preload(
             live.tab.as_ref(),
             &mut preload,
@@ -1138,6 +1195,7 @@ async fn mount(
             component: built.name.clone(),
             props: props.clone(),
         };
+        live.writer.trace(Traces::acting);
         let seq = live.writer.append(Stream::Action, None, to_body(&body)?)?;
         let cause = seq.to_string();
         let here = Mounted {
@@ -1214,6 +1272,7 @@ async fn mount(
         })
     }
     .await;
+    live.end_trace().await;
     live.note(&result, |_| Outcome::Pass);
     let cause = live
         .writer

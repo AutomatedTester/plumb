@@ -29,7 +29,7 @@ use plumb_protocol::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{files, junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
+use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 const PREFIX: &str = "py:";
 
@@ -54,6 +54,7 @@ pub const SKIP_ALWAYS: &[&str] = &["__pycache__"];
 pub struct Python {
     root: PathBuf,
     python: OsString,
+    commands: Commands,
 }
 
 impl Python {
@@ -66,6 +67,7 @@ impl Python {
         Python {
             root: root.into(),
             python,
+            commands: Commands::default(),
         }
     }
 
@@ -97,6 +99,10 @@ impl Python {
 impl BuildAdapter for Python {
     fn name(&self) -> &str {
         "python"
+    }
+
+    fn run_among(&mut self, commands: Commands) {
+        self.commands = commands;
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
@@ -135,7 +141,8 @@ impl BuildAdapter for Python {
                 let p = find(&projects, t)?;
                 Ok(match self.install(&projects, p) {
                     Ok(()) => item(t, ItemOutcome::Pass, None),
-                    Err(why) => item(t, ItemOutcome::Fail, Some(why)),
+                    Err(NotInstalled::Project(why)) => item(t, ItemOutcome::Fail, Some(why)),
+                    Err(NotInstalled::Tool(e)) => return Err(e),
                 })
             })
             .collect()
@@ -182,7 +189,7 @@ impl BuildAdapter for Python {
                 .args(&sources)
                 .current_dir(&p.dir)
                 .stdin(Stdio::null());
-            let out = run(&mut cmd)?;
+            let out = run(&self.commands, &mut cmd)?;
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
@@ -397,11 +404,10 @@ impl Python {
     /// The interpreter's version, such as `python 3.13.1`.
     fn version(&self) -> ToolResult<String> {
         let mut cmd = Command::new(&self.python);
-        cmd.arg("--version")
-            .current_dir(&self.root)
-            .stdin(Stdio::null());
-        let out = cmd
-            .output()
+        cmd.arg("--version").current_dir(&self.root);
+        let out = self
+            .commands
+            .output(&mut cmd, None)
             .map_err(|e| internal(format!("cannot run {}: {e}", self.python.to_string_lossy())))?;
         // Python 2 printed its version to stderr.
         let text = String::from_utf8_lossy(&out.stdout).to_string()
@@ -410,12 +416,11 @@ impl Python {
     }
 
     /// Creates the project's environment if it has none, and installs into
-    /// it what its tests need, unless that is already installed. `Err` says
-    /// why the build failed.
-    fn install(&self, projects: &[Project], p: &Project) -> Result<(), String> {
+    /// it what its tests need, unless that is already installed.
+    fn install(&self, projects: &[Project], p: &Project) -> Result<(), NotInstalled> {
         let venv = p.dir.join(VENV);
         let python = p.venv_python();
-        let version = self.version().map_err(|e| e.to_string())?;
+        let version = self.version()?;
         // An environment made by another interpreter, or another version,
         // is made again.
         let made_by = std::fs::read_to_string(venv.join("pyvenv.cfg"))
@@ -433,9 +438,15 @@ impl Python {
                 .arg(&venv)
                 .current_dir(&p.dir)
                 .stdin(Stdio::null());
-            let out = run(&mut cmd).map_err(|e| e.to_string())?;
+            let made = run(&self.commands, &mut cmd);
+            if !made.as_ref().is_ok_and(|out| out.status.success()) {
+                // Python writes this first and installs pip last: with it,
+                // half an environment would pass for a whole one.
+                let _ = std::fs::remove_file(venv.join("pyvenv.cfg"));
+            }
+            let out = made?;
             if !out.status.success() {
-                return Err(format!("cannot create {VENV}: {}", failure(&out)));
+                return Err(format!("cannot create {VENV}: {}", failure(&out)).into());
             }
         }
         let (args, manifests) = install_args(projects, p)?;
@@ -454,6 +465,8 @@ impl Python {
         if std::fs::read_to_string(&stamp_file).is_ok_and(|s| s.trim() == stamp) {
             return Ok(());
         }
+        // What is installed is about to change, and may be cut off half way.
+        let _ = std::fs::remove_file(&stamp_file);
         if !args.is_empty() {
             let mut cmd = Command::new(&python);
             cmd.args([
@@ -466,13 +479,14 @@ impl Python {
             .args(&args)
             .current_dir(&p.dir)
             .stdin(Stdio::null());
-            let out = run(&mut cmd).map_err(|e| e.to_string())?;
+            let out = run(&self.commands, &mut cmd)?;
             if !out.status.success() {
-                return Err(format!("pip install failed: {}", failure(&out)));
+                return Err(format!("pip install failed: {}", failure(&out)).into());
             }
         }
         std::fs::write(&stamp_file, stamp)
-            .map_err(|e| format!("cannot write {}: {e}", stamp_file.display()))
+            .map_err(|e| format!("cannot write {}: {e}", stamp_file.display()))?;
+        Ok(())
     }
 
     /// Runs the named targets' tests; with `dep_hash`, they see it as
@@ -483,10 +497,14 @@ impl Python {
         for t in targets {
             let p = find(&projects, t)?;
             // Tests import what is installed, so install it first.
-            if let Err(why) = self.install(&projects, p) {
-                let why = format!("build failed: {why}");
-                items.push(item(t, ItemOutcome::Fail, Some(why)));
-                continue;
+            match self.install(&projects, p) {
+                Ok(()) => {}
+                Err(NotInstalled::Project(why)) => {
+                    let why = format!("build failed: {why}");
+                    items.push(item(t, ItemOutcome::Fail, Some(why)));
+                    continue;
+                }
+                Err(NotInstalled::Tool(e)) => return Err(e),
             }
             let mut found = self.pytest(p, dep_hash)?;
             found.sort_by(|a, b| a.name.cmp(&b.name));
@@ -531,7 +549,7 @@ impl Python {
         for n in &p.nested {
             cmd.arg(format!("--ignore={}", n.display()));
         }
-        let out = run(&mut cmd)?;
+        let out = run(&self.commands, &mut cmd)?;
         // Exit code 5: no tests were collected.
         if out.status.code() == Some(5) {
             return Ok(Vec::new());
@@ -799,9 +817,30 @@ fn find<'a>(projects: &'a [Project], target: &str) -> ToolResult<&'a Project> {
         .ok_or_else(|| internal(format!("no Python project named {name}")))
 }
 
-fn run(cmd: &mut Command) -> ToolResult<Output> {
+/// Why a project's environment is not ready.
+enum NotInstalled {
+    /// Something in the project: its build failed.
+    Project(String),
+    /// A command could not run, or was cut off, which says nothing of it.
+    Tool(ToolError),
+}
+
+impl From<String> for NotInstalled {
+    fn from(why: String) -> NotInstalled {
+        NotInstalled::Project(why)
+    }
+}
+
+impl From<ToolError> for NotInstalled {
+    fn from(e: ToolError) -> NotInstalled {
+        NotInstalled::Tool(e)
+    }
+}
+
+fn run(commands: &Commands, cmd: &mut Command) -> ToolResult<Output> {
     let program = cmd.get_program().to_string_lossy().to_string();
-    crate::timing::output("python", cmd).map_err(|e| internal(format!("cannot run {program}: {e}")))
+    crate::timing::output(commands, "python", cmd, None)
+        .map_err(|e| internal(format!("cannot run {program}: {e}")))
 }
 
 fn item(name: &str, outcome: ItemOutcome, reason: Option<String>) -> RunItem {
@@ -1313,5 +1352,39 @@ mod tests {
         let built = py.build(&["py:a".into()]).unwrap();
         assert_eq!(built[0].outcome, ItemOutcome::Pass, "{built:?}");
         assert!(!fs::read_to_string(&cfg).unwrap().contains("0.0.1"));
+    }
+
+    /// Being cut off says nothing about the project, and what was half made
+    /// is made again.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_that_is_cut_off_is_a_tool_error_and_starts_over() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "pyproject.toml", "[project]\nname = \"app\"\n");
+        // Makes an environment as Python does: pip comes last, and slowly.
+        let python = t.path().join("python.sh");
+        let script = r#"#!/bin/sh
+[ "$1" = --version ] && echo "Python 3.13.1" && exit
+mkdir -p "$4/bin" && touch "$4/bin/python"
+echo "version = 3.13.1" > "$4/pyvenv.cfg"
+touch half-made
+sleep 600
+"#;
+        write(t.path(), "python.sh", script);
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut adapter = Python::new(t.path());
+        adapter.python = python.into();
+        let commands = Commands::default();
+        adapter.run_among(commands.clone());
+        let run = std::thread::spawn(move || adapter.test(&["py:app".into()]));
+        while !t.path().join("half-made").exists() {
+            assert!(!run.is_finished(), "{:?}", run.join());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        commands.stop();
+        let e = run.join().unwrap().unwrap_err();
+        assert!(e.to_string().contains("shutting down"), "{e}");
+        assert!(!t.path().join(".venv/pyvenv.cfg").exists());
     }
 }

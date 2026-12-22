@@ -95,7 +95,7 @@ impl Engine for Slice {
         })
     }
 
-    async fn write_test(&self, _: &PromoteTarget, _: &str) -> EngineResult<Written> {
+    async fn write_test(&self, _: &Session, _: &PromoteTarget, _: &str) -> EngineResult<Written> {
         Ok(Written::default())
     }
 }
