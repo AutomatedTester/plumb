@@ -606,11 +606,33 @@ fn a_value_nothing_reads_is_no_finding_if_a_test_sees_what_is_done() {
 
 #[test]
 fn a_linter_among_the_tests_does_not_notice_for_them() {
-    let lint = "node -e \"if (require('fs').readFileSync('main.js', 'utf8').split('\\n')[0].length > 60) process.exit(1)\"";
+    // The first is short however it is written.
+    let main = "export const said = [];\nexport function v() { said.push(1); }\n\
+        export function tax() { return 1; }\n";
+    let lint = "node -e \"if (fs.readFileSync('main.js', 'utf8').split('\\n').some((l) => l.length > 120)) process.exit(1)\"";
     let scripts = format!(r#""test": {:?}"#, format!("node --test && {lint}"));
-    let test = npm_test("import { tax } from \"./main.js\";", "tax();");
-    let found = app(&scripts, TAX, &test).check("app/main.js");
-    assert!(why(&found[0].1).contains("linter"), "{found:?}");
+    let test = npm_test(
+        "import { said, v, tax } from \"./main.js\";",
+        "v(); tax(); assert.equal(said.length, 1);",
+    );
+    let found = app(&scripts, main, &test).check("app/main.js");
+    assert_eq!(found[0], ("v".into(), Verdict::Noticed), "{found:?}");
+    assert!(why(&found[1].1).contains("linter"), "{found:?}");
+}
+
+#[test]
+fn a_caller_that_needs_a_promise_does_not_notice_for_a_test() {
+    let main = "export function save(x) { return Promise.resolve(x).then(() => {}); }\n\
+        const done = [];\n\
+        export function mark(x) { return done.push(x); }\nexport const marks = () => done.length;\n";
+    // Its failure leaves something behind as well.
+    let test = npm_test(
+        "import { save, mark, marks } from \"./main.js\";\nimport fs from \"node:fs\";",
+        "save(1).catch(() => {}); fs.mkdirSync(\"work\"); mark(1); assert.equal(marks(), 1); fs.rmdirSync(\"work\");",
+    );
+    let found = app(NODE_TEST, main, &test).check("app/main.js");
+    assert!(matches!(found[0].1, Verdict::Unnoticed { .. }), "{found:?}");
+    assert_eq!(found[1], ("mark".into(), Verdict::Noticed));
 }
 
 #[test]

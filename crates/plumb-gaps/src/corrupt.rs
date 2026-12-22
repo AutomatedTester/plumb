@@ -64,8 +64,9 @@ pub struct Function {
 pub struct Silent {
     /// It still does what it does before that.
     pub after_all: String,
-    /// It does nothing.
-    pub at_once: String,
+    /// It does nothing. A second form gives a promise of nothing, for a
+    /// caller that would fail on anything else.
+    pub at_once: Vec<String>,
 }
 
 /// What changed lines are in.
@@ -333,16 +334,15 @@ fn corrupt(language: Language, source: &str, function: Node) -> Option<Function>
     // What a generator returns is seldom read: what it yields is its output.
     let gives = !returned.is_empty() && !yields;
     let (corrupted, same, silent) = if gives {
-        let at_once = match is_expression {
-            true => each(&|_| nothing(language).into()),
-            false => with(vec![first(
-                language,
-                source,
-                body,
-                true,
-                nothing(language),
-            )?]),
-        };
+        let mut at_once = Vec::new();
+        for value in nothing(language) {
+            at_once.push(match is_expression {
+                // What it holds stays, or a compiler may say a name in it
+                // is not used.
+                true => each(&|v| format!("(Number(\"1\") ? {value} : ({v}))")),
+                false => with(vec![first(language, source, body, true, value)?]),
+            });
+        }
         let silent = Silent {
             after_all: each(&|v| silenced(language, v)),
             at_once,
@@ -467,12 +467,14 @@ fn first(language: Language, source: &str, body: Node, end: bool, value: &str) -
     })
 }
 
-/// No value.
-fn nothing(language: Language) -> &'static str {
+/// No value, and a promise of none.
+fn nothing(language: Language) -> &'static [&'static str] {
     match language {
-        Language::Python => "None",
-        Language::JavaScript => "undefined",
-        Language::TypeScript | Language::Tsx => "(undefined as any)",
+        Language::Python => &["None"],
+        Language::JavaScript => &["undefined", "Promise.resolve()"],
+        Language::TypeScript | Language::Tsx => {
+            &["(undefined as any)", "(Promise.resolve() as any)"]
+        }
     }
 }
 

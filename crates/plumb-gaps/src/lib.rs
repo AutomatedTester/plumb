@@ -14,10 +14,10 @@
 //! that reads the original, or an old build, never sees the corruption, and
 //! seems not to notice it. So what the tests read is built again after each
 //! change, and the copy leads nowhere back (see [`copy`]). A test of wrong
-//! code can leave something behind that makes the next fail too, so after
-//! the first a failure counts only if the same tests pass on the code as it
-//! is. A linter among the tests would fail on any change, so they first have
-//! to pass on code that is written differently and does the same.
+//! code can leave something behind that makes the next fail too, and a
+//! linter among the tests can fail on any change. So a failure counts only
+//! if the same tests then pass on code that is written differently and does
+//! the same.
 //!
 //! A returned value nothing reads, as a web framework ignores a handler's,
 //! can be wrong and harm nobody. So when no test notices one, the function
@@ -190,8 +190,9 @@ pub fn check(
                 if Instant::now() >= until {
                     return unknown(TIME_UP);
                 }
+                // What is known already, if it takes a fresh copy to go on.
+                let mut known = Vec::new();
                 loop {
-                    let fresh = bench.is_none();
                     let made = bench.get_or_insert_with(|| {
                         Bench::new(root, until, open).map_err(|e| e.to_string())
                     });
@@ -201,15 +202,13 @@ pub fn check(
                             return unknown(&format!("the repository cannot be copied: {why}"))
                         }
                     };
-                    match made.verdict(&nodes, &file.path, source, &function) {
+                    match made.verdict(&nodes, &file.path, source, &function, &mut known) {
                         Ok(Some((verdict, gives))) => {
                             returns = gives;
                             return verdict;
                         }
-                        Ok(None) if fresh => {
-                            bench = None;
-                            return unknown("what its tests leave behind makes them fail again");
-                        }
+                        // Not for ever: what runs first in a fresh one can
+                        // be told.
                         Ok(None) => bench = None,
                         Err(e) => {
                             let why = made.copy.unplaced(&e.to_string());
@@ -293,6 +292,7 @@ impl Bench {
         path: &str,
         source: &str,
         function: &Function,
+        known: &mut Vec<Verdict>,
     ) -> ToolResult<Option<(Verdict, bool)>> {
         let unknown = |node: &Reached, why: &str| {
             let node = node.node.clone();
@@ -308,71 +308,58 @@ impl Bench {
         }
         // A test that fails in the copy anyway would seem to notice
         // everything.
-        let new: Vec<&&Reached> = nodes
-            .iter()
-            .filter(|n| !self.sound.contains_key(&n.node))
-            .collect();
-        if !new.is_empty() {
-            let ran = self.with(path, source, &function.same, |bench| {
-                if !bench.build(path)? {
-                    return Ok(None);
+        for node in nodes {
+            if !self.sound.contains_key(&node.node) {
+                // Built from the last corruption of this same file.
+                if !self.rebuild()? {
+                    return unknown(node, AGAIN);
                 }
-                Ok(Some(
-                    new.iter().map(|n| bench.run(n, None)).collect::<Vec<_>>(),
-                ))
-            })?;
-            let Some(ran) = ran else {
-                return match self.rebuild()? {
-                    true => unknown(nodes[0], "written differently, it does not build"),
-                    false => unknown(nodes[0], AGAIN),
-                };
-            };
-            for (node, ran) in new.into_iter().zip(ran) {
-                let works = match ran {
+                let works = match self.run(node, None) {
                     Ran::Passed { took, .. } => Ok(took),
-                    Ran::Stopped | Ran::TimeUp => Err(TIME_UP.into()),
                     Ran::Failed if self.littered => return Ok(None),
-                    Ran::Failed | Ran::Broken(_) => {
-                        if !self.rebuild()? {
-                            return unknown(node, AGAIN);
-                        }
-                        Err(match self.run(node, None) {
-                            Ran::Passed { .. } => {
-                                "its tests also check how the code is written, as a linter does"
-                                    .into()
-                            }
-                            Ran::Failed => "its tests fail in a copy of the repository".into(),
-                            Ran::Stopped | Ran::TimeUp => TIME_UP.into(),
-                            Ran::Broken(why) => format!("in a copy of the repository, {why}"),
-                        })
-                    }
+                    Ran::Failed => Err("its tests fail in a copy of the repository".into()),
+                    Ran::Stopped | Ran::TimeUp => Err(TIME_UP.into()),
+                    Ran::Broken(why) => Err(format!("in a copy of the repository, {why}")),
                 };
                 self.sound.insert(node.node.clone(), works);
             }
-        }
-        for node in nodes {
             if let Err(why) = &self.sound[&node.node] {
                 return unknown(node, why);
             }
         }
-        let Some(verdict) = self.attempt(nodes, path, source, &function.corrupted)? else {
-            return Ok(None);
-        };
-        let unnoticed = |v: &Verdict| matches!(v, Verdict::Unnoticed { .. });
-        let (true, Some(silent)) = (unnoticed(&verdict), &function.silent) else {
-            return Ok(Some((verdict, function.returns)));
-        };
-        match self.attempt(nodes, path, source, &silent.after_all)? {
-            None => return Ok(None),
-            Some(v) if unnoticed(&v) => {}
-            // Something reads it, and no test what it reads.
-            Some(_) => return Ok(Some((verdict, true))),
+        let mut forms = vec![&function.corrupted];
+        if let Some(silent) = &function.silent {
+            forms.push(&silent.after_all);
+            forms.extend(&silent.at_once);
         }
-        Ok(match self.attempt(nodes, path, source, &silent.at_once)? {
-            None => None,
-            Some(Verdict::Unknown { .. }) => Some((verdict, true)),
-            Some(nothing) => Some((nothing, false)),
-        })
+        for (i, form) in forms.into_iter().enumerate() {
+            if i == known.len() {
+                match self.attempt(nodes, path, source, form, &function.same) {
+                    Ok(Some(verdict)) => known.push(verdict),
+                    Ok(None) => return Ok(None),
+                    Err(e) if i == 0 || self.spoilt => return Err(e),
+                    // What is known by now still holds.
+                    Err(_) => break,
+                }
+            }
+            match (&known[i], i) {
+                (Verdict::Unnoticed { .. }, 0) if function.silent.is_some() => {}
+                (verdict, 0) => return Ok(Some((verdict.clone(), function.returns))),
+                // Nothing reads what it gives. Whether a test sees what it
+                // does?
+                (Verdict::Unnoticed { .. }, 1) => {}
+                // No, none sees anything of it.
+                (Verdict::Unnoticed { .. }, _) => return Ok(Some((known[i].clone(), false))),
+                // Yes, unless a caller only fails on what is no promise.
+                (Verdict::Noticed, 2..) => {}
+                // Something reads what it gives and no test checks it, or
+                // it cannot be told.
+                _ => break,
+            }
+        }
+        let seen = known.len() > 2 && known[2..].iter().all(|v| *v == Verdict::Noticed);
+        let verdict = if seen { &known[2] } else { &known[0] };
+        Ok(Some((verdict.clone(), true)))
     }
 
     /// Runs `during` with `text` in the file at `path`, and puts `source`
@@ -382,53 +369,66 @@ impl Bench {
         path: &str,
         source: &str,
         text: &str,
-        during: impl FnOnce(&Bench) -> ToolResult<T>,
+        during: impl FnOnce(&Bench) -> T,
     ) -> ToolResult<T> {
         self.stale = Some(path.to_owned());
-        let said = match self.copy.write(path, text) {
-            Ok(()) => during(self),
-            Err(e) => Err(e),
-        };
+        let said = self.copy.write(path, text).map(|()| during(self));
         self.spoilt = true;
         self.copy.write(path, source)?;
         self.spoilt = false;
         said
     }
 
-    /// What `nodes` make of `path` holding `text`, which is wrong. `None`
-    /// when it takes a fresh copy to tell.
+    /// What `nodes` make of `path` holding `text`, which is wrong; `same` is
+    /// as different and is not. `None` when it takes a fresh copy to tell.
     fn attempt(
         &mut self,
         nodes: &[&Reached],
         path: &str,
         source: &str,
         text: &str,
+        same: &str,
     ) -> ToolResult<Option<Verdict>> {
-        let said = self.with(path, source, text, |bench| bench.noticed(nodes, path))?;
+        let said = self.with(path, source, text, |bench| bench.noticed(nodes, path))??;
         let littered = std::mem::replace(&mut self.littered, true);
         let node = match said {
             Said::That(verdict) => return Ok(Some(verdict)),
             Said::Failed(node) => node,
         };
-        // Whether it fails for the function, or for what an earlier test
-        // left behind: then it fails on the code as it is as well.
-        if littered {
-            let unknown = |why: &str| {
-                Ok(Some(Verdict::Unknown {
-                    node: node.node.clone(),
-                    why: why.into(),
-                }))
-            };
-            if !self.rebuild()? {
-                return unknown(AGAIN);
+        let unknown = |why: &str| {
+            Ok(Some(Verdict::Unknown {
+                node: node.node.clone(),
+                why: why.into(),
+            }))
+        };
+        let ran = self.with(path, source, same, |bench| {
+            Ok(match bench.build(path)? {
+                true => bench.run(node, None),
+                false => Ran::Broken("it does not build".into()),
+            })
+        })?;
+        let why = match ran {
+            Ok(Ran::Passed { .. }) => return Ok(Some(Verdict::Noticed)),
+            Ok(Ran::TimeUp | Ran::Stopped) => return unknown(TIME_UP),
+            Err(_) if self.left().is_zero() => return unknown(TIME_UP),
+            Err(e) => return Err(e),
+            Ok(Ran::Failed) => {
+                "its tests also check how the code is written, as a linter does".to_owned()
             }
-            match self.run(node, None) {
-                Ran::Passed { .. } => {}
-                Ran::TimeUp => return unknown(TIME_UP),
-                _ => return Ok(None),
-            }
+            Ok(Ran::Broken(why)) => format!("written differently, {why}"),
+        };
+        // For how it is written, or for what an earlier test left behind:
+        // then the code as it is fails as well.
+        if !self.rebuild()? {
+            return unknown(AGAIN);
         }
-        Ok(Some(Verdict::Noticed))
+        match self.run(node, None) {
+            Ran::Passed { .. } => unknown(&why),
+            Ran::TimeUp => unknown(TIME_UP),
+            _ if littered => Ok(None),
+            // It passed before this one ran, which is what broke it.
+            _ => Ok(Some(Verdict::Noticed)),
+        }
     }
 
     /// What `nodes` make of the copy with `path` corrupted.
@@ -439,8 +439,11 @@ impl Bench {
                 why,
             }))
         };
-        if !self.build(path)? {
-            return unknown(nodes[0], "with it wrong, it does not build".into());
+        match self.build(path) {
+            Ok(true) => {}
+            Ok(false) => return unknown(nodes[0], "with it wrong, it does not build".into()),
+            Err(_) if self.left().is_zero() => return unknown(nodes[0], TIME_UP.into()),
+            Err(e) => return Err(e),
         }
         let mut all = (Vec::new(), 0);
         for node in nodes {

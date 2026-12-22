@@ -276,7 +276,7 @@ fn a_function_can_give_nothing_or_stay_the_same_too() {
     let forms = |language, source: &str, run: &dyn Fn(&str) -> String| {
         let f = &all(language, source)[0];
         let silent = f.silent.as_ref().unwrap();
-        [&f.same, &silent.after_all, &silent.at_once].map(|text| run(text))
+        [&f.same, &silent.after_all, &silent.at_once[0]].map(|text| run(text))
     };
     let python = |text: &str| {
         let code = format!("said = []\n{text}\nprint(f(1), said)\n");
