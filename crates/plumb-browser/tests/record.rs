@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use plumb_browser::{
     bidi::BidiEvent,
-    record::{self, Recorder},
+    record::{self, Recorder, EVENTS},
     BrowserSession,
 };
 use plumb_protocol::{timeline::Stream, tool::ToolError};
@@ -90,6 +90,32 @@ async fn network_and_log_events_become_timeline_events_with_the_current_cause() 
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn a_favicon_only_the_browser_asked_for_is_not_recorded() {
+    let (tx, rx) = broadcast::channel(16);
+    let timeline = Arc::new(FakeTimeline::default());
+    let recorder = Recorder::start(rx, timeline.clone());
+
+    // Firefox asks for it in its own time: in one run and not in the next.
+    let ask = |id: &str, initiator: Value| {
+        let mut request = request(id, "http://x/favicon.ico");
+        request["destination"] = json!("image");
+        request["initiatorType"] = initiator;
+        for method in EVENTS.iter().filter(|m| m.starts_with("network.")) {
+            let params = json!({"context": "c", "request": request, "navigation": null,
+                                "redirectCount": 0, "response": {"status": 404}});
+            tx.send(event(method, params)).unwrap();
+        }
+    };
+    ask("browser", Value::Null);
+    ask("page", json!("img"));
+    within(recorder.stop()).await.unwrap();
+
+    let events = timeline.events();
+    let of: Vec<_> = events.iter().map(|e| &e.body["request"]).collect();
+    assert_eq!(of, ["page"; 3]);
 }
 
 #[tokio::test]

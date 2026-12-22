@@ -206,18 +206,12 @@ async fn a_component_mounts_alone_with_its_props_and_remounts_in_place() {
         mounts[0]["body"],
         json!({"source": "plumb", "event": "component.mounted", "component": "badge", "props": {"outcome": "fail"}})
     );
-    // The page and its modules were the world's to answer. Firefox also
-    // asks for /favicon.ico on its own, which the world answers 404 without
-    // a source; no page asked for it.
+    // The page and its modules were the world's to answer. The favicon that
+    // Firefox asks for on its own is not recorded.
     let network = c.events(&run, "network").await;
     let answered: Vec<&Value> = network
         .iter()
         .filter(|e| e["body"]["phase"] == "response")
-        .filter(|e| {
-            !e["body"]["url"]
-                .as_str()
-                .is_some_and(|u| u.ends_with("/favicon.ico"))
-        })
         .map(|e| &e["body"]["answered_by"]["kind"])
         .collect();
     assert!(!answered.is_empty());

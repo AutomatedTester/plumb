@@ -636,6 +636,7 @@ async fn what_forking_a_run_needs_is_kept_beside_it_in_the_store() {
             method: Method::AppOpen,
             params: json!({"url": "http://app.test/"}),
             end: Some(0),
+            failed: false,
         }],
         browserless: false,
     };
