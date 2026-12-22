@@ -196,7 +196,9 @@ and `slice` in the overrides of the tests that run services.
 In record mode a service in the recording slice answers the calls made to
 it, and each such exchange is written to the tape with its provenance. That
 includes calls to services that are in `slice` too: replay does not use
-those entries, and `contract.check` does. A call to a declared service that
+those entries, and `contract.check` does. An exchange that a fixture or a
+pass-through host of the test's world answers in replay is not written,
+since the tape would never answer it. A call to a declared service that
 the recording slice does not run is answered by a fixture, or is a tool
 error; it never goes to the real network. A request a test sends in with
 `http.send` is never taped, so a test that sends one names a `slice` that
