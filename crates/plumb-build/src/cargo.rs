@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use plumb_protocol::{
     protocol::{ItemOutcome, RunItem},
@@ -13,7 +14,7 @@ use plumb_protocol::{
 };
 use serde::Deserialize;
 
-use crate::{files, junit, BuildAdapter, Target, TargetKind};
+use crate::{files, junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every crate's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -159,6 +160,23 @@ impl BuildAdapter for Cargo {
             Ok(None) => nodes.iter().map(|targets| self.test(targets)).collect(),
             Err(e) => nodes.iter().map(|_| Err(e.clone())).collect(),
         }
+    }
+
+    /// Nextest's report says what each test took; a node's time is their
+    /// sum, so it does not shrink when nodes run side by side.
+    fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        if self.runner != TestRunner::Nextest {
+            return one_by_one(nodes, hashes, |targets, _| self.test(targets));
+        }
+        let ran = self.test_nodes(nodes);
+        let times = self
+            .report_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|xml| junit::times(&xml).ok())
+            .unwrap_or_default();
+        let took = sum_by_node(&times, nodes);
+        ran.into_iter().zip(took).collect()
     }
 
     /// `cargo fmt --check`, clippy with warnings denied, and doctests,
@@ -322,7 +340,7 @@ pub fn nextest_args(packages: &[&str], config: &Path) -> Vec<OsString> {
     args
 }
 
-const PREFIX: &str = "cargo:";
+pub(crate) const PREFIX: &str = "cargo:";
 const NEXTEST_PROFILE: &str = "plumb";
 const NEXTEST_CONFIG: &str =
     "[profile.plumb]\nfail-fast = false\n\n[profile.plumb.junit]\npath = \"junit.xml\"\n";
@@ -405,24 +423,30 @@ impl Cargo {
         }
     }
 
-    /// Runs nextest over `packages`, with its JUnit report read back if
-    /// it wrote one.
-    fn nextest_run(&self, packages: &[&str]) -> ToolResult<(Option<Vec<RunItem>>, Output)> {
+    fn target_directory(&self) -> ToolResult<PathBuf> {
         #[derive(Deserialize)]
         struct Dirs {
             target_directory: PathBuf,
         }
         let dirs: Dirs = serde_json::from_str(&self.metadata()?)
             .map_err(|e| internal(format!("unreadable cargo metadata: {e}")))?;
-        let plumb_dir = dirs.target_directory.join("plumb");
+        Ok(dirs.target_directory)
+    }
+
+    /// Where nextest writes its report.
+    fn report_path(&self) -> ToolResult<PathBuf> {
+        Ok(report_in(&self.target_directory()?))
+    }
+
+    /// Runs nextest over `packages`, with its JUnit report read back if
+    /// it wrote one.
+    fn nextest_run(&self, packages: &[&str]) -> ToolResult<(Option<Vec<RunItem>>, Output)> {
+        let target = self.target_directory()?;
+        let plumb_dir = target.join("plumb");
         std::fs::create_dir_all(&plumb_dir).map_err(|e| internal(e.to_string()))?;
         let config = plumb_dir.join("nextest.toml");
         std::fs::write(&config, NEXTEST_CONFIG).map_err(|e| internal(e.to_string()))?;
-        let report = dirs
-            .target_directory
-            .join("nextest")
-            .join(NEXTEST_PROFILE)
-            .join("junit.xml");
+        let report = report_in(&target);
         let _ = std::fs::remove_file(&report);
 
         let out = self.run(&nextest_args(packages, &config))?;
@@ -441,6 +465,35 @@ impl Cargo {
     }
 }
 
+/// Where nextest writes its report in a cargo target directory.
+fn report_in(target: &Path) -> PathBuf {
+    target
+        .join("nextest")
+        .join(NEXTEST_PROFILE)
+        .join("junit.xml")
+}
+
+/// How long each node's tests took together: `None` for a node with no
+/// time in the report.
+fn sum_by_node(times: &[(String, Duration)], nodes: &[&[String]]) -> Vec<Option<Duration>> {
+    let mut sums = vec![None; nodes.len()];
+    for (name, took) in times {
+        if let Some(at) = node_of(name, nodes) {
+            *sums[at].get_or_insert(Duration::ZERO) += *took;
+        }
+    }
+    sums
+}
+
+/// The node of the crate a nextest item belongs to.
+fn node_of(item: &str, nodes: &[&[String]]) -> Option<usize> {
+    let package = item.split([':', ' ']).next().unwrap_or_default();
+    nodes.iter().position(|n| {
+        n.iter()
+            .any(|t| t.strip_prefix(PREFIX) == Some(package) || *t == item)
+    })
+}
+
 /// Hands each item of a run over several nodes back to the node of its
 /// crate: nextest names every test `<package>` or `<package>::<binary>`
 /// before its own name.
@@ -448,14 +501,7 @@ impl Cargo {
 fn split_by_node(items: Vec<RunItem>, nodes: &[&[String]]) -> Vec<Vec<RunItem>> {
     let mut split: Vec<Vec<RunItem>> = nodes.iter().map(|_| Vec::new()).collect();
     for i in items {
-        let package = i.name.split([':', ' ']).next().unwrap_or_default();
-        let at = nodes
-            .iter()
-            .position(|n| {
-                n.iter()
-                    .any(|t| t.strip_prefix(PREFIX) == Some(package) || *t == i.name)
-            })
-            .unwrap_or(0);
+        let at = node_of(&i.name, nodes).unwrap_or(0);
         split[at].push(i);
     }
     split
@@ -805,6 +851,23 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(
             names(&split[1]),
             ["plumb-build::cargo::tests::a", "plumb-build c"]
+        );
+    }
+
+    #[test]
+    fn a_node_s_time_is_the_sum_of_its_own_tests_times() {
+        let [a, b, c] = ["cargo:plumb", "cargo:plumb-build", "cargo:quiet"].map(|t| [t.into()]);
+        let nodes: Vec<&[String]> = vec![&a, &b, &c];
+        let ms = Duration::from_millis;
+        let times = [
+            ("plumb::clients::b".to_string(), ms(30)),
+            ("plumb-build::cargo::tests::a".to_string(), ms(5)),
+            ("plumb::a".to_string(), ms(12)),
+            ("elsewhere::d".to_string(), ms(900)),
+        ];
+        assert_eq!(
+            sum_by_node(&times, &nodes),
+            [Some(ms(42)), Some(ms(5)), None]
         );
     }
 

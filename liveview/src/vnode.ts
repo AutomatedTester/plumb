@@ -1,7 +1,7 @@
 // A tiny virtual DOM: the view is a pure function from state to VNodes, so it
 // can be tested without a browser, and dom.ts turns it into real elements.
 
-export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame";
+export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame" | "service" | "span";
 
 /** What a click asks the app to do. */
 export type Msg = { type: "run"; id: string } | { type: "event"; seq: number } | { type: "stream"; stream: Stream };
