@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use plumb_protocol::{
-    services::{Database, Service, ServicesConfig},
+    services::{Database, Service, ServicesConfig, Slice},
     tool::{ToolError, ToolResult},
     world::{TapesDecl, World},
 };
@@ -245,14 +245,18 @@ pub(crate) fn changed(now: &ServicesConfig, then: &ServicesConfig) -> Vec<(Strin
         (SLICE, "slices"),
         &now.slices,
         &then.slices,
-        |a, b| a == b,
+        |a, b| {
+            let services = |s: &Slice| s.services.iter().cloned().collect::<BTreeSet<_>>();
+            services(a) == services(b)
+        },
     ));
     out
 }
 
-/// Whether a file of this name at the root pins what a service takes.
-pub(crate) fn is_lockfile(name: &str) -> bool {
-    LOCKFILES.iter().any(|(_, locks)| locks.contains(&name))
+/// Whether a service can have a file of this name at the root as the
+/// manifest or the lockfile of the package it is in, wherever its code is.
+pub(crate) fn is_package_file(name: &str) -> bool {
+    files::MANIFESTS.contains(&name) || LOCKFILES.iter().any(|(_, locks)| locks.contains(&name))
 }
 
 fn service_node(repo: &Repo, name: &str, service: &Service) -> ToolResult<Target> {
