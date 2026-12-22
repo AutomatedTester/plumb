@@ -301,6 +301,68 @@ async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_method_command_stopped_by_a_signal_exits_with_its_code() {
+    // A one-shot command with no --daemon starts one of its own. Ctrl-C
+    // stops the command the way it stops `plumb up`: the daemon shuts
+    // down, and the command exits with the signal's code (130), not killed
+    // by the signal while its test still runs.
+    let repo = tempfile::tempdir().unwrap();
+    let d = repo.path();
+    std::fs::write(
+        d.join("package.json"),
+        r#"{"private": true, "workspaces": ["hangs"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(d.join("hangs")).unwrap();
+    std::fs::write(
+        d.join("hangs/package.json"),
+        r#"{"name": "hangs", "version": "0.0.0", "scripts": {"test": "node hang.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("hangs/hang.js"),
+        "require('fs').writeFileSync('started', String(process.pid));\nsetTimeout(() => {}, 60000);\n",
+    )
+    .unwrap();
+    let mut child = KillOnDrop(
+        plumb()
+            .current_dir(d)
+            .args(["test", "run", "--selection", "all"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // The test process is running once it has written its pid.
+    let started = d.join("hangs/started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&started) {
+            if !pid.is_empty() {
+                break pid;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the test never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::task::spawn_blocking(move || child.0.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(130), "{status:?}");
+    // The test command itself is the build driver's to stop; this test
+    // only checks that the command and its daemon end.
+    let _ = std::process::Command::new("kill").arg(&pid).status();
+}
+
 /// Whether a child of this test starts with hangups not ignored, and on a
 /// system where Plumb can tell (Linux's /proc).
 #[cfg(unix)]

@@ -308,7 +308,13 @@ pub async fn command(method: Method, args: &[String]) -> u8 {
         return 0;
     }
     let params = Value::Object(parsed.params);
-    let answer = call(method, parsed.daemon.clone(), params.clone()).await;
+    let answer = match call(method, parsed.daemon.clone(), params.clone()).await {
+        Ended::Answered(answer) => answer,
+        // The daemon has shut down already. Work still running on the
+        // blocking pool, such as a test command, would hold the process
+        // open as it ends: exit now.
+        Ended::Stopped(code) => std::process::exit(i32::from(code)),
+    };
     match (answer, parsed.json) {
         (Ok(result), true) => {
             println!("{result}");
@@ -333,22 +339,40 @@ pub async fn command(method: Method, args: &[String]) -> u8 {
     }
 }
 
-async fn call(method: Method, daemon: Option<String>, params: Value) -> Result<Value, Failure> {
+/// How a call ended: with the daemon's answer, or stopped by a signal, with
+/// the exit code for it.
+enum Ended {
+    Answered(Result<Value, Failure>),
+    Stopped(u8),
+}
+
+async fn call(method: Method, daemon: Option<String>, params: Value) -> Ended {
     let (url, ours) = match daemon {
         Some(url) => (url, None),
-        None => {
-            let (url, daemon) = crate::in_process()
-                .await
-                .map_err(|e| Failure::Transport(format!("cannot start a daemon: {e}")))?;
-            (url, Some(daemon))
-        }
+        None => match crate::in_process().await {
+            Ok((url, daemon)) => (url, Some(daemon)),
+            Err(e) => {
+                return Ended::Answered(Err(Failure::Transport(format!(
+                    "cannot start a daemon: {e}"
+                ))))
+            }
+        },
     };
-    let result = async { Client::connect(&url).await?.call(method, params).await }.await;
-    // Before the process exits: the engine closes the browsers it kept warm.
+    let work = async { Client::connect(&url).await?.call(method, params).await };
+    // A daemon of its own stops with the command, even one stopped by a
+    // signal: its shutdown ends what the engine started and keeps, such as
+    // warm browsers, which a process killed outright leaves behind.
+    let ended = match &ours {
+        Some(_) => tokio::select! {
+            result = work => Ended::Answered(result),
+            code = crate::stopped() => Ended::Stopped(code),
+        },
+        None => Ended::Answered(work.await),
+    };
     if let Some(daemon) = ours {
         daemon.shutdown().await;
     }
-    result
+    ended
 }
 
 /// 1 for a failed or diverged result, 3 for a tool error, else 0.
