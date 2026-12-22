@@ -760,7 +760,8 @@ fn diverge_among(
     let all = Query::default();
     let events = store.query(&run.id, &all)?.events;
     let baseline_events = store.query(&baseline.id, &all)?.events;
-    let result = plumb_diverge::compare(
+    let blob = |hash: &str| store.blobs().get(&Hash(hash.to_string())).ok();
+    let result = plumb_diverge::compare_with(
         plumb_diverge::Side {
             run: &run,
             events: &events,
@@ -768,6 +769,10 @@ fn diverge_among(
         plumb_diverge::Side {
             run: &baseline,
             events: &baseline_events,
+        },
+        &plumb_diverge::Options {
+            periodic: Some(&world::periodic_work(root)),
+            blob: Some(&blob),
         },
     );
     let max = params
