@@ -177,7 +177,10 @@ service with three variables (`ServiceProbeEnv`):
 
 - `PLUMB_PROBE_URL`: the daemon's WebSocket URL for service probes;
 - `PLUMB_PROBE_TOKEN`: a token the daemon signed for this session and this
-  service. It admits one connection for each process (`hello`'s `pid`);
+  service. It admits one connection at a time for each process (`hello`'s
+  `pid`): a later `hello` from the same process, such as one that ran
+  `exec` (which keeps its pid) after a launcher loaded the probe, takes the
+  place of its earlier connection, which the daemon closes;
 - `PLUMB_SERVICE`: the service's name in `[services]`.
 
 Each message is one JSON text frame. The probe's first message is `hello`,
@@ -186,8 +189,8 @@ its process id and the probe's own name and version. The daemon answers
 `welcome` with the session, the world's clock (`virtual` or `real`), the
 clock's position as a `Date.now` value, the seed and the service's
 declared periodic work, or closes the connection with a reason when the
-protocol is not one it speaks, or the token is wrong, for another service
-or already used by that process.
+protocol is not one it speaks, or the token is wrong or for another
+service.
 
 A service can run several processes: workers forked by gunicorn or Node.js
 `cluster`, or a child process that loads the probe again. Each process
