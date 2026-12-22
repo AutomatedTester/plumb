@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { findPostgres, startPostgres, type Postgres } from "../scripts/postgres.ts";
-import { ensureVenv } from "../scripts/python.ts";
+import { venvPython } from "../scripts/pricing.ts";
 import { startCart, startPricing, type Running } from "../scripts/services.ts";
 
 const found = findPostgres();
@@ -79,7 +79,7 @@ before(async () => {
   if (skip) return;
   if ("missing" in found) throw new Error(found.missing);
   if (!existsSync(PROBE)) throw new Error(`no Node.js probe at ${PROBE}: run \`npm run build -w @plumb/probe-node\``);
-  ensureVenv();
+  venvPython();
   pg = await startPostgres(found.bin);
   pg.createDatabase("pricing");
   pg.createDatabase("cart");
