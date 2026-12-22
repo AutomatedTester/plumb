@@ -58,6 +58,7 @@ use plumb_protocol::{
     },
     timeline::{Event, Run, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
+    world::World,
 };
 use plumb_timeline::{Hash, Query, RunOptions, Store, TimelineWriter};
 use serde_json::json;
@@ -90,6 +91,8 @@ pub struct Wired {
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
+    /// `plumb.toml`'s `[world]` table.
+    world: world::Table,
     /// The inputs the tests that open sessions run on, when the build
     /// driver said (see [`Wired::with_dep_hash`]).
     dep_hash: Option<Hash>,
@@ -179,7 +182,7 @@ impl Wired {
     /// not a time, stops the engine here rather than failing every session.
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = driver.root().to_path_buf();
-        world::current(&root)?;
+        let world = world::Table::new(&root)?;
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
@@ -188,6 +191,7 @@ impl Wired {
             store: Store::open(timelines.into())?,
             browsers: browser::Browsers::new(None, root.clone()),
             slices: Arc::new(slice::Slices::new(root.clone())),
+            world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
         })
@@ -274,11 +278,14 @@ impl Wired {
         self.store.run_info(run)
     }
 
-    /// The key of the snapshot `session`'s test starts from, if its world
-    /// names one: the build graph gives the setup function's hash.
-    async fn snapshot_key(&self, session: &Session) -> EngineResult<Option<SnapshotKey>> {
-        let world = world::current(&self.root)?;
-        let Some(world) = world::for_session(world.as_ref(), session.test.as_deref()) else {
+    /// The key of the snapshot `session`'s test starts from, if `world`
+    /// names one for it: the build graph gives the setup function's hash.
+    async fn snapshot_key(
+        &self,
+        session: &Session,
+        world: Option<&World>,
+    ) -> EngineResult<Option<SnapshotKey>> {
+        let Some(world) = world::for_session(world, session.test.as_deref()) else {
             return Ok(None);
         };
         let Some(name) = world.snapshot.clone() else {
@@ -305,7 +312,8 @@ impl Wired {
             dep_hash: self.dep_hash.clone(),
             ..self.run_options().await
         };
-        self.slices.start(&self.store, session, run).await
+        let world = self.world.now()?;
+        self.slices.start(&self.store, session, run, world).await
     }
 
     /// How every run starts: now, at the commit checked out when no tracked
@@ -469,11 +477,12 @@ impl Engine for Wired {
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
+        let world = self.world.now()?;
         let forked = session.fork.is_some();
         let key = if forked {
             None
         } else {
-            self.snapshot_key(session).await?
+            self.snapshot_key(session, world.as_ref()).await?
         };
         let saved = match &key {
             None => false,
@@ -510,7 +519,7 @@ impl Engine for Wired {
             _ => session.test.clone(),
         };
         self.browsers
-            .start(&self.store, session, run, tape.as_deref())
+            .start(&self.store, session, run, world, tape.as_deref())
             .await?;
         let Some(key) = key else { return Ok(None) };
         if saved {
@@ -788,7 +797,7 @@ impl Engine for Wired {
 
     async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
-        let (world, tapes) = (world::current(&self.root)?, self.browsers.tapes());
+        let (world, tapes) = (self.world.now()?, self.browsers.tapes());
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
             let _asking = asking.read();
@@ -827,7 +836,7 @@ impl Engine for Wired {
         };
         let (root, world, target, code) = (
             self.root.clone(),
-            world::current(&self.root)?,
+            self.world.now()?,
             target.clone(),
             code.to_owned(),
         );

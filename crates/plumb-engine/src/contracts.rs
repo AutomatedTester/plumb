@@ -95,7 +95,7 @@ pub(crate) async fn check(
         let what = "contract.check of the calls a service makes (direction sender)";
         return Err(ToolError::NotImplemented(what).into());
     }
-    let (root, world) = (engine.root.clone(), world::current(&engine.root)?);
+    let (root, world) = (engine.root.clone(), engine.world.now()?);
     let named = params.tapes.is_some();
     let here = world.clone();
     let find = move || find(&root, here.as_ref(), params.tapes.as_deref());

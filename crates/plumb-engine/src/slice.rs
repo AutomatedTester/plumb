@@ -1392,13 +1392,14 @@ impl Slices {
         }
     }
 
-    /// Starts the slice the session's test's world names, and its run. A
+    /// Starts the slice `world` names for the session's test, and its run. A
     /// forked session runs in the world of the run it was forked from.
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        world: Option<World>,
     ) -> EngineResult<()> {
         let test = match &session.fork {
             Some(fork) => self
@@ -1410,7 +1411,6 @@ impl Slices {
             None => session.test.clone(),
         };
         let test = test.as_deref();
-        let world = world::current(&self.root)?;
         let world = world::for_session(world.as_ref(), test);
         let admitted = world::admit(session, world, self.tapes)?;
         let world = admitted.world.clone().unwrap_or_default();

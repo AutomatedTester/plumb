@@ -38,6 +38,7 @@ use plumb_protocol::{
         RunOutcome, SnapshotRestoredBody, Stream,
     },
     tool::{ToolError, ToolResult},
+    world::World,
 };
 use plumb_semantic::{web::WebTree, TreeSource};
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
@@ -591,16 +592,17 @@ impl Browsers {
         Some(entries)
     }
 
-    /// Starts the session's browser and run. `tape` names the test whose
+    /// Starts the session's browser and run, in what `world` is for its
+    /// test. `tape` names the test whose
     /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        world: Option<World>,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        let world = world::current(&self.root)?;
         let world = world::for_session(world.as_ref(), session.test.as_deref());
         // A fork only replays its test's tape: it never writes it.
         let tapes = if session.fork.is_some() {
