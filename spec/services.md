@@ -274,12 +274,19 @@ service's contracts without running any client test, in either direction:
   databases included), with only that service running, whatever slice the
   test names, and its own calls answered from that test's tape. Redacted headers are filled from `redact.fill`, or left out.
   Each response is compared with the recording.
-- `sender`: the tests whose tapes hold calls the service made are rerun in
-  their recording slices ([`world.md`](world.md)), and each call the service makes now is compared with the
-  recorded one.
+- `sender`: the service is started and sent its recorded requests as for
+  `receiver`, and what is compared is each call it makes now to another
+  service, with the request of the tape entry that answers that call: the
+  first one not yet used with the same method and URL. Its own responses
+  are not compared. A call the tape has no entry left for breaks the
+  contract, since nothing says its receiver accepts it, and ends the check
+  of that tape; its finding names the entry of the request the service was
+  answering. A call it no longer makes breaks nothing. A test that sends
+  the service its requests itself (`http.send`) leaves none on its tape to
+  send again, so such a tape is not checked in this direction.
 
-An exchange keeps its contract when the status is the same and the new
-body keeps the recorded body's shape: every key the recorded JSON had is
+An exchange keeps its contract when the status, for a response, is the
+same and the new body keeps the recorded body's shape: every key the recorded JSON had is
 still there with the same JSON type, and new keys are allowed. `null` on
 either side matches any type; an array's items are compared with the
 shape of the recorded array's first item, and an empty array on either
