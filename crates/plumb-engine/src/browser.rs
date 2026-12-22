@@ -838,7 +838,7 @@ impl Browsers {
         // lose their callers is no part of the test.
         let slice = live.slice.lock().expect("slice lock").take();
         if let Some(slice) = &slice {
-            slice.close();
+            slice.close().await;
         }
         // The gate first: it answers what it still holds, and the recorder
         // then writes those answers. A refused request fails the test,
@@ -869,7 +869,7 @@ impl Browsers {
             // All the page asked is on it now. A session that lost some of
             // it leaves the tape there is as it was, however its test went.
             if whole {
-                slice.keep_tape();
+                slice.keep_tape().await;
             }
             match slice::alone(slice).await {
                 Ok(slice) => live.verdict.and(slice.stop().await),

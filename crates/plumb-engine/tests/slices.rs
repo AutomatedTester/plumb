@@ -126,6 +126,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/doom":
             loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
             return self.answer(200, {})
+        if self.path == "/fade":
+            # As a loaded machine does it: its connections first.
+            def fade():
+                os.closerange(3, 1000)
+                time.sleep(0.3)
+                os._exit(3)
+            loop.call_soon_threadsafe(loop.call_later, 1, fade)
+            return self.answer(200, {})
         if self.path == "/remind":
             loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
@@ -588,18 +596,18 @@ async fn two_runs_on_the_same_inputs_record_the_same_timeline() {
 #[tokio::test]
 async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_how() {
     let dir = repo(BOTH, "");
-    let api = start(dir.path()).await.unwrap();
-    assert_eq!(
-        api.send("pricing", "GET", "/doom").await["outcome"],
-        "answered"
-    );
-    let params = json!({"ms": 5000});
-    api.call(Method::ClockAdvance, params).await.unwrap();
-    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
-    let said = api.events(Stream::Log).pop().unwrap();
-    assert_eq!(said.origin.unwrap().process, "service:pricing");
-    let text = said.body["text"].as_str().unwrap();
-    assert!(text.contains("exited") && text.contains('3'), "{text}");
+    for way in ["/doom", "/fade"] {
+        let api = start(dir.path()).await.unwrap();
+        let sent = api.send("pricing", "GET", way).await;
+        assert_eq!(sent["outcome"], "answered");
+        let params = json!({"ms": 5000});
+        api.call(Method::ClockAdvance, params).await.unwrap();
+        assert_eq!(api.end().await.outcome, RunOutcome::Fail, "{way}");
+        let said = api.events(Stream::Log).pop().unwrap();
+        assert_eq!(said.origin.unwrap().process, "service:pricing");
+        let text = said.body["text"].as_str().unwrap();
+        assert!(text.contains("exited") && text.contains('3'), "{text}");
+    }
 }
 
 #[tokio::test]

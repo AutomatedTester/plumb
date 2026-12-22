@@ -92,6 +92,9 @@ const ANSWER_CEILING: Duration = Duration::from_secs(5);
 /// service binds its port, so only its hello can still be on its way.
 const PROBE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a service whose probe has gone has to exit.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
 /// How long one `clock.advance` may take, on real time.
 const ADVANCE_CEILING: Duration = Duration::from_secs(120);
 
@@ -1173,12 +1176,29 @@ impl Live {
         self.scribe.passed_through.load(Ordering::SeqCst)
     }
 
+    /// Waits for each service whose probe is gone to exit: its connection
+    /// closes a moment before the process can be seen to have exited.
+    async fn see_exits(&self) {
+        let connected = self.hub.connected(&self.session);
+        let gone = |name: &String| self.probed.contains(name) && !connected.contains(name);
+        let going = || {
+            let mut running = self.running.lock().expect("running lock");
+            let mut gone = running.iter_mut().filter(|s| gone(&s.name));
+            gone.any(|s| s.exited().is_none())
+        };
+        let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+        while going() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Ends the run's record of the slice: what its services do from now
     /// on, as they lose their callers and stop, is no part of it.
-    pub(crate) fn close(&self) {
+    pub(crate) async fn close(&self) {
         if self.scribe.closed.load(Ordering::SeqCst) {
             return;
         }
+        self.see_exits().await;
         self.reports.drain();
         let mut running = self.running.lock().expect("running lock");
         for service in running.iter_mut() {
@@ -1200,7 +1220,7 @@ impl Live {
     /// Ends the slice: its probes, its services, then the calls between
     /// them, then its databases. Gives how its part of the run went.
     pub(crate) async fn stop(self) -> RunOutcome {
-        self.close();
+        self.close().await;
         self.hub.close(&self.session);
         let running = self.running.into_inner().expect("running lock");
         let mut stopping = JoinSet::new();
@@ -1247,11 +1267,11 @@ impl Live {
     /// Writes the test's tape, in record mode: once the test is done, before
     /// its services are told to stop. A session that did not get there, or
     /// that lacks an answer it needed, leaves the tape there is as it was.
-    pub(crate) fn keep_tape(&self) {
+    pub(crate) async fn keep_tape(&self) {
         let Some(recording) = &self.recording else {
             return;
         };
-        self.close();
+        self.close().await;
         let Some(recorded) = self.gate.take_recorded() else {
             return;
         };
@@ -1501,7 +1521,7 @@ impl Slices {
         match live {
             Some(live) => {
                 let live = alone(live).await?;
-                live.keep_tape();
+                live.keep_tape().await;
                 live.finish().await
             }
             None => Ok(()),
