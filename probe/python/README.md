@@ -20,7 +20,10 @@ probes"; `probe/conformance` checks it.
   of declared work, sent as `work` whenever it changes.
 - **Records.** Each request, when received and when answered. An aiohttp
   response the handler sends itself (a WebSocket, a stream) is answered,
-  and no longer work, once its headers have gone.
+  and no longer work, once its headers have gone. Each query asyncpg runs
+  (`fetch`, `fetchrow`, `fetchval`, `execute`, also through a pool), once
+  answered, with its statement, database, rows and duration; a query is
+  work while it runs. asyncpg is instrumented when it is imported.
 - **The trace.** A request's `traceparent` is kept in a `ContextVar` while
   it is served and added to every `http.client` or aiohttp call made
   meanwhile that has none of its own. aiohttp is instrumented when it is
@@ -55,26 +58,41 @@ done = declare("order-email-retry")
 done()
 ```
 
-Not yet: ASGI servers, and database query and job records (`query` and
-`job` in `ServiceBody`).
+It reports the jobs it queues and runs with `job(queue, kind, id)`: a job
+is work from when it is queued until it starts, and while it runs, and is
+recorded queued, started, and finished or failed (with the exception's
+message), in the trace it was queued in, which it also runs in:
+
+```python
+from plumb_probe import job
+
+job("jobs", "order-email", str(id)).queued()   # once it is committed
+async with job("jobs", "order-email", str(id)).run():   # or with
+    await send_email(payload)
+```
+
+Without Plumb, `job` only runs the job. A job queued in one process and
+run in another stays work in the first, so that service never settles:
+call `queued()` only where the same process runs the job.
+
+Not yet: ASGI servers, and asyncpg's
+`executemany`, prepared statements, cursors and `copy_*`.
 
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp), which its tests serve with:
+(aiohttp, asyncpg), which its tests serve with:
 
 ```sh
-python3 -m venv dist/venv
-dist/venv/bin/python -m pip install -e '.[test]'
-dist/venv/bin/python -m pytest
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest
 ```
 
-`package.json` holds nothing but those same commands, as the `build` and
-`test` scripts, because `plumb ci` finds what to build and test through
-the npm workspaces until the build graph reads `pyproject.toml` itself.
-The conformance suite, which checks this probe and the Node.js one
-against the same fake daemon (and serves its aiohttp service from
-`dist/venv`), is TypeScript:
+`plumb ci` builds and tests it the same way, as the Python project
+`py:plumb-probe`. The conformance suite, which checks this probe and the
+Node.js one against the same fake daemon (and serves its aiohttp service
+from `.venv`), is TypeScript:
 
 ```sh
 npm test -w probe/conformance

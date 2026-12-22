@@ -106,6 +106,11 @@ impl Gate {
         self.app.as_deref()
     }
 
+    /// Whether the world is open (`network = "open"`): nothing is taped.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Decides what answers a request, and in replay marks the tape entry
     /// it uses as used.
     pub fn decide(&mut self, method: &str, url: &str) -> Result<Decision, WorldError> {
