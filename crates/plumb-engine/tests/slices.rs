@@ -90,7 +90,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.shop("/up")
     def shop(self, path):
         urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + path).close()
+    def export(self):
+        """A server span for this request, as an OpenTelemetry SDK sends it."""
+        _, trace, parent, _ = self.headers["traceparent"].split("-")
+        endpoint = os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"]
+        span = {"traceId": trace, "spanId": "00f067aa0ba902b7", "parentSpanId": parent,
+                "name": "GET " + self.path, "kind": 2,
+                "startTimeUnixNano": "1", "endTimeUnixNano": "2",
+                "attributes": [{"key": "sent.to", "value": {"stringValue": endpoint}}]}
+        body = json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}).encode()
+        kind = {"content-type": "application/json"}
+        urllib.request.urlopen(urllib.request.Request(endpoint + "/v1/traces", body, kind)).close()
     def do_GET(self):
+        if "EXPORTS" in os.environ:
+            self.export()
         if self.path == "/":
             return self.answer(200, PAGE, "text/html")
         if self.path == "/healthz":
@@ -1686,4 +1699,40 @@ async fn a_page_s_recording_that_did_not_work_leaves_the_tape_as_it_was() {
     );
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+}
+
+#[tokio::test]
+async fn the_spans_a_service_exports_are_in_its_run_under_the_request_that_led_to_them() {
+    let dir = repo(BOTH, "env = { EXPORTS = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/ask").await;
+    api.send("pricing", "GET", "/quick").await;
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    assert!(run.nondeterminism.is_empty(), "{:?}", run.nondeterminism);
+
+    // Not those of the polls that found it ready.
+    let spans = api.events(Stream::Span);
+    let names: Vec<_> = spans.iter().map(|e| &e.body["name"]).collect();
+    assert_eq!(names, ["GET /healthz", "GET /quick"], "{spans:#?}");
+    let causes: Vec<_> = spans.iter().map(|e| e.cause.as_deref()).collect();
+    assert_eq!(causes, [Some("send-1"), Some("send-2")]);
+    let to = spans[0].body["attributes"]["sent.to"].as_str().unwrap();
+    assert!(to.ends_with(&format!("/otlp/{}/pricing", api.run)), "{to}");
+
+    let calls = api.events(Stream::Network);
+    let call = calls
+        .iter()
+        .find(|e| e.body["url"].as_str().unwrap().ends_with("/healthz"))
+        .unwrap();
+    let (span, call) = (spans[0].origin.as_ref(), call.origin.as_ref());
+    let (span, call) = (span.unwrap(), call.unwrap());
+    assert_eq!(span.process, "service:pricing");
+    assert_eq!(span.span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(span.trace_id, call.trace_id);
+    assert_eq!(span.parent_span_id, call.span_id);
+    // The export itself is Plumb's, not a call the service makes.
+    let exported = |e: &&Event| e.body.to_string().contains("/v1/traces");
+    let all = api.store.events(&api.run, &Query::default()).unwrap();
+    assert!(!all.iter().any(|e| exported(&e) && e.stream != Stream::Span));
 }

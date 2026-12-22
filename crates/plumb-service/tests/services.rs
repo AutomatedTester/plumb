@@ -411,16 +411,17 @@ async fn output_that_is_not_utf8_is_kept_and_the_service_keeps_writing() {
 #[tokio::test]
 async fn plumb_s_own_variables_do_not_reach_a_service() {
     let port = free_port();
-    let script = format!("import os\nprint('db', os.environ.get('DATABASE_URL'), os.environ.get('PLUMB_LEAK'), flush=True)\n{SERVER}");
+    let script = format!("import os\nprint('db', os.environ.get('DATABASE_URL'), os.environ.get('PLUMB_LEAK'), os.environ.get('OTEL_SDK_DISABLED'), flush=True)\n{SERVER}");
     let (_dir, planned) = python_service(port, Some("/healthz"), &script);
     let vars = Environment::default().for_service(&planned).unwrap();
     std::env::set_var("PLUMB_LEAK", "yes");
     std::env::set_var("DATABASE_URL", "postgres://elsewhere");
+    std::env::set_var("OTEL_SDK_DISABLED", "true");
     let running = start(&planned, &vars, Duration::from_secs(20))
         .await
         .unwrap();
     let out = running.stop_and_output().await;
-    assert!(out.iter().any(|l| l == "db None None"), "{out:?}");
+    assert!(out.iter().any(|l| l == "db None None None"), "{out:?}");
 }
 
 #[cfg(unix)]
