@@ -1035,7 +1035,7 @@ impl Daemon {
                     },
                     &steps,
                 )?;
-                let written = engine.write_test(&target, &code).await?;
+                let written = engine.write_test(session, &target, &code).await?;
                 to_value(SessionPromoteResult {
                     path: target.path,
                     test: target.test,
