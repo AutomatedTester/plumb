@@ -387,3 +387,28 @@ async fn a_later_hello_from_the_same_process_replaces_its_connection() {
         HubEvent::Disconnected { pid: 7, .. }
     ));
 }
+
+#[tokio::test]
+async fn an_advance_waiting_on_a_connection_that_is_replaced_is_a_tool_error() {
+    let (hub, _events, url) = hub().await;
+    let (mut launcher, _) = connect(&url, &hub, "cart", 7).await;
+    let advancing = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.advance("s1", START + 1000.0).await })
+    };
+    // The launcher has the command but execs before it answers.
+    let command = next(&mut launcher).await.unwrap();
+    assert_eq!(command["type"], "clock.advance");
+    let (_service, welcome) = connect(&url, &hub, "cart", 7).await;
+    assert_eq!(
+        welcome["now_ms"], START,
+        "the session's clock has not moved"
+    );
+    let result = advancing.await.unwrap();
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("replaced")),
+        "{result:?}"
+    );
+}
