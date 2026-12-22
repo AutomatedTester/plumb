@@ -42,6 +42,22 @@ pub struct BidiEvent {
     pub params: Value,
 }
 
+/// Whether a network event is of the browser's own favicon request: an
+/// image fetch of `/favicon.ico` that no element, script or navigation
+/// started.
+pub fn is_browser_favicon(params: &Value) -> bool {
+    let request = &params["request"];
+    let url = request["url"].as_str().unwrap_or_default();
+    let path = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or_default();
+    path == "/favicon.ico"
+        && request["destination"].as_str() == Some("image")
+        && request["initiatorType"].is_null()
+        && params["navigation"].is_null()
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BidiError {
     /// The socket could not be opened, or failed while in use.

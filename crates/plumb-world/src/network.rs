@@ -41,7 +41,7 @@ use hyper::{
     header::{HeaderMap, HeaderName, HeaderValue as HttpValue},
 };
 use plumb_browser::{
-    bidi::{BidiClient, BidiError, BidiEvent},
+    bidi::{is_browser_favicon, BidiClient, BidiError, BidiEvent},
     browser::Browser,
 };
 use plumb_protocol::{
@@ -899,22 +899,6 @@ fn continue_with(request: &str, headers: &Value, traceparent: Option<&str>) -> V
         "value": {"type": "string", "value": traceparent},
     }));
     json!({"request": request, "headers": headers})
-}
-
-/// Whether a `network.beforeRequestSent` is the browser's own favicon
-/// request: an image fetch of `/favicon.ico` that no element, script or
-/// navigation started.
-fn is_browser_favicon(params: &Value) -> bool {
-    let request = &params["request"];
-    let url = request["url"].as_str().unwrap_or_default();
-    let path = url
-        .split_once("://")
-        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
-        .unwrap_or_default();
-    path == "/favicon.ico"
-        && request["destination"].as_str() == Some("image")
-        && request["initiatorType"].is_null()
-        && params["navigation"].is_null()
 }
 
 /// Whether a `network.beforeRequestSent` is a network request that no
