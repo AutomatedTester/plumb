@@ -23,6 +23,7 @@ futures-util.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+plumb-skills.workspace = true
 tempfile.workspace = true
 
 [lints]

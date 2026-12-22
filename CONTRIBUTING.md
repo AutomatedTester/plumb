@@ -142,6 +142,24 @@ checks params and capabilities and cuts replies to `max_bytes`; an error
 comes back whole as a tool error, with its next calls. What a reply cut is
 the resource `plumb://handle/<handle>`, read through `handle.read`.
 
+### Skills for agents
+
+`skills/` holds what Plumb teaches the agents of a project that uses it, in
+the form [spec/skills.md](spec/skills.md) fixes: a folder with a `SKILL.md`
+for each skill, and the block for a project's AGENTS.md. They name methods
+and params only through references, such as `{{tool session.fork}}`, which
+`crates/plumb-skills` checks against the schema and writes out. To see what is
+wrong with one, by file and line:
+
+```sh
+cargo test -p plumb-skills
+cargo test -p plumb skills    # the plumb commands they name
+```
+
+A new skill or subagent file is picked up by itself. Renaming a method or a
+param fails these tests until the skills that use it follow, in the same pull
+request.
+
 ### Browser tests
 
 The browser tests drive a real headless browser over WebDriver BiDi:
@@ -181,6 +199,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
+| `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
 
 Stubs answer with a `not_implemented` tool error until the crate that
 owns them replaces them. A tool error is never a pass or a fail.

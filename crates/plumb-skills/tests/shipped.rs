@@ -1,0 +1,95 @@
+//! The sources in `skills/`, held to `spec/skills.md`.
+
+use std::path::Path;
+
+use plumb_protocol::{
+    protocol::Method,
+    validate::{errors, Schema, PROTOCOL_SCHEMA},
+};
+use plumb_skills::{is_ours, Library, Protocol, SHIPPED};
+use serde_json::{json, Value};
+
+fn lines(problems: &[plumb_skills::Problem]) -> String {
+    let lines: Vec<String> = problems.iter().map(|p| p.to_string()).collect();
+    lines.join("\n")
+}
+
+#[test]
+fn every_shipped_source_is_right() {
+    if let Err(problems) = Library::read(&SHIPPED, &Protocol::current()) {
+        panic!("\n{}", lines(&problems));
+    }
+}
+
+/// The list is made when the crate is built: this fails if that missed one.
+#[test]
+fn every_folder_in_skills_is_shipped() {
+    let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let mut folders: Vec<String> = std::fs::read_dir(skills)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_dir() && e.file_name() != "subagents")
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    folders.sort();
+    let shipped: Vec<&str> = Library::shipped()
+        .skills
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(shipped, folders);
+}
+
+#[test]
+fn what_is_written_out_is_marked_and_has_no_reference_left() {
+    let library = Library::shipped();
+    for skill in &library.skills {
+        assert!(is_ours(&skill.file), "{}", skill.file);
+        assert!(errors(
+            Schema::Skills,
+            "SkillHeader",
+            &json!({"name": skill.name, "description": skill.description})
+        )
+        .is_empty());
+        for text in [&skill.file, &skill.prompt] {
+            assert!(!text.contains("{{") && !text.contains("}}"), "{text}");
+        }
+        assert!(!skill.prompt.contains("--json"), "{}", skill.prompt);
+    }
+    for subagent in &library.subagents {
+        assert!(is_ours(&subagent.claude), "{}", subagent.claude);
+    }
+    assert!(library.block.starts_with("<!-- plumb:begin -->\n"));
+    assert!(library.block.ends_with("\n<!-- plumb:end -->\n"));
+}
+
+/// Renaming anything the skills use breaks them, in the same pull request.
+#[test]
+fn renaming_a_method_or_a_param_breaks_the_skills_that_use_it() {
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA).unwrap();
+
+    let mut renamed = schema.clone();
+    let methods = renamed["$defs"]["Method"]["enum"].as_array_mut().unwrap();
+    let at = methods.iter().position(|m| m == "test.run").unwrap();
+    methods[at] = json!("test.start");
+    let problems = Library::read(&SHIPPED, &Protocol::new(renamed)).unwrap_err();
+    assert!(
+        lines(&problems).contains("the protocol has no method test.run"),
+        "{}",
+        lines(&problems)
+    );
+
+    let mut renamed = schema;
+    let params = Method::TestRun.params_def().unwrap();
+    let params = renamed["$defs"][params]["properties"]
+        .as_object_mut()
+        .unwrap();
+    let selection = params.remove("selection").unwrap();
+    params.insert("which".into(), selection);
+    let problems = Library::read(&SHIPPED, &Protocol::new(renamed)).unwrap_err();
+    assert!(
+        lines(&problems).contains("test.run's params has no selection there"),
+        "{}",
+        lines(&problems)
+    );
+}
