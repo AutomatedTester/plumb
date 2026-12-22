@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
-import asyncio, http.server, json, os, signal, sys, threading, time, urllib.request
+import asyncio, http.server, json, os, signal, socket, sys, threading, time, urllib.request
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -40,16 +40,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = os.environ["PLUMB_SERVICE_PRICING_URL"] + path
         with urllib.request.urlopen(url, body) as answer:
             return json.loads(answer.read())
+    worker = None
+    async def later(self):
+        await asyncio.sleep(1)
+        self.shop("/up")
+    def shop(self, path):
+        urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + path).close()
     def do_GET(self):
         if self.path == "/healthz":
             if "NEEDS_SHOP" in os.environ:
-                urllib.request.urlopen(os.environ["PLUMB_SERVICE_SHOP_URL"] + "/up").close()
+                self.shop("/up")
+            if "PEEKS" in os.environ:
+                try:
+                    self.shop("/up")
+                except Exception:
+                    pass
+            if "LAZY" in os.environ and not Handler.worker:
+                Handler.worker = asyncio.run_coroutine_threadsafe(self.later(), loop)
             return self.answer(200, {})
         if self.path == "/up":
             return self.answer(200, {})
         if self.path == "/slow":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
             return self.answer(200, {"now": time.time()})
+        if self.path == "/hangup":
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
+            return self.connection.shutdown(socket.SHUT_RDWR)
         if self.path == "/binary":
             return self.answer(200, b"\xff\x00\xfe", "application/octet-stream")
         if self.path == "/crash":
@@ -582,4 +598,54 @@ async fn what_plumb_s_ready_polls_cause_is_no_part_of_the_run() {
     api.send("pricing", "GET", "/healthz").await;
     assert_eq!(service_events(&api).len(), 4, "only a test's own request");
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_worker_that_a_ready_poll_started_is_part_of_the_run() {
+    let dir = repo(BOTH, "env = { LAZY = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    assert!(service_events(&api).is_empty());
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(
+        service_events(&api),
+        ["service:shop received /up", "service:shop answered /up"]
+    );
+    let calls = api.events(Stream::Network);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].origin.as_ref().unwrap().trace_id, None);
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_call_refused_while_a_service_starts_is_on_the_timeline_it_fails() {
+    let dir = repo("slice = \"pricing\"", "env = { PEEKS = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    let refused = api.events(Stream::Network).pop().unwrap();
+    assert_eq!(refused.body["phase"], "refused");
+    assert_eq!(refused.body["url"], "http://shop/up");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_check_that_names_no_process_is_refused_when_a_service_has_no_probe() {
+    let dir = repo(BOTH, "probe = false");
+    let api = start(dir.path()).await.unwrap();
+    let subject = json!({"stream": "service", "path": "/quote"});
+    let params = json!({"predicate": "never", "subject": subject});
+    let error = api.call(Method::AssertHistory, params).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    assert!(error.message.contains("pricing"), "{}", error.message);
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_service_that_drops_a_request_left_waiting_fails_the_test() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("pricing", "GET", "/hangup").await;
+    assert_eq!(reply["outcome"], "pending");
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
 }

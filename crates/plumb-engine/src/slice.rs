@@ -86,6 +86,9 @@ const ANSWER_CEILING: Duration = Duration::from_secs(5);
 /// service binds its port, so only its hello can still be on its way.
 const PROBE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long one `clock.advance` may take, on real time.
+const ADVANCE_CEILING: Duration = Duration::from_secs(120);
+
 /// How many timers one `clock.advance` stops at, at most.
 const MAX_STEPS: usize = 100_000;
 
@@ -140,6 +143,8 @@ struct Scribe {
     sent: Mutex<HashMap<String, Sent>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
+    /// Set once the slice is ready and has settled.
+    ready: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
     /// is no part of the run.
     closed: AtomicBool,
@@ -183,10 +188,13 @@ impl Scribe {
     }
 
     /// One step of a call between services, or of one Plumb sent in.
-    fn step(&self, step: Step) {
-        if self.closed.load(Ordering::SeqCst) || polls_ready(&step.origin) {
+    fn step(&self, mut step: Step) {
+        // A refused call fails the test, so the run always says which.
+        let refused = step.phase == NetworkPhase::Refused;
+        if self.closed.load(Ordering::SeqCst) || (!refused && self.starting(&step.origin)) {
             return;
         }
+        step.origin = without_ready_trace(step.origin);
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
         }
@@ -226,6 +234,13 @@ impl Scribe {
         }
     }
 
+    /// Whether something happened only because Plumb asked if a service was
+    /// ready: no part of the run. What such a poll started and left running
+    /// (a worker, say) is part of it from when the slice is ready.
+    fn starting(&self, origin: &Origin) -> bool {
+        polls_ready(origin) && !self.ready.load(Ordering::SeqCst)
+    }
+
     /// Something a probe reported.
     fn heard(&self, event: HubEvent) {
         if self.closed.load(Ordering::SeqCst) {
@@ -233,9 +248,10 @@ impl Scribe {
         }
         match event {
             HubEvent::Record { origin, body, .. } => {
-                if polls_ready(&origin) {
+                if self.starting(&origin) {
                     return;
                 }
+                let origin = without_ready_trace(origin);
                 let cause = self.cause(&origin);
                 self.write(Stream::Service, cause.as_deref(), &origin, json!(body));
             }
@@ -273,10 +289,17 @@ impl Scribe {
     }
 }
 
-/// Whether something is there only because Plumb asked if a service was
-/// ready: no part of the run.
 fn polls_ready(origin: &Origin) -> bool {
     origin.trace_id.as_deref() == Some(READY_TRACE_ID)
+}
+
+/// `origin`, without the trace of Plumb's ready polls: no action made it.
+fn without_ready_trace(origin: Origin) -> Origin {
+    if polls_ready(&origin) {
+        Origin::process(origin.process)
+    } else {
+        origin
+    }
 }
 
 fn of(service: &str) -> Origin {
@@ -434,8 +457,9 @@ impl Live {
         (busy, calls)
     }
 
-    /// Whether every request under way that waits for no other service has
-    /// had a timer set in its service since it began.
+    /// Whether every request, job and piece of declared work under way that
+    /// waits for no other service has had a timer set in its service since
+    /// it began.
     fn timers_set(&self, states: &[(String, u64, ProbeClockState)]) -> bool {
         let (busy, calls) = self.under_way();
         let before = self.idle_timers.lock().expect("timers lock");
@@ -446,7 +470,7 @@ impl Live {
             })
         };
         busy.iter()
-            .filter(|(_, w)| matches!(w.kind, WorkKind::Request | WorkKind::Job))
+            .filter(|(_, w)| matches!(w.kind, WorkKind::Request | WorkKind::Job | WorkKind::Other))
             .filter(|(service, _)| !calls.iter().any(|c| c.from == *service))
             .all(|(service, _)| set(service))
     }
@@ -609,6 +633,7 @@ impl Live {
         }
         let mut fired = 0;
         let mut moved = Ok(());
+        let begun = Instant::now();
         for step in 1.. {
             let stop = due().map_or(to_ms, |d| d.clamp(clock.now(), to_ms));
             if step > MAX_STEPS {
@@ -632,6 +657,16 @@ impl Live {
                 break;
             }
             if stop >= to_ms && due().map_or(true, |d| d > to_ms) {
+                break;
+            }
+            if begun.elapsed() > ADVANCE_CEILING {
+                moved = Err(Error::new(
+                    ErrorKind::NotIdle,
+                    format!(
+                        "clock.advance took over {ADVANCE_CEILING:?} for {step} of the timers on \
+                         its way: advance less at a time"
+                    ),
+                ));
                 break;
             }
         }
@@ -705,12 +740,19 @@ impl Live {
         // short, and one left waiting for the clock goes on.
         let (done, mut answer) = oneshot::channel();
         let gate = self.gate.clone();
+        let scribe = self.scribe.clone();
         let mut opened = self.gate.changes();
         self.sending
             .lock()
             .expect("sending lock")
             .spawn(async move {
-                let _ = done.send(gate.send(out).await);
+                let answer = gate.send(out).await;
+                let failed = matches!(&answer, Err(SendError::Service(_)));
+                // Here, as the caller may have left with it still waiting.
+                if failed && !scribe.closed.load(Ordering::SeqCst) {
+                    scribe.verdict.fail();
+                }
+                let _ = done.send(answer);
             });
         let open = || {
             let mut calls = self.gate.open_calls().into_iter();
@@ -746,6 +788,13 @@ impl Live {
         for matcher in matchers.filter(|m| m.stream == Stream::Service) {
             let process = matcher.process.as_deref().unwrap_or_default();
             let Some(name) = process.strip_prefix("service:") else {
+                let unseen = self.services.iter().find(|s| !self.probed.contains(*s));
+                if let (true, Some(name)) = (process.is_empty(), unseen) {
+                    return Err(invalid(format!(
+                        "service {name} runs without a probe, so nothing records what it does: \
+                         name the process to check, or match calls on the network stream"
+                    )));
+                }
                 continue;
             };
             if !self.services.iter().any(|s| s == name) {
@@ -1229,6 +1278,7 @@ async fn begin(
         writer: Box::new(store.create_run(&session.run, run)?),
         sent: Mutex::new(HashMap::new()),
         passed_through: AtomicBool::new(false),
+        ready: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         lost: Mutex::new(None),
         verdict: Verdict::default(),
@@ -1420,7 +1470,9 @@ impl Live {
             ))
             .into());
         }
-        self.settle().await
+        self.settle().await?;
+        self.scribe.ready.store(true, Ordering::SeqCst);
+        Ok(())
     }
 }
 
