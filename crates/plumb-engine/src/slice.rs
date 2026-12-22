@@ -24,6 +24,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use plumb_build::driver::Driver;
 use plumb_daemon::{
     engine::{EngineResult, Session},
     handle::Handle,
@@ -35,12 +36,13 @@ use plumb_protocol::{
         HttpSendResult, Outcome, ProbeAccess, ProbeClockState, ServiceWork, SessionClient,
         WorkKind,
     },
+    services::ServicesConfig,
     timeline::{
         trace_context, AdvanceReason, AnsweredBy, ClockBody, ClockMode, HttpSentBody,
         HttpSentEvent, NetworkBody, NetworkPhase, Origin, PlumbSource, RunOutcome, Stream,
     },
     tool::{ToolError, ToolResult},
-    world::{NetworkMode, World},
+    world::{NetworkMode, Tape, World},
 };
 use plumb_service::{
     env::{Environment, ProbeLoad},
@@ -103,7 +105,8 @@ const MAX_STEPS: usize = 100_000;
 const RUNNER: &str = "test";
 
 /// The headers Plumb sets on the requests it sends in.
-const PLUMBS_HEADERS: [&str; 4] = ["traceparent", "tracestate", "host", "content-length"];
+pub(crate) const PLUMBS_HEADERS: [&str; 4] =
+    ["traceparent", "tracestate", "host", "content-length"];
 
 fn internal(message: impl Into<String>) -> ToolError {
     ToolError::Internal(message.into())
@@ -159,6 +162,8 @@ struct Scribe {
     sent: Mutex<HashMap<String, Sent>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
+    /// What the test's tape answered.
+    answers: Mutex<Vec<AnsweredBy>>,
     /// Set once the slice is ready and has settled.
     ready: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
@@ -211,13 +216,20 @@ impl Scribe {
     fn step(&self, mut step: Step) {
         // A refused call fails the test, so the run always says which.
         let refused = step.phase == NetworkPhase::Refused;
-        if self.closed.load(Ordering::SeqCst) || (!refused && self.starting(&step.origin)) {
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        step.origin = without_ready_trace(step.origin);
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
         }
+        if let Some(answer @ AnsweredBy::Tape { .. }) = &step.answered_by {
+            let mut answers = self.answers.lock().expect("answers lock");
+            answers.push(answer.clone());
+        }
+        if !refused && self.starting(&step.origin) {
+            return;
+        }
+        step.origin = without_ready_trace(step.origin);
         let blob = step.body.as_ref().and_then(|b| {
             let stored = self.writer.put_blob(b);
             stored.map_err(|e| self.lose(e.to_string())).ok()
@@ -458,6 +470,9 @@ pub(crate) struct Live {
     clock: Option<Arc<Position>>,
     seed: u32,
     started: Instant,
+    /// The tape to write when it ends, in record mode.
+    recording: Option<gate::Recording>,
+    provisional: gate::Provisional,
     /// Requests sent in that may still be waiting for their answer.
     sending: Mutex<JoinSet<()>>,
     sends: AtomicU64,
@@ -801,6 +816,60 @@ impl Live {
     /// slice has settled.
     async fn send(&self, params: HttpSendParams) -> EngineResult<HttpSendResult> {
         let (headers, body) = self.checked(&params)?;
+        let mut asked = self.ask(params, headers, body)?;
+        let answer = self.answer(&mut asked).await?;
+        self.sent(answer, asked.seq, &asked.trace_id)
+    }
+
+    /// Sends a request in and waits for its answer, moving a virtual clock
+    /// to the slice's next timer for as long as the answer waits for one.
+    /// `None` when that does not bring it. `headers` and `body` are what is
+    /// sent, and `params` what the run says of it.
+    async fn exchange(
+        &self,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        stopping: &AtomicBool,
+    ) -> EngineResult<Option<Result<Answer, SendError>>> {
+        // It hangs, at work that never ends or that no timer ends.
+        let given_up = |e: Error| match e.data.kind {
+            ErrorKind::NotIdle => Ok(None),
+            _ => Err(e),
+        };
+        let _turn = self.turn.lock().await;
+        let mut asked = self.ask(params, headers, body)?;
+        let begun = Instant::now();
+        loop {
+            match self.answer(&mut asked).await {
+                Ok(None) => {}
+                Ok(answer) => return Ok(answer),
+                Err(e) => return given_up(e),
+            }
+            if stopping.load(Ordering::SeqCst) {
+                return Err(internal("the engine is shutting down").into());
+            }
+            if self.next_due().is_none() || begun.elapsed() > ADVANCE_CEILING {
+                return Ok(None);
+            }
+            let next = ClockAdvanceParams {
+                session: self.session.clone(),
+                ms: None,
+                to: Some(ClockTarget::NextTimer),
+            };
+            if let Err(e) = self.clock_advance(&next).await {
+                return given_up(e);
+            }
+        }
+    }
+
+    /// Records a request and sends it in.
+    fn ask(
+        &self,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> EngineResult<Asked> {
         let cause = format!("send-{}", self.sends.fetch_add(1, Ordering::SeqCst) + 1);
         let trace = trace_context(self.seed, &cause);
         self.scribe.sent.lock().expect("sent lock").insert(
@@ -841,10 +910,10 @@ impl Live {
         };
         // On a task of its own: a caller that goes away does not cut it
         // short, and one left waiting for the clock goes on.
-        let (done, mut answer) = oneshot::channel();
+        let (done, answer) = oneshot::channel();
         let gate = self.gate.clone();
         let scribe = self.scribe.clone();
-        let mut opened = self.gate.changes();
+        let opened = self.gate.changes();
         self.sending
             .lock()
             .expect("sending lock")
@@ -857,22 +926,39 @@ impl Live {
                 }
                 let _ = done.send(answer);
             });
+        Ok(Asked {
+            seq,
+            trace_id: trace.trace_id,
+            answer,
+            opened,
+        })
+    }
+
+    /// The answer to a request sent in, once the slice has settled: `None`
+    /// while it waits for the clock.
+    async fn answer(&self, asked: &mut Asked) -> EngineResult<Option<Result<Answer, SendError>>> {
+        let Asked {
+            trace_id,
+            answer,
+            opened,
+            ..
+        } = asked;
         let open = || {
             let mut calls = self.gate.open_calls().into_iter();
-            calls.any(|c| c.from == EDGE && c.trace_id.as_deref() == Some(&trace.trace_id))
+            calls.any(|c| c.from == EDGE && c.trace_id.as_ref() == Some(trace_id))
         };
         // Once it is under way, settling waits for it.
         let mut early = None;
         while early.is_none() && !open() {
             tokio::select! {
                 _ = opened.changed() => {}
-                answer = &mut answer => early = Some(answer.ok()),
+                answer = &mut *answer => early = Some(answer.ok()),
             }
         }
         self.settle().await?;
         let answer = match early {
             Some(answer) => answer,
-            None if open() => return self.sent(None, seq, &trace.trace_id),
+            None if open() => return Ok(None),
             None => {
                 let answer = tokio::time::timeout(ANSWER_CEILING, answer).await;
                 answer
@@ -880,8 +966,8 @@ impl Live {
                     .ok()
             }
         };
-        let answer = answer.ok_or_else(|| internal("the request was dropped before its answer"))?;
-        self.sent(Some(answer), seq, &trace.trace_id)
+        let dropped = || internal("the request was dropped before its answer").into();
+        answer.map(Some).ok_or_else(dropped)
     }
 
     /// `http.send`, with how it went noted on the run.
@@ -1150,7 +1236,8 @@ impl Live {
         sending.shutdown().await;
         match Arc::try_unwrap(self.gate) {
             Ok(gate) => {
-                for e in &gate.stop().await.tool_errors {
+                let report = gate.stop().await;
+                for e in &report.tool_errors {
                     self.scribe.tool_error(e);
                 }
             }
@@ -1163,6 +1250,12 @@ impl Live {
                 self.scribe.tool_error(&e.to_string());
             }
         }
+        let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
+        if let Some(what) = self.provisional.among(&answers) {
+            if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
+                self.scribe.lose(e.to_string());
+            }
+        }
         let lost = self.scribe.lost.lock().expect("lost lock").take();
         if let Some(why) = lost {
             self.scribe
@@ -1171,12 +1264,53 @@ impl Live {
         self.scribe.verdict.outcome()
     }
 
+    /// Writes the test's tape, in record mode: once the test is done, before
+    /// its services are told to stop. A session that did not get there, or
+    /// that lacks an answer it needed, leaves the tape there is as it was.
+    async fn keep_tape(&self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        self.close().await;
+        let Some(recorded) = self.gate.take_recorded() else {
+            return;
+        };
+        // Services that call nobody need no tape.
+        let none = recorded.entries.is_empty() && recorded.incomplete.is_empty();
+        if none && !recording.exists() {
+            return;
+        }
+        for e in recording.write(recorded.entries, &recorded.incomplete) {
+            self.scribe.tool_error(&e);
+        }
+    }
+
     /// Ends a browserless session's slice, and its run.
     async fn finish(self) -> EngineResult<()> {
         let writer = self.scribe.writer.clone();
         let outcome = self.stop().await;
         writer.finish(outcome).map_err(Into::into)
     }
+}
+
+/// A request sent in to a service.
+struct Asked {
+    /// The seq of its action's event.
+    seq: u64,
+    trace_id: String,
+    answer: oneshot::Receiver<Result<Answer, SendError>>,
+    /// Ticks when it is under way.
+    opened: tokio::sync::watch::Receiver<u64>,
+}
+
+/// What a browserless session runs.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    /// A slice, for a test, whose tape answers for the services it does
+    /// not run.
+    Slice(&'a str, Option<&'a str>),
+    /// One service, with the rest answered from a tape, by its path.
+    Service(&'a str, &'a Tape, &'a str),
 }
 
 /// The latest time `Date` can hold, in ms.
@@ -1199,6 +1333,8 @@ pub(crate) struct Slices {
     /// own run names no test.
     tests: Mutex<HashMap<String, String>>,
     stopping: AtomicBool,
+    /// Held while contracts are checked.
+    pub(crate) checking: tokio::sync::Mutex<()>,
 }
 
 impl Slices {
@@ -1210,6 +1346,7 @@ impl Slices {
             live: Mutex::new(HashMap::new()),
             tests: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
+            checking: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1247,23 +1384,59 @@ impl Slices {
                  set slice in [world] or in one of its overrides",
             )
         })?;
-        if admitted.recording {
-            return Err(RECORDING.into());
-        }
         if world.snapshot.is_some() {
             return Err(SNAPSHOTS.into());
         }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(internal("the engine is shutting down: it starts no more sessions").into());
         }
-        let live = begin(
-            &self.root, store, session, run, slice, test, &world, &admitted,
-        )
-        .await?;
+        let part = Part::Slice(slice, test);
+        let live = begin(&self.root, store, session, run, part, &world, &admitted).await?;
         if let Some(test) = test {
             let mut tests = self.tests.lock().expect("tests lock");
             tests.insert(session.run.clone(), test.to_owned());
         }
+        self.keep(session, live).await
+    }
+
+    /// Starts one service on its own, in `world`, with `tape`, by its path,
+    /// answering what it asks of others.
+    pub(crate) async fn start_alone(
+        &self,
+        store: &Store,
+        session: &Session,
+        run: RunOptions,
+        service: &str,
+        (tape, path): (&Tape, &str),
+        world: Option<World>,
+    ) -> EngineResult<()> {
+        if world.as_ref().is_some_and(|w| w.snapshot.is_some()) {
+            return Err(SNAPSHOTS.into());
+        }
+        // Nothing but the tape and the world's fixtures answers it.
+        let world = world.map(|world| World {
+            network: None,
+            pass_through: None,
+            ..world
+        });
+        let admitted = Admitted {
+            clock: world::clock(world.as_ref())?,
+            closed: Vec::new(),
+            recording: false,
+            open: false,
+            world: Some(world.unwrap_or_default()),
+        };
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(internal("the engine is shutting down: it starts no more services").into());
+        }
+        let world = admitted.world.clone().unwrap_or_default();
+        let part = Part::Service(service, tape, path);
+        let live = begin(&self.root, store, session, run, part, &world, &admitted).await?;
+        self.keep(session, live).await
+    }
+
+    /// The running slice of `session`.
+    async fn keep(&self, session: &Session, live: Arc<Live>) -> EngineResult<()> {
         let late = {
             let mut all = self.live.lock().expect("slices lock");
             // Looked at again under the lock shutdown takes its slices
@@ -1294,6 +1467,45 @@ impl Slices {
         })
     }
 
+    /// [`Live::exchange`], when nothing but the service can be why it
+    /// answers as it does: a call of its own that its tape does not answer,
+    /// or that Plumb fails, is a tool error.
+    pub(crate) async fn exchange(
+        &self,
+        session: &Session,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> EngineResult<Option<Result<Answer, SendError>>> {
+        let live = self.live_of(session)?;
+        let answer = live.exchange(params, headers, body, &self.stopping).await?;
+        if let Some(call) = live.gate.refused().first() {
+            let why = format!(
+                "the tape has no answer for the service's own call {call}: record the test again"
+            );
+            return Err(internal(why).into());
+        }
+        match live.gate.tool_errors().into_iter().next() {
+            Some(why) => Err(internal(why).into()),
+            None => Ok(answer),
+        }
+    }
+
+    /// Fails the session's run, for what its caller found.
+    pub(crate) fn failed(&self, session: &Session) {
+        if let Ok(live) = self.live_of(session) {
+            live.scribe.verdict.fail();
+        }
+    }
+
+    /// Makes the session's run a tool error, for what its caller could not
+    /// do.
+    pub(crate) fn tool_error(&self, session: &Session, why: &str) {
+        if let Ok(live) = self.live_of(session) {
+            live.scribe.tool_error(why);
+        }
+    }
+
     pub(crate) fn probe(&self, session: &Session) -> Option<ProbeAccess> {
         self.live_of(session).ok().map(|live| live.probe())
     }
@@ -1306,7 +1518,11 @@ impl Slices {
     pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
         let live = self.live.lock().expect("slices lock").remove(&session.id);
         match live {
-            Some(live) => end(live).await,
+            Some(live) => {
+                let live = alone(live).await?;
+                live.keep_tape().await;
+                live.finish().await
+            }
             None => Ok(()),
         }
     }
@@ -1320,6 +1536,8 @@ impl Slices {
                 .tool_error("the engine shut down before the session ended");
             let _ = end(live).await;
         }
+        // It starts no more services, and finishes its run.
+        drop(self.checking.lock().await);
     }
 
     pub(crate) async fn http_send(
@@ -1393,24 +1611,32 @@ pub(crate) async fn alone(live: Arc<Live>) -> EngineResult<Live> {
 
 /// What a session that runs a slice cannot do yet.
 pub(crate) const RECORDING: ToolError =
-    ToolError::NotImplemented("recording tapes in a session that runs services");
+    ToolError::NotImplemented("recording tapes in front of services, in a browser");
 pub(crate) const SNAPSHOTS: ToolError =
     ToolError::NotImplemented("snapshots in a session that runs services");
 
 /// Starts a browserless session's run, and its slice.
-#[allow(clippy::too_many_arguments)]
 async fn begin(
     root: &Path,
     store: &Store,
     session: &Session,
     mut run: RunOptions,
-    slice: &str,
-    test: Option<&str>,
+    part: Part<'_>,
     world: &World,
     admitted: &Admitted,
 ) -> EngineResult<Arc<Live>> {
-    let prepared = Prepared::new(root, slice, test, world).await?;
     let started_at = run.started_at.clone();
+    // A fork is not a run of its test, so it records nothing for it.
+    // An open world's requests are never taped.
+    let open = world.network == Some(NetworkMode::Open);
+    let recording = admitted.recording && session.fork.is_none() && !open;
+    let recording = recording.then_some(&*started_at);
+    let prepared = match part {
+        Part::Slice(slice, test) => Prepared::new(root, slice, test, world, recording).await?,
+        Part::Service(service, tape, path) => {
+            Prepared::alone(root, service, (tape, path), world).await?
+        }
+    };
     let (clock, start_body) = match &admitted.clock {
         SessionClock::Virtual(config) => {
             let position = Arc::new(Position::new(config.start_ms));
@@ -1425,7 +1651,7 @@ async fn begin(
         _ => {
             let start = ClockBody::Start {
                 mode: ClockMode::Real,
-                wall: started_at,
+                wall: started_at.clone(),
                 seed: None,
             };
             (None, start)
@@ -1438,7 +1664,7 @@ async fn begin(
     let live = async {
         writer.append(Stream::Clock, None, json!(start_body))?;
         if !admitted.closed.is_empty() {
-            let note = world::closed_hosts(&admitted.closed, false);
+            let note = world::closed_hosts(&admitted.closed, recording.is_some());
             writer.append(Stream::Log, None, note)?;
         }
         let behind = Behind {
@@ -1460,16 +1686,29 @@ async fn begin(
     live
 }
 
+/// The dependency hash of the code of `slice`, which its answers are taped
+/// with. It reads every source file, so off the async threads.
+async fn code_of(root: &Path, slice: &str) -> EngineResult<String> {
+    let (root, slice) = (root.to_path_buf(), slice.to_owned());
+    let code = move || Driver::for_repo(root).slice_code(&slice);
+    tokio::task::spawn_blocking(code)
+        .await
+        .unwrap_or_else(|e| Err(internal(format!("hashing the slice's code: {e}"))))
+        .map_err(Into::into)
+}
+
 /// A slice ready to start: its tables read, its probes found and its
 /// databases built, so that what is wrong with them is said before the
 /// session has a run.
 pub(crate) struct Prepared {
     root: PathBuf,
     world: World,
-    config: plumb_protocol::services::ServicesConfig,
+    config: ServicesConfig,
     planned: Vec<Planned>,
-    tape: Option<plumb_protocol::world::Tape>,
+    tape: Option<Tape>,
     tape_path: Option<String>,
+    /// The tape to record, and the hash of the code it is recorded from.
+    recording: Option<(gate::Recording, String)>,
     load: ProbeLoad,
     postgres: Option<Postgres>,
 }
@@ -1490,19 +1729,53 @@ pub(crate) struct Behind<'a> {
 
 impl Prepared {
     /// `test` finds the tape that answers for the services the slice does
-    /// not run.
+    /// not run. With `recording`, when the session started, it is the one
+    /// to record instead.
     pub(crate) async fn new(
         root: &Path,
         slice: &str,
         test: Option<&str>,
         world: &World,
+        recording: Option<&str>,
     ) -> EngineResult<Prepared> {
         let config = world::services(root)?;
         let planned = plan(&config, Some(slice), root)?;
-        let (tape, tape_path) = match test {
-            Some(test) => gate::replayed(root, world, test)?,
-            None => (None, None),
+        let recording = match recording {
+            Some(started_at) => {
+                let recording = gate::Recording::new(root, world, test, started_at)?;
+                Some((recording, code_of(root, slice).await?))
+            }
+            None => None,
         };
+        let (tape, tape_path) = match test {
+            Some(test) if recording.is_none() => gate::replayed(root, world, test)?,
+            _ => (None, None),
+        };
+        Prepared::with(root, world, config, planned, (tape, tape_path), recording).await
+    }
+
+    /// One service alone, with a tape that answers for the others.
+    async fn alone(
+        root: &Path,
+        service: &str,
+        (tape, path): (&Tape, &str),
+        world: &World,
+    ) -> EngineResult<Prepared> {
+        let config = world::services(root)?;
+        let mut planned = plan(&config, None, root)?;
+        planned.retain(|p| p.name == service);
+        let tape = (Some(tape.clone()), Some(path.to_owned()));
+        Prepared::with(root, world, config, planned, tape, None).await
+    }
+
+    async fn with(
+        root: &Path,
+        world: &World,
+        config: ServicesConfig,
+        planned: Vec<Planned>,
+        (tape, tape_path): (Option<Tape>, Option<String>),
+        recording: Option<(gate::Recording, String)>,
+    ) -> EngineResult<Prepared> {
         let load = probes(root, &planned)?;
         let postgres = databases(root, &config, &planned).await?;
         Ok(Prepared {
@@ -1512,6 +1785,7 @@ impl Prepared {
             planned,
             tape,
             tape_path,
+            recording,
             load,
             postgres,
         })
@@ -1527,9 +1801,12 @@ impl Prepared {
             planned,
             tape,
             tape_path,
+            recording,
             load,
             postgres,
         } = self;
+        let provisional = gate::Provisional::of(tape.as_ref(), tape_path.as_deref());
+        let (recording, code) = recording.unzip();
         let Behind {
             session,
             writer,
@@ -1548,6 +1825,7 @@ impl Prepared {
             page: causes,
             sent: Mutex::new(HashMap::new()),
             passed_through: AtomicBool::new(false),
+            answers: Mutex::default(),
             ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             lost: Mutex::new(None),
@@ -1626,12 +1904,15 @@ impl Prepared {
         let gate = ServiceGate::start(
             Options {
                 world: gated,
-                mode: Mode::Replay,
+                mode: match &recording {
+                    Some(_) => Mode::Record,
+                    None => Mode::Replay,
+                },
                 tape,
                 tape_path,
                 root,
                 services: services.collect(),
-                code: None,
+                code,
                 now_ms: clock.as_ref().map(|c| c.now()),
             },
             Arc::new(steps),
@@ -1696,6 +1977,8 @@ impl Prepared {
             turn: Arc::new(tokio::sync::Mutex::new(())),
             idle_timers: Mutex::new(BTreeMap::new()),
             still_at: Mutex::new(None),
+            recording,
+            provisional,
         };
         let ready = match failed {
             Some(e) => Err(e.into()),

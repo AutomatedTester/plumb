@@ -7,7 +7,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ffi::OsString,
     io::{self, Read, Write},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -16,6 +15,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+use crate::lead::Lead;
 
 /// How long a stopped command has to end by itself: it may be a Plumb with
 /// services and browsers of its own to stop.
@@ -42,8 +43,8 @@ const LOOK_FOR_STARTED: Duration = Duration::from_millis(100);
 pub struct Commands {
     running: Arc<Mutex<Running>>,
     limit: Arc<Mutex<Option<Limit>>>,
-    /// Variables each one gets, over those it was given.
-    env: Arc<Vec<(OsString, OsString)>>,
+    /// Where each one is led, if they run in a copy.
+    lead: Option<Arc<Lead>>,
 }
 
 #[derive(Debug, Default)]
@@ -90,13 +91,13 @@ impl Commands {
         self.limit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The same commands to stop, with a limit of their own and these
-    /// variables.
-    pub(crate) fn apart(&self, env: Vec<(OsString, OsString)>) -> Commands {
+    /// The same commands to stop, with a limit of their own, and led
+    /// to a copy.
+    pub(crate) fn apart(&self, lead: Lead) -> Commands {
         Commands {
             running: self.running.clone(),
             limit: Arc::default(),
-            env: Arc::new(env),
+            lead: Some(Arc::new(lead)),
         }
     }
 
@@ -123,7 +124,9 @@ impl Commands {
     /// is up.
     pub(crate) fn output(&self, cmd: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
+        if let Some(lead) = &self.lead {
+            lead.apply(cmd);
+        }
         cmd.stdin(match input {
             Some(_) => Stdio::piped(),
             None => Stdio::null(),

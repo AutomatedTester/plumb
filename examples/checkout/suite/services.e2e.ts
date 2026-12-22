@@ -5,9 +5,9 @@
 import assert from "node:assert/strict";
 import { expect, type Session } from "../../../client/ts/src/index.ts";
 import type { Checkout } from "../harness/checkout.ts";
-import { apiSuite, apiTest as test } from "../harness/harness.ts";
+import { apiSuite, tapelessTest, test } from "../harness/harness.ts";
 
-const { start, open, openSeeded, finish, compare } = apiSuite();
+const { start, open, openSeeded, contract, finish, compare } = apiSuite();
 
 const receipt = { stream: "service", process: "service:cart", kind: "job", job: "order-email" } as const;
 
@@ -25,6 +25,12 @@ async function cartOfMugs(session: Session): Promise<string> {
   assert.equal((await ask(session, "PUT", `${cart}/items/MUG`, { quantity: 2 })).status, 200);
   return cart;
 }
+
+tapelessTest("contract: pricing answers the cart as it did when its tapes were recorded", async () => {
+  const { outcome, checked, findings } = await contract("pricing");
+  assert.equal(outcome, "pass", findings.map((f) => `${f.tape} entry ${f.entry}: ${f.line}`).join("\n"));
+  assert.ok(checked > 0);
+});
 
 test("API: paying for a cart prices it once and queues its receipt", async () => {
   const session = await start();
@@ -84,7 +90,7 @@ test("API: with pricing cut off, the cart says so, the same way every time", asy
   assert.equal((await compare(runs[1]!, runs[0]!)).outcome, "same");
 });
 
-test("whole: paying in the browser reaches both services, the same way every time", async () => {
+tapelessTest("whole: paying in the browser reaches both services, the same way every time", async () => {
   const runs: string[] = [];
   for (const _ of ["one run", "another"]) {
     const checkout = await open();
@@ -104,7 +110,7 @@ test("whole: paying in the browser reaches both services, the same way every tim
   assert.equal(diverged.outcome, "same", diverged.first?.line);
 });
 
-test("whole: an expired card is declined, and no receipt is queued", async () => {
+tapelessTest("whole: an expired card is declined, and no receipt is queued", async () => {
   const checkout = await open();
   await checkout.add("Enamel mug").tap();
   await checkout.card("Visa ending 0005, expired 11/2025").tap();
@@ -113,7 +119,7 @@ test("whole: an expired card is declined, and no receipt is queued", async () =>
   await checkout.session.history.never({ ...receipt });
 });
 
-test("whole: a wrong total is traced to pricing and the query behind it", async () => {
+tapelessTest("whole: a wrong total is traced to pricing and the query behind it", async () => {
   const total = async (checkout: Checkout): Promise<string> => {
     await checkout.add("Enamel mug").tap();
     await checkout.add("Enamel mug").tap();
