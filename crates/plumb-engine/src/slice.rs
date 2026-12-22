@@ -163,8 +163,6 @@ struct Scribe {
     sent: Mutex<HashMap<String, Sent>>,
     /// Whether a pass-through host answered a call.
     passed_through: AtomicBool,
-    /// What the test's tape answered.
-    answers: Mutex<Vec<AnsweredBy>>,
     /// Set once the slice is ready and has settled.
     ready: AtomicBool,
     /// Set when the services are told to stop: what they do from then on
@@ -222,10 +220,6 @@ impl Scribe {
         }
         if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
             self.passed_through.store(true, Ordering::SeqCst);
-        }
-        if let Some(answer @ AnsweredBy::Tape { .. }) = &step.answered_by {
-            let mut answers = self.answers.lock().expect("answers lock");
-            answers.push(answer.clone());
         }
         if !refused && self.starting(&step.origin) {
             return;
@@ -1204,18 +1198,15 @@ impl Live {
         self.probe.clone()
     }
 
-    /// The tape entries that answered the services' calls so far, by tape
-    /// and index: `None` when the session records its tape.
+    /// The tape entries given to the services' calls so far, by tape and
+    /// index: `None` when the session records its tape.
     pub(crate) fn tape_entries(&self) -> Option<Vec<(String, u64)>> {
         if self.recording.is_some() {
             return None;
         }
-        let answers = self.scribe.answers.lock().expect("answers lock");
-        let entry = |by: &AnsweredBy| match by {
-            AnsweredBy::Tape { tape, entry } => Some((tape.clone(), *entry)),
-            _ => None,
-        };
-        Some(answers.iter().filter_map(entry).collect())
+        let used = self.gate.from_tape().into_iter();
+        let entry = |entry| (self.reliance.path().to_owned(), entry as u64);
+        Some(used.map(entry).collect())
     }
 
     pub(crate) fn passed_through(&self) -> bool {
@@ -1267,6 +1258,7 @@ impl Live {
     /// them, then its databases. Gives how its part of the run went.
     pub(crate) async fn stop(self) -> RunOutcome {
         self.close().await;
+        let used = self.gate.from_tape();
         self.hub.close(&self.session);
         let running = self.running.into_inner().expect("running lock");
         let mut stopping = JoinSet::new();
@@ -1296,8 +1288,7 @@ impl Live {
                 self.scribe.tool_error(&e.to_string());
             }
         }
-        let answers = std::mem::take(&mut *self.scribe.answers.lock().expect("answers lock"));
-        for what in self.reliance.among(&answers).await {
+        for what in self.reliance.among(&used).await {
             if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
                 self.scribe.lose(e.to_string());
             }
@@ -1884,7 +1875,6 @@ impl Prepared {
             page: causes,
             sent: Mutex::new(HashMap::new()),
             passed_through: AtomicBool::new(false),
-            answers: Mutex::default(),
             ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             lost: Mutex::new(None),

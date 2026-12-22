@@ -153,6 +153,11 @@ enum Now {
 }
 
 impl Reliance {
+    /// The tape's path from the repository root.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// On the tape at `path`, which the world's slice was to record.
     pub(crate) fn on(root: &Path, world: &World, tape: Option<&Tape>, path: &str) -> Reliance {
         let mut on = Reliance::on_checked(tape, path);
@@ -181,17 +186,10 @@ impl Reliance {
         }
     }
 
-    /// What a run that was given `answers` depends on, a line for each. That
-    /// the code cannot be hashed changes nothing the test saw, so it is one of
-    /// them and not a tool error.
-    pub(crate) async fn among(self, answers: &[AnsweredBy]) -> Vec<String> {
-        let used: Vec<usize> = answers
-            .iter()
-            .filter_map(|answer| match answer {
-                AnsweredBy::Tape { entry, .. } => Some(*entry as usize),
-                _ => None,
-            })
-            .collect();
+    /// What a run that used the tape's entries `used` depends on, a line for
+    /// each. That the code cannot be hashed changes nothing the test saw, so
+    /// it is one of them and not a tool error.
+    pub(crate) async fn among(self, used: &[usize]) -> Vec<String> {
         let mut on = Vec::new();
         if self.provisional.iter().any(|at| used.contains(at)) {
             on.push(format!("tape {} is provisional", self.path));
@@ -352,12 +350,12 @@ impl SessionGate {
             .map(|h| format!("{} {}", h.method, h.url))
             .collect();
         let mut tool_errors = report.tool_errors;
-        let answers = report.handled.into_iter().filter_map(|h| match h.verdict {
-            Verdict::Answered(by) => by,
+        let used = report.handled.iter().filter_map(|h| match &h.verdict {
+            Verdict::Answered(Some(AnsweredBy::Tape { entry, .. })) => Some(*entry as usize),
             _ => None,
         });
-        let answers: Vec<_> = answers.collect();
-        let relies_on = self.reliance.among(&answers).await;
+        let used: Vec<_> = used.collect();
+        let relies_on = self.reliance.among(&used).await;
         if let Some(recording) = &self.recording {
             tool_errors.extend(recording.write(report.recorded, &report.incomplete));
         }
