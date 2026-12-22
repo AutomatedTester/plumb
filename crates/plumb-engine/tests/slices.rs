@@ -248,7 +248,10 @@ async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, E
 }
 
 async fn start(dir: &Path) -> Result<Api, Error> {
-    let daemon = daemon(dir);
+    start_on(daemon(dir), dir).await
+}
+
+async fn start_on(daemon: Daemon, dir: &Path) -> Result<Api, Error> {
     let params = json!({"client": "none", "test": "@acme/shop::orders"});
     let reply = call(&daemon, Method::SessionNew, params).await?;
     Ok(Api {
@@ -871,6 +874,98 @@ fn browser() -> Option<LaunchOptions> {
         eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
     }
     options
+}
+
+/// The tape of the tests' one test, and an engine that records it.
+fn recording(dir: &Path) -> (std::path::PathBuf, Daemon) {
+    for (path, text) in [
+        ("package.json", r#"{"workspaces": ["web"]}"#),
+        ("web/package.json", r#"{"name": "@acme/shop"}"#),
+    ] {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(path), text).unwrap();
+    }
+    let engine = Wired::new(Driver::new(dir), dir.join("timelines")).unwrap();
+    let daemon = Daemon::new(engine.recording_tapes());
+    (dir.join("web/tapes/orders.json"), daemon)
+}
+
+async fn record(dir: &Path, path: &str) -> Value {
+    let (tape, daemon) = recording(dir);
+    let api = start_on(daemon, dir).await.unwrap();
+    api.send("shop", if path == "/orders" { "POST" } else { "GET" }, path)
+        .await;
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    serde_json::from_str(&std::fs::read_to_string(tape).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_recorded_tape_names_the_code_behind_each_answer() {
+    let dir = repo(BOTH, "");
+    let tape = record(dir.path(), "/orders").await;
+    let problems = errors(Schema::World, "Tape", &tape);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(tape["test"], "@acme/shop::orders");
+    // The request the test sent is its own, and no service's.
+    let entries = tape["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{tape:#}");
+    assert_eq!(entries[0]["request"]["url"], "http://pricing/quote");
+    let code = Driver::for_repo(dir.path()).slice_code("both").unwrap();
+    let provenance = json!({"service": "pricing", "code": code, "status": "provisional"});
+    assert_eq!(entries[0]["provenance"], provenance);
+
+    // It answers for pricing in a slice without it.
+    let toml = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let alone = toml.replace(BOTH, "slice = \"shop\"");
+    std::fs::write(dir.path().join("plumb.toml"), alone).unwrap();
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "POST", "/orders").await;
+    assert_eq!(reply["body"], json!({"total": 40}), "{reply:#}");
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    // The code it runs now is not in question, but nobody accepted that.
+    let said = "tape web/tapes/orders.json is provisional".to_owned();
+    assert!(
+        run.nondeterminism.contains(&said),
+        "{:?}",
+        run.nondeterminism
+    );
+}
+
+#[tokio::test]
+async fn recording_again_keeps_what_a_person_accepted_while_the_answer_is_the_same() {
+    let dir = repo(BOTH, "");
+    let mut tape = record(dir.path(), "/orders").await;
+    let accepted = json!({"service": "pricing", "code": tape["entries"][0]["provenance"]["code"],
+                          "status": "accepted", "accepted_by": "sam"});
+    tape["entries"][0]["provenance"] = accepted.clone();
+    let path = dir.path().join("web/tapes/orders.json");
+    std::fs::write(&path, tape.to_string()).unwrap();
+    let again = record(dir.path(), "/orders").await;
+    assert_eq!(again["entries"][0]["provenance"], accepted);
+
+    // Changed code that answers the same is the new code's answer all the
+    // same; another answer is for a person to look at.
+    let app = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+    std::fs::write(dir.path().join("app.py"), format!("{app}\n# changed\n")).unwrap();
+    let again = record(dir.path(), "/orders").await;
+    let provenance = &again["entries"][0]["provenance"];
+    assert_eq!(provenance["status"], "accepted");
+    assert_ne!(provenance["code"], accepted["code"]);
+    let app = app.replace("\"total\": 40", "\"total\": 41");
+    std::fs::write(dir.path().join("app.py"), app).unwrap();
+    let again = record(dir.path(), "/orders").await;
+    assert_eq!(again["entries"][0]["provenance"]["status"], "provisional");
+}
+
+#[tokio::test]
+async fn a_test_whose_services_call_nobody_has_no_tape_to_keep() {
+    let dir = repo(BOTH, "");
+    let (tape, daemon) = recording(dir.path());
+    let api = start_on(daemon, dir.path()).await.unwrap();
+    api.send("shop", "GET", "/quick").await;
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    assert!(!tape.exists());
 }
 
 /// A session with a page of the shop's, in front of the services, or `None`
