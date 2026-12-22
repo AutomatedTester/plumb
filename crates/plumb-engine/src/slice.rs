@@ -1363,7 +1363,6 @@ fn is_json(content_type: &str) -> bool {
 
 /// The slices an engine has running, one to a browserless session.
 pub(crate) struct Slices {
-    world: Option<World>,
     root: PathBuf,
     tapes: Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
@@ -1376,9 +1375,8 @@ pub(crate) struct Slices {
 }
 
 impl Slices {
-    pub(crate) fn new(world: Option<World>, root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         Slices {
-            world,
             root,
             tapes: Mode::Replay,
             live: Mutex::new(HashMap::new()),
@@ -1395,13 +1393,14 @@ impl Slices {
         }
     }
 
-    /// Starts the slice the session's test's world names, and its run. A
+    /// Starts the slice `world` names for the session's test, and its run. A
     /// forked session runs in the world of the run it was forked from.
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        world: Option<World>,
     ) -> EngineResult<()> {
         let test = match &session.fork {
             Some(fork) => self
@@ -1413,7 +1412,7 @@ impl Slices {
             None => session.test.clone(),
         };
         let test = test.as_deref();
-        let world = world::for_session(self.world.as_ref(), test);
+        let world = world::for_session(world.as_ref(), test);
         let admitted = world::admit(session, world, self.tapes)?;
         let world = admitted.world.clone().unwrap_or_default();
         world::check_recorded_from(&self.root, &world)?;
