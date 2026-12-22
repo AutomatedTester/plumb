@@ -69,20 +69,27 @@ impl<'a> Front<'a> {
     }
 
     /// Whether the page is busy, and only with requests its services have
-    /// yet to answer. There may be more of those than it waits for: the
-    /// settle has no part in a background image, say.
-    fn at_services(&self) -> bool {
+    /// yet to answer, or whose answers are `ready` (each `METHOD url`).
+    /// There may be more of those than it waits for: the settle has no part
+    /// in a background image, say.
+    fn at_services(&self, mut ready: Vec<String>) -> bool {
         let seen = self.seen.lock().expect("seen lock");
         let mut open = self.slice.asked_by_page();
         !seen.reasons.is_empty()
             && seen.reasons.iter().all(|reason| {
                 // Its own if it is there, else one a redirect led to.
-                let its = |c: &OpenCall| is_for(reason, c);
+                let its = |c: &OpenCall| is_for(reason, &c.method, &c.url);
                 let at = open.iter().position(its).or_else(|| {
                     let led = open.iter().position(|c| c.redirected);
                     led.filter(|_| is_request(reason))
                 });
-                at.map(|at| open.swap_remove(at)).is_some()
+                if let Some(at) = at {
+                    open.swap_remove(at);
+                    return true;
+                }
+                let its = |r: &String| r.split_once(' ').is_some_and(|(m, u)| is_for(reason, m, u));
+                let at = ready.iter().position(its);
+                at.map(|at| ready.swap_remove(at)).is_some()
             })
     }
 
@@ -114,8 +121,13 @@ impl<'a> Front<'a> {
         let mut changes = gate.changes();
         loop {
             changes.borrow_and_update();
+            let progress = self.holder.progress().notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
             // One the slice has no part in is the page's own to wait for.
-            if self.at_services() && self.settled().await? {
+            // The page may say what it waits for after some of it has been
+            // answered: those answers wait for the ones before them.
+            if self.at_services(self.holder.ready()) && self.settled().await? {
                 // What was asked after them has its answer: the page may go
                 // on with that, and say so.
                 self.holder.let_by().await;
@@ -123,12 +135,15 @@ impl<'a> Front<'a> {
                     continue;
                 }
                 let settled = !matches!(self.slice.standing(), Standing::Busy(_));
-                if settled && self.at_services() {
+                if settled && self.at_services(Vec::new()) {
                     return Ok(self.seen.lock().expect("seen lock").version);
                 }
             }
-            if changes.changed().await.is_err() {
-                std::future::pending::<()>().await;
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() {
+                    std::future::pending::<()>().await;
+                },
+                () = progress => {}
             }
         }
     }
@@ -152,8 +167,8 @@ fn is_request(reason: &str) -> bool {
     request(reason).is_some()
 }
 
-/// Whether a busy reason is this request.
-fn is_for(reason: &str, call: &OpenCall) -> bool {
+/// Whether a busy reason is the request `made` with a method, for a URL.
+fn is_for(reason: &str, made: &str, to: &str) -> bool {
     let Some((method, url)) = request(reason) else {
         return false;
     };
@@ -166,7 +181,7 @@ fn is_for(reason: &str, call: &OpenCall) -> bool {
                 .map_or("/".into(), |at| rest[at..].to_owned())
         })
     };
-    let asked = path(&call.url).unwrap_or_default();
+    let asked = path(to).unwrap_or_default();
     let same = match (path(url), url.strip_suffix('…')) {
         (Some(_), Some(cut)) => path(cut).is_some_and(|cut| asked.starts_with(&cut)),
         (Some(whole), None) => asked == whole,
@@ -174,7 +189,7 @@ fn is_for(reason: &str, call: &OpenCall) -> bool {
         // that goes up from there says nothing.
         (None, _) => asked.ends_with(url.trim_start_matches("../").trim_start_matches("./")),
     };
-    method == call.method && same
+    method == made && same
 }
 
 #[async_trait::async_trait]
@@ -258,19 +273,7 @@ mod tests {
 
     #[test]
     fn a_busy_reason_names_its_request() {
-        let call = |method: &str, url: &str| OpenCall {
-            request: "w1".into(),
-            from: "browser".into(),
-            to: "shop".into(),
-            method: method.into(),
-            url: url.into(),
-            periodic: false,
-            trace_id: None,
-            held: None,
-            queued: false,
-            redirected: false,
-        };
-        let slow = call("GET", "http://shop/a/slow?n=1");
+        let slow = "http://shop/a/slow?n=1";
         for reason in [
             "fetch GET /a/slow?n=1",
             "fetch GET http://shop/a/slow?n=1#part",
@@ -279,7 +282,7 @@ mod tests {
             "frame image http://shop/a/slow?n=1",
             "image http://shop/a/sl…",
         ] {
-            assert!(is_for(reason, &slow), "{reason}");
+            assert!(is_for(reason, "GET", slow), "{reason}");
         }
         for reason in [
             "fetch POST /a/slow?n=1",
@@ -288,7 +291,7 @@ mod tests {
             "read GET /a/slow?n=1",
             "load",
         ] {
-            assert!(!is_for(reason, &slow), "{reason}");
+            assert!(!is_for(reason, "GET", slow), "{reason}");
         }
     }
 }
