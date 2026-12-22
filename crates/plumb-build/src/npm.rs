@@ -15,7 +15,7 @@ use plumb_protocol::{
 };
 use serde::Deserialize;
 
-use crate::{files, junit, BuildAdapter, Target, TargetKind};
+use crate::{files, junit, one_by_one, BuildAdapter, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every package's hash.
 pub const ROOT_INPUTS: &[&str] = &[
@@ -135,11 +135,16 @@ impl BuildAdapter for Npm {
         nodes: &[&[String]],
         hashes: &[&str],
     ) -> Vec<ToolResult<Vec<RunItem>>> {
-        nodes
-            .iter()
-            .zip(hashes)
-            .map(|(targets, hash)| self.test_at(targets, Some(hash)))
+        self.test_timed_nodes(nodes, hashes)
+            .into_iter()
+            .map(|(ran, _)| ran)
             .collect()
+    }
+
+    fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        one_by_one(nodes, hashes, |targets, hash| {
+            self.test_at(targets, Some(hash))
+        })
     }
 
     /// Each package's `typecheck` script, where it has one.
@@ -169,7 +174,7 @@ impl BuildAdapter for Npm {
     }
 }
 
-const PREFIX: &str = "npm:";
+pub(crate) const PREFIX: &str = "npm:";
 
 struct Package {
     name: String,
