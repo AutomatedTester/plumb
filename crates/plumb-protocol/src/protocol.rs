@@ -1241,7 +1241,8 @@ pub struct DatabaseSnapshot {
 pub enum ContractDirection {
     /// Replay recorded requests to the service against it as it is now.
     Receiver,
-    /// Feed the service's calls as it makes them now to each receiver.
+    /// Replay the same requests, and compare the calls the service makes
+    /// to answer them with the recorded ones.
     Sender,
 }
 
