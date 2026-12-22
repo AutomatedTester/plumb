@@ -287,10 +287,28 @@ async fn a_fork_replays_the_run_s_actions_up_to_its_point() {
 #[tokio::test]
 async fn the_forked_session_can_be_driven_on_and_promoted() {
     let daemon = Daemon::new(App::default());
-    let run = finished_run(&daemon).await;
-    let r = call(&daemon, Method::SessionFork, json!({"run": run, "seq": 2}))
-        .await
-        .unwrap();
+    let r = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    let s = &r["session"];
+    for (method, params) in [
+        (
+            Method::AppOpen,
+            json!({"session": s, "url": "http://shop.test/"}),
+        ),
+        (
+            Method::ActPerform,
+            json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Cart"}}),
+        ),
+        (Method::SessionEnd, json!({"session": s})),
+    ] {
+        call(&daemon, method, params).await.unwrap();
+    }
+    let r = call(
+        &daemon,
+        Method::SessionFork,
+        json!({"run": r["run"], "seq": 1}),
+    )
+    .await
+    .unwrap();
     let s = r["session"].as_str().unwrap();
     call(
         &daemon,
@@ -312,7 +330,48 @@ async fn the_forked_session_can_be_driven_on_and_promoted() {
         .find(r#"role("button", "Checkout").tap()"#)
         .expect(code);
     assert!(cart < checkout, "{code}");
-    assert!(code.contains("snapshot.restore"), "{code}");
+}
+
+#[tokio::test]
+async fn a_session_restored_from_a_snapshot_is_not_promoted() {
+    let daemon = Daemon::new(App::default());
+    let run = finished_run(&daemon).await;
+    // By its fork, as it started, and by a call of its own.
+    let forked = call(&daemon, Method::SessionFork, json!({"run": run, "seq": 2}))
+        .await
+        .unwrap();
+    let started = call(
+        &daemon,
+        Method::SessionNew,
+        json!({"test": "@x/app::cart", "capabilities": ["promote"]}),
+    )
+    .await
+    .unwrap();
+    let restored = call(&daemon, Method::SessionNew, json!({})).await.unwrap();
+    call(
+        &daemon,
+        Method::SnapshotRestore,
+        json!({"session": restored["session"], "id": snapshot_id()}),
+    )
+    .await
+    .unwrap();
+    for r in [&forked, &started, &restored] {
+        let e = call(
+            &daemon,
+            Method::SessionPromote,
+            json!({"session": r["session"], "name": "checks out", "language": "typescript"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.data.kind, ErrorKind::InvalidParams, "{e:?}");
+        assert!(e.message.contains(&snapshot_id()), "{}", e.message);
+        let next = &e.data.next[0];
+        assert_eq!(next.method, Method::SessionNew);
+        assert_eq!(
+            next.params.as_ref().unwrap()["capabilities"],
+            r["capabilities"]
+        );
+    }
 }
 
 #[tokio::test]
