@@ -83,8 +83,9 @@ includes requests that change something, such as an order or an email.
 4. **Read what was recorded.** A tape can be written even where its test then
    failed, so look before you trust it:
 
-   - Every item is `{{value test.run items.outcome pass}}`. If one is not, find
-     out why before you keep its tape.
+   - Every item is `{{value test.run items.outcome pass}}`, or
+     `{{value test.run items.outcome skipped}}` for a test that has no tape. If
+     one is not, find out why before you keep its tape.
 {{only cli}}
    - Every run it made ended well. In `target/plumb/timelines/runs`, each
      new `run.json` names its `{{literal test}}`, and its `outcome` is
