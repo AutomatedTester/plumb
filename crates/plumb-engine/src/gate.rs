@@ -220,7 +220,7 @@ impl SessionGate {
             polls: self.polls.clone(),
             pass_through: self.pass_through.clone(),
             to_pass_through: Default::default(),
-            recording: self.mode == Mode::Record,
+            recording: self.recording.is_some(),
             from_tape: Default::default(),
         }
     }
