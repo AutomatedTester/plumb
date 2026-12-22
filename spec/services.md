@@ -141,6 +141,16 @@ trace id is Plumb's. A service without a probe carries the header only if
 its own instrumentation does; otherwise the world records its calls with
 an origin that has no `trace_id`.
 
+Opening the app and moving the clock start a trace as an action does,
+since a page's first requests and a timer's have causes too. Their cause
+is `open-<n>` and `clock-<n>`, the run's `n`th such call; an action's is
+its event's `seq`. Scrolling to an action's target and moving the pointer to
+it come before that event is written, so what they lead to has the cause
+`aim-<n>`, for the run's `n`th action call. A request keeps the cause it was
+sent with through every redirect. In a world with `network = "open"` the
+world does not see the client's requests before they leave, so they carry no
+`traceparent`; their events name the trace all the same.
+
 An event's `cause` is the action whose trace it carries, so an event a
 service records with an action's `trace_id` has that action's `cause`. A
 response has its request's, however late it comes. The network events the
@@ -160,13 +170,15 @@ call to the pricing service and then the query behind it. See
 A service that already uses OpenTelemetry joins with no code change: it is
 the first rung for a service, before its probe. Plumb points its SDK at an
 OTLP receiver for the run (`OTEL_EXPORTER_OTLP_ENDPOINT` is
-`http://127.0.0.1:<port>/otlp/<run>`, so the run is in the path, and
+`http://127.0.0.1:<port>/otlp/<run>/<service>`, so the run and the service
+are in the path, whatever name the service's SDK reports, and
 `OTEL_EXPORTER_OTLP_PROTOCOL` is `http/protobuf`; the receiver takes
 `http/json` too). It also sets `OTEL_TRACES_EXPORTER=otlp`,
 `OTEL_TRACES_SAMPLER=parentbased_always_on`, so the sampled flag in the
-`traceparent` Plumb sends is honoured, `OTEL_BSP_SCHEDULE_DELAY=0`,
-and `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` set to `none`. `env`
-cannot set any of these, nor `OTEL_SDK_DISABLED` or the traces-only
+`traceparent` Plumb sends is honoured; `OTEL_BSP_MAX_EXPORT_BATCH_SIZE=1`,
+so each span leaves as soon as it ends and waits for no timer, since the
+clock may be stopped; and `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER`
+set to `none`. `env` cannot set any of these, nor `OTEL_SDK_DISABLED` or the traces-only
 endpoint and protocol, which would override them.
 
 Each span becomes a `span` event (`SpanBody`) whose origin is the
