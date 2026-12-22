@@ -1164,6 +1164,46 @@ async fn a_call_keeps_the_contract_of_any_recorded_call_like_it() {
 }
 
 #[tokio::test]
+async fn a_recorded_call_that_shows_less_excuses_no_other() {
+    // With no lines there is nothing to say of a line, without a code
+    // nothing of a code, and null is of no type.
+    for less in [
+        json!({"lines": [], "code": "X"}),
+        json!({"lines": null, "code": "X"}),
+        json!({"code": "X"}),
+        Value::Null,
+    ] {
+        let dir = repo(BOTH, "");
+        ordered(dir.path()).await;
+        let path = dir.path().join("web/tapes/orders.json");
+        let mut tape: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut other = tape["entries"][1].clone();
+        let request = other["request"].as_object_mut().unwrap();
+        if less.is_null() {
+            request.remove("body");
+        } else {
+            request.insert("body".into(), json!(less.to_string()));
+        }
+        tape["entries"].as_array_mut().unwrap().push(other);
+        std::fs::write(&path, tape.to_string()).unwrap();
+        let body = "b'{\"lines\": [\"MUG\"], \"code\": null}'";
+        rewrite(
+            dir.path(),
+            "app.py",
+            "self.pricing(\"/quote\", body)",
+            &format!("self.pricing(\"/quote\", {body})"),
+        );
+        let result = check(dir.path(), shop()).await.unwrap();
+        assert_eq!(result["outcome"], "fail", "{less}: {result:#}");
+        assert_eq!(
+            result["findings"][0]["line"],
+            "POST http://pricing/quote: $.lines[] was number, now string"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_call_a_service_makes_as_it_starts_is_not_blamed_on_a_request() {
     let dir = repo(BOTH, "");
     ordered(dir.path()).await;
