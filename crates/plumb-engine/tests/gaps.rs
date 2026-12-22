@@ -282,21 +282,22 @@ async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
         f.next.iter().map(call).collect()
     };
     let start = (Method::SessionNew, json!({"test": "shop::pays"}));
-    assert_eq!(calls(&found[1]), [start.clone()]);
+    let started = std::slice::from_ref(&start);
+    assert_eq!(calls(&found[1]), started);
     // Its session could not fork, so nothing can fork its run.
     r.keep("r2", &[Capability::Promote]).await;
-    assert_eq!(calls(&r.unexercised().await[1]), [start.clone()]);
+    assert_eq!(calls(&r.unexercised().await[1]), started);
     // Another test's can, where that one shows the element.
     r.keep("r3", &Capability::ALL).await;
     let from = |run: &str, seq: u64| (Method::SessionFork, json!({"run": run, "seq": seq}));
     let found = r.unexercised().await;
     assert_eq!(calls(&found[0])[0], from("r3", 0));
-    assert_eq!(calls(&found[1]), [start.clone()]);
+    assert_eq!(calls(&found[1]), started);
     r.keep("r2", &Capability::ALL).await;
     let found = r.unexercised().await;
     // Before the first action, and at the end of the run.
     assert_eq!(calls(&found[0]), [from("r2", 0), start.clone()]);
-    assert_eq!(calls(&found[1]), [from("r2", 2), start]);
+    assert_eq!(calls(&found[1]), [from("r2", 2), start.clone()]);
 
     // A test that presses Coupon closes its finding; the other keeps its id.
     r.record("r4", "shop::uses", At::Now, &[&opened, &paid], &["Coupon"]);

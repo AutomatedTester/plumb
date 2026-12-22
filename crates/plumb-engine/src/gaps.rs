@@ -29,8 +29,8 @@ use plumb_daemon::engine::EngineResult;
 use plumb_diverge::baseline::{self, Git};
 use plumb_protocol::{
     protocol::{
-        Error, ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, Method, NextCall,
-        Node,
+        Capability, Error, ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult,
+        Method, NextCall, Node,
     },
     timeline::{Run, RunOutcome, Stream},
     tool::ToolResult,
@@ -42,7 +42,7 @@ use serde_json::{json, Value};
 use crate::{
     components::closest,
     git::{self, History},
-    world,
+    kept, world,
 };
 
 /// `graph.gaps`. Blocks: call it off the async threads.
@@ -391,7 +391,7 @@ fn unexercised_in(
             };
             (
                 true,
-                unexercised(node, world, base, &element, new, &shows, &missing),
+                unexercised(store, node, world, base, &element, new, &shows, &missing),
             )
         })
         .collect())
@@ -410,7 +410,9 @@ enum New<'a> {
     Unsure,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unexercised(
+    store: &Store,
     node: &Reached,
     world: Option<&World>,
     base: &str,
@@ -449,15 +451,11 @@ fn unexercised(
             rest.len()
         ),
     };
-    // The new session first: a fork needs the daemon that ran the test,
-    // and a suite run by `test.run` starts its own.
+    // The fork first: it takes the test's actions itself, and needs no
+    // snapshot saved.
     let mut next = Vec::new();
+    next.extend(shows.iter().find(|s| can_fork(store, s.run)).map(fork));
     next.extend(start(world, shows));
-    next.push(NextCall {
-        method: Method::SessionFork,
-        params: Some(json!({"run": first.run.id, "seq": first.seq})),
-        why: Some("or where it is on screen, on the daemon that ran that test".into()),
-    });
     GapFinding {
         id: id(base, &["unexercised", &node.node, role, name]),
         target: what,
@@ -467,6 +465,21 @@ fn unexercised(
         ),
         tests: Some(tests),
         next,
+    }
+}
+
+/// Whether any daemon on this store can fork `run`: what that takes was
+/// kept, and the session that made it could fork.
+fn can_fork(store: &Store, run: &Run) -> bool {
+    let kept = kept::kept(store, &run.id).ok().flatten();
+    kept.is_some_and(|k| k.capabilities.contains(&Capability::Fork))
+}
+
+fn fork(shown: &Shown) -> NextCall {
+    NextCall {
+        method: Method::SessionFork,
+        params: Some(json!({"run": shown.run.id, "seq": shown.seq})),
+        why: Some("start where a test has it on screen".into()),
     }
 }
 
