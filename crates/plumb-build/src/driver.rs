@@ -235,8 +235,7 @@ impl Driver {
 
     /// Runs tests. `all` runs every test; `affected` skips each node whose
     /// hash is unchanged since a run where all its tests passed and none was
-    /// a tool error. `filter`
-    /// keeps the targets whose id contains it.
+    /// a tool error. `filter` keeps the targets whose id contains it.
     ///
     /// Tests run in two waves, cheapest evidence first: those that need no
     /// world, then those that run in the `[world]`, which drive an app end
@@ -268,7 +267,7 @@ impl Driver {
                 if let Some(last) = results
                     .nodes
                     .get(&node.id)
-                    .filter(|r| r.hash == node.hash && r.passed())
+                    .filter(|r| r.hash == node.hash && r.passed() && !r.could_not_run())
                 {
                     let reason = format!("unchanged at {}; passed last run", node.hash);
                     slots.push(Some(
@@ -829,17 +828,22 @@ pub(crate) struct NodeResult {
 }
 
 impl NodeResult {
-    /// Whether there is no need to run the tests again on the same inputs.
-    /// One that Plumb could not run says nothing of them, and a harness that
-    /// reports it as a TODO has it skipped with the tool error as the reason.
+    /// Whether every test passed, or was skipped.
     pub(crate) fn passed(&self) -> bool {
-        self.items.iter().all(|i| match i.outcome {
-            ItemOutcome::Pass => true,
-            ItemOutcome::Skipped => !i
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with("tool_error")),
-            _ => false,
+        self.items
+            .iter()
+            .all(|i| matches!(i.outcome, ItemOutcome::Pass | ItemOutcome::Skipped))
+    }
+
+    /// Whether Plumb could not run one of the tests. A harness reports that
+    /// as a TODO, which is skipped, with the tool error as the reason. It
+    /// says nothing of the test, so it has to run again on the same inputs.
+    fn could_not_run(&self) -> bool {
+        self.items.iter().any(|i| {
+            i.outcome == ItemOutcome::Skipped
+                && i.reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("tool_error"))
         })
     }
 
