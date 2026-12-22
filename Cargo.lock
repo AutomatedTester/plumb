@@ -887,6 +887,7 @@ dependencies = [
  "plumb-daemon",
  "plumb-diverge",
  "plumb-gaps",
+ "plumb-mcp",
  "plumb-protocol",
  "plumb-semantic",
  "plumb-service",

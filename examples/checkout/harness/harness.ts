@@ -2,7 +2,8 @@
 // started at the repository's root, so the root plumb.toml's [world]
 // applies: the network is gated, the web client's page and script come
 // from fixtures over dist/web, and everything it asks the cart service
-// for comes from the test's tape in tapes/. No service runs.
+// for comes from the test's tape in tapes/. No service runs, except for the
+// API's tests (apiSuite), which run both and no browser.
 //
 // PLUMB_CHECKOUT_RECORD=1 records the tapes instead: each test gets a
 // fresh Postgres, the pricing and cart services, and the daemon runs with
@@ -27,12 +28,22 @@ const TAPED = "http://checkout.test/";
 /** The repository whose plumb.toml declares the world. */
 const repo = resolve(import.meta.dirname, "../../..");
 const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
+const skipApi = skip || (recording && "the API's tests run the services: there is no tape to record");
 
 const running = new AsyncLocalStorage<string>();
 let opened: Session | undefined;
 
 /** A suite test. A tool error marks it TODO with the tool error's detail. */
 export function test(name: string, fn: (t: TestContext) => Promise<void>): void {
+  suiteTest(skip, name, fn);
+}
+
+/** The same, of the services' API: it has no tape to record. */
+export function apiTest(name: string, fn: (t: TestContext) => Promise<void>): void {
+  suiteTest(skipApi, name, fn);
+}
+
+function suiteTest(skip: string | false, name: string, fn: (t: TestContext) => Promise<void>): void {
   nodeTest(name, { skip }, async (t) => {
     opened = undefined;
     try {
@@ -150,6 +161,38 @@ export function checkoutSuite(): () => Promise<Checkout> {
     }
     await session.open(base);
     return new Checkout(session);
+  };
+}
+
+/** Registers setup and teardown for tests of the services' API, and returns
+ * how to start the running test's session: no browser, the slice its world
+ * names in the root plumb.toml, and databases of its own. The services
+ * listen on their declared ports, so each test ends its session before the
+ * next starts one. */
+export function apiSuite(): () => Promise<Session> {
+  const children: ChildProcess[] = [];
+  let client: PlumbClient | undefined;
+  let session: Session | undefined;
+
+  before(async () => {
+    if (!skipApi) client = await PlumbClient.connect(await startDaemon(bin!, children));
+  });
+  afterEach(async () => {
+    const ending = session;
+    session = undefined;
+    await ending?.end();
+  });
+  after(() => {
+    client?.close();
+    for (const child of children) child.kill();
+  });
+
+  return async () => {
+    const title = running.getStore();
+    if (title === undefined) throw new Error("start the API's session inside a suite test");
+    session = await Session.start(client!, { client: "none", test: `@plumb/checkout::${title}` });
+    opened = session;
+    return session;
   };
 }
 
