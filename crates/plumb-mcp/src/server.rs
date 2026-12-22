@@ -300,8 +300,10 @@ async fn tools_call(
             let mut content = vec![json!({"type": "text", "text": result.to_string()})];
             content.extend(handle_links(&result).into_iter().map(|link| {
                 json!({"type": "text", "text": format!(
-                    "Cut to fit max_bytes; read the rest as the resource {}",
-                    link["uri"].as_str().unwrap_or_default()
+                    "{} Read it as the resource {} ({}).",
+                    link["description"].as_str().unwrap_or_default(),
+                    link["uri"].as_str().unwrap_or_default(),
+                    link["mimeType"].as_str().unwrap_or_default(),
                 )})
             }));
             json!({"content": content, "isError": false})
@@ -382,18 +384,22 @@ async fn resources_read(params: Value, backend: &dyn Backend) -> Result<Value, R
         read = backend.call(Method::HandleRead, params).await;
     }
     match read {
-        Ok(part) => Ok(json!({"contents": [match part["media_type"].as_str() {
-            Some(media_type) => json!({
-                "uri": uri,
-                "mimeType": media_type,
-                "blob": part["value"],
-            }),
-            None => json!({
-                "uri": uri,
-                "mimeType": "application/json",
-                "text": part.to_string(),
-            }),
-        }]})),
+        // Stored bytes come as base64 with their media type; anything
+        // else is JSON.
+        Ok(part) => Ok(
+            json!({"contents": [match (part["media_type"].as_str(), part["value"].as_str()) {
+                (Some(media_type), Some(base64)) => json!({
+                    "uri": uri,
+                    "mimeType": media_type,
+                    "blob": base64,
+                }),
+                _ => json!({
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": part.to_string(),
+                }),
+            }]}),
+        ),
         Err(error) => Err(RpcError {
             code: match error.data.kind {
                 ErrorKind::NotFound => RESOURCE_NOT_FOUND,
