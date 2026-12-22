@@ -288,6 +288,7 @@ impl Check {
             client: SessionClient::None,
             capabilities: Vec::new(),
             fork: None,
+            dep_hash: None,
         };
         let world = world::for_session(self.world.as_ref(), Some(&held.tape.test));
         let fill = world.as_ref().and_then(|w| w.redact.as_ref());
