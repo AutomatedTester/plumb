@@ -132,7 +132,8 @@ the name after `::`. A component's test, `component:<name>::<title>`
 ([`components.md`](components.md)), is owned by the package its `module`
 is in, the nearest directory at or above it with a `package.json`, or else
 the repository's root. Its tape keeps the component in its name:
-`<package>/<tapes.dir>/component-<name>--<title>.json`. Two tests that map to the same tape path are a tool
+`<package>/<tapes.dir>/component-<name>--<title>.json`. The tape a snapshot
+is built from (below) is the package's, whichever of its tests builds it. Two tests that map to the same tape path are a tool
 error when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
 
