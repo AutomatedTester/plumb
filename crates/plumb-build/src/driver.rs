@@ -80,7 +80,19 @@ impl Driver {
     /// for any `pyproject.toml` project under the root, and components for
     /// a `plumb.toml` with a `[components]` table.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
+        Driver::new(root).with_adapters_found()
+    }
+
+    /// A driver for a copy of this one's repository at `root`. Stopping
+    /// this one stops what that one runs too.
+    pub fn for_copy(&self, root: impl Into<PathBuf>) -> Driver {
         let mut driver = Driver::new(root);
+        driver.commands = self.commands.apart();
+        driver.with_adapters_found()
+    }
+
+    fn with_adapters_found(self) -> Driver {
+        let mut driver = self;
         let root = driver.root.clone();
         if root.join("Cargo.toml").is_file() {
             driver = driver.with_adapter(Cargo::new(&root));

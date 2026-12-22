@@ -78,6 +78,14 @@ impl Commands {
         self.limit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The same commands to stop, with a limit of their own.
+    pub(crate) fn apart(&self) -> Commands {
+        Commands {
+            running: self.running.clone(),
+            limit: Arc::default(),
+        }
+    }
+
     /// Commands started from now on are stopped once `limit` is up, for as
     /// long as the result is kept; there is one limit at a time. Nothing
     /// one of them started outlives it either: a server a test leaves

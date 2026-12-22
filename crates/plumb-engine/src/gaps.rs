@@ -86,7 +86,7 @@ pub(crate) fn gaps(
         unexercised: asked(GapList::Unexercised)
             .then(|| unexercised.into_iter().map(|(_, f)| f).collect()),
         unverified: match params.lists.is_some() && asked(GapList::Unverified) {
-            true => Some(unverified(root, &edits, &reached, &base)?),
+            true => Some(unverified(driver, root, &edits, &reached, &base)?),
             false => None,
         },
         blocked: asked(GapList::Blocked).then(|| blocked(&reached, &base)),
@@ -151,6 +151,7 @@ fn id(base: &str, about: &[&str]) -> String {
 /// The changed functions that can go wrong without a test the change
 /// reaches failing, then those that cannot be told.
 fn unverified(
+    driver: &Driver,
     root: &Path,
     edits: &Edits,
     reached: &[Reached],
@@ -171,7 +172,7 @@ fn unverified(
             changed.push(plumb_gaps::Changed { path, lines });
         }
     }
-    let open = |root: &Path| Driver::for_repo(root);
+    let open = |copy: &Path| driver.for_copy(copy);
     let checked = plumb_gaps::check(root, &changed, reached, BUDGET, &open);
     let mut found = Vec::new();
     // Functions with one thing in the way of telling share a finding.
