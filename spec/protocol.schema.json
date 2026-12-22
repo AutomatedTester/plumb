@@ -1004,7 +1004,7 @@
       "additionalProperties": false
     },
     "ContractCheckParams": {
-      "description": "Checks a service's contracts with the services around it, without running any client test. direction receiver: replays each recorded request the service answered (tape entries whose provenance names it) against the service as it is now, and compares each response with the recording. direction sender: reruns, in their recording slices (spec/world.md), the tests whose tapes hold calls the service made, and compares each call it makes now with the recorded one. tapes narrows the tapes checked, by path from the repository root. max_bytes bounds the reply as in tree.get. spec/services.md gives the details.",
+      "description": "Checks a service's contracts with the services around it, without running any client test. direction receiver: replays each recorded request the service answered (tape entries whose provenance names it) against the service as it is now, and compares each response with the recording. direction sender: replays the same requests, and compares each call the service makes to another service as it answers them with the recorded one. tapes narrows the tapes checked, by path from the repository root. max_bytes bounds the reply as in tree.get. spec/services.md gives the details.",
       "type": "object",
       "required": ["service", "direction"],
       "properties": {

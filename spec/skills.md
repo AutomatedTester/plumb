@@ -61,9 +61,9 @@ targets: `cli`, for an agent with a shell, or `mcp`, for one with
   with no params. It is read as JSON, so a `}}` inside it ends nothing. It
   must be valid against the method's params definition, except that a string
   that is all `<word>` stands for a value of any type and is written out
-  bare. On `cli` each param is an option, in the order written, quoted for a
-  shell where it needs it, and `--json` comes last, so that the reply has the
-  fields a skill names.
+  bare. Params are written out in name order. On `cli` each is an option,
+  quoted for a shell where it needs it, and `--json` comes last, so that the
+  reply has the fields a skill names.
 - `field` is a path into a method's result, or into a definition of the
   schema: `{{field Error data.next}}`. A path goes through objects, through
   the items of arrays and through every branch of a combinator.
