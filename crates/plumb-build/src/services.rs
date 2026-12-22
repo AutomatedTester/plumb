@@ -191,6 +191,63 @@ impl Repo<'_> {
     }
 }
 
+/// What of a service's table can change an answer it gives: not where it
+/// listens, nor how Plumb asks whether it is ready.
+fn answering(service: &Service) -> Service {
+    Service {
+        port: 1,
+        ready: None,
+        ..service.clone()
+    }
+}
+
+/// The nodes of `now` whose own table is not the same in `then`, with the
+/// table.
+pub(crate) fn changed(now: &ServicesConfig, then: &ServicesConfig) -> Vec<(String, String)> {
+    fn differ<T>(
+        (prefix, table): (&str, &str),
+        now: &Option<BTreeMap<String, T>>,
+        then: &Option<BTreeMap<String, T>>,
+        same: impl Fn(&T, &T) -> bool,
+    ) -> Vec<(String, String)> {
+        let then = |name: &String| then.as_ref().and_then(|t| t.get(name));
+        now.iter()
+            .flatten()
+            .filter(|(name, decl)| !then(name).is_some_and(|t| same(decl, t)))
+            .map(|(name, _)| {
+                (
+                    format!("{prefix}{name}"),
+                    format!("plumb.toml [{table}.{name}]"),
+                )
+            })
+            .collect()
+    }
+    let mut out = differ(
+        (SERVICE, "services"),
+        &now.services,
+        &then.services,
+        |a, b| answering(a) == answering(b),
+    );
+    out.extend(differ(
+        (DATABASE, "databases"),
+        &now.databases,
+        &then.databases,
+        |a, b| a == b,
+    ));
+    out.extend(differ(
+        (SLICE, "slices"),
+        &now.slices,
+        &then.slices,
+        |a, b| a == b,
+    ));
+    out
+}
+
+/// Whether a file of this name at the root pins what a service takes.
+pub(crate) fn is_lockfile(name: &str) -> bool {
+    LOCKFILES.iter().any(|(_, locks)| locks.contains(&name))
+}
+
 fn service_node(repo: &Repo, name: &str, service: &Service) -> ToolResult<Target> {
     let what = format!("the directory of service {name}");
     let named = service.dir.as_deref().unwrap_or(".");
@@ -232,14 +289,7 @@ fn service_node(repo: &Repo, name: &str, service: &Service) -> ToolResult<Target
     inputs.remove(&repo.root.join("plumb.toml"));
     let deps = service.database.iter().map(|d| format!("{DATABASE}{d}"));
     let deps = deps.collect();
-    // Where it listens and how Plumb asks whether it is ready change no
-    // answer it gives.
-    let how = Service {
-        port: 1,
-        ready: None,
-        ..service.clone()
-    };
-    let how = serde_json::to_string(&how).map_err(|e| internal(e.to_string()))?;
+    let how = serde_json::to_string(&answering(service)).map_err(|e| internal(e.to_string()))?;
     Ok(node(
         format!("{SERVICE}{name}"),
         inputs,
