@@ -95,7 +95,7 @@ pub fn command_line(method: Method, params: Option<&Value>) -> String {
 }
 
 /// `text` as one shell word.
-fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     let plain = !text.is_empty()
         && text
             .chars()

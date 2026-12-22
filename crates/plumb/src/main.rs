@@ -6,6 +6,7 @@
 //! a session denied a capability exits 3 too, spec/agents.md).
 
 mod client;
+mod gaps;
 mod mcp;
 mod methods;
 mod tapes;
@@ -19,8 +20,8 @@ use plumb_daemon::Daemon;
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
-        Capability, DivergeOutcome, DivergeParams, DivergeResult, ItemOutcome, Method, Outcome,
-        RunResult, TimelineQueryResult,
+        Capability, DivergeOutcome, DivergeParams, DivergeResult, GraphGapsParams, ItemOutcome,
+        Method, Outcome, RunResult, TimelineQueryResult,
     },
     timeline::Stream,
 };
@@ -140,6 +141,27 @@ enum Command {
         #[command(flatten)]
         daemon: DaemonArg,
     },
+    /// Print what the change since a base commit leaves untested: the tests
+    /// it reaches, new elements no test acts on, changed code no test
+    /// would notice breaking, and tests a failure kept from running, each
+    /// with the commands that act on it. To find the third it breaks each
+    /// changed function in a copy of the repository and runs the tests
+    /// again, after it has printed the others. Exits 0 whatever it finds.
+    Gaps {
+        /// The commit to compare with: a hash, branch or tag. Default: the
+        /// nearest commit whose passing runs are the baseline.
+        #[arg(long, value_name = "REVISION")]
+        base: Option<String>,
+        /// Leave out changed code no test would notice breaking, the one
+        /// list that runs tests to find out.
+        #[arg(long)]
+        quick: bool,
+        /// Byte budget for the reply.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_bytes: Option<u64>,
+        #[command(flatten)]
+        daemon: DaemonArg,
+    },
     /// Serve MCP on stdin and stdout: one tool per protocol method, each
     /// call forwarded to the daemon (spec/agents.md). For agents.
     Mcp {
@@ -200,11 +222,14 @@ fn engine() -> Result<Wired, String> {
         .map_err(|e| format!("cannot open {}: {e}", root.display()))
 }
 
-/// Resolves when the process is asked to stop, by SIGTERM or SIGINT
-/// (Ctrl-C), with the exit code shells give a process that signal ended
-/// (143 or 130). The caller then shuts its daemon down, closing the
-/// browsers it keeps warm, which a process killed outright leaves behind.
-/// A second signal while that runs exits at once.
+/// Resolves when the process is asked to stop, by SIGTERM, SIGINT
+/// (Ctrl-C) or SIGHUP (its terminal closed), with the exit code shells
+/// give a process that signal ended (143, 130 or 129). The caller then
+/// shuts its daemon down, closing the browsers it keeps warm, which a
+/// process killed outright leaves behind. A second signal while that runs
+/// exits at once. A hangup is listened for only where Plumb can tell it
+/// was not started ignoring hangups (as `nohup` does), so `nohup plumb up`
+/// keeps running when its terminal closes.
 ///
 /// The handlers are in place when this returns, before the future is
 /// first polled: a signal that comes as soon as the daemon says it is
@@ -221,10 +246,15 @@ fn stopped() -> impl std::future::Future<Output = u8> {
     }
 }
 
-/// The signals that stop Plumb, listened for from when it is made.
+/// The signals that stop Plumb, listened for from when it is made. Each
+/// is listened for on its own, so one that cannot be leaves the others.
 struct Signals {
     #[cfg(unix)]
-    both: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hup: Option<tokio::signal::unix::Signal>,
 }
 
 impl Signals {
@@ -232,14 +262,16 @@ impl Signals {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let both = match (
-                signal(SignalKind::terminate()),
-                signal(SignalKind::interrupt()),
-            ) {
-                (Ok(term), Ok(int)) => Some((term, int)),
-                _ => None,
+            let hup = if hangups_may_stop_us() {
+                signal(SignalKind::hangup()).ok()
+            } else {
+                None
             };
-            Self { both }
+            Self {
+                term: signal(SignalKind::terminate()).ok(),
+                int: signal(SignalKind::interrupt()).ok(),
+                hup,
+            }
         }
         #[cfg(not(unix))]
         Self {}
@@ -249,15 +281,15 @@ impl Signals {
     async fn next(&mut self) -> u8 {
         #[cfg(unix)]
         {
-            match &mut self.both {
-                Some((term, int)) => {
-                    tokio::select! {
-                        _ = term.recv() => 143,
-                        _ = int.recv() => 130,
-                    }
-                }
+            let Signals { term, int, hup } = self;
+            if term.is_none() && int.is_none() && hup.is_none() {
                 // Without signal handlers, only an outright kill stops it.
-                None => std::future::pending().await,
+                return std::future::pending().await;
+            }
+            tokio::select! {
+                Some(()) = async { term.as_mut()?.recv().await } => 143,
+                Some(()) = async { int.as_mut()?.recv().await } => 130,
+                Some(()) = async { hup.as_mut()?.recv().await } => 129,
             }
         }
         #[cfg(not(unix))]
@@ -268,6 +300,23 @@ impl Signals {
             130
         }
     }
+}
+
+/// Whether a hangup would stop this process: false when it was started
+/// with hangups ignored (`nohup`), which listening for them would undo.
+/// Read from the kernel's view of the process where there is one (Linux);
+/// elsewhere Plumb cannot tell, so it leaves hangups as they were.
+#[cfg(unix)]
+fn hangups_may_stop_us() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        // SIGHUP is signal 1, the mask's lowest bit.
+        .is_some_and(|mask| mask & 1 == 0)
 }
 
 /// The repository the command runs in (see [`repo_root`]).
@@ -553,6 +602,23 @@ async fn main() -> ExitCode {
                 max_bytes,
             };
             client_run(daemon, |mut c| async move { diverge(&mut c, params).await }).await
+        }
+        Command::Gaps {
+            base,
+            quick,
+            max_bytes,
+            daemon,
+        } => {
+            let params = GraphGapsParams {
+                base,
+                lists: None,
+                max_bytes,
+            };
+            let url = daemon.daemon.clone();
+            client_run(daemon, |mut c| async move {
+                gaps::gaps(&mut c, params, quick, url.as_deref()).await
+            })
+            .await
         }
     };
     ExitCode::from(code)
