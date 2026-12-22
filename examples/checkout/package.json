@@ -8,9 +8,10 @@
   "scripts": {
     "build": "tsc -p web/tsconfig.json && node scripts/web-page.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json --noEmit",
-    "lint": "node ../../e2e/src/lint.ts suite harness/harness.ts harness/checkout.ts snapshots",
-    "test": "npm run lint && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e",
+    "lint": "node ../../e2e/src/lint.ts suite harness/harness.ts harness/checkout.ts snapshots skills",
+    "test": "npm run lint && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e && npm run skills",
     "e2e": "node --test --test-timeout=300000 --test-force-exit \"suite/**/*.e2e.ts\"",
+    "skills": "node --test --test-concurrency=1 --test-timeout=300000 --test-force-exit \"skills/**/*.skill.ts\"",
     "record": "PLUMB_CHECKOUT_RECORD=1 node --test --test-concurrency=1 --test-timeout=300000 --test-force-exit \"suite/**/*.e2e.ts\""
   },
   "dependencies": {
