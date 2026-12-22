@@ -22,6 +22,8 @@ field has a default that controls its part of the world:
 | `fixtures` | none | Canned answers, by name. |
 | `tapes.dir` | `tapes` | Where a package keeps its tapes. |
 | `tapes.slice` | `slice` | The slice whose services answer while a test's tape is recorded. |
+| `tapes.requests` | `report` | What a request that differs from the taped one does: `report` or `fail`. |
+| `tapes.varies` | none | Body fields that are not compared with the tape's. |
 | `pass_through` | none | Hosts that reach the real network. |
 | `polls` | none | Requests that are periodic work. |
 | `clock.mode` | `virtual` | Time moves only on `clock.advance`. |
@@ -54,7 +56,10 @@ order:
    `pass_through` capability ([agents.md](agents.md)) these hosts are
    closed: the request is refused as in step 4, in record mode too.
 3. The test's tape, in replay: the first entry not yet used with the same
-   method and URL.
+   method, URL and body, or else the first with the same method and URL,
+   and the run says how the request differs (see "Requests that differ from
+   the tape"). So calls that arrive in another order than they were recorded
+   in each get their own answer.
 4. Otherwise the request is refused. It is recorded as one `refused`
    network event naming its method and URL (the browser's own fetch error
    for it is not recorded as a second, `error`, step), and the test fails
@@ -128,7 +133,12 @@ is the test's name with each character outside `A-Za-z0-9._-` replaced by
 `-`. When a test's name does not say which suite file it is in (the names
 `node:test` reports, such as `@plumb/e2e::runs > lists them`, do not), the
 tape is `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of
-the name after `::`. Two tests that map to the same tape path are a tool
+the name after `::`. A component's test, `component:<name>::<title>`
+([`components.md`](components.md)), is owned by the package its `module`
+is in, the nearest directory at or above it with a `package.json`, or else
+the repository's root. Its tape keeps the component in its name:
+`<package>/<tapes.dir>/component-<name>--<title>.json`. The tape a snapshot
+is built from (below) is the package's, whichever of its tests builds it. Two tests that map to the same tape path are a tool
 error when recording. The build graph hashes tapes as their package's inputs, so
 a re-recorded tape is reviewed with the test change that needed it.
 
@@ -164,6 +174,49 @@ setup saw the live network, and often the app at another origin, so neither
 mode restores the other's. The slice it is recorded from is the one the
 world of the test `<package>::snapshot <name>` names, not that of the test
 that happened to build it.
+
+### Requests that differ from the tape
+
+A tape still answers a request whose body is not the recorded one, so an app
+that sends the wrong quantity is told what the right one was answered.
+Replay therefore compares the body of each request a tape answers with the
+entry's:
+
+- Two bodies that both parse as a JSON object or array are compared as
+  values, whatever their content type: the order of keys does not matter,
+  and a key only one of them has is a difference. Form-urlencoded bodies are
+  compared field by field, any other by its bytes. A multipart body is not
+  compared, since its boundary is random.
+- A body on one side only is a difference. Headers are not compared.
+- The app's origin inside a value reads as `{app}`, as it does in a URL.
+- `redact` applies to both sides first.
+- `tapes.varies` names body fields that are not compared, written as in
+  `redact.fields`: `sent_at` anywhere in the body, `card.nonce` from the
+  root. Few need naming: the page's and the probed services' clocks and
+  random numbers are the world's, so an id or a time they make is the same
+  in each run. One made elsewhere is not, such as in a service without a
+  probe, or with `clock.mode = "real"`.
+- A body Plumb could not read is not compared, and the run lists in
+  `nondeterminism` `tape <path> answered a request whose body could not be
+  read`.
+
+The event that ends the request (`response`, or `error` when the page did
+not wait for it) says in `differs` how the request differs: the path of the
+first difference, what it is now and what it was, as in `$.quantity is 5,
+was 1`. Each value is cut to 80 characters, an object or array is named by
+its type, and a body with no fields says `body differs`. What follows is up
+to `tapes.requests`:
+
+- `report`: the test passes or fails as usual, and its run lists in
+  `nondeterminism`, once for each tape, `tape <path> answered a request it
+  did not record`.
+- `fail`: the test fails and names the request, as for a refused one.
+
+A test meant to catch a wrong request says `tapes = { requests = "fail" }`,
+in the table or an override. A snapshot's build follows the world of the
+test its tape is named after, and a fork that of its test. Record mode
+compares nothing, and `contract.check` compares by its own rules
+([services.md](services.md)), whatever `tapes.requests` says.
 
 ### Overrides
 

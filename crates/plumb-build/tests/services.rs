@@ -381,3 +381,28 @@ fn a_slice_s_code_is_named_by_its_node() {
     let error = driver.slice_code("card").unwrap_err();
     assert!(matches!(&error, ToolError::Internal(m) if m.contains("slice card")));
 }
+
+#[test]
+fn the_tapes_of_a_repository_without_packages_are_not_a_services_code() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let write = |path: &str, text: &str| {
+        let path = r.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "plumb.toml",
+        "[services.shop]\nstart = [\"./shop\"]\nruntime = \"other\"\nport = 4001\n\
+         [slices.all]\nservices = [\"shop\"]\n",
+    );
+    write("shop", "code");
+    let code = || Driver::for_repo(r).slice_code("all").unwrap();
+    let before = code();
+    write("tapes/component-badge--shows-it.json", "{}");
+    write("tapes/snapshot-signed-in.json", "{}");
+    assert_eq!(code(), before);
+    // A directory of that name can hold code there.
+    write("tapes/reader.go", "package tapes");
+    assert_ne!(code(), before);
+}
