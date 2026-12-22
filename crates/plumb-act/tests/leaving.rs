@@ -90,7 +90,15 @@ async fn serve() -> String {
                     "receipt" => (
                         "200 OK",
                         "",
-                        "<!doctype html><title>Receipt</title>".to_owned(),
+                        "<!doctype html><title>Receipt</title>\
+                         <button onclick='history.back()'>Back</button>\
+                         <button onclick='navigation.back()'>Return</button>"
+                            .to_owned(),
+                    ),
+                    "fresh" => (
+                        "200 OK",
+                        "cache-control: no-store\r\n",
+                        "<!doctype html><title>Fresh</title><a href='/receipt/0'>On</a>".to_owned(),
                     ),
                     "file" => (
                         "200 OK",
@@ -131,7 +139,8 @@ fn home() -> String {
                       if (e.destination.url.endsWith('/called'))\
                         NavigateEvent.prototype.intercept.call(e, {handler: () => new Promise(() => {})});\
                     })</script>\
-                    <button onclick='this.textContent = \"Pressed\"'>Press</button>"
+                    <button onclick='this.textContent = \"Pressed\"'>Press</button>\
+                    <button onclick='history.forward()'>Nowhere</button>"
         .to_owned();
     for delay in DELAYS_MS {
         html += &format!(
@@ -293,6 +302,7 @@ async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
         ("link", "Routed"),
         ("link", "Called"),
         ("button", "New tab"),
+        ("button", "Nowhere"),
     ] {
         app.open().await;
         let page = app.act(Intent::Tap, role, name, None).await;
@@ -303,5 +313,51 @@ async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
         // The page still settles after the next action.
         assert_eq!(app.act(Intent::Tap, "button", "Press", None).await, "Home");
     }
+    app.close().await;
+}
+
+/// A browser can put the page it leaves aside and show it again, as it was,
+/// instead of loading it.
+#[tokio::test]
+async fn a_page_come_back_to_settles_and_takes_the_next_actions() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.open().await;
+    for back in ["Back", "Return", "Back"] {
+        assert_eq!(
+            app.act(Intent::Tap, "link", "Link 0", None).await,
+            "Receipt"
+        );
+        assert_eq!(app.act(Intent::Tap, "button", back, None).await, "Home");
+        assert_eq!(app.act(Intent::Tap, "button", "Press", None).await, "Home");
+        // The Enter that leaves is released on the next page, not here.
+        let page = app
+            .act(Intent::Type, "textbox", "Form 20", Some("tea\n"))
+            .await;
+        assert_eq!(page, "Receipt");
+        assert_eq!(app.act(Intent::Tap, "button", back, None).await, "Home");
+        // Home was put aside each time: a load would have undone the press.
+        let pressed = app.act(Intent::Tap, "button", "Pressed", None).await;
+        assert_eq!(pressed, "Home");
+        app.open().await;
+    }
+    app.close().await;
+}
+
+#[tokio::test]
+async fn going_back_settles_on_a_page_that_loads_again() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    within(app.browser.navigate(&format!("{}fresh", app.url)))
+        .await
+        .unwrap();
+    within(settle(app.browser.as_ref(), SettleFrom::Load, CEILING))
+        .await
+        .unwrap();
+    assert_eq!(app.act(Intent::Tap, "link", "On", None).await, "Receipt");
+    assert_eq!(app.act(Intent::Tap, "button", "Back", None).await, "Fresh");
+    assert_eq!(app.act(Intent::Tap, "link", "On", None).await, "Receipt");
     app.close().await;
 }
