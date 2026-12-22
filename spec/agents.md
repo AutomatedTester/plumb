@@ -164,17 +164,29 @@ replay: it fails with `invalid_params`, as does a session on a daemon
 that records tapes. So does a session with a `component.mount` that
 failed, since its test could not repeat the session; the error's next
 call is `session.fork`, to replay it against the fixed code and promote
-the fork. The promoted test gets its own tape beside it,
+the fork. A session that sent a request its tape did not record
+("Requests that differ from the tape" in [world.md](world.md)) cannot be
+promoted either (`invalid_params`): the answer it got was to another
+request. The promoted test gets its own tape beside it,
 named in the result's `tape`: the entries that answered the session's
 requests, each tape's in its order, and promote never writes over an
 existing test or tape. A promoted test runs on the daemon at
 `PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
 starts (replacing any it inherited), and opens its session with
 `dep_hash` set from `PLUMB_DEP_HASH`, so its run records the inputs it
-checked. A forked session's test starts
-from the snapshot it was forked from, named in the result's `snapshot`
-for the test's `[world]` override, and replays the parent's actions after
-it.
+checked. A forked session's test replays the parent's actions, then the
+fork's own. A session whose browser was restored from a snapshot, as it
+started, by its fork or by `snapshot.restore`, cannot be promoted: it fails
+with `invalid_params`. A snapshot is kept only on the machine that saved it
+and is built by a setup function of the project's own harness, so on any
+other machine the test would find none. The error's next call is
+`session.new`, to repeat the steps from an empty browser: for the same
+test when its world names no snapshot, else for none. There is no next
+call when `[world]` starts every session from a snapshot. A session that
+only builds its test's snapshot (`restored` is false) was restored from
+nothing, so it can be promoted, but only to a test whose own world, by its
+new name, names no snapshot: any other would repeat the steps on top of
+one, and fails with `invalid_params` too.
 
 ## Gaps
 
@@ -192,8 +204,9 @@ leaves untested, against a base commit:
 The base is any revision (a full or short hash, a branch, a tag); the
 reply gives the commit it resolved to. Each `GapFinding` has an id that
 stays the same across runs for the same base and change, the graph node it is about, a one-line
-report and the next calls that act on it, such as `session.fork` from the
-nearest snapshot for an unexercised element.
+report and the next calls that act on it, such as `session.fork` of a
+run that has an unexercised element on screen, where that fork could be
+promoted.
 
 ## Teaching an agent
 

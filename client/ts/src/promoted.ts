@@ -64,7 +64,7 @@ export async function runPromoted(
     const detail = toolErrorOf(error);
     if (detail === undefined) throw error;
     t.diagnostic(`${name}: ${detail}`);
-    t.todo(detail);
+    t.todo(`tool_error: ${detail}`);
   }
 }
 
