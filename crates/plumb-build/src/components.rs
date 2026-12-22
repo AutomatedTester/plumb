@@ -4,7 +4,8 @@
 //! Each component is a node, `component:<name>`. Its inputs are the
 //! component's module, its harness, its css, its test files and every
 //! module they import by relative path; it depends on the workspace
-//! packages they import by name. So an unchanged component skips its
+//! packages they import by name. The tapes of its tests are inputs too
+//! (see [`Components::package_dir`]). So an unchanged component skips its
 //! tests, and a change reruns only the tests of the components it reaches.
 //!
 //! Building the node writes the component's harness page under
@@ -33,9 +34,11 @@ use plumb_protocol::{
     components::{Component, ComponentsConfig},
     protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
+    world::TapesDecl,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::driver::Config;
 use crate::npm::{Npm, Reports};
 use crate::world::{closure, normalize};
 use crate::{junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
@@ -52,6 +55,19 @@ const MANIFEST: &str = "page.json";
 
 /// The id of the element the harness mounts into.
 pub const ROOT_ID: &str = "plumb-root";
+
+/// Whether `file`, in a tapes directory at the root of a repository with no
+/// `package.json` there, is a tape: only components keep theirs there, and
+/// other files can have a directory of that name.
+pub fn is_root_tape(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let of_component = name.starts_with("component-") || name.starts_with(SNAPSHOT_TAPE);
+    of_component && name.ends_with(".json")
+}
+
+/// How the names of the tapes that a package's snapshots are built from
+/// begin.
+const SNAPSHOT_TAPE: &str = "snapshot-";
 
 /// The path, on the app's origin, at which component `name`'s harness
 /// page is served.
@@ -152,6 +168,57 @@ impl Components {
             }
         }
         Ok(components)
+    }
+
+    /// The directory that keeps the tapes of component `name`'s tests, in
+    /// its tapes directory: that of the npm package its module is in, the
+    /// nearest `package.json` at or above it, or else the repository's.
+    /// `None` when the table does not name it.
+    pub fn package_dir(&self, name: &str) -> ToolResult<Option<PathBuf>> {
+        let components = self.config()?;
+        Ok(components.get(name).map(|c| self.package_of(c)))
+    }
+
+    fn package_of(&self, c: &Component) -> PathBuf {
+        let root = normalize(&self.root);
+        let module = normalize(&root.join(&c.module));
+        let above = module.ancestors().skip(1);
+        above
+            .take_while(|dir| dir.starts_with(&root))
+            .find(|dir| dir.join("package.json").is_file())
+            .map_or_else(|| root.clone(), Path::to_path_buf)
+    }
+
+    /// The tapes of component `name`'s tests: the files named after it in
+    /// each tapes directory `[world]` gives its package, and those of the
+    /// package's snapshots.
+    fn tapes(&self, name: &str, c: &Component, dirs: &BTreeSet<String>) -> Vec<PathBuf> {
+        let package = self.package_of(c);
+        // As the test `component:<name>::...` reads as a file name.
+        let prefix = format!("component-{name}--");
+        let files = |dir: &String| std::fs::read_dir(package.join(dir)).into_iter().flatten();
+        dirs.iter()
+            .flat_map(files)
+            .flatten()
+            .filter(|f| {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(&prefix) || name.starts_with(SNAPSHOT_TAPE)
+            })
+            .map(|f| f.path())
+            .collect()
+    }
+
+    /// Every tapes directory `[world]` names, for all tests or some. A table
+    /// that does not parse names none: the driver says what is wrong with it.
+    fn tape_dirs(&self) -> BTreeSet<String> {
+        let text = std::fs::read_to_string(self.root.join("plumb.toml")).unwrap_or_default();
+        let config: Config = toml::from_str(&text).unwrap_or_default();
+        let world = config.world.unwrap_or_default();
+        let overrides = world.overrides.into_iter().flatten().map(|o| o.tapes);
+        let dir = |tapes: Option<TapesDecl>| tapes.and_then(|t| t.dir);
+        let most = dir(world.tapes).unwrap_or_else(|| "tapes".into());
+        overrides.filter_map(dir).chain([most]).collect()
     }
 
     fn component(&self, target: &str) -> ToolResult<(String, Component)> {
@@ -473,6 +540,7 @@ impl BuildAdapter for Components {
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let bundler = bundler(&root);
+        let tape_dirs = self.tape_dirs();
         let mut out = Vec::new();
         for (name, c) in &components {
             let mut inputs = BTreeSet::new();
@@ -507,6 +575,7 @@ impl BuildAdapter for Components {
                     );
                 }
             }
+            inputs.extend(self.tapes(name, c, &tape_dirs));
             let mut deps = Vec::new();
             for package in packages {
                 // Only the workspace's own packages are nodes; a repo

@@ -33,7 +33,7 @@ use plumb_protocol::{
 };
 
 use crate::world::{building_package, closure, normalize, reaches, setup_module};
-use crate::{files, Target, TargetKind};
+use crate::{components::is_root_tape, files, Target, TargetKind};
 
 /// The id prefix of a service's node.
 pub const SERVICE: &str = "service:";
@@ -166,13 +166,15 @@ impl Repo<'_> {
     }
 
     /// Whether `file` is under the tapes directory of an npm package, which
-    /// are the packages that have tapes.
+    /// are the packages that have tapes, or is a component's at the root.
     fn is_tape(&self, file: &Path) -> bool {
         let above = file.ancestors().skip(1);
         above
             .take_while(|dir| dir.starts_with(&self.root))
             .filter(|dir| self.tapes.iter().any(|t| file.starts_with(dir.join(t))))
-            .any(|dir| dir.join("package.json").is_file())
+            .any(|dir| {
+                dir.join("package.json").is_file() || (dir == self.root && is_root_tape(file))
+            })
     }
 
     /// The manifests of the package that `dir` is in.
