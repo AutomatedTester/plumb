@@ -98,9 +98,9 @@ pub fn compare(taped: &TapeResponse, live: &TapeResponse) -> Vec<Change> {
     }
     // A changed content type says it all; bodies compare only as JSON.
     if is_json(&taped_kind) && taped_kind == live_kind {
-        if let Some(Ok(taped_value)) = json_body(taped) {
+        if let Some(Ok(taped_value)) = json_body(taped.body.as_deref(), taped.encoding) {
             let taped_shape = Shape::of(&taped_value);
-            match json_body(live) {
+            match json_body(live.body.as_deref(), live.encoding) {
                 Some(Ok(live_value)) => {
                     taped_shape.diff("$", &Shape::of(&live_value), &mut changes)
                 }
@@ -134,7 +134,7 @@ pub fn broken(recorded: &TapeResponse, now: &TapeResponse) -> Option<Change> {
         });
     }
     let (taped, live) = (content_type(recorded), content_type(now));
-    let was = match json_body(recorded) {
+    let was = match json_body(recorded.body.as_deref(), recorded.encoding) {
         // An object or array is JSON whatever its service calls it.
         Some(Ok(was)) if is_json(&taped) || was.is_object() || was.is_array() => was,
         // No body promises no more than its status.
@@ -146,7 +146,7 @@ pub fn broken(recorded: &TapeResponse, now: &TapeResponse) -> Option<Change> {
         taped: Shape::of(&was).kinds_text(),
         live: live.into(),
     };
-    match json_body(now) {
+    match json_body(now.body.as_deref(), now.encoding) {
         Some(Ok(now)) => first_broken("$", &was, &now),
         Some(Err(())) => Some(not_json("not JSON")),
         None => Some(not_json("no body")),
@@ -163,6 +163,38 @@ pub fn broken_request(recorded: &TapeRequest, now: &TapeRequest) -> Option<Chang
         encoding: request.encoding,
     };
     broken(&body(recorded), &body(now))
+}
+
+/// Whether `recorded` shows that a request like `now` was made before: it
+/// breaks no contract of `recorded`'s, and has nothing that `recorded` is
+/// silent on, such as a key it lacks or the items of an array it has empty.
+pub fn shows(recorded: &TapeRequest, now: &TapeRequest) -> bool {
+    if broken_request(recorded, now).is_some() {
+        return false;
+    }
+    let body = |request: &TapeRequest| json_body(request.body.as_deref(), request.encoding);
+    match (body(recorded), body(now)) {
+        (Some(Ok(was)), Some(Ok(now))) => covers(&was, &now),
+        (was, now) => was.is_some() || now.is_none(),
+    }
+}
+
+fn covers(was: &Value, now: &Value) -> bool {
+    if now.is_null() || now == REDACTED || was == REDACTED {
+        return true;
+    }
+    match (was, now) {
+        (Value::Null, _) => false,
+        (Value::Object(was), Value::Object(now)) => now
+            .iter()
+            .all(|(key, now)| was.get(key).is_some_and(|was| covers(was, now))),
+        (Value::Array(was), Value::Array(now)) => {
+            let first = was.first();
+            now.iter()
+                .all(|now| first.is_some_and(|was| covers(was, now)))
+        }
+        _ => true,
+    }
 }
 
 fn first_broken(path: &str, was: &Value, now: &Value) -> Option<Change> {
@@ -214,9 +246,9 @@ fn is_json(media_type: &str) -> bool {
 
 /// The body parsed as JSON: `None` without a body, `Some(Err)` when it is
 /// not JSON. Base64 bodies are decoded first.
-fn json_body(r: &TapeResponse) -> Option<Result<Value, ()>> {
-    let body = r.body.as_deref().filter(|b| !b.is_empty())?;
-    let text = match r.encoding {
+fn json_body(body: Option<&str>, encoding: Option<BodyEncoding>) -> Option<Result<Value, ()>> {
+    let body = body.filter(|b| !b.is_empty())?;
+    let text = match encoding {
         Some(BodyEncoding::Base64) => {
             match base64::engine::general_purpose::STANDARD
                 .decode(body)
