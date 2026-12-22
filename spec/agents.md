@@ -195,6 +195,12 @@ stays the same across runs for the same base and change, the graph node it is ab
 report and the next calls that act on it, such as `session.fork` from the
 nearest snapshot for an unexercised element.
 
+## Teaching an agent
+
+The skills, subagents and AGENTS.md block that teach an agent these methods,
+and the `plumb init` that installs them, are fixed in
+[`skills.md`](skills.md).
+
 ## Changing it
 
 A method, its tool and its command change together in a contract pull

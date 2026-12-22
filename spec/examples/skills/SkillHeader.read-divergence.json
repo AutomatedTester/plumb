@@ -1,0 +1,4 @@
+{
+  "name": "plumb-read-divergence",
+  "description": "Finds the cause of a red or changed test from the first event that differs from its baseline. Use when a test fails, or passes and fails on the same code."
+}
