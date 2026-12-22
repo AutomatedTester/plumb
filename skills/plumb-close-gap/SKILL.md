@@ -75,10 +75,12 @@ ends with it. So first run `{{command up}}` in the background, and add
    an assertion fails:
 
    - its `{{field assert.state detail}}` says nothing in [world] answers a
-     request: this test's tape lacks it. End the session, and start again with
+     request: this test's tape lacks it. `{{tool session.end}}`, then
      `{{tool session.new}}` as another of the finding's
-     `{{field GapFinding tests}}`, one that makes the same request. If none
-     does, use {{skill plumb-refresh-tapes}}.
+     `{{field GapFinding tests}}`, one that makes the same request. In it,
+     `{{tool app.open}}` and `{{tool act.perform}}` as that test does, then use
+     the element and assert again. If no test makes the request, use
+     {{skill plumb-refresh-tapes}}.
    - the app is wrong: you found a bug. End the session, fix the app and go
      back to step 1. Never change the assertion to match the bug.
 
