@@ -552,7 +552,7 @@ fn not_actionable(message: String, session: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use super::*;
     use crate::fake::{self, by_role_name, node, page, FakePage, FakeTimeline};
@@ -561,6 +561,7 @@ mod tests {
         protocol::{ErrorKind, Intent, Locator, Method, Node, Outcome, ProbeMessage, TreeOp},
         timeline::Stream,
     };
+    use plumb_timeline::TimelineWriter;
     use serde_json::{json, Value};
 
     fn actor<'a>(p: &'a FakePage, t: &'a FakeTimeline) -> Actor<'a> {
@@ -1223,6 +1224,25 @@ mod tests {
             .unwrap();
         assert_eq!(r.outcome, Outcome::Pass);
         assert_eq!(kinds(&p), ["pointerMove"]);
+    }
+
+    #[tokio::test]
+    async fn a_hover_is_recorded_before_the_pointer_moves() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = Arc::new(FakeTimeline::default());
+        // What the move sets off is recorded as soon as it happens: after
+        // the hover that caused it, not on either side of it by luck.
+        let timeline = Arc::clone(&t);
+        p.on_input(move |_| {
+            let request = json!({"phase": "request", "url": "/api/menu"});
+            TimelineWriter::append(&*timeline, Stream::Network, None, request).unwrap();
+        });
+        actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+        let streams: Vec<Stream> = t.events.lock().unwrap().iter().map(|e| e.stream).collect();
+        assert_eq!(streams, [Stream::Action, Stream::Network, Stream::Tree]);
     }
 
     #[tokio::test]
