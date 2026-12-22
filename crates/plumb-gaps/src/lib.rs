@@ -195,7 +195,13 @@ pub fn check(
                         Ok(Some(verdict)) => return verdict,
                         // Not twice: nothing has failed in a fresh one.
                         Ok(None) => bench = None,
-                        Err(e) => return unknown(&made.copy.unplaced(&e.to_string())),
+                        Err(e) => {
+                            let why = made.copy.unplaced(&e.to_string());
+                            if made.spoilt {
+                                bench = None;
+                            }
+                            return unknown(&why);
+                        }
                     }
                 }
             });
@@ -238,6 +244,8 @@ struct Bench {
     /// Whether a test failed or was stopped here: it may have left behind
     /// what makes others fail.
     littered: bool,
+    /// Whether a file could not be put back as it was.
+    spoilt: bool,
 }
 
 /// What the tests made of a corrupted function.
@@ -257,6 +265,7 @@ impl Bench {
             sound: BTreeMap::new(),
             stale: None,
             littered: false,
+            spoilt: false,
         })
     }
 
@@ -308,7 +317,9 @@ impl Bench {
             Ok(()) => self.noticed(nodes, path),
             Err(e) => Err(e),
         };
+        self.spoilt = true;
         self.copy.write(path, source)?;
+        self.spoilt = false;
         let node = match said? {
             Said::That(verdict) => return Ok(Some(verdict)),
             Said::Failed(node) => node,
