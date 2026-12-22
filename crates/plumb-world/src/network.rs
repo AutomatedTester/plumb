@@ -214,6 +214,8 @@ struct State {
     held: usize,
     /// How many of those are still at their services.
     pending: usize,
+    /// The requests of the others, each `METHOD url`.
+    ready: Vec<String>,
     /// Asks the task to let the others go ahead of those.
     let_by: bool,
     /// Whether the task is telling the browser a released response.
@@ -331,6 +333,18 @@ impl Holder {
                 return;
             }
         }
+    }
+
+    /// The requests whose answers the gate has and holds, each
+    /// `METHOD url`: their turn has not come.
+    pub fn ready(&self) -> Vec<String> {
+        lock(&self.state).ready.clone()
+    }
+
+    /// Notified each time the gate has done something, such as take in an
+    /// answer.
+    pub fn progress(&self) -> &Notify {
+        &self.progress
     }
 
     /// Resumes releasing held responses: `hold_responses(false)`, callable
@@ -1750,8 +1764,7 @@ impl Task {
                 else {
                     return;
                 };
-                state.held = self.queue.len();
-                state.pending -= usize::from(held.tell.is_none());
+                self.count_in(&mut state);
                 // Under the same lock as the check: `hold_responses` waits
                 // for this send.
                 state.sending = true;
@@ -1806,9 +1819,14 @@ impl Task {
 
     /// Says how many responses are held.
     fn count(&self) {
-        let mut state = lock(&self.state);
+        self.count_in(&mut lock(&self.state));
+    }
+
+    fn count_in(&self, state: &mut State) {
+        let (ready, pending): (Vec<_>, Vec<_>) = self.queue.iter().partition(|h| h.tell.is_some());
         state.held = self.queue.len();
-        state.pending = self.queue.iter().filter(|h| h.tell.is_none()).count();
+        state.pending = pending.len();
+        state.ready = ready.into_iter().map(|h| h.what.clone()).collect();
     }
 
     fn set_released(&mut self, key: Option<(String, u64)>) {

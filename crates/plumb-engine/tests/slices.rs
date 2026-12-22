@@ -46,6 +46,10 @@ const wait = () => {
   fetch('/slow').then(() => say('Waited until ' + at()));
   fetch('/quick').then(() => say('Quick at ' + at()));
 };
+const hang = () => {
+  wait();
+  for (let i = 0; i < 3e8; i++) window.last = i;
+};
 const later = () => setTimeout(order, 500);
 const work = () => fetch('/work').then(() => say('Worked at ' + at()));
 const picture = () => {
@@ -65,7 +69,7 @@ const both = () => { order(); fetch('/remind'); };
 <button onclick="fetch('/minute')">Minute</button>
 <button onclick="setInterval(() => {}, 16)">Tick</button>
 <button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
-<button onclick="fetch('/away')">Away</button>"""
+<button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -1379,6 +1383,19 @@ async fn a_page_settles_while_a_service_it_asked_waits_for_the_clock() {
         api.says().await,
         ["Quick at 0", "Total 40 at 0", "Waited until 1000"]
     );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+/// The page is kept from saying what it waits for until its services have
+/// answered all they can.
+#[tokio::test]
+async fn a_page_settles_when_it_says_what_it_waits_for_late() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Hang").await;
+    assert_eq!(api.says().await, ["Quick at 0"]);
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
 
