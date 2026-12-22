@@ -108,6 +108,50 @@ fn a_call_is_read_as_json_and_quoted_for_a_shell() {
 }
 
 #[test]
+fn a_reference_may_break_across_lines_in_a_code_span() {
+    let (cli, _) = both(
+        "`{{call session.fork\n{\"run\": \"r-1\", \"seq\": 1}}}` and `{{param\nsession.fork seq}}`",
+    );
+    assert_eq!(
+        cli,
+        "`plumb session fork --run r-1 --seq 1 --json` and `--seq`"
+    );
+    let (cli, _) = both("{{ tool session.fork }} {{ call\nsession.new }}");
+    assert_eq!(cli, "plumb session fork plumb session new --json");
+}
+
+#[test]
+fn a_nested_call_may_end_in_braces() {
+    let (_, mcp) = both(
+        r#"{{call act.perform {"session": "s", "intent": "tap", "locator": {"role": "button"}}}} x"#,
+    );
+    assert_eq!(
+        mcp,
+        r#"act_perform {"intent":"tap","locator":{"role":"button"},"session":"s"} x"#
+    );
+}
+
+/// Git may check the sources out with CRLF.
+#[test]
+fn sources_read_the_same_with_crlf() {
+    let text = "---\nname: plumb-x\ndescription: x\n---\na\n\nb\n";
+    let path = "skills/plumb-x/SKILL.md";
+    let lf = read_all(&[(path, text)], &[], "a\nb\n").unwrap();
+    let crlf = text.replace('\n', "\r\n");
+    let crlf = read_all(&[(path, &crlf)], &[], "a\r\nb\r\n").unwrap();
+    assert_eq!(crlf.skills[0].file, lf.skills[0].file);
+    assert_eq!(crlf.block, lf.block);
+}
+
+#[test]
+fn a_reference_that_is_wrong_is_reported_once() {
+    let problems = read(r#"{{call clock.advance {"session": "<s>"}}} x"#, &[])
+        .err()
+        .unwrap();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+}
+
+#[test]
 fn a_reference_to_what_is_not_there_is_refused_with_what_is() {
     refused("{{tool session.start}}", "no method session.start");
     refused(
@@ -142,6 +186,11 @@ fn a_call_the_daemon_would_refuse_is_refused() {
         "has no sek there",
     );
     refused(r#"{{call session.fork {"run": }}}"#, "not JSON");
+    // A placeholder is one word, or it would be two for a shell.
+    refused(
+        r#"{{call session.fork {"run": "r", "seq": "<the seq>"}}}"#,
+        "would refuse this",
+    );
     refused(r#"{{call session.new {} now}}"#, "one JSON object and }}");
 }
 
@@ -163,6 +212,18 @@ fn a_name_written_out_is_refused_wherever_it_stands() {
         ("Run `plumb tapes check`.", "{{command ...}}"),
         ("Run `X=1 plumb --version`.", "{{command ...}}"),
         ("~~~bash\nplumb up\n~~~", "{{command ...}}"),
+        ("Run `$(plumb tapes check)`.", "{{command ...}}"),
+        ("Call `mcp__plumb__session_fork`.", "{{tool session.fork}}"),
+        ("Then plumb session\nfork it.", "{{tool session.fork}}"),
+        ("Then plumb  session fork.", "{{tool session.fork}}"),
+        (
+            "```sh\nplumb \\\n  session fork\n```",
+            "{{tool session.fork}}",
+        ),
+        (
+            "```text x``` is inline\n`fork`",
+            "{{value Capability fork}}",
+        ),
     ] {
         refused(body, reference);
     }
@@ -183,6 +244,7 @@ fn a_problem_says_the_line_it_is_on() {
 #[test]
 fn what_only_looks_like_a_name_is_left_alone() {
     let body = "Plumb runs it, with plumb's own `plumb.toml` and plumb-x.\n\
+                See test.run.ts. Ask plumb.\n\nsession fork\n\
                 A fork may record a run; `my_session_fork` and `x/session.fork` are not Plumb's.\n\
                 ```ts\nawait session.end(); // plumb up\n```\n\
                 ```python\nseq = 1\n```";
@@ -260,6 +322,7 @@ fn a_description_takes_no_references_and_no_names() {
             .err()
             .unwrap();
         assert!(problems[0].contains(why), "{problems:#?}");
+        assert!(problems[0].contains("SKILL.md:3: "), "{problems:#?}");
     }
 }
 
@@ -315,6 +378,9 @@ mcpServers:
 
 Record with `test_run`.
 
+These skills say how. A tool they name that you do not have is not yours to
+use: say what you could not do.
+
 <skill name="plumb-x">
 
 Use `test_run`.
@@ -359,5 +425,24 @@ fn a_subagent_that_does_not_hold_together_is_refused() {
             .err()
             .unwrap();
         assert!(problems.iter().any(|p| p.contains(why)), "{problems:#?}");
+    }
+}
+
+#[test]
+fn a_prompts_problem_says_its_line_however_the_prompt_is_quoted() {
+    for (prompt, line) in [
+        ("prompt = \"\"\"\nfine\ntest_run\"\"\"", 10),
+        ("prompt='\'\'\nfine\ntest_run\n'\'\'", 10),
+        ("prompt = \"test_run\"", 8),
+    ] {
+        let (head, _) = REFRESHER.split_once("prompt = ").unwrap();
+        let source = format!("{head}{prompt}\n");
+        let problems = read("x", &[("skills/subagents/plumb-refresher.toml", &source)])
+            .err()
+            .unwrap();
+        assert!(
+            problems[0].contains(&format!(".toml:{line}: test_run")),
+            "{problems:#?}"
+        );
     }
 }
