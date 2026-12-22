@@ -39,9 +39,9 @@ pub struct Settled {
     /// Whether a new page loaded after the last mark: its probe started
     /// afresh, so its tree has nothing to do with the last one's ids.
     pub navigated: bool,
-    /// The document that sent the first mark: the page the first input
-    /// landed on. `None` if the browser session cannot tell.
-    pub marked_by: Option<String>,
+    /// The documents that sent the marks counted, in order: the page each
+    /// input landed on. Empty if the browser session cannot tell.
+    pub marked_by: Vec<String>,
     /// Time sources the clock probe reported it could not take over, as
     /// `(api, detail)`, for the caller to record (see
     /// [`record_escapes`](crate::record_escapes)).
@@ -100,8 +100,7 @@ async fn settle_with(
     let mut pending: Vec<String> = Vec::new();
     let mut logs = Vec::new();
     let mut navigated = false;
-    let mut marked_by = None;
-    let mut marked = false;
+    let mut marked_by = Vec::new();
     loop {
         let (document, message) =
             match tokio::time::timeout_at(deadline, browser.next_probe_message_from()).await {
@@ -116,8 +115,8 @@ async fn settle_with(
                     SettleFrom::Clock => reasons.len() == 1 && reasons[0] == BUSY_CLOCK,
                 };
                 if marks {
-                    if !std::mem::replace(&mut marked, true) {
-                        marked_by = document;
+                    if marks_left > 0 {
+                        marked_by.extend(document);
                     }
                     marks_left = marks_left.saturating_sub(1);
                 }

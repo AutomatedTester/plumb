@@ -157,7 +157,17 @@ pub(crate) async fn perform(
     let navigated = match params.intent {
         Intent::Tap | Intent::Choose => press(actor, &aim, session, &cause).await?,
         Intent::Type => {
-            let pressed_to_new_page = press(actor, &aim, session, &cause).await?;
+            press(actor, &aim, session, &cause).await?;
+            // The keys go to whatever page has the focus.
+            if actor.browser.document().await? != aim.document {
+                return Err(not_actionable(
+                    format!(
+                        "nothing was typed into {} \"{}\": pressing it loaded a new page",
+                        aim.role, aim.name
+                    ),
+                    session,
+                ));
+            }
             let keys = replace_keys(params.text.as_deref().unwrap_or_default());
             let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
             actor
@@ -165,7 +175,17 @@ pub(crate) async fn perform(
                 .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
                 .await?;
             let settled = settle_and_log(actor, presses, Some(&cause)).await?;
-            settled.navigated || pressed_to_new_page
+            if landed_elsewhere(&settled, &aim) {
+                return Err(not_actionable(
+                    format!(
+                        "the text was not all typed into {} \"{}\": a new page took its \
+                         page's place, and keys landed on the new page",
+                        aim.role, aim.name
+                    ),
+                    session,
+                ));
+            }
+            settled.navigated
         }
         Intent::Hover => {
             if let Some(point) = aim.point {
@@ -234,7 +254,7 @@ async fn press(actor: &Actor<'_>, aim: &Aim, session: &str, cause: &str) -> ActR
         ]))
         .await?;
     let settled = settle_and_log(actor, 1, Some(cause)).await?;
-    if settled.marked_by.is_some() && aim.document.is_some() && settled.marked_by != aim.document {
+    if landed_elsewhere(&settled, aim) {
         return Err(not_actionable(
             format!(
                 "{} \"{}\" was not pressed: a new page took its page's place right \
@@ -245,6 +265,12 @@ async fn press(actor: &Actor<'_>, aim: &Aim, session: &str, cause: &str) -> ActR
         ));
     }
     Ok(settled.navigated)
+}
+
+/// Whether an input landed on another page than the one aimed at.
+fn landed_elsewhere(settled: &Settled, aim: &Aim) -> bool {
+    let aimed_at = aim.document.as_ref();
+    aimed_at.is_some_and(|aimed_at| settled.marked_by.iter().any(|by| by != aimed_at))
 }
 
 /// The modifier that selects all with A: Command on a Mac, else Control.
