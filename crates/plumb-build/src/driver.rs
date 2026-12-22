@@ -89,11 +89,12 @@ impl Driver {
 
     /// A driver for a copy of this one's repository at `root`. Stopping
     /// this one stops what that one runs too. What that one runs is led to
-    /// the copy where the environment names this repository, and to no
+    /// the copy where the environment names this repository, or one of the
+    /// other `places` that were copied, and to no
     /// daemon: one that serves this repository would not show it the copy.
-    pub fn for_copy(&self, root: impl Into<PathBuf>) -> Driver {
+    pub fn for_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
         let mut driver = Driver::new(root);
-        let lead = Lead::new(&self.root, &driver.root);
+        let lead = Lead::new(&self.root, &driver.root, places);
         driver.commands = self.commands.apart(lead.set("PLUMB_URL", NO_DAEMON));
         driver.with_adapters_found()
     }

@@ -177,7 +177,7 @@ fn unverified(
             changed.push(plumb_gaps::Changed { path, lines });
         }
     }
-    let open = |copy: &Path| driver.for_copy(copy);
+    let open = |copy: &plumb_gaps::copy::Copy| driver.for_copy(copy.root(), copy.places());
     let checked = plumb_gaps::check(root, &changed, reached, BUDGET, &open);
     let mut found = Vec::new();
     // Functions with one thing in the way of telling share a finding.

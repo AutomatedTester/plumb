@@ -11,29 +11,27 @@ use std::{
 /// `target` is not, and may hold a tool that is needed.
 const LISTS: [&str; 4] = ["PATH", "VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"];
 
-/// From a repository to its copy.
+/// From what was copied to its copy.
 #[derive(Debug)]
 pub(crate) struct Lead {
-    root: PathBuf,
-    copy: PathBuf,
-    /// The original as it was named, and as it really is.
     places: Vec<(PathBuf, PathBuf)>,
     set: Vec<(OsString, OsString)>,
 }
 
 impl Lead {
-    pub(crate) fn new(root: &Path, copy: &Path) -> Lead {
-        let mut places = Vec::new();
+    /// From the repository at `root`, and what else is in `places`.
+    pub(crate) fn new(root: &Path, copy: &Path, places: &[(PathBuf, PathBuf)]) -> Lead {
+        let mut all = Vec::new();
+        // The original as it was named, and as it really is.
         for from in [Some(root.to_path_buf()), root.canonicalize().ok()] {
-            places.extend(
+            all.extend(
                 from.filter(|f| f.is_absolute())
                     .map(|f| (f, copy.to_path_buf())),
             );
         }
+        all.extend(places.iter().cloned());
         Lead {
-            root: root.to_path_buf(),
-            copy: copy.to_path_buf(),
-            places,
+            places: all,
             set: Vec::new(),
         }
     }
@@ -69,14 +67,15 @@ impl Lead {
 
     fn value(&self, name: &OsStr, value: &OsStr) -> OsString {
         if LISTS.iter().any(|l| name == *l) {
-            let led = std::env::split_paths(value).map(|p| led(p, &self.root, &self.copy));
+            let led = std::env::split_paths(value).map(|p| led(p, &self.places));
             return std::env::join_paths(led).unwrap_or_else(|_| value.to_owned());
         }
         match value.to_str() {
             Some(text) => {
                 let there = moved(text, &self.places);
-                // A tool in what is not copied, such as `target`.
-                if Path::new(text).is_file() && !Path::new(&there).exists() {
+                // A tool in what is not copied, such as `target`. Data there
+                // could be written.
+                if is_program(Path::new(text)) && !Path::new(&there).exists() {
                     return value.to_owned();
                 }
                 there.into()
@@ -86,27 +85,37 @@ impl Lead {
     }
 }
 
-/// Where `path` is in `copy`, if it is in `root` and was copied.
-fn led(path: PathBuf, root: &Path, copy: &Path) -> PathBuf {
+/// Where the copy of `path` is, if it was copied.
+fn led(path: PathBuf, places: &[(PathBuf, PathBuf)]) -> PathBuf {
     // A relative one is read from where a command runs, in the copy.
     if !path.is_absolute() {
         return path;
     }
-    let real = |p: &Path| p.canonicalize().ok();
-    let named = path.strip_prefix(root).ok().map(Path::to_path_buf);
-    let rest = named.or_else(|| {
-        let real = real(&path)?.strip_prefix(real(root)?).ok()?.to_path_buf();
-        Some(real)
+    let real = path.canonicalize().ok();
+    let named = [Some(&path), real.as_ref()];
+    let copy = named.into_iter().flatten().find_map(|path| {
+        let at = |(from, to): &(PathBuf, PathBuf)| Some(to.join(path.strip_prefix(from).ok()?));
+        places.iter().filter_map(at).find(|at| at.exists())
     });
-    match rest.map(|rest| copy.join(rest)) {
-        Some(at) if at.exists() => at,
-        _ => path,
-    }
+    copy.unwrap_or(path)
+}
+
+#[cfg(unix)]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(path: &Path) -> bool {
+    path.is_file() && path.extension().is_some_and(|e| e == "exe")
 }
 
 /// `text` with each path into one of `places` leading to its copy. A path
 /// that only starts with the same letters, `/x/app-lib` for `/x/app`, is
-/// another place.
+/// another place, and so is one that only ends with them, `/home/app` for
+/// `/app`.
 pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     let places: Vec<_> = places
         .iter()
@@ -116,10 +125,12 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let here = places.iter().find(|(from, _)| {
-            rest.strip_prefix(&**from).is_some_and(|after| {
-                let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
-                !after.starts_with(goes_on)
-            })
+            let before = &text[..text.len() - rest.len()];
+            starts_a_path(before)
+                && rest.strip_prefix(&**from).is_some_and(|after| {
+                    let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+                    !after.starts_with(goes_on)
+                })
         });
         match here {
             Some((from, to)) => {
@@ -135,6 +146,16 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     out
 }
 
+/// Whether a path can start after `before`: `file://`, `a=` and `-I`, but
+/// not `/home` or `https://example.com`.
+fn starts_a_path(before: &str) -> bool {
+    let parts = |c: char| !(c.is_alphanumeric() || "/\\-_.~%$@{}+".contains(c));
+    let word = before.rsplit(parts).next().unwrap_or(before);
+    let slashes = word.len() > 1 && word.bytes().all(|b| b == b'/');
+    let option = word.starts_with('-') && !word.contains(['/', '\\', '.']);
+    word.is_empty() || slashes || option
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,7 +167,8 @@ mod tests {
         for d in ["app/.venv/bin", "app/target", "copy/.venv/bin", "app-2/bin"] {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
-        let led = |path: PathBuf| led(path, &root, &copy);
+        let places = [(root.clone(), copy.clone())];
+        let led = |path: PathBuf| led(path, &places);
         assert_eq!(led(root.join(".venv/bin")), copy.join(".venv/bin"));
         assert_eq!(led(root.join("target")), root.join("target"), "not copied");
         let other = dir.path().join("app-2/bin");
@@ -154,6 +176,7 @@ mod tests {
         assert_eq!(led("src".into()), PathBuf::from("src"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tool_that_was_not_copied_is_still_found() {
         let (root, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -162,17 +185,22 @@ mod tests {
             std::fs::write(root.join(file), "").unwrap();
         }
         std::fs::write(copy.path().join("both"), "").unwrap();
-        let lead = Lead::new(&root, copy.path());
+        let lead = Lead::new(&root, copy.path(), &[("/srv/www".into(), "/c/www".into())]);
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(root.join("tool"), mode).unwrap();
+        std::fs::write(root.join("data"), "").unwrap();
         let led = |file: &str| lead.value(OsStr::new("APP"), root.join(file).as_os_str());
         assert_eq!(led("tool"), root.join("tool"));
         assert_eq!(led("both"), copy.path().join("both"));
+        assert_eq!(led("data"), copy.path().join("data"));
+        assert_eq!(led("/srv/www/out"), Path::new("/c/www/out"));
         // One that is yet to be written is written in the copy.
         assert_eq!(led("new"), copy.path().join("new"));
     }
 
     #[test]
     fn what_a_command_is_given_and_inherits_names_the_copy() {
-        let lead = Lead::new(Path::new("/r/app"), Path::new("/c")).set("PLUMB_URL", "none");
+        let lead = Lead::new(Path::new("/r/app"), Path::new("/c"), &[]).set("PLUMB_URL", "none");
         let mut cmd = Command::new("true");
         cmd.current_dir("/c/web")
             .env("OUT_DIR", "/r/app/data")
@@ -192,5 +220,29 @@ mod tests {
         assert_eq!(of("PWD").unwrap(), "/c/web");
         assert_eq!(of("PLUMB_URL").unwrap(), "none");
         assert_eq!(of("GONE"), None);
+    }
+
+    #[test]
+    fn only_a_whole_path_is_moved() {
+        let places = [("/app".into(), "/c".into())];
+        for (text, led) in [
+            ("/app/x:/app", "/c/x:/c"),
+            ("file:///app/x", "file:///c/x"),
+            ("-I/app/inc --out=/app", "-I/c/inc --out=/c"),
+            ("#!/app/bin/python", "#!/c/bin/python"),
+            ("'/app'", "'/c'"),
+        ] {
+            assert_eq!(moved(text, &places), led);
+        }
+        for text in [
+            "/home/app",
+            "/usr/src/app/x",
+            "https://example.com/app",
+            "./app",
+            "$HOME/app",
+            "/app-2",
+        ] {
+            assert_eq!(moved(text, &places), text);
+        }
     }
 }
