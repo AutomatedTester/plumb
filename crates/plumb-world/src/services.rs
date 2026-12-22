@@ -699,6 +699,11 @@ impl ServiceGate {
         state.report.tool_errors.is_empty().then_some(recorded)
     }
 
+    /// Plumb's own failures so far.
+    pub fn tool_errors(&self) -> Vec<String> {
+        self.shared.lock().report.tool_errors.clone()
+    }
+
     /// Stops the gate, ending the calls still under way, and says what it
     /// did. No step is told after it returns. Stop the services first: a
     /// call made after this finds nothing listening.

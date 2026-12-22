@@ -820,30 +820,43 @@ impl Live {
 
     /// Sends a request in and waits for its answer, moving a virtual clock
     /// to the slice's next timer for as long as the answer waits for one.
-    /// `None` when no timer brings it. `headers` and `body` are what is
+    /// `None` when that does not bring it. `headers` and `body` are what is
     /// sent, and `params` what the run says of it.
-    pub(crate) async fn exchange(
+    async fn exchange(
         &self,
         params: HttpSendParams,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        stopping: &AtomicBool,
     ) -> EngineResult<Option<Result<Answer, SendError>>> {
+        // It hangs, at work that never ends or that no timer ends.
+        let given_up = |e: Error| match e.data.kind {
+            ErrorKind::NotIdle => Ok(None),
+            _ => Err(e),
+        };
         let _turn = self.turn.lock().await;
         let mut asked = self.ask(params, headers, body)?;
         let begun = Instant::now();
         loop {
-            if let Some(answer) = self.answer(&mut asked).await? {
-                return Ok(Some(answer));
+            match self.answer(&mut asked).await {
+                Ok(None) => {}
+                Ok(answer) => return Ok(answer),
+                Err(e) => return given_up(e),
+            }
+            if stopping.load(Ordering::SeqCst) {
+                return Err(internal("the engine is shutting down").into());
             }
             if self.next_due().is_none() || begun.elapsed() > ADVANCE_CEILING {
                 return Ok(None);
             }
-            self.clock_advance(&ClockAdvanceParams {
+            let next = ClockAdvanceParams {
                 session: self.session.clone(),
                 ms: None,
                 to: Some(ClockTarget::NextTimer),
-            })
-            .await?;
+            };
+            if let Err(e) = self.clock_advance(&next).await {
+                return given_up(e);
+            }
         }
     }
 
@@ -1300,6 +1313,8 @@ pub(crate) struct Slices {
     /// own run names no test.
     tests: Mutex<HashMap<String, String>>,
     stopping: AtomicBool,
+    /// Held while contracts are checked.
+    pub(crate) checking: tokio::sync::Mutex<()>,
 }
 
 impl Slices {
@@ -1311,6 +1326,7 @@ impl Slices {
             live: Mutex::new(HashMap::new()),
             tests: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
+            checking: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1374,6 +1390,9 @@ impl Slices {
         (tape, path): (&Tape, &str),
         world: Option<World>,
     ) -> EngineResult<()> {
+        if world.as_ref().is_some_and(|w| w.snapshot.is_some()) {
+            return Err(SNAPSHOTS.into());
+        }
         // Nothing but the tape and the world's fixtures answers it.
         let world = world.map(|world| World {
             network: None,
@@ -1417,7 +1436,7 @@ impl Slices {
         Ok(())
     }
 
-    pub(crate) fn live_of(&self, session: &Session) -> EngineResult<Arc<Live>> {
+    fn live_of(&self, session: &Session) -> EngineResult<Arc<Live>> {
         let live = self.live.lock().expect("slices lock");
         live.get(&session.id).cloned().ok_or_else(|| {
             internal(format!(
@@ -1426,6 +1445,30 @@ impl Slices {
             ))
             .into()
         })
+    }
+
+    /// [`Live::exchange`], when nothing but the service can be why it
+    /// answers as it does: a call of its own that its tape does not answer,
+    /// or that Plumb fails, is a tool error.
+    pub(crate) async fn exchange(
+        &self,
+        session: &Session,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> EngineResult<Option<Result<Answer, SendError>>> {
+        let live = self.live_of(session)?;
+        let answer = live.exchange(params, headers, body, &self.stopping).await?;
+        if let Some(call) = live.gate.refused().first() {
+            let why = format!(
+                "the tape has no answer for the service's own call {call}: record the test again"
+            );
+            return Err(internal(why).into());
+        }
+        match live.gate.tool_errors().into_iter().next() {
+            Some(why) => Err(internal(why).into()),
+            None => Ok(answer),
+        }
     }
 
     /// Fails the session's run, for what its caller found.
@@ -1473,6 +1516,8 @@ impl Slices {
                 .tool_error("the engine shut down before the session ended");
             let _ = end(live).await;
         }
+        // It starts no more services, and finishes its run.
+        drop(self.checking.lock().await);
     }
 
     pub(crate) async fn http_send(

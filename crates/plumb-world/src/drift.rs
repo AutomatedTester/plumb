@@ -135,14 +135,12 @@ pub fn broken(recorded: &TapeResponse, now: &TapeResponse) -> Option<Change> {
     }
     let (taped, live) = (content_type(recorded), content_type(now));
     let was = match json_body(recorded) {
-        Some(Ok(was)) if is_json(&taped) => was,
+        // An object or array is JSON whatever its service calls it.
+        Some(Ok(was)) if is_json(&taped) || was.is_object() || was.is_array() => was,
         // No body promises no more than its status.
         None => return None,
         _ => return (taped != live).then_some(Change::ContentType { taped, live }),
     };
-    if !is_json(&live) && json_body(now).is_some() {
-        return Some(Change::ContentType { taped, live });
-    }
     let not_json = |live: &str| Change::Type {
         path: "$".into(),
         taped: Shape::of(&was).kinds_text(),
@@ -664,7 +662,14 @@ mod tests {
         );
         assert_eq!(
             broken(&text("application/json", "{}"), &page),
-            "content type was application/json, now text/html"
+            "$ was object, now not JSON"
+        );
+        assert_eq!(
+            broken(
+                &response(200, None, r#"{"a":1}"#),
+                &response(200, None, "{}")
+            ),
+            "$.a is gone"
         );
         assert_eq!(
             broken(

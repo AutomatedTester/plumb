@@ -7,13 +7,19 @@
 //! databases, is sent each request it answered, in order, and has its own
 //! calls answered from the same tape. That makes a run of its own, which
 //! names no test; the check's run lists them.
+//!
+//! A tape holds only what one service answered another. So an answer that
+//! came from state it does not show can differ although the contract is
+//! kept: what the test sent the service itself, another service's writes to
+//! a database they share, time the test let pass between two requests, or
+//! requests that overlapped.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
 };
 
@@ -27,11 +33,16 @@ use plumb_protocol::{
     timeline::{RunOutcome, Stream},
     tool::ToolError,
     world::{
-        BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapeResponse, World, REDACTED,
+        BodyEncoding, HeaderValue, Tape, TapeEntry, TapeRequest, TapeResponse, TapesDecl, World,
+        REDACTED,
     },
 };
 use plumb_timeline::{Hash, RunOptions, Store, TimelineWriter};
-use plumb_world::{drift, services::SendError, tape};
+use plumb_world::{
+    drift,
+    services::{check_request, SendError},
+    tape,
+};
 use serde_json::json;
 
 use crate::{
@@ -58,6 +69,8 @@ struct Check {
     /// The check's own run.
     run: String,
     options: RunOptions,
+    /// Whoever asked, for as long as they wait.
+    asked: Weak<()>,
 }
 
 pub(crate) async fn check(
@@ -83,12 +96,17 @@ pub(crate) async fn check(
         return Err(ToolError::NotImplemented(what).into());
     }
     let (root, world) = (engine.root.clone(), engine.world.clone());
+    let named = params.tapes.is_some();
     let find = move || find(&root, world.as_ref(), params.tapes.as_deref());
     let found = tokio::task::spawn_blocking(find)
         .await
         .map_err(|e| internal(format!("looking for tapes: {e}")))??;
     let answered = |held: &Held| held.tape.entries.iter().any(|e| answers(e, &service));
-    let tapes: Vec<Held> = found.into_iter().filter(answered).collect();
+    let (tapes, others): (Vec<Held>, Vec<Held>) = found.into_iter().partition(answered);
+    if let (true, Some(held)) = (named, others.first()) {
+        let why = format!("the tape {} holds no answer of {service}'s", held.path);
+        return Err(Error::new(ErrorKind::InvalidParams, why));
+    }
     if tapes.is_empty() {
         let why = format!(
             "no tape holds an answer of {service}'s, so there is no contract to check: record a \
@@ -97,6 +115,7 @@ pub(crate) async fn check(
         );
         return Err(internal(why).into());
     }
+    let asked = Arc::new(());
     let check = Check {
         slices: engine.slices.clone(),
         store: engine.store.clone(),
@@ -104,6 +123,7 @@ pub(crate) async fn check(
         service,
         run: run_id(),
         options: engine.run_options().await,
+        asked: Arc::downgrade(&asked),
     };
     // On a task of its own: a caller that goes away leaves no service
     // running with nobody to stop it.
@@ -148,11 +168,12 @@ fn find(root: &Path, world: Option<&World>, paths: Option<&[String]>) -> EngineR
             found.insert(root.join(path));
         }
     } else {
+        let dir = |tapes: Option<&TapesDecl>| tapes.and_then(|t| t.dir.clone());
         let overrides = world.iter().flat_map(|w| w.overrides.iter().flatten());
-        let dirs = overrides.map(|o| o.tapes.as_ref());
-        let dirs = dirs.chain([world.and_then(|w| w.tapes.as_ref())]);
-        let dirs = dirs.map(|t| t.and_then(|t| t.dir.clone()).unwrap_or("tapes".into()));
-        let dirs: BTreeSet<String> = dirs.collect();
+        let overridden = overrides.filter_map(|o| dir(o.tapes.as_ref()));
+        let most = dir(world.and_then(|w| w.tapes.as_ref()));
+        let most = most.unwrap_or_else(|| "tapes".into());
+        let dirs: BTreeSet<String> = overridden.chain([most]).collect();
         for manifest in files::walk_code(root)? {
             let Some(package) = manifest
                 .parent()
@@ -193,10 +214,18 @@ struct Checked {
 
 impl Check {
     async fn all(self, tapes: Vec<Held>) -> EngineResult<ContractCheckResult> {
+        // Services have fixed ports, so one check at a time; and the engine
+        // waits for it as it shuts down.
+        let _turn = self.slices.checking.lock().await;
         let writer = self.store.create_run(&self.run, self.options())?;
         let mut all = Checked::default();
         let mut failed: Option<Error> = None;
         for (n, held) in tapes.iter().enumerate() {
+            if self.asked.strong_count() == 0 {
+                let why = "its caller went away before every tape was checked";
+                failed.get_or_insert(internal(why).into());
+                break;
+            }
             let run = format!("{}-{}", self.run, n + 1);
             let checked = self.one(&run, held).await;
             let (outcome, reason) = match &checked {
@@ -206,7 +235,11 @@ impl Check {
                     None => (Outcome::Pass, None),
                 },
             };
-            let item = json!({"item": held.path, "outcome": outcome, "reason": reason, "run": run});
+            let mut item = json!({"item": held.path, "outcome": outcome, "reason": reason});
+            // One that could not even start has none.
+            if self.store.run_info(&run).is_ok() {
+                item["run"] = json!(run);
+            }
             writer.append(Stream::Log, None, item)?;
             match checked {
                 Ok(checked) => {
@@ -277,7 +310,16 @@ impl Check {
             Err(e) => self.slices.tool_error(&session, &e.message),
         }
         self.slices.end(&session).await?;
-        checked
+        let checked = checked?;
+        let ended = self.store.run_info(run)?.outcome;
+        if checked.findings.is_empty() && ended != RunOutcome::Pass {
+            let why = format!(
+                "{} answered as its contract says, but its run {run} did not pass: see its log",
+                self.service
+            );
+            return Err(internal(why).into());
+        }
+        Ok(checked)
     }
 
     /// Sends the service each request it answered, and compares.
@@ -306,9 +348,7 @@ impl Check {
                 max_bytes: None,
             };
             let headers = headers(request, fill, |var| std::env::var(var).ok())?;
-            let live = self.slices.live_of(session)?;
-            let answer = live.exchange(sent, headers, body).await?;
-            drop(live);
+            let answer = self.slices.exchange(session, sent, headers, body).await?;
             checked.exchanges += 1;
             let (broken, now) = match answer {
                 Some(Ok(answer)) => {
@@ -318,11 +358,9 @@ impl Check {
                 }
                 Some(Err(SendError::Service(why))) => (Some(format!("no answer: {why}")), None),
                 Some(Err(e)) => return Err(internal(e.to_string()).into()),
-                None => (
-                    Some("no answer: it waits for something no timer brings".into()),
-                    None,
-                ),
+                None => (Some("no answer while Plumb waited".into()), None),
             };
+            let hangs = now.is_none();
             if let Some(broken) = broken {
                 checked.findings.push(ContractFinding {
                     tape: held.path.clone(),
@@ -332,6 +370,11 @@ impl Check {
                     recorded: self.kept(Some(&entry.response))?,
                     actual: self.kept(now.as_ref())?,
                 });
+            }
+            if hangs {
+                // What it goes on with, or whether it runs at all, is not
+                // what the next request was answered by.
+                break;
             }
         }
         Ok(checked)
@@ -404,13 +447,18 @@ fn headers(
         let Some((_, variable)) = named else {
             continue;
         };
-        let value = var(variable).ok_or_else(|| {
+        let unfit = |why: &str| {
             internal(format!(
                 "the header {name} is redacted on the tape, and {variable}, which [world].redact \
-                 fills it from, is not set"
+                 fills it from, {why}"
             ))
-        })?;
-        out.push((name.clone(), value));
+        };
+        let value = var(variable).ok_or_else(|| unfit("is not set"))?;
+        let filled = [(name.clone(), value)];
+        // Said here, as what says it later would quote the value.
+        check_request("GET", "/", &filled)
+            .map_err(|_| unfit("holds a value no header can carry, such as a newline"))?;
+        out.extend(filled);
     }
     Ok(out)
 }
@@ -449,6 +497,9 @@ mod tests {
         );
         let unset = headers(&request, &fill, |_| None).unwrap_err();
         assert!(unset.message.contains("TOKEN"), "{unset:?}");
+        let unfit = headers(&request, &fill, |_| Some("s3cret\n".into())).unwrap_err();
+        assert!(unfit.message.contains("TOKEN"), "{unfit:?}");
+        assert!(!format!("{unfit:?}").contains("s3cret"), "{unfit:?}");
         // The run never holds what filled it.
         let recorded = recorded_headers(&request).unwrap();
         assert_eq!(recorded["authorization"], REDACTED);
