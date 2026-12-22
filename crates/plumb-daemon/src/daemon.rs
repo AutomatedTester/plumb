@@ -1212,6 +1212,27 @@ impl Daemon {
                         why: Some("replay the session against the fixed code, then promote that".into()),
                     }]));
                 }
+                let restored = steps
+                    .iter()
+                    .find(|s| s.method == Method::SnapshotRestore)
+                    .and_then(|s| s.params.get("id")?.as_str())
+                    .or(entry.start.as_deref());
+                if let Some(id) = restored {
+                    // Only this machine has the snapshot, and only the
+                    // project's own harness can build it again.
+                    return Err(Error::new(
+                        ErrorKind::InvalidParams,
+                        format!(
+                            "session {} cannot be promoted: it was restored from snapshot {id}, which is saved on this machine only, so its test would fail on any other; repeat its steps in a session that starts empty",
+                            session.id
+                        ),
+                    )
+                    .with_next(vec![NextCall {
+                        method: Method::SessionNew,
+                        params: Some(json!({"capabilities": session.capabilities})),
+                        why: Some("start empty; to have a test's fixtures and tape, name one whose world starts from no snapshot".into()),
+                    }]));
+                }
                 let target = engine.promote_to(session, &params).await?;
                 let code = promote::typescript(
                     &Header {
