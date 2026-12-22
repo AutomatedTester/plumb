@@ -447,8 +447,9 @@ async fn what_an_action_leads_to_carries_its_trace() {
     }
 }
 
-/// Serves `html` at `/` and nothing at every other path; `sent` hears each
-/// request's path and its `traceparent`.
+/// Serves `html` at `/` and nothing at every other path; `sent` hears the
+/// path and the `traceparent` of each request the page makes. Firefox's own
+/// for a favicon is not the page's, and is not on the timeline.
 async fn heard(html: String, sent: tokio::sync::mpsc::UnboundedSender<(String, String)>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -468,7 +469,9 @@ async fn heard(html: String, sent: tokio::sync::mpsc::UnboundedSender<(String, S
                 let path = got.split(' ').nth(1).unwrap_or_default().to_owned();
                 let parent = got.lines().find_map(|l| l.strip_prefix("traceparent: "));
                 let body = if path == "/" { html.as_str() } else { "" };
-                let _ = sent.send((path, parent.unwrap_or("none").to_owned()));
+                if path != "/favicon.ico" {
+                    let _ = sent.send((path, parent.unwrap_or("none").to_owned()));
+                }
                 let answer = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
