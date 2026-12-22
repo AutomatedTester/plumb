@@ -145,7 +145,7 @@ Both are about the daemon `plumb mcp` starts, so either one together with
 forwards. That daemon sets `PLUMB_URL` to its own address for the test
 scripts it runs, replacing one it inherited, as `plumb up` does, so the
 sessions a test opens there are under the same ceiling and record when it
-records.
+records. Daemons its test scripts start inherit both.
 
 The rendered file names that server after the subagent, never `plumb`: a
 host may let a subagent inherit a server the project already has, and under
@@ -164,9 +164,12 @@ does not need because of them:
   `graph.gaps` run those as the user, and the last runs code broken on
   purpose. The gap closer asks for `unverified` only when a person did.
 - A suite that starts a daemon of its own, rather than using the one at
-  `PLUMB_URL`, is not under it and is not recorded by it. The tape refresher
-  then finds the tapes unchanged and says so, with the suite's own way to
-  record if the project's instructions name one.
+  `PLUMB_URL`, is held and recorded only through `PLUMB_CAPABILITIES` and
+  `PLUMB_RECORD_TAPES`, which its daemon inherits (see "Capabilities" in
+  [`agents.md`](agents.md)). One that clears them, or whose harness opens
+  its app where nothing real answers, records nothing useful. The tape
+  refresher then says so, with the suite's own way to record if the
+  project's instructions name one.
 - `started_by` is an instruction in the description, which no daemon can
   enforce.
 
