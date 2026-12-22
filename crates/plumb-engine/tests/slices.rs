@@ -27,6 +27,9 @@ import asyncio, http.server, json, os, signal, socket, sys, threading, time, url
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
+news = asyncio.Event()
+if "LISTENS_LATE" in os.environ:
+    os.system("sleep 2")
 
 PAGE = b"""<title>Shop</title><script>
 const say = (text) => {
@@ -44,11 +47,25 @@ const wait = () => {
   fetch('/quick').then(() => say('Quick at ' + at()));
 };
 const later = () => setTimeout(order, 500);
+const work = () => fetch('/work').then(() => say('Worked at ' + at()));
+const picture = () => {
+  document.body.append(Object.assign(new Image(), { src: '/slow', alt: '' }));
+  document.body.style.background = 'url(/slow?background)';
+};
+const listen = async () => {
+  await fetch('/news');
+  await fetch('/work');
+  say('News at ' + at());
+};
 const both = () => { order(); fetch('/remind'); };
 </script><body>
 <button onclick="order()">Order</button> <button onclick="wait()">Wait</button>
 <button onclick="later()">Later</button> <button onclick="both()">Both</button>
-<button onclick="fetch('/ask')">Ask</button>"""
+<button onclick="fetch('/ask')">Ask</button> <button onclick="work()">Work</button>
+<button onclick="fetch('/minute')">Minute</button>
+<button onclick="setInterval(() => {}, 16)">Tick</button>
+<button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
+<button onclick="fetch('/away')">Away</button>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -85,7 +102,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path == "/up":
             return self.answer(200, {})
-        if self.path == "/slow":
+        if self.path == "/minute":
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
+            return self.answer(200, {})
+        if self.path == "/news":
+            asyncio.run_coroutine_threadsafe(asyncio.wait_for(news.wait(), 60), loop).result()
+            return self.answer(200, {})
+        if self.path == "/away":
+            self.send_response(302)
+            self.send_header("location", "/slow")
+            self.send_header("content-length", "0")
+            return self.end_headers()
+        if self.path.startswith("/slow"):
             asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
             return self.answer(200, {"now": time.time()})
         if self.path == "/hangup":
@@ -128,6 +156,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.answer(201, {"total": self.pricing("/quote", body)["total"]})
             except Exception as e:
                 return self.answer(502, {"error": type(e).__name__})
+        if self.path == "/publish":
+            loop.call_soon_threadsafe(news.set)
         self.answer(200, {"total": 40})
 
 def stopping(*args):
@@ -831,9 +861,7 @@ async fn a_browser_session_whose_world_could_break_its_requests_is_refused() {
     assert!(error.message.contains("faults"), "{}", error.message);
 }
 
-/// A session with a page of the shop's, in front of the services, or `None`
-/// without a browser.
-async fn behind(dir: &Path) -> Option<Api> {
+fn browser() -> Option<LaunchOptions> {
     let options = LaunchOptions::from_env();
     if options.is_none() {
         assert!(
@@ -841,10 +869,16 @@ async fn behind(dir: &Path) -> Option<Api> {
             "PLUMB_REQUIRE_BROWSER is set but no chromedriver was found"
         );
         eprintln!("skipped: no chromedriver (set PLUMB_CHROMEDRIVER)");
-        return None;
     }
+    options
+}
+
+/// A session with a page of the shop's, in front of the services, or `None`
+/// without a browser.
+async fn behind(dir: &Path) -> Option<Api> {
+    let options = browser()?;
     let engine = Wired::new(Driver::new(dir), dir.join("timelines")).unwrap();
-    let daemon = Daemon::new(engine.with_browser(options));
+    let daemon = Daemon::new(engine.with_browser(Some(options)));
     let params = json!({"test": "@acme/shop::orders"});
     let reply = call(&daemon, Method::SessionNew, params).await.unwrap();
     let api = Api {
@@ -1005,6 +1039,104 @@ async fn the_page_and_its_services_move_through_an_advance_together() {
     let quoted = quoted.iter().find(|e| e.body["path"] == "/quote").unwrap();
     assert_eq!(quoted.t, 500_000_000);
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn work_is_waited_for_while_an_earlier_request_waits_for_the_clock() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Wait").await;
+    api.tap("Work").await;
+    assert_eq!(api.says().await, ["Quick at 0", "Worked at 0"]);
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+/// Two hundred and fifty stops: waiting to be sure at each that the service
+/// stands still would take longer than a call may.
+#[tokio::test]
+async fn a_page_that_ticks_moves_on_while_a_service_waits() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Minute").await;
+    api.tap("Tick").await;
+    let moved = api.advance(4000).await;
+    assert_eq!(moved["fired"], json!(250));
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn whatever_waits_for_an_answer_can_wait_for_the_clock() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    // An image, beside a background the page does not wait for.
+    api.tap("Picture").await;
+    // The page knows a redirect by where it began.
+    api.tap("Away").await;
+    api.tap("Order").await;
+    assert_eq!(api.says().await, ["Total 40 at 0"]);
+    api.advance(1000).await;
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_request_sent_in_settles_the_page_too() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Listen").await;
+    api.send("shop", "POST", "/publish").await;
+    assert_eq!(api.says().await, ["News at 0"]);
+    // What the page does about it follows from it.
+    let service = api.events(Stream::Service);
+    let worked = service.iter().find(|e| e.body["path"] == "/work").unwrap();
+    assert_eq!(worked.cause.as_deref(), Some("send-1"));
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn snapshots_in_front_of_services_are_refused() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    let saved = api.call(
+        Method::SnapshotSave,
+        json!({"name": "a", "setup": "a", "inputs": "0"}),
+    );
+    let error = saved.await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotImplemented, "{error:?}");
+    let restored = api.call(Method::SnapshotRestore, json!({"id": "0"}));
+    let error = restored.await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotImplemented, "{error:?}");
+}
+
+#[tokio::test]
+async fn a_shutdown_as_a_session_starts_stops_its_services() {
+    let Some(options) = browser() else { return };
+    let dir = repo(TIMED, "env = { LISTENS_LATE = \"1\" }");
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join("timelines")).unwrap();
+    let daemon = std::sync::Arc::new(Daemon::new(engine.with_browser(Some(options))));
+    let starting = daemon.clone();
+    let params = json!({"test": "@acme/shop::orders"});
+    let started = tokio::spawn(async move { call(&starting, Method::SessionNew, params).await });
+    let config = std::fs::read_to_string(dir.path().join("plumb.toml")).unwrap();
+    let port = config.lines().find_map(|l| l.strip_prefix("port = "));
+    let shop = ("127.0.0.1", port.unwrap().parse::<u16>().unwrap());
+    // The shop listens, and pricing does not yet.
+    while std::net::TcpStream::connect(shop).is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    daemon.shutdown().await;
+    let error = started.await.unwrap().unwrap_err();
+    assert!(error.message.contains("shut"), "{error:?}");
+    assert!(std::net::TcpStream::connect(shop).is_err());
 }
 
 #[tokio::test]

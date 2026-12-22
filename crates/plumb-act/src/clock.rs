@@ -634,6 +634,8 @@ mod tests {
         steps: Mutex<Vec<f64>>,
         /// Fails to settle once it stands here.
         stuck_at: Option<f64>,
+        /// Its timers cannot be read once it stands here.
+        lost_at: Option<f64>,
     }
 
     fn services(due: &[f64]) -> FakeServices {
@@ -641,6 +643,7 @@ mod tests {
             due: Mutex::new(due.iter().map(|d| START + d).collect()),
             steps: Mutex::default(),
             stuck_at: None,
+            lost_at: None,
         }
     }
 
@@ -650,6 +653,10 @@ mod tests {
             Ok(())
         }
         async fn timers(&self) -> ActResult<(u64, Option<f64>)> {
+            let at = self.steps.lock().unwrap().last().copied();
+            if at.is_some() && at == self.lost_at {
+                return Err(ToolError::Internal("gone".into()).into());
+            }
             let due = self.due.lock().unwrap();
             Ok((due.len() as u64, due.iter().copied().reduce(f64::min)))
         }
@@ -714,6 +721,24 @@ mod tests {
             panic!("{:?}", clock_events(&t));
         };
         assert_eq!(to, 250_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_advance_that_breaks_on_its_way_records_how_far_it_got() {
+        let p = page_with_timers(&[]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0);
+        let s = FakeServices {
+            lost_at: Some(250.0),
+            ..services(&[250.0])
+        };
+        let by = by_ms(500.0);
+        let moved = clock.advance_beside(&p, &t, &by, SHORT, Some(&s));
+        assert_eq!(moved.await.unwrap_err().data.kind, ErrorKind::ToolError);
+        let [ClockBody::Advance { to, fired, .. }] = clock_events(&t)[..] else {
+            panic!("{:?}", clock_events(&t));
+        };
+        assert_eq!((to, fired), (250_000_000, 1));
     }
 
     #[tokio::test]
