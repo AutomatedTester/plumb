@@ -5,12 +5,12 @@
 use std::{path::Path, process::Command};
 
 use plumb_build::{driver::Driver, files, BuildAdapter, Target, TargetKind};
-use plumb_daemon::engine::Engine;
+use plumb_daemon::engine::{Engine, KeptRun};
 use plumb_engine::Wired;
 use plumb_protocol::{
     protocol::{
-        ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, ItemOutcome, Method,
-        RunItem, Selection, TestRunParams,
+        Capability, ErrorKind, GapFinding, GapList, GraphGapsParams, GraphGapsResult, ItemOutcome,
+        Method, NextCall, RunItem, Selection, TestRunParams,
     },
     timeline::{RunOutcome, Stream},
     tool::ToolResult,
@@ -163,6 +163,18 @@ impl Repo {
         self.engine.graph_gaps(params).await.unwrap()
     }
 
+    /// Keeps what forking run `id` takes, as the daemon does once its
+    /// session, granted `capabilities`, ends.
+    async fn keep(&self, id: &str, capabilities: &[Capability]) {
+        let kept = KeptRun {
+            test: None,
+            start: None,
+            capabilities: capabilities.to_vec(),
+            steps: vec![],
+            browserless: false,
+        };
+        self.engine.keep_run(id, &kept).await.unwrap();
+    }
     async fn unexercised(&self) -> Vec<GapFinding> {
         let params = against(&self.base, &[GapList::Unexercised]);
         self.gaps(params).await.unexercised.unwrap()
@@ -264,13 +276,27 @@ async fn a_new_element_no_test_acts_on_is_unexercised_until_one_does() {
         found[0].tests.as_deref().unwrap(),
         ["shop::pays", "shop::waits"]
     );
+    // No run kept what a fork of it takes.
+    let calls = |f: &GapFinding| -> Vec<(Method, Value)> {
+        let call = |c: &NextCall| (c.method, c.params.clone().unwrap());
+        f.next.iter().map(call).collect()
+    };
+    let start = (Method::SessionNew, json!({"test": "shop::pays"}));
+    assert_eq!(calls(&found[1]), [start.clone()]);
+    // Its session could not fork, so nothing can fork its run.
+    r.keep("r2", &[Capability::Promote]).await;
+    assert_eq!(calls(&r.unexercised().await[1]), [start.clone()]);
+    // Another test's can, where that one shows the element.
+    r.keep("r3", &Capability::ALL).await;
+    let from = |run: &str, seq: u64| (Method::SessionFork, json!({"run": run, "seq": seq}));
+    let found = r.unexercised().await;
+    assert_eq!(calls(&found[0])[0], from("r3", 0));
+    assert_eq!(calls(&found[1]), [start.clone()]);
+    r.keep("r2", &Capability::ALL).await;
+    let found = r.unexercised().await;
     // Before the first action, and at the end of the run.
-    let fork = |f: &GapFinding| (f.next[1].method, f.next[1].params.clone().unwrap());
-    let from = |seq: u64| (Method::SessionFork, json!({"run": "r2", "seq": seq}));
-    assert_eq!(fork(&found[0]), from(0));
-    assert_eq!(fork(&found[1]), from(2));
-    assert_eq!(found[1].next[0].method, Method::SessionNew);
-    assert_eq!(found[1].next[0].params, Some(json!({"test": "shop::pays"})));
+    assert_eq!(calls(&found[0]), [from("r2", 0), start.clone()]);
+    assert_eq!(calls(&found[1]), [from("r2", 2), start]);
 
     // A test that presses Coupon closes its finding; the other keeps its id.
     r.record("r4", "shop::uses", At::Now, &[&opened, &paid], &["Coupon"]);
