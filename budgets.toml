@@ -100,12 +100,20 @@ gate = "exact"
 limit = 11
 
 [budgets.tap-to-settled]
-measures = "One tap to a settled page, small page"
+measures = "One tap on its own to a settled page, small page"
 sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "ms"
 gate = "compared"
 limit = 50
+blocks = false
+
+[budgets.taps-in-a-row]
+measures = "One of many taps with nothing between them, small page"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "ms"
+gate = "compared"
 blocks = false
 
 [budgets.web-probe-size]
