@@ -882,6 +882,8 @@ test("promoted", async (t) => {
     socket.onopen = () => done(true);
     socket.onerror = () => done(false);
   });
+  // Whatever happens: node waits for an open one.
+  t.after(() => socket.close());
   if (!open) return t.todo(`tool_error: cannot connect to ${socket.url}`);
   const call = (method, params) => new Promise((done, failed) => {
     socket.onmessage = ({ data }) => {
@@ -895,14 +897,21 @@ test("promoted", async (t) => {
     $BODY
   } finally {
     await call("session.end", { session });
-    socket.close();
   }
 });
 "#;
 
+/// Leaves the daemon that runs these tests, as `plumb ci` does, out of the
+/// tests they run: it serves this repository, and not theirs.
+#[cfg(unix)]
+fn on_no_daemon() {
+    std::env::remove_var("PLUMB_URL");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_promoted_test_runs_on_a_daemon_that_serves_the_copy() {
+    on_no_daemon();
     let options = plumb_browser::browser::LaunchOptions::from_env();
     if options.is_none() {
         assert!(
@@ -1055,6 +1064,7 @@ clock = {{ mode = "real" }}
          \x20 response.end(`tax ${tax(5)}`);\n\
          }).listen(process.env.PORT, \"127.0.0.1\");\n",
     );
+    on_no_daemon();
     std::env::set_var("PLUMBTEST_SHOP", d.join("shop"));
     std::env::set_var("PLUMBTEST_CALLS", d.join("calls"));
     let body = r#"const { ready } = await import("./main.js");
