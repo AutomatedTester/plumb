@@ -199,6 +199,9 @@ impl TimelineWriter for Tracked {
     }
 }
 
+/// The task that takes a frame, while there is one.
+type Framing = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
 /// One live session.
 struct Live {
     /// The session's tab, in a user context of its own: cookies, storage
@@ -234,12 +237,21 @@ struct Live {
     open_world: bool,
     /// The frame of the last settled action, while it is being taken: see
     /// [`Live::frame_later`].
-    framing: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    framing: Framing,
     /// Held by each call on the session, so the engine's own work on it
     /// waits for the call in flight.
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many sessions the tab's browser has served, this one included.
     served: usize,
+}
+
+/// See [`Live::framed`].
+async fn framed(framing: &Framing) {
+    let mut framing = framing.lock().await;
+    if let Some(taking) = framing.as_mut() {
+        let _ = taking.await;
+    }
+    *framing = None;
 }
 
 /// Records a PNG frame of the page in `tab`.
@@ -398,11 +410,7 @@ impl Live {
     /// Waits until the frame that is being taken, if any, is on the
     /// timeline.
     async fn framed(&self) {
-        let mut framing = self.framing.lock().await;
-        if let Some(taking) = framing.as_mut() {
-            let _ = taking.await;
-        }
-        *framing = None;
+        framed(&self.framing).await;
     }
 
     /// Whether a call's result fails the app (rather than passing, or being
@@ -647,13 +655,15 @@ impl Browsers {
     /// Waits until the frame of `run`'s last action, if a session is still
     /// taking it, is on the timeline.
     pub(crate) async fn framed(&self, run: &str) {
-        let live: Vec<Arc<Live>> = {
+        // Not the sessions themselves: one that ends meanwhile closes its tab
+        // only as the last to hold it.
+        let taking: Vec<Framing> = {
             let live = self.live.lock().expect("session map lock");
             let of_run = live.values().filter(|l| l.writer.run() == run);
-            of_run.cloned().collect()
+            of_run.map(|l| l.framing.clone()).collect()
         };
-        for live in live {
-            live.framed().await;
+        for framing in taking {
+            framed(&framing).await;
         }
     }
 
@@ -928,7 +938,7 @@ impl Browsers {
             app_url: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
             open_world,
-            framing: tokio::sync::Mutex::new(None),
+            framing: Framing::default(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             served,
         });

@@ -575,6 +575,26 @@ async fn a_session_still_running_at_shutdown_ends_as_a_tool_error() {
     assert_eq!(c.run(&run).outcome, RunOutcome::ToolError);
 }
 
+/// The engine's own wait: shutting down takes no turn on the session.
+#[tokio::test]
+async fn shutting_down_right_after_an_action_keeps_its_frame() {
+    let Some(options) = browser() else { return };
+    let c = Client::warm(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (&new["session"], new["run"].as_str().unwrap());
+    c.ok(
+        Method::AppOpen,
+        json!({"session": s, "url": url(SLOW_TO_DRAW)}),
+    )
+    .await;
+    let tap = json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Draw"}});
+    c.ok(Method::ActPerform, tap).await;
+    c.daemon.shutdown().await;
+    let store = spul_timeline::Store::open(c.engine_timelines.clone()).unwrap();
+    let all = store.query(run, &Default::default()).unwrap().events;
+    assert!(all.iter().any(|e| e.stream == Stream::Frame), "{all:?}");
+}
+
 #[tokio::test]
 async fn unless_asked_to_keep_browsers_warm_each_session_closes_its_own() {
     let Some(options) = browser() else { return };
