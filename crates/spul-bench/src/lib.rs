@@ -37,6 +37,13 @@ pub fn read(repo: &Path) -> Result<(BudgetsConfig, BTreeMap<String, Measure>), S
     let config: BudgetsConfig = toml::from_str(&text).map_err(|e| format!("budgets.toml: {e}"))?;
     let measures = measure::read(repo)?;
     let mut problems = config.problems();
+    for (id, budget) in &config.budgets {
+        if budget.gate == Gate::Compared && budget.blocks() && budget.margin.is_none() {
+            problems.push(format!(
+                "budgets.{id}: one that is compared and blocks needs a margin"
+            ));
+        }
+    }
     for id in config
         .budgets
         .keys()
