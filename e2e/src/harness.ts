@@ -3,8 +3,9 @@
 //   unset or "sim"   the simulated daemon over testdata/timelines (default)
 //   "mock"           the Rust mock protocol server (needs SPUL_BIN); its
 //                    canned answers check that every call is well formed
-//   "spul"          a real daemon, `$SPUL_BIN up`, started in this
-//                    repository, so it runs each test in the [world] the
+//   "spul"          a real daemon in this repository: the one that
+//                    runs the suite, or else `$SPUL_BIN up`
+//                    (daemon.ts). It runs each test in the [world] the
 //                    repository's spul.toml declares and records into its
 //                    target/spul/timelines; it drives Chrome over BiDi with
 //                    SPUL_CHROMEDRIVER (or chromedriver on PATH), like
@@ -28,12 +29,12 @@
 // naming the tool error, never as a pass or a fail of the live view.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { after, before, test as nodeTest, type TestContext } from "node:test";
-import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
+import type { ChildProcess } from "node:child_process";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SpulClient, SpulToolError, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
+import { startDaemon, suiteDaemon } from "./daemon.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
@@ -107,31 +108,6 @@ const openedNow = () => current;
  * world, and its timelines are where `spul ci` and `spul view` look. */
 const repo = resolve(import.meta.dirname, "../..");
 
-/** Starts `spul <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
-async function startSpul(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
-  const cwd = command === "up" ? repo : undefined;
-  const args = [command, "--listen", "127.0.0.1:0"];
-  const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
-  children.push(child);
-  const exited = new Promise<never>((_, reject) => {
-    child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
-    child.once("exit", (code) => reject(new Error(`spul ${command} exited with ${code} before listening`)));
-  });
-  const listening = (async () => {
-    const lines = createInterface({ input: child.stdout! });
-    for await (const line of lines) {
-      const match = /listening on (ws:\/\/\S+)/.exec(line);
-      if (match) {
-        lines.close();
-        child.stdout!.resume(); // keep draining, so a chatty server never blocks
-        return match[1]!;
-      }
-    }
-    throw new Error(`spul ${command} closed its output before listening`);
-  })();
-  return Promise.race([listening, exited]);
-}
-
 /** A snapshot's setup function: builds the state in `session`, with the
  * live view at `base`. */
 type Setup = (session: Session, base: string) => Promise<void>;
@@ -175,8 +151,8 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       return;
     }
     const url =
-      target === "mock" ? await startSpul(bin!, "mock-server", children)
-      : target === "spul" ? await startSpul(bin!, "up", children)
+      target === "mock" ? await startDaemon(bin!, children, { command: "mock-server" })
+      : target === "spul" ? await suiteDaemon(repo, children)
       : target;
     client = await SpulClient.connect(url);
     caller = client;

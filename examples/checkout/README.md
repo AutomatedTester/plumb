@@ -17,8 +17,8 @@ is added to what is left; every percentage rounds half up.
 
 ## The suite
 
-The suite drives the web client through a real Spul daemon
-(`$SPUL_BIN up`, started at the repository's root), so the root
+The suite drives the web client through a real Spul daemon at the
+repository's root (the one that runs the suite, or else `$SPUL_BIN up`), so the root
 `spul.toml`'s `[world]` applies: the network is gated, the page and its
 script come from fixtures over `dist/web`, and every call to `/api` is
 answered from the test's tape, `tapes/<test>.json`. No service and no

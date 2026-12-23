@@ -52,7 +52,7 @@ real daemon, whose failing tests name their first divergence.
 | --- | --- | --- |
 | `sim` (default) | `src/sim.ts`: renders the live view over `testdata/timelines` and resolves locators against its semantic outline | The live view behaves as the tests say |
 | `mock` | The Rust mock protocol server (needs `SPUL_BIN`) | Every call the suite makes is well formed; the mock's answers are canned |
-| `spul` | `$SPUL_BIN up`, started in this repository, so the root `spul.toml`'s `[world]` applies and runs land in `target/spul/timelines` (needs `SPUL_CHROMEDRIVER`) | The real thing: Spul drives Chrome over BiDi and settles on its probes. The live view's code comes from `liveview/dist` through the `[world]` fixtures, and the timelines it reads from each test's tape in `tapes/`, so no live view server runs |
+| `spul` | The daemon whose `test.run` runs the suite, when it is the spul at `SPUL_BIN`, or else `$SPUL_BIN up`, started in this repository (`src/daemon.ts`). Either way the root `spul.toml`'s `[world]` applies and runs land in `target/spul/timelines` (needs `SPUL_CHROMEDRIVER`) | The real thing: Spul drives Chrome over BiDi and settles on its probes. The live view's code comes from `liveview/dist` through the `[world]` fixtures, and the timelines it reads from each test's tape in `tapes/`, so no live view server runs |
 | `ws://...` | A running daemon | The real thing, in Chromium |
 
 Each suite file's header declares its one live dependency: the daemon.
@@ -71,7 +71,7 @@ When the live view starts fetching something new, or `testdata/timelines`
 changes, re-record: with `SPUL_RECORD_TAPES=1` the suite's daemon records
 (`spec/agents.md`, "Capabilities"), the harness serves `testdata/timelines`
 from a local live view server, and each test's session writes its tape when
-it ends. Suite files run one at a time then, since each starts a daemon, and
+it ends. Suite files run one at a time then, since by hand each starts a daemon, and
 a recording daemon forgets the snapshots an earlier recording saved. Review
 the tape changes with the change that needed them.
 
