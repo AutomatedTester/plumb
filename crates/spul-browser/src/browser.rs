@@ -631,6 +631,16 @@ impl Driving<'_> {
 
     /// Calls the probe hook in one browsing context.
     async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
+        Ok(self.probe_call_from_in(context, command).await?.1)
+    }
+
+    /// Calls the probe hook in one browsing context, and says which document
+    /// replied: the realm the call ran in.
+    async fn probe_call_from_in(
+        &self,
+        context: &str,
+        command: &Value,
+    ) -> ToolResult<(Option<String>, Value)> {
         let result = self
             .bidi
             .command("script.callFunction", probe_call_params(context, command))
@@ -646,7 +656,9 @@ impl Driving<'_> {
         let text = result["result"]["value"]
             .as_str()
             .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
-        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+        let reply =
+            serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))?;
+        Ok((result["realm"].as_str().map(str::to_owned), reply))
     }
 }
 
@@ -661,6 +673,7 @@ impl Browser {
         let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
         let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
         let opened = Opened::of(&bidi, DEFAULT_USER_CONTEXT);
+        let input = crate::input::Router::of(&bidi, DEFAULT_USER_CONTEXT);
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -697,7 +710,7 @@ impl Browser {
             navigations,
             realms,
             opened,
-            input: crate::input::Router::default(),
+            input,
             browser,
             server,
         })
@@ -795,9 +808,9 @@ impl Browser {
             navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
             realms: realms(&self.bidi, &user_context),
             opened: Opened::of(&self.bidi, &user_context),
+            input: crate::input::Router::of(&self.bidi, &user_context),
             user_context,
             context: String::new(),
-            input: crate::input::Router::default(),
             closed: false,
         };
         let opened = self
@@ -1043,7 +1056,7 @@ fn realms(bidi: &BidiClient, user_context: &str) -> Mutex<mpsc::UnboundedReceive
 }
 
 /// The event that says a tab, a window or a frame was made.
-const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
+pub(crate) const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
 
 /// Whether tabs or windows have opened in a user context beside the one its
 /// session drives.
@@ -1095,7 +1108,7 @@ enum Tabs {
     Known,
 }
 
-/// Asks for the events [`Opened`] reads. They are about contexts other than
+/// Asks for the events [`Opened`] and the input's router read. They are about contexts other than
 /// the one a session drives, so it takes the whole user context.
 async fn watch_for_tabs(bidi: &BidiClient, user_context: &str) -> ToolResult<()> {
     bidi.command(
@@ -1108,7 +1121,7 @@ async fn watch_for_tabs(bidi: &BidiClient, user_context: &str) -> ToolResult<()>
 
 /// The user context an event's `params` or `source` names. A browser that
 /// names none is taken to mean the default one.
-fn user_context_of(from: &Value) -> &str {
+pub(crate) fn user_context_of(from: &Value) -> &str {
     from["userContext"].as_str().unwrap_or(DEFAULT_USER_CONTEXT)
 }
 
@@ -1396,6 +1409,10 @@ impl Driving<'_> {
         self.probe_call_in(self.context, &command).await
     }
 
+    async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+        self.probe_call_from_in(self.context, &command).await
+    }
+
     async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
         self.bidi
             .command("script.removePreloadScript", json!({"script": id}))
@@ -1588,6 +1605,9 @@ macro_rules! drive_session {
             }
             async fn probe_call(&self, command: Value) -> ToolResult<Value> {
                 self.driving().probe_call(command).await
+            }
+            async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+                self.driving().probe_call_from(command).await
             }
             async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
                 self.driving().remove_preload_script(id).await

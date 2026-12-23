@@ -42,6 +42,7 @@ sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
+limit = 7
 
 [budgets.tap-to-settled]
 measures = "One tap to a settled page, small page"
