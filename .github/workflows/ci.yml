@@ -44,7 +44,9 @@ jobs:
           - { browser: firefox, part: spul ci, filter: "!cargo:,!npm:@spul/skill-scenarios" }
           - { browser: chrome, part: skills, filter: "npm:@spul/skill-scenarios" }
           - { browser: firefox, part: skills, filter: "npm:@spul/skill-scenarios" }
-          - { browser: chrome, part: Rust, filter: "cargo:" }
+          # These two take about as long as each other.
+          - { browser: chrome, part: Rust engine act and browser, filter: "cargo:spul-engine,cargo:spul-act,cargo:spul-browser" }
+          - { browser: chrome, part: Rust rest, filter: "cargo:,!cargo:spul-engine,!cargo:spul-act,!cargo:spul-browser" }
           # Firefox takes three times as long to start as Chrome, and most
           # browser tests start one. These three take about as long as each
           # other.
