@@ -6,7 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -148,23 +148,39 @@ test("the report has each check that did not hold, and what was found", () => {
   assert.match(unknown, /Cut short: no such key/);
 });
 
-test("what an agent leaves running is stopped, and not waited for", async () => {
+test("what an agent leaves running is stopped, and not waited for", { timeout: 30_000 }, async () => {
   const mark = `mark-${process.pid}`;
-  const leaves = `const c = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "inherit" }); console.log(c.pid); c.unref();`;
-  const start = (code: string, limit: number) => runs(process.execPath, ["-e", code], { cwd: tmpdir(), env: { ...process.env, MARK: mark }, limit, mark });
-  // One that was killed may stay as a zombie, where nothing collects it.
-  const gone = (pid: string) => {
-    assert.match(pid, /^\d+$/);
-    if (existsSync(`/proc/${pid}/stat`)) assert.match(readFileSync(`/proc/${pid}/stat`, "utf8"), /\) Z /);
+  // What is left running holds a connection to here, which closes when it
+  // ends. /proc can still show it as running for a moment after that.
+  const server = createTcpServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const leaves = `
+    const socket = require("node:net").connect(${port}, "127.0.0.1", () => {
+      const left = ["-e", "setInterval(() => {}, 1000)"];
+      require("node:child_process").spawn(process.execPath, left, { detached: true, stdio: ["ignore", "inherit", "inherit", socket] }).unref();
+      console.log("left");
+      socket.unref();
+    });`;
+  const start = async (code: string, limit: number) => {
+    const connected = once(server, "connection") as Promise<[Socket]>;
+    const ended = await runs(process.execPath, ["-e", code], { cwd: tmpdir(), env: { ...process.env, MARK: mark }, limit, mark });
+    assert.match(ended.output, /^left$/m);
+    const [socket] = await connected;
+    if (process.platform === "linux" && !socket.closed) await once(socket.resume(), "close");
+    socket.destroy();
+    return ended;
   };
 
-  const left = await start(leaves, 60_000);
-  assert.deepEqual([left.stopped, left.error], [undefined, undefined]);
-  if (process.platform === "linux") gone(left.output.trim());
+  try {
+    const left = await start(leaves, 60_000);
+    assert.deepEqual([left.stopped, left.error], [undefined, undefined]);
 
-  const slow = await start(`${leaves} setInterval(() => {}, 1000);`, 1500);
-  assert.match(slow.stopped!, /it was stopped after/);
-  if (process.platform === "linux") gone(slow.output.trim());
+    const slow = await start(`${leaves} setInterval(() => {}, 1000);`, 3000);
+    assert.match(slow.stopped!, /it was stopped after/);
+  } finally {
+    server.close();
+  }
 });
 
 // What a task is judged by does not depend on the browser, so one is enough.
