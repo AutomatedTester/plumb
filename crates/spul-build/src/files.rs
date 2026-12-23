@@ -29,16 +29,48 @@ const INSTALLED: &[&str] = &[
     ".yarn-state.yml",
 ];
 
-/// The record of what is installed in `dir`, when `dir` is a `node_modules`
-/// that a package manager made. It stands for the packages, which can be
-/// thousands of files. A `node_modules` without one, such as a test's
-/// fixture, is code like any other.
-pub(crate) fn installed(dir: &Path) -> Option<PathBuf> {
-    if dir.file_name()? != "node_modules" {
-        return None;
+/// How those records name a package that comes from a directory on this
+/// machine. They do not say what is in it.
+const LOCAL: &[&str] = &[
+    "file:",
+    "link:",
+    "portal:",
+    "type: directory",
+    "\"link\": true",
+];
+
+/// The records of what is installed in `dir`, when `dir` is a `node_modules`
+/// that a package manager made. They stand for the packages, which can be
+/// thousands of files, so a package edited by hand after it was installed
+/// is not noticed. There can be two: pnpm leaves npm's behind.
+///
+/// Empty when the files have to be read: no record, as in a test's fixture,
+/// or one that names a package from a local directory.
+pub(crate) fn installed(dir: &Path) -> Vec<PathBuf> {
+    if dir.file_name() != Some("node_modules".as_ref()) {
+        return Vec::new();
     }
-    let mut records = INSTALLED.iter().map(|record| dir.join(record));
-    records.find(|record| record.is_file())
+    let records = INSTALLED.iter().map(|record| dir.join(record));
+    let records: Vec<_> = records.filter(|record| record.is_file()).collect();
+    let complete = |record: &PathBuf| {
+        std::fs::read_to_string(record).is_ok_and(|text| !names_local_package(&text))
+    };
+    if records.iter().all(complete) {
+        records
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether an install record names a package from a local directory. A word
+/// that only ends like one does not count: every pnpm record has
+/// `excludeLinksFromLockfile:`.
+fn names_local_package(record: &str) -> bool {
+    LOCAL.iter().any(|local| {
+        record
+            .match_indices(local)
+            .any(|(at, _)| !record[..at].ends_with(|c: char| c.is_alphanumeric()))
+    })
 }
 
 /// Every file under `dir`, sorted, following symlinked files. Skips
@@ -109,9 +141,11 @@ fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> Too
             if skip {
                 continue;
             }
-            match installed(&path) {
-                Some(record) => out.push(record),
-                None => visit(&path, markers, false, out)?,
+            let records = installed(&path);
+            if records.is_empty() {
+                visit(&path, markers, false, out)?;
+            } else {
+                out.extend(records);
             }
         } else if kind.is_file() {
             out.push(path);

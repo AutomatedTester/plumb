@@ -751,9 +751,11 @@ fn visit(dir: &Path, nested: &[PathBuf], top: bool, out: &mut Vec<PathBuf>) -> T
             if skipped(&path, top) || nested.contains(&path) {
                 continue;
             }
-            match files::installed(&path) {
-                Some(record) => out.push(record),
-                None => visit(&path, nested, false, out)?,
+            let records = files::installed(&path);
+            if records.is_empty() {
+                visit(&path, nested, false, out)?;
+            } else {
+                out.extend(records);
             }
         } else if kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             out.push(path);
