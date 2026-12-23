@@ -496,8 +496,8 @@ impl Driver {
         Ok(Report::from_items(items))
     }
 
-    /// What CI runs: build everything, then test everything, ignoring the
-    /// graph's skips.
+    /// What CI runs: build everything not built yet, then test everything,
+    /// ignoring the graph's skips and building anew what is tested.
     pub fn ci(&self) -> ToolResult<Report> {
         let mut items = self.build(&BuildRunParams::default())?.items;
         items.extend(
@@ -543,13 +543,7 @@ impl Driver {
     }
 
     pub(crate) fn config(&self) -> ToolResult<Config> {
-        let path = self.root.join("spul.toml");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text)
-                .map_err(|e| ToolError::Internal(format!("bad spul.toml: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(ToolError::Internal(format!("cannot read spul.toml: {e}"))),
-        }
+        Config::read(&self.root)
     }
 
     fn results_path(&self) -> PathBuf {
@@ -773,6 +767,22 @@ pub(crate) struct TargetConfig {
 }
 
 impl Config {
+    /// The `spul.toml` at `root`, empty when there is none.
+    pub(crate) fn read(root: &Path) -> ToolResult<Config> {
+        let path = root.join("spul.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|e| ToolError::Internal(format!("bad spul.toml: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(ToolError::Internal(format!("cannot read spul.toml: {e}"))),
+        }
+    }
+
+    /// The edges `[build.targets]` adds to a target.
+    pub(crate) fn deps_of(&self, target: &str) -> &[String] {
+        self.build.targets.get(target).map_or(&[], |t| &t.deps)
+    }
+
     /// Whether the graph has world nodes: there is a `[world]` table, or a
     /// target runs its tests in the world.
     fn uses_world(&self) -> bool {

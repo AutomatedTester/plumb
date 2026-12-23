@@ -31,19 +31,6 @@ pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The same, with the package's build output: `dist` and the like.
-pub fn walk_built(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
-    let mut out = walk(dir, markers)?;
-    for name in SKIP_DIRS.iter().filter(|n| **n != "node_modules") {
-        let output = dir.join(name);
-        if output.is_dir() {
-            visit(&output, &[], false, &mut out)?;
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 /// The manifests of the packages Spul builds: what a package is and needs.
 pub const MANIFESTS: &[&str] = &["package.json", "pyproject.toml", "Cargo.toml"];
 
@@ -112,7 +99,7 @@ fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> Too
     Ok(())
 }
 
-fn io(path: &Path, e: std::io::Error) -> ToolError {
+pub(crate) fn io(path: &Path, e: std::io::Error) -> ToolError {
     ToolError::Internal(format!("cannot read {}: {e}", path.display()))
 }
 

@@ -42,9 +42,9 @@ Or let Spul do it, as CI does: build `spul` with cargo (CI builds it with
 SPUL_BIN=$PWD/target/debug/spul ./target/debug/spul ci
 ```
 
-`spul ci` builds every Cargo, npm and Python target, runs every test, then
-runs the static checks: `cargo fmt --check`, clippy with warnings denied,
-doctests (nextest skips them), each npm package's `typecheck` script and
+`spul ci` builds every Cargo, npm and Python target, runs every test (an npm
+package is built again before its own), then runs the static checks: `cargo
+fmt --check`, clippy with warnings denied, doctests (nextest skips them), each npm package's `typecheck` script and
 `python -m compileall` over each Python project. A Python project is any
 directory whose `pyproject.toml` has a `[project]` table; Spul builds it
 the way Python projects are built, with no `package.json`: a virtual
@@ -54,6 +54,11 @@ project with no `[build-system]`), and its tests run with pytest, which is
 installed there when the project does not require it. `spul test`
 runs them too, except with `--affected`, or with a `--filter` that names what
 to keep.
+
+`spul build` skips an npm package that is as its last build from the same
+inputs left it. Those are the inputs in the build graph: a build that also
+reads a file outside its package, or an environment variable, needs it
+declared in `spul.toml`. `spul test --filter <package>` builds it anyway.
 
 `--filter` keeps the targets whose id contains its text: several with commas
 between them, less those of a term that starts with `!`. A filter of only

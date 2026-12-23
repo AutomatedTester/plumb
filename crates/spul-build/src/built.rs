@@ -5,9 +5,13 @@
 //! record of a build is every file of its package as the build left it, and
 //! a build that changed none there is not recorded: whatever it is for is
 //! somewhere Spul could not see it go missing.
+//!
+//! A build also reads what the packages it depends on built, which may have
+//! been out of date. Their files are in the record too, so a dependency
+//! built since has the package built again.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -32,21 +36,38 @@ struct Record {
     files: Files,
 }
 
-/// Each file of a package, and what tells one version of it from another
+/// Each file of some packages, and what tells one version of it from another
 /// without reading it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Files(BTreeMap<PathBuf, String>);
 
 impl Files {
-    /// Those of the package at `dir`, its output included, but not its
-    /// dependencies or the packages inside it.
-    pub(crate) fn of(dir: &Path, markers: &[&str]) -> ToolResult<Files> {
-        let files = files::walk_built(dir, markers)?.into_iter();
-        let stamped = files.map(|f| {
-            let stamp = f.metadata().map(|m| stamp(&m)).unwrap_or_default();
-            (f.strip_prefix(dir).unwrap_or(&f).to_path_buf(), stamp)
-        });
-        Ok(Files(stamped.collect()))
+    /// Those of the packages at `dirs`, their output included, but not
+    /// what is installed in them, or the packages inside them that are at
+    /// `packages`.
+    pub(crate) fn of(dirs: &[&Path], packages: &BTreeSet<&Path>) -> ToolResult<Files> {
+        let mut found = BTreeMap::new();
+        let mut todo: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| files::io(&dir, e))? {
+                let entry = entry.map_err(|e| files::io(&dir, e))?;
+                let path = entry.path();
+                let kind = entry.file_type().map_err(|e| files::io(&path, e))?;
+                if !kind.is_dir() {
+                    // Through a link: what it leads to is what a build reads.
+                    let stamp = path.metadata().map(|m| stamp(&m)).unwrap_or_default();
+                    found.insert(path, stamp);
+                    continue;
+                }
+                let name = entry.file_name();
+                let installed =
+                    name == "node_modules" || files::SKIP_ALWAYS.iter().any(|skip| name == *skip);
+                if !installed && !packages.contains(&*path) {
+                    todo.push(path);
+                }
+            }
+        }
+        Ok(Files(found))
     }
 }
 

@@ -16,6 +16,7 @@ use spul_protocol::{
 };
 
 use crate::built::{Built, Files};
+use crate::driver::Config;
 use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every package's hash.
@@ -25,10 +26,6 @@ pub const ROOT_INPUTS: &[&str] = &[
     "tsconfig.base.json",
     "tsconfig.json",
 ];
-
-/// What marks a package inside another, which is not its input. A Python
-/// project is the Python adapter's.
-const NESTED: &[&str] = &["package.json", "pyproject.toml"];
 
 /// Source extensions scanned for imports.
 pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -81,23 +78,7 @@ impl BuildAdapter for Npm {
         packages
             .iter()
             .map(|p| {
-                let files = files::walk(&p.dir, NESTED)?;
-                let mut deps: BTreeSet<String> = p
-                    .manifest
-                    .declared()
-                    .filter(|d| names.contains(d))
-                    .map(|d| format!("{PREFIX}{d}"))
-                    .collect();
-                for f in files.iter().filter(|f| is_source(f)) {
-                    let text = std::fs::read_to_string(f).unwrap_or_default();
-                    for spec in imports(&text) {
-                        if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
-                            deps.insert(format!("{PREFIX}{name}"));
-                        }
-                    }
-                }
-                deps.remove(&format!("{PREFIX}{}", p.name));
-                let mut inputs = files;
+                let (mut inputs, deps) = p.reads(&names)?;
                 inputs.extend(root_inputs.iter().cloned());
                 inputs.sort();
                 inputs.dedup();
@@ -189,6 +170,31 @@ struct Package {
     name: String,
     dir: PathBuf,
     manifest: Manifest,
+}
+
+impl Package {
+    /// The files of the package, and the targets among the packages `names`
+    /// that it declares or its sources import.
+    fn reads(&self, names: &BTreeSet<&str>) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
+        // A Python project inside a package is the Python adapter's.
+        let files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
+        let mut deps: BTreeSet<String> = self
+            .manifest
+            .declared()
+            .filter(|d| names.contains(d))
+            .map(|d| format!("{PREFIX}{d}"))
+            .collect();
+        for f in files.iter().filter(|f| is_source(f)) {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            for spec in imports(&text) {
+                if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
+                    deps.insert(format!("{PREFIX}{name}"));
+                }
+            }
+        }
+        deps.remove(&format!("{PREFIX}{}", self.name));
+        Ok((files, deps))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -338,6 +344,7 @@ impl Npm {
         hash: impl Fn(&str) -> Option<&'h str>,
     ) -> ToolResult<Vec<RunItem>> {
         let packages = self.packages()?;
+        let below = self.below(&packages)?;
         targets
             .iter()
             .map(|t| {
@@ -347,7 +354,7 @@ impl Npm {
                 if !p.manifest.scripts.contains_key("build") {
                     return Ok(skipped("no build script".into()));
                 }
-                Ok(match self.build_package(t, p, hash)? {
+                Ok(match self.build_package(t, p, hash, &packages, &below)? {
                     Build::Done => item(t, ItemOutcome::Pass, None),
                     Build::Unchanged => skipped(format!(
                         "unchanged at {}; built before",
@@ -359,11 +366,55 @@ impl Npm {
             .collect()
     }
 
+    /// Each package's target, with every target it depends on, directly or
+    /// not, by its manifest, its imports or `spul.toml`.
+    fn below(&self, packages: &[Package]) -> ToolResult<BTreeMap<String, BTreeSet<String>>> {
+        let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        let config = Config::read(&self.root)?;
+        let mut direct = BTreeMap::new();
+        for p in packages {
+            let id = format!("{PREFIX}{}", p.name);
+            let (_, mut deps) = p.reads(&names)?;
+            deps.extend(config.deps_of(&id).iter().cloned());
+            direct.insert(id, deps);
+        }
+        let all = |id: &String| {
+            let mut found = BTreeSet::new();
+            let mut todo: Vec<&String> = direct[id].iter().collect();
+            while let Some(dep) = todo.pop() {
+                if found.insert(dep.clone()) {
+                    todo.extend(direct.get(dep).into_iter().flatten());
+                }
+            }
+            found
+        };
+        Ok(direct.keys().map(|id| (id.clone(), all(id))).collect())
+    }
+
     /// Runs package `p`'s build script, unless it built these inputs, whose
-    /// hash is `hash`, and nothing in the package has changed since. With no
-    /// hash it always runs.
-    fn build_package(&self, target: &str, p: &Package, hash: Option<&str>) -> ToolResult<Build> {
-        let before = Files::of(&p.dir, NESTED)?;
+    /// hash is `hash`, and nothing in the package or in those it depends on
+    /// has changed since. It always runs with no hash, and when it depends
+    /// on a target of another adapter, whose output Spul does not know.
+    fn build_package(
+        &self,
+        target: &str,
+        p: &Package,
+        hash: Option<&str>,
+        packages: &[Package],
+        below: &BTreeMap<String, BTreeSet<String>>,
+    ) -> ToolResult<Build> {
+        let below = &below[target];
+        let hash = hash.filter(|_| below.iter().all(|t| t.starts_with(PREFIX)));
+        let mut read = vec![p.dir.as_path()];
+        for dep in below
+            .iter()
+            .filter(|t| *t != target && t.starts_with(PREFIX))
+        {
+            read.push(&find(packages, dep)?.dir);
+        }
+        let dirs = packages.iter().map(|p| p.dir.as_path()).collect();
+        let files = || Files::of(&read, &dirs);
+        let before = files()?;
         if hash.is_some_and(|h| self.built.has(target, h, &before)) {
             return Ok(Build::Unchanged);
         }
@@ -374,8 +425,7 @@ impl Npm {
             return Ok(Build::Failed(failure(&out)));
         }
         if let Some(hash) = hash {
-            let after = Files::of(&p.dir, NESTED)?;
-            self.built.add(target, hash, &before, after);
+            self.built.add(target, hash, &before, files()?);
         }
         Ok(Build::Done)
     }
@@ -384,6 +434,7 @@ impl Npm {
     /// sees it as `SPUL_DEP_HASH`.
     fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
         let packages = self.packages()?;
+        let below = self.below(&packages)?;
         let mut items = Vec::new();
         for t in targets {
             let p = find(&packages, t)?;
@@ -392,7 +443,7 @@ impl Npm {
             }
             // Tests import the package's build output, so build it first.
             if p.manifest.scripts.contains_key("build") {
-                if let Build::Failed(why) = self.build_package(t, p, dep_hash)? {
+                if let Build::Failed(why) = self.build_package(t, p, dep_hash, &packages, &below)? {
                     let why = format!("build failed: {why}");
                     items.push(item(t, ItemOutcome::Fail, Some(why)));
                     continue;
