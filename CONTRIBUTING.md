@@ -88,8 +88,8 @@ suite through it.
 CI runs `spul ci` once on Chrome and once on Firefox, both on Linux, each
 split with `--filter` into jobs that run side by side: the Rust tests, the
 skills' scenarios, and everything else. `.github/workflows/ci.yml` lists the
-parts. A pull request that does not touch the skills or their scenarios
-leaves out the plays with a step cut out, which run each night. A smaller
+parts. The plays of a skill with a step cut out have a job that runs for a
+pull request that touches the skills or their scenarios, and each night. A smaller
 macOS job runs `spul test --filter spul-act` in real Chrome, because typing
 selects a field's text with Command+A on a Mac.
 

@@ -1,20 +1,22 @@
 # Plays each of Spul's skills again with a step cut out, for each step its
-# scenario says is needed (examples/checkout/skills/README.md). A pull request
-# does so only when it touches the skills or what plays them; this runs them
-# all each night, in case something else changed what a step is worth.
+# scenario says is needed (examples/checkout/skills/README.md). ci.yml calls it
+# for a pull request that touches the skills or what plays them; this also runs
+# each night, in case something else changed what a step is worth. The plays of
+# the whole skills are in every CI run.
 name: Skills without a step
 
 on:
   schedule:
     - cron: "13 4 * * *" # nightly, 04:13 UTC
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: skills-replays
-  cancel-in-progress: false
+  group: skills-replays-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,8 +32,10 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           browser: chrome
-      - name: Play the skills, whole and with a step cut out
+      - name: Play the skills with a step cut out
         run: ./target/release/spul ci --filter npm:@spul/skill-scenarios
+        env:
+          SPUL_SKILL_REPLAYS: only
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
