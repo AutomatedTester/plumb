@@ -22,7 +22,7 @@ const WRITTEN = new Set(["node_modules", "dist", "target", ".venv", "__pycache__
  * a project's own build writes to it. */
 const BUILT = ["probe/node/dist", "probe/python/.venv", "examples/checkout/pricing/.venv"];
 /** The tables of plumb.toml that are about the parts left out. */
-const LEFT_OUT = /^\[(build\.targets\."(cargo:|component:|npm:@plumb\/(client|e2e|probe-conformance)")|components\.|world\.snapshots\.chose-checkout-fail\])/;
+const LEFT_OUT = /^\[(build\.targets\."(cargo:|component:|npm:@plumb\/(client|e2e|probe-conformance|skill-scenarios)")|components\.|world\.snapshots\.chose-checkout-fail\])/;
 
 const CHECKOUT = "examples/checkout/package.json";
 const SUITE_SCRIPT = 'node --test --test-timeout=300000 --test-force-exit "suite/**/*.e2e.ts"';
@@ -265,8 +265,7 @@ function config(text: string): string {
     skipping = table.startsWith("[[world.overrides]]") && table.includes('"@plumb/e2e::');
     return !skipping && !LEFT_OUT.test(table);
   });
-  // Plumb's skills are an input of the scenarios, which a project leaves out.
-  return kept.join("").replace('"cargo:plumb", ', "").replace(/^inputs = \["skills"\]\n/m, "");
+  return kept.join("").replace('"cargo:plumb", ', "");
 }
 
 /** `env` without what names another repository, as in a git hook. */

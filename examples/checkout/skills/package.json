@@ -1,0 +1,12 @@
+{
+  "name": "@plumb/skill-scenarios",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scenarios that play each skill Plumb ships for agents, on the checkout",
+  "type": "module",
+  "scripts": {
+    "lint": "node ../../../e2e/src/lint.ts .",
+    "test": "npm run lint && node --test --test-concurrency=1 --test-timeout=900000 --test-force-exit \"*.skill.ts\""
+  }
+}

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { after } from "node:test";
+import { after, test } from "node:test";
 import { PlumbError, PlumbFailure, Session, type ErrorKind } from "../../../client/ts/src/index.ts";
 import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { tapelessTest } from "./harness.ts";
@@ -72,13 +72,26 @@ export function scenario(skill: string, what: string, script: Scenario): void {
   const source = () => readFileSync(resolve(script.skills ?? SKILLS, skill, "SKILL.md"), "utf8");
 
   tapelessTest(`skill ${skill}: ${what}`, () => follow(source()));
-  // Which steps matter does not depend on the browser, so one is enough.
-  for (const step of process.env["PLUMB_BROWSER"] === "firefox" ? [] : script.needed) {
-    tapelessTest(`skill ${skill}: ${what}, not without "${step}"`, async () => {
+  const { steps, skip } = stepsToCut(script.needed, process.env);
+  for (const step of steps) {
+    const name = `skill ${skill}: ${what}, not without "${step}"`;
+    if (skip) {
+      test(name, { skip }, () => {});
+      continue;
+    }
+    tapelessTest(name, async () => {
       const failed = await follow(withoutStep(source(), step), step).then(() => undefined, (error: unknown) => error);
       fellShort(step, failed);
     });
   }
+}
+
+/** The steps to play a skill again without, and why those plays are skipped,
+ * if they are. Which steps matter does not depend on the browser, so one is
+ * enough. */
+export function stepsToCut(needed: string[], env: NodeJS.ProcessEnv): { steps: string[]; skip: string | false } {
+  const skip = env["PLUMB_SKILL_REPLAYS"] === "0" ? "PLUMB_SKILL_REPLAYS=0 leaves out the plays with a step cut out" : false;
+  return { steps: env["PLUMB_BROWSER"] === "firefox" ? [] : needed, skip };
 }
 
 /** What a play's `error` says of the skill. To the suite's harness a tool

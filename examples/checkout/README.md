@@ -115,7 +115,7 @@ not root, and ports 4001 and 4002 free. The `whole: ...` tests also need
 `skills/` holds a scenario for each skill Plumb ships for agents: a scripted
 agent follows the skill in a copy of the checkout with a seeded bug, and must
 reach the end state. [skills/README.md](skills/README.md) says how to write
-one. `npm test` runs them after the suite.
+one. They are a package of their own: `npm test -w @plumb/skill-scenarios`.
 
 ## The cart service
 

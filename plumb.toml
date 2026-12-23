@@ -42,13 +42,26 @@ env = [
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
 # own server (PLUMB_POSTGRES_BIN, or one found on the machine) and run the
 # pricing service from the environment py:checkout-pricing builds. Its API
-# tests run both services with their probes, and its scenarios play the skills.
+# tests run both services with their probes.
 [build.targets."npm:@plumb/checkout"]
-inputs = ["skills"]
 deps = ["cargo:plumb", "py:checkout-pricing", "npm:@plumb/probe-node", "py:plumb-probe"]
 world = true
 env = [
   "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES",
+  "PLUMB_PROBE_NODE", "PLUMB_PROBE_PYTHON",
+  "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
+]
+
+# The scenarios that play each skill in skills/ on a copy of the checkout, its
+# suite, client and probes included. PLUMB_SKILL_REPLAYS=0 leaves out the
+# plays with a step cut out.
+[build.targets."npm:@plumb/skill-scenarios"]
+inputs = ["skills"]
+deps = ["cargo:plumb", "npm:@plumb/checkout", "npm:@plumb/client", "npm:@plumb/probe-node", "py:checkout-pricing", "py:plumb-probe"]
+world = true
+env = [
+  "PLUMB_BIN", "PLUMB_BROWSER", "PLUMB_POSTGRES_BIN", "PLUMB_REQUIRE_POSTGRES", "PLUMB_SKILL_REPLAYS",
   "PLUMB_PROBE_NODE", "PLUMB_PROBE_PYTHON",
   "PLUMB_CHROMEDRIVER", "PLUMB_CHROME", "PLUMB_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
   "PLUMB_FIREFOX", "PLUMB_FIREFOX_ARGS", "PLUMB_GECKODRIVER",
