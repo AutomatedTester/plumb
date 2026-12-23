@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:60d75966f251e45811b61c2e991665664ee7311831a9bf6f285aa35e8fd29c69
+# spul:generated sha256:810375ca7d8efa4d0a6434a963938f8406c594740b8263e999825bec6aa4dbe8
 name: spul-gap-closer
 description: "Turns what a change left untested into tests, by using the app and promoting what it did. Use after a change to an app's code, before calling the change done. Give it the branch or commit the change started from, and what the change is for."
 tools: Read, Grep, Glob, mcp__spul-gap-closer__build_run, mcp__spul-gap-closer__test_run, mcp__spul-gap-closer__graph_gaps, mcp__spul-gap-closer__handle_read, mcp__spul-gap-closer__session_new, mcp__spul-gap-closer__session_fork, mcp__spul-gap-closer__app_open, mcp__spul-gap-closer__act_perform, mcp__spul-gap-closer__tree_get, mcp__spul-gap-closer__assert_state, mcp__spul-gap-closer__assert_history, mcp__spul-gap-closer__timeline_query, mcp__spul-gap-closer__session_promote, mcp__spul-gap-closer__session_end

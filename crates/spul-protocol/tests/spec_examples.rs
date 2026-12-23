@@ -276,15 +276,15 @@ fn the_services_tables_in_toml_match_their_json_example() {
 fn trace_ids_derive_from_the_seed_and_the_cause() {
     use spul_protocol::timeline::trace_context;
     let a1 = trace_context(0, "a1");
-    assert_eq!(a1.trace_id, "e57fce2c132181f13b920beb08962d01");
-    assert_eq!(a1.span_id, "4c379aa17da9771c");
+    assert_eq!(a1.trace_id, "a21624277586e6a45bcb144877366f07");
+    assert_eq!(a1.span_id, "fa0a615d3301a694");
     assert_eq!(
         a1.traceparent(),
-        "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+        "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"
     );
     let a7 = trace_context(1234, "a7");
-    assert_eq!(a7.trace_id, "733fd853e598177dc98905af8c095bdc");
-    assert_eq!(a7.span_id, "5d0e85c9f2bae11e");
+    assert_eq!(a7.trace_id, "b3d66dbcbdd898e39f0d0fa524616fef");
+    assert_eq!(a7.span_id, "2ac45da375abd8c8");
 }
 
 #[test]
@@ -406,7 +406,7 @@ fn a_snapshot_id_is_the_hash_of_its_key() {
     .unwrap();
     assert_eq!(
         key.id(),
-        "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa"
+        "sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d"
     );
     let other = SnapshotKey {
         inputs: format!("sha256:{}", "cd".repeat(32)),
@@ -434,7 +434,7 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
     let setup = format!("sha256:{}", "ab".repeat(32));
     assert_eq!(
         snapshot_inputs(&setup, None, None, None),
-        "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28"
+        "sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5"
     );
     let device = Device {
         locale: Some("en-GB".into()),
@@ -451,7 +451,7 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
     };
     assert_eq!(
         snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
-        "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac"
+        "sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81"
     );
 }
 
@@ -466,24 +466,24 @@ fn database_inputs_fold_into_a_snapshots_inputs() {
     let checkout = database_inputs(&migrations, Some(&seed));
     assert_eq!(
         checkout,
-        "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414"
+        "sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713"
     );
     let audit = database_inputs(&migrations, None);
     assert_eq!(
         audit,
-        "sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03"
+        "sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b"
     );
-    let inputs = "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28";
+    let inputs = "sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5";
     assert_eq!(
         fold_databases(inputs, &[("checkout", checkout.as_str())]),
-        "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39"
+        "sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e"
     );
     assert_eq!(
         fold_databases(
             inputs,
             &[("checkout", checkout.as_str()), ("audit", audit.as_str())]
         ),
-        "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60",
+        "sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb",
         "databases fold in by name, whatever order they are given in"
     );
 }

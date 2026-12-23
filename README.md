@@ -1,23 +1,23 @@
 # Spul
 
 One tool for building and testing web and mobile apps, including the
-services behind them. Spul replaces each guess a test makes with a fact:
-the app says when it is settled, the tool owns time, network and data, and
-every run is recorded.
+services behind them. Spul, said "spool", replaces each guess a test
+makes with a fact: the app says when it is settled, the tool owns time,
+network and data, and every run is recorded.
 
 Goal: Spul builds and tests Spul.
 
 ## Layout
 
 ```
-crates/spul/            the spul binary: daemon + CLI
-crates/spul-protocol/   protocol and timeline types, checked against spec/
-crates/spul-daemon/     JSON-RPC over WebSocket, sessions, mock server
-crates/spul-timeline/   append-only, content-addressed run timeline
-crates/spul-browser/    WebDriver BiDi driver and endpoint
-crates/spul-semantic/   semantic tree and locator resolution
-crates/spul-act/        actions, settling and assertions
-crates/spul-build/      build driver and hashed dependency graph
+crates/spul/             the spul binary: daemon + CLI
+crates/spul-protocol/    protocol and timeline types, checked against spec/
+crates/spul-daemon/      JSON-RPC over WebSocket, sessions, mock server
+crates/spul-timeline/    append-only, content-addressed run timeline
+crates/spul-browser/     WebDriver BiDi driver and endpoint
+crates/spul-semantic/    semantic tree and locator resolution
+crates/spul-act/         actions, settling and assertions
+crates/spul-build/       build driver and hashed dependency graph
 docs/                    guides for teams that adopt Spul
 spec/                    JSON Schemas for the protocol and the timeline
 client/ts/               thin TypeScript client

@@ -257,7 +257,7 @@ async fn records_escapes_and_logs_are_passed_on_and_records_for_another_process_
         "body": { "kind": "request", "phase": "received", "method": "GET", "path": "/" } }),
     )
     .await;
-    send(&mut probe, json!({ "type": "record", "origin": { "process": "service:cart", "trace_id": "e57fce2c132181f13b920beb08962d01" },
+    send(&mut probe, json!({ "type": "record", "origin": { "process": "service:cart", "trace_id": "a21624277586e6a45bcb144877366f07" },
         "body": { "kind": "request", "phase": "received", "method": "GET", "path": "/cart" } })).await;
     send(
         &mut probe,

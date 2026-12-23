@@ -57,7 +57,7 @@ test("the fixtures include a run in a gated world on a virtual clock", () => {
 test("the fixtures include a run whose services, queries and spans share an action's trace", () => {
   const events = readFileSync(join(timelines, "discount-fail", "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { stream: string; origin: { process: string; trace_id?: string } });
   const processes = new Set(events.map((e) => e.origin.process));
-  assert.deepEqual([...processes].sort(), ["browser", "spul", "service:cart", "service:pricing"]);
+  assert.deepEqual([...processes].sort(), ["browser", "service:cart", "service:pricing", "spul"]);
   const traces = new Set(events.filter((e) => e.stream === "service" || e.stream === "span").map((e) => e.origin.trace_id));
   assert.equal(traces.size, 1);
 });

@@ -4,6 +4,6 @@
   "stream": "network",
   "run": "r9",
   "cause": "a1",
-  "origin": { "process": "service:cart", "trace_id": "e57fce2c132181f13b920beb08962d01" },
+  "origin": { "process": "service:cart", "trace_id": "a21624277586e6a45bcb144877366f07" },
   "body": { "phase": "request", "request": "w3", "method": "POST", "url": "http://pricing.spul.test/quote" }
 }

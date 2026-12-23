@@ -216,7 +216,7 @@ Each service has its own database, so migrations live under
 ## Building and testing
 
 ```sh
-spul build py:checkout-pricing npm:@spul/checkout   # pricing/.venv for the pricing service, dist/web for the web client
+spul build py:checkout-pricing npm:@spul/checkout    # pricing/.venv for the pricing service, dist/web for the web client
 spul test --filter checkout-pricing                  # the pricing service's unit tests, with pytest
 npm test -w @spul/checkout                           # the lint, both services against a real Postgres, then the suite
 ```

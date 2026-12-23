@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:39342b2fabfd040bcf8aeec634e21f3c4c7c4fd04f6f34f3c1e84832fd3fe65e
+# spul:generated sha256:33c7cd51939e274dc6d13d8b5d0c6a1b9fe1f968ceb985e32bb3371318b6067f
 name: spul-probe-service
 description: "Give a service its Spul probe, so that runs record what it does and tests wait until it is done. Use when a run says a service has no probe, when Spul refuses a check because nothing records what a service does, or when you add a Node.js or Python service to spul.toml."
 license: Apache-2.0
