@@ -9,7 +9,7 @@ use std::{path::PathBuf, process::ExitCode};
 use clap::{Parser, Subcommand};
 use spul_bench::{
     checkout, ci_job, compare, machine,
-    measure::{Dirs, Measure},
+    measure::{Dirs, Kept, Measure},
     nightly, report,
     spul::Spul,
     turns::Turns,
@@ -145,6 +145,7 @@ async fn measure(args: MeasureArgs) -> Result<u8, String> {
         measured_at: spul_bench::now(args.at, &ours).await?,
         machine: machine::here()?,
     };
+    let mut kept = Kept::default();
     let mut code = report::PASSED;
     let mut measured_any = false;
     for (id, budget) in &config.budgets {
@@ -161,11 +162,12 @@ async fn measure(args: MeasureArgs) -> Result<u8, String> {
             let label = report::label(id, place.as_deref());
             let spul = Spul {
                 binary: binary.clone(),
+                checkout: tested.clone(),
                 browser: place,
             };
             let n = args.samples.unwrap_or_else(|| how.usual_samples());
             let measured = how
-                .take(&spul, dirs, budget.unit, n, &Turns::default())
+                .take(&spul, dirs, &mut kept, budget.unit, n, &Turns::default())
                 .await
                 .and_then(|samples| spul_bench::result(id, budget, &samples, &run));
             match measured {

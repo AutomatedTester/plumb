@@ -107,7 +107,10 @@ cargo build --release -p spul -p spul-bench
 ```
 
 It edits files in this repository to time an edit, and puts them back. Keep
-the machine quiet while it runs. `--out FILE` keeps the results. How each
+the machine quiet while it runs. `--out FILE` keeps the results. What it runs
+here is recorded under `target/spul/timelines` with everything else; to measure
+other code, or to keep yours apart, build it in a worktree and give that to
+`--of DIR`. How each
 budget is measured, and how a new adapter adds its sample project, is in
 `crates/spul-bench/measures.toml`.
 
