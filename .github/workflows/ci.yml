@@ -130,17 +130,18 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           browser: ${{ matrix.browser }}
-      - id: base
-        uses: ./.github/actions/speed-base
+      - id: commits
+        uses: ./.github/actions/speed-checkouts
         with:
           base: HEAD^1
       - name: Measure the pull request and its base in turn
         env:
-          BASE: ${{ steps.base.outputs.dir }}
+          OURS: ${{ steps.commits.outputs.ours }}
+          BASE: ${{ steps.commits.outputs.base }}
           BUDGETS: ${{ matrix.budgets }}
         # BUDGETS is one or two words of the matrix above.
         run: |
-          ./target/release/spul-bench compare --base "$BASE" $BUDGETS \
+          ./target/release/spul-bench compare --repo "$OURS" --base "$BASE" $BUDGETS \
             --report "$GITHUB_STEP_SUMMARY" --out target/spul/logs/comparisons.jsonl
       - name: Keep every sample
         if: always()

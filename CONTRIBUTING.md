@@ -116,7 +116,8 @@ budget is measured, and how a new adapter adds its sample project, is in
 
 `spul-bench compare` judges a change as CI does: it measures your checkout
 and its base in turn, and says which budgets the change breaks. The base
-needs a checkout and a release build of its own:
+needs a checkout and a release build of its own. Keep
+the two alike: packages installed in only one of them make it slower.
 
 ```sh
 git worktree add ../spul-base "$(git merge-base HEAD origin/trunk)"
