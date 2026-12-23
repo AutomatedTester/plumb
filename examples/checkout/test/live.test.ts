@@ -148,7 +148,7 @@ test("the report has each check that did not hold, and what was found", () => {
   assert.match(unknown, /Cut short: no such key/);
 });
 
-test("what an agent leaves running is stopped, and not waited for", { timeout: 30_000 }, async () => {
+test("what an agent leaves running is stopped, and not waited for", { timeout: 30_000 }, async (t) => {
   const mark = `mark-${process.pid}`;
   // What is left running holds a connection to here, which closes when it
   // ends. /proc can still show it as running for a moment after that.
@@ -157,7 +157,7 @@ test("what an agent leaves running is stopped, and not waited for", { timeout: 3
   const { port } = server.address() as AddressInfo;
   const leaves = `
     const socket = require("node:net").connect(${port}, "127.0.0.1", () => {
-      const left = ["-e", "setInterval(() => {}, 1000)"];
+      const left = ["-e", "setTimeout(() => {}, 60_000)"];
       require("node:child_process").spawn(process.execPath, left, { detached: true, stdio: ["ignore", "inherit", "inherit", socket] }).unref();
       console.log("left");
       socket.unref();
@@ -167,8 +167,11 @@ test("what an agent leaves running is stopped, and not waited for", { timeout: 3
     const ended = await runs(process.execPath, ["-e", code], { cwd: tmpdir(), env: { ...process.env, MARK: mark }, limit, mark });
     assert.match(ended.output, /^left$/m);
     const [socket] = await connected;
-    if (process.platform === "linux" && !socket.closed) await once(socket.resume(), "close");
-    socket.destroy();
+    try {
+      if (process.platform === "linux" && !socket.closed) await once(socket.resume(), "close", { signal: t.signal });
+    } finally {
+      socket.destroy();
+    }
     return ended;
   };
 
