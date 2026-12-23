@@ -732,7 +732,8 @@ fn skipped(dir: &Path, top: bool) -> bool {
 
 /// Every file of the project under `dir`, sorted: its sources, tests and
 /// manifest, without environments, caches, build output or nested
-/// projects.
+/// projects. npm packages installed below it count as the record of what is
+/// installed.
 fn inputs(dir: &Path, nested: &[PathBuf]) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     visit(dir, nested, true, &mut out)?;
@@ -747,8 +748,12 @@ fn visit(dir: &Path, nested: &[PathBuf], top: bool, out: &mut Vec<PathBuf>) -> T
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io(&path, e))?;
         if kind.is_dir() {
-            if !skipped(&path, top) && !nested.contains(&path) {
-                visit(&path, nested, false, out)?;
+            if skipped(&path, top) || nested.contains(&path) {
+                continue;
+            }
+            match files::installed(&path) {
+                Some(record) => out.push(record),
+                None => visit(&path, nested, false, out)?,
             }
         } else if kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             out.push(path);

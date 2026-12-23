@@ -20,10 +20,32 @@ pub const SKIP_ALWAYS: &[&str] = &[
     ".pytest_cache",
 ];
 
+/// Where npm, pnpm and Yarn write down which packages they installed, inside
+/// the `node_modules` they made.
+const INSTALLED: &[&str] = &[
+    ".package-lock.json",
+    ".pnpm/lock.yaml",
+    ".yarn-integrity",
+    ".yarn-state.yml",
+];
+
+/// The record of what is installed in `dir`, when `dir` is a `node_modules`
+/// that a package manager made. It stands for the packages, which can be
+/// thousands of files. A `node_modules` without one, such as a test's
+/// fixture, is code like any other.
+pub(crate) fn installed(dir: &Path) -> Option<PathBuf> {
+    if dir.file_name()? != "node_modules" {
+        return None;
+    }
+    let mut records = INSTALLED.iter().map(|record| dir.join(record));
+    records.find(|record| record.is_file())
+}
+
 /// Every file under `dir`, sorted, following symlinked files. Skips
 /// [`SKIP_DIRS`] directly under `dir`, [`SKIP_ALWAYS`] anywhere, and
 /// subdirectories holding any of the `markers` files (another package's
-/// root). No markers skip no subdirectory.
+/// root). No markers skip no subdirectory. Packages installed further down
+/// count as the record of what is installed.
 pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     visit(dir, markers, true, &mut out)?;
@@ -84,8 +106,12 @@ fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> Too
             let skip = SKIP_ALWAYS.contains(&name.as_ref())
                 || (top && SKIP_DIRS.contains(&name.as_ref()))
                 || markers.iter().any(|m| path.join(m).is_file());
-            if !skip {
-                visit(&path, markers, false, out)?;
+            if skip {
+                continue;
+            }
+            match installed(&path) {
+                Some(record) => out.push(record),
+                None => visit(&path, markers, false, out)?,
             }
         } else if kind.is_file() {
             out.push(path);
