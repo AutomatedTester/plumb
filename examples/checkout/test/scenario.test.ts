@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SpulError, SpulToolError, type RunResult } from "../../../client/ts/src/index.ts";
-import { fellShort, ledTo, scenario, stepsToCut } from "../harness/scenario.ts";
+import { fellShort, ledTo, scenario, skipWhole, stepsToCut } from "../harness/scenario.ts";
 import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Stuck } from "../harness/skill.ts";
 
@@ -36,10 +36,17 @@ scenario("spul-sample", "a reworded refusal breaks its test", {
 test("each needed step is cut out in turn, on one browser, unless told not to", () => {
   const steps = ["Dance", "Bow"];
   assert.deepEqual(stepsToCut(steps, {}), { steps, skip: false });
+  assert.deepEqual(stepsToCut(steps, { SPUL_SKILL_REPLAYS: "only" }), { steps, skip: false });
   assert.deepEqual(stepsToCut(steps, { SPUL_BROWSER: "firefox" }), { steps: [], skip: false });
   const { steps: named, skip } = stepsToCut(steps, { SPUL_SKILL_REPLAYS: "0" });
   assert.deepEqual(named, steps, "they are named, so a run says what it left out");
   assert.match(String(skip), /SPUL_SKILL_REPLAYS/);
+});
+
+test("the skill is played whole unless only its replays are asked for", () => {
+  assert.equal(skipWhole({}), false);
+  assert.equal(skipWhole({ SPUL_SKILL_REPLAYS: "0" }), false);
+  assert.match(String(skipWhole({ SPUL_SKILL_REPLAYS: "only" })), /SPUL_SKILL_REPLAYS/);
 });
 
 test("a play without a needed step has to fall short, and for want of it", () => {

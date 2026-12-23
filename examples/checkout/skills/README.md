@@ -51,7 +51,8 @@ harness plays the skill again without each of them, and that play must fall
 short. Each costs a play, so list the steps whose loss would show only in what
 the agent ends up with. A step that is gone from the skill is found without
 that: the scenario still has a move for it. These plays are for one browser,
-and Firefox leaves them out. `SPUL_SKILL_REPLAYS=0` skips them.
+and Firefox leaves them out. `SPUL_SKILL_REPLAYS=0` skips them, and `only`
+skips the plays of the whole skill instead.
 
 `harness/scenario.ts` has the whole interface, and `test/scenario.test.ts` a
 small example.

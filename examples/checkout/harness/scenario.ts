@@ -71,19 +71,23 @@ export function scenario(skill: string, what: string, script: Scenario): void {
   };
   const source = () => readFileSync(resolve(script.skills ?? SKILLS, skill, "SKILL.md"), "utf8");
 
-  tapelessTest(`skill ${skill}: ${what}`, () => follow(source()));
+  const register = (name: string, skip: string | false, fn: () => Promise<void>): void => {
+    if (skip) test(name, { skip }, () => {});
+    else tapelessTest(name, fn);
+  };
   const { steps, skip } = stepsToCut(script.needed, process.env);
+  register(`skill ${skill}: ${what}`, skipWhole(process.env), () => follow(source()));
   for (const step of steps) {
-    const name = `skill ${skill}: ${what}, not without "${step}"`;
-    if (skip) {
-      test(name, { skip }, () => {});
-      continue;
-    }
-    tapelessTest(name, async () => {
+    register(`skill ${skill}: ${what}, not without "${step}"`, skip, async () => {
       const failed = await follow(withoutStep(source(), step), step).then(() => undefined, (error: unknown) => error);
       fellShort(step, failed);
     });
   }
+}
+
+/** Why the plays of a whole skill are skipped, if they are. */
+export function skipWhole(env: NodeJS.ProcessEnv): string | false {
+  return env["SPUL_SKILL_REPLAYS"] === "only" && "SPUL_SKILL_REPLAYS=only leaves out the plays of a whole skill";
 }
 
 /** The steps to play a skill again without, and why those plays are skipped,

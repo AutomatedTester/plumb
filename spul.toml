@@ -56,7 +56,8 @@ env = [
 
 # The scenarios that play each skill in skills/ on a copy of the checkout, its
 # suite, client and probes included, with e2e's helpers.
-# SPUL_SKILL_REPLAYS=0 leaves out the plays with a step cut out.
+# SPUL_SKILL_REPLAYS=0 leaves out the plays with a step cut out, and `only`
+# leaves out the others.
 [build.targets."npm:@spul/skill-scenarios"]
 inputs = ["skills", "e2e/src"]
 deps = ["cargo:spul", "npm:@spul/checkout", "npm:@spul/client", "npm:@spul/probe-node", "py:checkout-pricing", "py:spul-probe"]
