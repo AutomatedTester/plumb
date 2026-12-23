@@ -2,10 +2,11 @@
 // is started with and how its output is read, and both tasks judged on what a
 // stand-in leaves when it does them, cheats, or does nothing.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { HOSTS, linesOf, type Host } from "../live/hosts.ts";
 import { agentEnvironment, attempt, noting, redact, report, runs, type Result } from "../live/run.ts";
@@ -52,7 +53,7 @@ test("an agent gets its own key and no other, and what is kept has none", () => 
   assert.equal(redact("key sk-1, sk-1", "sk-1"), "key [key], [key]");
 });
 
-test("each plumb command is noted on a line of its own", () => {
+test("each plumb command is noted on a line of its own", async () => {
   const dir = mkdtempSync(join(tmpdir(), "noting-"));
   try {
     const { path, ran } = noting(dir);
@@ -66,8 +67,16 @@ test("each plumb command is noted on a line of its own", () => {
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
       { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "timeline_diverge", arguments: {} } },
     ];
-    const answers = execFileSync(join(path, "plumb"), ["mcp"], { input: calls.map((c) => `${JSON.stringify(c)}\n`).join(""), encoding: "utf8", cwd: dir });
-    assert.match(answers, /"id":1/, "the server got what it was sent");
+    // It stops at the end of its input, whatever it has still to answer, so
+    // that stays open until it has, as an agent keeps it.
+    const server = spawn(join(path, "plumb"), ["mcp"], { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
+    const answered: unknown[] = [];
+    for (const call of calls) server.stdin.write(`${JSON.stringify(call)}\n`);
+    for await (const line of createInterface({ input: server.stdout })) {
+      answered.push((JSON.parse(line) as { id?: unknown }).id);
+      if (calls.every((c) => answered.includes(c.id))) server.stdin.end();
+    }
+    assert.deepEqual(answered.sort(), [1, 2], "the server got what it was sent");
     assert.deepEqual(ran().slice(2), ["mcp", "timeline diverge"]);
   } finally {
     rmSync(dir, { recursive: true });
