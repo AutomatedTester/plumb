@@ -385,12 +385,12 @@ var __plumbIdle = (() => {
     const clearTimeout = win.clearTimeout.bind(win);
     const frame = nextFrame(win, raf, setTimeout);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
-    if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+    if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
     trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
     if (getAnimations) {
       tracker.addCheck(() => {
-        if (clock.virtual) return [];
+        if (clock.virtual || win.document?.hidden) return [];
         const running = (win.document?.getAnimations?.() ?? []).some(
           (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
         );
@@ -400,7 +400,7 @@ var __plumbIdle = (() => {
     }
     installInputs(win, tracker, isChild, later, setTimeout);
   }
-  function trackTimers(win, tracker, setTimeout, clearTimeout, raf) {
+  function trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame) {
     const timers = /* @__PURE__ */ new Map();
     let inTimer = false;
     const nativeSetTimeout = setTimeout;
@@ -451,6 +451,7 @@ var __plumbIdle = (() => {
         }
       });
       frames.set(id, end);
+      frame(end);
       return id;
     };
     win.cancelAnimationFrame = (id) => {

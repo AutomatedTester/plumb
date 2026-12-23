@@ -536,15 +536,16 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   const frame = nextFrame(win, raf, setTimeout);
   const later = (cb: () => void) =>
     isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
-  if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+  if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
 
   trackImages(win, tracker, later);
 
   const getAnimations = win.document?.getAnimations;
   if (getAnimations) {
     tracker.addCheck(() => {
-      // The virtual clock pauses animations and moves them itself.
-      if (clock.virtual) return [];
+      // The virtual clock pauses animations and moves them itself, and a
+      // hidden page draws none.
+      if (clock.virtual || win.document?.hidden) return [];
       const running = (win.document?.getAnimations?.() ?? []).some(
         (a) =>
           a.playState === "running" &&
@@ -568,6 +569,7 @@ function trackTimers(
   setTimeout: (cb: () => void, ms?: number) => number,
   clearTimeout: (id: number | undefined) => void,
   raf: (cb: (t: number) => void) => number,
+  frame: (cb: () => void) => void,
 ): void {
   const timers = new Map<number, () => void>();
   let inTimer = false;
@@ -620,6 +622,8 @@ function trackTimers(
       }
     });
     frames.set(id, end);
+    // Asked for after the page's own, so in the same frame it comes later.
+    frame(end);
     return id;
   };
   win.cancelAnimationFrame = (id) => {
