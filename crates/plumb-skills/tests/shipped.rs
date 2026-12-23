@@ -67,41 +67,59 @@ fn what_is_written_out_is_marked_and_has_no_reference_left() {
 }
 
 /// Outside a code span, a command runs into the sentence around it, and
-/// Markdown takes its `<run>` for an HTML tag and shows nothing.
+/// Markdown takes `<run>` for an HTML tag and shows nothing.
 #[test]
-fn every_reference_in_prose_is_in_a_code_span() {
+fn every_reference_and_placeholder_in_prose_is_in_a_code_span() {
     let mut bare = Vec::new();
     let block = std::iter::once(&SHIPPED.block);
     for (path, text) in SHIPPED.skills.iter().chain(SHIPPED.subagents).chain(block) {
-        let mut fenced = false;
+        let mut fence = None;
         let mut code = false;
         for (i, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with("```") {
-                fenced = !fenced;
-                continue;
+            let start = line.trim_start().get(..3);
+            if let Some(mark @ ("```" | "~~~")) = start {
+                if fence.is_none() {
+                    fence = Some(mark);
+                    continue;
+                } else if fence == Some(mark) {
+                    fence = None;
+                    continue;
+                }
             }
-            if fenced {
+            if fence.is_some() {
                 continue;
             }
             // A reference, and so its code span, may go over a line's end.
             for (n, part) in line.split('`').enumerate() {
                 code ^= n > 0;
-                if code {
-                    continue;
-                }
-                for kind in ["tool", "param", "call", "field", "value", "command"] {
-                    if part.contains(&format!("{{{{{kind} ")) {
-                        bare.push(format!("{path}:{}: {{{{{kind} ...}}}}", i + 1));
-                    }
+                if !code {
+                    let found = shows_badly(part);
+                    bare.extend(found.map(|what| format!("{path}:{}: {what}", i + 1)));
                 }
             }
         }
         assert!(
-            !fenced && !code,
+            fence.is_none() && !code,
             "{path}: a code span or a block is left open"
         );
     }
     assert!(bare.is_empty(), "\n{}", bare.join("\n"));
+}
+
+/// Each reference and `<word>` in `prose` that belongs in a code span. The
+/// name of a skill reads well without one.
+fn shows_badly(prose: &str) -> impl Iterator<Item = String> + '_ {
+    let references = prose.split("{{").skip(1).filter_map(|after| {
+        let kind = after.split_whitespace().next()?;
+        let named = ["tool", "param", "call", "field", "value", "command"].contains(&kind);
+        named.then(|| format!("{{{{{kind} ...}}}}"))
+    });
+    let placeholders = prose.split('<').skip(1).filter_map(|after| {
+        let (word, _) = after.split_once('>')?;
+        let named = word.starts_with(|c: char| c.is_ascii_alphabetic());
+        named.then(|| format!("<{word}>"))
+    });
+    references.chain(placeholders)
 }
 
 /// Renaming anything the skills use breaks them, in the same pull request.
