@@ -16,8 +16,8 @@ const test = (name: string, fn: (t: TestContext) => Promise<void>) => nodeTest(n
 
 const START = 946684800000;
 // The trace of cause a1 with seed 0 (spec/services.md).
-const TRACE_ID = "e57fce2c132181f13b920beb08962d01";
-const SPAN_ID = "4c379aa17da9771c";
+const TRACE_ID = "a21624277586e6a45bcb144877366f07";
+const SPAN_ID = "fa0a615d3301a694";
 const TRACEPARENT = `00-${TRACE_ID}-${SPAN_ID}-01`;
 
 // One Postgres server for the query checks, when there is one to start.
