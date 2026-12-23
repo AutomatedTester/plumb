@@ -44,6 +44,9 @@ pub struct Reached {
     /// Its tests, as its last run named them; `None` when it has not been
     /// run here, so whether it has any is not known.
     pub tests: Option<Vec<String>>,
+    /// Those that passed on the working tree as it is, and share no name
+    /// with one that was skipped.
+    pub passing: Vec<String>,
     /// How long those tests took, where the adapter could tell.
     pub took: Option<Duration>,
     /// Whether they have run on the working tree as it is.
@@ -140,6 +143,11 @@ impl Driver {
                         hash: node.hash.clone(),
                         changes: changes.iter().map(|c| c.to_string()).collect(),
                         tests: last.map(|r| r.items.iter().map(|i| i.name.clone()).collect()),
+                        passing: last
+                            .filter(|r| r.hash == node.hash)
+                            .iter()
+                            .flat_map(|r| r.passing())
+                            .collect(),
                         took: last.and_then(|r| r.millis).map(Duration::from_millis),
                         ran: last.is_some_and(|r| r.hash == node.hash),
                         passed: last.is_some_and(|r| {

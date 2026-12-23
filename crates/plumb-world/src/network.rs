@@ -208,7 +208,12 @@ struct State {
     /// The requests, by id and redirect count, whose bodies are being read to
     /// decide what answers them.
     reading: HashSet<(String, u64)>,
-    /// Told once one of those has its verdict.
+    /// The requests, by id and redirect count, that the task has heard fail.
+    /// It hears of a request before its error, so each of these has its
+    /// verdict if the gate held it. `None` until the task starts: an open
+    /// world has none.
+    failed: Option<HashSet<(String, u64)>>,
+    /// Told each time one is added to those, and once the task ends.
     decided: Option<Decided>,
     /// Fixtures added while gating, for the task to hand its gate before
     /// it decides the next request.
@@ -280,8 +285,9 @@ impl std::fmt::Debug for Tracer {
 impl Verdicts {
     /// The gate's decision for a request, by its id and redirect count.
     /// A decision is in place before the browser is told it, so once the
-    /// browser sends a response or an error for a request it holds, its
-    /// verdict is here. `None` for a request the gate never held.
+    /// browser sends a response for a request it holds, its verdict is here.
+    /// So it is for an error, unless the page gave up on the request: see
+    /// [`Verdicts::deciding`]. `None` for a request the gate never held.
     pub fn of(&self, request: &str, redirect_count: u64) -> Option<Handled> {
         lock(&self.0)
             .handled
@@ -291,12 +297,17 @@ impl Verdicts {
             .cloned()
     }
 
-    /// Whether the gate is reading a request's body to decide what answers it.
-    /// The page can give up on it meanwhile, so its error can come before its
-    /// verdict: see [`Interceptor::on_decided`].
+    /// Whether a request whose error the browser has sent may still get a
+    /// verdict. The page can give up on a request while the gate reads its
+    /// body, or before the gate has taken it up at all, so its error can come
+    /// first: see [`Interceptor::on_decided`].
     pub fn deciding(&self, request: &str, redirect_count: u64) -> bool {
+        if self.of(request, redirect_count).is_some() {
+            return false;
+        }
         let key = (request.to_owned(), redirect_count);
-        lock(&self.0).reading.contains(&key)
+        let state = lock(&self.0);
+        !state.ended && state.failed.as_ref().is_some_and(|f| !f.contains(&key))
     }
 
     /// The requests so far that differ from the taped ones whose answers they
@@ -616,6 +627,7 @@ impl Interceptor {
             tape: options.tape,
             tape_path: options.tape_path,
         };
+        lock(&me.state).failed = Some(HashSet::new());
         let (stop, stopped) = oneshot::channel();
         me.stop = Some(stop);
         let ended = Ended {
@@ -676,13 +688,14 @@ impl Interceptor {
         lock(&self.state).tracer = Some(Tracer(Arc::new(of)));
     }
 
-    /// Calls `then` each time a request that was [`Verdicts::deciding`] has its
-    /// verdict.
+    /// Calls `then` each time a request that was [`Verdicts::deciding`] no
+    /// longer is: it has its verdict, or will not get one.
     pub fn on_decided(&self, then: impl Fn() + Send + Sync + 'static) {
         lock(&self.state).decided = Some(Decided(Arc::new(then)));
     }
 
-    /// Waits until no request is [`Verdicts::deciding`].
+    /// Waits until the gate is reading no request's body to decide what
+    /// answers it.
     pub async fn decided(&self) {
         loop {
             let progress = self.progress.notified();
@@ -1439,7 +1452,14 @@ struct Ended {
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        lock(&self.state).ended = true;
+        let decided = {
+            let mut state = lock(&self.state);
+            state.ended = true;
+            state.decided.clone()
+        };
+        if let Some(decided) = decided {
+            (decided.0)();
+        }
         self.progress.notify_waiters();
     }
 }
@@ -1732,15 +1752,9 @@ impl Task {
                 state.tool_errors.push(format!("{what}: {e}"));
             }
             let key = (handled.request.clone(), redirect_count);
-            let decided = state.decided.clone();
-            let decided = decided.filter(|_| state.reading.remove(&key));
+            state.reading.remove(&key);
             state.handled.push(handled);
-            let index = state.handled.len() - 1;
-            drop(state);
-            if let Some(decided) = decided {
-                (decided.0)();
-            }
-            index
+            state.handled.len() - 1
         };
         let given = matches!(
             &lock(&self.state).handled[index].verdict,
@@ -2384,10 +2398,21 @@ impl Task {
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         // A request that failed on the real network has nothing to tape,
         // and no next hop.
-        let mut state = lock(&self.state);
-        state.waiting.remove(&(id.to_owned(), redirect_count));
-        state.started.remove(&(id.to_owned(), redirect_count));
-        state.next_hops.retain(|(request, _), _| request != id);
+        let key = (id.to_owned(), redirect_count);
+        let decided = {
+            let mut state = lock(&self.state);
+            state.waiting.remove(&key);
+            state.started.remove(&key);
+            state.next_hops.retain(|(request, _), _| request != id);
+            if let Some(failed) = &mut state.failed {
+                failed.insert(key);
+            }
+            state.decided.clone()
+        };
+        // Told with the state unlocked: it asks for verdicts.
+        if let Some(decided) = decided {
+            (decided.0)();
+        }
     }
 }
 

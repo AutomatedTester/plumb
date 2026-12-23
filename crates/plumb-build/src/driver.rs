@@ -65,7 +65,8 @@ pub struct Driver {
     pub(crate) commands: Commands,
 }
 
-/// The `PLUMB_URL` tests in a copy get: nothing listens there.
+/// The `PLUMB_URL` tests in a copy without a daemon get: nothing listens
+/// there.
 pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
 
 /// `1` where a daemon records tapes, and for all it runs (`spec/agents.md`,
@@ -95,16 +96,43 @@ impl Driver {
     /// A driver for a copy of this one's repository at `root`. Stopping
     /// this one stops what that one runs too. What that one runs is led to
     /// the copy where the environment names this repository, or one of the
-    /// other `places` that were copied, and to no
-    /// daemon: one that serves this repository would not show it the copy.
+    /// other `places` that were copied, and to `daemon`, by its URL, or to
+    /// none: one that serves this repository would not show it the copy.
     /// It records no tapes: what runs in a copy may be broken on purpose, and
     /// recording asks the real services.
-    pub fn for_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
+    pub fn for_copy(
+        &self,
+        root: &Path,
+        places: &[(PathBuf, PathBuf)],
+        daemon: Option<&str>,
+    ) -> Driver {
+        let lead = self.lead_to(root, places, daemon);
         let mut driver = Driver::new(root);
-        let lead = Lead::new(&self.root, &driver.root, places);
-        let lead = lead.set("PLUMB_URL", NO_DAEMON).set(RECORD_TAPES, "");
         driver.commands = self.commands.apart(lead);
         driver.with_adapters_found()
+    }
+
+    fn lead_to(&self, root: &Path, places: &[(PathBuf, PathBuf)], daemon: Option<&str>) -> Lead {
+        Lead::new(&self.root, root, places)
+            .set("PLUMB_URL", daemon.unwrap_or(NO_DAEMON))
+            .set(RECORD_TAPES, "")
+    }
+
+    /// The driver of a daemon that serves the copy at `root`. It is led as
+    /// [`Driver::for_copy`]'s is, and stopping it stops nothing else: the
+    /// daemon does when it goes, and this one may go on.
+    pub fn for_daemon_of_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
+        let lead = self.lead_to(root, places, None);
+        let mut driver = Driver::new(root);
+        driver.commands = Commands::default().apart(lead);
+        driver.with_adapters_found()
+    }
+
+    /// The variables of this process that name another repository this
+    /// driver's is a copy of, naming the copy: for what is started without
+    /// this driver. None for one that is no copy.
+    pub fn led(&self) -> BTreeMap<String, String> {
+        self.commands.led()
     }
 
     fn with_adapters_found(self) -> Driver {
@@ -841,6 +869,16 @@ pub(crate) struct NodeResult {
 }
 
 impl NodeResult {
+    /// The tests that passed, less those that share a name with one that
+    /// was skipped.
+    pub(crate) fn passing(&self) -> Vec<String> {
+        let of = |outcome| self.items.iter().filter(move |i| i.outcome == outcome);
+        of(ItemOutcome::Pass)
+            .filter(|p| !of(ItemOutcome::Skipped).any(|s| s.name == p.name))
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
     /// Whether every test passed, or was skipped.
     pub(crate) fn passed(&self) -> bool {
         self.items
