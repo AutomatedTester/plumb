@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:9f74ba9a39efbdcc88121267c938b7d7f3ddb7c43ad332195d27a4b4acc8800a
+# spul:generated sha256:56517041397b809fab006f109750eaa9319b13a41e41edddac78be91fa3af155
 name: spul-run-tests
 description: "Builds and tests a project through Spul and reads the outcome. Use whenever you would run a build or any test in a repository that uses Spul, and when Spul answers with a tool error."
 license: Apache-2.0

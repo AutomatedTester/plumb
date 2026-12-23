@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:66ac13b0bbebfcfef716d9ab03f4a036bb911bd9207dcad4a2c304a51af5c36f
+# spul:generated sha256:b1bb7cdd9309877945d645867c8087cf61d435086b65bfd505d941c2e0df6aa5
 name: spul-read-divergence
 description: "Finds the cause of a red test, or of a run that changed on the same inputs, from the first event that differs. Use when a test fails under Spul, or passes with a note about nondeterminism, before changing any code."
 license: Apache-2.0

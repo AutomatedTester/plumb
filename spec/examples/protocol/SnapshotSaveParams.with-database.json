@@ -2,6 +2,6 @@
   "session": "s1",
   "name": "cart-with-3-items",
   "setup": "examples/checkout/snapshots/cart.ts#cartWith3Items",
-  "inputs": "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39",
-  "databases": [{ "name": "checkout", "inputs": "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414" }]
+  "inputs": "sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e",
+  "databases": [{ "name": "checkout", "inputs": "sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713" }]
 }

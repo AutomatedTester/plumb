@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:036e08972a8c99c096afed1de641a09c8dd042c69a1a1687b7a24dd9fb849ebd
+# spul:generated sha256:a8a8f65098bdec2707efc0d8fb7c37ff33894959806c670dd584d89a5f5649ec
 name: spul-flake-investigator
 description: "Says why a test's run changed when nothing it depends on did, and proves it, without changing code. Use when a test passes and fails on the same code, or when Spul reports undeclared nondeterminism. Give it the run, or the test's name."
 tools: Read, Grep, Glob, mcp__spul-flake-investigator__timeline_diverge, mcp__spul-flake-investigator__timeline_query, mcp__spul-flake-investigator__handle_read, mcp__spul-flake-investigator__session_fork, mcp__spul-flake-investigator__app_open, mcp__spul-flake-investigator__act_perform, mcp__spul-flake-investigator__http_send, mcp__spul-flake-investigator__component_mount, mcp__spul-flake-investigator__tree_get, mcp__spul-flake-investigator__session_end

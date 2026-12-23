@@ -123,9 +123,9 @@ runs, which is why divergence never compares trace ids:
   the action, is the
   first 16 hex digits of the SHA-256 of `spul.span.v1\n<seed>\n<cause>`.
 
-With seed `0` and cause `a1` they are `e57fce2c132181f13b920beb08962d01`
-and `4c379aa17da9771c`; with seed `1234` and cause `a7`,
-`733fd853e598177dc98905af8c095bdc` and `5d0e85c9f2bae11e`.
+With seed `0` and cause `a1` they are `a21624277586e6a45bcb144877366f07`
+and `fa0a615d3301a694`; with seed `1234` and cause `a7`,
+`b3d66dbcbdd898e39f0d0fa524616fef` and `2ac45da375abd8c8`.
 `timeline::trace_context` in Rust and `traceContext` in `client/ts` compute
 them.
 

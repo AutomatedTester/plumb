@@ -29,17 +29,17 @@ test("declared work named as periodic is periodic, and does not keep the service
 });
 
 test("traceparent is read as W3C Trace Context reads it", () => {
-  const header = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01";
+  const header = "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01";
   assert.deepEqual(parseTraceparent(header), {
     header,
-    trace_id: "e57fce2c132181f13b920beb08962d01",
-    span_id: "4c379aa17da9771c",
+    trace_id: "a21624277586e6a45bcb144877366f07",
+    span_id: "fa0a615d3301a694",
   });
-  assert.equal(parseTraceparent([header])?.trace_id, "e57fce2c132181f13b920beb08962d01");
+  assert.equal(parseTraceparent([header])?.trace_id, "a21624277586e6a45bcb144877366f07");
   assert.equal(parseTraceparent(undefined), undefined);
-  assert.equal(parseTraceparent("00-00000000000000000000000000000000-4c379aa17da9771c-01"), undefined);
-  assert.equal(parseTraceparent("00-e57fce2c132181f13b920beb08962d01-0000000000000000-01"), undefined);
-  assert.equal(parseTraceparent("ff-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"), undefined);
+  assert.equal(parseTraceparent("00-00000000000000000000000000000000-fa0a615d3301a694-01"), undefined);
+  assert.equal(parseTraceparent("00-a21624277586e6a45bcb144877366f07-0000000000000000-01"), undefined);
+  assert.equal(parseTraceparent("ff-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"), undefined);
   assert.equal(parseTraceparent(`${header}-extra`), undefined, "version 00 has nothing after the flags");
-  assert.equal(parseTraceparent("01-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01-extra")?.span_id, "4c379aa17da9771c");
+  assert.equal(parseTraceparent("01-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01-extra")?.span_id, "fa0a615d3301a694");
 });

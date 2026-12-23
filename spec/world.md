@@ -359,10 +359,10 @@ seed=<seed>                                     (0 by default)
 
 Numbers are written in their shortest form (`2`, `1.5`). With setup hash
 `sha256:abab…ab` (`ab` 32 times) and nothing else declared, `inputs` is
-`sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28`;
+`sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5`;
 with locale `en-GB`, time zone `Europe/London`, viewport 1280 by 720 at
 ratio 1.5, clock `virtual` from `2026-01-01T09:00:00Z` and seed 1234 it is
-`sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac`.
+`sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81`.
 `world::snapshot_inputs` in Rust and `snapshotInputs` in `client/ts`
 compute it.
 
@@ -376,7 +376,7 @@ spul.snapshot.v1\n<name>\n<setup>\n<inputs>
 with no newline at the end. For example, the key
 `{"name": "two-runs-one-failed", "setup": "e2e/snapshots/runs.ts#twoRunsOneFailed", "inputs": "sha256:abab…ab"}`
 (`ab` 32 times) has the id
-`sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa`.
+`sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d`.
 `snapshot.save` stores the session's browser state under that id;
 `snapshot.restore` puts it back into a fresh user context before the app
 opens: cookies through BiDi storage, then each origin's local storage,
@@ -419,13 +419,13 @@ inputs=<the snapshot's inputs, as above>
 
 Names are distinct. So with migrations `sha256:abab…ab` and seed
 `sha256:cdcd…cd`, a database's inputs are
-`sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414`
-(`sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03`
+`sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713`
+(`sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b`
 with no seed). Folding that database as `checkout` into the first inputs
 example above gives
-`sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39`;
+`sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e`;
 adding a seedless `audit` database as well gives
-`sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60`.
+`sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb`.
 `world::database_inputs` and `world::fold_databases` in Rust, and
 `databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
 snapshot with no `databases` is not folded.
