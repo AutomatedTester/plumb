@@ -773,6 +773,7 @@ impl Browsers {
                         open: false,
                         led: &self.led,
                         started,
+                        settle_within: slice::SETTLE_CEILING,
                     };
                     let live = slice.raise(behind).await?;
                     let gate = live.gate();

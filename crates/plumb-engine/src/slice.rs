@@ -73,8 +73,9 @@ use crate::{
     world::{self, Admitted, SessionClock},
 };
 
-/// How long the slice may take to settle before a call fails.
-const SETTLE_CEILING: Duration = Duration::from_secs(30);
+/// How long a slice may take to settle before a call fails, unless
+/// [`crate::Wired::settling_services_within`] says otherwise.
+pub(crate) const SETTLE_CEILING: Duration = Duration::from_secs(30);
 
 /// How long work that looks as if it waits for the clock must stay as it
 /// is before Plumb believes it.
@@ -497,6 +498,7 @@ pub(crate) struct Live {
     clock: Option<Arc<Position>>,
     seed: u32,
     started: Instant,
+    settle_within: Duration,
     /// The tape to write when it ends, in record mode.
     recording: Option<gate::Recording>,
     reliance: gate::Reliance,
@@ -637,7 +639,7 @@ impl Live {
     /// `turn` is for a page's request that waits to go: see
     /// [`Live::under_way`].
     async fn settle_for(&self, turn: bool) -> EngineResult<()> {
-        let deadline = tokio::time::Instant::now() + SETTLE_CEILING;
+        let deadline = tokio::time::Instant::now() + self.settle_within;
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
         loop {
             // Seen from here on: any later change wakes the waits below.
@@ -655,7 +657,8 @@ impl Live {
                     return Err(Error::new(
                         ErrorKind::NotIdle,
                         format!(
-                            "the slice did not settle in {SETTLE_CEILING:?}: {}",
+                            "the slice did not settle in {:?}: {}",
+                            self.settle_within,
                             what.join(", ")
                         ),
                     ));
@@ -1376,6 +1379,8 @@ pub(crate) struct Slices {
     root: PathBuf,
     /// See [`Driver::led`].
     led: BTreeMap<String, String>,
+    /// How long each may take to settle.
+    pub(crate) settle_within: Duration,
     tapes: Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
     /// The test whose world each run was in, for the forks of it: a fork's
@@ -1391,6 +1396,7 @@ impl Slices {
         Slices {
             root,
             led,
+            settle_within: SETTLE_CEILING,
             tapes: Mode::Replay,
             live: Mutex::new(HashMap::new()),
             tests: Mutex::new(HashMap::new()),
@@ -1443,7 +1449,7 @@ impl Slices {
         }
         let part = Part::Slice(slice, test);
         let live = begin(
-            (&self.root, &self.led),
+            (&self.root, &self.led, self.settle_within),
             store,
             session,
             run,
@@ -1492,7 +1498,7 @@ impl Slices {
         let world = admitted.world.clone().unwrap_or_default();
         let part = Part::Service(service, tape, path);
         let live = begin(
-            (&self.root, &self.led),
+            (&self.root, &self.led, self.settle_within),
             store,
             session,
             run,
@@ -1709,7 +1715,7 @@ pub(crate) const SNAPSHOTS: ToolError =
 
 /// Starts a browserless session's run, and its slice.
 async fn begin(
-    (root, led): (&Path, &BTreeMap<String, String>),
+    (root, led, settle_within): (&Path, &BTreeMap<String, String>, Duration),
     store: &Store,
     session: &Session,
     mut run: RunOptions,
@@ -1767,6 +1773,7 @@ async fn begin(
             open: admitted.world.is_none(),
             led,
             started,
+            settle_within,
         };
         prepared.raise(behind).await
     };
@@ -1821,6 +1828,8 @@ pub(crate) struct Behind<'a> {
     /// See [`Driver::led`].
     pub(crate) led: &'a BTreeMap<String, String>,
     pub(crate) started: Instant,
+    /// How long it may take to settle.
+    pub(crate) settle_within: Duration,
 }
 
 impl Prepared {
@@ -1916,6 +1925,7 @@ impl Prepared {
             open,
             led,
             started,
+            settle_within,
         } = behind;
         let seed = world.seed.unwrap_or(0);
         let mode = match clock {
@@ -2086,6 +2096,7 @@ impl Prepared {
             clock,
             seed,
             started,
+            settle_within,
             sending: Mutex::new(JoinSet::new()),
             sends: AtomicU64::new(0),
             told: verdict::Told::default(),
