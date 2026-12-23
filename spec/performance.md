@@ -58,8 +58,9 @@ share one.
   down, so that the gain is kept. Samples that differ from each other are an
   error of the measurement, not a result.
 - **Compared numbers** depend on the machine, so a pull request's is never
-  compared with one from another machine. The pull request and its base, the
-  commit it left `trunk` at, are built and measured in turn on the same one.
+  compared with one from another machine. The pull request, merged into its
+  base branch, and that branch as it is without it are built and measured in
+  turn on the same one, so that nothing but the pull request differs.
   A number the base does not have, such as a new budget's, is reported and
   not compared. The nightly run catches a drift of many small rises that
   each passed. Its machine varies too, so a limit on a time has to leave
