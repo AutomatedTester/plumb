@@ -30,6 +30,8 @@ use tokio::{
 
 const IDLE_PROBE: &str = include_str!("../../../probe/web/generated/idle.js");
 
+const CLOCK_PROBE: &str = include_str!("../../../probe/web/generated/clock.js");
+
 /// The ceiling an action settles within.
 const CEILING: Duration = Duration::from_secs(10);
 
@@ -90,7 +92,15 @@ async fn serve() -> String {
                     "receipt" => (
                         "200 OK",
                         "",
-                        "<!doctype html><title>Receipt</title>".to_owned(),
+                        "<!doctype html><title>Receipt</title>\
+                         <button onclick='history.back()'>Back</button>\
+                         <button onclick='navigation.back()'>Return</button>"
+                            .to_owned(),
+                    ),
+                    "fresh" => (
+                        "200 OK",
+                        "cache-control: no-store\r\n",
+                        "<!doctype html><title>Fresh</title><a href='/receipt/0'>On</a>".to_owned(),
                     ),
                     "file" => (
                         "200 OK",
@@ -131,7 +141,8 @@ fn home() -> String {
                       if (e.destination.url.endsWith('/called'))\
                         NavigateEvent.prototype.intercept.call(e, {handler: () => new Promise(() => {})});\
                     })</script>\
-                    <button onclick='this.textContent = \"Pressed\"'>Press</button>"
+                    <button onclick='this.title = \"Pressed\"'>Press</button>\
+                    <button onclick='history.forward()'>Nowhere</button>"
         .to_owned();
     for delay in DELAYS_MS {
         html += &format!(
@@ -156,6 +167,11 @@ struct App {
 
 impl App {
     async fn launch() -> Option<App> {
+        Self::launch_with(None).await
+    }
+
+    /// Launches with a virtual clock too, if given what starts it.
+    async fn launch_with(clock: Option<&str>) -> Option<App> {
         let options = match LaunchOptions::try_from_env() {
             Ok(options) => options,
             Err(missing) => {
@@ -169,6 +185,12 @@ impl App {
         };
         let browser = Arc::new(within(Browser::launch(&options)).await.unwrap());
         let tree = within(WebTree::install(browser.clone())).await.unwrap();
+        if let Some(config) = clock {
+            let start = format!(
+                "(send) => {{\n{CLOCK_PROBE}\n__plumbClock.installClock(send, {config});\n}}"
+            );
+            within(browser.add_preload_script(&start)).await.unwrap();
+        }
         within(browser.add_preload_script(&format!(
             "(send) => {{\n{IDLE_PROBE}\n\
              const plumb = (globalThis.__plumbProbe ??= {{\n\
@@ -240,6 +262,24 @@ impl App {
         within(self.tree.snapshot()).await.unwrap().1.name
     }
 
+    /// When the page was loaded, which a page shown again keeps.
+    async fn loaded_at(&self) -> Value {
+        self.run("performance.timeOrigin").await
+    }
+
+    /// Runs a script in the page, behind the actions' back.
+    async fn run(&self, script: &str) -> Value {
+        let params = json!({
+            "functionDeclaration": format!("() => {script}"),
+            "target": {"context": self.browser.context()},
+            "awaitPromise": false,
+        });
+        let bidi = self.browser.bidi();
+        let reply = within(bidi.command("script.callFunction", params)).await;
+        // Between two pages there may be nothing to run it in.
+        reply.map_or(Value::Null, |r| r["result"]["value"].clone())
+    }
+
     async fn close(self) {
         drop(self.tree);
         let browser =
@@ -293,6 +333,7 @@ async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
         ("link", "Routed"),
         ("link", "Called"),
         ("button", "New tab"),
+        ("button", "Nowhere"),
     ] {
         app.open().await;
         let page = app.act(Intent::Tap, role, name, None).await;
@@ -303,5 +344,97 @@ async fn an_action_whose_navigation_brings_no_page_settles_where_it_is() {
         // The page still settles after the next action.
         assert_eq!(app.act(Intent::Tap, "button", "Press", None).await, "Home");
     }
+    app.close().await;
+}
+
+/// A browser can put the page it leaves aside and show it again, as it was,
+/// instead of loading it.
+#[tokio::test]
+async fn a_page_come_back_to_settles_and_takes_the_next_actions() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    let mut shown_again = Vec::new();
+    for back in ["Back", "Return"] {
+        for (intent, role, name, text) in [
+            (Intent::Tap, "link", "Link 0", None),
+            // The Enter that leaves is released on the next page, not here.
+            (Intent::Type, "textbox", "Form 0", Some("tea\n")),
+        ] {
+            app.open().await;
+            for _ in 0..2 {
+                let loaded_at = app.loaded_at().await;
+                assert_eq!(app.act(intent, role, name, text).await, "Receipt");
+                assert_eq!(app.act(Intent::Tap, "button", back, None).await, "Home");
+                shown_again.push(app.loaded_at().await == loaded_at);
+                app.act(Intent::Tap, "button", "Press", None).await;
+            }
+        }
+    }
+    eprintln!("shown again: {shown_again:?}");
+    // Chrome can choose to load a page again.
+    assert!(shown_again.contains(&true), "no page was put aside");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn going_back_settles_on_a_page_that_loads_again() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    within(app.browser.navigate(&format!("{}fresh", app.url)))
+        .await
+        .unwrap();
+    within(settle(app.browser.as_ref(), SettleFrom::Load, CEILING))
+        .await
+        .unwrap();
+    assert_eq!(app.act(Intent::Tap, "link", "On", None).await, "Receipt");
+    assert_eq!(app.act(Intent::Tap, "button", "Back", None).await, "Fresh");
+    assert_eq!(app.act(Intent::Tap, "link", "On", None).await, "Receipt");
+    app.close().await;
+}
+
+/// Firefox drops a message that a page has posted to itself and not had yet
+/// when it puts the page aside, and the probes queue their work with those.
+#[tokio::test]
+async fn work_queued_as_the_page_goes_is_done_when_it_is_shown_again() {
+    let clock = json!({"now_ms": 1_767_225_600_000_u64, "seed": 0}).to_string();
+    let Some(app) = App::launch_with(Some(&clock)).await else {
+        return;
+    };
+    app.open().await;
+    assert_eq!(app.run("Date.now()").await, 1_767_225_600_000_u64);
+    app.run("addEventListener('pagehide', () => setTimeout(() => {}, 0))")
+        .await;
+    assert_eq!(
+        app.act(Intent::Tap, "link", "Link 0", None).await,
+        "Receipt"
+    );
+    assert_eq!(app.act(Intent::Tap, "button", "Back", None).await, "Home");
+    assert_eq!(app.act(Intent::Tap, "button", "Press", None).await, "Home");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn an_action_on_a_page_shown_again_since_the_last_one_settles() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.open().await;
+    assert_eq!(
+        app.act(Intent::Tap, "link", "Link 0", None).await,
+        "Receipt"
+    );
+    app.run("void history.back()").await;
+    let home = async {
+        while app.run("document.title").await != "Home" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within(home).await;
+    assert_eq!(
+        app.act(Intent::Tap, "link", "Link 0", None).await,
+        "Receipt"
+    );
     app.close().await;
 }

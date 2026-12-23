@@ -69,6 +69,10 @@ pub struct Driver {
 /// there.
 pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
 
+/// `1` where a daemon records tapes, and for all it runs (`spec/agents.md`,
+/// "Capabilities").
+const RECORD_TAPES: &str = "PLUMB_RECORD_TAPES";
+
 impl Driver {
     /// A driver with no adapters, keeping its state in `target/plumb`.
     pub fn new(root: impl Into<PathBuf>) -> Driver {
@@ -94,24 +98,31 @@ impl Driver {
     /// the copy where the environment names this repository, or one of the
     /// other `places` that were copied, and to `daemon`, by its URL, or to
     /// none: one that serves this repository would not show it the copy.
+    /// It records no tapes: what runs in a copy may be broken on purpose, and
+    /// recording asks the real services.
     pub fn for_copy(
         &self,
         root: &Path,
         places: &[(PathBuf, PathBuf)],
         daemon: Option<&str>,
     ) -> Driver {
-        let lead = Lead::new(&self.root, root, places);
-        let lead = lead.set("PLUMB_URL", daemon.unwrap_or(NO_DAEMON));
+        let lead = self.lead_to(root, places, daemon);
         let mut driver = Driver::new(root);
         driver.commands = self.commands.apart(lead);
         driver.with_adapters_found()
+    }
+
+    fn lead_to(&self, root: &Path, places: &[(PathBuf, PathBuf)], daemon: Option<&str>) -> Lead {
+        Lead::new(&self.root, root, places)
+            .set("PLUMB_URL", daemon.unwrap_or(NO_DAEMON))
+            .set(RECORD_TAPES, "")
     }
 
     /// The driver of a daemon that serves the copy at `root`. It is led as
     /// [`Driver::for_copy`]'s is, and stopping it stops nothing else: the
     /// daemon does when it goes, and this one may go on.
     pub fn for_daemon_of_copy(&self, root: &Path, places: &[(PathBuf, PathBuf)]) -> Driver {
-        let lead = Lead::new(&self.root, root, places).set("PLUMB_URL", NO_DAEMON);
+        let lead = self.lead_to(root, places, None);
         let mut driver = Driver::new(root);
         driver.commands = Commands::default().apart(lead);
         driver.with_adapters_found()
@@ -480,7 +491,8 @@ impl Driver {
             let world = config.world.clone().unwrap_or_default();
             targets.extend(world::targets(&self.root, &world, &known)?);
         }
-        config.apply(&self.root, &mut targets)?;
+        let recording = std::env::var_os(RECORD_TAPES).is_some_and(|v| v == "1");
+        config.apply(&self.root, &mut targets, recording)?;
         Ok((targets, owner))
     }
 
@@ -729,7 +741,8 @@ impl Config {
         }
     }
 
-    fn apply(&self, root: &Path, targets: &mut [Target]) -> ToolResult<()> {
+    /// `recording`: the daemon the tests run on, or start, records tapes.
+    fn apply(&self, root: &Path, targets: &mut [Target], recording: bool) -> ToolResult<()> {
         // A fixture that a target builds needs no edge back to it: that
         // would make one node of the two.
         let builds = |t: &Target| t.id.starts_with(world::FIXTURE) && !t.deps.is_empty();
@@ -766,6 +779,11 @@ impl Config {
                 t.deps.extend(used);
                 let slices = services::used_by(&world, &self.services(), id)?;
                 t.deps.extend(slices);
+                // Real services answer its tests, or they skip, so what
+                // they find says nothing of a run from tapes.
+                if recording {
+                    t.stamps.push("records tapes".into());
+                }
             }
             for var in &extra.env {
                 t.stamps.push(match std::env::var(var) {
@@ -1654,6 +1672,25 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_target_in_the_world_that_records_is_not_the_one_that_replays() {
+        let repo = world_repo();
+        let config = repo.driver().config().unwrap();
+        let hash = |recording: bool| {
+            let mut targets = repo.fake.targets.clone();
+            config
+                .apply(repo.dir.path(), &mut targets, recording)
+                .unwrap();
+            let of = |id: &str| targets.iter().find(|t| t.id == id).unwrap().stamps.clone();
+            (of("fake:app"), of("fake:lib"))
+        };
+        let (app, lib) = hash(false);
+        let (recording_app, recording_lib) = hash(true);
+        assert_ne!(app, recording_app);
+        // Its tests open no session.
+        assert_eq!(lib, recording_lib);
     }
 
     #[test]

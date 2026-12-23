@@ -27,8 +27,7 @@
 // frame is pending, a hidden page looks again on a timer Chrome may
 // throttle to a second or more. Leaving the page is busy from the moment it
 // sets off until the next page's probe takes over, or the daemon says that
-// no page is coming; going back in the history is seen only once the page
-// goes. A fetch stays pending until
+// no page is coming. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
@@ -39,7 +38,7 @@
 // animation frames and animations: the page is busy with "timer" only while
 // a timer due now waits or runs, or clock.advance runs what fell due.
 
-import { clockLink, probeGlobal, type ProbeGlobal } from "./probe.ts";
+import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[] }
@@ -211,9 +210,12 @@ interface IdleWindow {
   requestAnimationFrame: (cb: (t: number) => void) => number;
   cancelAnimationFrame: (id: number) => void;
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
+  MessageChannel?: typeof MessageChannel;
   top?: unknown;
   closed?: boolean;
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
+  History?: { prototype: Moves };
+  Navigation?: { prototype: Moves };
   navigation?: { addEventListener: (type: string, cb: (e: NavigateLike) => void) => void };
   CSS?: { supports?: (property: string, value: string) => boolean };
   getComputedStyle?: (el: never) => { overflowX: string; overflowY: string };
@@ -231,6 +233,9 @@ interface IdleWindow {
     }>;
   };
 }
+
+/** The methods of a prototype that move in the history. */
+type Moves = Partial<Record<string, (...args: unknown[]) => unknown>>;
 
 /** The Navigation API's `navigate` event. */
 interface NavigateLike {
@@ -279,7 +284,10 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
-/** How long a form that has gathered its data, or a clicked link, has to set off. */
+/**
+ * How long a form that has gathered its data, a clicked link or a move in
+ * the history has to set off.
+ */
 export const SETTING_OFF_MS = 64;
 
 /**
@@ -645,10 +653,27 @@ function trackLeaving(
       if (settingOff === mine) settingOff = undefined;
     };
     settingOff = mine;
-    setTimeout(mine, SETTING_OFF_MS);
+    // Counted from the next task: a handler can take its time.
+    setTimeout(() => setTimeout(mine, SETTING_OFF_MS), 0);
     return mine;
   };
+  // A move in the history sets off in a later task, if there is a page there.
+  for (const [target, names] of [
+    [win.History?.prototype, ["back", "forward", "go"]],
+    [win.Navigation?.prototype, ["back", "forward", "traverseTo"]],
+  ] as const) {
+    for (const name of names) {
+      const move = target?.[name];
+      if (!target || !move) continue;
+      target[name] = function (this: unknown, ...args: unknown[]) {
+        mayLeave("history");
+        return move.apply(this, args);
+      };
+    }
+  }
   const capture = { capture: true, passive: true };
+  // A move within the document has arrived.
+  win.addEventListener("popstate", () => settingOff?.(), capture);
   win.addEventListener("formdata", () => void mayLeave("form"), capture);
   win.addEventListener(
     "click",
@@ -703,6 +728,7 @@ function installInputs(
   }
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.
+  // One released after the page has gone is released on the next page.
   const held = (press: string, releases: string[], reason: string) => {
     let release: (() => void) | undefined;
     win.addEventListener(
@@ -723,8 +749,8 @@ function installInputs(
       );
     }
   };
-  held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
-  held("keydown", ["keyup"], "key pressed");
+  held("pointerdown", ["pointerup", "pointercancel", "pagehide"], "pointer pressed");
+  held("keydown", ["keyup", "pagehide"], "key pressed");
   // A scroll is pending until scrollend. Headless Firefox (no async
   // pan-zoom) sends none after a wheel scroll, so in Gecko a scroll also
   // ends once the page has gone SCROLL_QUIET_FRAMES frames without a scroll
@@ -810,7 +836,8 @@ function installInputs(
   // about:blank gives way to its first page, and the back-forward cache
   // restores pages), the navigation is over here. pageshow comes after the
   // new page's load event, so the hold covers that load. A restored page
-  // reports its state again, since nothing else will.
+  // is marked as a new one is, and reports its state again, since nothing
+  // else will.
   let navigating: (() => void) | undefined;
   win.addEventListener(
     "pagehide",
@@ -822,10 +849,11 @@ function installInputs(
   );
   win.addEventListener(
     "pageshow",
-    () => {
+    (e?: unknown) => {
       if (!navigating) return;
       navigating();
       navigating = undefined;
+      if (!isChild && (e as PageTransitionEvent | undefined)?.persisted) tracker.loading()();
       tracker.announce();
     },
     capture,
@@ -973,13 +1001,7 @@ export function startIdle(
   // The window's own frames and timers, even under a virtual clock.
   const native = clockLink(target).native;
   const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
-  const channel = new MessageChannel();
-  const queue: Array<() => void> = [];
-  channel.port1.onmessage = () => queue.shift()?.();
-  const task = (cb: () => void) => {
-    queue.push(cb);
-    channel.port2.postMessage(null);
-  };
+  const task = taskQueue(target as unknown as IdleWindow);
   const top = target.top;
   const inFrame = top !== null && top !== undefined && top !== target;
   // A hidden page gets no frames: fall back to a task. Neither does a

@@ -11,9 +11,9 @@
     "lint": "node ../../e2e/src/lint.ts suite harness/harness.ts harness/checkout.ts snapshots skills",
     "test": "npm run lint && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e && npm run skills",
     "contracts": "node --test --test-timeout=300000 --test-force-exit suite/contracts.e2e.ts",
-    "e2e": "npm run contracts && node --test --test-timeout=300000 --test-force-exit \"suite/!(contracts).e2e.ts\"",
+    "e2e": "npm run contracts && node --test ${PLUMB_RECORD_TAPES:+--test-concurrency=1} --test-timeout=300000 --test-force-exit \"suite/!(contracts).e2e.ts\"",
     "skills": "node --test --test-concurrency=1 --test-timeout=900000 --test-force-exit \"skills/**/*.skill.ts\"",
-    "record": "PLUMB_CHECKOUT_RECORD=1 node --test --test-concurrency=1 --test-timeout=300000 --test-force-exit \"suite/**/*.e2e.ts\""
+    "record": "PLUMB_RECORD_TAPES=1 npm run e2e"
   },
   "dependencies": {
     "@plumb/probe-node": "0.1.0",

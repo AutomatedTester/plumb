@@ -20,7 +20,7 @@ use plumb_daemon::engine::EngineResult;
 use plumb_protocol::{
     timeline::{AnsweredBy, NetworkPhase},
     tool::{ToolError, ToolResult},
-    world::{RequestMatch, Tape, TapeEntry, World},
+    world::{RequestMatch, Tape, TapeEntry, TapedRequests, World},
 };
 use plumb_world::{
     gate::{fits, Mode},
@@ -141,6 +141,9 @@ pub(crate) struct Reliance {
     code: Vec<(usize, String)>,
     /// What that code hashes to now.
     now: Now,
+    /// What a request that is not the one it recorded does; `None` when that
+    /// is not in question either.
+    requests: Option<TapedRequests>,
 }
 
 /// The hash now of the code a tape is recorded from.
@@ -173,6 +176,8 @@ impl Reliance {
             }
             None => Now::Unnamed,
         };
+        let requests = world.tapes.as_ref().and_then(|t| t.requests);
+        on.requests = Some(requests.unwrap_or(TapedRequests::Report));
         on
     }
 
@@ -186,14 +191,32 @@ impl Reliance {
             provisional: tape.iter().flat_map(|t| tape::provisional(t)).collect(),
             code: code.collect(),
             now: Now::Unasked,
+            requests: None,
         }
     }
 
+    /// Whether a request that is not the one the tape recorded fails the
+    /// test.
+    pub(crate) fn fails(&self) -> bool {
+        self.requests == Some(TapedRequests::Fail)
+    }
+
     /// What a run that used the tape's entries `used` depends on, a line for
-    /// each. That the code cannot be hashed changes nothing the test saw, so
+    /// each. Its requests could be `unrecorded`, which is a line unless it
+    /// fails the test, or `unread`, and so not compared. That the code cannot be hashed changes nothing the test saw, so
     /// it is one of them and not a tool error.
-    pub(crate) async fn among(self, used: &[usize]) -> Vec<String> {
+    pub(crate) async fn among(self, used: &[usize], unrecorded: bool, unread: bool) -> Vec<String> {
         let mut on = Vec::new();
+        if unrecorded && self.requests == Some(TapedRequests::Report) {
+            let path = &self.path;
+            on.push(format!("tape {path} answered a request it did not record"));
+        }
+        if unread {
+            on.push(format!(
+                "tape {} answered a request whose body could not be read",
+                self.path
+            ));
+        }
         if self.provisional.iter().any(|at| used.contains(at)) {
             on.push(format!("tape {} is provisional", self.path));
         }
@@ -240,9 +263,8 @@ pub(crate) struct SessionGate {
 pub(crate) struct Finished {
     /// Plumb's failures: each makes the run a tool error.
     pub tool_errors: Vec<String>,
-    /// Every request the gate refused, named `METHOD url`: each fails the
-    /// test.
-    pub refused: Vec<String>,
+    /// Whether it saw a request that fails the test.
+    pub failed: bool,
     /// What the run depends on that a person has yet to accept, or that may
     /// no longer be so.
     pub relies_on: Vec<String>,
@@ -322,6 +344,12 @@ impl SessionGate {
         self.interceptor.trace_requests(of);
     }
 
+    /// Calls `then` once a request has its verdict that
+    /// [`Annotator::deciding`] was asked about too early.
+    pub(crate) fn on_decided(&self, then: impl Fn() + Send + Sync + 'static) {
+        self.interceptor.on_decided(then);
+    }
+
     /// The session is opening its app at `url`: the first such origin is
     /// the app's, which tapes write as `{app}` (`spec/world.md`, "Tapes").
     pub(crate) fn opening_app(&self, url: &str) {
@@ -343,28 +371,39 @@ impl SessionGate {
             .collect()
     }
 
+    /// The requests so far that fail the test because its tape did not
+    /// record them, each named with how it differs.
+    pub(crate) async fn unrecorded(&self) -> Vec<String> {
+        if !self.reliance.fails() {
+            return Vec::new();
+        }
+        self.interceptor.decided().await;
+        self.interceptor.verdicts().unrecorded()
+    }
+
     /// Stops gating, and in record mode writes the test's tape.
     pub(crate) async fn finish(self) -> Finished {
+        let verdicts = self.interceptor.verdicts();
         let report = self.interceptor.stop().await;
-        let refused = report
-            .handled
-            .iter()
-            .filter(|h| h.verdict == Verdict::Refused)
-            .map(|h| format!("{} {}", h.method, h.url))
-            .collect();
+        let unrecorded = !verdicts.unrecorded().is_empty();
+        let mut handled = report.handled.iter();
+        let failed =
+            handled.any(|h| h.verdict == Verdict::Refused) || (unrecorded && self.reliance.fails());
         let mut tool_errors = report.tool_errors;
         let used = report.handled.iter().filter_map(|h| match &h.verdict {
             Verdict::Answered(Some(AnsweredBy::Tape { entry, .. })) => Some(*entry as usize),
             _ => None,
         });
         let used: Vec<_> = used.collect();
-        let relies_on = self.reliance.among(&used).await;
+        let relies_on = self.reliance;
+        let relies_on = relies_on.among(&used, unrecorded, verdicts.unread());
+        let relies_on = relies_on.await;
         if let Some(recording) = &self.recording {
             tool_errors.extend(recording.write(report.recorded, &report.incomplete));
         }
         Finished {
             tool_errors,
-            refused,
+            failed,
             relies_on,
         }
     }
@@ -443,6 +482,21 @@ pub(crate) struct Annotator {
 }
 
 impl Annotator {
+    /// Whether a network event is the error of a request the gate is still
+    /// deciding: the page gave up on it before its body was read.
+    pub(crate) fn deciding(&self, body: &Value) -> bool {
+        let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
+        let request = body["request"].as_str().unwrap_or_default();
+        body["phase"] == json!(NetworkPhase::Error)
+            && self.verdicts.deciding(request, redirect_count)
+    }
+
+    /// The session's requests so far that its tape did not record, each named
+    /// with how it differs from the one whose answer it was given.
+    pub(crate) fn unrecorded(&self) -> Vec<String> {
+        self.verdicts.unrecorded()
+    }
+
     /// Whether any of the session's requests went to a pass-through host
     /// so far: its run used the real network, so no tape replays it. A
     /// request the gate has not decided yet counts.
@@ -506,9 +560,17 @@ impl Annotator {
             }
         }
         match (phase, &handled.verdict) {
-            (NetworkPhase::Response, Verdict::Answered(Some(by))) => {
+            // A page that did not wait for the answer still asked something
+            // that the tape did not record.
+            (NetworkPhase::Response, Verdict::Answered(Some(by)))
+            | (NetworkPhase::Error, Verdict::Answered(Some(by)))
+                if phase == NetworkPhase::Response || handled.differs.is_some() =>
+            {
                 if let Ok(by) = serde_json::to_value(by) {
                     body["answered_by"] = by;
+                }
+                if let Some(how) = &handled.differs {
+                    body["differs"] = json!(how);
                 }
             }
             (NetworkPhase::Error, Verdict::Refused) => {

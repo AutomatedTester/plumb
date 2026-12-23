@@ -48,6 +48,25 @@ var __plumbIdle = (() => {
       }
     };
   }
+  function taskQueue(win) {
+    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const channel = new Channel();
+    const queue = [];
+    channel.port1.onmessage = () => queue.shift()?.();
+    win.addEventListener?.(
+      "pageshow",
+      (e) => {
+        if (e?.persisted) {
+          queue.forEach(() => channel.port2.postMessage(null));
+        }
+      },
+      { capture: true, passive: true }
+    );
+    return (cb) => {
+      queue.push(cb);
+      channel.port2.postMessage(null);
+    };
+  }
   function clockLink(win) {
     return probeGlobal(win).clock ??= {
       virtual: false,
@@ -453,10 +472,24 @@ var __plumbIdle = (() => {
         if (settingOff === mine) settingOff = void 0;
       };
       settingOff = mine;
-      setTimeout(mine, SETTING_OFF_MS);
+      setTimeout(() => setTimeout(mine, SETTING_OFF_MS), 0);
       return mine;
     };
+    for (const [target, names] of [
+      [win.History?.prototype, ["back", "forward", "go"]],
+      [win.Navigation?.prototype, ["back", "forward", "traverseTo"]]
+    ]) {
+      for (const name of names) {
+        const move = target?.[name];
+        if (!target || !move) continue;
+        target[name] = function(...args) {
+          mayLeave("history");
+          return move.apply(this, args);
+        };
+      }
+    }
     const capture = { capture: true, passive: true };
+    win.addEventListener("popstate", () => settingOff?.(), capture);
     win.addEventListener("formdata", () => void mayLeave("form"), capture);
     win.addEventListener(
       "click",
@@ -512,8 +545,8 @@ var __plumbIdle = (() => {
         );
       }
     };
-    held("pointerdown", ["pointerup", "pointercancel"], "pointer pressed");
-    held("keydown", ["keyup"], "key pressed");
+    held("pointerdown", ["pointerup", "pointercancel", "pagehide"], "pointer pressed");
+    held("keydown", ["keyup", "pagehide"], "key pressed");
     const quietEnds = isGecko(win);
     let scroll;
     const endScroll = () => {
@@ -583,10 +616,11 @@ var __plumbIdle = (() => {
     );
     win.addEventListener(
       "pageshow",
-      () => {
+      (e) => {
         if (!navigating) return;
         navigating();
         navigating = void 0;
+        if (!isChild && e?.persisted) tracker.loading()();
         tracker.announce();
       },
       capture
@@ -668,13 +702,7 @@ var __plumbIdle = (() => {
   function startIdle(target, send, version) {
     const native = clockLink(target).native;
     const raf = native?.requestAnimationFrame ?? target.requestAnimationFrame.bind(target);
-    const channel = new MessageChannel();
-    const queue = [];
-    channel.port1.onmessage = () => queue.shift()?.();
-    const task = (cb) => {
-      queue.push(cb);
-      channel.port2.postMessage(null);
-    };
+    const task = taskQueue(target);
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
     const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);

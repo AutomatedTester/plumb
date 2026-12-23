@@ -60,6 +60,37 @@ export function probeGlobal(win: object): ProbeGlobal {
   });
 }
 
+/** What a task queue needs of its window. */
+interface TaskWindow {
+  MessageChannel?: typeof MessageChannel;
+  addEventListener?: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
+}
+
+/**
+ * A task queue on a MessageChannel: unthrottled, and not a timer. Firefox
+ * drops the messages still on their way when it puts a page aside in its
+ * back-forward cache, so they are posted again when the page is shown.
+ */
+export function taskQueue(win: TaskWindow): (cb: () => void) => void {
+  const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+  const channel = new Channel();
+  const queue: Array<() => void> = [];
+  channel.port1.onmessage = () => queue.shift()?.();
+  win.addEventListener?.(
+    "pageshow",
+    (e) => {
+      if ((e as PageTransitionEvent | undefined)?.persisted) {
+        queue.forEach(() => channel.port2.postMessage(null));
+      }
+    },
+    { capture: true, passive: true },
+  );
+  return (cb) => {
+    queue.push(cb);
+    channel.port2.postMessage(null);
+  };
+}
+
 /** The page's clock link, created (as a real clock's) if missing. */
 export function clockLink(win: object): ClockLink {
   return (probeGlobal(win).clock ??= {

@@ -535,6 +535,18 @@ fn a_test_that_can_no_longer_tell_is_not_one_that_passes() {
     assert_eq!(why(&found[0].1), said);
 }
 
+#[test]
+fn code_broken_on_purpose_records_no_tapes() {
+    // A suite that records asks the real services, not its tapes.
+    let test = npm_test(
+        "import { tax } from \"./main.js\";",
+        "if (process.env.PLUMB_URL === \"ws://127.0.0.1:1\") \
+         assert.equal(process.env.PLUMB_RECORD_TAPES, \"\"); tax();",
+    );
+    let found = app(NODE_TEST, TAX, &test).check("app/main.js");
+    assert!(matches!(found[0].1, Verdict::Unnoticed { .. }), "{found:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_that_is_a_link_out_of_the_repository_is_never_written() {
