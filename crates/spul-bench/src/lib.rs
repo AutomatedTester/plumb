@@ -2,11 +2,16 @@
 //! (spec/performance.md). It drives a built `spul` as any client does, so it
 //! can measure one built from another commit.
 
+pub mod checkout;
+pub mod compare;
 pub mod machine;
 pub mod measure;
+pub mod report;
 pub mod samples;
 pub mod spul;
 pub mod stats;
+pub mod turns;
+pub mod verdict;
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -51,6 +56,47 @@ pub fn read(repo: &Path) -> Result<(BudgetsConfig, BTreeMap<String, Measure>), S
     } else {
         Err(problems.join("\n"))
     }
+}
+
+/// Refuses an id that is no budget's.
+pub fn known(config: &BudgetsConfig, ids: &[String]) -> Result<(), String> {
+    match ids.iter().find(|id| !config.budgets.contains_key(*id)) {
+        Some(unknown) => {
+            let known: Vec<&str> = config.budgets.keys().map(String::as_str).collect();
+            Err(format!(
+                "no budget is named {unknown}; there are {}",
+                known.join(", ")
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
+/// The places to measure `budget` in, `None` being no app's: all of them, or
+/// only those in `on`, or none but the last with `no_app`.
+pub fn places(budget: &Budget, on: Option<&[String]>, no_app: bool) -> Vec<Option<String>> {
+    match (&budget.on, on) {
+        (Some(_), _) if no_app => vec![],
+        (Some(places), only) => places
+            .iter()
+            .filter(|place| only.map_or(true, |only| only.contains(place)))
+            .cloned()
+            .map(Some)
+            .collect(),
+        (None, None) => vec![None],
+        (None, Some(_)) => vec![],
+    }
+}
+
+/// The time now, as a result gives it.
+pub async fn now(dir: &Path) -> Result<String, String> {
+    checkout::said("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"], dir).await
+}
+
+/// Adds a result to the file at `out`, a line of JSON.
+pub fn keep(out: &Path, result: &BudgetResult) -> Result<(), String> {
+    let line = serde_json::to_string(result).expect("results always serialize");
+    report::append(out, &format!("{line}\n"))
 }
 
 /// The result `samples` of `budget` come to. An exact number whose samples

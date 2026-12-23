@@ -111,6 +111,19 @@ the machine quiet while it runs. `--out FILE` keeps the results. How each
 budget is measured, and how a new adapter adds its sample project, is in
 `crates/spul-bench/measures.toml`.
 
+`spul-bench compare` judges a change as CI does: it measures your checkout
+and its base in turn, and says which budgets the change breaks. The base
+needs a checkout and a release build of its own:
+
+```sh
+git worktree add ../spul-base "$(git merge-base HEAD origin/trunk)"
+(cd ../spul-base && npm ci && cargo build --release -p spul)
+./target/release/spul-bench compare --base ../spul-base tap-to-settled --on chrome
+```
+
+A time is `unclear` when the samples are too noisy to say which side of its
+margin it is on. That is neither a pass nor a fail.
+
 ### Spul on Spul, as you write
 
 `spul watch` hashes the build graph every half second (`--interval MS`

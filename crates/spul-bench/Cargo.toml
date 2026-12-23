@@ -15,7 +15,7 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "process", "sync"] }
 tokio-tungstenite.workspace = true
 toml = "1"
 

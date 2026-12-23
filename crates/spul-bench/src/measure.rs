@@ -17,6 +17,7 @@ use spul_protocol::{
 use crate::{
     samples::{self, Edit},
     spul::{Daemon, Spul},
+    turns::Turns,
 };
 
 /// Where a repository keeps how its budgets are measured.
@@ -88,16 +89,18 @@ impl Measure {
         }
     }
 
-    /// Takes `n` samples in `unit` with `spul`.
+    /// Takes `n` samples in `unit` with `spul`, setting up and taking each
+    /// sample in a turn of its own.
     pub async fn take(
         &self,
         spul: &Spul,
         dirs: Dirs<'_>,
         unit: Unit,
         n: u32,
+        turns: &Turns,
     ) -> Result<Samples, String> {
         let platform = platform(spul).await?;
-        let taking = self.values(spul, dirs, unit, n);
+        let taking = self.values(spul, dirs, unit, n, turns);
         // Cutting it off stops its daemon and puts an edited file back.
         let values = tokio::time::timeout(CEILING, taking)
             .await
@@ -111,11 +114,12 @@ impl Measure {
         dirs: Dirs<'_>,
         unit: Unit,
         n: u32,
+        turns: &Turns,
     ) -> Result<Vec<f64>, String> {
         let Dirs { ours, tested } = dirs;
         match (self, unit) {
-            (Measure::Session {}, Unit::Ms) => session(spul, ours, n).await,
-            (Measure::Tap {}, Unit::Ms | Unit::Count) => tap(spul, ours, unit, n).await,
+            (Measure::Session {}, Unit::Ms) => session(spul, ours, n, turns).await,
+            (Measure::Tap {}, Unit::Ms | Unit::Count) => tap(spul, ours, unit, n, turns).await,
             (
                 Measure::Edit {
                     sample,
@@ -132,7 +136,7 @@ impl Measure {
                 };
                 let project = copied.as_ref().map_or(tested, |dir| dir.path());
                 let edit = Edit::new(project.join(file), find, replace)?;
-                edit_to_result(spul, project, edit, tests, n).await
+                edit_to_result(spul, project, edit, tests, n, turns).await
             }
             (
                 Measure::Idle {
@@ -143,7 +147,7 @@ impl Measure {
                 Unit::Ms,
             ) => {
                 let project = samples::large(*packages, *tests, *modules)?;
-                idle(spul, project.path(), packages * tests, n).await
+                idle(spul, project.path(), packages * tests, n, turns).await
             }
             (Measure::Size { files }, Unit::Bytes) => size(tested, files),
             _ => Err(format!("this measurement does not give {unit:?}")),
@@ -190,11 +194,14 @@ async fn platform(spul: &Spul) -> Result<Option<Platform>, String> {
     }))
 }
 
-async fn session(spul: &Spul, repo: &Path, n: u32) -> Result<Vec<f64>, String> {
+async fn session(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<f64>, String> {
+    let turn = turns.next().await;
     let project = samples::copy(repo, "small-page")?;
     let mut daemon = spul.up(project.path()).await?;
     let mut values = Vec::new();
+    drop(turn);
     for i in 0..WARM_UP + n {
+        let _turn = turns.next().await;
         let start = Instant::now();
         let session = daemon.call(Method::SessionNew, json!({})).await?;
         let took = ms(start);
@@ -208,7 +215,14 @@ async fn session(spul: &Spul, repo: &Path, n: u32) -> Result<Vec<f64>, String> {
     Ok(values)
 }
 
-async fn tap(spul: &Spul, repo: &Path, unit: Unit, n: u32) -> Result<Vec<f64>, String> {
+async fn tap(
+    spul: &Spul,
+    repo: &Path,
+    unit: Unit,
+    n: u32,
+    turns: &Turns,
+) -> Result<Vec<f64>, String> {
+    let turn = turns.next().await;
     let project = samples::copy(repo, "small-page")?;
     let mut daemon = spul.up(project.path()).await?;
     let session = daemon.call(Method::SessionNew, json!({})).await?;
@@ -220,7 +234,9 @@ async fn tap(spul: &Spul, repo: &Path, unit: Unit, n: u32) -> Result<Vec<f64>, S
         )
         .await?;
     let mut values = Vec::new();
+    drop(turn);
     for i in 0..WARM_UP + n {
+        let _turn = turns.next().await;
         let params = json!({
             "session": id,
             "intent": "tap",
@@ -289,10 +305,14 @@ async fn edit_to_result(
     mut edit: Edit,
     filter: &str,
     n: u32,
+    turns: &Turns,
 ) -> Result<Vec<f64>, String> {
+    let turn = turns.next().await;
     let mut daemon = spul.up(project).await?;
     let mut values = Vec::new();
+    drop(turn);
     for i in 0..WARM_UP + n {
+        let _turn = turns.next().await;
         edit.save()?;
         let start = Instant::now();
         affected(&mut daemon, filter).await?;
@@ -305,7 +325,14 @@ async fn edit_to_result(
 
 /// Runs every test of `project`, `tests` in all, then times runs that have
 /// none to run.
-async fn idle(spul: &Spul, project: &Path, tests: u32, n: u32) -> Result<Vec<f64>, String> {
+async fn idle(
+    spul: &Spul,
+    project: &Path,
+    tests: u32,
+    n: u32,
+    turns: &Turns,
+) -> Result<Vec<f64>, String> {
+    let turn = turns.next().await;
     let run = || async {
         let out = spul
             .command(project, &["test", "--affected"])
@@ -329,7 +356,9 @@ async fn idle(spul: &Spul, project: &Path, tests: u32, n: u32) -> Result<Vec<f64
         return Err(format!("the first run should say {all}, not: {first}"));
     }
     let mut values = Vec::new();
+    drop(turn);
     for _ in 0..n {
+        let _turn = turns.next().await;
         let start = Instant::now();
         let last = run().await?;
         values.push(ms(start));

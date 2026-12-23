@@ -1,0 +1,279 @@
+//! `spul-bench compare`: a pull request against its base, both measured on
+//! this machine.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use spul_protocol::performance::{Budget, Gate, Machine};
+
+use crate::{
+    checkout, machine,
+    measure::{Dirs, Measure},
+    report::{self, Row},
+    spul::Spul,
+    turns::Turns,
+    verdict::{self, Answer, Change},
+    Run,
+};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Budget ids from budgets.toml. Empty means every one that a pull
+    /// request is judged by.
+    budgets: Vec<String>,
+    /// The checkout of the base, the commit the pull request left trunk at,
+    /// with its npm packages installed.
+    #[arg(long, value_name = "DIR")]
+    base: PathBuf,
+    /// Only on these places, comma-separated, such as chrome. Budgets that
+    /// open no app are then left out.
+    #[arg(long, value_delimiter = ',')]
+    on: Option<Vec<String>>,
+    /// Only the budgets that open no app.
+    #[arg(long, conflicts_with = "on")]
+    no_app: bool,
+    /// The pull request's checkout. Its budgets, measurements and samples
+    /// are used for both.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// The pull request's spul, a release build. Default: its
+    /// target/release/spul.
+    #[arg(long, value_name = "FILE")]
+    spul: Option<PathBuf>,
+    /// The base's spul, a release build. Default: its target/release/spul.
+    #[arg(long, value_name = "FILE")]
+    base_spul: Option<PathBuf>,
+    /// Also add the report to this file, as a Markdown table.
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
+    /// Also add each comparison to this file with its samples, a line of
+    /// JSON each.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+}
+
+/// One comparison, as `--out` keeps it.
+#[derive(Serialize)]
+struct Kept<'a> {
+    budget: &'a str,
+    on: Option<&'a str>,
+    answer: Answer,
+    margin: Option<f64>,
+    change: Option<Change>,
+    /// Each pair's samples have the same place in both lists.
+    ours: &'a [f64],
+    base: &'a [f64],
+    machine: &'a Machine,
+}
+
+struct Side {
+    repo: PathBuf,
+    binary: PathBuf,
+}
+
+/// How often to start afresh for a comparison, and how many samples to take
+/// of each side each time. A slow set-up is worth fewer starts.
+fn plan(measure: &Measure) -> (u32, u32) {
+    match measure {
+        Measure::Session {} | Measure::Tap {} => (3, 8),
+        Measure::Edit { .. } => (2, 6),
+        Measure::Idle { .. } => (1, 15),
+        _ => (2, 5),
+    }
+}
+
+pub async fn run(args: Args) -> Result<u8, String> {
+    let repo = checkout::dir(&args.repo)?;
+    let base = checkout::dir(&args.base)?;
+    if repo == base {
+        return Err("the base is the pull request's own checkout: it needs one of its own".into());
+    }
+    let ours = Side {
+        binary: checkout::release_build(args.spul, &repo)?,
+        repo,
+    };
+    let base = Side {
+        binary: checkout::release_build(args.base_spul, &base)?,
+        repo: base,
+    };
+    let (config, measures) = crate::read(&ours.repo)?;
+    crate::known(&config, &args.budgets)?;
+    let machine = machine::here()?;
+    let run = Run {
+        commit: checkout::commit(&ours.repo).await?,
+        measured_at: crate::now(&ours.repo).await?,
+        machine: machine.clone(),
+    };
+    let mut rows = Vec::new();
+    for (id, budget) in &config.budgets {
+        if !args.budgets.is_empty() && !args.budgets.contains(id) || budget.gate == Gate::Nightly {
+            continue;
+        }
+        for place in crate::places(budget, args.on.as_deref(), args.no_app) {
+            eprintln!("measuring {}", report::label(id, place.as_deref()));
+            let one = One {
+                id,
+                budget,
+                how: &measures[id],
+                place: place.as_deref(),
+            };
+            rows.push(match budget.gate {
+                Gate::Exact => one.exact(&ours, &run).await,
+                _ => {
+                    one.compared(&ours, &base, &machine, args.out.as_deref())
+                        .await?
+                }
+            });
+        }
+    }
+    if rows.is_empty() {
+        return Err("no budget that was asked for is judged there on a pull request".into());
+    }
+    let title = format!(
+        "Speed of {} against its base {}",
+        short(&run.commit),
+        short(&checkout::commit(&base.repo).await?)
+    );
+    report::give(&title, &rows, args.report.as_deref())
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..9).unwrap_or(commit)
+}
+
+/// One budget in one place.
+struct One<'a> {
+    id: &'a str,
+    budget: &'a Budget,
+    how: &'a Measure,
+    place: Option<&'a str>,
+}
+
+impl One<'_> {
+    async fn take(&self, ours: &Path, side: &Side, n: u32, turns: &Turns) -> Taken {
+        let spul = Spul {
+            binary: side.binary.clone(),
+            browser: self.place.map(str::to_owned),
+        };
+        let dirs = Dirs {
+            ours,
+            tested: &side.repo,
+        };
+        self.how.take(&spul, dirs, self.budget.unit, n, turns).await
+    }
+
+    /// An exact number is judged by its limit alone.
+    async fn exact(&self, ours: &Side, run: &Run) -> Row {
+        let n = self.how.usual_samples();
+        let judged = self
+            .take(&ours.repo, ours, n, &Turns::default())
+            .await
+            .and_then(|samples| crate::result(self.id, self.budget, &samples, run));
+        match judged {
+            Ok(result) => verdict::against_limit(self.budget, &result),
+            Err(why) => Row::tool_error(self.id, self.place, self.budget, &why),
+        }
+    }
+
+    async fn compared(
+        &self,
+        ours: &Side,
+        base: &Side,
+        machine: &Machine,
+        out: Option<&Path>,
+    ) -> Result<Row, String> {
+        let (starts, n) = plan(self.how);
+        let (mut our_values, mut base_values) = (Vec::new(), Vec::new());
+        let mut no_base = None;
+        for start in 0..starts {
+            let turns = Turns::default();
+            let of = |side| self.take(&ours.repo, side, n, &turns);
+            // Each goes first in turn, in case that is worth something.
+            let (our, their) = if start % 2 == 0 {
+                tokio::join!(of(ours), of(base))
+            } else {
+                let (their, our) = tokio::join!(of(base), of(ours));
+                (our, their)
+            };
+            match our {
+                Ok(samples) => our_values.extend(samples.values),
+                Err(why) => return Ok(Row::tool_error(self.id, self.place, self.budget, &why)),
+            }
+            match their {
+                Ok(samples) => base_values.extend(samples.values),
+                Err(why) => {
+                    no_base = Some(why);
+                    break;
+                }
+            }
+        }
+        let change = match no_base {
+            Some(_) => None,
+            None => verdict::change(&our_values, &base_values),
+        };
+        let answer = match (change, self.budget.margin) {
+            (Some(change), Some(margin)) => verdict::compared(change, margin),
+            _ => Answer::NotJudged,
+        };
+        let mut row = Row::new(self.id, self.place, self.budget, answer);
+        row.number = row.show(crate::stats::summary(&our_values).0);
+        row.against = match self.budget.margin {
+            Some(margin) => format!("margin {}%", (margin * 1000.0).round() / 10.0),
+            None => "no margin yet".to_owned(),
+        };
+        row.note = match (no_base, change) {
+            (Some(why), _) => format!("The base has no such number: {why}"),
+            (None, Some(change)) => {
+                against(change, &row.show(crate::stats::summary(&base_values).0))
+            }
+            (None, None) => "The samples give no ratio.".to_owned(),
+        };
+        if let Some(out) = out {
+            let kept = Kept {
+                budget: self.id,
+                on: self.place,
+                answer,
+                margin: self.budget.margin,
+                change,
+                ours: &our_values,
+                base: &base_values,
+                machine,
+            };
+            let line = serde_json::to_string(&kept).expect("comparisons always serialize");
+            report::append(out, &format!("{line}\n"))?;
+        }
+        Ok(row)
+    }
+}
+
+type Taken = Result<crate::measure::Samples, String>;
+
+fn percent(share: f64) -> String {
+    format!("{:+.1}%", share * 100.0)
+}
+
+/// A change for a person, such as `+2.1% (-0.8% to +4.9%) from 81 ms`.
+fn against(change: Change, base: &str) -> String {
+    let range = match change.range {
+        Some((low, high)) => format!("{} to {}", percent(low - 1.0), percent(high - 1.0)),
+        None => "too few samples for a range".to_owned(),
+    };
+    format!("{} ({range}) from {base}", percent(change.ratio - 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_is_told_with_its_range() {
+        let change = Change {
+            ratio: 1.021,
+            range: Some((0.992, 1.049)),
+        };
+        assert_eq!(
+            against(change, "81 ms"),
+            "+2.1% (-0.8% to +4.9%) from 81 ms"
+        );
+    }
+}
