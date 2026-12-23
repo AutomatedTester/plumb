@@ -1,0 +1,164 @@
+//! What a pull request is told of its speed, from the outside: the exit code
+//! CI goes by, and the report people read.
+
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use tempfile::TempDir;
+
+/// A checkout with budgets of its own: `size` is exact, and `edit` is
+/// compared and blocks.
+fn checkout(limit: u32) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "budgets.toml",
+        &format!(
+            "[budgets.size]\nmeasures = \"A\"\nunit = \"bytes\"\ngate = \"exact\"\nlimit = {limit}\n\n\
+             [budgets.edit]\nmeasures = \"B\"\nsample = \"npm\"\nunit = \"ms\"\ngate = \"compared\"\nmargin = 0.5\n"
+        ),
+    );
+    write(
+        "crates/spul-bench/measures.toml",
+        "[size]\nkind = \"size\"\nfiles = [\"probe.js\"]\n\n\
+         [edit]\nkind = \"edit\"\nsample = \"npm\"\nfile = \"price/price.js\"\n\
+         find = \"EDITION = 0\"\nreplace = \"EDITION = {n}\"\ntests = \"npm:@sample/price\"\n",
+    );
+    write("probe.js", "12345678");
+    let sample = "crates/spul-bench/samples/npm";
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/npm");
+    for file in [
+        "package.json",
+        "spul.toml",
+        "price/package.json",
+        "price/price.js",
+        "price/price.test.js",
+    ] {
+        let text = std::fs::read_to_string(ours.join(file)).unwrap();
+        write(&format!("{sample}/{file}"), &text);
+    }
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args(["-c", "user.name=a", "-c", "user.email=a@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir.path())
+            .status();
+        assert!(done.unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "a checkout"]);
+    dir
+}
+
+/// Compares two checkouts, and gives what it said and the report it wrote.
+fn compare(budget: &str, ours: (&Path, &Path), base: (&Path, &Path)) -> (Output, String) {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_spul-bench"))
+        .args(["compare", budget])
+        .args([Path::new("--repo"), ours.0, Path::new("--spul"), ours.1])
+        .args([
+            Path::new("--base"),
+            base.0,
+            Path::new("--base-spul"),
+            base.1,
+        ])
+        .arg("--report")
+        .arg(report.path())
+        .output()
+        .unwrap();
+    let said = std::fs::read_to_string(report.path()).unwrap();
+    (out, said)
+}
+
+/// The size of the probe is read without running anything, so any file does
+/// for a spul.
+fn size_against(limit: u32) -> (Option<i32>, String) {
+    let any = Path::new(env!("CARGO_BIN_EXE_spul-bench"));
+    let (ours, base) = (checkout(limit), checkout(limit));
+    let (out, report) = compare("size", (ours.path(), any), (base.path(), any));
+    (out.status.code(), report)
+}
+
+#[test]
+fn an_exact_number_over_its_limit_fails() {
+    let (code, report) = size_against(7);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report.contains("| size | FAIL | 8 bytes | limit 7 bytes |"),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_exact_number_under_its_limit_passes_and_asks_for_a_lower_one() {
+    let (code, report) = size_against(9);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report.contains("Lower its limit"), "{report}");
+    let (code, report) = size_against(8);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(!report.contains("Lower its limit"), "{report}");
+}
+
+/// The binary SPUL_BIN names; none, and the test is skipped, when nothing
+/// does. CI always names one.
+fn spul() -> Option<PathBuf> {
+    let binary = std::env::var_os("SPUL_BIN").map(PathBuf::from);
+    if binary.is_none() {
+        assert!(
+            std::env::var_os("SPUL_REQUIRE_BROWSER").is_none(),
+            "SPUL_BIN is not set"
+        );
+        eprintln!("skipped: SPUL_BIN names no spul to measure");
+    }
+    binary
+}
+
+#[test]
+fn a_slower_edit_fails_and_the_same_one_does_not() {
+    let Some(spul) = spul() else { return };
+    // As a debug build it would be refused, though here nothing is timed
+    // for its own sake.
+    let bin = tempfile::tempdir().unwrap();
+    let program = |name: &str, text: String| {
+        let path = bin.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let same = program(
+        "same",
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", spul.display()),
+    );
+    // A spul whose every npm command starts half a second late.
+    let path = std::env::var("PATH").unwrap();
+    program(
+        "late/npm",
+        format!("#!/bin/sh\nsleep 0.5\nPATH='{path}' exec npm \"$@\"\n"),
+    );
+    let slow = program(
+        "slow",
+        format!(
+            "#!/bin/sh\nPATH='{}':\"$PATH\" exec '{}' \"$@\"\n",
+            bin.path().join("late").display(),
+            spul.display()
+        ),
+    );
+    let (ours, base) = (checkout(8), checkout(8));
+    let (out, report) = compare("edit", (ours.path(), &slow), (base.path(), &same));
+    assert_eq!(out.status.code(), Some(1), "{report}{out:?}");
+    assert!(report.contains("| edit | FAIL |"), "{report}");
+    // Another test may slow the machine enough to be unclear, never to fail.
+    let (out, report) = compare("edit", (ours.path(), &same), (base.path(), &same));
+    assert_eq!(out.status.code(), Some(0), "{report}{out:?}");
+    assert!(!report.contains("tool error"), "{report}");
+}
