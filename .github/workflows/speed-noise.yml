@@ -56,7 +56,8 @@ jobs:
             ./target/release/spul-bench compare --base "$BASE" $BUDGETS \
               --report "$GITHUB_STEP_SUMMARY" --out comparisons.jsonl || failed=1
           done
-          if grep '"answer":"fail"' comparisons.jsonl; then failed=1; fi
+          # Those that only report do not fail the comparison itself.
+          if grep -E '"answer":"(fail|tool_error)"' comparisons.jsonl; then failed=1; fi
           exit $failed
       - name: Keep every sample
         if: always()

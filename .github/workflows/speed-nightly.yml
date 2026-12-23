@@ -25,6 +25,9 @@ jobs:
     name: Measure (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -43,10 +46,16 @@ jobs:
         env:
           BUDGETS: ${{ matrix.budgets }}
           PART: ${{ matrix.part }}
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        # All of a night's results carry the time its run was made.
         run: |
           mkdir -p "$RUNNER_TEMP/speed"
-          cp target/release/spul-bench "$RUNNER_TEMP/speed/"
-          ./target/release/spul-bench measure $BUDGETS --out "$RUNNER_TEMP/speed/$PART.jsonl"
+          if [ "$PART" = no-app ]; then
+            cp target/release/spul-bench "$RUNNER_TEMP/speed/"
+          fi
+          at=$(gh api "$RUN" --jq .created_at)
+          ./target/release/spul-bench measure $BUDGETS --at "$at" --out "$RUNNER_TEMP/speed/$PART.jsonl"
       - name: Hand on the results
         if: always()
         uses: actions/upload-artifact@v4
@@ -75,6 +84,10 @@ jobs:
           pattern: speed-*
           path: ${{ runner.temp }}/speed
           merge-multiple: true
+      - name: When this run was made
+        run: |
+          at=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          echo "AT=$at" >> "$GITHUB_ENV"
       # The last pull request whose CI passed, of this repository's own: a
       # fork's could say anything of its machine.
       - name: Time the slowest job of a pull request's CI
@@ -86,7 +99,7 @@ jobs:
           gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
           gh run download "$run" --repo "$REPO" --pattern '*logs*' --dir "$RUNNER_TEMP/ci"
           "$RUNNER_TEMP/speed/spul-bench" ci-job --jobs "$RUNNER_TEMP/jobs.json" \
-            --artifacts "$RUNNER_TEMP/ci" --out "$RUNNER_TEMP/speed/ci.jsonl"
+            --artifacts "$RUNNER_TEMP/ci" --at "$AT" --out "$RUNNER_TEMP/speed/ci.jsonl"
         # The next step reports the number as missing.
         continue-on-error: true
       - name: Add the results to performance-results
@@ -98,9 +111,13 @@ jobs:
           else
             git worktree add --orphan -b performance-results "$branch"
           fi
-          cat "$RUNNER_TEMP"/speed/*.jsonl >> "$branch/results.jsonl"
           cd "$branch"
+          # A job run again takes the place of what this run wrote before.
+          touch results.jsonl
+          { grep -vF "\"measured_at\":\"$AT\"" results.jsonl || true; } > "$RUNNER_TEMP/kept"
+          cat "$RUNNER_TEMP/kept" "$RUNNER_TEMP"/speed/*.jsonl > results.jsonl
           git add results.jsonl
+          git diff --cached --quiet && exit 0
           # Every commit in this repository is its owner's.
           git -c user.name="$OWNER" -c user.email="$OWNER_ID+$OWNER@users.noreply.github.com" \
             commit -m "Speed of $GITHUB_SHA"

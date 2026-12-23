@@ -107,7 +107,7 @@ jobs:
 
   # Whether a pull request makes Spul slower: it is measured against its base
   # on the same machine, by the budgets in budgets.toml (spec/performance.md).
-  # Counts block. Times are only reported while their budgets say
+  # A count blocks once it has a limit. Times are only reported while their budgets say
   # `blocks = false`. The nightly run on trunk is speed-nightly.yml.
   speed:
     name: Spul keeps to its speed budgets (${{ matrix.part }})
