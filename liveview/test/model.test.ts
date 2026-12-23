@@ -170,7 +170,7 @@ test("startingSnapshot finds the snapshot a run was restored from before the app
   assert.deepEqual(startingSnapshot(events), {
     seq: 1,
     name: "two-runs-one-failed",
-    id: "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa",
+    id: "sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d",
     state: "sha256:26e407087548239f4326a8e8a00ec27a7ee668b0a5c3269d26858925c81dfd70",
     bytes: 151,
   });

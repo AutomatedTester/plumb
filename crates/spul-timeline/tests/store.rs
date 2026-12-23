@@ -37,7 +37,7 @@ fn an_event_keeps_the_origin_it_was_appended_with() {
     let (_d, store) = store();
     let w = store.create_run("r1", stepped()).unwrap();
     let origin = Origin {
-        trace_id: Some("e57fce2c132181f13b920beb08962d01".into()),
+        trace_id: Some("a21624277586e6a45bcb144877366f07".into()),
         ..Origin::process("service:pricing")
     };
     let body = json!({"kind": "request", "phase": "received", "method": "GET", "path": "/quote"});

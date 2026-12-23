@@ -1,7 +1,7 @@
 {
   "aligned": 11,
   "baseline": "discount-pass",
-  "bytes": 1702,
+  "bytes": 1700,
   "first": {
     "causes": [
       {
@@ -42,7 +42,7 @@
       "cause": "3",
       "origin": {
         "process": "browser",
-        "trace_id": "3132180f3199f149b6acc54bd23cf268"
+        "trace_id": "0434a14d7c5d15a2c564f6a1ec9e9fd1"
       },
       "run": "discount-pass",
       "seq": 14,
@@ -68,7 +68,7 @@
       "cause": "3",
       "origin": {
         "process": "browser",
-        "trace_id": "3132180f3199f149b6acc54bd23cf268"
+        "trace_id": "0434a14d7c5d15a2c564f6a1ec9e9fd1"
       },
       "run": "discount-fail",
       "seq": 14,

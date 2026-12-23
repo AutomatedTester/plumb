@@ -9,7 +9,7 @@ test("a run that started from a snapshot names it and when it was restored", asy
   const { view } = await open({ run: "runs-from-snapshot" });
   await expect(view.startingState("Snapshot two-runs-one-failed, restored at event 1 before the app opened")).toBeVisible();
   await expect(
-    view.startingState("Snapshot id sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa, 151 bytes of browser state"),
+    view.startingState("Snapshot id sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d, 151 bytes of browser state"),
   ).toBeVisible();
 });
 
