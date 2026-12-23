@@ -474,10 +474,85 @@ pub(crate) struct Browsers {
     launches: Launches,
 }
 
-/// A browser kept warm, and how many sessions it has served.
+/// A browser kept warm, how many sessions it has served, and the blank tab
+/// that is opened in it for the next one.
 struct Warm {
     browser: Arc<Browser>,
     served: usize,
+    spare: Spare,
+}
+
+/// A blank tab in a user context of its own, with the probes that are the
+/// same for every session.
+struct Blank {
+    tab: Arc<Tab>,
+    tree: WebTree,
+    /// The idle preload's id.
+    idle: String,
+}
+
+impl Blank {
+    async fn open(browser: &Arc<Browser>) -> ToolResult<Self> {
+        let tab = Arc::new(browser.isolated().await?);
+        // Only once the tab is there, so that no probe runs in its blank
+        // page. They run in the order they are asked for in.
+        let idle = idle_preload_script();
+        let (tree, idle) =
+            tokio::join!(WebTree::install(tab.clone()), tab.add_preload_script(&idle));
+        Ok(Blank {
+            tree: tree?,
+            idle: idle?,
+            tab,
+        })
+    }
+}
+
+/// A tab opened ahead of the session that takes it: it is most of what a
+/// session waits for. Only an idle browser opens one, never a running
+/// session's: tabs in a window hide each other. Dropped, it stops opening
+/// one.
+struct Spare {
+    opening: tokio::task::JoinSet<ToolResult<Blank>>,
+    wanted: Arc<tokio::sync::Notify>,
+}
+
+/// How long a browser is idle before it opens a tab ahead. Sessions that
+/// follow each other gain nothing from one, and a process that ends with its
+/// last session, as a test suite's does, leaves none half open.
+const IDLE_FOR: Duration = Duration::from_millis(250);
+
+impl Spare {
+    fn soon(browser: &Arc<Browser>) -> Self {
+        let browser = browser.clone();
+        let wanted = Arc::new(tokio::sync::Notify::new());
+        let asked = wanted.clone();
+        let mut opening = tokio::task::JoinSet::new();
+        opening.spawn(async move {
+            let _ = tokio::time::timeout(IDLE_FOR, asked.notified()).await;
+            Blank::open(&browser).await
+        });
+        Spare { opening, wanted }
+    }
+
+    /// The tab, opened now if it is not yet. There is one to take only once.
+    async fn take(&mut self) -> ToolResult<Blank> {
+        let ahead = |why: &dyn std::fmt::Display| {
+            ToolError::Internal(format!("opening a tab ahead failed: {why}"))
+        };
+        self.wanted.notify_one();
+        match self.opening.join_next().await {
+            Some(opened) => opened.map_err(|e| ahead(&e))?,
+            None => Err(ahead(&"it was taken before")),
+        }
+    }
+}
+
+impl Warm {
+    async fn close(mut self) {
+        // First, as the tab holds the browser too.
+        self.spare.opening.shutdown().await;
+        close(self.browser).await;
+    }
 }
 
 /// How many sessions one browser serves before it is closed for a fresh
@@ -548,25 +623,25 @@ impl Browsers {
     /// idle and still answers, or else in a browser launched for it. Gives
     /// the tab and how many sessions its browser has served, its own
     /// included.
-    async fn tab(&self, options: &LaunchOptions) -> ToolResult<(Tab, usize)> {
+    async fn tab(&self, options: &LaunchOptions) -> ToolResult<(Blank, usize)> {
         loop {
             let warm = self.idle.lock().expect("idle browsers lock").pop();
-            let Some(Warm { browser, served }) = warm else {
+            let Some(mut warm) = warm else {
                 break;
             };
-            if gone(&browser).await {
+            if gone(&warm.browser).await {
                 continue;
             }
-            match tokio::time::timeout(REUSE_CEILING, browser.isolated()).await {
-                Ok(Ok(tab)) => return Ok((tab, served + 1)),
+            match tokio::time::timeout(REUSE_CEILING, warm.spare.take()).await {
+                Ok(Ok(tab)) => return Ok((tab, warm.served + 1)),
                 // In the background: a browser that hangs must not hold up
                 // the session waiting for it to close.
-                _ => drop(tokio::spawn(close(browser))),
+                _ => drop(tokio::spawn(warm.close())),
             }
         }
         let browser = Arc::new(Browser::launch(options).await?);
         self.launches.add();
-        Ok((browser.isolated().await?, 1))
+        Ok((Blank::open(&browser).await?, 1))
     }
 
     /// Stops for good: starts no more sessions, ends each session still
@@ -580,7 +655,7 @@ impl Browsers {
         };
         let mut closing = tokio::task::JoinSet::new();
         for warm in idle {
-            closing.spawn(close(warm.browser));
+            closing.spawn(warm.close());
         }
         let running: Vec<Arc<Live>> = self
             .live
@@ -765,14 +840,13 @@ impl Browsers {
                 "the engine is shutting down: it starts no more sessions",
             ));
         }
-        let (tab, served) = self.tab(options).await?;
-        let tab = Arc::new(tab);
+        let (Blank { tab, tree, idle }, served) = self.tab(options).await?;
         let browser = tab.browser().clone();
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             if let Err(e) =
                 spul_world::device::emulate(tab.bidi(), tab.user_context(), device).await
             {
-                drop(tab);
+                drop((tab, tree));
                 close(browser).await;
                 return Err(e.into());
             }
@@ -887,7 +961,6 @@ impl Browsers {
                 });
                 Ok(Some(gate))
             };
-            let idle_script = idle_preload_script();
             let clock = async {
                 let Some(clock) = clock else {
                     return ToolResult::Ok(None);
@@ -901,19 +974,13 @@ impl Browsers {
                 }))
             };
             // None needs another's answer, so the browser is asked for all
-            // of them together. The probes are asked for in this order,
-            // which is the order they run in.
-            let (recorded, gate, tree, idle, clock) = tokio::join!(
-                record::subscribe(tab.bidi(), tab.context()),
-                gate,
-                WebTree::install(tab.clone()),
-                tab.add_preload_script(&idle_script),
-                clock,
-            );
+            // of them together.
+            let (recorded, gate, clock) =
+                tokio::join!(record::subscribe(tab.bidi(), tab.context()), gate, clock);
             recorded?;
-            EngineResult::Ok((tree?, idle?, clock?, gate?))
+            EngineResult::Ok((clock?, gate?))
         };
-        let (tree, idle, clock, gate) = match probes.await {
+        let (clock, gate) = match probes.await {
             Ok(probes) => probes,
             Err(e) => {
                 let running = running.into_inner().expect("slice lock");
@@ -925,7 +992,7 @@ impl Browsers {
                 let _ = writer.finish(RunOutcome::ToolError);
                 // Closed, not kept warm: it may hold what the start left
                 // half done.
-                drop(tab);
+                drop((tab, tree));
                 close(browser).await;
                 return Err(e);
             }
@@ -1072,6 +1139,7 @@ impl Browsers {
                     let keep = !self.stopping.load(Ordering::SeqCst) && idle.len() < MAX_IDLE;
                     if keep {
                         idle.push(Warm {
+                            spare: Spare::soon(&browser),
                             browser: browser.clone(),
                             served,
                         });

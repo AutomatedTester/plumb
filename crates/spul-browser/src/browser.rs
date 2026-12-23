@@ -819,14 +819,15 @@ impl Browser {
             "browsingContext.create",
             json!({"type": "tab", "userContext": tab.user_context}),
         );
+        // One command, not two: Firefox takes about 10 ms over each.
+        let mut events = session_events(self.kind);
+        events.push(CONTEXT_CREATED);
         let subscribe = self.bidi.command(
             "session.subscribe",
-            json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
+            json!({"events": events, "userContexts": [tab.user_context]}),
         );
-        let watch = watch_for_tabs(&self.bidi, &tab.user_context);
-        let (subscribed, watched, opened) = tokio::join!(subscribe, watch, create);
+        let (subscribed, opened) = tokio::join!(subscribe, create);
         subscribed?;
-        watched?;
         let opened = opened?;
         tab.context = opened["context"]
             .as_str()
