@@ -1022,3 +1022,21 @@ test("a page hidden before its next frame looks again all the same", () => {
   assert.equal(ran, 1);
   assert.equal(timers.length, 0);
 });
+
+test("a hidden page waits for no frame or animation of its own", async () => {
+  const w = fakeWindow();
+  const document = Object.assign(w.win.document, {
+    hidden: false,
+    getAnimations: () => [{ playState: "running", effect: null }],
+  });
+  const looks: Array<() => void> = [];
+  w.win.setTimeout = (cb) => looks.push(cb);
+  const { t } = tracker();
+  installIdle(w.win as never, t);
+  w.win.requestAnimationFrame(() => {});
+  looks.splice(0).forEach((look) => look());
+  assert.equal(t.idle, false);
+  document.hidden = true;
+  looks.splice(0).forEach((look) => look());
+  assert.equal(t.idle, true);
+});

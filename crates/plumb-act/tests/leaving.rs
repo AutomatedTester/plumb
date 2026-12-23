@@ -440,24 +440,31 @@ async fn an_action_on_a_page_shown_again_since_the_last_one_settles() {
 }
 
 /// Chrome runs no more frames in a page that a new tab hides, not even the
-/// one the probe waits for.
+/// one the probe waits for, or the page itself.
 #[tokio::test]
-async fn a_press_that_opens_a_tab_before_the_next_frame_settles() {
+async fn a_press_that_opens_a_tab_settles_with_a_frame_still_to_come() {
     let Some(app) = App::launch().await else {
         return;
     };
-    app.open().await;
-    app.run(
-        "void [...document.querySelectorAll('button')].find((b) => b.textContent === 'Nowhere').addEventListener('pointerdown', () => {\
-           open('/receipt/0');\
-           const start = performance.now();\
-           while (performance.now() - start < 150);\
-         })",
-    )
-    .await;
-    assert_eq!(
-        app.act(Intent::Tap, "button", "Nowhere", None).await,
-        "Home"
-    );
+    for before in [
+        "",
+        "requestAnimationFrame(() => {})",
+        "this.animate([{opacity: 0}, {opacity: 1}], 400)",
+    ] {
+        app.open().await;
+        app.run(&format!(
+            "void [...document.querySelectorAll('button')]\
+               .find((b) => b.textContent === 'Nowhere')\
+               .addEventListener('pointerdown', function () {{\
+                 {before};\
+                 open('/receipt/0');\
+                 const start = performance.now();\
+                 while (performance.now() - start < 150);\
+               }})"
+        ))
+        .await;
+        let page = app.act(Intent::Tap, "button", "Nowhere", None).await;
+        assert_eq!(page, "Home", "{before}");
+    }
     app.close().await;
 }
