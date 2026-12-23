@@ -742,6 +742,8 @@ async fn an_open_world_intercepts_nothing() {
         .await
         .unwrap();
     assert_eq!(page_text(&browser).await, "served");
+    // Nothing decides a request here, so no error waits for a verdict.
+    assert!(!gate.verdicts().deciding("any", 0));
     let report = within(gate.stop()).await;
     assert!(report.handled.is_empty());
 }
@@ -1372,6 +1374,60 @@ async fn an_aborted_held_request_does_not_block_the_next() {
     eval(&browser, "stop.abort(); 0").await;
     within(gate.hold_responses(false)).await;
     assert_eq!(eval(&browser, "b").await["value"], "b");
+    let report = within(gate.stop()).await;
+    assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
+}
+
+/// The browser can say that the page gave up on a request before the gate has
+/// taken it up at all. Whoever records the error is told to wait, and then
+/// when the verdict is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_given_up_on_before_the_gate_takes_it_up_waits_for_its_verdict() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    if browser.kind() == BrowserKind::Firefox {
+        eprintln!("known difference: Firefox sends no error for a request the gate holds");
+        return;
+    }
+    let gate = gated(&browser).await;
+    let verdicts = gate.verdicts();
+    // Asked for each request the gate takes up: it is behind until `behind`
+    // is dropped.
+    let (behind, caught_up) = std::sync::mpsc::channel::<()>();
+    let caught_up = std::sync::Mutex::new(caught_up);
+    gate.trace_requests(move |_| {
+        tokio::task::block_in_place(|| {
+            let _ = caught_up
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        });
+        None
+    });
+    let told = Arc::new(tokio::sync::Notify::new());
+    let tells = told.clone();
+    gate.on_decided(move || tells.notify_one());
+    let events = |method: &'static str| browser.bidi().events_where(move |e| e.method == method);
+    let mut sent = events("network.beforeRequestSent");
+    let mut errors = events("network.fetchError");
+    let fetch = "window.stop = new AbortController(); \
+                 fetch('/b', {signal: stop.signal}).catch(() => {}); 0";
+    eval(&browser, fetch).await;
+    // Not before: Chrome never announces a request given up on at once.
+    within(sent.recv()).await.expect("events end");
+    eval(&browser, "stop.abort(); 0").await;
+    let error = within(errors.recv()).await.expect("events end");
+    let id = error.params["request"]["request"].as_str().unwrap();
+    assert_eq!(verdicts.of(id, 0), None);
+    assert!(verdicts.deciding(id, 0));
+
+    drop(behind);
+    within(told.notified()).await;
+    assert!(!verdicts.deciding(id, 0));
+    let by = AnsweredBy::Fixture { name: "b".into() };
+    let verdict = verdicts.of(id, 0).map(|h| h.verdict);
+    assert_eq!(verdict, Some(Verdict::Answered(Some(by))));
     let report = within(gate.stop()).await;
     assert!(report.tool_errors.is_empty(), "{:?}", report.tool_errors);
 }

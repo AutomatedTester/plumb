@@ -15,12 +15,12 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        ActPerformParams, ActPerformResult, Bounds, BuildRunParams, Cause, ContractCheckParams,
-        ContractCheckResult, ContractFinding, DivergeOutcome, DivergeParams, DivergeResult,
-        Divergence, DivergenceFrames, DivergenceKind, Error, ErrorKind, ExchangeSide, FrameRef,
-        GapFinding, GraphGapsParams, GraphGapsResult, HttpOutcome, HttpSendParams, HttpSendResult,
-        ItemOutcome, Method, NextCall, Node, Outcome, Response, RunItem, TestRunParams,
-        TimelineQueryParams, TreeDiff, TreeOp,
+        ActPerformParams, ActPerformResult, Bounds, BuildRunParams, Capability, Cause,
+        ContractCheckParams, ContractCheckResult, ContractFinding, DivergeOutcome, DivergeParams,
+        DivergeResult, Divergence, DivergenceFrames, DivergenceKind, Error, ErrorKind,
+        ExchangeSide, FrameRef, GapFinding, GraphGapsParams, GraphGapsResult, HttpOutcome,
+        HttpSendParams, HttpSendResult, ItemOutcome, Method, NextCall, Node, Outcome, Response,
+        RunItem, TestRunParams, TimelineQueryParams, TreeDiff, TreeOp,
     },
     timeline::{Event, Stream},
 };
@@ -290,7 +290,11 @@ impl Engine for Big {
         })
     }
 
-    async fn graph_gaps(&self, _: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    async fn graph_gaps(
+        &self,
+        _: GraphGapsParams,
+        _: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         let list = |name: &str| Some((0..40).map(|i| finding(name, i)).collect());
         Ok(GraphGapsResult {
             base: "a".repeat(40),

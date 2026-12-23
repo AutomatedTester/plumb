@@ -1374,6 +1374,8 @@ fn is_json(content_type: &str) -> bool {
 /// The slices an engine has running, one to a browserless session.
 pub(crate) struct Slices {
     root: PathBuf,
+    /// See [`Driver::led`].
+    led: BTreeMap<String, String>,
     tapes: Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
     /// The test whose world each run was in, for the forks of it: a fork's
@@ -1385,9 +1387,10 @@ pub(crate) struct Slices {
 }
 
 impl Slices {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf, led: BTreeMap<String, String>) -> Self {
         Slices {
             root,
+            led,
             tapes: Mode::Replay,
             live: Mutex::new(HashMap::new()),
             tests: Mutex::new(HashMap::new()),
@@ -1439,7 +1442,16 @@ impl Slices {
             return Err(internal("the engine is shutting down: it starts no more sessions").into());
         }
         let part = Part::Slice(slice, test);
-        let live = begin(&self.root, store, session, run, part, &world, &admitted).await?;
+        let live = begin(
+            (&self.root, &self.led),
+            store,
+            session,
+            run,
+            part,
+            &world,
+            &admitted,
+        )
+        .await?;
         if let Some(test) = test {
             let mut tests = self.tests.lock().expect("tests lock");
             tests.insert(session.run.clone(), test.to_owned());
@@ -1479,7 +1491,16 @@ impl Slices {
         }
         let world = admitted.world.clone().unwrap_or_default();
         let part = Part::Service(service, tape, path);
-        let live = begin(&self.root, store, session, run, part, &world, &admitted).await?;
+        let live = begin(
+            (&self.root, &self.led),
+            store,
+            session,
+            run,
+            part,
+            &world,
+            &admitted,
+        )
+        .await?;
         self.keep(session, live).await
     }
 
@@ -1688,7 +1709,7 @@ pub(crate) const SNAPSHOTS: ToolError =
 
 /// Starts a browserless session's run, and its slice.
 async fn begin(
-    root: &Path,
+    (root, led): (&Path, &BTreeMap<String, String>),
     store: &Store,
     session: &Session,
     mut run: RunOptions,
@@ -1744,6 +1765,7 @@ async fn begin(
             causes: None,
             clock,
             open: admitted.world.is_none(),
+            led,
             started,
         };
         prepared.raise(behind).await
@@ -1796,6 +1818,8 @@ pub(crate) struct Behind<'a> {
     pub(crate) clock: Option<Arc<Position>>,
     /// Whether nothing gates the session, for want of a `[world]`.
     pub(crate) open: bool,
+    /// See [`Driver::led`].
+    pub(crate) led: &'a BTreeMap<String, String>,
     pub(crate) started: Instant,
 }
 
@@ -1890,6 +1914,7 @@ impl Prepared {
             causes,
             clock,
             open,
+            led,
             started,
         } = behind;
         let seed = world.seed.unwrap_or(0);
@@ -2008,7 +2033,13 @@ impl Prepared {
             },
             inherited: ["NODE_OPTIONS", "PYTHONPATH"]
                 .iter()
-                .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+                .filter_map(|name| {
+                    let led = led.get(*name).cloned();
+                    Some((
+                        (*name).to_owned(),
+                        led.or_else(|| std::env::var(name).ok())?,
+                    ))
+                })
                 .collect(),
             ..Environment::default()
         };
@@ -2023,7 +2054,9 @@ impl Prepared {
                     .collect(),
                 ..environment.clone()
             };
-            let mut vars = environment.for_service(&planned)?;
+            let mut vars = led.clone();
+            vars.retain(|name, _| !plumb_service::is_withheld(name));
+            vars.extend(environment.for_service(&planned)?);
             vars.extend(receiver.variables(&run, &planned.name));
             starting.spawn(async move { (order, start(&planned, &vars, READY_TIMEOUT).await) });
         }

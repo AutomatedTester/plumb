@@ -11,7 +11,7 @@
 //! page: see [`crate::slice`] and [`Front`].
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -160,7 +160,8 @@ impl TimelineWriter for Tracked {
             if let Some(annotator) = self.annotator.get() {
                 // Locked while the gate is asked, so that `decided` finds it.
                 let mut undecided = self.undecided.lock().expect("undecided lock");
-                if annotator.deciding(&body) {
+                // One with an origin is a service's, which this gate never holds.
+                if origin.is_none() && annotator.deciding(&body) {
                     undecided.push((cause.map(str::to_owned), body));
                     // Not written yet; the recorder ignores its number.
                     return Ok(0);
@@ -399,6 +400,8 @@ pub(crate) struct Browsers {
     /// The repository root: `plumb.toml`'s `[world]`, which each session's
     /// test runs in, fixture files and tapes are found from it.
     root: std::path::PathBuf,
+    /// See [`plumb_build::driver::Driver::led`].
+    led: BTreeMap<String, String>,
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
@@ -470,10 +473,15 @@ impl Launches {
 }
 
 impl Browsers {
-    pub(crate) fn new(options: Option<LaunchOptions>, root: std::path::PathBuf) -> Self {
+    pub(crate) fn new(
+        options: Option<LaunchOptions>,
+        root: std::path::PathBuf,
+        led: BTreeMap<String, String>,
+    ) -> Self {
         Browsers {
             options,
             root,
+            led,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
             idle: Mutex::new(Vec::new()),
@@ -564,6 +572,10 @@ impl Browsers {
             keep_warm: true,
             ..self
         }
+    }
+
+    pub(crate) fn options(&self) -> Option<LaunchOptions> {
+        self.options.clone()
     }
 
     pub(crate) fn with_options(self, options: Option<LaunchOptions>) -> Self {
@@ -759,6 +771,7 @@ impl Browsers {
                         })),
                         clock: start_ms.map(|ms| Arc::new(slice::Position::new(ms))),
                         open: false,
+                        led: &self.led,
                         started,
                     };
                     let live = slice.raise(behind).await?;

@@ -6,6 +6,7 @@
 //! package of that name owns it, at `<package>/<tapes.dir>/<title>.json`.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -330,6 +331,7 @@ impl SessionGate {
             polls: self.polls.clone(),
             pass_through: self.pass_through.clone(),
             to_pass_through: Default::default(),
+            announced: Default::default(),
             recording: self.recording.is_some(),
             from_tape: Default::default(),
         }
@@ -344,7 +346,7 @@ impl SessionGate {
         self.interceptor.trace_requests(of);
     }
 
-    /// Calls `then` once a request has its verdict that
+    /// Calls `then` once the gate has decided, or never will, a request that
     /// [`Annotator::deciding`] was asked about too early.
     pub(crate) fn on_decided(&self, then: impl Fn() + Send + Sync + 'static) {
         self.interceptor.on_decided(then);
@@ -474,6 +476,10 @@ pub(crate) struct Annotator {
     /// redirect count: what a fixture did not answer reached the real
     /// network.
     to_pass_through: std::sync::Mutex<Vec<(String, u64)>>,
+    /// The requests the browser announced, by request id and redirect count.
+    /// Only these can be held: Chrome sends nothing but the error of a request
+    /// the page gives up on at once.
+    announced: std::sync::Mutex<HashSet<(String, u64)>>,
     /// Whether the gate records the session's tape, from the real network.
     recording: bool,
     /// The tape entries that answered requests, by tape and index, as the
@@ -482,12 +488,18 @@ pub(crate) struct Annotator {
 }
 
 impl Annotator {
-    /// Whether a network event is the error of a request the gate is still
-    /// deciding: the page gave up on it before its body was read.
+    /// Whether one of the browser's network events is the error of a request
+    /// the gate may still decide: the page gave up on it before the gate had.
     pub(crate) fn deciding(&self, body: &Value) -> bool {
         let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
         let request = body["request"].as_str().unwrap_or_default();
+        let key = (request.to_owned(), redirect_count);
         body["phase"] == json!(NetworkPhase::Error)
+            && self
+                .announced
+                .lock()
+                .expect("announced lock")
+                .contains(&key)
             && self.verdicts.deciding(request, redirect_count)
     }
 
@@ -538,6 +550,10 @@ impl Annotator {
         };
         let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
         if phase == NetworkPhase::Request {
+            self.announced
+                .lock()
+                .expect("announced lock")
+                .insert((request.clone(), redirect_count));
             let url = body["url"].as_str().unwrap_or_default();
             if self.pass_through.iter().any(|h| h.matches(url)) {
                 self.to_pass_through
