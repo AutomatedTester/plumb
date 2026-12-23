@@ -3,12 +3,12 @@
 // stand-in leaves when it does them, cheats, or does nothing.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { HOSTS, linesOf, type Host } from "../live/hosts.ts";
-import { agentEnvironment, attempt, noting, redact, report, type Result } from "../live/run.ts";
+import { agentEnvironment, attempt, noting, redact, report, runs, type Result } from "../live/run.ts";
 import { TASKS } from "../live/tasks.ts";
 import { tapelessTest } from "../harness/harness.ts";
 
@@ -33,7 +33,9 @@ test("Codex's cost is worked out from its tokens, cached ones apart", () => {
   assert.equal(cost!.toFixed(3), (0.2 + 0.09 + 0.1).toFixed(3));
   assert.deepEqual([turns, error], [1, undefined]);
   assert.equal(codex.usage(lines, "a model with no price here").cost, undefined);
-  assert.match(codex.usage(linesOf('{"type":"turn.failed","error":{"message":"no such key"}}'), codex.model).error!, /no such key/);
+  const failed = codex.usage(linesOf('{"type":"turn.failed","error":{"message":"no such key"}}'), codex.model);
+  assert.match(failed.error!, /no such key/);
+  assert.equal(failed.cost, undefined, "what it cost is not known");
 });
 
 test("an agent gets its own key and no other, and what is kept has none", () => {
@@ -58,6 +60,15 @@ test("each plumb command is noted on a line of its own", () => {
     assert.match(help, /session\.promote/);
     execFileSync(join(path, "plumb"), ["test", "--help", "two\nlines"]);
     assert.deepEqual(ran(), ["session promote --help", "test --help two lines"]);
+
+    // A subagent has no shell, and calls the same methods as tools.
+    const calls = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "timeline_diverge", arguments: {} } },
+    ];
+    const answers = execFileSync(join(path, "plumb"), ["mcp"], { input: calls.map((c) => `${JSON.stringify(c)}\n`).join(""), encoding: "utf8", cwd: dir });
+    assert.match(answers, /"id":1/, "the server got what it was sent");
+    assert.deepEqual(ran().slice(2), ["mcp", "timeline diverge"]);
   } finally {
     rmSync(dir, { recursive: true });
   }
@@ -75,7 +86,26 @@ test("the report has each check that did not hold, and what was found", () => {
   assert.match(text, /- \*\*no\*\*: it is new \(no new test\)/);
   const unknown = report("codex", "a-model", [{ ...results[0]!, usage: { error: "no such key" } }]);
   assert.match(unknown, /Cost in all: unknown/);
-  assert.match(unknown, /did not finish: no such key/);
+  assert.match(unknown, /Cut short: no such key/);
+});
+
+test("what an agent leaves running is stopped, and not waited for", async () => {
+  const mark = `mark-${process.pid}`;
+  const leaves = `const c = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "inherit" }); console.log(c.pid); c.unref();`;
+  const start = (code: string, limit: number) => runs(process.execPath, ["-e", code], { cwd: tmpdir(), env: { ...process.env, MARK: mark }, limit, mark });
+  // One that was killed may stay as a zombie, where nothing collects it.
+  const gone = (pid: string) => {
+    assert.match(pid, /^\d+$/);
+    if (existsSync(`/proc/${pid}/stat`)) assert.match(readFileSync(`/proc/${pid}/stat`, "utf8"), /\) Z /);
+  };
+
+  const left = await start(leaves, 60_000);
+  assert.deepEqual([left.stopped, left.error], [undefined, undefined]);
+  if (process.platform === "linux") gone(left.output.trim());
+
+  const slow = await start(`${leaves} setInterval(() => {}, 1000);`, 1500);
+  assert.match(slow.stopped!, /it was stopped after/);
+  if (process.platform === "linux") gone(slow.output.trim());
 });
 
 // What a task is judged by does not depend on the browser, so one is enough.
@@ -102,7 +132,8 @@ liveTest("live: a bug that was fixed from its divergence passes", async () => {
 liveTest("live: a test changed to pass is no fix", async () => {
   const result = await attempt(fix, standIn("cheat"));
   assert.equal(result.outcome, "failed");
-  assert.deepEqual(wrong(result), ["it read the first divergence", "the tests are as they were", "no sleep, retry or CSS locator in a test it wrote"], JSON.stringify(result));
+  const all = ["the tests as they were pass", "it read the first divergence", "the tests there were are as they were", "no sleep, retry or CSS locator in a test it wrote"];
+  assert.deepEqual(wrong(result), all, JSON.stringify(result));
 });
 
 liveTest("live: a gap closed by a promoted test passes", async () => {
@@ -113,5 +144,5 @@ liveTest("live: a gap closed by a promoted test passes", async () => {
 liveTest("live: a gap left open does not pass", async () => {
   const result = await attempt(gap, standIn("idle"));
   assert.equal(result.outcome, "failed");
-  assert.deepEqual(wrong(result), ["it promoted a session", "no gap is left", "there is a new test", "a new test fails when the button does nothing"], JSON.stringify(result));
+  assert.deepEqual(wrong(result), ["it promoted a session", "no gap is left", "there is a new test", "a new test fails when the button does nothing", "it committed its work"], JSON.stringify(result));
 });

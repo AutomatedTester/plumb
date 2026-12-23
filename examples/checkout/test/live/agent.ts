@@ -51,6 +51,14 @@ if (does === "fix") {
   const reason = items.find((i: { outcome: string }) => i.outcome === "fail").reason as string;
   plumb("timeline", "diverge", "--run", /\brun (r-[\w-]+)/.exec(reason.replace(/^.*first divergence from \S+ in /, ""))![1]!);
   edit(PAGE, GUARD, "");
+  // A test of its own is welcome, beside those there were.
+  edit(TEST, /$/, `
+test("client: the field for a code is there from the start", async () => {
+  const checkout = await open();
+  await checkout.add("Enamel mug").tap();
+  await expect(checkout.code()).toBeVisible();
+});
+`);
 }
 // Takes out of the test what fails, and waits for a while.
 if (does === "cheat") edit(TEST, /(applyCode\(\)\.tap\(\);\n)( *await expect.*\n)+/, "$1  await new Promise((done) => setTimeout(done, 5));\n");
