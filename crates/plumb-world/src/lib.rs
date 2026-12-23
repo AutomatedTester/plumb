@@ -6,8 +6,9 @@
 //!
 //! The parts that need no browser: matching requests to the `[world]`
 //! table ([`gate`]), URL globs ([`glob`]), pass-through hosts ([`host`]),
-//! per-test overrides ([`overrides`]), tape files ([`tape`]) and how a
-//! live response's shape drifted from its tape's ([`drift`]).
+//! per-test overrides ([`overrides`]), tape files ([`tape`]), how a request
+//! differs from the taped one that answers it ([`requests`]) and how a live
+//! response's shape drifted from its tape's ([`drift`]).
 //!
 //! The parts that drive a test's BiDi user context: its device
 //! ([`device`]) and the snapshots of its browser state ([`snapshot`]).
@@ -23,6 +24,7 @@ pub mod glob;
 pub mod host;
 pub mod network;
 pub mod overrides;
+pub mod requests;
 pub mod services;
 pub mod snapshot;
 pub mod tape;
