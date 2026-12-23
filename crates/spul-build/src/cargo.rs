@@ -2,11 +2,12 @@
 //! with `cargo build`, and tests with `cargo nextest` (JUnit) when it is
 //! installed, or `cargo test` otherwise.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use spul_protocol::{
@@ -39,6 +40,74 @@ pub enum TestRunner {
     Libtest,
 }
 
+/// What cargo and rustc said of the workspace.
+#[derive(Debug, Clone)]
+struct Facts {
+    /// `cargo metadata --no-deps`.
+    metadata: String,
+    /// `rustc -vV`.
+    rustc: String,
+}
+
+/// [`Facts`], when they were asked for, and of what.
+#[derive(Debug)]
+struct Said {
+    facts: Facts,
+    at: Instant,
+    read: Read,
+}
+
+/// What `cargo metadata` reads of a repository: the content of its
+/// manifests, configs and toolchain files, and where its Rust sources are,
+/// as a crate's targets can come from their places alone.
+#[derive(Debug, PartialEq, Eq)]
+struct Read {
+    contents: BTreeMap<PathBuf, Vec<u8>>,
+    sources: BTreeSet<PathBuf>,
+}
+
+impl Read {
+    /// `None` when something could not be read: cargo says what is wrong.
+    fn of(root: &Path) -> Option<Read> {
+        let mut contents = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        for file in files::walk_code(root).ok()? {
+            if file.file_name().is_some_and(|n| n == "Cargo.toml") {
+                contents.insert(file.clone(), std::fs::read(&file).ok()?);
+            } else if file.extension().is_some_and(|e| e == "rs") {
+                sources.insert(file);
+            }
+        }
+        // Cargo and rustup take these from every directory above, too.
+        for dir in root.ancestors() {
+            for name in SETTINGS {
+                let file = dir.join(name);
+                if let Ok(bytes) = std::fs::read(&file) {
+                    contents.insert(file, bytes);
+                }
+            }
+        }
+        Some(Read { contents, sources })
+    }
+
+    /// Whether every crate `metadata` names has a manifest among these.
+    fn covers(&self, metadata: &str) -> bool {
+        let Ok(meta) = serde_json::from_str::<Metadata>(metadata) else {
+            return false;
+        };
+        let known = |p: &Package| self.contents.contains_key(&p.manifest_path);
+        meta.packages.iter().all(known)
+    }
+}
+
+/// Files that settle which toolchain runs, and how.
+const SETTINGS: &[&str] = &[
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".cargo/config.toml",
+    ".cargo/config",
+];
+
 #[derive(Debug, Clone)]
 pub struct Cargo {
     root: PathBuf,
@@ -47,6 +116,7 @@ pub struct Cargo {
     runner: TestRunner,
     /// How long what cargo and rustc said is used again.
     keep: Duration,
+    said: Arc<Mutex<Option<Said>>>,
     #[cfg(test)]
     env_for_test: Option<(&'static str, &'static str)>,
 }
@@ -75,6 +145,7 @@ impl Cargo {
             commands: Commands::default(),
             runner,
             keep: KEEP,
+            said: Arc::default(),
             #[cfg(test)]
             env_for_test: None,
         }
@@ -95,15 +166,10 @@ impl BuildAdapter for Cargo {
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
-        let mut targets = targets_from_metadata(&self.metadata()?)?;
-        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-        rustc.arg("-vV").current_dir(&self.root);
-        let rustc = self
-            .commands
-            .output(&mut rustc, None)
-            .map_err(|e| internal(format!("cannot run rustc: {e}")))?;
+        let Facts { metadata, rustc } = self.facts()?;
+        let mut targets = targets_from_metadata(&metadata)?;
         let stamps = [
-            String::from_utf8_lossy(&rustc.stdout).trim().to_string(),
+            rustc,
             format!(
                 "RUSTFLAGS={}",
                 std::env::var("RUSTFLAGS").unwrap_or_default()
@@ -376,6 +442,49 @@ impl Cargo {
             .map_err(|e| internal(format!("cannot run cargo: {e}")))
     }
 
+    /// What cargo and rustc say, asked again only once a file they read has
+    /// changed or [`KEEP`] is up. A daemon works the graph out several
+    /// times for each edit, and asking took most of that time.
+    fn facts(&self) -> ToolResult<Facts> {
+        // Read before asking, so that a change made meanwhile is seen next
+        // time.
+        let read = Read::of(&self.root);
+        let lock = || self.said.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(read), Some(said)) = (&read, &*lock()) {
+            if said.at.elapsed() < self.keep && said.read == *read {
+                return Ok(said.facts.clone());
+            }
+        }
+        let at = Instant::now();
+        let (metadata, rustc) = std::thread::scope(|scope| {
+            let rustc = scope.spawn(|| self.rustc());
+            let metadata = self.metadata();
+            let rustc = rustc.join();
+            let rustc = rustc.unwrap_or_else(|_| Err(internal("asking rustc panicked")));
+            (metadata, rustc)
+        });
+        let facts = Facts {
+            metadata: metadata?,
+            rustc: rustc?,
+        };
+        *lock() = read
+            .filter(|read| read.covers(&facts.metadata))
+            .map(|read| Said {
+                facts: facts.clone(),
+                at,
+                read,
+            });
+        Ok(facts)
+    }
+
+    fn rustc(&self) -> ToolResult<String> {
+        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        rustc.arg("-vV").current_dir(&self.root);
+        let out = self.commands.output(&mut rustc, None);
+        let out = out.map_err(|e| internal(format!("cannot run rustc: {e}")))?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     fn metadata(&self) -> ToolResult<String> {
         let out =
             self.run(&["metadata", "--format-version", "1", "--no-deps"].map(OsString::from))?;
@@ -443,7 +552,7 @@ impl Cargo {
         struct Dirs {
             target_directory: PathBuf,
         }
-        let dirs: Dirs = serde_json::from_str(&self.metadata()?)
+        let dirs: Dirs = serde_json::from_str(&self.facts()?.metadata)
             .map_err(|e| internal(format!("unreadable cargo metadata: {e}")))?;
         Ok(dirs.target_directory)
     }
