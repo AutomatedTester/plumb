@@ -238,3 +238,66 @@ async fn a_popup_in_the_tabs_user_context_runs_its_probe_too() {
     within(tab.close()).await.unwrap();
     Arc::into_inner(browser).unwrap().close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_page_that_another_tab_hid_is_shown_again() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    let url = serve("<title>shop</title>").await;
+    let tab = within(browser.isolated()).await.unwrap();
+    let sessions: [(&dyn BrowserSession, &str); 2] =
+        [(&*browser, browser.context()), (&tab, tab.context())];
+    for (session, context) in sessions {
+        within(session.navigate(&url)).await.unwrap();
+        let run = |script: &'static str| {
+            let params = json!({
+                "expression": script,
+                "target": {"context": context},
+                "awaitPromise": false,
+                "userActivation": true,
+            });
+            async {
+                let r = within(browser.bidi().command("script.evaluate", params));
+                r.await.unwrap()["result"]["value"].clone()
+            }
+        };
+        // Whichever page the browser showed first, this one is in front.
+        let front = json!({"context": context});
+        within(browser.bidi().command("browsingContext.activate", front))
+            .await
+            .unwrap();
+        let hidden = || within(async { while run("document.hidden").await != json!(true) {} });
+        assert!(
+            !within(session.show()).await.unwrap(),
+            "{context}: in front"
+        );
+        run("globalThis.other = open('about:blank'); 1").await;
+        hidden().await;
+        assert!(within(session.show()).await.unwrap(), "{context}: hidden");
+        assert_eq!(run("document.hidden").await, json!(false), "{context}");
+        assert!(!within(session.show()).await.unwrap(), "{context}: shown");
+
+        // The other tab hides it again without a new one opening.
+        let tree = within(browser.bidi().command("browsingContext.getTree", json!({})));
+        let tree = tree.await.unwrap();
+        let other = tree["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["originalOpener"] == context);
+        let front = json!({"context": other.expect("the other tab")["context"]});
+        within(browser.bidi().command("browsingContext.activate", front))
+            .await
+            .unwrap();
+        hidden().await;
+        assert!(
+            within(session.show()).await.unwrap(),
+            "{context}: hidden again"
+        );
+    }
+
+    within(tab.close()).await.unwrap();
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}

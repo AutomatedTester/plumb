@@ -29,7 +29,10 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -399,6 +402,7 @@ pub struct Browser {
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     navigations: Mutex<Navigations>,
     realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    opened: Opened,
     /// Which frame input goes to.
     input: crate::input::Router,
     // Field order matters: the browser is stopped before its driver.
@@ -656,6 +660,7 @@ impl Browser {
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
         let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
         let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
+        let opened = Opened::of(&bidi, DEFAULT_USER_CONTEXT);
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -682,6 +687,7 @@ impl Browser {
             json!({"events": session_events(options.browser), "contexts": [context]}),
         )
         .await?;
+        watch_for_tabs(&bidi, DEFAULT_USER_CONTEXT).await?;
         Ok(Self {
             kind: options.browser,
             pid,
@@ -690,6 +696,7 @@ impl Browser {
             probe,
             navigations,
             realms,
+            opened,
             input: crate::input::Router::default(),
             browser,
             server,
@@ -757,6 +764,7 @@ pub struct Tab {
     probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     navigations: Mutex<Navigations>,
     realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    opened: Opened,
     input: crate::input::Router,
     closed: bool,
 }
@@ -786,6 +794,7 @@ impl Browser {
             ),
             navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
             realms: realms(&self.bidi, &user_context),
+            opened: Opened::of(&self.bidi, &user_context),
             user_context,
             context: String::new(),
             input: crate::input::Router::default(),
@@ -808,6 +817,7 @@ impl Browser {
                 json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
             )
             .await?;
+        watch_for_tabs(&self.bidi, &tab.user_context).await?;
         Ok(tab)
     }
 }
@@ -854,6 +864,7 @@ impl Tab {
             probe: &self.probe,
             navigations: &self.navigations,
             realms: &self.realms,
+            opened: &self.opened,
             input: &self.input,
         }
     }
@@ -1029,6 +1040,54 @@ fn realms(bidi: &BidiClient, user_context: &str) -> Mutex<mpsc::UnboundedReceive
     Mutex::new(bidi.events_where(move |e| {
         e.method == REALM_CREATED && user_context_of(&e.params) == user_context
     }))
+}
+
+/// The event that says a tab, a window or a frame was made.
+const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
+
+/// Whether tabs or windows have opened in a user context beside the one its
+/// session drives.
+#[derive(Debug)]
+struct Opened {
+    events: std::sync::Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    any: AtomicBool,
+}
+
+impl Opened {
+    fn of(bidi: &BidiClient, user_context: &str) -> Self {
+        let user_context = user_context.to_owned();
+        let events = bidi.events_where(move |e| {
+            e.method == CONTEXT_CREATED
+                && e.params["parent"].is_null()
+                && user_context_of(&e.params) == user_context
+        });
+        Opened {
+            events: std::sync::Mutex::new(events),
+            any: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether any has, other than `context`.
+    fn any(&self, context: &str) -> bool {
+        let mut events = self.events.lock().expect("opened tabs lock");
+        while let Ok(event) = events.try_recv() {
+            if event.params["context"] != context {
+                self.any.store(true, Ordering::Relaxed);
+            }
+        }
+        self.any.load(Ordering::Relaxed)
+    }
+}
+
+/// Asks for the events [`Opened`] reads. They are about contexts other than
+/// the one a session drives, so it takes the whole user context.
+async fn watch_for_tabs(bidi: &BidiClient, user_context: &str) -> ToolResult<()> {
+    bidi.command(
+        "session.subscribe",
+        json!({"events": [CONTEXT_CREATED], "userContexts": [user_context]}),
+    )
+    .await?;
+    Ok(())
 }
 
 /// The user context an event's `params` or `source` names. A browser that
@@ -1276,6 +1335,7 @@ struct Driving<'a> {
     probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     navigations: &'a Mutex<Navigations>,
     realms: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    opened: &'a Opened,
     /// Which frame input goes to.
     input: &'a crate::input::Router,
 }
@@ -1427,6 +1487,28 @@ impl Driving<'_> {
         );
     }
 
+    async fn show(&self) -> ToolResult<bool> {
+        // Only another tab hides a page, so a session that has opened none
+        // is not asked.
+        if !self.opened.any(self.context) {
+            return Ok(false);
+        }
+        let hidden = json!({
+            "expression": "document.hidden",
+            "target": {"context": self.context},
+            "awaitPromise": false,
+        });
+        // Between two pages there may be none to ask, and none to show.
+        let hidden = self.bidi.command("script.evaluate", hidden).await;
+        if !hidden.is_ok_and(|r| r["result"]["value"] == true) {
+            return Ok(false);
+        }
+        self.bidi
+            .command("browsingContext.activate", json!({"context": self.context}))
+            .await?;
+        Ok(true)
+    }
+
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         // The input can send away a page shown again since the last one
         // settled, which would take its mark with it. Whoever holds the
@@ -1508,6 +1590,9 @@ macro_rules! drive_session {
             async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
                 self.driving().next_probe_message_from().await
             }
+            async fn show(&self) -> ToolResult<bool> {
+                self.driving().show().await
+            }
             async fn perform_input(&self, actions: Value) -> ToolResult<()> {
                 self.driving().perform_input(actions).await
             }
@@ -1530,6 +1615,7 @@ impl Browser {
             probe: &self.probe,
             navigations: &self.navigations,
             realms: &self.realms,
+            opened: &self.opened,
             input: &self.input,
         }
     }

@@ -617,6 +617,26 @@ test("a page that has already loaded still sends its load mark, then idle", asyn
   assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
 });
 
+test("the blank page Firefox shows between two pages never says it is idle", async () => {
+  const w = fakeWindow();
+  (w.win.document as Record<string, unknown>)["readyState"] = "complete";
+  w.win["location"] = { href: "" };
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "busy", reasons: ["load"] });
+});
+
+test("a blank page with an address is a page like any other", async () => {
+  const w = fakeWindow();
+  (w.win.document as Record<string, unknown>)["readyState"] = "complete";
+  w.win["location"] = { href: "about:blank" };
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  await tick();
+  assert.deepEqual(sent.at(-1), { type: "idle", version: 1 });
+});
+
 test("a wheel is busy until the scroll it starts has ended", async () => {
   // Under load, the first scroll event can come frames after the wheel,
   // after the re-check that would otherwise report idle.

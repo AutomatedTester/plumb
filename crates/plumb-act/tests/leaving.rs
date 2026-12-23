@@ -158,32 +158,34 @@ fn home() -> String {
     html
 }
 
-/// A browser with both probes in every page.
-struct App {
-    browser: Arc<Browser>,
+/// Launches the browser the environment names, if it names one.
+async fn launch() -> Option<Arc<Browser>> {
+    let options = match LaunchOptions::try_from_env() {
+        Ok(options) => options,
+        Err(missing) => {
+            assert!(
+                std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
+                "PLUMB_REQUIRE_BROWSER is set but {missing}"
+            );
+            eprintln!("skipped: {missing}");
+            return None;
+        }
+    };
+    Some(Arc::new(within(Browser::launch(&options)).await.unwrap()))
+}
+
+/// A browser, or a tab in a user context of its own, with both probes in
+/// every page.
+struct App<S = Browser> {
+    browser: Arc<S>,
     tree: WebTree,
     url: String,
 }
 
-impl App {
-    async fn launch() -> Option<App> {
-        Self::launch_with(None).await
-    }
-
-    /// Launches with a virtual clock too, if given what starts it.
-    async fn launch_with(clock: Option<&str>) -> Option<App> {
-        let options = match LaunchOptions::try_from_env() {
-            Ok(options) => options,
-            Err(missing) => {
-                assert!(
-                    std::env::var_os("PLUMB_REQUIRE_BROWSER").is_none(),
-                    "PLUMB_REQUIRE_BROWSER is set but {missing}"
-                );
-                eprintln!("skipped: {missing}");
-                return None;
-            }
-        };
-        let browser = Arc::new(within(Browser::launch(&options)).await.unwrap());
+impl<S: BrowserSession + 'static> App<S> {
+    /// Installs the probes, and a virtual clock too, if given what starts
+    /// it.
+    async fn install(browser: Arc<S>, clock: Option<&str>, url: String) -> App<S> {
         let tree = within(WebTree::install(browser.clone())).await.unwrap();
         if let Some(config) = clock {
             let start = format!(
@@ -201,8 +203,7 @@ impl App {
         )))
         .await
         .unwrap();
-        let url = serve().await;
-        Some(App { browser, tree, url })
+        App { browser, tree, url }
     }
 
     async fn open(&self) {
@@ -210,6 +211,37 @@ impl App {
         within(settle(self.browser.as_ref(), SettleFrom::Load, CEILING))
             .await
             .unwrap();
+    }
+
+    /// Performs an action, which must pass, and says which page it settled
+    /// on.
+    async fn act(&self, intent: Intent, role: &str, name: &str, text: Option<&str>) -> String {
+        let actor = Actor::new(self.browser.as_ref(), &self.tree, &Discard);
+        within(actor.perform(&ActPerformParams {
+            session: "s".into(),
+            intent,
+            locator: Locator {
+                role: Some(role.into()),
+                name: Some(name.into()),
+                ..Locator::default()
+            },
+            text: text.map(str::to_owned),
+            max_bytes: None,
+        }))
+        .await
+        .unwrap_or_else(|e| panic!("{intent:?} {name}: {e:?}"));
+        within(self.tree.snapshot()).await.unwrap().1.name
+    }
+}
+
+impl App {
+    async fn launch() -> Option<App> {
+        Self::launch_with(None).await
+    }
+
+    /// Launches with a virtual clock too, if given what starts it.
+    async fn launch_with(clock: Option<&str>) -> Option<App> {
+        Some(Self::install(launch().await?, clock, serve().await).await)
     }
 
     /// Refuses requests for a path, as a gated world does.
@@ -240,26 +272,6 @@ impl App {
                 }
             }
         });
-    }
-
-    /// Performs an action, which must pass, and says which page it settled
-    /// on.
-    async fn act(&self, intent: Intent, role: &str, name: &str, text: Option<&str>) -> String {
-        let actor = Actor::new(self.browser.as_ref(), &self.tree, &Discard);
-        within(actor.perform(&ActPerformParams {
-            session: "s".into(),
-            intent,
-            locator: Locator {
-                role: Some(role.into()),
-                name: Some(name.into()),
-                ..Locator::default()
-            },
-            text: text.map(str::to_owned),
-            max_bytes: None,
-        }))
-        .await
-        .unwrap_or_else(|e| panic!("{intent:?} {name}: {e:?}"));
-        within(self.tree.snapshot()).await.unwrap().1.name
     }
 
     /// When the page was loaded, which a page shown again keeps.
@@ -316,6 +328,57 @@ async fn an_action_that_leads_to_another_page_settles_there() {
         assert_eq!(page, "Receipt", "form, {delay} ms");
     }
     app.close().await;
+}
+
+#[tokio::test]
+async fn an_action_on_a_page_a_new_tab_hid_settles_on_the_page_it_leads_to() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.open().await;
+    app.act(Intent::Tap, "button", "New tab", None).await;
+    for delay in DELAYS_MS {
+        app.open().await;
+        let page = app
+            .act(Intent::Tap, "link", &format!("Link {delay}"), None)
+            .await;
+        assert_eq!(page, "Receipt", "{delay} ms");
+    }
+    app.close().await;
+}
+
+/// Firefox shows one page at a time, so all but one of these are hidden.
+#[tokio::test]
+async fn actions_in_several_user_contexts_at_once_each_settle_on_their_own_page() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let url = serve().await;
+    let mut contexts = tokio::task::JoinSet::new();
+    for n in 0..3 {
+        let tab = Arc::new(within(browser.isolated()).await.unwrap());
+        let app = App::install(tab, None, url.clone()).await;
+        contexts.spawn(async move {
+            for delay in DELAYS_MS {
+                for (role, kind) in [("link", "Link"), ("button", "Script")] {
+                    app.open().await;
+                    let page = app
+                        .act(Intent::Tap, role, &format!("{kind} {delay}"), None)
+                        .await;
+                    assert_eq!(page, "Receipt", "context {n}: {kind}, {delay} ms");
+                }
+            }
+            app.open().await;
+            // Last, as the new tab hides this context's page.
+            let page = app.act(Intent::Tap, "button", "New tab", None).await;
+            assert_eq!(page, "Home", "context {n}: new tab");
+        });
+    }
+    while let Some(done) = contexts.join_next().await {
+        done.unwrap();
+    }
+    let browser = Arc::try_unwrap(browser).unwrap_or_else(|_| panic!("browser still shared"));
+    within(browser.close()).await.unwrap();
 }
 
 #[tokio::test]
@@ -466,5 +529,64 @@ async fn a_press_that_opens_a_tab_settles_with_a_frame_still_to_come() {
         let page = app.act(Intent::Tap, "button", "Nowhere", None).await;
         assert_eq!(page, "Home", "{before}");
     }
+    app.close().await;
+}
+
+/// A page with a link that opens a tab, named or not, and a button. What
+/// happened to it is in `log`.
+fn with_a_tab(target: &str, when_shown: &str) -> String {
+    format!(
+        r#"{{
+          document.body.innerHTML = `<div></div>
+            <button style="display: block; width: 200px; height: 40px"
+              onclick="log.push('pay')">Pay</button>
+            <a href="about:blank" target="{target}"
+              style="position: fixed; top: 300px; left: 0">Help</a>`;
+          window.log = [];
+          document.addEventListener('visibilitychange', () => {{
+            if (!document.hidden) {{ {when_shown} }}
+          }});
+          addEventListener('pointerdown', () => document.hidden && log.push('hidden'), true);
+        }}"#
+    )
+}
+
+#[tokio::test]
+async fn a_page_that_refreshes_when_shown_again_is_aimed_at_once_it_has() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    for delay in [0, 15, 30, 150] {
+        app.open().await;
+        // The refresh puts another button where the first one was.
+        let refresh = format!(
+            r#"setTimeout(() => {{
+              log.push('refresh');
+              document.querySelector('div').innerHTML = `<button
+                style="display: block; width: 200px; height: 40px"
+                onclick="log.push('delete')">Delete</button>`;
+            }}, {delay});"#
+        );
+        app.run(&with_a_tab("_blank", &refresh)).await;
+        app.act(Intent::Tap, "link", "Help", None).await;
+        app.act(Intent::Tap, "button", "Pay", None).await;
+        assert_eq!(app.run("log.join()").await, "refresh,pay", "{delay} ms");
+    }
+    app.close().await;
+}
+
+/// Chrome holds each pointer move to a hidden page for 5 seconds.
+#[tokio::test]
+async fn a_page_that_a_tab_hides_again_is_shown_for_each_action() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.open().await;
+    app.run(&with_a_tab("help", "")).await;
+    for _ in 0..3 {
+        app.act(Intent::Tap, "link", "Help", None).await;
+        app.act(Intent::Tap, "button", "Pay", None).await;
+    }
+    assert_eq!(app.run("log.join()").await, "pay,pay,pay");
     app.close().await;
 }
