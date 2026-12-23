@@ -122,30 +122,36 @@ fn spul() -> Option<PathBuf> {
     binary
 }
 
+/// A program at `name` in `bin`.
+fn program(bin: &Path, name: &str, text: String) -> PathBuf {
+    let path = bin.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// `spul` by another name: a debug build would be refused, though nothing is
+/// timed here for its own sake.
+fn wrapped(bin: &Path, spul: &Path) -> PathBuf {
+    let text = format!("#!/bin/sh\nexec '{}' \"$@\"\n", spul.display());
+    program(bin, "same", text)
+}
+
 #[test]
 fn a_slower_edit_fails_and_the_same_one_does_not() {
     let Some(spul) = spul() else { return };
-    // As a debug build it would be refused, though here nothing is timed
-    // for its own sake.
     let bin = tempfile::tempdir().unwrap();
-    let program = |name: &str, text: String| {
-        let path = bin.path().join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
-    let same = program(
-        "same",
-        format!("#!/bin/sh\nexec '{}' \"$@\"\n", spul.display()),
-    );
+    let same = wrapped(bin.path(), &spul);
     // A spul whose every npm command starts half a second late.
     let path = std::env::var("PATH").unwrap();
     program(
+        bin.path(),
         "late/npm",
         format!("#!/bin/sh\nsleep 0.5\nPATH='{path}' exec npm \"$@\"\n"),
     );
     let slow = program(
+        bin.path(),
         "slow",
         format!(
             "#!/bin/sh\nPATH='{}':\"$PATH\" exec '{}' \"$@\"\n",
@@ -161,4 +167,38 @@ fn a_slower_edit_fails_and_the_same_one_does_not() {
     let (out, report) = compare("edit", (ours.path(), &same), (base.path(), &same));
     assert_eq!(out.status.code(), Some(0), "{report}{out:?}");
     assert!(!report.contains("tool error"), "{report}");
+}
+
+/// A base that has the budget and cannot be measured has let the change
+/// through unseen. One from before the budget has nothing to compare with.
+#[test]
+fn a_base_that_cannot_be_measured_is_an_error_unless_the_budget_is_new() {
+    let Some(spul) = spul() else { return };
+    let bin = tempfile::tempdir().unwrap();
+    let same = wrapped(bin.path(), &spul);
+    let broken = Path::new("/bin/false");
+    let (ours, base) = (checkout(8), checkout(8));
+    let (out, report) = compare("edit", (ours.path(), &same), (base.path(), broken));
+    assert_eq!(out.status.code(), Some(3), "{report}{out:?}");
+    assert!(report.contains("| edit | TOOL ERROR |"), "{report}");
+    std::fs::remove_file(base.path().join("budgets.toml")).unwrap();
+    let (out, report) = compare("edit", (ours.path(), &same), (base.path(), broken));
+    assert_eq!(out.status.code(), Some(0), "{report}{out:?}");
+    assert!(report.contains("| edit | not judged |"), "{report}");
+}
+
+#[test]
+fn a_budget_that_blocks_without_a_margin_is_refused() {
+    let any = Path::new(env!("CARGO_BIN_EXE_spul-bench"));
+    let (ours, base) = (checkout(8), checkout(8));
+    let budgets = ours.path().join("budgets.toml");
+    let text = std::fs::read_to_string(&budgets).unwrap();
+    std::fs::write(&budgets, text.replace("margin = 0.5\n", "")).unwrap();
+    let (out, _) = compare("size", (ours.path(), any), (base.path(), any));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("budgets.edit") && said.contains("margin"),
+        "{said}"
+    );
 }
