@@ -10,7 +10,9 @@
 //!   findings. Nothing is run to answer, so a node whose tests have not
 //!   run on this code yet is itself a finding that says so, never a
 //!   silently shorter list. An element is told by its role and name, as
-//!   tests find it, so two of one name on different screens count as one. A
+//!   tests find it, so two of one name on different screens count as one,
+//!   and so do two whose names differ only in their numbers, such as an
+//!   amount to pay, unless one screen shows both (see `Controls`). A
 //!   transition is recorded only when a test drives it, so an undriven one
 //!   shows as the element nothing acts on.
 //! - `blocked` has one finding for each failure that kept tests from
@@ -406,9 +408,85 @@ fn count(n: usize, what: &str) -> String {
 /// An element as tests find it: its role and name.
 type Element = (String, String);
 
+/// Which elements are one control. A name can show data, as `Pay £39.00`
+/// does, and the control is the same whatever the amount. Two such names on
+/// one screen are two controls, though, as `Page 1` and `Page 2` are, so
+/// these are told apart by their whole names.
+#[derive(Default)]
+struct Controls {
+    /// The names one screen showed together that differ only in numbers, by
+    /// what they share.
+    apart: BTreeSet<Element>,
+}
+
+impl Controls {
+    /// Takes in what one screen shows.
+    fn see(&mut self, root: &Node) {
+        let mut names: HashMap<Element, &str> = HashMap::new();
+        visit(root, None, &mut |n, _| {
+            let shared = (n.role.clone(), without_numbers(&n.name));
+            match names.get(&shared) {
+                Some(name) if *name != n.name => {
+                    self.apart.insert(shared);
+                }
+                Some(_) => {}
+                None => {
+                    names.insert(shared, &n.name);
+                }
+            }
+        });
+    }
+
+    /// What stands for the control `role` and `name` find: the same for
+    /// each name it has.
+    fn of(&self, role: &str, name: &str) -> Element {
+        let shared = (role.to_owned(), without_numbers(name));
+        if self.apart.contains(&shared) {
+            return (shared.0, name.to_owned());
+        }
+        shared
+    }
+}
+
+/// `name` with each number in it, such as the `1,076.74` of `£1,076.74`,
+/// as one NUL, which no name has. Digits that touch a letter are part of a
+/// word, such as `MP3`, and stay.
+fn without_numbers(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(|c| c.is_numeric());
+    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
+    // What may stand between the digits of one number. The spaces are the
+    // ones that do not break.
+    let within = |i: usize| {
+        let mark = chars.get(i);
+        mark.is_some_and(|c| matches!(c, ',' | '.' | '\'' | '’' | '\u{a0}' | '\u{202f}'))
+    };
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !digit(i) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while digit(i) || (within(i) && digit(i + 1)) {
+            i += 1;
+        }
+        if letter(i) || (start > 0 && letter(start - 1)) {
+            out.extend(&chars[start..i]);
+        } else {
+            out.push('\0');
+        }
+    }
+    out
+}
+
 /// Where a new element was first on screen in one run.
 struct Shown<'a> {
     run: &'a Run,
+    /// Its name there.
+    name: String,
     /// The last event before the test's next action: a fork from here has
     /// the element on screen.
     seq: u64,
@@ -518,7 +596,8 @@ fn unexercised_in(
         })
         .collect();
 
-    let mut known: HashMap<Element, BTreeSet<String>> = HashMap::new();
+    let mut controls = Controls::default();
+    let mut old: Vec<Screen> = Vec::new();
     // The commit each test's baseline ran at.
     let mut baselines: HashMap<&str, &str> = HashMap::new();
     for test in &before {
@@ -534,14 +613,7 @@ fn unexercised_in(
         };
         baselines.insert(test, run.commit.as_deref().unwrap_or(base));
         let (screens, _) = read(recordings.store, run)?;
-        for screen in screens {
-            visit(&screen.root, None, &mut |n, _| {
-                known
-                    .entry((n.role.clone(), n.name.clone()))
-                    .or_default()
-                    .extend(n.actions.iter().cloned());
-            });
-        }
+        old.extend(screens);
     }
     if baselines.is_empty() {
         return unknown(
@@ -555,17 +627,36 @@ fn unexercised_in(
         );
     }
 
-    let mut acted: BTreeSet<Element> = BTreeSet::new();
-    let mut shown: BTreeMap<Element, Vec<Shown>> = BTreeMap::new();
+    let mut now = Vec::new();
     for run in current.values() {
         let (screens, acts) = read(recordings.store, run)?;
-        acted.extend(acts);
+        now.push((run, screens, acts));
+    }
+    // Every screen first: any of them can tell two controls apart.
+    let screens = now.iter().flat_map(|(_, screens, _)| screens);
+    for screen in old.iter().chain(screens) {
+        controls.see(&screen.root);
+    }
+    let mut known: HashMap<Element, BTreeSet<String>> = HashMap::new();
+    for screen in &old {
+        visit(&screen.root, None, &mut |n, _| {
+            known
+                .entry(controls.of(&n.role, &n.name))
+                .or_default()
+                .extend(n.actions.iter().cloned());
+        });
+    }
+
+    let mut acted: BTreeSet<Element> = BTreeSet::new();
+    let mut shown: BTreeMap<Element, Vec<Shown>> = BTreeMap::new();
+    for (run, screens, acts) in &now {
+        acted.extend(acts.iter().map(|(role, name)| controls.of(role, name)));
         let mut seen: BTreeSet<Element> = BTreeSet::new();
         for (steps, screen) in screens.iter().enumerate() {
             let mut place = 0;
             visit(&screen.root, None, &mut |n, inside| {
                 place += 1;
-                let element = (n.role.clone(), n.name.clone());
+                let element = controls.of(&n.role, &n.name);
                 let had = known.get(&element);
                 let new = n
                     .actions
@@ -574,6 +665,7 @@ fn unexercised_in(
                 if new && seen.insert(element.clone()) {
                     shown.entry(element).or_default().push(Shown {
                         run,
+                        name: n.name.clone(),
                         seq: screen.seq,
                         order: (steps, place),
                         inside: inside.map(called),
@@ -636,16 +728,20 @@ fn unexercised(
     node: &Reached,
     world: Option<&World>,
     base: &str,
-    (role, name): &Element,
+    element: &Element,
     new: New,
     shows: &[Shown],
     missing: &[&str],
 ) -> GapFinding {
-    let first = &shows[0];
-    let what = match name.as_str() {
+    // The fork first: it takes the test's actions itself.
+    let forked = shows.iter().find(|s| recordings.can_fork(s));
+    let first = forked.unwrap_or(&shows[0]);
+    let role = &element.0;
+    let named = |shown: &Shown| match shown.name.as_str() {
         "" => format!("{role} with no name"),
-        _ => format!("{role} {name:?}"),
+        name => format!("{role} {name:?}"),
     };
+    let what = named(first);
     let inside = match &first.inside {
         Some(outer) => format!(" in {outer}"),
         None => String::new(),
@@ -671,12 +767,17 @@ fn unexercised(
             rest.len()
         ),
     };
-    // The fork first: it takes the test's actions itself.
-    let mut next = Vec::new();
-    next.extend(shows.iter().find(|s| recordings.can_fork(s)).map(fork));
-    next.extend(start(world, shows));
+    let mut next: Vec<NextCall> = forked.map(fork).into_iter().collect();
+    if let Some((mut call, there)) = start(world, shows) {
+        if there.name != first.name {
+            // It is looked for by name.
+            let why = call.why.get_or_insert_with(String::new);
+            *why += &format!("; there it is {}", named(there));
+        }
+        next.push(call);
+    }
     GapFinding {
-        id: id(base, &["unexercised", &node.node, role, name]),
+        id: id(base, &["unexercised", &node.node, role, &element.1]),
         target: what,
         line: format!(
             "{news} is on screen in {} and no test acts on it{unseen}",
@@ -697,17 +798,21 @@ fn fork(shown: &Shown) -> NextCall {
 
 /// `session.new` in the world of the test of `shows` that best brings the
 /// element back: one that does not start from a snapshot, as such a session
-/// cannot be promoted, and shows it after the fewest actions.
-fn start(world: Option<&World>, shows: &[Shown]) -> Option<NextCall> {
+/// cannot be promoted, and shows it after the fewest actions. With it, where
+/// that test shows the element.
+fn start<'a, 'r>(
+    world: Option<&World>,
+    shows: &'a [Shown<'r>],
+) -> Option<(NextCall, &'a Shown<'r>)> {
     let starts = shows.iter().filter_map(|s| {
         let test = s.run.test.as_deref()?;
         let snapshot = world::for_session(world, Some(test)).and_then(|w| w.snapshot);
-        Some((test, s.order.0, snapshot))
+        Some((test, s, snapshot))
     });
     // The first of equals, as `shows` has them.
-    let (test, steps, snapshot) =
-        starts.min_by_key(|(_, steps, snapshot)| (snapshot.is_some(), *steps))?;
-    let mut why = match steps {
+    let (test, shown, snapshot) =
+        starts.min_by_key(|(_, s, snapshot)| (snapshot.is_some(), s.order.0))?;
+    let mut why = match shown.order.0 {
         0 => "start in the world of a test that shows it as the app opens".to_owned(),
         n => format!(
             "start in the world of a test that shows it after {}, and take them first",
@@ -720,11 +825,12 @@ fn start(world: Option<&World>, shows: &[Shown]) -> Option<NextCall> {
              promoted, so write its test by hand, and one that was not has to be set up first"
         );
     }
-    Some(NextCall {
+    let call = NextCall {
         method: Method::SessionNew,
         params: Some(json!({ "test": test })),
         why: Some(why),
-    })
+    };
+    Some((call, shown))
 }
 
 /// `button "Pay"`.
