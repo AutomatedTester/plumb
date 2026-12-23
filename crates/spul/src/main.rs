@@ -158,7 +158,7 @@ enum Command {
         /// harm may be what is broken. To use other services, set the
         /// variables that name them on this command or, with --daemon, on
         /// the `spul up` that started the daemon. More:
-        /// https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md
+        /// https://github.com/AutomatedTester/spul/blob/trunk/docs/adopting.md
         #[arg(long)]
         unverified: bool,
         /// Byte budget for the reply.
