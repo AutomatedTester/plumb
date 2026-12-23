@@ -164,6 +164,14 @@ cargo test -p plumb skills    # the plumb commands they name
 `plumb init` writes them into the repository it runs in, and `plumb init
 --check` says whether they are up to date.
 
+This repository uses them too. After a change in `skills/`, write them out
+again and commit the result with it; CI fails when they differ:
+
+```sh
+cargo build -p plumb
+./target/debug/plumb init
+```
+
 A new skill or subagent file is picked up by itself. Renaming a method or a
 param fails these tests until the skills that use it follow, in the same pull
 request.
@@ -208,6 +216,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdi
 | `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
 | `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
+| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `plumb init` from `skills`: change them there, then run it again |
 
 Stubs answer with a `not_implemented` tool error until the crate that
 owns them replaces them. A tool error is never a pass or a fail.

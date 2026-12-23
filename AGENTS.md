@@ -66,6 +66,21 @@ CONTRIBUTING.md; change both together.
 | `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
 | `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
+| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `plumb init` from `skills`: change them there, then run it again |
+
+## Running Plumb on itself
+
+The block at the end of this file and the skills it names are the ones Plumb
+ships to every project. Here, `plumb` is the one you build:
+
+```sh
+cargo build -p plumb
+export PATH="$PWD/target/debug:$PATH" PLUMB_BIN="$PWD/target/debug/plumb"
+```
+
+Build it again after you change Plumb. When Plumb itself is what is broken,
+or you want one crate's tests as you write them, the `cargo` and `npm`
+commands in CONTRIBUTING.md are fine here.
 
 ## End-to-end suite (`e2e/`)
 
