@@ -165,7 +165,7 @@ cargo test -p spul skills    # the spul commands they name
 --check` says whether they are up to date.
 
 Each night, Claude Code and Codex try them on the checkout, when the
-repository has a key for them. A red run stops no pull request:
+repository lets them sign in. A red run stops no pull request:
 [examples/checkout/skills/README.md](examples/checkout/skills/README.md) says
 what it means and how to run it by hand.
 

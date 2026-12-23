@@ -3,7 +3,9 @@
 # `spul init` writes (examples/checkout/skills/README.md). It reports, and
 # gates no pull request.
 #
-# An agent runs only when its key is a repository secret: ANTHROPIC_API_KEY or
+# An agent runs only when it can sign in: Claude Code as this workflow, by the
+# rule that the repository variables ANTHROPIC_FEDERATION_RULE_ID and
+# ANTHROPIC_ORGANIZATION_ID name, and Codex with the repository secret
 # OPENAI_API_KEY. With neither, the job ends at once and costs nothing.
 name: Skills with live models
 
@@ -24,8 +26,8 @@ env:
 
 jobs:
   agents:
-    name: Which agents have a key
-    # Only this branch's code gets a key.
+    name: Which agents can sign in
+    # Only this branch's code may.
     if: github.ref == 'refs/heads/trunk'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -35,7 +37,7 @@ jobs:
     steps:
       - id: keys
         env:
-          CLAUDE: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          CLAUDE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID != '' && vars.ANTHROPIC_ORGANIZATION_ID != '' }}
           CODEX: ${{ secrets.OPENAI_API_KEY != '' }}
         run: |
           agents=()
@@ -48,7 +50,7 @@ jobs:
           list=$(IFS=,; echo "[${agents[*]}]")
           echo "agents=$list" >> "$GITHUB_OUTPUT"
           if [ "$list" = "[]" ]; then
-            echo "No key is set, so no agent ran. Add ANTHROPIC_API_KEY or OPENAI_API_KEY as a repository secret." >> "$GITHUB_STEP_SUMMARY"
+            echo "No agent can sign in, so none ran. examples/checkout/skills/README.md says how to set one up." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   live:
@@ -57,6 +59,9 @@ jobs:
     if: needs.agents.outputs.agents != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write # Claude Code signs in with it
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +97,10 @@ jobs:
         env:
           AGENT: ${{ matrix.agent.name }}
           MODEL: ${{ matrix.agent.name == 'claude' && vars.SKILLS_CLAUDE_MODEL || matrix.agent.name == 'codex' && vars.SKILLS_CODEX_MODEL || '' }}
-          ANTHROPIC_API_KEY: ${{ matrix.agent.name == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           OPENAI_API_KEY: ${{ matrix.agent.name == 'codex' && secrets.OPENAI_API_KEY || '' }}
           SPUL_BIN: ${{ github.workspace }}/target/release/spul
           SPUL_BROWSER: chrome

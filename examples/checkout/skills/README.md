@@ -93,7 +93,25 @@ end, such as one with a wrong key, "could not tell" and says nothing of the
 skills.
 
 The [nightly job](../../../.github/workflows/skills-live.yml) runs each agent
-whose key is there as a repository secret: `ANTHROPIC_API_KEY` for Claude Code
-and `OPENAI_API_KEY` for Codex. Without a key it does nothing. It gates no
-pull request, since what a model does varies. `SKILLS_CLAUDE_MODEL` and
-`SKILLS_CODEX_MODEL`, as repository variables, pick another model.
+that can sign in, and does nothing when none can. It gates no pull request,
+since what a model does varies. `SKILLS_CLAUDE_MODEL` and `SKILLS_CODEX_MODEL`,
+as repository variables, pick another model.
+
+Codex needs the repository secret `OPENAI_API_KEY`. Claude Code needs no key:
+it signs in as the workflow, through [workload identity
+federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions).
+In the Claude Console, connect GitHub Actions with the audience
+`https://api.anthropic.com`, and match these claims, so that no other
+repository, branch or workflow can sign in:
+
+| Claim | Value |
+| --- | --- |
+| `repository_id` | the `id` in `gh api repos/<owner>/<repository>` |
+| `repository_owner_id` | the `owner.id` there |
+| `workflow_ref` | `<owner>/<repository>/.github/workflows/skills-live.yml@refs/heads/trunk` |
+
+Then set these repository variables, which are not secret:
+`ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+`ANTHROPIC_SERVICE_ACCOUNT_ID` and, when the rule covers more than one
+workspace, `ANTHROPIC_WORKSPACE_ID`. The Console's authentication history says
+why a sign-in was refused.
