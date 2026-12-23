@@ -12,7 +12,7 @@ assertion that failed, which is often far from the cause.
 ## Steps
 
 1. **Find the run.** The `{{field test.run items.reason}}` of the test's item
-   names it: "first divergence from <baseline> in run <run>". Without a
+   names it: `first divergence from <baseline> in run <run>`. Without a
    result yet, `{{call test.run {"selection": "affected"}}}`. When the reason
    names no run, the test has no timeline, as a unit test or a build has none:
    the reason is the failure, so work from that and leave the steps below.
