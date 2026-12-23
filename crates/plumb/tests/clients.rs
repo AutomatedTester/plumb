@@ -627,6 +627,21 @@ fn test_passes_selection_and_filter_through() {
 // ---------------------------------------------------------------- build and ci
 
 #[test]
+fn ci_tests_the_part_its_filter_names() {
+    let fake = passing();
+    let url = daemon(fake.clone());
+    let (code, _, err) = run(&["ci", "--filter", "!cargo:", "--daemon", &url]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        *fake.calls.lock().unwrap(),
+        vec![
+            "build.run {}".to_string(),
+            r#"test.run {"selection":"all","filter":"!cargo:"}"#.to_string()
+        ]
+    );
+}
+
+#[test]
 fn build_passes_targets_through() {
     let fake = passing();
     let url = daemon(fake.clone());

@@ -1325,6 +1325,37 @@ mod tests {
         );
     }
 
+    /// What a run of every test with `filter` calls the adapter for.
+    fn filtered(filter: &str) -> Vec<String> {
+        let repo = Repo::new();
+        let params = TestRunParams {
+            selection: Selection::All,
+            filter: Some(filter.into()),
+            max_bytes: None,
+        };
+        repo.driver().test(&params).unwrap();
+        repo.fake.calls()
+    }
+
+    #[test]
+    fn a_filter_can_name_several_targets_and_leave_some_out() {
+        assert_eq!(filtered("app,tool"), ["test fake:app", "test fake:tool"]);
+        assert_eq!(filtered("app, tool"), ["test fake:app", "test fake:tool"]);
+        assert_eq!(filtered("fake:,!lib"), ["test fake:app", "test fake:tool"]);
+        assert_eq!(filtered("!app,app"), Vec::<String>::new());
+    }
+
+    /// So that the parts a run is split into leave nothing out between them.
+    #[test]
+    fn a_filter_that_only_leaves_out_keeps_the_checks() {
+        assert_eq!(
+            filtered("!lib,!tool"),
+            ["test fake:app", "check"],
+            "everything but those two"
+        );
+        assert_eq!(filtered("!lib,!tool,!check:"), ["test fake:app"]);
+    }
+
     #[test]
     fn an_adapter_failure_is_a_tool_error_item_and_is_not_remembered() {
         let mut repo = Repo::new();
