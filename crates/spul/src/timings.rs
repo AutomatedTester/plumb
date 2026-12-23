@@ -22,13 +22,14 @@ struct Line {
     call: Option<String>,
     command: Option<String>,
     #[serde(default)]
+    end: bool,
+    #[serde(default)]
     round_trips: [u64; 2],
     #[serde(default)]
     browser_starts: [u64; 2],
 }
 
-/// What a moment was spent on. Where several go on at once, the last of them
-/// here has it: a command runs inside a run, and its tests make the calls.
+/// What a moment was spent on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Run,
@@ -42,7 +43,7 @@ impl Kind {
     fn says(self) -> &'static str {
         match self {
             Kind::Call => "answering calls, such as sessions and actions",
-            Kind::Command => "in cargo, npm and Python commands alone, tests included",
+            Kind::Command => "in cargo, npm and Python commands, tests included",
             Kind::Run => "in Spul itself, around those commands",
         }
     }
@@ -52,7 +53,8 @@ impl Line {
     /// What it is and its name; none for the line that ends a process.
     fn what(&self) -> Option<(Kind, &str)> {
         match (&self.call, &self.command) {
-            (Some(call), _) if matches!(call.as_str(), "test.run" | "build.run") => {
+            // graph.gaps can break code and run the tests, as a run does.
+            (Some(call), _) if matches!(call.as_str(), "test.run" | "build.run" | "graph.gaps") => {
                 Some((Kind::Run, call))
             }
             (Some(call), _) => Some((Kind::Call, call)),
@@ -97,6 +99,14 @@ fn said(text: &str) -> Result<String, String> {
         pids.len(),
         if pids.len() == 1 { "" } else { "es" },
     );
+    let ended: BTreeSet<u64> = lines.iter().filter(|l| l.end).map(|l| l.pid).collect();
+    let open = pids.difference(&ended).count();
+    if open > 0 {
+        let _ = writeln!(
+            out,
+            "{open} of them did not end, or not yet: what it was still doing is missing"
+        );
+    }
     let spent = spent(&timed);
     let mut rest = whole;
     let mut share = |ms: f64, says: &str| {
@@ -121,7 +131,7 @@ fn said(text: &str) -> Result<String, String> {
     };
     let _ = writeln!(
         out,
-        "browsers: {} started, {} round trips",
+        "browsers Spul drove: {} started, {} round trips",
         total(|l| l.browser_starts[1]),
         total(|l| l.round_trips[1]),
     );
@@ -158,7 +168,8 @@ fn said(text: &str) -> Result<String, String> {
     }
     out.push_str(
         "\nThings run at once, and a run holds its commands and their calls, so totals\n\
-         overlap. Round trips are the median for one call.\n",
+         overlap. Round trips are the median for one call; calls one daemon answers at\n\
+         the same time each count the others'.\n",
     );
     Ok(out)
 }
@@ -167,21 +178,31 @@ fn trips(line: &Line) -> u64 {
     line.round_trips[1].saturating_sub(line.round_trips[0])
 }
 
-/// How long each kind had, giving each moment to one of them.
+/// How long each kind had. Each moment goes to what started last of all that
+/// was going on: a run's command, that command's call, or a call's command.
 fn spent(timed: &[(&Line, Kind, &str)]) -> BTreeMap<Kind, f64> {
-    let mut edges: Vec<(f64, i32, Kind)> = timed
+    let mut timed: Vec<(&Line, Kind)> =
+        timed.iter().map(|(line, kind, _)| (*line, *kind)).collect();
+    // Of two that started together, the shorter is inside the other.
+    timed.sort_by(|(a, _), (b, _)| a.at.total_cmp(&b.at).then(b.ms.total_cmp(&a.ms)));
+    let mut edges: Vec<(f64, bool, usize)> = timed
         .iter()
-        .flat_map(|(line, kind, _)| [(line.at, 1, *kind), (line.at + line.ms, -1, *kind)])
+        .enumerate()
+        .flat_map(|(i, (line, ..))| [(line.at, true, i), (line.at + line.ms, false, i)])
         .collect();
     edges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut going: BTreeMap<Kind, i32> = BTreeMap::new();
+    let mut going: Vec<usize> = Vec::new();
     let mut spent = BTreeMap::new();
     let mut before = 0.0;
-    for (at, change, kind) in edges {
-        if let Some((kind, _)) = going.iter().rev().find(|(_, n)| **n > 0) {
-            *spent.entry(*kind).or_default() += at - before;
+    for (at, starts, i) in edges {
+        if let Some(last) = going.last() {
+            *spent.entry(timed[*last].1).or_default() += at - before;
         }
-        *going.entry(kind).or_default() += change;
+        if starts {
+            going.push(i);
+        } else {
+            going.retain(|other| *other != i);
+        }
         before = at;
     }
     spent
@@ -229,10 +250,34 @@ mod tests {
             "650 ms  52%  in cargo, npm and Python commands",
             "200 ms  16%  in Spul itself",
             "200 ms  16%  with nothing timed",
-            "browsers: 1 started, 45 round trips",
+            "browsers Spul drove: 1 started, 45 round trips",
         ] {
             assert!(said.contains(line), "{line:?} is not in:\n{said}");
         }
+    }
+
+    /// Mounting a component builds its page inside the call, and gaps runs tests.
+    #[test]
+    fn a_command_inside_a_call_is_the_commands_time() {
+        for (call, rest) in [
+            ("component.mount", "100 ms  10%  answering calls"),
+            ("graph.gaps", "100 ms  10%  in Spul itself"),
+        ] {
+            let said = said(&format!(
+                "{{\"at\":50,\"ms\":900,\"pid\":1,\"command\":\"npm run test\"}}\n\
+                 {{\"at\":0,\"ms\":1000,\"pid\":1,\"call\":\"{call}\"}}\n"
+            ))
+            .unwrap();
+            assert!(said.contains("900 ms  90%  in cargo"), "{said}");
+            assert!(said.contains(rest), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_process_that_did_not_end_is_pointed_out() {
+        assert!(said(FILE).unwrap().contains("1 of them did not end"));
+        let ended = format!("{FILE}{{\"at\":2300,\"ms\":0,\"pid\":1,\"end\":true}}\n");
+        assert!(!said(&ended).unwrap().contains("did not end"));
     }
 
     #[test]

@@ -118,6 +118,7 @@ spul timings /tmp/run.jsonl
 
 It splits the time between your build and test commands, the calls your tests
 make (starting a session, an action), and Spul itself. Then it lists what took
-longest, with how often it ran and how many times each call had to ask the
-browser something. A daemon you started yourself has to have the variable when
-it starts.
+longest, with how often it ran and how many round trips to the browser a call
+made. Calls that one daemon answers at the same time each count the others'
+round trips. A daemon you started yourself has to have the variable when it
+starts; stop it before you ask, or what it was still doing is missing.
