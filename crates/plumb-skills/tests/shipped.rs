@@ -66,6 +66,44 @@ fn what_is_written_out_is_marked_and_has_no_reference_left() {
     assert!(library.block.ends_with("\n<!-- plumb:end -->\n"));
 }
 
+/// Outside a code span, a command runs into the sentence around it, and
+/// Markdown takes its `<run>` for an HTML tag and shows nothing.
+#[test]
+fn every_reference_in_prose_is_in_a_code_span() {
+    let mut bare = Vec::new();
+    let block = std::iter::once(&SHIPPED.block);
+    for (path, text) in SHIPPED.skills.iter().chain(SHIPPED.subagents).chain(block) {
+        let mut fenced = false;
+        let mut code = false;
+        for (i, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced {
+                continue;
+            }
+            // A reference, and so its code span, may go over a line's end.
+            for (n, part) in line.split('`').enumerate() {
+                code ^= n > 0;
+                if code {
+                    continue;
+                }
+                for kind in ["tool", "param", "call", "field", "value", "command"] {
+                    if part.contains(&format!("{{{{{kind} ")) {
+                        bare.push(format!("{path}:{}: {{{{{kind} ...}}}}", i + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            !fenced && !code,
+            "{path}: a code span or a block is left open"
+        );
+    }
+    assert!(bare.is_empty(), "\n{}", bare.join("\n"));
+}
+
 /// Renaming anything the skills use breaks them, in the same pull request.
 #[test]
 fn renaming_a_method_or_a_param_breaks_the_skills_that_use_it() {
