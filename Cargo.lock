@@ -1181,6 +1181,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "spul-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "spul-protocol",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+]
+
+[[package]]
 name = "spul-browser"
 version = "0.1.0"
 dependencies = [

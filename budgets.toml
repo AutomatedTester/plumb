@@ -1,0 +1,58 @@
+# Spul's own speed budgets (spec/performance.md). A pull request that breaks
+# one fails CI, unless the budget says blocks = false. How each is measured is
+# in crates/spul-bench/measures.toml.
+
+[budgets.edit-to-component-result]
+measures = "Save a component to its tests' results, warm daemon"
+sample = "liveview"
+on = ["chrome", "firefox"]
+unit = "ms"
+gate = "compared"
+limit = 2000
+blocks = false
+
+[budgets.edit-to-npm-result]
+measures = "Save a file to its package's test results, npm, warm daemon"
+sample = "npm"
+unit = "ms"
+gate = "compared"
+limit = 2000
+blocks = false
+
+[budgets.idle-affected]
+measures = "spul test --affected when nothing changed, 5,000 tests"
+sample = "large"
+unit = "ms"
+gate = "compared"
+limit = 1000
+blocks = false
+
+[budgets.session-start]
+measures = "New session on a warm browser"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "ms"
+gate = "compared"
+limit = 150
+blocks = false
+
+[budgets.tap-round-trips]
+measures = "Browser round trips for one tap on a small page"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "count"
+gate = "exact"
+
+[budgets.tap-to-settled]
+measures = "One tap to a settled page, small page"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "ms"
+gate = "compared"
+limit = 50
+blocks = false
+
+[budgets.web-probe-size]
+measures = "Script the web probe adds to a page"
+unit = "bytes"
+gate = "exact"

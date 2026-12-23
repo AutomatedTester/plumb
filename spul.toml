@@ -74,6 +74,16 @@ env = [
 [build.targets."npm:@spul/probe-conformance"]
 deps = ["py:spul-probe"]
 
+# Its test measures the spul binary, with a browser too where there is one.
+[build.targets."cargo:spul-bench"]
+inputs = ["budgets.toml", "probe/web/generated"]
+deps = ["cargo:spul"]
+env = [
+  "SPUL_BIN", "SPUL_BROWSER", "SPUL_REQUIRE_BROWSER",
+  "SPUL_CHROMEDRIVER", "SPUL_CHROME", "SPUL_CHROME_ARGS",
+  "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS",
+]
+
 # The browser tests drive whichever browser SPUL_BROWSER names, so a
 # result on one browser says nothing about the other, or about another
 # Firefox.

@@ -1,0 +1,7 @@
+# One page with a list, a button and a status that the button changes.
+[world]
+seed = 0
+
+[world.fixtures.page]
+match = { method = "GET", url = "http://mugs.test/" }
+response = { file = "index.html", headers = { content-type = "text/html; charset=utf-8" } }
