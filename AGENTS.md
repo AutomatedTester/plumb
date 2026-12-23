@@ -64,6 +64,7 @@ CONTRIBUTING.md; change both together.
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/spul-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/spul-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
+| `crates/spul-bench`, `budgets.toml` | Speed: the budgets Spul keeps to, and what measures them |
 | `crates/spul-mcp` | MCP server: one tool per protocol method |
 | `skills`, `crates/spul-skills` | Agent skills: the skills, subagents and AGENTS.md block Spul ships, and what checks and writes them out |
 | `.agents`, `.claude`, the block in `AGENTS.md` | Written by `spul init` from `skills`: change them there, then run it again |

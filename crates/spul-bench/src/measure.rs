@@ -1,0 +1,327 @@
+//! Measuring: `measures.toml` says how, and each kind of measurement here
+//! takes the samples.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use serde::Deserialize;
+use serde_json::json;
+use spul_protocol::{
+    performance::Unit,
+    protocol::{ItemOutcome, Method, Outcome, Platform, PlatformName, RunResult},
+};
+
+use crate::{
+    samples::{self, Edit},
+    spul::{Daemon, Spul},
+};
+
+/// Where a repository keeps how its budgets are measured.
+pub const MEASURES: &str = "crates/spul-bench/measures.toml";
+
+/// How one budget is measured: an entry of `measures.toml`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Measure {
+    Session {},
+    Tap {},
+    Edit {
+        /// The sample project; this repository when absent.
+        sample: Option<String>,
+        file: PathBuf,
+        find: String,
+        replace: String,
+        /// The filter for the tests the edit affects.
+        tests: String,
+    },
+    Idle {
+        packages: u32,
+        /// Tests in each package.
+        tests: u32,
+        /// Source modules in each package.
+        modules: u32,
+    },
+    Size {
+        files: Vec<PathBuf>,
+    },
+}
+
+/// Samples of one number, and where the app ran if one did.
+#[derive(Debug)]
+pub struct Samples {
+    pub values: Vec<f64>,
+    pub platform: Option<Platform>,
+}
+
+/// Reads `measures.toml`: each budget's measurement by its id.
+pub fn read(repo: &Path) -> Result<BTreeMap<String, Measure>, String> {
+    let text = std::fs::read_to_string(repo.join(MEASURES))
+        .map_err(|e| format!("cannot read {MEASURES}: {e}"))?;
+    toml::from_str(&text).map_err(|e| format!("{MEASURES}: {e}"))
+}
+
+impl Measure {
+    /// How many samples to take when nobody says.
+    pub fn usual_samples(&self) -> u32 {
+        match self {
+            Measure::Session {} | Measure::Tap {} => 20,
+            Measure::Edit { .. } | Measure::Idle { .. } => 10,
+            Measure::Size { .. } => 1,
+        }
+    }
+
+    /// Takes `n` samples in `unit` with `spul`. `repo` is the Spul repository
+    /// the binary was built from.
+    pub async fn take(
+        &self,
+        spul: &Spul,
+        repo: &Path,
+        unit: Unit,
+        n: u32,
+    ) -> Result<Samples, String> {
+        let values = match (self, unit) {
+            (Measure::Session {}, Unit::Ms) => session(spul, repo, n).await,
+            (Measure::Tap {}, Unit::Ms | Unit::Count) => tap(spul, repo, unit, n).await,
+            (
+                Measure::Edit {
+                    sample,
+                    file,
+                    find,
+                    replace,
+                    tests,
+                },
+                Unit::Ms,
+            ) => {
+                let copied = match sample {
+                    Some(name) => Some(samples::copy(repo, name)?),
+                    None => None,
+                };
+                let project = copied.as_ref().map_or(repo, |dir| dir.path());
+                let edit = Edit::new(project.join(file), find, replace)?;
+                edit_to_result(spul, project, edit, tests, n).await
+            }
+            (
+                Measure::Idle {
+                    packages,
+                    tests,
+                    modules,
+                },
+                Unit::Ms,
+            ) => {
+                let project = samples::large(*packages, *tests, *modules)?;
+                idle(spul, project.path(), packages * tests, n).await
+            }
+            (Measure::Size { files }, Unit::Bytes) => size(repo, files),
+            _ => Err(format!("this measurement does not give {unit:?}")),
+        }?;
+        Ok(Samples {
+            values,
+            platform: platform(spul).await?,
+        })
+    }
+}
+
+/// Samples taken and not kept, while the daemon and the browser warm up.
+const WARM_UP: u32 = 3;
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Where a session of `spul` runs its app: its browser and that browser's
+/// version, which `session.new` does not say yet.
+async fn platform(spul: &Spul) -> Result<Option<Platform>, String> {
+    let Some(browser) = &spul.browser else {
+        return Ok(None);
+    };
+    let (variable, usual) = match browser.as_str() {
+        "chrome" => ("SPUL_CHROME", "google-chrome"),
+        "firefox" => ("SPUL_FIREFOX", "firefox"),
+        other => return Err(format!("this spul-bench cannot measure on {other}")),
+    };
+    let binary = std::env::var_os(variable).unwrap_or_else(|| usual.into());
+    let out = tokio::process::Command::new(&binary)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|e| format!("cannot run {binary:?} for its version; set {variable}: {e}"))?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let version = said
+        .split_whitespace()
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+        .ok_or_else(|| format!("{binary:?} --version gave no version: {said}"))?;
+    Ok(Some(Platform {
+        name: PlatformName::Web,
+        browser: Some(browser.clone()),
+        version: Some(version.to_owned()),
+        form: None,
+    }))
+}
+
+async fn session(spul: &Spul, repo: &Path, n: u32) -> Result<Vec<f64>, String> {
+    let project = samples::copy(repo, "small-page")?;
+    let mut daemon = spul.up(project.path()).await?;
+    let mut values = Vec::new();
+    for i in 0..WARM_UP + n {
+        let start = Instant::now();
+        let session = daemon.call(Method::SessionNew, json!({})).await?;
+        let took = ms(start);
+        daemon
+            .call(Method::SessionEnd, json!({"session": session["session"]}))
+            .await?;
+        if i >= WARM_UP {
+            values.push(took);
+        }
+    }
+    daemon.stop().await?;
+    Ok(values)
+}
+
+async fn tap(spul: &Spul, repo: &Path, unit: Unit, n: u32) -> Result<Vec<f64>, String> {
+    let project = samples::copy(repo, "small-page")?;
+    let mut daemon = spul.up(project.path()).await?;
+    let session = daemon.call(Method::SessionNew, json!({})).await?;
+    let id = &session["session"];
+    daemon
+        .call(
+            Method::AppOpen,
+            json!({"session": id, "url": "http://mugs.test/"}),
+        )
+        .await?;
+    let mut values = Vec::new();
+    for i in 0..WARM_UP + n {
+        let params = json!({
+            "session": id,
+            "intent": "tap",
+            "locator": {"role": "button", "name": "Add to cart"},
+        });
+        let start = Instant::now();
+        let reply = daemon.call(Method::ActPerform, params).await?;
+        let took = ms(start);
+        if reply["outcome"] != "pass" {
+            return Err(format!("a tap did not pass: {reply}"));
+        }
+        if i >= WARM_UP {
+            values.push(match unit {
+                Unit::Count => daemon.round_trips(Method::ActPerform)? as f64,
+                _ => took,
+            });
+        }
+    }
+    let state = json!({
+        "session": id,
+        "locator": {"role": "status", "name": format!("{} in cart", WARM_UP + n)},
+        "expect": {"visible": true},
+    });
+    // Every tap reached the page, or the numbers are of something else.
+    let counted = daemon.call(Method::AssertState, state).await?;
+    if counted["outcome"] != "pass" {
+        return Err(format!("the page did not count every tap: {counted}"));
+    }
+    daemon.stop().await?;
+    Ok(values)
+}
+
+/// Runs the tests that changed, of those `filter` keeps. At least one has to
+/// run and all have to pass, or there was nothing to time.
+async fn affected(daemon: &mut Daemon, filter: &str) -> Result<(), String> {
+    let params = json!({"selection": "affected", "filter": filter});
+    let reply = daemon.call(Method::TestRun, params).await?;
+    let run: RunResult = serde_json::from_value(reply)
+        .map_err(|e| format!("test.run gave an unreadable result: {e}"))?;
+    let ran = run.items.iter().any(|i| i.outcome == ItemOutcome::Pass);
+    match run.outcome {
+        Outcome::Pass if ran => Ok(()),
+        _ => {
+            let said: Vec<String> = run
+                .items
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{} {:?}: {}",
+                        i.name,
+                        i.outcome,
+                        i.reason.as_deref().unwrap_or("")
+                    )
+                })
+                .collect();
+            Err(format!(
+                "the edit's tests did not run and pass: {}",
+                said.join("; ")
+            ))
+        }
+    }
+}
+
+async fn edit_to_result(
+    spul: &Spul,
+    project: &Path,
+    mut edit: Edit,
+    filter: &str,
+    n: u32,
+) -> Result<Vec<f64>, String> {
+    let mut daemon = spul.up(project).await?;
+    let mut values = Vec::new();
+    for i in 0..WARM_UP + n {
+        edit.save()?;
+        let start = Instant::now();
+        affected(&mut daemon, filter).await?;
+        if i >= WARM_UP {
+            values.push(ms(start));
+        }
+    }
+    daemon.stop().await?;
+    Ok(values)
+}
+
+/// Runs every test of `project`, `tests` in all, then times runs that have
+/// none to run.
+async fn idle(spul: &Spul, project: &Path, tests: u32, n: u32) -> Result<Vec<f64>, String> {
+    let run = || async {
+        let out = spul
+            .command(project, &["test", "--affected"])
+            .output()
+            .await
+            .map_err(|e| format!("cannot run spul test: {e}"))?;
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let last = said.lines().last().unwrap_or_default().to_owned();
+        if out.status.success() {
+            Ok(last)
+        } else {
+            Err(format!(
+                "spul test failed: {last} {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    };
+    let first = run().await?;
+    let all = format!("{tests} passed");
+    if !first.contains(&all) {
+        return Err(format!("the first run should say {all}, not: {first}"));
+    }
+    let mut values = Vec::new();
+    for _ in 0..n {
+        let start = Instant::now();
+        let last = run().await?;
+        values.push(ms(start));
+        if last.contains("passed") || !last.contains("skipped") {
+            return Err(format!(
+                "a run with nothing to do should skip every test, not: {last}"
+            ));
+        }
+    }
+    Ok(values)
+}
+
+fn size(repo: &Path, files: &[PathBuf]) -> Result<Vec<f64>, String> {
+    let mut bytes = 0;
+    for file in files {
+        bytes += std::fs::metadata(repo.join(file))
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?
+            .len();
+    }
+    Ok(vec![bytes as f64])
+}
