@@ -375,6 +375,9 @@ impl BrowserSession for FakePage {
             None => std::future::pending().await,
         }
     }
+    async fn show(&self) -> ToolResult<bool> {
+        Ok(false)
+    }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         let mut s = self.state.lock().unwrap();
         s.inputs.push(actions);

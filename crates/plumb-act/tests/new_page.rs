@@ -167,6 +167,9 @@ impl BrowserSession for Slow {
     async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
         self.browser.next_probe_message_from().await
     }
+    async fn show(&self) -> ToolResult<bool> {
+        self.browser.show().await
+    }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         let kind = actions[0]["actions"][0]["type"].clone();
         if kind == "pointerDown" && self.arrives == Arrives::BeforeThePress {

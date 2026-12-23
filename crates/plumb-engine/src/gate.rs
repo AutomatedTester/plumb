@@ -664,6 +664,9 @@ impl plumb_browser::BrowserSession for HeldInput<'_> {
     ) -> ToolResult<(Option<String>, plumb_protocol::protocol::ProbeMessage)> {
         self.browser.next_probe_message_from().await
     }
+    async fn show(&self) -> ToolResult<bool> {
+        self.browser.show().await
+    }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         let Some(gate) = self.gate else {
             return self.browser.perform_input(actions).await;
@@ -749,6 +752,9 @@ mod held_input_tests {
         }
         async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
             std::future::pending().await
+        }
+        async fn show(&self) -> ToolResult<bool> {
+            Ok(false)
         }
         async fn perform_input(&self, _: Value) -> ToolResult<()> {
             self.push("input");
