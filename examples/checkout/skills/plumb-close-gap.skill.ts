@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { expect, Session, type GapFinding, type RunResult, type SessionForkParams, type SessionPromoteResult } from "../../../client/ts/src/index.ts";
+import { expect, PlumbError, Session, type GapFinding, type RunResult, type SessionForkParams, type SessionPromoteResult } from "../../../client/ts/src/index.ts";
 import type { Project } from "../harness/project.ts";
 import { scenario } from "../harness/scenario.ts";
 import type { Agent } from "../harness/skill.ts";
@@ -69,6 +69,10 @@ scenario("plumb-close-gap", "a button no test presses gets a test that fails wit
       const forked = agent.kept<Session>("session");
       await assert.rejects(emptied(forked), /nothing matches .*Your cart is empty/);
       await expect(forked.app.role("listitem", "2 × Enamel mug, £24.00")).toBeVisible();
+      assert.ok(forked.run);
+      const { events } = await agent.call("timeline.query", { run: forked.run, streams: ["network"] });
+      const differs = events.map((e) => (e.body as { differs?: string }).differs);
+      assert.ok(differs.some((d) => d?.includes("quantity is 0")), JSON.stringify(differs));
       await forked.end();
       const test = agent.kept<GapFinding>("finding").tests?.find((t) => t.includes("removing the last of a product"));
       assert.ok(test);
@@ -82,7 +86,12 @@ scenario("plumb-close-gap", "a button no test presses gets a test that fails wit
     },
     "Promote it to a test": async (agent) => {
       const session = agent.kept<Session>("session");
-      agent.keep("promoted", await session.promote("client: emptying the cart takes every line away"));
+      const promoted = await session.promote("client: emptying the cart takes every line away").catch((error: unknown) => {
+        // As for a session whose tape lacks what the button asks for.
+        if (error instanceof PlumbError && error.kind === "invalid_params") assert.fail(error.message);
+        throw error;
+      });
+      agent.keep("promoted", promoted);
       await session.end();
     },
     "See it fail": async (agent) => {
