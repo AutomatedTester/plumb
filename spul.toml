@@ -42,13 +42,27 @@ env = [
 # from tapes in examples/checkout/tapes. Its Postgres tests start their
 # own server (SPUL_POSTGRES_BIN, or one found on the machine) and run the
 # pricing service from the environment py:checkout-pricing builds. Its API
-# tests run both services with their probes, and its scenarios play the skills.
+# tests run both services with their probes. Its harness uses e2e's helpers.
 [build.targets."npm:@spul/checkout"]
-inputs = ["skills"]
+inputs = ["e2e/src"]
 deps = ["cargo:spul", "py:checkout-pricing", "npm:@spul/probe-node", "py:spul-probe"]
 world = true
 env = [
   "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES",
+  "SPUL_PROBE_NODE", "SPUL_PROBE_PYTHON",
+  "SPUL_CHROMEDRIVER", "SPUL_CHROME", "SPUL_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
+]
+
+# The scenarios that play each skill in skills/ on a copy of the checkout, its
+# suite, client and probes included, with e2e's helpers.
+# SPUL_SKILL_REPLAYS=0 leaves out the plays with a step cut out.
+[build.targets."npm:@spul/skill-scenarios"]
+inputs = ["skills", "e2e/src"]
+deps = ["cargo:spul", "npm:@spul/checkout", "npm:@spul/client", "npm:@spul/probe-node", "py:checkout-pricing", "py:spul-probe"]
+world = true
+env = [
+  "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES", "SPUL_SKILL_REPLAYS",
   "SPUL_PROBE_NODE", "SPUL_PROBE_PYTHON",
   "SPUL_CHROMEDRIVER", "SPUL_CHROME", "SPUL_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
   "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
