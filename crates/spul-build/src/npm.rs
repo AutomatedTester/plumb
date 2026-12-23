@@ -15,6 +15,7 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
+use crate::built::{Built, Files};
 use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every package's hash.
@@ -25,6 +26,10 @@ pub const ROOT_INPUTS: &[&str] = &[
     "tsconfig.json",
 ];
 
+/// What marks a package inside another, which is not its input. A Python
+/// project is the Python adapter's.
+const NESTED: &[&str] = &["package.json", "pyproject.toml"];
+
 /// Source extensions scanned for imports.
 pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
@@ -33,12 +38,15 @@ pub struct Npm {
     root: PathBuf,
     npm: OsString,
     commands: Commands,
+    built: Built,
 }
 
 impl Npm {
     pub fn new(root: impl Into<PathBuf>) -> Npm {
+        let root = root.into();
         Npm {
-            root: root.into(),
+            built: Built::new(root.join("target/spul/npm-built.json")),
+            root,
             npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
             commands: Commands::default(),
         }
@@ -73,8 +81,7 @@ impl BuildAdapter for Npm {
         packages
             .iter()
             .map(|p| {
-                // A Python project inside a package is the Python adapter's.
-                let files = files::walk(&p.dir, &["package.json", "pyproject.toml"])?;
+                let files = files::walk(&p.dir, NESTED)?;
                 let mut deps: BTreeSet<String> = p
                     .manifest
                     .declared()
@@ -110,26 +117,21 @@ impl BuildAdapter for Npm {
     }
 
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let packages = self.packages()?;
-        targets
+        self.build_at(targets, |_| None)
+    }
+
+    /// Skips each package that is as its last build left it.
+    fn build_hashed(&self, targets: &[String], hashes: &[&str]) -> ToolResult<Vec<RunItem>> {
+        let hashes: BTreeMap<&str, &str> = targets
             .iter()
-            .map(|t| {
-                let p = find(&packages, t)?;
-                if !p.manifest.scripts.contains_key("build") {
-                    return Ok(item(
-                        t,
-                        ItemOutcome::Skipped,
-                        Some("no build script".into()),
-                    ));
-                }
-                let out = self.npm(&["run", "build"], p, None)?;
-                Ok(if out.status.success() {
-                    item(t, ItemOutcome::Pass, None)
-                } else {
-                    item(t, ItemOutcome::Fail, Some(failure(&out)))
-                })
-            })
-            .collect()
+            .map(String::as_str)
+            .zip(hashes.iter().copied())
+            .collect();
+        self.build_at(targets, |t| hashes.get(t).copied())
+    }
+
+    fn build_again(&self, targets: &[String]) {
+        targets.iter().for_each(|t| self.built.forget(t));
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
@@ -321,7 +323,63 @@ impl Npm {
     }
 }
 
+/// How a package's build went.
+enum Build {
+    Done,
+    /// It is as its last build, from the same inputs, left it.
+    Unchanged,
+    Failed(String),
+}
+
 impl Npm {
+    fn build_at<'h>(
+        &self,
+        targets: &[String],
+        hash: impl Fn(&str) -> Option<&'h str>,
+    ) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
+        targets
+            .iter()
+            .map(|t| {
+                let p = find(&packages, t)?;
+                let hash = hash(t);
+                let skipped = |why| item(t, ItemOutcome::Skipped, Some(why));
+                if !p.manifest.scripts.contains_key("build") {
+                    return Ok(skipped("no build script".into()));
+                }
+                Ok(match self.build_package(t, p, hash)? {
+                    Build::Done => item(t, ItemOutcome::Pass, None),
+                    Build::Unchanged => skipped(format!(
+                        "unchanged at {}; built before",
+                        hash.unwrap_or_default()
+                    )),
+                    Build::Failed(why) => item(t, ItemOutcome::Fail, Some(why)),
+                })
+            })
+            .collect()
+    }
+
+    /// Runs package `p`'s build script, unless it built these inputs, whose
+    /// hash is `hash`, and nothing in the package has changed since. With no
+    /// hash it always runs.
+    fn build_package(&self, target: &str, p: &Package, hash: Option<&str>) -> ToolResult<Build> {
+        let before = Files::of(&p.dir, NESTED)?;
+        if hash.is_some_and(|h| self.built.has(target, h, &before)) {
+            return Ok(Build::Unchanged);
+        }
+        // Until it has built, nothing is: it may be cut off.
+        self.built.forget(target);
+        let out = self.npm(&["run", "build"], p, None)?;
+        if !out.status.success() {
+            return Ok(Build::Failed(failure(&out)));
+        }
+        if let Some(hash) = hash {
+            let after = Files::of(&p.dir, NESTED)?;
+            self.built.add(target, hash, &before, after);
+        }
+        Ok(Build::Done)
+    }
+
     /// Runs the named targets' test scripts; with `dep_hash`, each script
     /// sees it as `SPUL_DEP_HASH`.
     fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
@@ -334,9 +392,8 @@ impl Npm {
             }
             // Tests import the package's build output, so build it first.
             if p.manifest.scripts.contains_key("build") {
-                let out = self.npm(&["run", "build"], p, None)?;
-                if !out.status.success() {
-                    let why = format!("build failed: {}", failure(&out));
+                if let Build::Failed(why) = self.build_package(t, p, dep_hash)? {
+                    let why = format!("build failed: {why}");
                     items.push(item(t, ItemOutcome::Fail, Some(why)));
                     continue;
                 }
