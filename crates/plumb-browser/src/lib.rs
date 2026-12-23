@@ -65,6 +65,11 @@ pub trait BrowserSession: Send + Sync {
     async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
         Ok((None, self.next_probe_message().await?))
     }
+    /// Shows the page if another tab hides it, as a person has to before
+    /// they can use it, and says whether it did. The page hears of it
+    /// (`visibilitychange`) and may change, so settle before aiming at it.
+    /// Chrome holds each pointer move to a hidden page for 5 seconds.
+    async fn show(&self) -> ToolResult<bool>;
     /// Dispatches primitive input as BiDi `input.performActions` sources.
     async fn perform_input(&self, actions: Value) -> ToolResult<()>;
     /// Captures the current frame as PNG bytes.
@@ -89,6 +94,9 @@ impl BrowserSession for Unimplemented {
         Err(NI)
     }
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Err(NI)
+    }
+    async fn show(&self) -> ToolResult<bool> {
         Err(NI)
     }
     async fn perform_input(&self, _: Value) -> ToolResult<()> {

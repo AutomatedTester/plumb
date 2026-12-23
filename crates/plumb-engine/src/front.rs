@@ -236,6 +236,9 @@ impl BrowserSession for Front<'_> {
             version = self.waits() => Ok((None, ProbeMessage::Idle { version: version? })),
         }
     }
+    async fn show(&self) -> ToolResult<bool> {
+        self.page.show().await
+    }
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
         self.page.perform_input(actions).await
     }

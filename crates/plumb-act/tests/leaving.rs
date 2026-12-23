@@ -531,3 +531,62 @@ async fn a_press_that_opens_a_tab_settles_with_a_frame_still_to_come() {
     }
     app.close().await;
 }
+
+/// A page with a link that opens a tab, named or not, and a button. What
+/// happened to it is in `log`.
+fn with_a_tab(target: &str, when_shown: &str) -> String {
+    format!(
+        r#"{{
+          document.body.innerHTML = `<div></div>
+            <button style="display: block; width: 200px; height: 40px"
+              onclick="log.push('pay')">Pay</button>
+            <a href="about:blank" target="{target}"
+              style="position: fixed; top: 300px; left: 0">Help</a>`;
+          window.log = [];
+          document.addEventListener('visibilitychange', () => {{
+            if (!document.hidden) {{ {when_shown} }}
+          }});
+          addEventListener('pointerdown', () => document.hidden && log.push('hidden'), true);
+        }}"#
+    )
+}
+
+#[tokio::test]
+async fn a_page_that_refreshes_when_shown_again_is_aimed_at_once_it_has() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    for delay in [0, 15, 30, 150] {
+        app.open().await;
+        // The refresh puts another button where the first one was.
+        let refresh = format!(
+            r#"setTimeout(() => {{
+              log.push('refresh');
+              document.querySelector('div').innerHTML = `<button
+                style="display: block; width: 200px; height: 40px"
+                onclick="log.push('delete')">Delete</button>`;
+            }}, {delay});"#
+        );
+        app.run(&with_a_tab("_blank", &refresh)).await;
+        app.act(Intent::Tap, "link", "Help", None).await;
+        app.act(Intent::Tap, "button", "Pay", None).await;
+        assert_eq!(app.run("log.join()").await, "refresh,pay", "{delay} ms");
+    }
+    app.close().await;
+}
+
+/// Chrome holds each pointer move to a hidden page for 5 seconds.
+#[tokio::test]
+async fn a_page_that_a_tab_hides_again_is_shown_for_each_action() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.open().await;
+    app.run(&with_a_tab("help", "")).await;
+    for _ in 0..3 {
+        app.act(Intent::Tap, "link", "Help", None).await;
+        app.act(Intent::Tap, "button", "Pay", None).await;
+    }
+    assert_eq!(app.run("log.join()").await, "pay,pay,pay");
+    app.close().await;
+}

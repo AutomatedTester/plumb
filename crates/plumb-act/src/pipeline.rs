@@ -43,6 +43,12 @@ pub(crate) async fn perform(
     let mut scrolled_from: Option<Bounds> = None;
     let mut tried: Vec<(f64, f64)> = Vec::new();
     let mut wheels = 0;
+    // A page that is shown again may change, and must not do so between
+    // aiming and pressing.
+    if actor.browser.show().await? {
+        mark(actor).await?;
+        settle_and_log(actor, 1, None).await?;
+    }
     let aim = loop {
         if attempts == actor.config.max_attempts {
             return Err(not_actionable(
