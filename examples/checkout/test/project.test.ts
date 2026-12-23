@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { Project } from "../harness/project.ts";
 
 const repo = resolve(import.meta.dirname, "../../..");
-const bin = process.env["PLUMB_BIN"];
+const bin = process.env["SPUL_BIN"];
 
 test("a project is a repository of its own, holding what an adopter's would", (t) => {
   const project = Project.make({ suites: ["discount.e2e.ts"] });
@@ -18,8 +18,8 @@ test("a project is a repository of its own, holding what an adopter's would", (t
   assert.ok(!existsSync(join(project.dir, "Cargo.toml")));
   assert.ok(!existsSync(join(project.dir, "e2e/suite")));
   assert.deepEqual(readdirSync(join(project.dir, "examples/checkout/suite")), ["discount.e2e.ts"]);
-  assert.doesNotMatch(project.read("plumb.toml"), /cargo:|@plumb\/e2e|liveview|component:/);
-  assert.match(project.read("plumb.toml"), /\[services\.cart\]/);
+  assert.doesNotMatch(project.read("spul.toml"), /cargo:|@spul\/e2e|liveview|component:/);
+  assert.match(project.read("spul.toml"), /\[services\.cart\]/);
 });
 
 test("a change to a project stays in it, and in its copies", (t) => {
@@ -45,7 +45,7 @@ test("what is built in a project is its own", { skip: existsSync(join(repo, "pro
   const copy = project.copy();
   t.after(() => copy.remove());
   for (const { dir } of [project, copy]) {
-    for (const path of ["probe/node/dist", "node_modules/@plumb/probe-node", "node_modules/@plumb/client"]) {
+    for (const path of ["probe/node/dist", "node_modules/@spul/probe-node", "node_modules/@spul/client"]) {
       assert.ok(realpathSync(join(dir, path)).startsWith(realpathSync(dir)), `${path} is outside its project`);
     }
   }
@@ -71,26 +71,26 @@ test("runs of one second are listed in the order they started", (t) => {
   t.after(() => project.remove());
   const ids = Array.from({ length: 12 }, (_, i) => `r-1a29f812d02pb9e-${i + 1}`);
   for (const id of ids.toReversed()) {
-    project.write(`target/plumb/timelines/runs/${id}/run.json`, JSON.stringify({ id, test: "a", outcome: "pass", started_at: "2026-12-22T20:00:01Z" }));
+    project.write(`target/spul/timelines/runs/${id}/run.json`, JSON.stringify({ id, test: "a", outcome: "pass", started_at: "2026-12-22T20:00:01Z" }));
   }
   const id = "r-1a29f812a00pb00-40";
-  project.write(`target/plumb/timelines/runs/${id}/run.json`, JSON.stringify({ id, test: "a", outcome: "pass", started_at: "2026-12-22T20:00:00Z" }));
+  project.write(`target/spul/timelines/runs/${id}/run.json`, JSON.stringify({ id, test: "a", outcome: "pass", started_at: "2026-12-22T20:00:00Z" }));
   assert.deepEqual(project.runs("a").map((r) => r.id), [id, ...ids]);
 });
 
-test("Plumb builds and tests a project, and tells its tests' runs apart by commit", { skip: bin ? false : "set PLUMB_BIN" }, async (t) => {
+test("Spul builds and tests a project, and tells its tests' runs apart by commit", { skip: bin ? false : "set SPUL_BIN" }, async (t) => {
   const project = Project.make({ suites: ["discount.e2e.ts"] });
   t.after(() => project.remove());
   const client = await project.client();
-  const { items } = await client.call("test.run", { selection: "affected", filter: "npm:@plumb/checkout" });
+  const { items } = await client.call("test.run", { selection: "affected", filter: "npm:@spul/checkout" });
   const names = items.map((i) => i.name).sort();
   assert.deepEqual(names, [
-    "@plumb/checkout::client: a code below its lowest tier says how much more to spend",
-    "@plumb/checkout::client: a code the shop does not know is refused by name",
-    "@plumb/checkout::client: a discount code takes its percentage off before VAT",
+    "@spul/checkout::client: a code below its lowest tier says how much more to spend",
+    "@spul/checkout::client: a code the shop does not know is refused by name",
+    "@spul/checkout::client: a discount code takes its percentage off before VAT",
   ]);
   if (items.some((i) => i.outcome === "skipped")) return t.skip("no browser");
   assert.deepEqual(items.map((i) => i.outcome), ["pass", "pass", "pass"], JSON.stringify(items));
-  const runs = project.runs("@plumb/checkout::client: a discount code takes its percentage off before VAT");
+  const runs = project.runs("@spul/checkout::client: a discount code takes its percentage off before VAT");
   assert.deepEqual(runs.map((r) => [r.outcome, r.commit]), [["pass", project.git("rev-parse", "HEAD")]]);
 });

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: an expired card is declined and another can be chosen",
+  "test": "@spul/checkout::client: an expired card is declined and another can be chosen",
   "recorded_at": "2026-12-23T08:37:59Z",
   "entries": [
     {

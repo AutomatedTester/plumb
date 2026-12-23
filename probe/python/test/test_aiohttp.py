@@ -13,7 +13,7 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 PRELUDE = """
 import asyncio, json, sys
 sys.path.insert(0, %r)
-from plumb_probe import _http, _service
+from spul_probe import _http, _service
 HEADER = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
 TRACE_ID = "e57fce2c132181f13b920beb08962d01"
 
@@ -50,7 +50,7 @@ def run(*code, timeout=30):
         capture_output=True,
         text=True,
         timeout=timeout,
-        env={k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")},
+        env={k: v for k, v in os.environ.items() if not k.startswith("SPUL_")},
     )
     if out.returncode != 0:
         raise AssertionError("the script failed:\n" + out.stderr)
@@ -305,7 +305,7 @@ class TestClock:
     def test_aiohttp_own_timers_are_not_work_or_due_but_the_handler_timers_are(self):
         out = run(
             """
-            from plumb_probe import _clock
+            from spul_probe import _clock
             START = 946684800000
             class Hooks:
                 def due(self, id):

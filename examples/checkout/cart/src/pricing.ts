@@ -1,6 +1,6 @@
 // The cart service's calls to the pricing service. It reaches pricing
-// through PLUMB_SERVICE_PRICING_URL only (spec/services.md), so every call
-// passes through Plumb's world.
+// through SPUL_SERVICE_PRICING_URL only (spec/services.md), so every call
+// passes through Spul's world.
 
 export interface Line {
   sku: string;

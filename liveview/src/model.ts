@@ -184,14 +184,14 @@ export function frameAt(events: readonly TimelineEvent[], seq: number): Timeline
 }
 
 /** Processes that are not services: the client (a browser, or the test
- * itself in a browserless run), and Plumb. */
-const CLIENT = new Set(["browser", "test", "plumb"]);
+ * itself in a browserless run), and Spul. */
+const CLIENT = new Set(["browser", "test", "spul"]);
 
 /** The process an event happened in. Events recorded before they had an
- * origin are the browser's, but for the clock and frames, which are Plumb's
+ * origin are the browser's, but for the clock and frames, which are Spul's
  * own records. */
 export function processOf(event: TimelineEvent): string {
-  return event.origin?.process ?? (event.stream === "clock" || event.stream === "frame" ? "plumb" : "browser");
+  return event.origin?.process ?? (event.stream === "clock" || event.stream === "frame" ? "spul" : "browser");
 }
 
 /** One process's events, in order. */
@@ -201,7 +201,7 @@ export interface Lane {
 }
 
 /** A lane per process, the client's first and then in the order they first
- * did something, with Plumb's own last; none for a run with no services,
+ * did something, with Spul's own last; none for a run with no services,
  * whose one client is all there is. */
 export function lanesOf(events: readonly TimelineEvent[]): Lane[] {
   const lanes = new Map<string, Lane>();
@@ -212,7 +212,7 @@ export function lanesOf(events: readonly TimelineEvent[]): Lane[] {
     else lanes.set(process, { process, events: [event] });
   }
   if ([...lanes.keys()].every((p) => CLIENT.has(p))) return [];
-  const rank = (lane: Lane): number => (lane.process === "plumb" ? 2 : CLIENT.has(lane.process) ? 0 : 1);
+  const rank = (lane: Lane): number => (lane.process === "spul" ? 2 : CLIENT.has(lane.process) ? 0 : 1);
   return [...lanes.values()].sort((a, b) => rank(a) - rank(b));
 }
 
@@ -339,7 +339,7 @@ function describeExpect(expect: Record<string, unknown>): string {
 }
 
 /** The snapshot a run's browser state was restored from before the app
- * opened: Plumb's snapshot.restored record (timeline SnapshotRestoredBody). */
+ * opened: Spul's snapshot.restored record (timeline SnapshotRestoredBody). */
 export interface StartingSnapshot {
   /** The record's seq. */
   seq: number;
@@ -350,7 +350,7 @@ export interface StartingSnapshot {
   bytes: number;
 }
 
-const isRestore = (e: TimelineEvent): boolean => e.stream === "action" && e.body["source"] === "plumb" && e.body["event"] === "snapshot.restored";
+const isRestore = (e: TimelineEvent): boolean => e.stream === "action" && e.body["source"] === "spul" && e.body["event"] === "snapshot.restored";
 
 /** The snapshot the run started from, if it was restored before any of the
  * test's own actions. */
@@ -361,18 +361,18 @@ export function startingSnapshot(events: readonly TimelineEvent[]): StartingSnap
       return { seq: event.seq, name: String(b["name"]), id: String(b["id"]), state: String(b["state"]), bytes: Number(b["bytes"]) };
     }
     // The test's first action means the app has opened without one.
-    if (event.stream === "action" && event.body["source"] !== "plumb") return undefined;
+    if (event.stream === "action" && event.body["source"] !== "spul") return undefined;
   }
   return undefined;
 }
 
 function summarizeAction(body: Record<string, unknown>): string {
-  if (body["source"] === "plumb") {
+  if (body["source"] === "spul") {
     return body["event"] === "snapshot.restored"
       ? `restored snapshot ${String(body["name"])} (${String(body["bytes"])} bytes)`
       : body["event"] === "http.sent"
         ? `send ${String(body["method"])} ${String(body["path"])} to ${String(body["service"])}`
-        : `plumb: ${String(body["event"])}`;
+        : `spul: ${String(body["event"])}`;
   }
   const intent = String(body["intent"]);
   const locator = body["locator"] ? describeLocator(body["locator"] as LocatorLike) : "";

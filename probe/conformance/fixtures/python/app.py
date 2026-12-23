@@ -1,6 +1,6 @@
 """The conformance suite's service in Python. Every probe's fixture answers
 the same paths the same way (see fixtures/README.md); this one knows
-nothing of Plumb beyond the optional ``plumb_probe`` module.
+nothing of Spul beyond the optional ``spul_probe`` module.
 
 Requests are served by ``http.server``; ``/later`` waits on an asyncio
 timer in a loop of its own, as a service that mixes threads and asyncio
@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 try:
-    from plumb_probe import declare, job
+    from spul_probe import declare, job
 except ImportError:
 
     def declare(id, detail=None):

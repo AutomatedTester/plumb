@@ -104,7 +104,7 @@ test("a job queued twice keeps the latest trace for its work, records and run", 
   assert.deepEqual(records.map((r) => r.trace), [undefined, TRACE.trace_id, TRACE.trace_id, TRACE.trace_id]);
 });
 
-test("a job's queue, kind and id are checked with or without Plumb", async () => {
+test("a job's queue, kind and id are checked with or without Spul", async () => {
   const { idleJob, checkJob } = await import("../src/jobs.ts");
   assert.equal(typeof checkJob, "function");
   assert.throws(() => checkJob("jobs", "", "7"), TypeError);

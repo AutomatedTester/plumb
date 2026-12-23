@@ -1,5 +1,5 @@
 # The TOML twin of World.full.json: the [world] table as it is written in
-# plumb.toml. The tests parse it and check it equals the JSON example.
+# spul.toml. The tests parse it and check it equals the JSON example.
 # Times are quoted strings, not TOML datetimes.
 
 [world]
@@ -32,12 +32,12 @@ response = { file = "e2e/fixtures/logo.png", headers = { content-type = "image/p
 setup = "e2e/snapshots/runs.ts#twoRunsOneFailed"
 
 [[world.overrides]]
-tests = "npm:@plumb/e2e::live view/*"
+tests = "npm:@spul/e2e::live view/*"
 snapshot = "two-runs-one-failed"
 device = { viewport = { width = 390, height = 844 } }
 
 [[world.overrides]]
-tests = "npm:@plumb/e2e::network log shows a failed request"
+tests = "npm:@spul/e2e::network log shows a failed request"
 pass_through = []
 
 [world.overrides.fixtures.server-error]

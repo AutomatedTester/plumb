@@ -1,4 +1,4 @@
-// @live plumb-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a read-only daemon serving testdata/timelines).
+// @live spul-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a read-only daemon serving testdata/timelines).
 // Runs: the list of recorded runs and each run's outcome.
 import { expect } from "../../client/ts/src/index.ts";
 import { liveViewSuite, test } from "../src/harness.ts";
@@ -47,7 +47,7 @@ test("switching runs replaces the run on screen", async () => {
   await expect(view.runHeading("checkout-pass")).toBeHidden();
 });
 
-// Starts from the chose-checkout-fail snapshot (plumb.toml): the run was
+// Starts from the chose-checkout-fail snapshot (spul.toml): the run was
 // chosen in an earlier visit.
 test("the view reopens the run chosen last", async () => {
   const { view } = await open();

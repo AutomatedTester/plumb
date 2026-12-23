@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: a discount code takes its percentage off before VAT",
+  "test": "@spul/checkout::client: a discount code takes its percentage off before VAT",
   "recorded_at": "2026-12-23T08:37:25Z",
   "entries": [
     {

@@ -1,0 +1,874 @@
+//! The gated network through the wired engine: `spul.toml`'s `[world]`
+//! decides what answers each request of a session's test, a refused
+//! request fails the test by name, and record mode writes the test's tape.
+//! Real Chrome, over WebDriver BiDi only, through Spul's own driver.
+//!
+//! These need chromedriver and a Chrome of the same major version
+//! (`SPUL_CHROMEDRIVER`, `SPUL_CHROME`, `SPUL_CHROME_ARGS`). Without them
+//! a test says so and passes, unless `SPUL_REQUIRE_BROWSER` is set, as in CI.
+
+use std::{path::Path, time::Duration};
+
+use serde_json::{json, Value};
+use spul_browser::browser::LaunchOptions;
+use spul_build::driver::Driver;
+use spul_daemon::{Daemon, Dispatch};
+use spul_engine::Wired;
+use spul_protocol::{
+    protocol::{ErrorKind, Method},
+    timeline::RunOutcome,
+    world::{BodyEncoding, Tape},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+/// The app's page: it fetches `path` and shows what came back, or that
+/// the fetch failed.
+fn page(path: &str) -> String {
+    format!(
+        r#"<p id="out">waiting</p><script>
+fetch({path:?}).then(r => r.json()).then(
+  j => {{ document.getElementById('out').textContent = 'Got ' + j.value; }},
+  () => {{ document.getElementById('out').textContent = 'Failed'; }});
+</script>"#
+    )
+}
+
+/// A workspace with one npm package, `@x/app` in `app/`, and `world` as
+/// its `[world]` table.
+fn repo(world: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["app"]}"#,
+    );
+    write("app/package.json", r#"{"name":"@x/app"}"#);
+    write(
+        "spul.toml",
+        &format!("[world]\nclock = {{ mode = \"real\" }}\n{world}"),
+    );
+    dir
+}
+
+/// A `[world]` fixture that serves `html` at `url`.
+fn page_fixture(name: &str, url: &str, html: &str) -> String {
+    format!(
+        "[world.fixtures.{name}]\nmatch = {{ url = {url:?} }}\n\
+         response = {{ headers = {{ content-type = \"text/html\" }}, body = {html:?} }}\n"
+    )
+}
+
+fn browser() -> Option<LaunchOptions> {
+    let options = LaunchOptions::from_env();
+    if options.is_none() {
+        assert!(
+            std::env::var_os("SPUL_REQUIRE_BROWSER").is_none(),
+            "SPUL_REQUIRE_BROWSER is set but no chromedriver was found"
+        );
+        eprintln!("skipped: no chromedriver (set SPUL_CHROMEDRIVER)");
+    }
+    options
+}
+
+struct Client {
+    daemon: Daemon,
+    timelines: std::path::PathBuf,
+}
+
+impl Client {
+    fn new(repo: &Path, options: LaunchOptions, record: bool) -> Client {
+        let timelines = repo.join("timelines");
+        let mut engine = Wired::new(Driver::new(repo), &timelines)
+            .unwrap()
+            .with_browser(Some(options));
+        if record {
+            engine = engine.recording_tapes();
+        }
+        Client {
+            daemon: Daemon::new(engine),
+            timelines,
+        }
+    }
+
+    async fn ok(&self, method: Method, params: Value) -> Value {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.daemon.call(method, params.clone()),
+        )
+        .await
+        .expect("timed out")
+        .unwrap_or_else(|e| panic!("{} {params}: {e:?}", method.as_str()))
+    }
+
+    /// Starts a session for `test` and opens `url` in it. Returns the
+    /// session and its run.
+    async fn open(&self, test: &str, url: &str) -> (String, String) {
+        let new = self.ok(Method::SessionNew, json!({"test": test})).await;
+        let s = new["session"].as_str().unwrap().to_owned();
+        let run = new["run"].as_str().unwrap().to_owned();
+        self.ok(Method::AppOpen, json!({"session": s, "url": url}))
+            .await;
+        (s, run)
+    }
+
+    /// Asserts the page says `text`, and returns the result.
+    async fn says(&self, session: &str, text: &str) -> Value {
+        self.ok(
+            Method::AssertState,
+            json!({"session": session, "locator": {"role": "text", "name": text}, "expect": {"visible": true}}),
+        )
+        .await
+    }
+
+    async fn network(&self, run: &str) -> Vec<Value> {
+        self.ok(
+            Method::TimelineQuery,
+            json!({"run": run, "streams": ["network"]}),
+        )
+        .await["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["body"].clone())
+            .collect()
+    }
+
+    fn outcome(&self, run: &str) -> RunOutcome {
+        spul_timeline::Store::open(&self.timelines)
+            .unwrap()
+            .run_info(run)
+            .unwrap()
+            .outcome
+    }
+}
+
+/// The network events for `url` in the `phase` given.
+fn steps<'a>(events: &'a [Value], phase: &str, url: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| e["phase"] == phase && e["url"] == url)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_tests_tape_and_the_worlds_fixtures_answer_its_requests() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("/api/data"),
+    ));
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    std::fs::write(
+        dir.path().join("app/tapes/shows-data.json"),
+        serde_json::to_string(&json!({
+            "version": 1,
+            "test": "@x/app::shows data",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "entries": [{
+                "request": {"method": "GET", "url": "http://app.test/api/data"},
+                "response": {"status": 200, "headers": {"content-type": "application/json"},
+                             "body": "{\"value\":42}"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::shows data", "http://app.test/").await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = c.network(&run).await;
+    let page = steps(&events, "response", "http://app.test/");
+    assert_eq!(
+        page.first().map(|e| &e["answered_by"]),
+        Some(&json!({"kind": "fixture", "name": "page"})),
+        "{events:#?}"
+    );
+    let data = steps(&events, "response", "http://app.test/api/data");
+    assert_eq!(
+        data.first().map(|e| &e["answered_by"]),
+        Some(&json!({"kind": "tape", "tape": "app/tapes/shows-data.json", "entry": 0})),
+        "{events:#?}"
+    );
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_session_runs_in_the_world_as_it_is_when_it_starts() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("/api/data"),
+    ));
+    let c = Client::new(dir.path(), options, false);
+    // The daemon is running when the fixture is added.
+    let config = dir.path().join("spul.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let data = "\n[world.fixtures.data]\nmatch = { url = \"http://app.test/api/data\" }\n\
+                response = { json = { value = 42 } }\n";
+    std::fs::write(&config, before + data).unwrap();
+    let (s, run) = c.open("@x/app::added", "http://app.test/").await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let by = json!({"kind": "fixture", "name": "data"});
+    let events = events(&c, &run).await;
+    assert!(
+        events.iter().any(|e| e["body"]["answered_by"] == by),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_undeclared_request_fails_the_test_by_name() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("/api/missing"),
+    ));
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::asks for more", "http://app.test/").await;
+    // The page hears its fetch fail, and no wait hangs on it.
+    let failed = c.says(&s, "Failed").await;
+    // The check itself held, but the test fails, naming the request.
+    assert_eq!(failed["outcome"], "fail", "{failed}");
+    let detail = failed["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("GET http://app.test/api/missing"),
+        "{detail}"
+    );
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = c.network(&run).await;
+    let url = "http://app.test/api/missing";
+    assert_eq!(steps(&events, "refused", url).len(), 1, "{events:#?}");
+    assert!(steps(&events, "error", url).is_empty(), "{events:#?}");
+    assert_eq!(c.outcome(&run), RunOutcome::Fail);
+}
+
+/// Serves `html` at `/` and `{"value": 7}` at `/api/data` on a local port.
+async fn serve(html: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let html = html.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut read = 0;
+                while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf[read..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read += n,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..read]);
+                let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+                let (kind, body) = if path == "/api/data" {
+                    ("application/json", r#"{"value":7}"#.to_owned())
+                } else {
+                    ("text/html", html)
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn record_mode_writes_the_tests_tape() {
+    let Some(options) = browser() else { return };
+    let origin = serve(page("/api/data")).await;
+    let dir = repo("");
+    let c = Client::new(dir.path(), options, true);
+    let (s, run) = c.open("@x/app::shows data", &format!("{origin}/")).await;
+    let seen = c.says(&s, "Got 7").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+
+    let path = dir.path().join("app/tapes/shows-data.json");
+    let tape: Tape = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(tape.test, "@x/app::shows data");
+    let urls: Vec<_> = tape
+        .entries
+        .iter()
+        .map(|e| (e.request.url.clone(), e.response.body.clone()))
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            ("{app}/".to_owned(), Some(page("/api/data"))),
+            (
+                "{app}/api/data".to_owned(),
+                Some(r#"{"value":7}"#.to_owned())
+            ),
+        ]
+    );
+
+    // The tape replays the app on another origin, which nothing serves.
+    let c = Client::new(dir.path(), browser().unwrap(), false);
+    let (s, run) = c
+        .open("@x/app::shows data", "http://replayed.test:8123/")
+        .await;
+    let seen = c.says(&s, "Got 7").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_run_says_that_an_answer_it_replayed_is_provisional() {
+    let Some(options) = browser() else { return };
+    let dir = repo(&page_fixture(
+        "page",
+        "http://app.test/",
+        &page("http://pricing/data"),
+    ));
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    let said = "tape app/tapes/shows-data.json is provisional".to_owned();
+    for status in ["provisional", "accepted"] {
+        let tape = json!({
+            "version": 1,
+            "test": "@x/app::shows data",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "entries": [{
+                "provenance": {"service": "pricing", "code": format!("sha256:{:064}", 1),
+                               "status": status},
+                "request": {"method": "GET", "url": "http://pricing/data"},
+                "response": {"status": 200, "headers": {"content-type": "application/json",
+                             "access-control-allow-origin": "*"}, "body": "{\"value\":42}"}
+            }]
+        });
+        let path = dir.path().join("app/tapes/shows-data.json");
+        std::fs::write(path, tape.to_string()).unwrap();
+        let c = Client::new(dir.path(), options.clone(), false);
+        let (s, run) = c.open("@x/app::shows data", "http://app.test/").await;
+        let seen = c.says(&s, "Got 42").await;
+        assert_eq!(seen["outcome"], "pass", "{seen}");
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        let store = spul_timeline::Store::open(&c.timelines).unwrap();
+        let said = store.run_info(&run).unwrap().nondeterminism.contains(&said);
+        assert_eq!(said, status == "provisional");
+    }
+}
+
+#[tokio::test]
+async fn a_warm_browser_keeps_nothing_of_the_session_before() {
+    let Some(options) = browser() else { return };
+    let page = "<p id=\"o\"></p><script>\
+        o.textContent = 'Saw ' + (localStorage.getItem('k') ?? 'nothing') + ' and ' + (document.cookie || 'no cookie');\
+        localStorage.setItem('k', 'storage'); document.cookie = 'c=cookie';</script>";
+    let dir = repo(&page_fixture("page", "http://app.test/", page));
+    let timelines = dir.path().join("timelines");
+    let engine = Wired::new(Driver::new(dir.path()), &timelines)
+        .unwrap()
+        .with_browser(Some(options))
+        .keeping_browsers_warm();
+    let launches = engine.launches();
+    let c = Client {
+        daemon: Daemon::new(engine),
+        timelines,
+    };
+    for _ in 0..2 {
+        let (s, _) = c.open("@x/app::remembers", "http://app.test/").await;
+        let seen = c.says(&s, "Saw nothing and no cookie").await;
+        assert_eq!(seen["outcome"], "pass", "{seen}");
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+    }
+    assert_eq!(launches.count(), 1);
+    c.daemon.shutdown().await;
+}
+
+/// The run's events, whole.
+async fn events(c: &Client, run: &str) -> Vec<Value> {
+    c.ok(Method::TimelineQuery, json!({"run": run})).await["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn what_an_action_leads_to_carries_its_trace() {
+    let Some(options) = browser() else { return };
+    let html = r#"<button onclick="fetch('/api/data').then(r => r.json()).then(
+        j => { document.getElementById('out').textContent = 'Got ' + j.value; })">Load</button>
+        <p id="out">waiting</p>"#;
+    let dir = repo(&format!(
+        "seed = 1234\n{}{}",
+        page_fixture("page", "http://app.test/", html),
+        "[world.fixtures.data]\nmatch = { url = \"http://app.test/api/data\" }\n\
+         response = { body = '{\"value\":42}' }\n"
+    ));
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::loads", "http://app.test/").await;
+    c.ok(
+        Method::ActPerform,
+        json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": "Load"}}),
+    )
+    .await;
+    let seen = c.says(&s, "Got 42").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let events = events(&c, &run).await;
+    let find = |what: &str, is: &dyn Fn(&Value) -> bool| -> Value {
+        let found = events.iter().find(|e| is(e));
+        found
+            .unwrap_or_else(|| panic!("no {what} in {events:#?}"))
+            .clone()
+    };
+    let trace = |cause: &str| {
+        let t = spul_protocol::timeline::trace_context(1234, cause);
+        (json!(t.trace_id), json!(t.span_id))
+    };
+    // Opening the app is a cause of its own.
+    let page = find("page request", &|e| e["body"]["url"] == "http://app.test/");
+    assert_eq!(page["cause"], "open-1");
+    assert_eq!(page["origin"]["process"], "browser");
+    assert_eq!(page["origin"]["trace_id"], trace("open-1").0);
+
+    let tap = find("tap", &|e| e["body"]["intent"] == "tap");
+    let cause = tap["seq"].to_string();
+    let (trace_id, span_id) = trace(&cause);
+    assert_eq!(
+        tap["origin"],
+        json!({"process": "browser", "trace_id": trace_id, "span_id": span_id})
+    );
+    for phase in ["request", "response"] {
+        let e = find(phase, &|e| {
+            e["body"]["url"] == "http://app.test/api/data" && e["body"]["phase"] == phase
+        });
+        assert_eq!(e["cause"], json!(cause), "{e}");
+        assert_eq!(e["origin"], tap["origin"], "{e}");
+    }
+    let tree = find("tree", &|e| {
+        e["stream"] == "tree" && e["cause"] == json!(cause)
+    });
+    assert_eq!(tree["origin"]["trace_id"], trace_id);
+    // Spul's own records say so.
+    let frame = find("frame", &|e| e["stream"] == "frame");
+    assert_eq!(frame["origin"]["process"], "spul");
+    // Every event says where it happened.
+    for e in &events {
+        let e: spul_protocol::timeline::Event = serde_json::from_value(e.clone()).unwrap();
+        assert!(e.origin.is_some(), "{e:?}");
+    }
+}
+
+/// Serves `html` at `/` and nothing at every other path; `sent` hears the
+/// path and the `traceparent` of each request the page makes. Firefox's own
+/// for a favicon is not the page's, and is not on the timeline.
+async fn heard(html: String, sent: tokio::sync::mpsc::UnboundedSender<(String, String)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (html, sent) = (html.clone(), sent.clone());
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let got = String::from_utf8_lossy(&got).into_owned();
+                let path = got.split(' ').nth(1).unwrap_or_default().to_owned();
+                let parent = got.lines().find_map(|l| l.strip_prefix("traceparent: "));
+                let body = if path == "/" { html.as_str() } else { "" };
+                if path != "/favicon.ico" {
+                    let _ = sent.send((path, parent.unwrap_or("none").to_owned()));
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    origin
+}
+
+#[tokio::test]
+async fn each_request_arrives_with_the_trace_its_event_has() {
+    let Some(options) = browser() else { return };
+    // Beacons keep going out after their tap has settled: nothing waits for
+    // them, and the gate sends them on one at a time.
+    let html = r#"<button onclick="for (let i = 0; i < 30; i++) navigator.sendBeacon('/beacon/' + i)">Many</button>
+        <button onclick="fetch('/next')">Next</button>
+        <button onmouseenter="fetch('/hovered')">Menu</button>
+        <div style="height: 3000px"></div><button>Low</button>
+        <script>addEventListener('scroll', () => fetch('/scrolled'), {once: true})</script>"#;
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let origin = heard(html.into(), sent).await;
+    let dir = repo("pass_through = [\"127.0.0.1:*\"]\n");
+    let c = Client::new(dir.path(), options, false);
+    let new = c
+        .ok(
+            Method::SessionNew,
+            json!({"test": "@x/app::traces", "capabilities": ["real_clock", "pass_through"]}),
+        )
+        .await;
+    let (s, run) = (
+        new["session"].clone(),
+        new["run"].as_str().unwrap().to_owned(),
+    );
+    c.ok(
+        Method::AppOpen,
+        json!({"session": s, "url": format!("{origin}/")}),
+    )
+    .await;
+    for (intent, name) in [
+        ("tap", "Many"),
+        ("tap", "Next"),
+        ("hover", "Menu"),
+        ("scroll", "Low"),
+    ] {
+        c.ok(
+            Method::ActPerform,
+            json!({"session": s, "intent": intent, "locator": {"role": "button", "name": name}}),
+        )
+        .await;
+    }
+    let mut parents = std::collections::HashMap::new();
+    while parents.len() < 34 {
+        let next = tokio::time::timeout(Duration::from_secs(20), arrived.recv()).await;
+        let (path, parent) = next
+            .unwrap_or_else(|_| panic!("only {parents:?} arrived"))
+            .unwrap();
+        parents.insert(path, parent);
+    }
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let mut checked = 0;
+    let mut hover = Value::Null;
+    for e in events(&c, &run).await {
+        if e["body"]["intent"] == "hover" {
+            hover = e["seq"].to_string().into();
+        }
+        if e["stream"] != "network" || e["body"]["phase"] != "request" {
+            continue;
+        }
+        let url = e["body"]["url"].as_str().unwrap();
+        let Some(parent) = parents.get(url.trim_start_matches(&origin)) else {
+            continue;
+        };
+        let of = &e["origin"];
+        let named = format!(
+            "00-{}-{}-01",
+            of["trace_id"].as_str().unwrap_or("none"),
+            of["span_id"].as_str().unwrap_or("none")
+        );
+        assert_eq!(*parent, named, "{e}");
+        if url.ends_with("/hovered") {
+            assert_eq!(e["cause"], hover, "a hover's requests name the hover");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 34);
+}
+
+/// A page that sends `requests` (each `[method, path, body]` in JavaScript)
+/// one after another, and then says so.
+fn sender(requests: &str) -> String {
+    format!(
+        r#"<p id="out">waiting</p><script>
+(async () => {{
+  let got = '';
+  for (const [method, path, body, headers] of [{requests}]) {{
+    got += await (await fetch(path, {{method, body, headers}})).text();
+  }}
+  document.getElementById('out').textContent = 'Sent ' + got;
+}})();
+</script>"#
+    )
+}
+
+/// The repository of [`sender`]'s page, whose test, sends, has a tape of
+/// `taped`: each a method, a path, the request's body and its media type.
+/// Each answer is its entry's index. `tapes` is the `[world]`'s.
+fn sending(requests: &str, tapes: &str, taped: &[(&str, &str, &str, &str)]) -> tempfile::TempDir {
+    let page = page_fixture("page", "http://app.test/", &sender(requests));
+    let dir = repo(&format!("{tapes}\n{page}"));
+    let entries = taped.iter().enumerate();
+    let entries: Vec<_> = entries
+        .map(|(at, (method, path, body, kind))| {
+            let mut request = json!({"method": method, "url": format!("http://app.test{path}")});
+            if !body.is_empty() {
+                request["body"] = json!(body);
+                request["headers"] = json!({"content-type": kind});
+            }
+            json!({"request": request, "response": {"status": 200, "body": at.to_string()}})
+        })
+        .collect();
+    let tape = json!({"version": 1, "test": "@x/app::sends", "entries": entries,
+                      "recorded_at": "2026-12-20T00:00:00Z"});
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    std::fs::write(dir.path().join("app/tapes/sends.json"), tape.to_string()).unwrap();
+    dir
+}
+
+const JSON: &str = "application/json";
+const FORM: &str = "application/x-www-form-urlencoded;charset=UTF-8";
+const TEXT: &str = "text/plain;charset=UTF-8";
+
+impl Client {
+    /// How each response of the run says its request differs, by path.
+    async fn differences(&self, run: &str) -> Vec<(String, String)> {
+        let events = self.network(run).await;
+        let differ = events.iter().filter_map(|e| {
+            let url = e["url"].as_str().unwrap().replace("http://app.test", "");
+            Some((url, e["differs"].as_str()?.to_owned()))
+        });
+        differ.collect()
+    }
+
+    fn declared(&self, run: &str) -> Vec<String> {
+        let store = spul_timeline::Store::open(&self.timelines).unwrap();
+        let declared = store.run_info(run).unwrap().nondeterminism.into_iter();
+        declared.filter(|d| d.starts_with("tape ")).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_run_says_how_a_request_differs_from_the_taped_one() {
+    let Some(options) = browser() else { return };
+    let requests = r#"
+      ['PUT', '/quantity', '{"sku":"MUG","quantity":5}'],
+      ['PUT', '/order', '{"b":[1,{"c":2.0}],"a":1}'],
+      ['POST', '/key', '{"a":1,"b":true}'],
+      ['POST', '/lost', '{"a":1}'],
+      ['POST', '/form', new URLSearchParams({a: 'x y', b: '2'})],
+      ['POST', '/fields', new URLSearchParams({b: '2', a: '1'})],
+      ['POST', '/text', 'hello'],
+      ['POST', '/blob', new Blob(['{"n":1}'], {type: 'application/json'})],
+      ['POST', '/bytes', new Uint8Array([255, 0, 254])],
+      ['POST', '/none'],
+      ['DELETE', '/both-none'],
+      ['POST', '/file', (() => { const f = new FormData(); f.set('a', '1'); return f; })()],
+      ['POST', '/self', JSON.stringify({back: location.origin + '/done'})],
+      ['GET', '/page']"#;
+    let taped = [
+        ("PUT", "/quantity", r#"{"sku":"MUG","quantity":1}"#, JSON),
+        ("PUT", "/order", r#"{"a":1,"b":[1,{"c":2}]}"#, JSON),
+        ("POST", "/key", r#"{"a":1}"#, JSON),
+        ("POST", "/lost", r#"{"a":1,"b":{"c":1}}"#, JSON),
+        ("POST", "/form", "b=2&a=x%20z", FORM),
+        ("POST", "/fields", "a=1&b=2", FORM),
+        ("POST", "/text", "goodbye", TEXT),
+        ("POST", "/blob", r#"{"n":2}"#, JSON),
+        ("POST", "/bytes", "text", ""),
+        ("POST", "/none", r#"{"a":1}"#, JSON),
+        ("DELETE", "/both-none", "", ""),
+        (
+            "POST",
+            "/file",
+            "--x\r\n",
+            "multipart/form-data; boundary=x",
+        ),
+        (
+            "POST",
+            "/self",
+            r#"{"back":"http://127.0.0.1:41733/done"}"#,
+            JSON,
+        ),
+        ("GET", "/page", "", ""),
+    ];
+    let dir = sending(requests, "", &taped);
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    let seen = c.says(&s, "Sent 012345678910111213").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let expected = [
+        ("/quantity", "$.quantity is 5, was 1"),
+        ("/key", "$.b is true, was missing"),
+        ("/lost", "$.b is missing, was object"),
+        ("/form", r#"$.a is "x y", was "x z""#),
+        ("/text", "body differs"),
+        ("/blob", "$.n is 1, was 2"),
+        ("/bytes", "body differs"),
+        ("/none", "$ is missing, was object"),
+    ];
+    let expected = expected.map(|(url, how)| (url.to_owned(), how.to_owned()));
+    assert_eq!(c.differences(&run).await, expected);
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+    let once = "tape app/tapes/sends.json answered a request it did not record";
+    assert_eq!(c.declared(&run), [once]);
+}
+
+#[tokio::test]
+async fn a_world_can_fail_a_test_for_a_request_its_tape_did_not_record() {
+    let requests = r#"['PUT', '/item', '{"quantity":5,"sent":{"at":2},"card":{"nonce":"b"}}']"#;
+    let taped = [(
+        "PUT",
+        "/item",
+        r#"{"quantity":1,"sent":{"at":1},"card":{"nonce":"a"}}"#,
+        JSON,
+    )];
+    for (varies, fails) in [
+        (r#""at", "card.nonce""#, true),
+        (r#""at", "card.nonce", "quantity""#, false),
+    ] {
+        let Some(options) = browser() else { return };
+        // An override gives one, the table the other.
+        let world = format!(
+            "tapes = {{ varies = [{varies}] }}\n\
+             overrides = [{{ tests = \"*sends\", tapes = {{ requests = \"fail\" }} }}]"
+        );
+        let dir = sending(requests, &world, &taped);
+        let c = Client::new(dir.path(), options, false);
+        let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+        let seen = c.says(&s, "Sent 0").await;
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        if fails {
+            assert_eq!(seen["outcome"], "fail", "{seen}");
+            let detail = seen["detail"].as_str().unwrap();
+            let named = "PUT http://app.test/item ($.quantity is 5, was 1)";
+            assert!(detail.contains(named), "{detail}");
+            assert_eq!(c.outcome(&run), RunOutcome::Fail);
+        } else {
+            assert_eq!(seen["outcome"], "pass", "{seen}");
+            assert_eq!(c.outcome(&run), RunOutcome::Pass);
+        }
+        assert_eq!(c.declared(&run), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn requests_that_come_in_another_order_get_their_own_answers() {
+    let Some(options) = browser() else { return };
+    let requests = r#"['POST', '/item', '{"n":2}'], ['POST', '/item', '{"n":3}'],
+                      ['POST', '/item', '{"n":1}']"#;
+    let taped = [
+        ("POST", "/item", r#"{"n":1}"#, JSON),
+        ("POST", "/item", r#"{"n":2}"#, JSON),
+        ("POST", "/item", r#"{"n":4}"#, JSON),
+    ];
+    let dir = sending(requests, "", &taped);
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    // The second is like none of them, so it has the first that is left.
+    let seen = c.says(&s, "Sent 102").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    let promote = json!({"session": s, "name": "again", "language": "typescript"});
+    let refused = c.daemon.call(Method::SessionPromote, promote).await;
+    let error = refused.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    let named = "POST http://app.test/item ($.n is 3, was 1)";
+    assert!(error.message.contains(named), "{error:?}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let item = |how: &str| ("/item".to_owned(), how.to_owned());
+    assert_eq!(
+        c.differences(&run).await,
+        [item("$.n is 3, was 1"), item("$.n is 1, was 4")]
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_page_gives_up_on_at_once_still_says_how_it_differs() {
+    let Some(options) = browser() else { return };
+    let requests = r#"['POST', '/kept', '{"n":1}']"#;
+    let taped = [
+        ("POST", "/gone", r#"{"n":1}"#, JSON),
+        ("POST", "/kept", r#"{"n":1}"#, JSON),
+    ];
+    let dir = sending(requests, "", &taped);
+    let path = dir.path().join("spul.toml");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    let gives_up = "let got = ''; const c = new AbortController(); \
+                    fetch('/gone', {method: 'POST', body: '[]', signal: c.signal}).catch(() => {}); \
+                    c.abort();";
+    std::fs::write(&path, toml.replace("let got = '';", gives_up)).unwrap();
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    c.says(&s, "Sent 1").await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let events = c.network(&run).await;
+    let gone = steps(&events, "error", "http://app.test/gone");
+    assert_eq!(gone.len(), 1, "{events:#?}");
+    if steps(&events, "request", "http://app.test/gone").is_empty() {
+        // Then no gate ever held it, so there was nothing to compare.
+        eprintln!("known difference: Chrome sent only the error of a request given up on at once");
+        return;
+    }
+    assert_eq!(gone[0]["differs"], "$ is array, was object");
+    assert_eq!(gone[0]["answered_by"]["entry"], 0);
+}
+
+#[tokio::test]
+async fn a_recorded_body_that_is_not_text_replays_as_the_same() {
+    let Some(options) = browser() else { return };
+    let page = sender(r#"['POST', '/api/data', new Uint8Array([255, 0, 254])]"#);
+    let origin = serve(page).await;
+    let dir = repo("");
+    let c = Client::new(dir.path(), options, true);
+    let (s, _) = c.open("@x/app::sends", &format!("{origin}/")).await;
+    c.says(&s, r#"Sent {"value":7}"#).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let tape = std::fs::read_to_string(dir.path().join("app/tapes/sends.json")).unwrap();
+    let tape: Tape = serde_json::from_str(&tape).unwrap();
+    let sent = &tape.entries[1].request;
+    assert_eq!(sent.body.as_deref(), Some("/wD+"));
+    assert_eq!(sent.encoding, Some(BodyEncoding::Base64));
+
+    let c = Client::new(dir.path(), browser().unwrap(), false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    c.says(&s, r#"Sent {"value":7}"#).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.differences(&run).await, []);
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_snapshot_s_build_follows_the_world_of_the_test_its_tape_is_named_after() {
+    for (tests, outcome) in [
+        ("@x/app::snapshot one", RunOutcome::Fail),
+        ("@x/app::sends", RunOutcome::Pass),
+    ] {
+        let Some(options) = browser() else { return };
+        let world = format!(
+            "snapshots = {{ one = {{ setup = \"app/one.ts#one\" }} }}\n\
+             overrides = [{{ tests = \"@x/app::sends\", snapshot = \"one\" }}, \
+                          {{ tests = \"{tests}\", tapes = {{ requests = \"fail\" }} }}]"
+        );
+        let requests = r#"['POST', '/item', '{"n":2}']"#;
+        let dir = sending(requests, &world, &[("POST", "/item", r#"{"n":1}"#, JSON)]);
+        std::fs::write(dir.path().join("app/one.ts"), "export function one() {}").unwrap();
+        let tapes = dir.path().join("app/tapes");
+        std::fs::rename(tapes.join("sends.json"), tapes.join("snapshot-one.json")).unwrap();
+        let c = Client::new(dir.path(), options, false);
+        let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+        c.says(&s, "Sent 0").await;
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        assert_eq!(c.outcome(&run), outcome, "{tests}");
+    }
+}

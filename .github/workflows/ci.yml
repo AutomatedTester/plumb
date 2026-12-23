@@ -1,11 +1,11 @@
-# CI is the self-hosting bootstrap: build plumb with cargo, then let
-# it build, check and test the whole repo with `./plumb ci`. It does so once
-# per browser: Plumb drives Chrome (through chromedriver) and Firefox (over
+# CI is the self-hosting bootstrap: build spul with cargo, then let
+# it build, check and test the whole repo with `./spul ci`. It does so once
+# per browser: Spul drives Chrome (through chromedriver) and Firefox (over
 # its own BiDi server, with geckodriver for classic WebDriver clients), and
-# PLUMB_BROWSER picks which one every browser test and daemon uses.
+# SPUL_BROWSER picks which one every browser test and daemon uses.
 #
 # Each browser's run is split into parts that run side by side, each a
-# `plumb ci --filter`. On each browser one part is the rest: it names only
+# `spul ci --filter`. On each browser one part is the rest: it names only
 # what the others test (`!cargo:`), so a target added later is tested there,
 # and the parts leave nothing out between them. The Rust parts do the same
 # with a rest of their own.
@@ -28,8 +28,8 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  plumb:
-    name: Plumb builds and tests Plumb (${{ matrix.part }}, ${{ matrix.browser }})
+  spul:
+    name: Spul builds and tests Spul (${{ matrix.part }}, ${{ matrix.browser }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -40,47 +40,47 @@ jobs:
       matrix:
         include:
           # Everything but the parts below, and the static checks.
-          - { browser: chrome, part: plumb ci, filter: "!cargo:,!npm:@plumb/skill-scenarios" }
-          - { browser: firefox, part: plumb ci, filter: "!cargo:,!npm:@plumb/skill-scenarios" }
-          - { browser: chrome, part: skills, filter: "npm:@plumb/skill-scenarios" }
-          - { browser: firefox, part: skills, filter: "npm:@plumb/skill-scenarios" }
+          - { browser: chrome, part: spul ci, filter: "!cargo:,!npm:@spul/skill-scenarios" }
+          - { browser: firefox, part: spul ci, filter: "!cargo:,!npm:@spul/skill-scenarios" }
+          - { browser: chrome, part: skills, filter: "npm:@spul/skill-scenarios" }
+          - { browser: firefox, part: skills, filter: "npm:@spul/skill-scenarios" }
           - { browser: chrome, part: Rust, filter: "cargo:" }
           # Firefox takes three times as long to start as Chrome, and most
           # browser tests start one. These three take about as long as each
           # other.
-          - { browser: firefox, part: Rust engine, filter: "cargo:plumb-engine" }
-          - { browser: firefox, part: Rust act and browser, filter: "cargo:plumb-act,cargo:plumb-browser" }
-          - { browser: firefox, part: Rust rest, filter: "cargo:,!cargo:plumb-engine,!cargo:plumb-act,!cargo:plumb-browser" }
+          - { browser: firefox, part: Rust engine, filter: "cargo:spul-engine" }
+          - { browser: firefox, part: Rust act and browser, filter: "cargo:spul-act,cargo:spul-browser" }
+          - { browser: firefox, part: Rust rest, filter: "cargo:,!cargo:spul-engine,!cargo:spul-act,!cargo:spul-browser" }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
           browser: ${{ matrix.browser }}
-          save-cache: ${{ matrix.part == 'plumb ci' && matrix.browser == 'chrome' }}
+          save-cache: ${{ matrix.part == 'spul ci' && matrix.browser == 'chrome' }}
       # The skills and the block in AGENTS.md that agents working here read
-      # are what this plumb writes. Its --check keeps, and passes, a file
+      # are what this spul writes. Its --check keeps, and passes, a file
       # someone edited, as it should in a project; here those edits belong
       # in skills/, so the files are written afresh and compared.
-      - name: Plumb's files for agents are up to date
-        if: matrix.part == 'plumb ci'
+      - name: Spul's files for agents are up to date
+        if: matrix.part == 'spul ci'
         run: |
-          rm -rf .agents/skills/plumb-* .claude/skills/plumb-* .claude/agents/plumb-*
-          ./target/release/plumb init --agents agents,claude
+          rm -rf .agents/skills/spul-* .claude/skills/spul-* .claude/agents/spul-*
+          ./target/release/spul init --agents agents,claude
           git add --all AGENTS.md CLAUDE.md .agents .claude
           git diff --cached --exit-code -- AGENTS.md CLAUDE.md .agents .claude
       # Earlier runs' timelines are the baselines a failing test is compared
       # with: the last passing run of each test at the nearest ancestor
       # commit. Each browser keeps its own, since their timelines differ.
-      # A pull request reads its base branch's; plumb prunes what no
+      # A pull request reads its base branch's; spul prunes what no
       # baseline needs. The other parts' tests record theirs in repositories
       # of their own, so they have none to keep.
       - name: Restore earlier runs' timelines
-        if: matrix.part == 'plumb ci'
+        if: matrix.part == 'spul ci'
         uses: actions/cache@v4
         with:
-          path: target/plumb/timelines
-          key: plumb-timelines-${{ matrix.browser }}-${{ github.sha }}
-          restore-keys: plumb-timelines-${{ matrix.browser }}-
+          path: target/spul/timelines
+          key: spul-timelines-${{ matrix.browser }}-${{ github.sha }}
+          restore-keys: spul-timelines-${{ matrix.browser }}-
       # The scenarios play each skill whole on every run. Playing it again
       # with a step cut out shows that the step matters, which only a change
       # to the skills or to what plays them can alter. skills-replays.yml
@@ -99,26 +99,26 @@ jobs:
           fi
           pattern='^(skills/|examples/checkout/(skills|harness)/|\.github/(actions/|workflows/ci\.yml$))'
           if ! printf '%s\n' "$files" | grep -qE "$pattern"; then
-            echo "PLUMB_SKILL_REPLAYS=0" >> "$GITHUB_ENV"
+            echo "SPUL_SKILL_REPLAYS=0" >> "$GITHUB_ENV"
           fi
-      - name: "Stage 1: plumb builds everything and tests its part"
+      - name: "Stage 1: spul builds everything and tests its part"
         # A failing test's line names its first divergence from its baseline.
-        run: ./target/release/plumb ci --filter "$FILTER"
+        run: ./target/release/spul ci --filter "$FILTER"
         env:
           FILTER: ${{ matrix.filter }}
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plumb-timelines-${{ matrix.browser }}-${{ matrix.part }}
-          path: target/plumb/timelines
+          name: spul-timelines-${{ matrix.browser }}-${{ matrix.part }}
+          path: target/spul/timelines
           retention-days: 7
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plumb-logs-${{ matrix.browser }}-${{ matrix.part }}
-          path: target/plumb/logs
+          name: spul-logs-${{ matrix.browser }}-${{ matrix.part }}
+          path: target/spul/logs
           retention-days: 7
           if-no-files-found: ignore
 
@@ -136,12 +136,12 @@ jobs:
     outputs:
       act: ${{ steps.act.outputs.touched }}
     steps:
-      # plumb-act, the workspace crates it builds on (cargo tree -p
-      # plumb-act), the web probe its tests load, the contracts
-      # plumb-protocol compiles in, the plumb CLI and build driver that run
-      # its tests (with plumb.toml), the toolchain and lock file, and this
+      # spul-act, the workspace crates it builds on (cargo tree -p
+      # spul-act), the web probe its tests load, the contracts
+      # spul-protocol compiles in, the spul CLI and build driver that run
+      # its tests (with spul.toml), the toolchain and lock file, and this
       # workflow.
-      - name: Does it touch plumb-act or what it builds on?
+      - name: Does it touch spul-act or what it builds on?
         id: act
         shell: bash
         env:
@@ -150,7 +150,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename')
-          pattern='^(crates/plumb(-(act|browser|build|protocol|semantic|timeline|world))?/|probe/web/|spec/|(Cargo\.(toml|lock)|plumb\.toml|rust-toolchain\.toml|\.github/workflows/ci\.yml)$)'
+          pattern='^(crates/spul(-(act|browser|build|protocol|semantic|timeline|world))?/|probe/web/|spec/|(Cargo\.(toml|lock)|spul\.toml|rust-toolchain\.toml|\.github/workflows/ci\.yml)$)'
           if printf '%s\n' "$files" | grep -qE "$pattern"; then
             echo "touched=true" >> "$GITHUB_OUTPUT"
           else
@@ -159,11 +159,11 @@ jobs:
 
   # Typing selects a field's text with Command+A on a Mac and Control+A
   # everywhere else. The Linux legs only prove the Control path, so this job
-  # runs plumb-act's real-browser tests on macOS to prove the Command path.
+  # runs spul-act's real-browser tests on macOS to prove the Command path.
   # Mac runners are scarce, so a pull request runs it only when it touches
-  # plumb-act or what it builds on; every push to trunk runs it.
+  # spul-act or what it builds on; every push to trunk runs it.
   macos-act:
-    name: Plumb tests plumb-act on macOS (Command+A typing)
+    name: Spul tests spul-act on macOS (Command+A typing)
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'push' || needs.changes.outputs.act == 'true') }}
     runs-on: macos-latest
@@ -190,22 +190,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: "Stage 0: build plumb with cargo"
-        run: cargo build --release -p plumb
-      - name: "Stage 1: plumb tests plumb-act in real Chrome"
+      - name: "Stage 0: build spul with cargo"
+        run: cargo build --release -p spul
+      - name: "Stage 1: spul tests spul-act in real Chrome"
         run: |
-          rm -rf target/plumb
-          ./target/release/plumb test --filter plumb-act
+          rm -rf target/spul
+          ./target/release/spul test --filter spul-act
         env:
-          PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
-          PLUMB_BROWSER: chrome
-          PLUMB_REQUIRE_BROWSER: "1"
-          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          SPUL_BIN: ${{ github.workspace }}/target/release/spul
+          SPUL_BROWSER: chrome
+          SPUL_REQUIRE_BROWSER: "1"
+          SPUL_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          SPUL_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plumb-timelines-macos-act
-          path: target/plumb/timelines
+          name: spul-timelines-macos-act
+          path: target/spul/timelines
           retention-days: 7

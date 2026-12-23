@@ -3,7 +3,7 @@ every fixture (see fixtures/README.md), served by ``aiohttp.web``, with
 calls made by ``aiohttp.ClientSession`` and, for ``via=http``, by
 ``http.client`` on a worker thread (``asyncio.to_thread``, which keeps the
 request's context), and queries made by ``asyncpg``. It knows nothing of
-Plumb beyond the optional ``plumb_probe`` module.
+Spul beyond the optional ``spul_probe`` module.
 """
 
 import asyncio
@@ -19,7 +19,7 @@ import asyncpg
 from aiohttp import ClientSession, web
 
 try:
-    from plumb_probe import declare, job
+    from spul_probe import declare, job
 except ImportError:
 
     def declare(id, detail=None):

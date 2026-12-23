@@ -1,12 +1,12 @@
-# Scenarios for Plumb's skills
+# Scenarios for Spul's skills
 
-Each skill Plumb ships for agents (`skills/<name>/SKILL.md` at the
+Each skill Spul ships for agents (`skills/<name>/SKILL.md` at the
 repository's root) has a scenario here, `<name>.skill.ts`. A scripted agent
 follows the skill on the checkout with a real daemon, and must reach the end
 state. A skill whose steps no longer work fails its scenario.
 
 ```sh
-PLUMB_BIN=$PWD/target/debug/plumb npm test -w @plumb/skill-scenarios
+SPUL_BIN=$PWD/target/debug/spul npm test -w @spul/skill-scenarios
 ```
 
 It needs what the checkout's suite needs.
@@ -37,8 +37,8 @@ scenario has the reason in place of a move.
 ## What a scenario runs in
 
 `harness/project.ts` makes a git repository of its own for each play: the
-checkout, the TypeScript client and the service probes, with a `plumb.toml`
-that names only those, and none of Plumb's crates. The files are this
+checkout, the TypeScript client and the service probes, with a `spul.toml`
+that names only those, and none of Spul's crates. The files are this
 repository's as they are now, and nothing a build writes there reaches it. `seed` changes and commits what the scenario
 needs, such as a bug, once; each play gets a copy. `suites` keeps only the
 suite files a scenario needs, so that its test runs are quick. The test
@@ -51,7 +51,7 @@ harness plays the skill again without each of them, and that play must fall
 short. Each costs a play, so list the steps whose loss would show only in what
 the agent ends up with. A step that is gone from the skill is found without
 that: the scenario still has a move for it. These plays are for one browser,
-and Firefox leaves them out. `PLUMB_SKILL_REPLAYS=0` skips them.
+and Firefox leaves them out. `SPUL_SKILL_REPLAYS=0` skips them.
 
 `harness/scenario.ts` has the whole interface, and `test/scenario.test.ts` a
 small example.

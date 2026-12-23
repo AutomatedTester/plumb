@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: paying with a saved card confirms the order and promises a receipt",
+  "test": "@spul/checkout::client: paying with a saved card confirms the order and promises a receipt",
   "recorded_at": "2026-12-23T08:37:51Z",
   "entries": [
     {

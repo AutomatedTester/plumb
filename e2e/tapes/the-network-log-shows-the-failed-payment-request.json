@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the network log shows the failed payment request",
+  "test": "@spul/e2e::the network log shows the failed payment request",
   "recorded_at": "2026-12-22T11:34:33Z",
   "entries": [
     {

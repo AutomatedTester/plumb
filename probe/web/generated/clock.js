@@ -1,6 +1,6 @@
 // Generated from probe/web/src/clock.ts by `npm run bundle -w probe/web`. Do not edit.
 "use strict";
-var __plumbClock = (() => {
+var __spulClock = (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
   var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -34,7 +34,7 @@ var __plumbClock = (() => {
   // src/probe.ts
   function probeGlobal(win) {
     const g = win;
-    return g.__plumbProbe ??= {
+    return g.__spulProbe ??= {
       handlers: {},
       call(command) {
         const handle = this.handlers[command.type];

@@ -1,8 +1,8 @@
-# What a Linux job needs before it runs Plumb: the toolchain, a browser, the
-# npm packages and `plumb` itself, built with cargo. It tells Plumb and its
+# What a Linux job needs before it runs Spul: the toolchain, a browser, the
+# npm packages and `spul` itself, built with cargo. It tells Spul and its
 # tests where the browser is through the environment.
-name: Set up Plumb and a browser
-description: Installs the toolchain, a browser and the npm packages, and builds plumb
+name: Set up Spul and a browser
+description: Installs the toolchain, a browser and the npm packages, and builds spul
 
 inputs:
   browser:
@@ -22,10 +22,10 @@ runs:
     # doctests, so it has built all the dependencies the others need.
     - uses: Swatinem/rust-cache@v2
       with:
-        shared-key: plumb
+        shared-key: spul
         save-if: ${{ inputs.save-cache }}
     - uses: taiki-e/install-action@nextest
-    # Every browser test, rung 1 included, drives the browser PLUMB_BROWSER
+    # Every browser test, rung 1 included, drives the browser SPUL_BROWSER
     # names, so only that one is installed.
     - name: Install Chrome and a matching chromedriver
       if: inputs.browser == 'chrome'
@@ -34,7 +34,7 @@ runs:
       with:
         chrome-version: stable
         install-chromedriver: true
-    - name: Point Plumb at Chrome
+    - name: Point Spul at Chrome
       if: inputs.browser == 'chrome'
       shell: bash
       env:
@@ -42,9 +42,9 @@ runs:
         DRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
       run: |
         {
-          echo "PLUMB_CHROME=$CHROME"
-          echo "PLUMB_CHROMEDRIVER=$DRIVER"
-          echo "PLUMB_CHROME_ARGS=--no-sandbox"
+          echo "SPUL_CHROME=$CHROME"
+          echo "SPUL_CHROMEDRIVER=$DRIVER"
+          echo "SPUL_CHROME_ARGS=--no-sandbox"
           echo "CHROME_BIN=$CHROME"
           echo "CHROMEDRIVER_PATH=$DRIVER"
         } >> "$GITHUB_ENV"
@@ -54,14 +54,14 @@ runs:
       uses: browser-actions/setup-firefox@v1
       with:
         firefox-version: latest
-    - name: Point Plumb at Firefox and the runner's geckodriver
+    - name: Point Spul at Firefox and the runner's geckodriver
       if: inputs.browser == 'firefox'
       shell: bash
       env:
         FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
       run: |
-        echo "PLUMB_FIREFOX=$FIREFOX_PATH" >> "$GITHUB_ENV"
-        echo "PLUMB_GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
+        echo "SPUL_FIREFOX=$FIREFOX_PATH" >> "$GITHUB_ENV"
+        echo "SPUL_GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
         "$FIREFOX_PATH" --version
         "$GECKOWEBDRIVER/geckodriver" --version
     - uses: actions/setup-node@v4
@@ -72,30 +72,30 @@ runs:
       shell: bash
       run: |
         npm ci
-        npm ci --prefix crates/plumb-browser/tests/wdio
-    - name: "Stage 0: build plumb with cargo"
+        npm ci --prefix crates/spul-browser/tests/wdio
+    - name: "Stage 0: build spul with cargo"
       shell: bash
-      run: cargo build --release -p plumb
-    - name: Tell Plumb and its tests what they run with
+      run: cargo build --release -p spul
+    - name: Tell Spul and its tests what they run with
       shell: bash
       env:
         BROWSER: ${{ inputs.browser }}
       run: |
         {
-          echo "PLUMB_BIN=$GITHUB_WORKSPACE/target/release/plumb"
-          echo "PLUMB_BROWSER=$BROWSER"
-          echo "PLUMB_REQUIRE_BROWSER=1"
+          echo "SPUL_BIN=$GITHUB_WORKSPACE/target/release/spul"
+          echo "SPUL_BROWSER=$BROWSER"
+          echo "SPUL_REQUIRE_BROWSER=1"
           # The runner has Postgres, so a test that needs it fails rather
           # than skips when it cannot find it.
-          echo "PLUMB_REQUIRE_POSTGRES=1"
+          echo "SPUL_REQUIRE_POSTGRES=1"
           # Log how long each cargo and npm command takes.
-          echo "PLUMB_TIMINGS=1"
+          echo "SPUL_TIMINGS=1"
           # Keep what each command printed, such as a hung test's node
           # output and the daemon's stderr, for an artifact.
-          echo "PLUMB_LOG_DIR=$GITHUB_WORKSPACE/target/plumb/logs"
+          echo "SPUL_LOG_DIR=$GITHUB_WORKSPACE/target/spul/logs"
         } >> "$GITHUB_ENV"
-    # The Rust cache restores target/, which holds Plumb's own state; start
+    # The Rust cache restores target/, which holds Spul's own state; start
     # clean so this run tests everything.
-    - name: Forget the Rust cache's Plumb state
+    - name: Forget the Rust cache's Spul state
       shell: bash
-      run: rm -rf target/plumb
+      run: rm -rf target/spul

@@ -14,7 +14,7 @@ test("the probe in a worker thread does not connect", async () => {
     const { start } = await import(${JSON.stringify(service)});
     let tried = false;
     const probe = await start({
-      env: { PLUMB_PROBE_URL: "ws://127.0.0.1:9/probe", PLUMB_PROBE_TOKEN: "t", PLUMB_SERVICE: "cart" },
+      env: { SPUL_PROBE_URL: "ws://127.0.0.1:9/probe", SPUL_PROBE_TOKEN: "t", SPUL_SERVICE: "cart" },
       connect: () => { tried = true; throw new Error("no daemon here"); },
     });
     parentPort.postMessage({ probe: probe === undefined, tried });

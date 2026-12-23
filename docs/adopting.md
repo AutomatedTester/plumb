@@ -1,15 +1,15 @@
-# Adopting Plumb
+# Adopting Spul
 
-An app adopts Plumb one rung at a time, and each rung pays off without the
+An app adopts Spul one rung at a time, and each rung pays off without the
 next.
 
 | Rung | What you add | What the app must provide | What you gain |
 | --- | --- | --- | --- |
-| 1: Record | Your WebDriver BiDi suite, pointed at Plumb's endpoint | Nothing | A timeline of every run, and the live view |
-| 2: Probe | Plumb's probe in the page, and tests moved to Plumb's client one by one | Nothing, unless it has background work of its own to declare | Tests that know when the app is settled, with no waits or retries |
+| 1: Record | Your WebDriver BiDi suite, pointed at Spul's endpoint | Nothing | A timeline of every run, and the live view |
+| 2: Probe | Spul's probe in the page, and tests moved to Spul's client one by one | Nothing, unless it has background work of its own to declare | Tests that know when the app is settled, with no waits or retries |
 | 3: Network | Tapes, recorded once and then replayed | A back end that tapes can stand in for | Runs that do not need live services |
 | 4: Clock and data | A virtual clock, and a saved starting state for each test | Time read through the platform's own calls | Runs that repeat exactly, and the first divergence when one fails |
-| 5: Impact graph | Nothing for Cargo, npm workspaces and Python projects, which Plumb reads as they are | A build that can say what depends on what, and [service addresses read from the environment](#service-addresses-come-from-the-environment) | Only the tests a change reaches, and what the change leaves untested |
+| 5: Impact graph | Nothing for Cargo, npm workspaces and Python projects, which Spul reads as they are | A build that can say what depends on what, and [service addresses read from the environment](#service-addresses-come-from-the-environment) | Only the tests a change reaches, and what the change leaves untested |
 
 ## Service addresses come from the environment
 
@@ -17,8 +17,8 @@ next.
 they use (a database, an API, a queue) from an environment variable. None is
 written in the code.
 
-This is the rung where Plumb runs code it has broken on purpose.
-`plumb gaps --unverified` breaks each Python, JavaScript or TypeScript
+This is the rung where Spul runs code it has broken on purpose.
+`spul gaps --unverified` breaks each Python, JavaScript or TypeScript
 function you changed, in a copy of the repository, and runs the tests it
 reaches to see whether one notices. What it broke may be the check that stops
 a test from deleting something. The files are a copy, but the services are the
@@ -35,21 +35,21 @@ broken:
 
 ```sh
 export DATABASE_URL=postgres://localhost/scratch
-plumb build
-plumb test --affected
-plumb gaps --unverified --base trunk
+spul build
+spul test --affected
+spul gaps --unverified --base trunk
 ```
 
-`--base` is the branch or commit you started from. `plumb build` is needed
+`--base` is the branch or commit you started from. `spul build` is needed
 where a build writes an address into its output, such as a web page: what was
 built before keeps the old one. Build again once the variable is gone.
 
 With `--daemon`, the tests get the environment that daemon was started with,
-and a variable on `plumb gaps` changes nothing. Leave `--daemon` out, or stop
+and a variable on `spul gaps` changes nothing. Leave `--daemon` out, or stop
 the daemon and start it with the variable set:
 
 ```sh
-DATABASE_URL=postgres://localhost/scratch plumb up
+DATABASE_URL=postgres://localhost/scratch spul up
 ```
 
 ### What a variable does not reach
@@ -61,8 +61,8 @@ Change these where they are set:
   your tests its address.
 - **A script that sets the variable itself**, such as
   `"test": "API_URL=http://live node --test"`.
-- **A service in `plumb.toml`.** Its `env` table wins. `DATABASE_URL` is set
-  only by its `database`, to a Postgres that Plumb starts for the run.
+- **A service in `spul.toml`.** Its `env` table wins. `DATABASE_URL` is set
+  only by its `database`, to a Postgres that Spul starts for the run.
 - **A `.env` file whose loader is told to override.** Otherwise a variable
   that is already set wins: so it is with Node's `--env-file` and
   `process.loadEnvFile`, and with `python-dotenv`. The file is copied with the
@@ -95,13 +95,13 @@ code may reach.
 
 ## Agents that work on your project
 
-`plumb init` writes what a coding agent needs to use Plumb well: skills in
+`spul init` writes what a coding agent needs to use Spul well: skills in
 `.agents/skills/`, which most agents read, and a short block of rules in
 `AGENTS.md`. Where there is a `.claude/` directory it writes skills and
 subagents there too, and points `CLAUDE.md` at `AGENTS.md`. `--agents` picks
 which. Commit what it writes.
 
-Run it again after you upgrade Plumb. It rewrites only its own block in
+Run it again after you upgrade Spul. It rewrites only its own block in
 `AGENTS.md` and the files it wrote. A skill you changed is yours: it is kept
-and named, and deleting it brings Plumb's back. `plumb init --check` writes
+and named, and deleting it brings Spul's back. `spul init --check` writes
 nothing and exits 1 when something is out of date, for CI.

@@ -1,4 +1,4 @@
-// @live plumb-daemon: a real Plumb daemon runs both services, on Postgres databases of their own.
+// @live spul-daemon: a real Spul daemon runs both services, on Postgres databases of their own.
 // The checkout's HTTP API with no browser, and its web client in front of
 // both services. They share this file because the services' ports are fixed
 // and the files of a suite run side by side.
@@ -96,13 +96,13 @@ tapelessTest("API: with pricing's probe switched off, paying still works and the
   assert.equal(paid.body.order.total_cents, 2880);
   await session.history.once({ ...receipt, phase: "finished" });
 
-  // Plumb still carries the call to pricing, in the trace of the payment.
+  // Spul still carries the call to pricing, in the trace of the payment.
   const { events } = await session.timeline({ from_seq: paid.seq });
   const trace = events.find((e) => e.seq === paid.seq)!.origin!.trace_id;
   const quote = events.filter((e) => (e.body as { url?: string }).url === "http://pricing/quote");
   assert.deepEqual(quote.map((e) => (e.body as { phase: string }).phase), ["request", "response"]);
   assert.deepEqual(quote.map((e) => [e.origin!.process, e.origin!.trace_id]), [["service:cart", trace], ["service:cart", trace]]);
-  // What pricing does inside is not recorded, so Plumb will not say that it
+  // What pricing does inside is not recorded, so Spul will not say that it
   // never happened.
   assert.deepEqual(events.filter((e) => e.origin?.process === "service:pricing"), []);
   await assert.rejects(session.history.never({ stream: "service", process: "service:pricing" }), /service pricing runs without a probe/);
@@ -119,7 +119,7 @@ tapelessTest("API: with pricing's probe switched off, its own OpenTelemetry span
   assert.equal(paid.status, 201);
   await session.history.once({ ...receipt, phase: "finished" });
 
-  // pricing exports its spans in the background, and with no probe Plumb
+  // pricing exports its spans in the background, and with no probe Spul
   // cannot wait for that. Reading after the receipt and one more request
   // gives the payment's spans time to come; nothing makes them.
   assert.equal((await ask(session, "GET", `/api/orders/${paid.body.order.number}`)).status, 200);

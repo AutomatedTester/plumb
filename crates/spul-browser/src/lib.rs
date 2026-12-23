@@ -1,0 +1,120 @@
+//! The browser the daemon owns, driven over WebDriver BiDi.
+//!
+//! This crate implements [`BrowserSession`] for headless Chrome and
+//! Firefox ([`browser::Browser`]) and the BiDi endpoint that lets existing
+//! suites connect through Spul. [`Unimplemented`] answers every call with a
+//! tool error, for callers with no browser.
+
+pub mod bidi;
+pub mod browser;
+pub mod chromium;
+mod classic;
+pub mod endpoint;
+mod input;
+mod leaving;
+pub mod record;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use spul_protocol::{
+    protocol::ProbeMessage,
+    tool::{ToolError, ToolResult},
+};
+
+/// One browsing context in a daemon-owned browser.
+#[async_trait]
+pub trait BrowserSession: Send + Sync {
+    /// Loads a URL and waits until the new document is interactive
+    /// (DOMContentLoaded). Settling beyond that is the probe's job.
+    async fn navigate(&self, url: &str) -> ToolResult<()>;
+    /// Registers a script that runs before any page script on every load.
+    /// This is how the probe gets into the page.
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String>;
+    /// Sends a probe command to the page and returns its reply.
+    async fn probe_call(&self, command: Value) -> ToolResult<Value>;
+    /// Unregisters a script [`add_preload_script`](Self::add_preload_script)
+    /// returned the id of. Pages already loaded keep it; new ones do not
+    /// run it.
+    async fn remove_preload_script(&self, _id: &str) -> ToolResult<()> {
+        Err(ToolError::NotImplemented("remove_preload_script"))
+    }
+    /// Sends a probe command to every document of the page: the top-level
+    /// document first, then its frames in document order, depth first.
+    /// One reply per document, an error for a document whose probe did
+    /// not answer. By default, the top-level document only.
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        Ok(vec![self.probe_call(command).await])
+    }
+    /// Like [`probe_call_documents`](Self::probe_call_documents) without
+    /// the top-level document: every frame, in document order, depth
+    /// first. One reply per frame, an error for a frame whose probe did
+    /// not answer. By default, none.
+    async fn probe_call_frames(&self, _command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        Ok(Vec::new())
+    }
+    /// The next message the probe sent on its channel.
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage>;
+    /// Names the page's current top-level document: another load, of the
+    /// same URL too, has another name. By default `None`, for a session
+    /// that cannot tell.
+    async fn document(&self) -> ToolResult<Option<String>> {
+        Ok(None)
+    }
+    /// Like [`next_probe_message`](Self::next_probe_message), with the
+    /// document that sent it, named as [`document`](Self::document) does.
+    async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
+        Ok((None, self.next_probe_message().await?))
+    }
+    /// Shows the page if another tab hides it, as a person has to before
+    /// they can use it, and says whether it did. The page hears of it
+    /// (`visibilitychange`) and may change, so settle before aiming at it.
+    /// Chrome holds each pointer move to a hidden page for 5 seconds.
+    async fn show(&self) -> ToolResult<bool>;
+    /// Dispatches primitive input as BiDi `input.performActions` sources.
+    async fn perform_input(&self, actions: Value) -> ToolResult<()>;
+    /// Captures the current frame as PNG bytes.
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>>;
+}
+
+/// The stub for callers with no browser.
+#[derive(Debug, Default)]
+pub struct Unimplemented;
+
+const NI: ToolError = ToolError::NotImplemented("browser");
+
+#[async_trait]
+impl BrowserSession for Unimplemented {
+    async fn navigate(&self, _: &str) -> ToolResult<()> {
+        Err(NI)
+    }
+    async fn add_preload_script(&self, _: &str) -> ToolResult<String> {
+        Err(NI)
+    }
+    async fn probe_call(&self, _: Value) -> ToolResult<Value> {
+        Err(NI)
+    }
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Err(NI)
+    }
+    async fn show(&self) -> ToolResult<bool> {
+        Err(NI)
+    }
+    async fn perform_input(&self, _: Value) -> ToolResult<()> {
+        Err(NI)
+    }
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        Err(NI)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_stub_reports_a_tool_error() {
+        let b: Box<dyn BrowserSession> = Box::new(Unimplemented);
+        assert_eq!(b.navigate("about:blank").await, Err(NI));
+        assert_eq!(b.capture_frame().await, Err(NI));
+    }
+}

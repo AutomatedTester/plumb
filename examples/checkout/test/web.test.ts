@@ -7,7 +7,7 @@ import { venvPython } from "../scripts/pricing.ts";
 import { startCart, startPricing, type Running } from "../scripts/services.ts";
 
 const found = findPostgres();
-const skip = "missing" in found && process.env["PLUMB_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
+const skip = "missing" in found && process.env["SPUL_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
 
 let pg: Postgres | undefined;
 let pricing: Running | undefined;

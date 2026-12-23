@@ -1,0 +1,17 @@
+[package]
+name = "spul-skills"
+description = "The skills, subagents and AGENTS.md block Spul ships for agents, checked against the protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+spul-protocol = { workspace = true, features = ["validate"] }
+serde_json.workspace = true
+sha2.workspace = true
+toml = "1"
+
+[lints]
+workspace = true

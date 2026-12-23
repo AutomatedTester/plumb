@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the divergence shows the frames around the difference in both runs",
+  "test": "@spul/e2e::the divergence shows the frames around the difference in both runs",
   "recorded_at": "2026-12-22T11:34:36Z",
   "entries": [
     {

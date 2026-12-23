@@ -2,7 +2,7 @@
 // app by hand: a fresh cluster in a temporary directory, on a free port,
 // with each database built from its migrations.
 //
-// Postgres is found through PLUMB_POSTGRES_BIN (its bin directory), then
+// Postgres is found through SPUL_POSTGRES_BIN (its bin directory), then
 // `pg_config --bindir`, then /usr/lib/postgresql/<version>/bin. It will not
 // run as root.
 import { spawnSync } from "node:child_process";
@@ -17,7 +17,7 @@ export const DB = join(import.meta.dirname, "../db");
 export function findPostgres(): { bin: string } | { missing: string } {
   if (process.getuid?.() === 0) return { missing: "Postgres will not run as root" };
   const candidates: string[] = [];
-  const given = process.env["PLUMB_POSTGRES_BIN"];
+  const given = process.env["SPUL_POSTGRES_BIN"];
   if (given) candidates.push(given);
   const config = spawnSync("pg_config", ["--bindir"], { encoding: "utf8" });
   if (config.status === 0) candidates.push(config.stdout.trim());
@@ -27,7 +27,7 @@ export function findPostgres(): { bin: string } | { missing: string } {
     candidates.push(...versions.map((v) => join(lib, v, "bin")));
   }
   const bin = candidates.find((dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")));
-  return bin ? { bin } : { missing: "no Postgres found: set PLUMB_POSTGRES_BIN to its bin directory" };
+  return bin ? { bin } : { missing: "no Postgres found: set SPUL_POSTGRES_BIN to its bin directory" };
 }
 
 /** A port nothing listens on right now. */

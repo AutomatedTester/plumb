@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: a code below its lowest tier says how much more to spend",
+  "test": "@spul/checkout::client: a code below its lowest tier says how much more to spend",
   "recorded_at": "2026-12-23T08:37:42Z",
   "entries": [
     {

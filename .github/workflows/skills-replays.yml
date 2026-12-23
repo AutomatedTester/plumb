@@ -1,4 +1,4 @@
-# Plays each of Plumb's skills again with a step cut out, for each step its
+# Plays each of Spul's skills again with a step cut out, for each step its
 # scenario says is needed (examples/checkout/skills/README.md). A pull request
 # does so only when it touches the skills or what plays them; this runs them
 # all each night, in case something else changed what a step is worth.
@@ -31,12 +31,12 @@ jobs:
         with:
           browser: chrome
       - name: Play the skills, whole and with a step cut out
-        run: ./target/release/plumb ci --filter npm:@plumb/skill-scenarios
+        run: ./target/release/spul ci --filter npm:@spul/skill-scenarios
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: skills-replays-logs
-          path: target/plumb/logs
+          path: target/spul/logs
           retention-days: 7
           if-no-files-found: ignore

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::a failing run leads with its first difference from the baseline",
+  "test": "@spul/e2e::a failing run leads with its first difference from the baseline",
   "recorded_at": "2026-12-22T11:34:33Z",
   "entries": [
     {
