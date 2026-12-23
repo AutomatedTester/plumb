@@ -19,6 +19,10 @@
 //! if the same tests then pass on code that is written differently and does
 //! the same.
 //!
+//! A test that can no longer tell, because Plumb failed it, is not one that
+//! passes. A promoted test needs a daemon, and one that serves the copy: the
+//! caller brings it (see [`Opened`]).
+//!
 //! A returned value nothing reads, as a web framework ignores a handler's,
 //! can be wrong and harm nobody. So when no test notices one, the function
 //! gives nothing instead: if they do not notice that either, what counts is
@@ -104,7 +108,7 @@ pub fn is_test(path: &str) -> bool {
 enum Ran {
     Passed {
         passed: Vec<String>,
-        skipped: usize,
+        skipped: Vec<String>,
         took: Duration,
     },
     Failed,
@@ -119,16 +123,44 @@ enum Ran {
 const AGAIN: &str = "the code as it is does not build again in a copy of the repository";
 const TIME_UP: &str = "the time for checking was up";
 
+/// What builds and tests a copy.
+pub struct Opened {
+    /// See [`Driver::for_copy`].
+    pub driver: Driver,
+    /// What its tests need for as long as the copy is used, such as a
+    /// daemon that serves it. Dropped before the copy is removed.
+    pub beside: Option<Box<dyn Beside>>,
+}
+
+/// What runs beside a copy's tests.
+pub trait Beside {
+    /// Ends what the tests that just ran left there: one that was stopped
+    /// at its limit could not.
+    fn clear(&self);
+}
+
+impl From<Driver> for Opened {
+    fn from(driver: Driver) -> Opened {
+        Opened {
+            driver,
+            beside: None,
+        }
+    }
+}
+
+/// How the reason of a test starts that Plumb failed, not the app: see
+/// `client/ts/src/promoted.ts` and `e2e/src/harness.ts`.
+const TOOL_ERROR: &str = "tool_error";
+
 /// Corrupts each function `changed` touches and says whether the tests of
-/// the nodes it reaches notice. `open` makes the driver for the copy: see
-/// [`Driver::for_copy`].
+/// the nodes it reaches notice. `open` makes what builds and tests the copy.
 /// Functions not reached before `budget` is spent are unknown.
 pub fn check(
     root: &Path,
     changed: &[Changed],
     reached: &[Reached],
     budget: Duration,
-    open: &dyn Fn(&Copy) -> Driver,
+    open: &dyn Fn(&Copy) -> Opened,
 ) -> Vec<Checked> {
     let mut out = Vec::new();
     // Made when first needed.
@@ -247,12 +279,14 @@ fn unfit(node: &Reached) -> Option<Verdict> {
 
 /// The copy, and what is known of the tests in it.
 struct Bench {
-    copy: Copy,
     driver: Driver,
+    /// Goes before the copy does.
+    beside: Option<Box<dyn Beside>>,
+    copy: Copy,
     until: Instant,
-    /// How long each node's tests took on the code as it is, or why they
-    /// cannot be used.
-    sound: BTreeMap<String, Result<Duration, String>>,
+    /// What each node's tests did on the code as it is, or why they cannot
+    /// be used.
+    sound: BTreeMap<String, Result<Sound, String>>,
     /// The file last corrupted. It is as it was again, but what was built
     /// from it is not.
     stale: Option<String>,
@@ -263,6 +297,12 @@ struct Bench {
     spoilt: bool,
 }
 
+/// A node's tests on the code as it is.
+struct Sound {
+    took: Duration,
+    passed: Vec<String>,
+}
+
 /// What the tests made of a corrupted function.
 enum Said<'a> {
     That(Verdict),
@@ -271,10 +311,12 @@ enum Said<'a> {
 }
 
 impl Bench {
-    fn new(root: &Path, until: Instant, open: &dyn Fn(&Copy) -> Driver) -> ToolResult<Bench> {
+    fn new(root: &Path, until: Instant, open: &dyn Fn(&Copy) -> Opened) -> ToolResult<Bench> {
         let copy = Copy::of(root, until)?;
+        let Opened { driver, beside } = open(&copy);
         Ok(Bench {
-            driver: open(&copy),
+            driver,
+            beside,
             copy,
             until,
             sound: BTreeMap::new(),
@@ -315,7 +357,14 @@ impl Bench {
                     return unknown(node, AGAIN);
                 }
                 let works = match self.run(node, None) {
-                    Ran::Passed { took, .. } => Ok(took),
+                    Ran::Passed {
+                        took,
+                        mut passed,
+                        skipped,
+                    } => {
+                        passed.retain(|name| !skipped.contains(name));
+                        Ok(Sound { took, passed })
+                    }
                     Ran::Failed if self.littered => return Ok(None),
                     Ran::Failed => Err("its tests fail in a copy of the repository".into()),
                     Ran::Stopped | Ran::TimeUp => Err(TIME_UP.into()),
@@ -451,14 +500,17 @@ impl Bench {
         let mut all = (Vec::new(), 0);
         for node in nodes {
             // Wrong code can wait for ever; a test that does has noticed.
-            let took = self.sound[&node.node].clone().unwrap_or_default();
+            let took = match &self.sound[&node.node] {
+                Ok(sound) => sound.took,
+                Err(why) => return unknown(node, why.clone()),
+            };
             let limit = took * 3 + Duration::from_secs(10);
             match self.run(node, Some(limit)) {
                 Ran::Passed {
                     passed, skipped, ..
                 } => {
                     all.0.extend(passed);
-                    all.1 += skipped;
+                    all.1 += skipped.len();
                 }
                 Ran::Failed | Ran::Stopped => return Ok(Said::Failed(node)),
                 Ran::TimeUp => return unknown(node, TIME_UP.into()),
@@ -516,10 +568,13 @@ impl Bench {
         }
         let left = self.left();
         let start = Instant::now();
-        let ran = match self
+        let ran = self
             .driver
-            .test_alone(&node.node, limit.unwrap_or(left).min(left))
-        {
+            .test_alone(&node.node, limit.unwrap_or(left).min(left));
+        if let Some(beside) = &self.beside {
+            beside.clear();
+        }
+        let ran = match ran {
             Ok(ran) => ran,
             Err(e) => return broken(e),
         };
@@ -531,14 +586,6 @@ impl Bench {
         };
         if items.iter().any(|i| i.outcome == ItemOutcome::ToolError) {
             return Ran::Broken("its tests did not run".into());
-        }
-        // How a promoted test says that it found no daemon to run on.
-        let undone = |i: &RunItem| {
-            i.outcome == ItemOutcome::Skipped
-                && i.reason.as_deref().is_some_and(|r| r.contains(NO_DAEMON))
-        };
-        if items.iter().any(undone) {
-            return Ran::Broken("a test needs a Plumb daemon, and there is none for a copy".into());
         }
         let unbuilt = |i: &RunItem| {
             i.outcome == ItemOutcome::Fail
@@ -552,14 +599,40 @@ impl Bench {
         if items.iter().any(|i| i.outcome == ItemOutcome::Fail) {
             return Ran::Failed;
         }
-        let of = |outcome| items.iter().filter(move |i| i.outcome == outcome);
-        let passed: Vec<String> = of(ItemOutcome::Pass).map(|i| i.name.clone()).collect();
+        let skipped = |i: &&RunItem| i.outcome == ItemOutcome::Skipped;
+        // How a promoted test says that it found no daemon to run on.
+        let alone = |i: &RunItem| i.reason.as_deref().is_some_and(|r| r.contains(NO_DAEMON));
+        if items.iter().filter(skipped).any(alone) {
+            return Ran::Broken("a test needs a Plumb daemon, and there is none for a copy".into());
+        }
+        // Tests that could tell before, and now cannot: once the code is
+        // wrong whatever they say, and in the copy at first if Plumb is why.
+        // One that shares its name with a test that never runs cannot be
+        // told from it.
+        let (could, wrong) = match self.sound.get(&node.node) {
+            Some(Ok(sound)) => (&sound.passed, true),
+            _ => (&node.passing, false),
+        };
+        let lost = items.iter().filter(skipped).find(|i| {
+            let tools = |r: &str| r.starts_with(TOOL_ERROR);
+            could.contains(&i.name) && (wrong || i.reason.as_deref().is_some_and(tools))
+        });
+        if let Some(i) = lost {
+            let why = i.reason.as_deref().unwrap_or("skipped");
+            let why = self.copy.unplaced(why);
+            return Ran::Broken(format!("{} could not tell ({why})", i.name));
+        }
+        let of = |outcome| {
+            let such = items.iter().filter(move |i| i.outcome == outcome);
+            such.map(|i| i.name.clone()).collect::<Vec<_>>()
+        };
+        let passed = of(ItemOutcome::Pass);
         if passed.is_empty() {
             return Ran::Broken("none of its tests ran".into());
         }
         Ran::Passed {
             passed,
-            skipped: of(ItemOutcome::Skipped).count(),
+            skipped: of(ItemOutcome::Skipped),
             took: start.elapsed(),
         }
     }

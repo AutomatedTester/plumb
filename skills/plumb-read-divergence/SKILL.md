@@ -12,8 +12,8 @@ assertion that failed, which is often far from the cause.
 ## Steps
 
 1. **Find the run.** The `{{field test.run items.reason}}` of the test's item
-   names it: "first divergence from <baseline> in run <run>". Without a
-   result yet, {{call test.run {"selection": "affected"}}}. When the reason
+   names it: `first divergence from <baseline> in run <run>`. Without a
+   result yet, `{{call test.run {"selection": "affected"}}}`. When the reason
    names no run, the test has no timeline, as a unit test or a build has none:
    the reason is the failure, so work from that and leave the steps below.
 2. **Find what to compare it with.** If the reason says that the run "has no
@@ -21,16 +21,16 @@ assertion that failed, which is often far from the cause.
    - it records no commit: you have changed files that are not committed, so
      Plumb cannot tell what the run came from. If you may commit, commit your
      own changes on a branch of your own, then
-     {{call test.run {"selection": "affected"}}} and take the run it names.
+     `{{call test.run {"selection": "affected"}}}` and take the run it names.
    - no passing run at its commit or an ancestor: the test is new, or it
      passed only with changes that were not committed. For a test that was
      there before, make a baseline: with your work committed, check out the
-     commit before it, {{call test.run {"selection": "all", "filter": "<target>"}}},
+     commit before it, `{{call test.run {"selection": "all", "filter": "<target>"}}}`,
      come back and do the same.
 
    If you may not commit, or the test is new, read the run itself, as in step
    5, and say that you had nothing to compare it with.
-3. **Ask where they part.** {{call timeline.diverge {"run": "<run>"}}}.
+3. **Ask where they part.** `{{call timeline.diverge {"run": "<run>"}}}`.
    - `{{field timeline.diverge first.line}}` says it in one line.
    - `{{field timeline.diverge first.kind}}` is
      `{{value timeline.diverge first.kind changed}}`,
@@ -58,33 +58,33 @@ assertion that failed, which is often far from the cause.
    `{{field timeline.diverge first.process}}`.
 5. **Look at what led to it.** Read a few events before that cause's
    `{{field timeline.diverge first.causes.seq}}`:
-   {{call timeline.query {"run": "<run>", "from_seq": "<from>", "to_seq": "<to>"}}}.
+   `{{call timeline.query {"run": "<run>", "from_seq": "<from>", "to_seq": "<to>"}}}`.
    They name the request, query or job the code was in. What is missing from
    this run is in the baseline: query `{{field timeline.diverge baseline}}`
    around `{{field timeline.diverge first.causes.baseline_seq}}`, or around
    `{{field timeline.diverge first.counterpart.seq}}` when there are no
    causes. To see the screen
    before, read `{{field timeline.diverge first.frames.before.handle}}` with
-   {{tool handle.read}}; the frame after it has one too.
+   `{{tool handle.read}}`; the frame after it has one too.
 6. **Fix the cause.** Change the code of that process, at that request or
    query, not the place where it showed. When the inputs were the same, take
    the dependency away, or use a source that Plumb controls: the language's
    ordinary clock and random numbers, not the operating system's random
    bytes.
 7. **Try the fix from there.** A fork replays the test up to a point against
-   the app as it is built now, in seconds. {{call build.run}} first, then
-   {{call session.fork {"run": "<run>", "seq": "<seq>"}}} with the first
+   the app as it is built now, in seconds. `{{call build.run}}` first, then
+   `{{call session.fork {"run": "<run>", "seq": "<seq>"}}}` with the first
    difference's `{{field timeline.diverge first.event.seq}}`, or
    `{{field timeline.diverge first.frames.before.seq}}` when the event is
    missing. It stops just before the action the difference came from. Do that
-   action: {{tool act.perform}}, {{tool app.open}} when it was the page's
-   first load, or {{tool http.send}} in a test without a browser. Check what
-   the test expects with {{tool assert.state}}, and end it with
-   {{tool session.end}}. Skip this when the inputs were the same: one good run
+   action: `{{tool act.perform}}`, `{{tool app.open}}` when it was the page's
+   first load, or `{{tool http.send}}` in a test without a browser. Check what
+   the test expects with `{{tool assert.state}}`, and end it with
+   `{{tool session.end}}`. Skip this when the inputs were the same: one good run
    shows nothing there.
-8. **Run the tests again.** {{call test.run {"selection": "affected"}}}. When
+8. **Run the tests again.** `{{call test.run {"selection": "affected"}}}`. When
    the inputs were the same, commit the fix if you may, and
-   {{call test.run {"selection": "all", "filter": "<target>"}}} twice: only
+   `{{call test.run {"selection": "all", "filter": "<target>"}}}` twice: only
    the second has a run to be compared with. It must pass with no reason
    beside it. A race can hide for longer, so run it a few times more.
 

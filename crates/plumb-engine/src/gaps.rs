@@ -47,6 +47,7 @@ use plumb_timeline::{Hash, Query, Store};
 use serde_json::{json, Value};
 
 use crate::{
+    beside::Beside,
     components::closest,
     git::{self, History},
     kept, world,
@@ -84,6 +85,7 @@ impl Recorded<'_> {
 pub(crate) fn gaps(
     driver: &Driver,
     recorded: Recorded,
+    beside: &Beside,
     root: &Path,
     world: Option<&World>,
     params: &GraphGapsParams,
@@ -112,7 +114,7 @@ pub(crate) fn gaps(
         unexercised: asked(GapList::Unexercised)
             .then(|| unexercised.into_iter().map(|(_, f)| f).collect()),
         unverified: match params.lists.is_some() && asked(GapList::Unverified) {
-            true => Some(unverified(driver, root, &edits, &reached, &base)?),
+            true => Some(unverified(driver, beside, root, &edits, &reached, &base)?),
             false => None,
         },
         blocked: asked(GapList::Blocked).then(|| blocked(&reached, &base)),
@@ -178,6 +180,7 @@ fn id(base: &str, about: &[&str]) -> String {
 /// reaches failing, then those that cannot be told.
 fn unverified(
     driver: &Driver,
+    beside: &Beside,
     root: &Path,
     edits: &Edits,
     reached: &[Reached],
@@ -203,7 +206,7 @@ fn unverified(
             changed.push(plumb_gaps::Changed { path, lines });
         }
     }
-    let open = |copy: &plumb_gaps::copy::Copy| driver.for_copy(copy.root(), copy.places());
+    let open = |copy: &plumb_gaps::copy::Copy| beside.open(driver, copy);
     let checked = plumb_gaps::check(root, &changed, reached, BUDGET, &open);
     let mut found = Vec::new();
     // Functions with one thing in the way of telling share a finding.
