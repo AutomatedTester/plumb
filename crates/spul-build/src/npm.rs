@@ -579,6 +579,8 @@ pub fn package_of(specifier: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::Driver;
+    use spul_protocol::protocol::{BuildRunParams, Selection, TestRunParams};
     use std::fs;
 
     fn write(root: &Path, p: &str, c: &str) {
@@ -957,6 +959,131 @@ mod tests {
                 ("npm:cli", ItemOutcome::Skipped),
             ]
         );
+    }
+
+    /// `@x/lib`, whose build adds a line to `packages/lib/dist/log` and to
+    /// `log` at the root, and `@x/quiet`, whose build writes nothing.
+    fn built_workspace() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, c: &str| write(t.path(), p, c);
+        w(
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        w(
+            "packages/lib/package.json",
+            r#"{"name":"@x/lib","type":"module","scripts":{"build":"node build.js","test":"node --test"}}"#,
+        );
+        w(
+            "packages/lib/build.js",
+            "import { appendFileSync, mkdirSync } from 'node:fs';\nmkdirSync('dist', { recursive: true });\n\
+             appendFileSync('dist/log', 'built\\n');\nappendFileSync('../../log', 'lib\\n');\n",
+        );
+        w(
+            "packages/lib/a.test.js",
+            "import { test } from 'node:test';\ntest('one', () => {});\n",
+        );
+        w(
+            "packages/quiet/package.json",
+            r#"{"name":"@x/quiet","type":"module","scripts":{"build":"node -e \"require('fs').appendFileSync('../../log', 'quiet\\n')\""}}"#,
+        );
+        t
+    }
+
+    fn built(root: &Path, name: &str) -> usize {
+        let log = fs::read_to_string(root.join("log")).unwrap_or_default();
+        log.lines().filter(|l| *l == name).count()
+    }
+
+    fn build(root: &Path, target: &str) -> RunItem {
+        let driver = Driver::for_repo(root);
+        let params = BuildRunParams {
+            targets: Some(vec![target.into()]),
+            max_bytes: None,
+        };
+        driver.build(&params).unwrap().items.remove(0)
+    }
+
+    fn test_lib(root: &Path, selection: Selection) -> ItemOutcome {
+        let params = TestRunParams {
+            selection,
+            filter: Some("npm:@x/lib".into()),
+            max_bytes: None,
+        };
+        let report = Driver::for_repo(root).test(&params).unwrap();
+        report.items[0].outcome
+    }
+
+    #[test]
+    fn an_unchanged_package_is_not_built_again() {
+        let t = built_workspace();
+        assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Pass);
+        let again = build(t.path(), "npm:@x/lib");
+        assert_eq!(again.outcome, ItemOutcome::Skipped);
+        let why = again.reason.unwrap();
+        assert!(why.starts_with("unchanged at sha256:"), "{why}");
+        assert_eq!(built(t.path(), "lib"), 1);
+    }
+
+    #[test]
+    fn the_tests_of_a_package_just_built_do_not_build_it_again() {
+        let t = built_workspace();
+        build(t.path(), "npm:@x/lib");
+        assert_eq!(test_lib(t.path(), Selection::Affected), ItemOutcome::Pass);
+        assert_eq!(built(t.path(), "lib"), 1);
+        // The check before a merge takes nothing as read.
+        assert_eq!(test_lib(t.path(), Selection::All), ItemOutcome::Pass);
+        assert_eq!(built(t.path(), "lib"), 2);
+    }
+
+    #[test]
+    fn a_package_is_built_again_when_its_code_or_its_output_changed() {
+        let t = built_workspace();
+        let lib = |p: &str| t.path().join("packages/lib").join(p);
+        let mut times = 1;
+        build(t.path(), "npm:@x/lib");
+        let mut again = |what: &str| {
+            assert_eq!(
+                build(t.path(), "npm:@x/lib").outcome,
+                ItemOutcome::Pass,
+                "{what}"
+            );
+            times += 1;
+            assert_eq!(built(t.path(), "lib"), times, "{what}");
+        };
+        fs::write(lib("new.js"), "").unwrap();
+        again("a new source");
+        fs::write(lib("dist/log"), "by hand").unwrap();
+        again("an output edited by hand");
+        fs::remove_dir_all(lib("dist")).unwrap();
+        again("no output");
+        // Back to the code of a build whose output was since overwritten.
+        fs::write(lib("new.js"), "// changed").unwrap();
+        again("changed code");
+        fs::write(lib("new.js"), "").unwrap();
+        again("code put back");
+    }
+
+    #[test]
+    fn a_failed_build_runs_again() {
+        let t = built_workspace();
+        let ok = fs::read_to_string(t.path().join("packages/lib/build.js")).unwrap();
+        let bad = format!("{ok}process.exit(1);\n");
+        fs::write(t.path().join("packages/lib/build.js"), bad).unwrap();
+        for times in 1..=2 {
+            assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Fail);
+            assert_eq!(built(t.path(), "lib"), times);
+        }
+    }
+
+    #[test]
+    fn a_build_that_writes_nothing_in_its_package_always_runs() {
+        // What it wrote elsewhere may be gone, and Spul could not tell.
+        let t = built_workspace();
+        for times in 1..=2 {
+            assert_eq!(build(t.path(), "npm:@x/quiet").outcome, ItemOutcome::Pass);
+            assert_eq!(built(t.path(), "quiet"), times);
+        }
     }
 
     #[test]
