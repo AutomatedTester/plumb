@@ -73,6 +73,42 @@ pub const NO_DAEMON: &str = "ws://127.0.0.1:1";
 /// "Capabilities").
 const RECORD_TAPES: &str = "PLUMB_RECORD_TAPES";
 
+/// Which targets a test run is for: terms with commas between them. A target
+/// is kept when its id contains any of them, and none that starts with `!`.
+/// With only terms that start with `!`, everything else is kept, so parts
+/// such as `cargo:` and `!cargo:` leave nothing out between them.
+struct Filter<'a> {
+    keep: Vec<&'a str>,
+    drop: Vec<&'a str>,
+}
+
+impl<'a> Filter<'a> {
+    fn new(filter: &'a str) -> Self {
+        let terms = filter.split(',').map(str::trim);
+        let (drop, keep): (Vec<_>, Vec<_>) = terms
+            .filter(|t| !t.is_empty())
+            .partition(|t| t.starts_with('!'));
+        let drop = drop.into_iter().map(|t| t[1..].trim());
+        Filter {
+            keep,
+            drop: drop.filter(|t| !t.is_empty()).collect(),
+        }
+    }
+
+    /// Whether it keeps a node of the build graph, whose targets are tested
+    /// together.
+    fn keeps<'m>(&self, members: impl Iterator<Item = &'m str> + Clone) -> bool {
+        let any = |terms: &[&str]| members.clone().any(|m| terms.iter().any(|t| m.contains(t)));
+        (self.keep.is_empty() || any(&self.keep)) && !any(&self.drop)
+    }
+
+    /// Whether the static checks run: they do unless it names what to keep,
+    /// or leaves out `check:`, which their names start with.
+    fn keeps_checks(&self) -> bool {
+        self.keep.is_empty() && self.keeps(std::iter::once("check:"))
+    }
+}
+
 impl Driver {
     /// A driver with no adapters, keeping its state in `target/plumb`.
     pub fn new(root: impl Into<PathBuf>) -> Driver {
@@ -269,7 +305,7 @@ impl Driver {
 
     /// Runs tests. `all` runs every test; `affected` skips each node whose
     /// hash is unchanged since a run where all its tests passed and none was
-    /// a tool error. `filter` keeps the targets whose id contains it.
+    /// a tool error. `filter` picks the targets, as [`Filter`] reads it.
     ///
     /// Tests run in two waves, cheapest evidence first: those that need no
     /// world, then those that run in the `[world]`, which drive an app end
@@ -279,6 +315,7 @@ impl Driver {
     /// failure. A tool error blocks nothing, as it says nothing of the code.
     /// `all`, the check before a merge, runs everything whatever fails.
     pub fn test(&self, params: &TestRunParams) -> ToolResult<Report> {
+        let filter = Filter::new(params.filter.as_deref().unwrap_or_default());
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
         // What each node reports, in dependency order: its remembered
@@ -292,10 +329,8 @@ impl Driver {
             let Some(adapter) = node.members.iter().find_map(|m| owner.get(m)).copied() else {
                 continue;
             };
-            if let Some(f) = &params.filter {
-                if !node.members.iter().any(|m| m.contains(f.as_str())) {
-                    continue;
-                }
+            if !filter.keeps(node.members.iter().map(String::as_str)) {
+                continue;
             }
             if params.selection == Selection::Affected {
                 if let Some(last) = results
@@ -438,8 +473,9 @@ impl Driver {
             }
         }
         self.save(&results)?;
-        // Testing everything also runs every static check.
-        if params.selection == Selection::All && params.filter.is_none() {
+        // Testing everything also runs every static check, and so does
+        // testing everything but what a filter leaves out.
+        if params.selection == Selection::All && filter.keeps_checks() {
             for adapter in &self.adapters {
                 match adapter.check() {
                     Ok(found) => items.extend(found),
@@ -1323,6 +1359,37 @@ mod tests {
                 ("fake:app::two", ItemOutcome::Pass)
             ]
         );
+    }
+
+    /// What a run of every test with `filter` calls the adapter for.
+    fn filtered(filter: &str) -> Vec<String> {
+        let repo = Repo::new();
+        let params = TestRunParams {
+            selection: Selection::All,
+            filter: Some(filter.into()),
+            max_bytes: None,
+        };
+        repo.driver().test(&params).unwrap();
+        repo.fake.calls()
+    }
+
+    #[test]
+    fn a_filter_can_name_several_targets_and_leave_some_out() {
+        assert_eq!(filtered("app,tool"), ["test fake:app", "test fake:tool"]);
+        assert_eq!(filtered("app, tool"), ["test fake:app", "test fake:tool"]);
+        assert_eq!(filtered("fake:,!lib"), ["test fake:app", "test fake:tool"]);
+        assert_eq!(filtered("!app,app"), Vec::<String>::new());
+    }
+
+    /// So that the parts a run is split into leave nothing out between them.
+    #[test]
+    fn a_filter_that_only_leaves_out_keeps_the_checks() {
+        assert_eq!(
+            filtered("!lib,!tool"),
+            ["test fake:app", "check"],
+            "everything but those two"
+        );
+        assert_eq!(filtered("!lib,!tool,!check:"), ["test fake:app"]);
     }
 
     #[test]

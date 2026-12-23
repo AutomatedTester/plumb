@@ -52,7 +52,12 @@ environment at `.venv` in the project (`PLUMB_PYTHON` picks the interpreter
 that creates it), `pip install -e '.[test]'` (only the requirements, for a
 project with no `[build-system]`), and its tests run with pytest, which is
 installed there when the project does not require it. `plumb test`
-runs them too; `plumb test --affected` and `--filter` leave them out. It
+runs them too; `plumb test --affected` and `--filter` leave them out.
+`--filter` keeps the targets whose id contains its text: several with commas
+between them, less those of a term that starts with `!`. A filter of only
+such terms, such as `!cargo:`, keeps everything else, the static checks
+included, so `plumb ci --filter` can split the work between machines and
+leave nothing out. It
 records the run as a timeline under `target/plumb/timelines`. With
 `PLUMB_TIMINGS=1` it also logs how long each cargo, npm and Python command took,
 as CI does.
