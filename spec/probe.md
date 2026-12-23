@@ -22,6 +22,11 @@ before any page script on every load.
 - A probe in a child frame shares the channel with the top-level page. A
   probe that sends something the daemon must not confuse with the page's,
   such as a tree diff, runs only in the top-level document.
+- A browser that puts a page aside in its back-forward cache drops the
+  page's channels, and shows the page again without running preload scripts.
+  The daemon then gives the page a new channel. What the page sends between
+  being put aside and getting it is kept and sent on the new channel, in
+  order; a probe goes on calling the `send` it was given.
 
 ## Calling: `globalThis.__plumbProbe`
 
@@ -85,7 +90,10 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   message a fresh probe sends is exactly `{"type": "busy", "reasons":
   ["load"]}`, even on a page that has already loaded, so the daemon can
   tell the new page's signals from the old page's. Later `busy` messages
-  may list `load` among other reasons until the load event.
+  may list `load` among other reasons until the load event. A top-level
+  page shown again from the back-forward cache sends the same message when
+  it is shown, after anything it kept (see "Installing"), as the daemon has
+  to tell its signals from the last page's too.
 - `input`: the probe has seen an input that the page has not finished
   handling. Each committing input (`pointerdown`, `keydown`, `wheel`)
   produces exactly one `busy` whose only reason is `input`, sent at once,
@@ -123,8 +131,10 @@ the top-level document's probe counts it as pending work, `navigation`,
 from that moment until the new page's probe takes over, so the old page is
 not taken for settled while the new one is on its way. A change within the
 document (a fragment, `history.pushState`) and a navigation the page
-handles itself (`NavigateEvent.intercept`) are not leaving. Going back in
-the history is seen only once the page goes.
+handles itself (`NavigateEvent.intercept`) are not leaving. Going back or
+forward in the history is leaving too, but Firefox does not tell the page
+of a move to another origin, so there the probe sees it only once the page
+goes.
 
 A page is not told of a navigation that brings no page: a download, an
 answer with no content (204 or 205), or a failure. The browser tells the
