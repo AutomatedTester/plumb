@@ -330,6 +330,23 @@ async fn an_action_that_leads_to_another_page_settles_there() {
     app.close().await;
 }
 
+#[tokio::test]
+async fn an_action_on_a_page_a_new_tab_hid_settles_on_the_page_it_leads_to() {
+    let Some(app) = App::launch().await else {
+        return;
+    };
+    app.open().await;
+    app.act(Intent::Tap, "button", "New tab", None).await;
+    for delay in DELAYS_MS {
+        app.open().await;
+        let page = app
+            .act(Intent::Tap, "link", &format!("Link {delay}"), None)
+            .await;
+        assert_eq!(page, "Receipt", "{delay} ms");
+    }
+    app.close().await;
+}
+
 /// Firefox shows one page at a time, so all but one of these are hidden.
 #[tokio::test]
 async fn actions_in_several_user_contexts_at_once_each_settle_on_their_own_page() {
