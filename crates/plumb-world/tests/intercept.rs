@@ -742,6 +742,8 @@ async fn an_open_world_intercepts_nothing() {
         .await
         .unwrap();
     assert_eq!(page_text(&browser).await, "served");
+    // Nothing decides a request here, so no error waits for a verdict.
+    assert!(!gate.verdicts().deciding("any", 0));
     let report = within(gate.stop()).await;
     assert!(report.handled.is_empty());
 }
@@ -1402,15 +1404,15 @@ async fn a_request_given_up_on_before_the_gate_takes_it_up_waits_for_its_verdict
     let told = Arc::new(tokio::sync::Notify::new());
     let tells = told.clone();
     gate.on_decided(move || tells.notify_one());
-    let mut errors = browser
-        .bidi()
-        .events_where(|e| e.method == "network.fetchError");
-    eval(
-        &browser,
-        "window.stop = new AbortController(); \
-         fetch('/b', {signal: stop.signal}).catch(() => {}); stop.abort(); 0",
-    )
-    .await;
+    let events = |method: &'static str| browser.bidi().events_where(move |e| e.method == method);
+    let mut sent = events("network.beforeRequestSent");
+    let mut errors = events("network.fetchError");
+    let fetch = "window.stop = new AbortController(); \
+                 fetch('/b', {signal: stop.signal}).catch(() => {}); 0";
+    eval(&browser, fetch).await;
+    // Not before: Chrome never announces a request given up on at once.
+    within(sent.recv()).await.expect("events end");
+    eval(&browser, "stop.abort(); 0").await;
     let error = within(errors.recv()).await.expect("events end");
     let id = error.params["request"]["request"].as_str().unwrap();
     assert_eq!(verdicts.of(id, 0), None);
