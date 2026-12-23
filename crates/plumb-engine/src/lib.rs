@@ -17,6 +17,7 @@
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
+mod beside;
 mod browser;
 mod components;
 mod contracts;
@@ -183,14 +184,15 @@ impl Wired {
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = driver.root().to_path_buf();
         let world = world::Table::new(&root)?;
+        let led = driver.led();
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             asking: Arc::default(),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, root.clone()),
-            slices: Arc::new(slice::Slices::new(root.clone())),
+            browsers: browser::Browsers::new(None, root.clone(), led.clone()),
+            slices: Arc::new(slice::Slices::new(root.clone(), led)),
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
@@ -244,7 +246,7 @@ impl Wired {
     /// may be served at another origin each time.
     pub fn recording_tapes(self) -> Wired {
         snapshots::forget_recordings(&self.store);
-        let slices = slice::Slices::new(self.root.clone());
+        let slices = slice::Slices::new(self.root.clone(), self.driver.led());
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),
@@ -814,14 +816,23 @@ impl Engine for Wired {
         promote::target(&self.root, session, params)
     }
 
-    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    async fn graph_gaps(
+        &self,
+        params: GraphGapsParams,
+        ceiling: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
         let world = self.world.now()?;
+        let (browser, ceiling) = (self.browsers.options(), ceiling.to_vec());
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
             let _asking = asking.read();
+            let beside = beside::Beside {
+                browser,
+                ceiling: &ceiling,
+            };
             let recorded = gaps::Recorded { store: &store };
-            gaps::gaps(&driver, recorded, &root, world.as_ref(), &params)
+            gaps::gaps(&driver, recorded, &beside, &root, world.as_ref(), &params)
         })
         .await
         .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))
