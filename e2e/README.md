@@ -71,7 +71,7 @@ When the live view starts fetching something new, or `testdata/timelines`
 changes, re-record: with `SPUL_RECORD_TAPES=1` the suite's daemon records
 (`spec/agents.md`, "Capabilities"), the harness serves `testdata/timelines`
 from a local live view server, and each test's session writes its tape when
-it ends. Suite files run one at a time then, since by hand each starts a daemon, and
+it ends. Suite files run one at a time then, since each starts a daemon of its own when run by hand, and
 a recording daemon forgets the snapshots an earlier recording saved. Review
 the tape changes with the change that needed them.
 

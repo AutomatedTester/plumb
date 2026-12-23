@@ -15,7 +15,7 @@
 import { after, before, test as nodeTest } from "node:test";
 import type { ChildProcess } from "node:child_process";
 import { resolve } from "node:path";
-import { runningDaemon, suiteDaemon } from "../../e2e/src/daemon.ts";
+import { onInputs, runningDaemon, suiteDaemon } from "../../e2e/src/daemon.ts";
 import { SpulClient, Session, toolErrorOf } from "../../client/ts/src/index.ts";
 
 const skip = runningDaemon() || process.env["SPUL_BIN"] ? false : "set SPUL_BIN (or SPUL_URL) to run component tests";
@@ -44,7 +44,7 @@ export function componentTests(name: string): (title: string, fn: (session: Sess
     nodeTest(title, { skip }, async (t) => {
       let session: Session | undefined;
       try {
-        session = await Session.start(client!, { test: `component:${name}::${title}` });
+        session = await Session.start(client!, onInputs({ test: `component:${name}::${title}` }));
         await fn(session);
       } catch (error) {
         const detail = toolErrorOf(error);

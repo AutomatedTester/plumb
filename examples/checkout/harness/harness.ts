@@ -26,7 +26,7 @@ import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SpulClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
-import { startDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
+import { onInputs, startDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
 import { startApp, type App } from "./app.ts";
@@ -179,7 +179,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
   return async () => {
     const title = running.getStore();
     if (title === undefined) throw new Error("open the checkout inside a suite test");
-    const options = { test: `@spul/checkout::${title}` };
+    const options = onInputs({ test: `@spul/checkout::${title}` });
     let base = TAPED;
     if (recording && title.startsWith("client: ")) {
       base = SERVED;
@@ -262,7 +262,7 @@ export function apiSuite(): ApiSuite {
   const begin = async (browserless: boolean, caller = client!) => {
     const title = running.getStore();
     if (title === undefined) throw new Error("start the session inside a suite test");
-    const options = { test: `@spul/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
+    const options = onInputs({ test: `@spul/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) });
     session = await Session.start(caller, options);
     opened = session;
     return session;

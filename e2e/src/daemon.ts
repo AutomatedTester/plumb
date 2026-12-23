@@ -9,6 +9,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { statSync } from "node:fs";
 import { createInterface } from "node:readline";
+import type { Methods } from "../../client/ts/src/index.ts";
 
 /** The SPUL_URL of tests in a copy of a repository that no daemon serves:
  * NO_DAEMON in crates/spul-build. */
@@ -34,6 +35,16 @@ export function runningDaemon(env: NodeJS.ProcessEnv = process.env): string | un
  * one that runs it, or else `$SPUL_BIN up`, added to `children`. */
 export async function suiteDaemon(repo: string, children: ChildProcess[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
   return runningDaemon(env) ?? (await startDaemon(env["SPUL_BIN"]!, children, { cwd: repo, env }));
+}
+
+type NewSession = Methods["session.new"]["params"];
+
+/** `options` for a session of a suite, with the hash of the inputs the suite
+ * runs on, SPUL_DEP_HASH, for its run to record. A daemon the suite starts
+ * inherits it; the one that runs the suite was there before it. */
+export function onInputs(options: NewSession, env: NodeJS.ProcessEnv = process.env): NewSession {
+  const hash = env["SPUL_DEP_HASH"];
+  return hash ? { ...options, dep_hash: hash } : options;
 }
 
 export interface DaemonOptions {

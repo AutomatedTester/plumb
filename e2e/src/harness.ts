@@ -34,7 +34,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SpulClient, SpulToolError, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
-import { startDaemon, suiteDaemon } from "./daemon.ts";
+import { onInputs, startDaemon, suiteDaemon } from "./daemon.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
@@ -180,7 +180,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   return async (link = {}) => {
     const dir = target === "spul" ? repo : undefined;
     const started = async (): Promise<Session> => {
-      const session = await Session.start(caller!, sessionOptions());
+      const session = await Session.start(caller!, onInputs(sessionOptions()));
       live.add(session);
       running.getStore()?.sessions.push(session);
       return session;
