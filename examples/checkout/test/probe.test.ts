@@ -1,4 +1,4 @@
-// The cart service with Plumb's Node.js service probe loaded, as Plumb runs
+// The cart service with Spul's Node.js service probe loaded, as Spul runs
 // it, against a fake daemon: paying is answered before the receipt is
 // emailed, and the probe reports the email as work in the checkout's trace
 // until the mail provider has it, so settling waits for it.
@@ -13,7 +13,7 @@ import { venvPython } from "../scripts/pricing.ts";
 import { startCart, startPricing, type Running } from "../scripts/services.ts";
 
 const found = findPostgres();
-const skip = "missing" in found && process.env["PLUMB_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
+const skip = "missing" in found && process.env["SPUL_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
 
 const PROBE = fileURLToPath(new URL("../../../probe/node/dist/probe.js", import.meta.url));
 const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -78,7 +78,7 @@ let mailed: () => void = () => undefined;
 before(async () => {
   if (skip) return;
   if ("missing" in found) throw new Error(found.missing);
-  if (!existsSync(PROBE)) throw new Error(`no Node.js probe at ${PROBE}: run \`npm run build -w @plumb/probe-node\``);
+  if (!existsSync(PROBE)) throw new Error(`no Node.js probe at ${PROBE}: run \`npm run build -w @spul/probe-node\``);
   venvPython();
   pg = await startPostgres(found.bin);
   pg.createDatabase("pricing");
@@ -99,9 +99,9 @@ before(async () => {
   pricing = await startPricing(pg.url("pricing"));
   const probeEnv = {
     NODE_OPTIONS: [process.env["NODE_OPTIONS"], `--import=${JSON.stringify(PROBE)}`].filter(Boolean).join(" "),
-    PLUMB_PROBE_URL: `ws://127.0.0.1:${address.port}/probe`,
-    PLUMB_PROBE_TOKEN: "token-1",
-    PLUMB_SERVICE: "cart",
+    SPUL_PROBE_URL: `ws://127.0.0.1:${address.port}/probe`,
+    SPUL_PROBE_TOKEN: "token-1",
+    SPUL_SERVICE: "cart",
   };
   cart = await startCart(pg.url("cart"), pricing.url, `http://127.0.0.1:${mailAddress.port}/send`, probeEnv);
   daemon = await connected;

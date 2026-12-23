@@ -1,4 +1,4 @@
-// Starts `plumb up` for a suite or a scenario.
+// Starts `spul up` for a suite or a scenario.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -10,7 +10,7 @@ export interface DaemonOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** Starts the plumb at `path`, adds it to `children`, which the caller
+/** Starts the spul at `path`, adds it to `children`, which the caller
  * stops, and gives the address it listens on. */
 export async function startDaemon(path: string, children: ChildProcess[], options: DaemonOptions): Promise<string> {
   const { cwd, args = [], env = process.env } = options;
@@ -18,7 +18,7 @@ export async function startDaemon(path: string, children: ChildProcess[], option
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
-    child.once("exit", (code) => reject(new Error(`plumb up exited with ${code} before listening`)));
+    child.once("exit", (code) => reject(new Error(`spul up exited with ${code} before listening`)));
   });
   const listening = (async () => {
     const lines = createInterface({ input: child.stdout! });
@@ -30,7 +30,7 @@ export async function startDaemon(path: string, children: ChildProcess[], option
         return match[1]!;
       }
     }
-    throw new Error("plumb up closed its output before listening");
+    throw new Error("spul up closed its output before listening");
   })();
   return Promise.race([listening, exited]);
 }

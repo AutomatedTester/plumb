@@ -16,14 +16,14 @@ const test = (name: string, fn: (t: TestContext) => Promise<void>) => nodeTest(n
 
 const START = 946684800000;
 // The trace of cause a1 with seed 0 (spec/services.md).
-const TRACE_ID = "e57fce2c132181f13b920beb08962d01";
-const SPAN_ID = "4c379aa17da9771c";
+const TRACE_ID = "a21624277586e6a45bcb144877366f07";
+const SPAN_ID = "fa0a615d3301a694";
 const TRACEPARENT = `00-${TRACE_ID}-${SPAN_ID}-01`;
 
 // One Postgres server for the query checks, when there is one to start.
-// Without it they are skipped, unless PLUMB_REQUIRE_POSTGRES=1.
+// Without it they are skipped, unless SPUL_REQUIRE_POSTGRES=1.
 const found = probes.some((p) => p.queries) ? findPostgres() : { missing: "no probe records queries" };
-const noPostgres = "missing" in found && process.env["PLUMB_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
+const noPostgres = "missing" in found && process.env["SPUL_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
 let postgres: Postgres | undefined;
 
 before(async () => {
@@ -50,9 +50,9 @@ async function launch(t: TestContext, probe: ProbeUnderTest, welcome: Welcome = 
   t.after(() => daemon.stop());
   const starting = Service.start(probe, {
     ...env,
-    PLUMB_PROBE_URL: daemon.url,
-    PLUMB_PROBE_TOKEN: "token-1",
-    PLUMB_SERVICE: "cart",
+    SPUL_PROBE_URL: daemon.url,
+    SPUL_PROBE_TOKEN: "token-1",
+    SPUL_SERVICE: "cart",
   });
   starting.then((s) => t.after(() => s.stop())).catch(() => {});
   const conn = await daemon.connection();
@@ -126,7 +126,7 @@ for (const probe of probes) {
       test("answers a command the daemon sends right after welcome", async (t) => {
         const daemon = await FakeDaemon.start();
         t.after(() => daemon.stop());
-        const starting = Service.start(probe, { PLUMB_PROBE_URL: daemon.url, PLUMB_PROBE_TOKEN: "t", PLUMB_SERVICE: "cart" });
+        const starting = Service.start(probe, { SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: "t", SPUL_SERVICE: "cart" });
         starting.then((s) => t.after(() => s.stop())).catch(() => {});
         const conn = await daemon.connection();
         await conn.waitFor((m) => m.type === "hello", "hello");
@@ -149,7 +149,7 @@ for (const probe of probes) {
         const daemon = await FakeDaemon.start();
         const url = daemon.url;
         await daemon.stop();
-        const service = await Service.start(probe, { PLUMB_PROBE_URL: url, PLUMB_PROBE_TOKEN: "t", PLUMB_SERVICE: "cart" });
+        const service = await Service.start(probe, { SPUL_PROBE_URL: url, SPUL_PROBE_TOKEN: "t", SPUL_SERVICE: "cart" });
         t.after(() => service.stop());
         assert.deepEqual(await service.get("/hello"), { status: 200, body: "hello" });
       });
@@ -157,7 +157,7 @@ for (const probe of probes) {
       test("leaves the service running unchanged when the daemon refuses it", async (t) => {
         const daemon = await FakeDaemon.start();
         t.after(() => daemon.stop());
-        const starting = Service.start(probe, { PLUMB_PROBE_URL: daemon.url, PLUMB_PROBE_TOKEN: "wrong", PLUMB_SERVICE: "cart" });
+        const starting = Service.start(probe, { SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: "wrong", SPUL_SERVICE: "cart" });
         const conn = await daemon.connection();
         await conn.waitFor((m) => m.type === "hello", "hello");
         conn.close("the token is wrong");

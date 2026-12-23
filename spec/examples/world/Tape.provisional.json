@@ -13,7 +13,7 @@
         "method": "POST",
         "url": "http://pricing/quote",
         "headers": {
-          "authorization": "plumb:redacted"
+          "authorization": "spul:redacted"
         },
         "body": "{\"items\":[\"sku-1\"]}"
       },

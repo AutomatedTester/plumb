@@ -1,4 +1,4 @@
-// The no-guessing lint: Plumb's e2e suite settles through the daemon's idle
+// The no-guessing lint: Spul's e2e suite settles through the daemon's idle
 // signal, never by sleeping, waiting, retrying or polling. Every suite file
 // also declares its one live dependency in its header.
 //
@@ -15,10 +15,10 @@ export interface Finding {
 }
 
 const RULES: [Finding["rule"], RegExp, string][] = [
-  ["sleep", /\bset(Timeout|Interval|Immediate)\b|\b(sleep|delay)\s*\(/, "sleeping guesses at timing; act and assert through Plumb, which settles first"],
-  ["wait", /\bwait(For\w*|Until)?\s*\(|\bAtomics\.wait\b/, "waiting guesses at timing; Plumb settles before every action and assertion"],
+  ["sleep", /\bset(Timeout|Interval|Immediate)\b|\b(sleep|delay)\s*\(/, "sleeping guesses at timing; act and assert through Spul, which settles first"],
+  ["wait", /\bwait(For\w*|Until)?\s*\(|\bAtomics\.wait\b/, "waiting guesses at timing; Spul settles before every action and assertion"],
   ["retry", /\bretr(y|ies)\b|\battempts?\b/i, "retries hide flakiness; a deterministic test needs none"],
-  ["poll", /\bwhile\s*\(|\bfor\s*\(\s*;\s*;|\bpoll\w*\s*\(/i, "polling is waiting in a loop; let Plumb settle"],
+  ["poll", /\bwhile\s*\(|\bfor\s*\(\s*;\s*;|\bpoll\w*\s*\(/i, "polling is waiting in a loop; let Spul settle"],
 ];
 
 /** Static, dynamic or CommonJS loads of Node's timer modules. */
@@ -130,7 +130,7 @@ export function lintFile(file: string, source: string): Finding[] {
     .split("\n")
     .forEach((code, index) => {
       if (TIMERS_IMPORT.test(raw[index] ?? "")) {
-        findings.push({ file, line: index + 1, rule: "sleep", text: "timers are sleeps; act and assert through Plumb" });
+        findings.push({ file, line: index + 1, rule: "sleep", text: "timers are sleeps; act and assert through Spul" });
         return;
       }
       for (const [rule, pattern, text] of RULES) {

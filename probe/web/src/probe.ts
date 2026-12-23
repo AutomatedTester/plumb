@@ -1,9 +1,9 @@
 // What the probes share inside a page: the hook object the daemon calls
-// (`globalThis.__plumbProbe`, see spec/probe.md) and the link between the
+// (`globalThis.__spulProbe`, see spec/probe.md) and the link between the
 // clock probe and the idle probe. Each probe is bundled on its own, so
 // they meet only through globals.
 
-/** `globalThis.__plumbProbe`, as spec/probe.md fixes it. */
+/** `globalThis.__spulProbe`, as spec/probe.md fixes it. */
 export interface ProbeGlobal {
   handlers: Record<string, (command: unknown) => unknown>;
   call?(command: { type: string }): unknown;
@@ -45,12 +45,12 @@ export interface ClockLink {
 }
 
 /**
- * The page's `__plumbProbe`, created if missing. It is never replaced, and
+ * The page's `__spulProbe`, created if missing. It is never replaced, and
  * nothing here replaces another probe's handlers.
  */
 export function probeGlobal(win: object): ProbeGlobal {
-  const g = win as { __plumbProbe?: ProbeGlobal };
-  return (g.__plumbProbe ??= {
+  const g = win as { __spulProbe?: ProbeGlobal };
+  return (g.__spulProbe ??= {
     handlers: {},
     call(command: { type: string }) {
       const handle = this.handlers[command.type];

@@ -170,19 +170,19 @@ test("startingSnapshot finds the snapshot a run was restored from before the app
   assert.deepEqual(startingSnapshot(events), {
     seq: 1,
     name: "two-runs-one-failed",
-    id: "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa",
-    state: "sha256:4395405765e2f716af331de94cec6bc1c99a2f2ebcf95f1eee27f13c29abaa7b",
-    bytes: 152,
+    id: "sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d",
+    state: "sha256:26e407087548239f4326a8e8a00ec27a7ee668b0a5c3269d26858925c81dfd70",
+    bytes: 151,
   });
   assert.equal(startingSnapshot(fixture("checkout-pass").events), undefined);
 });
 
-test("summary describes Plumb's own records on the action stream", () => {
+test("summary describes Spul's own records on the action stream", () => {
   const { events } = fixture("runs-from-snapshot");
-  assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (152 bytes)");
-  assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "session.reaped", idle_ms: 5000 } }), "plumb: session.reaped");
+  assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (151 bytes)");
+  assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "spul", event: "session.reaped", idle_ms: 5000 } }), "spul: session.reaped");
   assert.equal(
-    summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "plumb", event: "http.sent", service: "cart", method: "PUT", path: "/api/carts/1/code" } }),
+    summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "spul", event: "http.sent", service: "cart", method: "PUT", path: "/api/carts/1/code" } }),
     "send PUT /api/carts/1/code to cart",
   );
 });
@@ -243,8 +243,8 @@ test("a span that names no call, or only one its own process sent, is under none
 
 test("a browserless run's test is its client, not a service", () => {
   const run = (process: string): TimelineEvent => ({ ...sent(0, "/"), origin: { process } });
-  assert.deepEqual(lanesOf([run("test"), run("plumb")]), []);
-  assert.deepEqual(lanesOf([run("plumb"), run("service:a"), run("test")]).map((l) => l.process), ["test", "service:a", "plumb"]);
+  assert.deepEqual(lanesOf([run("test"), run("spul")]), []);
+  assert.deepEqual(lanesOf([run("spul"), run("service:a"), run("test")]).map((l) => l.process), ["test", "service:a", "spul"]);
 });
 
 test("a span whose parent never arrived, or that is its own, still shows", () => {

@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import {
   Session,
   expect,
-  PlumbFailure,
-  PlumbToolError,
+  SpulFailure,
+  SpulToolError,
   type Caller,
 } from "../src/index.ts";
 import { FakeDaemon } from "./fake.ts";
@@ -38,7 +38,7 @@ test("Session.start keeps the snapshot its test starts from, and saveSnapshot sa
   const snapshot = { ...key, id: "sha256:" + "b".repeat(64), restored: false };
   const saved = { id: snapshot.id, name: key.name, blob: "sha256:" + "c".repeat(64), bytes: 10 };
   daemon.answers.push({ session: "s1", run: "r1", snapshot }, saved);
-  const session = await Session.start(daemon, { test: "@plumb/e2e::x" });
+  const session = await Session.start(daemon, { test: "@spul/e2e::x" });
   assert.deepEqual(session.snapshot, snapshot);
   assert.deepEqual(await session.saveSnapshot(), saved);
   assert.deepEqual(daemon.calls[1], { method: "snapshot.save", params: { session: "s1", ...key } });
@@ -161,33 +161,33 @@ test("history predicates are one assert.history call each", async () => {
   );
 });
 
-test("a fail verdict throws PlumbFailure with the daemon's detail", async () => {
+test("a fail verdict throws SpulFailure with the daemon's detail", async () => {
   const { daemon, session } = await started();
   daemon.answers.push({ outcome: "fail", detail: 'no heading "Done"', events: [4] });
   await assert.rejects(expect(session.app.heading("Done")).toBeVisible(), (e: unknown) => {
-    assert.ok(e instanceof PlumbFailure);
+    assert.ok(e instanceof SpulFailure);
     assert.equal(e.message, 'no heading "Done"');
     assert.deepEqual(e.events, [4]);
     return true;
   });
 });
 
-test("a tool_error verdict throws PlumbToolError, never PlumbFailure", async () => {
+test("a tool_error verdict throws SpulToolError, never SpulFailure", async () => {
   const { daemon, session } = await started();
   daemon.answers.push({ outcome: "tool_error", detail: "browser gone" });
   daemon.answers.push({ outcome: "tool_error", received_by: "", diff: { from_version: 1, to_version: 1, ops: [] } });
   await assert.rejects(session.history.once(session.app.button("Pay")), (e: unknown) => {
-    assert.ok(e instanceof PlumbToolError);
-    assert.ok(!(e instanceof PlumbFailure));
+    assert.ok(e instanceof SpulToolError);
+    assert.ok(!(e instanceof SpulFailure));
     return true;
   });
-  await assert.rejects(session.app.button("Pay").tap(), PlumbToolError);
+  await assert.rejects(session.app.button("Pay").tap(), SpulToolError);
 });
 
-test("a failed action throws PlumbFailure", async () => {
+test("a failed action throws SpulFailure", async () => {
   const { daemon, session } = await started();
   daemon.answers.push({ outcome: "fail", received_by: "n9", diff: { from_version: 1, to_version: 1, ops: [] } });
-  await assert.rejects(session.app.button("Pay").tap(), PlumbFailure);
+  await assert.rejects(session.app.button("Pay").tap(), SpulFailure);
 });
 
 test("tree() and timeline() are one call each, timeline on the session's run", async () => {
@@ -272,7 +272,7 @@ test("send and mount call http.send and component.mount for the session", async 
       calls.push([method, params]);
       if (method === "session.new") return { session: "s1", client: "none" };
       if (method === "http.send") return { outcome: "answered", status: 201, headers: {}, seq: 2, bytes: 0, handles: [] };
-      return { version: 1, url: "http://plumb.test/components/badge", seq: 3 };
+      return { version: 1, url: "http://spul.test/components/badge", seq: 3 };
     },
   } as unknown as Caller;
   const session = await Session.start(daemon, { client: "none" });
@@ -293,7 +293,7 @@ test("send throws when the service refused or reset the connection", async () =>
   } as unknown as Caller;
   const session = await Session.start(daemon, { client: "none" });
   await assert.rejects(session.send("cart", { method: "GET", path: "/" }), (error: Error) => {
-    assert.ok(error instanceof PlumbFailure);
+    assert.ok(error instanceof SpulFailure);
     assert.deepEqual(error.events, [2]);
     assert.match(error.message, /GET \/ to cart: refused/);
     return true;

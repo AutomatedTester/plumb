@@ -14,7 +14,7 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 PRELUDE = """
 import asyncio, collections, json, sys, types
 sys.path.insert(0, %r)
-from plumb_probe import _db, _http, _service
+from spul_probe import _db, _http, _service
 
 class Probe:
     def __init__(self):
@@ -77,7 +77,7 @@ def run(*code, timeout=30):
         capture_output=True,
         text=True,
         timeout=timeout,
-        env={k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")},
+        env={k: v for k, v in os.environ.items() if not k.startswith("SPUL_")},
     )
     if out.returncode != 0:
         raise AssertionError("the script failed:\n" + out.stderr)
@@ -142,13 +142,13 @@ def test_a_query_is_recorded_in_the_trace_of_the_request_it_serves():
     out = run(
         """
         async def main():
-            _http.trace.set(_http.parse_traceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"))
+            _http.trace.set(_http.parse_traceparent("00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"))
             await Connection(status=b"SELECT 0").execute("SELECT 1")
             print(json.dumps([t for _, t in probe.records]))
         asyncio.run(main())
         """
     )
-    assert json.loads(out) == ["e57fce2c132181f13b920beb08962d01"]
+    assert json.loads(out) == ["a21624277586e6a45bcb144877366f07"]
 
 
 def test_a_query_that_fails_is_not_recorded_and_its_error_reaches_the_caller():
@@ -170,7 +170,7 @@ def test_a_query_is_work_while_it_runs_in_the_trace_it_serves():
     out = run(
         """
         async def main():
-            _http.trace.set(_http.parse_traceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"))
+            _http.trace.set(_http.parse_traceparent("00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"))
             await Connection(status=b"SELECT 1")._execute("SELECT  1", [], 0, None)
             await Connection(status=b"SELECT 1").execute("SELECT 2")
             print(json.dumps([probe.busy, probe.work.items()]))
@@ -178,7 +178,7 @@ def test_a_query_is_work_while_it_runs_in_the_trace_it_serves():
         """
     )
     busy, after = json.loads(out)
-    trace = "e57fce2c132181f13b920beb08962d01"
+    trace = "a21624277586e6a45bcb144877366f07"
     assert busy == [
         [{"kind": "message", "id": "query shop: SELECT 1", "trace_id": trace}],
         [{"kind": "message", "id": "query shop: SELECT 2", "trace_id": trace}],
@@ -227,7 +227,7 @@ def test_asyncpg_is_instrumented_when_it_is_imported():
         print(asyncpg.connection.Connection._execute.__module__, getattr(asyncpg.connection.Connection, "_Connection__execute").__module__)
         """
     )
-    assert out == "asyncpg.connection plumb_probe._db"
+    assert out == "asyncpg.connection spul_probe._db"
 
 
 def test_whitespace_inside_a_quoted_literal_or_name_stays_as_it_is():

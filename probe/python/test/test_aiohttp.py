@@ -13,9 +13,9 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 PRELUDE = """
 import asyncio, json, sys
 sys.path.insert(0, %r)
-from plumb_probe import _http, _service
-HEADER = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
-TRACE_ID = "e57fce2c132181f13b920beb08962d01"
+from spul_probe import _http, _service
+HEADER = "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"
+TRACE_ID = "a21624277586e6a45bcb144877366f07"
 
 class Probe:
     def __init__(self):
@@ -50,7 +50,7 @@ def run(*code, timeout=30):
         capture_output=True,
         text=True,
         timeout=timeout,
-        env={k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")},
+        env={k: v for k, v in os.environ.items() if not k.startswith("SPUL_")},
     )
     if out.returncode != 0:
         raise AssertionError("the script failed:\n" + out.stderr)
@@ -97,15 +97,15 @@ class TestServer:
         assert lines[0] == "200 hello"
         assert lines[1] == "404"
         assert (
-            lines[2] == '[[{"kind": "request", "id": "GET /hello?x=1", "trace_id": "e57fce2c132181f13b920beb08962d01"}],'
-            ' "e57fce2c132181f13b920beb08962d01"]'
+            lines[2] == '[[{"kind": "request", "id": "GET /hello?x=1", "trace_id": "a21624277586e6a45bcb144877366f07"}],'
+            ' "a21624277586e6a45bcb144877366f07"]'
         )
         assert lines[3] == "[]"
         requests = [line for line in lines[4:] if '"request"' in line]
         assert (
             requests == [
-                '[{"kind": "request", "method": "GET", "path": "/hello?x=1", "phase": "received"}, "e57fce2c132181f13b920beb08962d01"]',
-                '[{"kind": "request", "method": "GET", "path": "/hello?x=1", "phase": "answered", "status": 200}, "e57fce2c132181f13b920beb08962d01"]',
+                '[{"kind": "request", "method": "GET", "path": "/hello?x=1", "phase": "received"}, "a21624277586e6a45bcb144877366f07"]',
+                '[{"kind": "request", "method": "GET", "path": "/hello?x=1", "phase": "answered", "status": 200}, "a21624277586e6a45bcb144877366f07"]',
                 '[{"kind": "request", "method": "GET", "path": "/missing", "phase": "received"}, null]',
                 '[{"kind": "request", "method": "GET", "path": "/missing", "phase": "answered", "status": 404}, null]',
             ]
@@ -230,7 +230,7 @@ class TestClient:
             asyncio.run(main())
             """,
         )
-        assert out == "k 00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+        assert out == "k 00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"
 
 
     def test_a_call_made_while_serving_carries_the_trace_and_is_message_work(self):
@@ -286,10 +286,10 @@ class TestClient:
         assert lines[0] == "echo"
         echo_url = lines[1]
         own = "00-11111111111111111111111111111111-2222222222222222-01"
-        header = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+        header = "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"
         # The last call is the test's own, made outside the probe's trace.
         assert lines[2] == '["%s", "%s", null]' % (header, own)
-        trace_id = "e57fce2c132181f13b920beb08962d01"
+        trace_id = "a21624277586e6a45bcb144877366f07"
         message = {"kind": "message", "id": "GET %s/echo" % echo_url}
         import json
 
@@ -305,7 +305,7 @@ class TestClock:
     def test_aiohttp_own_timers_are_not_work_or_due_but_the_handler_timers_are(self):
         out = run(
             """
-            from plumb_probe import _clock
+            from spul_probe import _clock
             START = 946684800000
             class Hooks:
                 def due(self, id):

@@ -9,10 +9,10 @@ import pytest
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 sys.path.insert(0, SRC)
 
-from plumb_probe._http import parse_traceparent  # noqa: E402
-from plumb_probe._service import Work  # noqa: E402
+from spul_probe._http import parse_traceparent  # noqa: E402
+from spul_probe._service import Work  # noqa: E402
 
-HEADER = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+HEADER = "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"
 
 
 class TestWork:
@@ -56,18 +56,18 @@ def test_the_service_waits_on_a_library_timer_only_while_a_call_is_out():
 class TestTraceparent:
     def test_reads_w3c_trace_context(self):
         t = parse_traceparent(HEADER)
-        assert (t.header, t.trace_id, t.span_id) == (HEADER, "e57fce2c132181f13b920beb08962d01", "4c379aa17da9771c")
+        assert (t.header, t.trace_id, t.span_id) == (HEADER, "a21624277586e6a45bcb144877366f07", "fa0a615d3301a694")
         assert parse_traceparent(None) is None
-        assert parse_traceparent("00-" + "0" * 32 + "-4c379aa17da9771c-01") is None
-        assert parse_traceparent("00-e57fce2c132181f13b920beb08962d01-" + "0" * 16 + "-01") is None
+        assert parse_traceparent("00-" + "0" * 32 + "-fa0a615d3301a694-01") is None
+        assert parse_traceparent("00-a21624277586e6a45bcb144877366f07-" + "0" * 16 + "-01") is None
         assert parse_traceparent("ff" + HEADER[2:]) is None
         assert parse_traceparent(HEADER + "-extra") is None
-        assert parse_traceparent("01" + HEADER[2:] + "-extra").span_id == "4c379aa17da9771c"
+        assert parse_traceparent("01" + HEADER[2:] + "-extra").span_id == "fa0a615d3301a694"
 
 
 class TestSitecustomize:
     def run_python(self, path, code):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SPUL_")}
         env["PYTHONPATH"] = os.pathsep.join(path)
         return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
 
@@ -75,12 +75,12 @@ class TestSitecustomize:
         with tempfile.TemporaryDirectory() as other:
             with open(os.path.join(other, "sitecustomize.py"), "w") as f:
                 f.write("import builtins\nbuiltins.SERVICE_OWN = 'yes'\n")
-            out = self.run_python([SRC, other], "import builtins, plumb_probe; print(builtins.SERVICE_OWN, plumb_probe.connected())")
+            out = self.run_python([SRC, other], "import builtins, spul_probe; print(builtins.SERVICE_OWN, spul_probe.connected())")
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip() == "yes False"
 
     def test_without_the_variables_the_service_runs_unchanged(self):
-        out = self.run_python([SRC], "import time, plumb_probe; print(time.time() > 1e9, plumb_probe.declare('x')())")
+        out = self.run_python([SRC], "import time, spul_probe; print(time.time() > 1e9, spul_probe.declare('x')())")
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip() == "True None"
 

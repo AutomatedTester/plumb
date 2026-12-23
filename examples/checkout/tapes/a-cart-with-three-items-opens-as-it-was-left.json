@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::a cart with three items opens as it was left",
+  "test": "@spul/checkout::a cart with three items opens as it was left",
   "recorded_at": "2026-12-21T12:14:20Z",
   "entries": [
     {

@@ -1,7 +1,7 @@
-// @live browser: Chrome or Firefox driven over WebDriver BiDi, directly or through Plumb's endpoint; no probe, so declared nondeterministic.
+// @live browser: Chrome or Firefox driven over WebDriver BiDi, directly or through Spul's endpoint; no probe, so declared nondeterministic.
 // The live view, tested the way an existing suite would test it: CSS
 // selectors and WebdriverIO's own waiting. Rung 2 (../suite) tests the same
-// behaviour by role and name through Plumb.
+// behaviour by role and name through Spul.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { rung1Suite } from "./harness.ts";
@@ -23,7 +23,7 @@ test("the live view lists every recorded run", async () => {
   const b = browser();
   await b.url(url());
   await b.$(runButton("search-running")).waitForExist();
-  assert.equal(await b.$("h1").getText(), "Plumb live view");
+  assert.equal(await b.$("h1").getText(), "Spul live view");
   const runs = await b.$$('nav[aria-label="Runs"] button').map((el) => el.getText());
   assert.deepEqual(runs, ["checkout-pass", "checkout-fail", "login-tool-error", "search-running", "runs-gated", "runs-from-snapshot", "discount-pass", "discount-fail"]);
 });

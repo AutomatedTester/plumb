@@ -1,4 +1,4 @@
-// The build writes dist/index.html, the page `plumb view` serves: the same
+// The build writes dist/index.html, the page `spul view` serves: the same
 // page this package's own server answers `/` with.
 
 import { test } from "node:test";

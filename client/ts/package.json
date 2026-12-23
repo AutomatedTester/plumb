@@ -1,9 +1,9 @@
 {
-  "name": "@plumb/client",
+  "name": "@spul/client",
   "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
-  "description": "Thin TypeScript client for the Plumb protocol",
+  "description": "Thin TypeScript client for the Spul protocol",
   "type": "module",
   "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
   "scripts": {

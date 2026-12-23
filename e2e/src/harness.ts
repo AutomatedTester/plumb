@@ -1,20 +1,20 @@
-// Starts what the e2e suite talks to, picked by PLUMB_E2E_DAEMON:
+// Starts what the e2e suite talks to, picked by SPUL_E2E_DAEMON:
 //
 //   unset or "sim"   the simulated daemon over testdata/timelines (default)
-//   "mock"           the Rust mock protocol server (needs PLUMB_BIN); its
+//   "mock"           the Rust mock protocol server (needs SPUL_BIN); its
 //                    canned answers check that every call is well formed
-//   "plumb"          a real daemon, `$PLUMB_BIN up`, started in this
+//   "spul"          a real daemon, `$SPUL_BIN up`, started in this
 //                    repository, so it runs each test in the [world] the
-//                    repository's plumb.toml declares and records into its
-//                    target/plumb/timelines; it drives Chrome over BiDi with
-//                    PLUMB_CHROMEDRIVER (or chromedriver on PATH), like
-//                    Plumb's own browser tests
+//                    repository's spul.toml declares and records into its
+//                    target/spul/timelines; it drives Chrome over BiDi with
+//                    SPUL_CHROMEDRIVER (or chromedriver on PATH), like
+//                    Spul's own browser tests
 //   ws://host:port   a running daemon; the live view URL
-//                    comes from PLUMB_LIVEVIEW_URL, or a local server is started
+//                    comes from SPUL_LIVEVIEW_URL, or a local server is started
 //
-// With "plumb", the live view's data comes from the tapes in e2e/tapes: no
+// With "spul", the live view's data comes from the tapes in e2e/tapes: no
 // live view server runs, and the view is opened at an origin nothing
-// serves. PLUMB_RECORD_TAPES=1, which a daemon started with --record-tapes
+// serves. SPUL_RECORD_TAPES=1, which a daemon started with --record-tapes
 // sets for the scripts its test.run runs, records them instead: the suite's
 // daemon records when it finds it, and a local live view server answers.
 //
@@ -23,7 +23,7 @@
 // is gone before the next test starts one. A test whose world names a
 // snapshot starts from it: when nothing has saved it yet, its first session
 // builds it with the snapshot's setup function (in e2e/snapshots), saves it
-// and ends, and the test runs in a second session that Plumb restores from it.
+// and ends, and the test runs in a second session that Spul restores from it.
 // Tests come from this module's test(): a tool error is reported as a TODO
 // naming the tool error, never as a pass or a fail of the live view.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -32,20 +32,20 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PlumbClient, PlumbToolError, Session, type Caller } from "../../client/ts/src/index.ts";
+import { SpulClient, SpulToolError, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
 
-const target = process.env["PLUMB_E2E_DAEMON"] ?? "sim";
-const bin = process.env["PLUMB_BIN"];
-const recording = target === "plumb" && process.env["PLUMB_RECORD_TAPES"] === "1";
+const target = process.env["SPUL_E2E_DAEMON"] ?? "sim";
+const bin = process.env["SPUL_BIN"];
+const recording = target === "spul" && process.env["SPUL_RECORD_TAPES"] === "1";
 /** Where the view opens when tapes answer it: an origin nothing serves. */
 const TAPED_VIEW = "http://liveview.test/";
 
 const skip =
-  (target === "mock" || target === "plumb") && !bin ? `set PLUMB_BIN to run the suite against ${target}` : false;
+  (target === "mock" || target === "spul") && !bin ? `set SPUL_BIN to run the suite against ${target}` : false;
 
 /** A suite test. Skipped when the chosen daemon is unavailable; a tool error
  * marks it TODO with the tool error's detail instead of failing it. */
@@ -90,12 +90,12 @@ async function endSessions(sessions: Iterable<Session>): Promise<void> {
  * its code settles, never another test's. */
 const running = new AsyncLocalStorage<{ title: string; sessions: Session[] }>();
 
-/** What session.new is told about the running test: its name as Plumb
- * records the test's result (`@plumb/e2e::<title>`), so the session's run
+/** What session.new is told about the running test: its name as Spul
+ * records the test's result (`@spul/e2e::<title>`), so the session's run
  * is the run of that test. Outside a suite test, nothing. */
 export function sessionOptions(): { test?: string } {
   const title = running.getStore()?.title;
-  return title === undefined ? {} : { test: `@plumb/e2e::${title}` };
+  return title === undefined ? {} : { test: `@spul/e2e::${title}` };
 }
 
 /** The session the running test opened, and the repository its daemon
@@ -103,19 +103,19 @@ export function sessionOptions(): { test?: string } {
 let current: { session: Session; dir: string | undefined } | undefined;
 const openedNow = () => current;
 
-/** The repository a real daemon runs in: its plumb.toml declares the
- * world, and its timelines are where `plumb ci` and `plumb view` look. */
+/** The repository a real daemon runs in: its spul.toml declares the
+ * world, and its timelines are where `spul ci` and `spul view` look. */
 const repo = resolve(import.meta.dirname, "../..");
 
-/** Starts `plumb <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
-async function startPlumb(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
+/** Starts `spul <command> --listen 127.0.0.1:0` and returns its ws:// URL. */
+async function startSpul(path: string, command: "mock-server" | "up", children: ChildProcess[]): Promise<string> {
   const cwd = command === "up" ? repo : undefined;
   const args = [command, "--listen", "127.0.0.1:0"];
   const child = spawn(path, args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
-    child.once("exit", (code) => reject(new Error(`plumb ${command} exited with ${code} before listening`)));
+    child.once("exit", (code) => reject(new Error(`spul ${command} exited with ${code} before listening`)));
   });
   const listening = (async () => {
     const lines = createInterface({ input: child.stdout! });
@@ -127,7 +127,7 @@ async function startPlumb(path: string, command: "mock-server" | "up", children:
         return match[1]!;
       }
     }
-    throw new Error(`plumb ${command} closed its output before listening`);
+    throw new Error(`spul ${command} closed its output before listening`);
   })();
   return Promise.race([listening, exited]);
 }
@@ -144,11 +144,11 @@ async function buildSnapshot(session: Session, base: string): Promise<void> {
   const { name, setup } = session.snapshot!;
   const [file, exported = "default"] = setup.split("#");
   const module = (await import(pathToFileURL(join(repo, file!)).href).catch((e: Error) => {
-    throw new PlumbToolError(`snapshot ${name}: cannot load ${file}: ${e.message}`);
+    throw new SpulToolError(`snapshot ${name}: cannot load ${file}: ${e.message}`);
   })) as Record<string, unknown>;
   const build = module[exported];
   if (typeof build !== "function") {
-    throw new PlumbToolError(`snapshot ${name}: ${file} exports no setup function ${exported}`);
+    throw new SpulToolError(`snapshot ${name}: ${file} exports no setup function ${exported}`);
   }
   await (build as Setup)(session, base);
   await session.saveSnapshot();
@@ -164,7 +164,7 @@ export interface Opened {
 export function liveViewSuite(): (link?: { run?: string; event?: number }) => Promise<Opened> {
   const children: ChildProcess[] = [];
   let caller: Caller | undefined;
-  let client: PlumbClient | undefined;
+  let client: SpulClient | undefined;
   let server: RunningServer | undefined;
   let base = "http://liveview.sim/";
 
@@ -175,14 +175,14 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       return;
     }
     const url =
-      target === "mock" ? await startPlumb(bin!, "mock-server", children)
-      : target === "plumb" ? await startPlumb(bin!, "up", children)
+      target === "mock" ? await startSpul(bin!, "mock-server", children)
+      : target === "spul" ? await startSpul(bin!, "up", children)
       : target;
-    client = await PlumbClient.connect(url);
+    client = await SpulClient.connect(url);
     caller = client;
-    const given = process.env["PLUMB_LIVEVIEW_URL"];
+    const given = process.env["SPUL_LIVEVIEW_URL"];
     if (given) base = given;
-    else if (target === "plumb" && !recording) base = TAPED_VIEW;
+    else if (target === "spul" && !recording) base = TAPED_VIEW;
     else {
       const assets = join(import.meta.dirname, "../../liveview/dist");
       server = await startServer({ timelines: TIMELINES, assets, host: "127.0.0.1", port: 0 });
@@ -202,7 +202,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
   });
 
   return async (link = {}) => {
-    const dir = target === "plumb" ? repo : undefined;
+    const dir = target === "spul" ? repo : undefined;
     const started = async (): Promise<Session> => {
       const session = await Session.start(caller!, sessionOptions());
       live.add(session);
@@ -215,7 +215,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       await buildSnapshot(session, base);
       session = await started();
       if (session.snapshot?.restored !== true) {
-        throw new PlumbToolError(`snapshot ${session.snapshot?.name} was saved, but the test's session did not start from it`);
+        throw new SpulToolError(`snapshot ${session.snapshot?.name} was saved, but the test's session did not start from it`);
       }
     }
     current = { session, dir };

@@ -1,5 +1,5 @@
 // Copies the web client's page into dist/web beside its compiled script.
-// Runs as part of `npm run build -w @plumb/checkout`.
+// Runs as part of `npm run build -w @spul/checkout`.
 import { copyFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 

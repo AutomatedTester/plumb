@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::showing the differing event selects it in the timeline",
+  "test": "@spul/e2e::showing the differing event selects it in the timeline",
   "recorded_at": "2026-12-22T11:34:36Z",
   "entries": [
     {

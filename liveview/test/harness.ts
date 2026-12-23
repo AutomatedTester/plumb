@@ -1,4 +1,4 @@
-// How Plumb mounts a live view component alone (spec/components.md): a
+// How Spul mounts a live view component alone (spec/components.md): a
 // component is a function from props to VNodes, rendered into the root.
 import { mount as render } from "../src/dom.ts";
 import type { VNode } from "../src/vnode.ts";

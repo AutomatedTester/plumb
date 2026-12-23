@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: removing the last of a product takes its line away",
+  "test": "@spul/checkout::client: removing the last of a product takes its line away",
   "recorded_at": "2026-12-23T08:37:17Z",
   "entries": [
     {

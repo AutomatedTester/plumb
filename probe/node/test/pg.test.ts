@@ -49,7 +49,7 @@ function setup() {
   return { records, trace, work, Patched, tick: (ms: number) => (clock += ms) };
 }
 
-const TRACE = parseTraceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01")!;
+const TRACE = parseTraceparent("00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01")!;
 
 test("a query is recorded with its statement, whitespace collapsed, its rows and its duration", async () => {
   const { records, Patched, tick } = setup();

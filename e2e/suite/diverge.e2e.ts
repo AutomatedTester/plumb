@@ -1,4 +1,4 @@
-// @live plumb-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a real daemon driving Chrome over BiDi).
+// @live spul-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a real daemon driving Chrome over BiDi).
 // First divergence: a failing run leads with the first event that differs
 // from its baseline, the last accepted passing run.
 import { expect } from "../../client/ts/src/index.ts";

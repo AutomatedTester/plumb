@@ -29,7 +29,7 @@ function apply(name: string, exports: unknown): void {
   try {
     patch(exports as never);
   } catch (e) {
-    process.emitWarning(`the Plumb service probe could not instrument ${name}: ${String(e)}`);
+    process.emitWarning(`the Spul service probe could not instrument ${name}: ${String(e)}`);
   }
 }
 

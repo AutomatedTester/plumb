@@ -28,7 +28,7 @@ ajv.addSchema(read(join(spec, "components.schema.json")) as object);
 ajv.addSchema(read(join(spec, "skills.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
-  const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
+  const fn = ajv.getSchema(`https://spul.dev/spec/${schema}.schema.json#/$defs/${def}`);
   assert.ok(fn, `no definition ${schema}#${def}`);
   return fn(value) as boolean;
 }
@@ -124,7 +124,7 @@ test("the world types describe schema-valid declarations and tapes", () => {
     device: { locale: "fr-FR", timezone: "Europe/Paris", viewport: { width: 800, height: 600 } },
     snapshots: { empty: { setup: "e2e/snapshots/empty.ts" } },
     snapshot: "empty",
-    overrides: [{ tests: "npm:@plumb/e2e::*", clock: { mode: "real" } }],
+    overrides: [{ tests: "npm:@spul/e2e::*", clock: { mode: "real" } }],
   };
   assert.ok(validate("world", "World", world));
   const tape: Tape = {
@@ -157,7 +157,7 @@ test("the network and clock body types describe schema-valid bodies", () => {
   ];
   for (const b of clock) assert.ok(validate("timeline", "ClockBody", b), JSON.stringify(b));
   const restored: SnapshotRestoredBody = {
-    source: "plumb",
+    source: "spul",
     event: "snapshot.restored",
     name: "two-runs-one-failed",
     id: `sha256:${"ab".repeat(32)}`,
@@ -186,7 +186,7 @@ test("clock requests and probe clock hooks are schema-valid", () => {
 
 test("a snapshot id is the hash of its key, as in Rust", async () => {
   const key = read(join(spec, "examples/protocol/SnapshotKey.two-runs.json")) as SnapshotKey;
-  assert.equal(await snapshotId(key), "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa");
+  assert.equal(await snapshotId(key), "sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d");
   assert.notEqual(await snapshotId({ ...key, name: "other" }), await snapshotId(key));
 });
 
@@ -231,7 +231,7 @@ test("timeline.diverge requests and replies are schema-valid", () => {
     started_at: "2026-12-20T15:00:00Z",
     outcome: "pass",
     nondeterminism: [],
-    test: "npm:@plumb/e2e::t",
+    test: "npm:@spul/e2e::t",
     commit: "5eeb30a0f1c3d6e2b9a4c7d8e1f2a3b4c5d6e7f8",
   };
   assert.ok(validate("timeline", "Run", run));
@@ -239,21 +239,21 @@ test("timeline.diverge requests and replies are schema-valid", () => {
 
 test("snapshot inputs fold in the device, clock and seed, as in Rust", async () => {
   const setup = `sha256:${"ab".repeat(32)}`;
-  assert.equal(await snapshotInputs(setup, {}), "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28");
+  assert.equal(await snapshotInputs(setup, {}), "sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5");
   assert.equal(
     await snapshotInputs(setup, {
       device: { locale: "en-GB", timezone: "Europe/London", viewport: { width: 1280, height: 720, device_pixel_ratio: 1.5 } },
       clock: { mode: "virtual", start: "2026-01-01T09:00:00Z" },
       seed: 1234,
     }),
-    "sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac",
+    "sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81",
   );
 });
 
 test("trace ids derive from the seed and the cause, as in Rust", async () => {
   const a1 = await traceContext(0, "a1");
-  assert.deepEqual(a1, { trace_id: "e57fce2c132181f13b920beb08962d01", span_id: "4c379aa17da9771c" });
-  assert.deepEqual(await traceContext(1234, "a7"), { trace_id: "733fd853e598177dc98905af8c095bdc", span_id: "5d0e85c9f2bae11e" });
+  assert.deepEqual(a1, { trace_id: "a21624277586e6a45bcb144877366f07", span_id: "fa0a615d3301a694" });
+  assert.deepEqual(await traceContext(1234, "a7"), { trace_id: "b3d66dbcbdd898e39f0d0fa524616fef", span_id: "2ac45da375abd8c8" });
 });
 
 test("the service probe variables match the schema", () => {
@@ -271,9 +271,9 @@ test("the services types describe schema-valid tables, probe messages and events
     databases: { checkout: { engine: "postgres", migrations: "db/migrations" } },
   };
   assert.ok(validate("services", "ServicesConfig", config));
-  const trace_id = "e57fce2c132181f13b920beb08962d01";
+  const trace_id = "a21624277586e6a45bcb144877366f07";
   const messages: ServiceProbeMessage[] = [
-    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "plumb-probe-node 0.1.0" },
+    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "spul-probe-node 0.1.0" },
     { type: "work", items: [{ kind: "request", id: "POST /cart", trace_id }], next_due_ms: null },
     { type: "escaped", api: "worker_threads" },
     { type: "log", level: "info", text: "up" },
@@ -314,12 +314,12 @@ test("the services types describe schema-valid tables, probe messages and events
 test("database inputs fold into a snapshot's inputs, as in Rust", async () => {
   const migrations = `sha256:${"ab".repeat(32)}`;
   const checkout = await databaseInputs(migrations, `sha256:${"cd".repeat(32)}`);
-  assert.equal(checkout, "sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414");
+  assert.equal(checkout, "sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713");
   const audit = await databaseInputs(migrations);
-  assert.equal(audit, "sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03");
-  const inputs = "sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28";
-  assert.equal(await foldDatabases(inputs, { checkout }), "sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39");
-  assert.equal(await foldDatabases(inputs, { checkout, audit }), "sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60");
+  assert.equal(audit, "sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b");
+  const inputs = "sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5";
+  assert.equal(await foldDatabases(inputs, { checkout }), "sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e");
+  assert.equal(await foldDatabases(inputs, { checkout, audit }), "sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb");
 });
 
 test("contract.check and the world for services are schema-valid", () => {
@@ -387,10 +387,10 @@ test("the AGENTS.md block markers match the schema", () => {
 
 test("a typed subagent is schema-valid", () => {
   const subagent: Subagent = {
-    name: "plumb-gap-closer",
+    name: "spul-gap-closer",
     description: "Closes gaps.",
     prompt: "Close one gap.",
-    skills: ["plumb-close-gap"],
+    skills: ["spul-close-gap"],
     methods: ["graph.gaps", "session.fork", "session.promote"],
     capabilities: ["fork", "promote"],
     started_by: "agent",

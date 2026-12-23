@@ -14,9 +14,9 @@ test("an explicit port and path are kept", () => {
 });
 
 test("a URL without a port uses its scheme's default, never port 0", () => {
-  assert.equal(webdriverTarget("http://plumb/").port, 80);
-  assert.equal(webdriverTarget("http://plumb:80/").port, 80);
-  assert.equal(webdriverTarget("https://plumb/").port, 443);
+  assert.equal(webdriverTarget("http://spul/").port, 80);
+  assert.equal(webdriverTarget("http://spul:80/").port, 80);
+  assert.equal(webdriverTarget("https://spul/").port, 443);
 });
 
 test("a BiDi WebSocket URL is refused with a pointer to the HTTP endpoint", () => {
@@ -24,5 +24,5 @@ test("a BiDi WebSocket URL is refused with a pointer to the HTTP endpoint", () =
 });
 
 test("something that is not a URL is refused", () => {
-  assert.throws(() => webdriverTarget("127.0.0.1:4444"), /PLUMB_WEBDRIVER_URL/);
+  assert.throws(() => webdriverTarget("127.0.0.1:4444"), /SPUL_WEBDRIVER_URL/);
 });

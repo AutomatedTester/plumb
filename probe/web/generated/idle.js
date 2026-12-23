@@ -1,6 +1,6 @@
 // Generated from probe/web/src/idle.ts by `npm run bundle -w probe/web`. Do not edit.
 "use strict";
-var __plumbIdle = (() => {
+var __spulIdle = (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
   var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -40,7 +40,7 @@ var __plumbIdle = (() => {
   // src/probe.ts
   function probeGlobal(win) {
     const g = win;
-    return g.__plumbProbe ??= {
+    return g.__spulProbe ??= {
       handlers: {},
       call(command) {
         const handle = this.handlers[command.type];
@@ -239,20 +239,20 @@ var __plumbIdle = (() => {
   function isGecko(win) {
     return win.CSS?.supports?.("-moz-appearance", "none") === true;
   }
-  var FORWARDED_INPUT = { plumbInput: true };
+  var FORWARDED_INPUT = { spulInput: true };
   function isForwardedInput(data) {
-    return typeof data === "object" && data !== null && data["plumbInput"] === true;
+    return typeof data === "object" && data !== null && data["spulInput"] === true;
   }
   function frameState(data) {
     if (typeof data !== "object" || data === null) return void 0;
-    const reasons = data["plumbFrame"];
+    const reasons = data["spulFrame"];
     return Array.isArray(reasons) && reasons.every((r) => typeof r === "string") ? reasons : void 0;
   }
   function frameSender(top) {
     return (m) => {
       const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
       top.postMessage(
-        mark ? FORWARDED_INPUT : { plumbFrame: m.type === "busy" ? m.reasons : [] },
+        mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
         "*"
       );
     };

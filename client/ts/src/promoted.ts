@@ -1,19 +1,19 @@
 // What a test written by session.promote (spec/agents.md) runs in: a
-// session of its own on the daemon at PLUMB_URL, named after the test,
+// session of its own on the daemon at SPUL_URL, named after the test,
 // ended whatever happens. A tool error, including capability_denied, is a
 // TODO, never a pass or a fail of the app.
 import { test as nodeTest } from "node:test";
-import { PlumbClient, PlumbError } from "./client.ts";
+import { SpulClient, SpulError } from "./client.ts";
 import type { ErrorKind, Methods, SessionClient } from "./protocol.ts";
-import { PlumbToolError, Session, type Caller } from "./session.ts";
+import { SpulToolError, Session, type Caller } from "./session.ts";
 
 /** Daemon error kinds that are not the app's failure. */
 const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle", "capability_denied"]);
 
-/** The detail of an error that is Plumb's, not the app's, if it is one. */
+/** The detail of an error that is Spul's, not the app's, if it is one. */
 export function toolErrorOf(error: unknown): string | undefined {
-  if (error instanceof PlumbToolError) return error.message;
-  if (error instanceof PlumbError && TOOL_KINDS.has(error.kind)) return `${error.kind}: ${error.message}`;
+  if (error instanceof SpulToolError) return error.message;
+  if (error instanceof SpulError && TOOL_KINDS.has(error.kind)) return `${error.kind}: ${error.message}`;
   return undefined;
 }
 
@@ -24,12 +24,12 @@ export interface Reporter {
 }
 
 export interface PromotedOptions {
-  /** The test's name as Plumb records its result (RunItem.name). */
+  /** The test's name as Spul records its result (RunItem.name). */
   test?: string;
   /** What drives the test's app; a browser when absent. */
   client?: SessionClient;
   /** The dependency hash of the code the test runs on, recorded as its
-   * run's: PLUMB_DEP_HASH, which test.run sets for the script. */
+   * run's: SPUL_DEP_HASH, which test.run sets for the script. */
   depHash?: string;
 }
 
@@ -69,20 +69,20 @@ export async function runPromoted(
 }
 
 /** A test written by session.promote. It talks to the daemon at
- * PLUMB_URL, or ws://127.0.0.1:7777. */
+ * SPUL_URL, or ws://127.0.0.1:7777. */
 export function promoted(name: string, body: (session: Session) => Promise<void>, options: PromotedOptions = {}): void {
   nodeTest(name, async (t) => {
-    const url = process.env["PLUMB_URL"] ?? "ws://127.0.0.1:7777";
-    let client: PlumbClient;
+    const url = process.env["SPUL_URL"] ?? "ws://127.0.0.1:7777";
+    let client: SpulClient;
     try {
-      client = await PlumbClient.connect(url);
+      client = await SpulClient.connect(url);
     } catch (error) {
-      // No daemon to run on: Plumb's failure, not the app's.
+      // No daemon to run on: Spul's failure, not the app's.
       t.todo(`tool_error: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     try {
-      const depHash = process.env["PLUMB_DEP_HASH"];
+      const depHash = process.env["SPUL_DEP_HASH"];
       await runPromoted(t, client, name, depHash ? { depHash, ...options } : options, body);
     } finally {
       client.close();

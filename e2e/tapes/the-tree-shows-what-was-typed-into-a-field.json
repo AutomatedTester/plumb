@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the tree shows what was typed into a field",
+  "test": "@spul/e2e::the tree shows what was typed into a field",
   "recorded_at": "2026-12-21T23:28:20Z",
   "entries": [
     {

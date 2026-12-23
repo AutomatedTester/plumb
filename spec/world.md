@@ -11,7 +11,7 @@ methods); the names below are their `$defs`. The clock probe is in
 
 ## The `[world]` table
 
-`plumb.toml`'s `[world]` table (`World`) declares the world. Zero config
+`spul.toml`'s `[world]` table (`World`) declares the world. Zero config
 is still the default: with no `[world]` table nothing is controlled
 and every run declares its nondeterminism. With the table, every
 field has a default that controls its part of the world:
@@ -131,7 +131,7 @@ A test's tape is `<package>/<tapes.dir>/<suite>/<test>.json`, where
 extension (so `suite/runs.test.ts` gives `suite/runs.test`), and `<test>`
 is the test's name with each character outside `A-Za-z0-9._-` replaced by
 `-`. When a test's name does not say which suite file it is in (the names
-`node:test` reports, such as `@plumb/e2e::runs > lists them`, do not), the
+`node:test` reports, such as `@spul/e2e::runs > lists them`, do not), the
 tape is `<package>/<tapes.dir>/<test>.json`, where `<test>` is the part of
 the name after `::`. A component's test, `component:<name>::<title>`
 ([`components.md`](components.md)), is owned by the package its `module`
@@ -166,7 +166,7 @@ whose shape changed.
 A session that only builds its test's snapshot (see "Snapshots") is
 answered from, and records, a tape of its own: the tape of the test
 `<package>::snapshot <name>`, such as `e2e/tapes/snapshot-chose-run.json`
-for the snapshot `chose-run` of a test in `@plumb/e2e`. The test's own tape
+for the snapshot `chose-run` of a test in `@spul/e2e`. The test's own tape
 then holds only the test's requests, and replay can build the snapshot from
 an empty store. A snapshot saved while recording is kept apart from those
 saved in replay, and lasts only as long as the daemon that recorded it: its
@@ -196,7 +196,7 @@ entry's:
   random numbers are the world's, so an id or a time they make is the same
   in each run. One made elsewhere is not, such as in a service without a
   probe, or with `clock.mode = "real"`.
-- A body Plumb could not read is not compared, and the run lists in
+- A body Spul could not read is not compared, and the run lists in
   `nondeterminism` `tape <path> answered a request whose body could not be
   read`.
 
@@ -292,13 +292,13 @@ world, so the same seed and faults replay the same timeline.
 
 ### Redaction
 
-`redact` (`Redact`) names values Plumb replaces with `plumb:redacted`
+`redact` (`Redact`) names values Spul replaces with `spul:redacted`
 (`RedactedValue`) when it captures them, before a tape or a timeline body is
 written:
 
 - `headers`: header values by name, without regard to case, including
   `cookie` and `set-cookie` as a whole;
-- `query`: URL query parameters by name, in every URL Plumb writes;
+- `query`: URL query parameters by name, in every URL Spul writes;
 - `fields`: fields of JSON and form-urlencoded bodies. A name with no dot
   matches that field anywhere in the body; a dotted path (`card.number`)
   matches from the root, crossing arrays item by item. A redacted value of
@@ -319,7 +319,7 @@ A tape entry answered by a service carries its provenance
 build graph gave the code of the slice it was recorded in (every service
 in it, since an answer can depend on each), and its `status`. When the hash
 of the test's recording slice is no longer the entry's, the entry is stale,
-whatever its `status`: Plumb re-records the test's tape from a run of that
+whatever its `status`: Spul re-records the test's tape from a run of that
 slice and writes its service entries as `provisional`, and the change shows
 in the same pull request. A person accepting it in review sets `accepted`
 and `accepted_by`. An entry with provenance whose test no longer names a
@@ -334,7 +334,7 @@ is stale` if it replayed a stale one. One tape can earn both.
 ### Snapshots
 
 `snapshots` names each snapshot and its setup function: a module path
-relative to `plumb.toml`, then optionally `#` and an export name (the
+relative to `spul.toml`, then optionally `#` and an export name (the
 default export when absent). The setup function builds the browser state
 (cookies, storage and IndexedDB) from an empty user context. The build graph
 hashes the module and what it imports, and the snapshot's id is derived from
@@ -348,7 +348,7 @@ them into the dependency hash the build graph gives the setup module: it is
 `sha256:` and the hex SHA-256 of these lines, joined by `\n`:
 
 ```
-plumb.snapshot-inputs.v1
+spul.snapshot-inputs.v1
 setup=<the setup module's dependency hash>
 locale=<device.locale, or empty>
 timezone=<device.timezone, or empty>
@@ -359,10 +359,10 @@ seed=<seed>                                     (0 by default)
 
 Numbers are written in their shortest form (`2`, `1.5`). With setup hash
 `sha256:abab…ab` (`ab` 32 times) and nothing else declared, `inputs` is
-`sha256:cb6b4dd757e88c2bdbd6112e923f08a4d946e8db1adfa508976c5689f5e13c28`;
+`sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5`;
 with locale `en-GB`, time zone `Europe/London`, viewport 1280 by 720 at
 ratio 1.5, clock `virtual` from `2026-01-01T09:00:00Z` and seed 1234 it is
-`sha256:d9fb726cb04b17171378ce01f4e00a0373ece7b68f780ff6e18de42d4ad10bac`.
+`sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81`.
 `world::snapshot_inputs` in Rust and `snapshotInputs` in `client/ts`
 compute it.
 
@@ -370,18 +370,18 @@ The snapshot's id hashes the key in turn.
 Its id is `sha256:` and the hex SHA-256 of the UTF-8 text
 
 ```
-plumb.snapshot.v1\n<name>\n<setup>\n<inputs>
+spul.snapshot.v1\n<name>\n<setup>\n<inputs>
 ```
 
 with no newline at the end. For example, the key
 `{"name": "two-runs-one-failed", "setup": "e2e/snapshots/runs.ts#twoRunsOneFailed", "inputs": "sha256:abab…ab"}`
 (`ab` 32 times) has the id
-`sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa`.
+`sha256:9dc12e71cacab0c1104acfedeb8bad258803e6f9ce565b97efeacf4b75133d6d`.
 `snapshot.save` stores the session's browser state under that id;
 `snapshot.restore` puts it back into a fresh user context before the app
 opens: cookies through BiDi storage, then each origin's local storage,
 session storage and IndexedDB through a script run in the test's own tab
-at that origin, on a page Plumb answers itself so no app code runs.
+at that origin, on a page Spul answers itself so no app code runs.
 Session storage belongs to a tab, so writing it in the test's tab makes it
 the app's. A cookie keeps the time it had left when the snapshot was saved
 (`expires_in`, in whole seconds), so a snapshot restored a year later still
@@ -403,7 +403,7 @@ the build graph gives its migrations directory and its seed module:
 `sha256:` and the hex SHA-256 of
 
 ```
-plumb.database-inputs.v1
+spul.database-inputs.v1
 migrations=<the migrations' dependency hash>
 seed=<the seed module's dependency hash, or empty>
 ```
@@ -412,27 +412,27 @@ joined by `\n`. When a snapshot captures databases, its key's `inputs`
 folds theirs into the inputs above: `sha256:` and the hex SHA-256 of
 
 ```
-plumb.snapshot-databases.v1
+spul.snapshot-databases.v1
 inputs=<the snapshot's inputs, as above>
 <name>=<that database's inputs>               (one line per database, by name)
 ```
 
 Names are distinct. So with migrations `sha256:abab…ab` and seed
 `sha256:cdcd…cd`, a database's inputs are
-`sha256:69d0fe22d66247bafa463af13bc6d42fdf98b2abd5c01be8adfa0fcf642d5414`
-(`sha256:599e07e32936fc035448c6f87e2eb112c5adbd9ee2d5a2c84f35a6453c702a03`
+`sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713`
+(`sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b`
 with no seed). Folding that database as `checkout` into the first inputs
 example above gives
-`sha256:7a803b76f189c26ec2be7116fc5b27cb5fdb56d769de3a205241c15d6c0f4b39`;
+`sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e`;
 adding a seedless `audit` database as well gives
-`sha256:7cfd378eb2d030354de387a6deff92d1c0d528178791193f790abbc5ed71aa60`.
+`sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb`.
 `world::database_inputs` and `world::fold_databases` in Rust, and
 `databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
 snapshot with no `databases` is not folded.
 
 `snapshot.save` with `databases` (`DatabaseKey`) checks that `inputs` is
 the folded hash (`invalid_params` otherwise), then copies each database
-into a template database named `plumb_`, the first 16 hex digits of the
+into a template database named `spul_`, the first 16 hex digits of the
 snapshot's id, `_` and the database's position among the snapshot's
 databases by name (`DatabaseSnapshot`), so two snapshots never share a
 template. `snapshot.restore` closes the services' connections, replaces
@@ -455,7 +455,7 @@ starts a new one for the test, which is restored from it.
 
 A run that starts from a snapshot records it on the action stream when the
 restore finishes, before the app opens: `SnapshotRestoredBody` in
-[`timeline.schema.json`](timeline.schema.json), `{"source": "plumb",
+[`timeline.schema.json`](timeline.schema.json), `{"source": "spul",
 "event": "snapshot.restored"}` with the snapshot's name and id, `state`
 (the blob holding its `SnapshotState`) and that blob's size in `bytes`.
 
@@ -463,4 +463,4 @@ restore finishes, before the app opens: `SnapshotRestoredBody` in
 
 The `[world]` table, the tape format and the event bodies change only in a
 contract pull request, with the schema, the Rust types in
-`crates/plumb-protocol` and the TypeScript types in `client/ts` together.
+`crates/spul-protocol` and the TypeScript types in `client/ts` together.

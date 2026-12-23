@@ -26,7 +26,7 @@ env:
 
 jobs:
   drift:
-    name: Tapes still match their sources (plumb tapes check)
+    name: Tapes still match their sources (spul tapes check)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -40,12 +40,12 @@ jobs:
         with:
           chrome-version: stable
           install-chromedriver: true
-      - name: Build plumb
-        run: cargo build --release -p plumb
+      - name: Build spul
+        run: cargo build --release -p spul
       - name: Replay every tape against its real source
-        run: ./target/release/plumb tapes check
+        run: ./target/release/spul tapes check
         env:
-          PLUMB_BROWSER: chrome
-          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
-          PLUMB_CHROME_ARGS: --no-sandbox
+          SPUL_BROWSER: chrome
+          SPUL_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          SPUL_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          SPUL_CHROME_ARGS: --no-sandbox
