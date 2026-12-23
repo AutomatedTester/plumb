@@ -1,0 +1,34 @@
+# A number per browser: each needs a different count of round trips.
+[budgets.tap-round-trips]
+measures = "Browser round trips for one tap on a small page"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "count"
+gate = "exact"
+limit = { chrome = 9, firefox = 12 }
+
+[budgets.tap-to-settled]
+measures = "One tap to a settled page, small page"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "ms"
+gate = "compared"
+limit = 50
+margin = 0.1
+blocks = false
+
+# No limit until a first measurement sets it, and no margin until its noise is
+# known, so it only reports.
+[budgets.warm-memory]
+measures = "Memory of a warm daemon, browser and slice"
+sample = "checkout"
+on = ["chrome"]
+unit = "bytes"
+gate = "compared"
+blocks = false
+
+[budgets.slowest-ci-job]
+measures = "The slowest job of a commit's CI run"
+unit = "ms"
+gate = "nightly"
+limit = 600000

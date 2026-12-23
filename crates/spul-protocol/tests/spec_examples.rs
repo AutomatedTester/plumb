@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use spul_protocol::{
+    performance::{BudgetResult, BudgetsConfig, Gate, Unit},
     protocol::{
         ActPerformResult, AssertHistoryParams, ClockAdvanceParams, ClockAdvanceResult, ClockState,
         ContractCheckParams, ContractCheckResult, DivergeParams, DivergeResult, GraphGapsParams,
@@ -128,6 +129,8 @@ fn roundtrip(def: &str, value: &Value) -> Value {
         "ComponentMountResult" => {
             roundtrip_as::<spul_protocol::protocol::ComponentMountResult>(value)
         }
+        "BudgetsConfig" => roundtrip_as::<BudgetsConfig>(value),
+        "Result" => roundtrip_as::<BudgetResult>(value),
         "SkillHeader" => roundtrip_as::<SkillHeader>(value),
         "Subagent" => roundtrip_as::<Subagent>(value),
         "ComponentsConfig" => roundtrip_as::<spul_protocol::components::ComponentsConfig>(value),
@@ -209,6 +212,89 @@ fn components_examples_are_valid_and_round_trip() {
 #[test]
 fn skills_examples_are_valid_and_round_trip() {
     check_valid("skills");
+}
+
+#[test]
+fn performance_examples_are_valid_and_round_trip() {
+    check_valid("performance");
+}
+
+/// `budgets.toml` is written in TOML. Its TOML twin must parse to the same
+/// value as the JSON example, and into the Rust types.
+#[test]
+fn the_budget_file_in_toml_matches_its_json_example() {
+    let dir = spec_dir().join("examples/performance");
+    let text = std::fs::read_to_string(dir.join("BudgetsConfig.spul.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect("BudgetsConfig.spul.toml parses");
+    let from_toml = numbers_as_f64(serde_json::to_value(&doc).unwrap());
+    assert_eq!(
+        from_toml,
+        numbers_as_f64(read_json(&dir.join("BudgetsConfig.spul.json")))
+    );
+    let typed: BudgetsConfig = doc.try_into().expect("the file fits BudgetsConfig");
+    assert_eq!(
+        numbers_as_f64(serde_json::to_value(typed).unwrap()),
+        from_toml
+    );
+}
+
+#[test]
+fn the_units_and_gates_match_the_schema() {
+    let schema = read_json(&spec_dir().join("performance.schema.json"));
+    let defs = &schema["$defs"];
+    assert_eq!(defs["Unit"]["enum"], serde_json::json!(Unit::ALL));
+    assert_eq!(defs["Gate"]["enum"], serde_json::json!(Gate::ALL));
+}
+
+/// A limit is one number wherever the budget is measured, or one for each
+/// place. A budget with no limit has none anywhere.
+#[test]
+fn a_budget_gives_its_limit_for_a_place() {
+    let config: BudgetsConfig = serde_json::from_value(read_json(
+        &spec_dir().join("examples/performance/BudgetsConfig.spul.json"),
+    ))
+    .unwrap();
+    let limit = |id: &str, on| config.budgets[id].limit_on(on);
+    assert_eq!(limit("tap-round-trips", Some("firefox")), Some(12.0));
+    assert_eq!(limit("tap-round-trips", Some("ios")), None);
+    assert_eq!(limit("tap-round-trips", None), None);
+    assert_eq!(limit("tap-to-settled", Some("firefox")), Some(50.0));
+    assert_eq!(limit("tap-to-settled", Some("ios")), None);
+    assert_eq!(limit("slowest-ci-job", None), Some(600_000.0));
+    assert_eq!(limit("warm-memory", Some("chrome")), None);
+    assert!(config.budgets["tap-round-trips"].blocks());
+    assert!(!config.budgets["tap-to-settled"].blocks());
+}
+
+/// The schema cannot say that a limit's places are ones its budget is
+/// measured on. Without this check a misspelt one would switch its gate off.
+#[test]
+fn a_limit_for_a_place_the_budget_is_not_measured_is_a_problem() {
+    let mut value = read_json(&spec_dir().join("examples/performance/BudgetsConfig.spul.json"));
+    let config: BudgetsConfig = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(config.problems(), Vec::<String>::new());
+    value["budgets"]["tap-round-trips"]["limit"] = serde_json::json!({"chrmoe": 9});
+    let config: BudgetsConfig = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        config.problems(),
+        ["budgets.tap-round-trips: limit names chrmoe, which is not in on"]
+    );
+}
+
+/// A result names the place its budget's `on` lists: the browser on the web,
+/// the platform elsewhere, and nowhere when no app ran.
+#[test]
+fn a_result_says_where_it_was_measured() {
+    let on = |file: &str| {
+        let result: BudgetResult = serde_json::from_value(read_json(
+            &spec_dir().join("examples/performance").join(file),
+        ))
+        .unwrap();
+        result.on().map(str::to_owned)
+    };
+    assert_eq!(on("Result.tap-on-chrome.json").as_deref(), Some("chrome"));
+    assert_eq!(on("Result.reset-on-a-mac.json").as_deref(), Some("ios"));
+    assert_eq!(on("Result.no-app.json"), None);
 }
 
 /// A subagent's source is written in TOML. Its TOML twin must parse to the
