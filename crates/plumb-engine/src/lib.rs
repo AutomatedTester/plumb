@@ -98,6 +98,9 @@ pub struct Wired {
     dep_hash: Option<Hash>,
     /// The harness pages `component.mount` has built.
     pages: Arc<components::Pages>,
+    /// While recording: whether the snapshots of earlier recordings have
+    /// been forgotten.
+    fresh: Option<Arc<std::sync::Once>>,
 }
 
 impl Wired {
@@ -194,6 +197,7 @@ impl Wired {
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
+            fresh: None,
         })
     }
 
@@ -241,13 +245,15 @@ impl Wired {
     ///
     /// Snapshots saved while recording last only as long as this engine:
     /// each recording sees the live network afresh, and the app it records
-    /// may be served at another origin each time.
+    /// may be served at another origin each time. An earlier engine's are
+    /// forgotten when this one's first session starts, so one that opens
+    /// none leaves those of an engine still recording alone.
     pub fn recording_tapes(self) -> Wired {
-        snapshots::forget_recordings(&self.store);
         let slices = slice::Slices::new(self.root.clone());
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),
+            fresh: Some(Arc::new(std::sync::Once::new())),
             ..self
         }
     }
@@ -474,6 +480,9 @@ impl Engine for Wired {
     /// itself, and the fork's partial run must never stand as the test's
     /// baseline nor overwrite its tape.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        if let Some(fresh) = &self.fresh {
+            fresh.call_once(|| snapshots::forget_recordings(&self.store));
+        }
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
