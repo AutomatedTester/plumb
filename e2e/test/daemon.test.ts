@@ -6,7 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { buildOf, runningDaemon, suiteDaemon } from "../src/daemon.ts";
+import { buildOf, onInputs, runningDaemon, suiteDaemon } from "../src/daemon.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "suite-daemon-"));
 after(() => rmSync(dir, { recursive: true }));
@@ -63,6 +63,12 @@ test("a suite starts a daemon in its repository when it has none to use, and onl
   } finally {
     for (const child of children) child.kill();
   }
+});
+
+test("a session says which inputs its suite runs on, as a running daemon cannot know", () => {
+  const hash = `sha256:${"a".repeat(64)}`;
+  assert.deepEqual(onInputs({ test: "x::y" }, { SPUL_DEP_HASH: hash }), { test: "x::y", dep_hash: hash });
+  assert.deepEqual(onInputs({ test: "x::y" }, {}), { test: "x::y" });
 });
 
 test("a daemon that stops before it listens says so", async () => {
