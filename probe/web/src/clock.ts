@@ -28,7 +28,7 @@
 //   worker's) timers. Event timestamps, `document.timeline` and the
 //   compositor's own animations also run on real time and are not reported.
 
-import { clockLink, probeGlobal, type NativeTimers } from "./probe.ts";
+import { clockLink, probeGlobal, type NativeTimers, taskQueue } from "./probe.ts";
 
 /** What the daemon writes into the preload function: `ProbeClockConfig`. */
 export interface ClockConfig {
@@ -103,6 +103,7 @@ export interface ClockWindow {
   cancelIdleCallback?(id: number): void;
   reportError?(error: unknown): void;
   MessageChannel?: typeof MessageChannel;
+  addEventListener?: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   Intl?: typeof Intl;
   navigator?: { serviceWorker?: { register?: (...args: unknown[]) => unknown } };
   document?: { getAnimations?: () => ClockAnimation[]; timeline?: { currentTime: unknown } };
@@ -460,7 +461,7 @@ export function installClockOn(
   // The window's own time, for how long an idle callback has run.
   const realNow = win.performance ? win.performance.now.bind(win.performance) : () => win.Date.now();
   const clock: VirtualClock = new VirtualClock(config.now_ms, {
-    task: task ?? messageTask(win),
+    task: task ?? taskQueue(win),
     report,
     changed: () => link.changed(),
     mark: (reason) => link.mark(reason),
@@ -516,18 +517,6 @@ export function installClockOn(
 /** Takes over this window's clock: the clock probe's preload calls it. */
 export function installClock(send: (m: ClockMessage) => void, config: ClockConfig): VirtualClock {
   return installClockOn(globalThis as unknown as ClockWindow, send, config);
-}
-
-/** A task queue on a MessageChannel: unthrottled, and not a timer. */
-function messageTask(win: ClockWindow): (cb: () => void) => void {
-  const Channel = win.MessageChannel ?? globalThis.MessageChannel;
-  const channel = new Channel();
-  const queue: Array<() => void> = [];
-  channel.port1.onmessage = () => queue.shift()?.();
-  return (cb) => {
-    queue.push(cb);
-    channel.port2.postMessage(null);
-  };
 }
 
 /** `Date` reading the clock: `new Date()`, `Date()` and `Date.now()`. */
