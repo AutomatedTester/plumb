@@ -213,6 +213,7 @@ interface IdleWindow {
   MessageChannel?: typeof MessageChannel;
   top?: unknown;
   closed?: boolean;
+  location?: { href: string };
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
   History?: { prototype: Moves };
   Navigation?: { prototype: Moves };
@@ -479,8 +480,13 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   // not run scripts runs the probe but no tasks, and must post nothing.
   if (win.document?.readyState !== undefined) {
     const end = isChild ? tracker.begin(LOAD) : tracker.loading();
-    if (win.document.readyState === "complete") end();
-    else win.addEventListener("load", end, { once: true });
+    // Between two pages Firefox can show a blank one for a moment, loaded
+    // from the start and with no address yet. It stays busy: the page the
+    // daemon waits for is still to come, and only a hidden one is quick
+    // enough to say it is idle before it goes.
+    const passing = !isChild && win.location?.href === "";
+    if (win.document.readyState !== "complete") win.addEventListener("load", end, { once: true });
+    else if (!passing) end();
   }
 
   const fetch = win.fetch;
