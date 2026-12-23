@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:24d4c19e887f06406781244cbe21b9277eb2afa1cdcb938862b69932d6d5b3f0
+# spul:generated sha256:0ed39a0d12e94b8fc0a7e8144188bb3df81cca31fb09cd8e434ae3ed4db088fa
 name: spul-close-gap
 description: "Find what a code change leaves untested with Spul, and turn each gap into a test that fails when the code is broken. Use after changing an app's code, before calling the change done."
 license: Apache-2.0
@@ -128,7 +128,7 @@ and stop it at the end.
 function in a copy of the repository and runs its tests, with the daemon's
 environment and the databases and services the tests always use. What it breaks
 may be the check that stops a test from deleting something. To use others, see
-https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md.
+https://github.com/AutomatedTester/spul/blob/trunk/docs/adopting.md.
 
 ```sh
 spul graph gaps --base <base> --lists '["unverified"]' --json
