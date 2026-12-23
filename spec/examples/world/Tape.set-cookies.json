@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "npm:@plumb/e2e::sign in",
+  "test": "npm:@spul/e2e::sign in",
   "recorded_at": "2026-12-20T15:00:00Z",
   "entries": [
     {

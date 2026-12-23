@@ -1,5 +1,5 @@
-// The live view: a read-only timeline viewer, and the app Plumb tests itself
-// against. Every control has a role and an accessible name so Plumb can find
+// The live view: a read-only timeline viewer, and the app Spul tests itself
+// against. Every control has a role and an accessible name so Spul can find
 // it by meaning.
 export { TITLE, initial, loaded, update, render, parseHash, formatHash, type State } from "./view.ts";
 export * from "./model.ts";

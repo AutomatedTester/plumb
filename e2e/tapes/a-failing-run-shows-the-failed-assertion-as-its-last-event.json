@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::a failing run shows the failed assertion as its last event",
+  "test": "@spul/e2e::a failing run shows the failed assertion as its last event",
   "recorded_at": "2026-12-22T11:34:41Z",
   "entries": [
     {

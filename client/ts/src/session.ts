@@ -23,34 +23,34 @@ import type {
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
-/** Anything that can make a protocol call: a PlumbClient, or a fake in tests. */
+/** Anything that can make a protocol call: a SpulClient, or a fake in tests. */
 export interface Caller {
   call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]>;
 }
 
 /** The daemon judged the app wrong: an action or assertion failed. */
-export class PlumbFailure extends Error {
+export class SpulFailure extends Error {
   readonly events: number[];
   constructor(detail: string, events: number[] = []) {
     super(detail);
-    this.name = "PlumbFailure";
+    this.name = "SpulFailure";
     this.events = events;
   }
 }
 
-/** Plumb itself failed. This is neither a pass nor a fail of the app. */
-export class PlumbToolError extends Error {
+/** Spul itself failed. This is neither a pass nor a fail of the app. */
+export class SpulToolError extends Error {
   readonly events: number[];
   constructor(detail: string, events: number[] = []) {
     super(detail);
-    this.name = "PlumbToolError";
+    this.name = "SpulToolError";
     this.events = events;
   }
 }
 
 function verdict(outcome: Outcome, detail: string, events?: number[]): void {
-  if (outcome === "fail") throw new PlumbFailure(detail, events);
-  if (outcome === "tool_error") throw new PlumbToolError(detail, events);
+  if (outcome === "fail") throw new SpulFailure(detail, events);
+  if (outcome === "tool_error") throw new SpulToolError(detail, events);
 }
 
 function assertion(result: AssertResult): AssertResult {
@@ -263,7 +263,7 @@ export class Session {
 
   /** Sends one request in at the edge of the session's slice, through the
    * world, and resolves once the whole slice has settled. A connection the
-   * service refused or reset is its failure, and throws PlumbFailure. See
+   * service refused or reset is its failure, and throws SpulFailure. See
    * spec/services.md. */
   async send(
     service: string,
@@ -272,7 +272,7 @@ export class Session {
     const params: HttpSendParams = { session: this.id, service, ...request };
     const result = await this.caller.call("http.send", params);
     if (result.outcome === "failed") {
-      throw new PlumbFailure(`${request.method} ${request.path} to ${service}: ${result.failure}`, [result.seq]);
+      throw new SpulFailure(`${request.method} ${request.path} to ${service}: ${result.failure}`, [result.seq]);
     }
     return result;
   }

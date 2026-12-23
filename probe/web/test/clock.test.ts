@@ -245,7 +245,7 @@ test("a timer that throws is reported and the advance goes on", async () => {
   assert.equal((p.errors[0] as Error).message, "boom");
 });
 
-test("the probe answers clock.advance and clock.now on __plumbProbe", async () => {
+test("the probe answers clock.advance and clock.now on __spulProbe", async () => {
   const p = installed();
   p.win.setTimeout(() => {}, 100);
   const probe = probeGlobal(p.win);

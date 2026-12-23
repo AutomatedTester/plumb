@@ -1,6 +1,6 @@
 // Writes generated/<name>.js for each probe: src/<name>.ts and what it
 // imports (the tree probe uses the Selenium atoms) bundled by esbuild into
-// one plain script that defines `var __plumb<Name>` with the module's
+// one plain script that defines `var __spul<Name>` with the module's
 // exports. The daemon embeds the files and runs them inside its BiDi
 // preload functions.
 // Run with `npm run bundle -w probe/web`.
@@ -13,8 +13,8 @@ import { build } from "esbuild";
 export const PROBES = ["tree", "idle", "clock"] as const;
 export type Probe = (typeof PROBES)[number];
 
-/** The global each probe's bundle defines, such as `__plumbTree`. */
-export const globalName = (name: Probe) => `__plumb${name[0]!.toUpperCase()}${name.slice(1)}`;
+/** The global each probe's bundle defines, such as `__spulTree`. */
+export const globalName = (name: Probe) => `__spul${name[0]!.toUpperCase()}${name.slice(1)}`;
 
 const ATOMS_NOTICE = `//
 // Includes @selenium/atoms, licensed under the Apache License, Version 2.0

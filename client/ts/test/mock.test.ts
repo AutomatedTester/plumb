@@ -1,13 +1,13 @@
 // End to end across languages: the TypeScript client against the Rust mock
-// server. CI builds the binary and sets PLUMB_BIN; locally, run
-// `cargo build -p plumb` and set PLUMB_BIN=target/debug/plumb.
+// server. CI builds the binary and sets SPUL_BIN; locally, run
+// `cargo build -p spul` and set SPUL_BIN=target/debug/spul.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { PlumbClient, PlumbError } from "../src/index.ts";
+import { SpulClient, SpulError } from "../src/index.ts";
 
-const bin = process.env["PLUMB_BIN"];
+const bin = process.env["SPUL_BIN"];
 const children: ChildProcess[] = [];
 after(() => children.forEach((c) => c.kill()));
 
@@ -22,8 +22,8 @@ async function startMock(): Promise<string> {
   throw new Error("mock server exited before listening");
 }
 
-test("the client talks to the Rust mock server", { skip: bin ? false : "set PLUMB_BIN to run" }, async () => {
-  const client = await PlumbClient.connect(await startMock());
+test("the client talks to the Rust mock server", { skip: bin ? false : "set SPUL_BIN to run" }, async () => {
+  const client = await SpulClient.connect(await startMock());
   try {
     const { session } = await client.call("session.new", {});
     assert.equal(session, "mock-session-1");
@@ -31,7 +31,7 @@ test("the client talks to the Rust mock server", { skip: bin ? false : "set PLUM
     assert.equal(tree.root.children[0]?.name, "Payment");
     await assert.rejects(
       client.call("act.perform", { session, intent: "tap", locator: { handle: "" } }),
-      (e: unknown) => e instanceof PlumbError && e.kind === "invalid_params",
+      (e: unknown) => e instanceof SpulError && e.kind === "invalid_params",
     );
   } finally {
     client.close();

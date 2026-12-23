@@ -5,7 +5,7 @@
 // asks for the gaps again.
 import { readAll } from "./handles.ts";
 import type { Capability, GapFinding, NextCall, RunResult, SessionForkParams, SessionPromoteResult } from "./protocol.ts";
-import { PlumbToolError, Session, type Caller } from "./session.ts";
+import { SpulToolError, Session, type Caller } from "./session.ts";
 
 export interface Script {
   /** The revision to compare against, as graph.gaps takes it. */
@@ -47,13 +47,13 @@ export async function closeFinding(caller: Caller, script: Script): Promise<Clos
   let promoted: SessionPromoteResult;
   try {
     if (session.capabilities !== undefined && !session.capabilities.includes("promote")) {
-      throw new PlumbToolError(
+      throw new SpulToolError(
         `the session for ${finding.id} was granted ${session.capabilities.join(", ") || "nothing"}, not promote, ` +
           "so its test could not be written: grant promote to the session that recorded the run",
       );
     }
     if (session.snapshot?.restored) {
-      throw new PlumbToolError(
+      throw new SpulToolError(
         `the session for ${finding.id} was restored from snapshot ${session.snapshot.name}, which only this machine has, ` +
           "so its test could not be written: start it for a test whose world names no snapshot",
       );
@@ -85,7 +85,7 @@ async function unexercised(caller: Caller, base: string | undefined): Promise<{ 
   // Only one list was asked for, so every handle continues it.
   const rest = await readAll<unknown>(caller, reply.handles);
   for (const item of rest) {
-    if (!isFinding(item)) throw new PlumbToolError(`graph.gaps left a handle to ${JSON.stringify(item)}, which is not a finding`);
+    if (!isFinding(item)) throw new SpulToolError(`graph.gaps left a handle to ${JSON.stringify(item)}, which is not a finding`);
   }
   return { base: reply.base, findings: [...(reply.unexercised ?? []), ...(rest as GapFinding[])] };
 }
@@ -102,7 +102,7 @@ function start(caller: Caller, next: NextCall[], test: string | undefined): Prom
   if (call?.method === "session.fork") {
     const { run, seq, capabilities } = call.params ?? {};
     if (typeof run !== "string" || typeof seq !== "number" || !Number.isInteger(seq)) {
-      return Promise.reject(new PlumbToolError(`graph.gaps suggested a session.fork without a run and an event: ${JSON.stringify(call.params)}`));
+      return Promise.reject(new SpulToolError(`graph.gaps suggested a session.fork without a run and an event: ${JSON.stringify(call.params)}`));
     }
     const params: SessionForkParams = { run, seq };
     if (Array.isArray(capabilities)) params.capabilities = capabilities as Capability[];

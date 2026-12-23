@@ -1,5 +1,5 @@
-// @live plumb-daemon: the daemon that runs this test's app in its world.
-// Promoted by session.promote from run r-example: `plumb query r-example`, or the live view at #run=r-example.
+// @live spul-daemon: the daemon that runs this test's app in its world.
+// Promoted by session.promote from run r-example: `spul query r-example`, or the live view at #run=r-example.
 import { expect, promoted } from "../src/index.ts";
 
 promoted(

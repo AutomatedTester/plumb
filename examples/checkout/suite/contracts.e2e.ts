@@ -1,4 +1,4 @@
-// @live plumb-daemon: a real Plumb daemon runs one service at a time, sent the requests its tapes hold.
+// @live spul-daemon: a real Spul daemon runs one service at a time, sent the requests its tapes hold.
 // The services' contracts with each other and with the page. `npm run e2e`
 // runs this file first and stops if it fails, so a service that changed the
 // shape of what it says is reported by its contract and not by a client test.

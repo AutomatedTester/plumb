@@ -316,20 +316,20 @@ function isGecko(win: IdleWindow): boolean {
 }
 
 /** What a frame's probe posts to the top window for each committing input. */
-const FORWARDED_INPUT = { plumbInput: true } as const;
+const FORWARDED_INPUT = { spulInput: true } as const;
 
 function isForwardedInput(data: unknown): boolean {
   return (
     typeof data === "object" &&
     data !== null &&
-    (data as Record<string, unknown>)["plumbInput"] === true
+    (data as Record<string, unknown>)["spulInput"] === true
   );
 }
 
 /** A frame's pending reasons, as it posts them to the top window. */
 function frameState(data: unknown): string[] | undefined {
   if (typeof data !== "object" || data === null) return undefined;
-  const reasons = (data as Record<string, unknown>)["plumbFrame"];
+  const reasons = (data as Record<string, unknown>)["spulFrame"];
   return Array.isArray(reasons) && reasons.every((r) => typeof r === "string")
     ? (reasons as string[])
     : undefined;
@@ -342,8 +342,8 @@ export interface TopWindow {
 
 /**
  * The `send` for a tracker in a frame, which never uses the shared channel.
- * An input mark becomes `{plumbInput: true}`, which the top marks as its
- * own input; every other report becomes `{plumbFrame: reasons}`, the
+ * An input mark becomes `{spulInput: true}`, which the top marks as its
+ * own input; every other report becomes `{spulFrame: reasons}`, the
  * frame's pending work, empty when it is quiet. Posting works across
  * origins. If the top's probe is not installed (mid-navigation), the post
  * is lost.
@@ -352,7 +352,7 @@ export function frameSender(top: TopWindow): (m: IdleMessage) => void {
   return (m) => {
     const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
     top.postMessage(
-      mark ? FORWARDED_INPUT : { plumbFrame: m.type === "busy" ? m.reasons : [] },
+      mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
       "*",
     );
   };
@@ -1073,7 +1073,7 @@ export function startIdle(
   return tracker;
 }
 
-/** The part of `globalThis.__plumbProbe` the idle probe adds to. */
+/** The part of `globalThis.__spulProbe` the idle probe adds to. */
 export type ProbeHandlers = ProbeGlobal;
 
 /**

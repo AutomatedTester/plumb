@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: a code the shop does not know is refused by name",
+  "test": "@spul/checkout::client: a code the shop does not know is refused by name",
   "recorded_at": "2026-12-23T08:37:35Z",
   "entries": [
     {

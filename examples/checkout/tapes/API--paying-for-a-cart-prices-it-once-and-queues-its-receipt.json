@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::API: paying for a cart prices it once and queues its receipt",
+  "test": "@spul/checkout::API: paying for a cart prices it once and queues its receipt",
   "recorded_at": "2026-12-23T08:38:08Z",
   "entries": [
     {

@@ -1,0 +1,273 @@
+mod common;
+
+use std::{collections::HashMap, path::Path, process::Command};
+
+use common::run;
+use spul_diverge::baseline::{accepted, Ancestry, Git};
+use spul_protocol::{
+    timeline::{Run, RunOutcome},
+    tool::ToolResult,
+};
+
+/// A linear history c0 <- c1 <- c2 <- c3, plus a side branch s1 off c1.
+struct History(HashMap<&'static str, Vec<&'static str>>);
+
+impl History {
+    fn new() -> History {
+        History(HashMap::from([
+            ("c0", vec!["c0"]),
+            ("c1", vec!["c1", "c0"]),
+            ("c2", vec!["c2", "c1", "c0"]),
+            ("c3", vec!["c3", "c2", "c1", "c0"]),
+            ("s1", vec!["s1", "c1", "c0"]),
+        ]))
+    }
+}
+
+impl Ancestry for History {
+    fn distance(&self, ancestor: &str, commit: &str) -> ToolResult<Option<u64>> {
+        Ok(self
+            .0
+            .get(commit)
+            .and_then(|line| line.iter().position(|c| *c == ancestor))
+            .map(|d| d as u64))
+    }
+}
+
+fn at(id: &str, test: &str, commit: &str, outcome: RunOutcome, started: &str) -> Run {
+    Run {
+        test: Some(test.into()),
+        commit: Some(commit.into()),
+        started_at: format!("2026-12-20T{started}Z"),
+        ..run(id, outcome)
+    }
+}
+
+#[test]
+fn the_last_passing_run_of_the_test_at_the_nearest_ancestor_commit() {
+    let me = at("r9", "t", "c3", RunOutcome::Fail, "12:00:00");
+    let runs = vec![
+        at("r1", "t", "c0", RunOutcome::Pass, "09:00:00"),
+        at("r2", "t", "c1", RunOutcome::Pass, "10:00:00"),
+        at("r3", "t", "c1", RunOutcome::Pass, "10:30:00"),
+        at("r4", "t", "c2", RunOutcome::Fail, "11:00:00"),
+        at("r5", "other", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r6", "t", "s1", RunOutcome::Pass, "11:30:00"),
+        me.clone(),
+    ];
+    let found = accepted(&me, &runs, &History::new()).unwrap();
+    assert_eq!(found.map(|r| r.id.as_str()), Some("r3"));
+}
+
+#[test]
+fn a_passing_run_at_the_same_commit_is_the_nearest() {
+    let me = at("r9", "t", "c2", RunOutcome::Fail, "12:00:00");
+    let runs = vec![
+        at("r1", "t", "c1", RunOutcome::Pass, "11:00:00"),
+        at("r2", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        me.clone(),
+    ];
+    let found = accepted(&me, &runs, &History::new()).unwrap();
+    assert_eq!(found.map(|r| r.id.as_str()), Some("r2"));
+}
+
+#[test]
+fn the_run_is_never_its_own_baseline() {
+    let me = at("r9", "t", "c2", RunOutcome::Pass, "12:00:00");
+    let found = accepted(&me, std::slice::from_ref(&me), &History::new()).unwrap();
+    assert_eq!(found, None);
+}
+
+#[test]
+fn no_baseline_without_a_test_a_commit_or_a_passing_ancestor() {
+    let runs = vec![at("r1", "t", "c3", RunOutcome::Pass, "09:00:00")];
+    let me = at("r9", "t", "c1", RunOutcome::Fail, "12:00:00");
+    assert_eq!(accepted(&me, &runs, &History::new()).unwrap(), None);
+    let mut untested = at("r9", "t", "c3", RunOutcome::Fail, "12:00:00");
+    untested.test = None;
+    assert_eq!(accepted(&untested, &runs, &History::new()).unwrap(), None);
+    let mut uncommitted = at("r9", "t", "c3", RunOutcome::Fail, "12:00:00");
+    uncommitted.commit = None;
+    assert_eq!(
+        accepted(&uncommitted, &runs, &History::new()).unwrap(),
+        None
+    );
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn git_counts_commits_back_to_an_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q"]);
+    let mut commits = vec![];
+    for i in 0..3 {
+        git(
+            d,
+            &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")],
+        );
+        commits.push(git(d, &["rev-parse", "HEAD"]));
+    }
+    git(d, &["checkout", "-q", "-b", "side", &commits[0]]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "s1"]);
+    let side = git(d, &["rev-parse", "HEAD"]);
+
+    let g = Git::new(d);
+    assert_eq!(g.distance(&commits[0], &commits[2]).unwrap(), Some(2));
+    assert_eq!(g.distance(&commits[2], &commits[2]).unwrap(), Some(0));
+    assert_eq!(g.distance(&commits[2], &commits[0]).unwrap(), None);
+    assert_eq!(g.distance(&side, &commits[2]).unwrap(), None);
+    let unknown = "0".repeat(40);
+    assert_eq!(g.distance(&unknown, &commits[2]).unwrap(), None);
+}
+
+#[test]
+fn runs_started_in_the_same_second_go_by_their_order_in_the_store() {
+    let me = at("r10", "t", "c2", RunOutcome::Fail, "12:00:00");
+    let runs = vec![
+        at("r8", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r9", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r11", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        me.clone(),
+    ];
+    let found = accepted(&me, &runs, &History::new()).unwrap();
+    assert_eq!(found.map(|r| r.id.as_str()), Some("r11"));
+}
+
+#[test]
+fn git_takes_only_full_commit_ids_never_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+    let c0 = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["commit", "-q", "--allow-empty", "-m", "c1"]);
+    let c1 = git(d, &["rev-parse", "HEAD"]);
+    // A branch whose name is hex: never chosen by name.
+    git(d, &["branch", "cafe", &c0]);
+    let g = Git::new(d);
+    for name in ["cafe", "HEAD", "--all", &c0[..12], &c0.to_uppercase()] {
+        assert_eq!(g.distance(name, &c1).unwrap(), None, "{name}");
+    }
+    assert_eq!(g.distance(&c0, &c1).unwrap(), Some(1));
+}
+
+#[test]
+fn git_failing_is_a_tool_error_not_no_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = Git::new(dir.path().join("not-a-repo"));
+    let (a, b) = ("1".repeat(40), "2".repeat(40));
+    assert!(g.distance(&a, &b).is_err());
+}
+
+#[test]
+fn git_names_the_commit_checked_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert_eq!(Git::new(d).head(), None);
+    git(d, &["init", "-q"]);
+    assert_eq!(Git::new(d).head(), None, "no commit yet");
+    git(d, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+    let c0 = git(d, &["rev-parse", "HEAD"]);
+    assert_eq!(Git::new(d).head(), Some(c0));
+}
+
+#[test]
+fn git_names_no_commit_when_tracked_files_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    git(d, &["add", "a.txt"]);
+    git(d, &["commit", "-q", "-m", "c0"]);
+    let c0 = git(d, &["rev-parse", "HEAD"]);
+    // An untracked file is not part of what was built from the commit.
+    std::fs::write(d.join("scratch.txt"), "s").unwrap();
+    assert_eq!(Git::new(d).clean_head(), Some(c0));
+    std::fs::write(d.join("a.txt"), "changed").unwrap();
+    assert_eq!(Git::new(d).clean_head(), None);
+}
+
+// ---------------------------------------------------------------- pruning
+
+use spul_diverge::baseline::superseded;
+
+fn ids<'a>(runs: impl IntoIterator<Item = &'a Run>) -> Vec<&'a str> {
+    runs.into_iter().map(|r| r.id.as_str()).collect()
+}
+
+#[test]
+fn only_passes_behind_the_last_two_of_a_test_at_a_commit_are_superseded() {
+    let runs = vec![
+        at("r1", "t", "c2", RunOutcome::Pass, "09:00:00"),
+        at("r2", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        at("r3", "t", "c2", RunOutcome::Pass, "11:00:00"),
+        at("r4", "t", "c2", RunOutcome::Pass, "12:00:00"),
+        at("r5", "t", "c2", RunOutcome::Fail, "08:00:00"),
+        at("r6", "u", "c2", RunOutcome::Pass, "08:00:00"),
+        at("r7", "t", "c1", RunOutcome::Pass, "08:00:00"),
+        at("r8", "t", "c2", RunOutcome::ToolError, "07:00:00"),
+    ];
+    assert_eq!(ids(superseded(&runs)), ["r1", "r2"]);
+}
+
+#[test]
+fn superseded_orders_runs_as_the_baseline_does() {
+    // Same second: the later run in the store is the later run. Fractions
+    // and offsets compare as instants.
+    let runs = vec![
+        at("x", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        at("y", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        at("z", "t", "c2", RunOutcome::Pass, "10:00:00"),
+        Run {
+            started_at: "2026-12-20T11:00:00+02:00".into(),
+            ..at("w", "t", "c2", RunOutcome::Pass, "00:00:00")
+        },
+        at("v", "t", "c2", RunOutcome::Pass, "10:00:00.5"),
+    ];
+    // By instant: w (09:00Z) < x = y = z (10:00Z) < v (10:00:00.5Z).
+    assert_eq!(ids(superseded(&runs)), ["x", "y", "w"]);
+}
+
+#[test]
+fn removing_superseded_runs_never_changes_an_accepted_baseline() {
+    let commits = ["c0", "c1", "c2", "c3", "s1"];
+    let outcomes = [RunOutcome::Pass, RunOutcome::Fail, RunOutcome::Pass];
+    let times = ["09:00:00", "09:00:00", "10:00:00", "08:30:00"];
+    let mut runs = vec![];
+    for i in 0..60 {
+        runs.push(at(
+            &format!("r{i:02}"),
+            ["t", "u"][i % 2],
+            commits[i % 5],
+            outcomes[i % 3],
+            times[i % 4],
+        ));
+    }
+    let gone: Vec<String> = superseded(&runs).iter().map(|r| r.id.clone()).collect();
+    assert!(!gone.is_empty());
+    let kept: Vec<Run> = runs
+        .iter()
+        .filter(|r| !gone.contains(&r.id))
+        .cloned()
+        .collect();
+    let h = History::new();
+    for run in &kept {
+        let before = accepted(run, &runs, &h).unwrap().map(|r| r.id.clone());
+        let after = accepted(run, &kept, &h).unwrap().map(|r| r.id.clone());
+        assert_eq!(before, after, "{}", run.id);
+    }
+}

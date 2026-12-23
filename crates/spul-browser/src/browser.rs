@@ -1,0 +1,1957 @@
+//! A daemon-owned headless browser, driven over WebDriver BiDi.
+//!
+//! Spul drives two browsers, chosen by [`BrowserKind`]:
+//!
+//! - **Chrome**: [`Browser::launch`] starts chromedriver and opens a
+//!   BiDi-only session on its `ws://…/session` endpoint (no WebDriver
+//!   classic HTTP).
+//! - **Firefox**: Firefox speaks BiDi itself, so [`Browser::launch`] starts
+//!   it with its own BiDi server (`--remote-debugging-port`) and opens a
+//!   BiDi-only session there. geckodriver offers no BiDi-only session, so
+//!   it is needed only for clients that start their session over classic
+//!   WebDriver HTTP (see `classic.rs`).
+//!
+//! Either way the session drives the first top-level browsing context.
+//!
+//! # The probe contract, as the browser side sees it
+//!
+//! - [`BrowserSession::add_preload_script`] takes a JavaScript function
+//!   declaration. It runs before any page script on every load and is
+//!   called with one argument: a function that sends a message to the
+//!   daemon on the `spul.probe` BiDi channel ([`PROBE_CHANNEL`]). Each
+//!   message is a plain object matching `ProbeMessage` in the protocol
+//!   schema.
+//! - [`BrowserSession::probe_call`] calls
+//!   `globalThis.__spulProbe.call(command)` in the page and returns what it
+//!   returns (or resolves to), which must be JSON-serialisable.
+
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+use spul_protocol::{
+    protocol::{ProbeCommand, ProbeMessage},
+    tool::{ToolError, ToolResult},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, Mutex},
+    time::timeout,
+};
+
+use crate::{
+    bidi::{BidiClient, BidiEvent},
+    leaving::{self, Navigations},
+    BrowserSession,
+};
+
+/// The BiDi channel the in-page probe sends on. Matches `CHANNEL` in
+/// `probe/web`.
+pub const PROBE_CHANNEL: &str = "spul.probe";
+
+/// Calls the probe's hook with a command passed as JSON text and returns
+/// its reply as JSON text, so no value is cut short by BiDi's
+/// serialisation depth.
+const PROBE_CALL: &str = "(json) => {\
+    if (typeof globalThis.__spulProbe?.call !== 'function') \
+      throw new Error('there is no probe in this document');\
+    return Promise.resolve(globalThis.__spulProbe.call(JSON.parse(json)))\
+      .then((reply) => JSON.stringify(reply === undefined ? null : reply));\
+    }";
+
+/// Wraps a preload script so that every probe of a page sends over one link,
+/// which [`RECONNECT`] can renew: a page that the back-forward cache puts
+/// aside loses its BiDi channels for good. What the page says from then on is
+/// kept for its new channel.
+fn over_the_link(source: &str) -> String {
+    format!(
+        "(send) => {{\
+           if (!globalThis.__spulLink) {{\
+             const link = {{ send, kept: undefined }};\
+             Object.defineProperty(globalThis, '__spulLink', {{ value: link }});\
+             addEventListener('pagehide', (e) => {{\
+               if (e.persisted) link.kept ??= [];\
+             }}, {{ capture: true, passive: true }});\
+           }}\
+           const link = globalThis.__spulLink;\
+           return ({source}\n)((message) => {{\
+             link.kept?.push(message);\
+             link.send(message);\
+           }});\
+         }}"
+    )
+}
+
+/// Gives a page that was shown again a new channel, and sends what it kept.
+/// Any other page keeps the channel it has.
+const RECONNECT: &str = "(send) => {\
+    const link = globalThis.__spulLink;\
+    if (!link?.kept) return;\
+    const kept = link.kept;\
+    Object.assign(link, { send, kept: undefined });\
+    kept.forEach((message) => send(message));\
+    }";
+
+/// The channel a probe's `send` posts to.
+fn probe_channel() -> Value {
+    json!({"type": "channel", "value": {
+        "channel": PROBE_CHANNEL,
+        "serializationOptions": {"maxObjectDepth": null},
+    }})
+}
+
+/// Calls the probe hook in one browsing context with a command.
+fn probe_call_params(context: &str, command: &Value) -> Value {
+    json!({
+        "functionDeclaration": PROBE_CALL,
+        "arguments": [{"type": "string", "value": command.to_string()}],
+        "target": {"context": context},
+        "awaitPromise": true,
+    })
+}
+
+/// The windows of a document's frame elements, in document order.
+const FRAME_WINDOWS: &str =
+    "() => Array.from(document.querySelectorAll('iframe, frame'), (f) => f.contentWindow)";
+
+/// Which browser Spul drives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BrowserKind {
+    /// Chrome or Chromium, through chromedriver.
+    #[default]
+    Chrome,
+    /// Firefox, over its own BiDi server (geckodriver for classic clients).
+    Firefox,
+}
+
+impl BrowserKind {
+    /// Every browser Spul can drive.
+    pub const ALL: [BrowserKind; 2] = [BrowserKind::Chrome, BrowserKind::Firefox];
+
+    /// Reads a browser's name as `SPUL_BROWSER` spells it: `chrome` (or
+    /// `chromium`) or `firefox`, in any case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chromium" => Some(Self::Chrome),
+            "firefox" => Some(Self::Firefox),
+            _ => None,
+        }
+    }
+
+    /// The browser's name, as [`BrowserKind::from_name`] reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+        }
+    }
+
+    /// The capabilities key that holds this browser's own options.
+    fn options_key(self) -> &'static str {
+        match self {
+            Self::Chrome => "goog:chromeOptions",
+            Self::Firefox => "moz:firefoxOptions",
+        }
+    }
+
+    /// The argument that makes this browser headless.
+    fn headless_arg(self) -> &'static str {
+        match self {
+            Self::Chrome => "--headless=new",
+            Self::Firefox => "-headless",
+        }
+    }
+
+    /// The WebDriver server for classic clients.
+    pub(crate) fn driver_name(self) -> &'static str {
+        match self {
+            Self::Chrome => "chromedriver",
+            Self::Firefox => "geckodriver",
+        }
+    }
+}
+
+impl fmt::Display for BrowserKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Which browser to start, where to find it, and how to start it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchOptions {
+    /// Which browser.
+    pub browser: BrowserKind,
+    /// The WebDriver server: chromedriver, whose major version must match
+    /// Chrome's and which every Chrome session needs, or geckodriver, which
+    /// only classic WebDriver clients of Firefox need.
+    pub driver: Option<PathBuf>,
+    /// The browser binary. For Chrome, `None` lets chromedriver find it;
+    /// Firefox has to be named.
+    pub binary: Option<PathBuf>,
+    /// Extra browser arguments, after the one that makes it headless.
+    pub args: Vec<String>,
+}
+
+impl LaunchOptions {
+    /// Options for Chrome through `chromedriver`.
+    pub fn chrome(chromedriver: impl Into<PathBuf>) -> Self {
+        Self {
+            browser: BrowserKind::Chrome,
+            driver: Some(chromedriver.into()),
+            binary: None,
+            args: Vec::new(),
+        }
+    }
+
+    /// Options for the Firefox at `binary`.
+    pub fn firefox(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            browser: BrowserKind::Firefox,
+            driver: None,
+            binary: Some(binary.into()),
+            args: Vec::new(),
+        }
+    }
+
+    /// Reads the environment, as [`LaunchOptions::try_from_env`] does.
+    /// `None` when the browser it names cannot be found.
+    pub fn from_env() -> Option<Self> {
+        Self::try_from_env().ok()
+    }
+
+    /// Reads `SPUL_BROWSER` (`chrome`, the default, or `firefox`), then
+    /// that browser's settings:
+    ///
+    /// - Chrome: `SPUL_CHROMEDRIVER` (default: `chromedriver` on `PATH`,
+    ///   required), `SPUL_CHROME` and `SPUL_CHROME_ARGS`.
+    /// - Firefox: `SPUL_FIREFOX` (default: `firefox` on `PATH`, required),
+    ///   `SPUL_GECKODRIVER` (default: `geckodriver` on `PATH`, if there is
+    ///   one) and `SPUL_FIREFOX_ARGS`.
+    ///
+    /// Arguments are space separated. The error says what is missing.
+    pub fn try_from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var_os(name), on_path)
+    }
+
+    fn from_vars(
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+        on_path: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let browser = match var("SPUL_BROWSER") {
+            None => BrowserKind::Chrome,
+            Some(name) => {
+                let name = name.to_string_lossy();
+                BrowserKind::from_name(&name).ok_or_else(|| {
+                    format!("SPUL_BROWSER is {name:?}; Spul drives \"chrome\" or \"firefox\"")
+                })?
+            }
+        };
+        let path = |var_name: &str, program: &str| {
+            var(var_name)
+                .map(PathBuf::from)
+                .or_else(|| on_path(program))
+        };
+        let args = |var_name: &str| -> Vec<String> {
+            var(var_name)
+                .map(|args| {
+                    args.to_string_lossy()
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok(match browser {
+            BrowserKind::Chrome => Self {
+                browser,
+                driver: Some(path("SPUL_CHROMEDRIVER", "chromedriver").ok_or(
+                    "no chromedriver: set SPUL_CHROMEDRIVER to a chromedriver matching your \
+                     Chrome (and SPUL_CHROME to that Chrome)",
+                )?),
+                binary: var("SPUL_CHROME").map(PathBuf::from),
+                args: args("SPUL_CHROME_ARGS"),
+            },
+            BrowserKind::Firefox => Self {
+                browser,
+                driver: path("SPUL_GECKODRIVER", "geckodriver"),
+                binary: Some(
+                    path("SPUL_FIREFOX", "firefox")
+                        .ok_or("no Firefox: set SPUL_FIREFOX to a Firefox binary")?,
+                ),
+                args: args("SPUL_FIREFOX_ARGS"),
+            },
+        })
+    }
+
+    /// The WebDriver server for classic clients, or why there is none.
+    pub(crate) fn driver(&self) -> ToolResult<&Path> {
+        self.driver.as_deref().ok_or_else(|| {
+            internal(match self.browser {
+                BrowserKind::Chrome => "no chromedriver: set SPUL_CHROMEDRIVER",
+                BrowserKind::Firefox => {
+                    "classic WebDriver sessions of Firefox need geckodriver: set SPUL_GECKODRIVER"
+                }
+            })
+        })
+    }
+
+    /// Adds Spul's browser settings to the capabilities of a `session.new`
+    /// sent over BiDi to the browser [`start_bidi_server`] started.
+    ///
+    /// Chrome is started by chromedriver, so its settings go in the
+    /// capabilities. Firefox is already running with Spul's settings, and
+    /// ignores `moz:firefoxOptions` here, so the capabilities pass as they
+    /// are.
+    pub(crate) fn apply(&self, capabilities: &mut Value) {
+        match self.browser {
+            BrowserKind::Chrome => self.apply_for_driver(capabilities),
+            BrowserKind::Firefox => {
+                if !capabilities.is_object() {
+                    *capabilities = json!({});
+                }
+            }
+        }
+    }
+
+    /// Adds Spul's browser settings to the capabilities of a classic new
+    /// session sent to chromedriver or geckodriver: headless, the extra
+    /// arguments, and Spul's binary.
+    pub(crate) fn apply_for_driver(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let key = self.browser.options_key();
+        let in_first_match = capabilities["firstMatch"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c.get(key).is_some()));
+        if in_first_match {
+            // A driver refuses a key in both alwaysMatch and firstMatch,
+            // so extend each firstMatch entry instead.
+            for entry in capabilities["firstMatch"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                self.extend(entry);
+            }
+        } else {
+            if !capabilities["alwaysMatch"].is_object() {
+                capabilities["alwaysMatch"] = json!({});
+            }
+            self.extend(&mut capabilities["alwaysMatch"]);
+        }
+    }
+
+    /// Adds Spul's settings to one capabilities object's browser options.
+    /// The browser is always headless: it belongs to the daemon, not to a
+    /// desktop.
+    fn extend(&self, capabilities: &mut Value) {
+        if !capabilities.is_object() {
+            *capabilities = json!({});
+        }
+        let options = &mut capabilities[self.browser.options_key()];
+        if !options.is_object() {
+            *options = json!({});
+        }
+        if !options["args"].is_array() {
+            options["args"] = json!([]);
+        }
+        if let Some(args) = options["args"].as_array_mut() {
+            args.push(json!(self.browser.headless_arg()));
+            args.extend(self.args.iter().map(|a| json!(a)));
+        }
+        // Spul's configured browser wins: the browser belongs to the
+        // daemon, and a client should not choose what program it runs.
+        if let Some(binary) = &self.binary {
+            options["binary"] = json!(binary);
+        }
+    }
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// A daemon-owned headless browser with one top-level browsing context.
+/// Dropping it without [`Browser::close`] kills the browser and its driver.
+///
+/// Probe messages are buffered from launch, across navigations, until
+/// [`BrowserSession::next_probe_message`] reads them. They are sorted from
+/// the connection's other events as they arrive, so no amount of other
+/// traffic (network, console) crowds them out.
+#[derive(Debug)]
+pub struct Browser {
+    kind: BrowserKind,
+    pid: Option<u32>,
+    bidi: BidiClient,
+    context: String,
+    probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    navigations: Mutex<Navigations>,
+    realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    opened: Opened,
+    /// Which frame input goes to.
+    input: crate::input::Router,
+    // Field order matters: the browser is stopped before its driver.
+    browser: BrowserGuard,
+    server: BidiServer,
+}
+
+/// Stops the browser when dropped, unless the session ended cleanly. Chrome
+/// outlives a killed chromedriver, and Firefox a killed geckodriver, so it
+/// has to be stopped directly.
+#[derive(Debug)]
+pub(crate) struct BrowserGuard {
+    pid: Option<u32>,
+}
+
+impl BrowserGuard {
+    /// Guards the browser that a `session.new` result names.
+    pub(crate) fn from_session(session: &Value) -> Self {
+        Self {
+            pid: session_pid(session),
+        }
+    }
+
+    /// Guards the browser a `session.new` result names, unless `server`
+    /// is that browser: then the server owns its process, and a second
+    /// kill by pid could reach a process that reused it.
+    pub(crate) fn for_session_on(server: &BidiServer, session: &Value) -> Self {
+        let mut guard = Self::from_session(session);
+        if server.kind == BrowserKind::Firefox {
+            guard.disarm();
+        }
+        guard
+    }
+
+    /// A guard that stops nothing.
+    pub(crate) fn none() -> Self {
+        Self { pid: None }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    /// Stops the browser now, if this guard would, and waits a while for
+    /// it to exit, so that its profile can be removed.
+    pub(crate) async fn stop(self) {
+        let pid = self.pid;
+        drop(self);
+        if let Some(pid) = pid {
+            let _ = tokio::task::spawn_blocking(move || wait_until_gone(pid)).await;
+        }
+    }
+}
+
+/// How long a browser asked to stop may take to exit before it is killed,
+/// and then how long it may take to die.
+const BROWSER_EXIT: Duration = Duration::from_secs(5);
+
+/// Waits for a browser that was asked to stop to exit. One that is still
+/// running after [`BROWSER_EXIT`] (Chrome can take its time over a
+/// graceful exit on a busy machine) is killed outright, and waited for as
+/// long again. Blocking.
+fn wait_until_gone(pid: u32) {
+    if wait_for_exit(pid, BROWSER_EXIT) {
+        return;
+    }
+    signal(pid, "KILL");
+    wait_for_exit(pid, BROWSER_EXIT);
+}
+
+/// Whether the process exited within `limit`. Blocking.
+fn wait_for_exit(pid: u32, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while is_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Sends a signal to a browser Spul drove, and to nothing else: a pid
+/// that no longer names one (it exited and was reused) is left alone.
+fn signal(pid: u32, name: &str) {
+    if !looks_like_a_driven_browser(pid) {
+        return;
+    }
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether a process is still running (a zombie has exited).
+#[cfg(target_os = "linux")]
+fn is_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            !state.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a process is still running: `kill -0` succeeds. Orphans are
+/// reaped by launchd, so a zombie does not linger.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn is_alive(_pid: u32) -> bool {
+    false
+}
+
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            signal(pid, "TERM");
+        }
+    }
+}
+
+/// The browser's process id, as a `session.new` result reports it.
+fn session_pid(session: &Value) -> Option<u32> {
+    let capabilities = &session["capabilities"];
+    capabilities["goog:processID"]
+        .as_u64()
+        .or_else(|| capabilities["moz:processID"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Guards against killing an unrelated process that reused the browser's
+/// pid after the browser died.
+#[cfg(target_os = "linux")]
+fn looks_like_a_driven_browser(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmdline| is_driven_browser(&String::from_utf8_lossy(&cmdline)))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn looks_like_a_driven_browser(_pid: u32) -> bool {
+    true
+}
+
+/// Whether a command line is a Chrome started by chromedriver or a Firefox
+/// started by geckodriver or by Spul.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_driven_browser(cmdline: &str) -> bool {
+    (cmdline.contains("chrom") && cmdline.contains("--test-type=webdriver"))
+        || (cmdline.contains("firefox")
+            && (cmdline.contains("-marionette") || cmdline.contains("--remote-debugging-port")))
+}
+
+pub(crate) fn internal(what: impl std::fmt::Display) -> ToolError {
+    ToolError::Internal(what.to_string())
+}
+
+impl Driving<'_> {
+    /// A browsing context's id, then its frames', depth first. getTree
+    /// lists frames in the order they were created; they are put in
+    /// document order by their frame elements in the parent. Frames the
+    /// parent's document does not hold as elements (in a shadow root, say)
+    /// follow, in getTree's order.
+    fn documents<'a>(
+        &'a self,
+        info: &'a Value,
+        out: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(id) = info["context"].as_str() else {
+                return;
+            };
+            out.push(id.to_owned());
+            let mut children: Vec<&Value> =
+                info["children"].as_array().into_iter().flatten().collect();
+            if children.len() > 1 {
+                let order = self.frame_order(id).await;
+                let rank = |c: &&Value| {
+                    let ctx = c["context"].as_str().unwrap_or_default();
+                    order.iter().position(|o| o == ctx).unwrap_or(usize::MAX)
+                };
+                children.sort_by_key(rank);
+            }
+            for child in children {
+                self.documents(child, out).await;
+            }
+        })
+    }
+
+    /// The contexts of a document's frame elements, in document order, or
+    /// nothing if the document cannot say.
+    async fn frame_order(&self, context: &str) -> Vec<String> {
+        let Ok(result) = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": FRAME_WINDOWS,
+                    "target": {"context": context},
+                    "awaitPromise": false,
+                    "resultOwnership": "none",
+                }),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        result["result"]["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["value"]["context"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Calls the probe hook in one browsing context.
+    async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
+        let result = self
+            .bidi
+            .command("script.callFunction", probe_call_params(context, command))
+            .await?;
+        if result["type"] == "exception" {
+            return Err(internal(format!(
+                "the probe threw: {}",
+                result["exceptionDetails"]["text"]
+                    .as_str()
+                    .unwrap_or("unknown exception")
+            )));
+        }
+        let text = result["result"]["value"]
+            .as_str()
+            .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
+        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+    }
+}
+
+impl Browser {
+    /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
+    /// session.
+    pub async fn launch(options: &LaunchOptions) -> ToolResult<Self> {
+        let server = start_bidi_server(options).await?;
+        let bidi = BidiClient::connect(&server.url).await?;
+        let probe =
+            Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
+        let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
+        let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
+        let opened = Opened::of(&bidi, DEFAULT_USER_CONTEXT);
+
+        let mut capabilities = json!({});
+        options.apply(&mut capabilities);
+        let session = bidi
+            .command("session.new", json!({"capabilities": capabilities}))
+            .await?;
+        // From here on, a failure or a cancelled launch stops the browser.
+        let pid = session_pid(&session);
+        let browser = BrowserGuard::for_session_on(&server, &session);
+        let tree = bidi
+            .command("browsingContext.getTree", json!({"maxDepth": 0}))
+            .await?;
+        let context = tree["contexts"][0]["context"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "{} reported no browsing context: {tree}",
+                    options.browser
+                ))
+            })?
+            .to_owned();
+        bidi.command(
+            "session.subscribe",
+            json!({"events": session_events(options.browser), "contexts": [context]}),
+        )
+        .await?;
+        watch_for_tabs(&bidi, DEFAULT_USER_CONTEXT).await?;
+        Ok(Self {
+            kind: options.browser,
+            pid,
+            bidi,
+            context,
+            probe,
+            navigations,
+            realms,
+            opened,
+            input: crate::input::Router::default(),
+            browser,
+            server,
+        })
+    }
+
+    /// Which browser this is.
+    pub fn kind(&self) -> BrowserKind {
+        self.kind
+    }
+
+    /// The BiDi connection, for callers that need more than the trait.
+    pub fn bidi(&self) -> &BidiClient {
+        &self.bidi
+    }
+
+    /// The browser's process id, as the browser or its driver reported it.
+    pub fn browser_pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The top-level browsing context this session drives.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// The directory holding the browser's profile, removed once the
+    /// browser has stopped.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.server.profile.as_ref().map(tempfile::TempDir::path)
+    }
+
+    /// Ends the BiDi session and closes the browser, then stops its driver.
+    pub async fn close(mut self) -> ToolResult<()> {
+        let ended = match self.kind {
+            BrowserKind::Chrome => self.bidi.command("session.end", json!({})).await,
+            // Ending a BiDi-only session leaves Firefox running;
+            // `browser.close` ends the session and closes Firefox.
+            BrowserKind::Firefox => self.bidi.command("browser.close", json!({})).await,
+        };
+        if ended.is_ok() {
+            self.browser.disarm();
+            self.server.stop_after_close().await;
+        } else {
+            // Stop the browser and let it exit before its profile goes.
+            std::mem::replace(&mut self.browser, BrowserGuard::none())
+                .stop()
+                .await;
+            self.server.stop().await;
+        }
+        ended.map(drop).map_err(Into::into)
+    }
+}
+
+/// A tab in a BiDi user context of its own: cookies, storage and cache
+/// that no other tab sees. One per test isolates tests that share a
+/// browser, so they can run side by side. [`Tab::close`] removes the user
+/// context, which closes the tab; dropping the tab without closing it
+/// removes it too, in the background.
+#[derive(Debug)]
+pub struct Tab {
+    browser: Arc<Browser>,
+    user_context: String,
+    context: String,
+    probe: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    navigations: Mutex<Navigations>,
+    realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    opened: Opened,
+    input: crate::input::Router,
+    closed: bool,
+}
+
+impl Browser {
+    /// Opens a tab in a new user context, listening to its probe.
+    pub async fn isolated(self: &Arc<Self>) -> ToolResult<Tab> {
+        let created = self
+            .bidi
+            .command("browser.createUserContext", json!({}))
+            .await?;
+        let user_context = created["userContext"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "createUserContext named no user context: {created}"
+                ))
+            })?
+            .to_owned();
+        // From here on, dropping the tab removes the user context.
+        let owned = user_context.clone();
+        let mut tab = Tab {
+            browser: Arc::clone(self),
+            probe: Mutex::new(
+                self.bidi
+                    .events_where(move |e| is_probe_message_from(e, &owned)),
+            ),
+            navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
+            realms: realms(&self.bidi, &user_context),
+            opened: Opened::of(&self.bidi, &user_context),
+            user_context,
+            context: String::new(),
+            input: crate::input::Router::default(),
+            closed: false,
+        };
+        let opened = self
+            .bidi
+            .command(
+                "browsingContext.create",
+                json!({"type": "tab", "userContext": tab.user_context}),
+            )
+            .await?;
+        tab.context = opened["context"]
+            .as_str()
+            .ok_or_else(|| internal(format!("browsingContext.create named no context: {opened}")))?
+            .to_owned();
+        self.bidi
+            .command(
+                "session.subscribe",
+                json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
+            )
+            .await?;
+        watch_for_tabs(&self.bidi, &tab.user_context).await?;
+        Ok(tab)
+    }
+}
+
+impl Tab {
+    /// The BiDi connection, shared with the browser.
+    pub fn bidi(&self) -> &BidiClient {
+        self.browser.bidi()
+    }
+
+    /// The browser this tab is in.
+    pub fn browser(&self) -> &Arc<Browser> {
+        &self.browser
+    }
+
+    /// The user context this tab owns.
+    pub fn user_context(&self) -> &str {
+        &self.user_context
+    }
+
+    /// The tab's top-level browsing context.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Removes the tab's user context, which closes the tab and discards
+    /// its cookies and storage.
+    pub async fn close(mut self) -> ToolResult<()> {
+        self.bidi()
+            .command(
+                "browser.removeUserContext",
+                json!({"userContext": self.user_context}),
+            )
+            .await?;
+        self.closed = true;
+        Ok(())
+    }
+
+    fn driving(&self) -> Driving<'_> {
+        Driving {
+            bidi: self.browser.bidi(),
+            context: &self.context,
+            scope: json!({"userContexts": [self.user_context]}),
+            probe: &self.probe,
+            navigations: &self.navigations,
+            realms: &self.realms,
+            opened: &self.opened,
+            input: &self.input,
+        }
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.browser.bidi.send_and_forget(
+                "browser.removeUserContext",
+                json!({"userContext": self.user_context}),
+            );
+        }
+    }
+}
+
+impl Drop for Browser {
+    /// A browser dropped without [`Browser::close`] is stopped by its guard
+    /// and server as they drop, but it exits a moment later, and its
+    /// profile can only be removed once it has. A thread waits for that
+    /// (killing a browser that is slow to go, see [`wait_until_gone`]);
+    /// if this process exits first, the profile stays behind.
+    fn drop(&mut self) {
+        let Some(profile) = self.server.profile.take() else {
+            return;
+        };
+        let Some(pid) = self.browser.pid.or_else(|| self.server.process.id()) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            wait_until_gone(pid);
+            remove_profile(profile);
+        });
+    }
+}
+
+/// Removes a browser's profile directory. Blocking. The browser's helper
+/// processes (renderers, the GPU process) can outlive it for a moment and
+/// still write there, so a removal that fails is tried again, for at most
+/// [`BROWSER_EXIT`].
+pub(crate) fn remove_profile(profile: tempfile::TempDir) {
+    let path = profile.keep();
+    end_processes_naming(&path);
+    let deadline = std::time::Instant::now() + BROWSER_EXIT;
+    loop {
+        match std::fs::remove_dir_all(&path) {
+            // A process caught mid-exec (its command line briefly empty)
+            // can be missed by the scan and write the profile back; look
+            // again, and remove again if anything still names it.
+            Ok(()) if still_named(&path) && std::time::Instant::now() < deadline => {
+                end_processes_naming(&path);
+            }
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if std::time::Instant::now() >= deadline => {
+                eprintln!("spul: could not remove {}: {e}", path.display());
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Stops every process whose command line names `path`, waiting for them
+/// to exit and killing any still running after [`BROWSER_EXIT`]. Chrome's
+/// helpers (zygotes, renderers, the GPU, network and storage services) all
+/// name the profile, and they can outlive the browser process for a while
+/// on a busy machine, writing the profile back after it is removed. The
+/// path is a fresh temp directory, so nothing else names it. Blocking.
+#[cfg(target_os = "linux")]
+fn end_processes_naming(path: &Path) {
+    let users = processes_naming(path);
+    if users.is_empty() {
+        return;
+    }
+    signal_all(path, &users, "TERM");
+    if wait_for(|| processes_naming(path).is_empty(), BROWSER_EXIT) {
+        return;
+    }
+    signal_all(path, &processes_naming(path), "KILL");
+    // A killed process is gone in moments.
+    wait_for(|| processes_naming(path).is_empty(), Duration::from_secs(1));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_processes_naming(_path: &Path) {}
+
+/// Whether a running process still names `path`, or `path` is back.
+#[cfg(target_os = "linux")]
+fn still_named(path: &Path) -> bool {
+    path.exists() || !processes_naming(path).is_empty()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn still_named(_path: &Path) -> bool {
+    false
+}
+
+/// The running processes, other than this one, whose command line names
+/// `path`.
+#[cfg(target_os = "linux")]
+fn processes_naming(path: &Path) -> Vec<u32> {
+    let wanted = path.as_os_str().as_encoded_bytes();
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me && names(pid, wanted) && is_alive(pid))
+        .collect()
+}
+
+/// Whether a process's command line holds `wanted`.
+#[cfg(target_os = "linux")]
+fn names(pid: u32, wanted: &[u8]) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmdline| cmdline.windows(wanted.len()).any(|w| w == wanted))
+}
+
+/// Signals the processes in `pids` that still name `path`, checked just
+/// before, so a pid that exited and was reused is left alone.
+#[cfg(target_os = "linux")]
+fn signal_all(path: &Path, pids: &[u32], name: &str) {
+    let wanted = path.as_os_str().as_encoded_bytes();
+    let pids: Vec<String> = pids
+        .iter()
+        .filter(|&&pid| names(pid, wanted))
+        .map(u32::to_string)
+        .collect();
+    if pids.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .arg(format!("-{name}"))
+        .args(pids)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether `done` held within `limit`. Blocking.
+#[cfg(target_os = "linux")]
+fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// The user context every browser starts with, which the browser's own
+/// session drives.
+const DEFAULT_USER_CONTEXT: &str = "default";
+
+/// The events a session listens to: its probe's messages, what tells that a
+/// page is staying, and [`REALM_CREATED`].
+fn session_events(kind: BrowserKind) -> Vec<&'static str> {
+    [&["script.message", REALM_CREATED], leaving::events(kind)].concat()
+}
+
+/// The event that says a context shows another page. It is all both browsers
+/// say of one shown again.
+const REALM_CREATED: &str = "script.realmCreated";
+
+/// The realms created in a user context.
+fn realms(bidi: &BidiClient, user_context: &str) -> Mutex<mpsc::UnboundedReceiver<BidiEvent>> {
+    let user_context = user_context.to_owned();
+    Mutex::new(bidi.events_where(move |e| {
+        e.method == REALM_CREATED && user_context_of(&e.params) == user_context
+    }))
+}
+
+/// The event that says a tab, a window or a frame was made.
+const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
+
+/// Whether tabs or windows have opened in a user context beside the one its
+/// session drives.
+#[derive(Debug)]
+struct Opened {
+    events: std::sync::Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    any: AtomicBool,
+}
+
+impl Opened {
+    fn of(bidi: &BidiClient, user_context: &str) -> Self {
+        let user_context = user_context.to_owned();
+        let events = bidi.events_where(move |e| {
+            e.method == CONTEXT_CREATED
+                && e.params["parent"].is_null()
+                && user_context_of(&e.params) == user_context
+        });
+        Opened {
+            events: std::sync::Mutex::new(events),
+            any: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether any has, other than `context`.
+    fn any(&self, context: &str) -> bool {
+        let mut events = self.events.lock().expect("opened tabs lock");
+        while let Ok(event) = events.try_recv() {
+            if event.params["context"] != context {
+                self.any.store(true, Ordering::Relaxed);
+            }
+        }
+        self.any.load(Ordering::Relaxed)
+    }
+}
+
+/// Asks for the events [`Opened`] reads. They are about contexts other than
+/// the one a session drives, so it takes the whole user context.
+async fn watch_for_tabs(bidi: &BidiClient, user_context: &str) -> ToolResult<()> {
+    bidi.command(
+        "session.subscribe",
+        json!({"events": [CONTEXT_CREATED], "userContexts": [user_context]}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The user context an event's `params` or `source` names. A browser that
+/// names none is taken to mean the default one.
+fn user_context_of(from: &Value) -> &str {
+    from["userContext"].as_str().unwrap_or(DEFAULT_USER_CONTEXT)
+}
+
+/// Whether an event is a message from the probe in a page of
+/// `user_context`.
+fn is_probe_message_from(event: &BidiEvent, user_context: &str) -> bool {
+    event.method == "script.message"
+        && event.params["channel"] == PROBE_CHANNEL
+        && user_context_of(&event.params["source"]) == user_context
+}
+
+/// How long a driver or browser may take to say it is listening.
+const SERVER_STARTUP: Duration = Duration::from_secs(30);
+
+/// How long Firefox may take to exit once closed, before it is killed.
+const FIREFOX_EXIT: Duration = Duration::from_secs(10);
+
+/// A process that serves BiDi-only sessions at [`BidiServer::url`]:
+/// chromedriver, or Firefox itself. Dropping it kills the process.
+#[derive(Debug)]
+pub(crate) struct BidiServer {
+    /// Where to open a BiDi-only session: `ws://…/session`.
+    pub(crate) url: String,
+    kind: BrowserKind,
+    process: Child,
+    /// Firefox's throwaway profile, or the temp directory chromedriver
+    /// makes Chrome's in, removed once the browser has stopped.
+    profile: Option<tempfile::TempDir>,
+}
+
+impl BidiServer {
+    /// Stops the process at once. An ended BiDi-only session leaves
+    /// Firefox running, so this is what closes it.
+    pub(crate) async fn stop(&mut self) {
+        let _ = self.process.kill().await;
+        if let Some(profile) = self.profile.take() {
+            let _ = tokio::task::spawn_blocking(move || remove_profile(profile)).await;
+        }
+    }
+
+    /// Like [`BidiServer::stop`], but first gives a Firefox that was told
+    /// to close (`browser.close`) a moment to exit by itself.
+    async fn stop_after_close(&mut self) {
+        if self.kind == BrowserKind::Firefox {
+            let _ = timeout(FIREFOX_EXIT, self.process.wait()).await;
+        }
+        self.stop().await;
+    }
+}
+
+/// Starts what serves BiDi-only sessions for `options.browser`:
+/// chromedriver for Chrome, Firefox itself for Firefox.
+pub(crate) async fn start_bidi_server(options: &LaunchOptions) -> ToolResult<BidiServer> {
+    match options.browser {
+        BrowserKind::Chrome => {
+            let driver = start_driver(options).await?;
+            Ok(BidiServer {
+                url: format!("ws://127.0.0.1:{}/session", driver.port),
+                kind: BrowserKind::Chrome,
+                process: driver.process,
+                profile: Some(driver.scratch),
+            })
+        }
+        BrowserKind::Firefox => start_firefox(options).await,
+    }
+}
+
+/// Starts headless Firefox in a fresh profile with its BiDi server on a
+/// port it picks, and waits until it says where it is listening.
+async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
+    let binary = options
+        .binary
+        .as_deref()
+        .ok_or_else(|| internal("no Firefox: set SPUL_FIREFOX to a Firefox binary"))?;
+    let profile = tempfile::Builder::new()
+        .prefix("spul-firefox-")
+        .tempdir()
+        .map_err(|e| internal(format!("cannot make a Firefox profile: {e}")))?;
+    let mut process = Command::new(binary)
+        .arg("-headless")
+        .arg("--no-remote")
+        .arg("--profile")
+        .arg(profile.path())
+        // Port 0: Firefox picks a free port and says which.
+        .arg("--remote-debugging-port=0")
+        .args(&options.args)
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    let stderr = process.stderr.take().expect("stderr is piped");
+    let listening = timeout(
+        SERVER_STARTUP,
+        wait_for_line(stderr, |line| {
+            line.split_once("WebDriver BiDi listening on ")
+                .map(|(_, url)| url.trim().to_owned())
+        }),
+    )
+    .await
+    .map_err(|_| {
+        internal(format!(
+            "Firefox did not start its BiDi server within {SERVER_STARTUP:?}"
+        ))
+    })?
+    .map_err(|said| {
+        internal(format!(
+            "Firefox exited before starting its BiDi server:\n{said}"
+        ))
+    })?;
+    Ok(BidiServer {
+        url: format!("{}/session", listening.trim_end_matches('/')),
+        kind: BrowserKind::Firefox,
+        process,
+        profile: Some(profile),
+    })
+}
+
+/// Reads lines until `found` picks something out of one, then keeps
+/// draining the stream in the background so the process never blocks on a
+/// full pipe. Fails with everything read when the stream ends first.
+async fn wait_for_line<T>(
+    stream: impl AsyncRead + Unpin + Send + 'static,
+    found: impl Fn(&str) -> Option<T>,
+) -> Result<T, String> {
+    let mut lines = BufReader::new(stream).lines();
+    let mut said = String::new();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if let Some(value) = found(&line) {
+                    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+                    return Ok(value);
+                }
+                said.push_str(&line);
+                said.push('\n');
+            }
+            _ => return Err(said),
+        }
+    }
+}
+
+/// A running WebDriver server.
+pub(crate) struct Driver {
+    pub(crate) process: Child,
+    pub(crate) port: u16,
+    /// The driver's temp directory, where it makes the browser's profile.
+    /// A driver that is killed cannot remove the profile, so whoever stops
+    /// the driver removes this, once the browser has stopped too.
+    pub(crate) scratch: tempfile::TempDir,
+}
+
+/// Starts the WebDriver server (chromedriver or geckodriver) on a free
+/// local port and waits until it says it is listening. The port is picked
+/// by binding and releasing it, so another process can take it first; the
+/// driver then exits and we try again.
+pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<Driver> {
+    let binary = options.driver()?;
+    let name = options.browser.driver_name();
+    let scratch = tempfile::Builder::new()
+        .prefix("spul-driver-")
+        .tempdir()
+        .map_err(|e| internal(format!("cannot make a temp directory for {name}: {e}")))?;
+    let mut failures = Vec::new();
+    for _ in 0..3 {
+        let started = try_start_driver(options.browser, binary, scratch.path());
+        match timeout(SERVER_STARTUP, started).await {
+            Ok(Ok((process, port))) => {
+                return Ok(Driver {
+                    process,
+                    port,
+                    scratch,
+                })
+            }
+            Ok(Err(e)) => failures.push(e.to_string()),
+            Err(_) => {
+                return Err(internal(format!(
+                    "{name} did not start listening within {SERVER_STARTUP:?}"
+                )))
+            }
+        }
+    }
+    Err(internal(failures.join("\n")))
+}
+
+async fn try_start_driver(
+    browser: BrowserKind,
+    binary: &Path,
+    scratch: &Path,
+) -> ToolResult<(Child, u16)> {
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
+        probe.local_addr().map_err(internal)?.port()
+    };
+    let mut command = Command::new(binary);
+    command.arg(format!("--port={port}"));
+    // Both drivers make the browser's profile in the temp directory. On
+    // Linux, TMPDIR is where that is. Windows uses TMP and TEMP, and
+    // Chrome on macOS may not read TMPDIR, so there a killed driver can
+    // still leave a profile behind.
+    command.env("TMPDIR", scratch);
+    if browser == BrowserKind::Firefox {
+        // Firefox's BiDi server on a port it picks, so sessions can run
+        // side by side (geckodriver's default is always 9222).
+        command.arg("--websocket-port=0");
+    }
+    let mut driver = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    let stdout = driver.stdout.take().expect("stdout is piped");
+    // chromedriver: "... started successfully on port N"; geckodriver:
+    // "... Listening on 127.0.0.1:N".
+    wait_for_line(stdout, |line| {
+        (line.contains("started successfully") || line.contains("Listening on")).then_some(())
+    })
+    .await
+    .map_err(|said| {
+        internal(format!(
+            "{} exited before listening on port {port}:\n{said}",
+            browser.driver_name()
+        ))
+    })?;
+    Ok((driver, port))
+}
+
+/// What a session drives: a top-level browsing context over a connection,
+/// and the queue of its probe's messages.
+struct Driving<'a> {
+    bidi: &'a BidiClient,
+    context: &'a str,
+    /// Where preload scripts run: the context and its frames, or a whole
+    /// user context (popups included).
+    scope: Value,
+    probe: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    navigations: &'a Mutex<Navigations>,
+    realms: &'a Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    opened: &'a Opened,
+    /// Which frame input goes to.
+    input: &'a crate::input::Router,
+}
+
+impl Driving<'_> {
+    /// Waits until the new document is interactive (DOMContentLoaded).
+    /// Settling beyond that is the probe's job.
+    async fn navigate(&self, url: &str) -> ToolResult<()> {
+        self.input.reset();
+        self.bidi
+            .command(
+                "browsingContext.navigate",
+                json!({"context": self.context, "url": url, "wait": "interactive"}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+        let result = self
+            .bidi
+            .command("script.addPreloadScript", {
+                let mut params = json!({
+                    "functionDeclaration": over_the_link(source),
+                    "arguments": [probe_channel()],
+                });
+                if let (Value::Object(p), Value::Object(scope)) = (&mut params, &self.scope) {
+                    p.extend(scope.clone());
+                }
+                params
+            })
+            .await?;
+        result["script"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| internal(format!("addPreloadScript returned no script id: {result}")))
+    }
+
+    async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        self.probe_call_in(self.context, &command).await
+    }
+
+    async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+        self.bidi
+            .command("script.removePreloadScript", json!({"script": id}))
+            .await?;
+        Ok(())
+    }
+
+    async fn probe_call_documents(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.probe_call_some(command, 0).await
+    }
+
+    async fn probe_call_frames(&self, command: Value) -> ToolResult<Vec<ToolResult<Value>>> {
+        self.probe_call_some(command, 1).await
+    }
+
+    /// Calls the probe in every document but the first `skip` (the
+    /// top-level document is first).
+    async fn probe_call_some(
+        &self,
+        command: Value,
+        skip: usize,
+    ) -> ToolResult<Vec<ToolResult<Value>>> {
+        let tree = self
+            .bidi
+            .command("browsingContext.getTree", json!({"root": self.context}))
+            .await?;
+        let mut contexts = Vec::new();
+        for root in tree["contexts"].as_array().into_iter().flatten() {
+            self.documents(root, &mut contexts).await;
+        }
+        let mut replies = Vec::with_capacity(contexts.len());
+        for context in contexts.into_iter().skip(skip) {
+            replies.push(self.probe_call_in(&context, &command).await);
+        }
+        Ok(replies)
+    }
+
+    /// Cancel-safe: an unread message stays queued if the caller gives up.
+    async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+        Ok(self.next_probe_message_from().await?.1)
+    }
+
+    /// The realm of the document's window: BiDi gives each document its own.
+    async fn document(&self) -> ToolResult<Option<String>> {
+        let result = self
+            .bidi
+            .command(
+                "script.callFunction",
+                json!({
+                    "functionDeclaration": "() => null",
+                    "target": {"context": self.context},
+                    "awaitPromise": false,
+                }),
+            )
+            .await?;
+        Ok(result["realm"].as_str().map(str::to_owned))
+    }
+
+    /// Cancel-safe, as [`next_probe_message`](Self::next_probe_message) is.
+    async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
+        let mut probe = self.probe.lock().await;
+        let mut navigations = self.navigations.lock().await;
+        let mut realms = self.realms.lock().await;
+        let event = loop {
+            tokio::select! {
+                biased;
+                event = probe.recv() => break event,
+                url = navigations.stayed(self.context) => {
+                    let ended = ProbeCommand::NavigationEnded { url };
+                    // A page with no probe is not waiting for it either.
+                    self.bidi.send_and_forget(
+                        "script.callFunction",
+                        probe_call_params(self.context, &json!(ended)),
+                    );
+                }
+                event = realms.recv() => match event {
+                    Some(event) => self.reconnect(&event),
+                    // The connection closed; the probe's queue says so.
+                    None => std::future::pending().await,
+                },
+            }
+        };
+        let Some(event) = event else {
+            return Err(internal("the browser connection closed"));
+        };
+        let data = remote_value_to_json(&event.params["data"]);
+        let message = serde_json::from_value(data.clone())
+            .map_err(|e| internal(format!("bad probe message {data}: {e}")))?;
+        let realm = event.params["source"]["realm"].as_str();
+        Ok((realm.map(str::to_owned), message))
+    }
+
+    /// Reconnects the page if an event says that the context shows another.
+    fn reconnect(&self, event: &BidiEvent) {
+        // A sandbox shares the page, not its globals.
+        if event.params["context"] != self.context || !event.params["sandbox"].is_null() {
+            return;
+        }
+        self.bidi.send_and_forget(
+            "script.callFunction",
+            json!({
+                "functionDeclaration": RECONNECT,
+                "arguments": [probe_channel()],
+                "target": {"realm": event.params["realm"]},
+                "awaitPromise": false,
+            }),
+        );
+    }
+
+    async fn show(&self) -> ToolResult<bool> {
+        // Only another tab hides a page, so a session that has opened none
+        // is not asked.
+        if !self.opened.any(self.context) {
+            return Ok(false);
+        }
+        let hidden = json!({
+            "expression": "document.hidden",
+            "target": {"context": self.context},
+            "awaitPromise": false,
+        });
+        // Between two pages there may be none to ask, and none to show.
+        let hidden = self.bidi.command("script.evaluate", hidden).await;
+        if !hidden.is_ok_and(|r| r["result"]["value"] == true) {
+            return Ok(false);
+        }
+        self.bidi
+            .command("browsingContext.activate", json!({"context": self.context}))
+            .await?;
+        Ok(true)
+    }
+
+    async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        // The input can send away a page shown again since the last one
+        // settled, which would take its mark with it. Whoever holds the
+        // queue is settling, and reconnects it.
+        if let Ok(mut realms) = self.realms.try_lock() {
+            while let Ok(event) = realms.try_recv() {
+                self.reconnect(&event);
+            }
+        }
+        // Firefox delivers input only to the frame it is sent to, and
+        // Chrome on macOS only sometimes reaches a cross-origin frame.
+        let (context, actions) = self.input.route(self.bidi, self.context, actions).await?;
+        self.bidi
+            .command(
+                "input.performActions",
+                json!({"context": context, "actions": actions}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+        let result = self
+            .bidi
+            .command(
+                "browsingContext.captureScreenshot",
+                json!({"context": self.context}),
+            )
+            .await?;
+        let data = result["data"]
+            .as_str()
+            .ok_or_else(|| internal("captureScreenshot returned no data"))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| internal(format!("screenshot is not base64: {e}")))
+    }
+}
+
+/// Implements [`BrowserSession`] by handing each call to [`Driving`].
+macro_rules! drive_session {
+    ($t:ty) => {
+        #[async_trait]
+        impl BrowserSession for $t {
+            /// Waits until the new document is interactive
+            /// (DOMContentLoaded). Settling beyond that is the probe's job.
+            async fn navigate(&self, url: &str) -> ToolResult<()> {
+                self.driving().navigate(url).await
+            }
+            async fn add_preload_script(&self, source: &str) -> ToolResult<String> {
+                self.driving().add_preload_script(source).await
+            }
+            async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+                self.driving().probe_call(command).await
+            }
+            async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
+                self.driving().remove_preload_script(id).await
+            }
+            async fn probe_call_documents(
+                &self,
+                command: Value,
+            ) -> ToolResult<Vec<ToolResult<Value>>> {
+                self.driving().probe_call_documents(command).await
+            }
+            async fn probe_call_frames(
+                &self,
+                command: Value,
+            ) -> ToolResult<Vec<ToolResult<Value>>> {
+                self.driving().probe_call_frames(command).await
+            }
+            /// Cancel-safe: an unread message stays queued if the caller
+            /// gives up.
+            async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
+                self.driving().next_probe_message().await
+            }
+            async fn document(&self) -> ToolResult<Option<String>> {
+                self.driving().document().await
+            }
+            /// Cancel-safe, as `next_probe_message` is.
+            async fn next_probe_message_from(&self) -> ToolResult<(Option<String>, ProbeMessage)> {
+                self.driving().next_probe_message_from().await
+            }
+            async fn show(&self) -> ToolResult<bool> {
+                self.driving().show().await
+            }
+            async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+                self.driving().perform_input(actions).await
+            }
+            async fn capture_frame(&self) -> ToolResult<Vec<u8>> {
+                self.driving().capture_frame().await
+            }
+        }
+    };
+}
+
+drive_session!(Browser);
+drive_session!(Tab);
+
+impl Browser {
+    fn driving(&self) -> Driving<'_> {
+        Driving {
+            bidi: &self.bidi,
+            context: &self.context,
+            scope: json!({"contexts": [self.context]}),
+            probe: &self.probe,
+            navigations: &self.navigations,
+            realms: &self.realms,
+            opened: &self.opened,
+            input: &self.input,
+        }
+    }
+}
+
+/// Turns a BiDi `RemoteValue` back into plain JSON. Values JSON cannot hold
+/// (`undefined`, `NaN`, functions, nodes and so on) become `null`, except
+/// that an object field holding `undefined` is left out, as in
+/// `JSON.stringify`.
+pub fn remote_value_to_json(value: &Value) -> Value {
+    let inner = &value["value"];
+    match value["type"].as_str().unwrap_or_default() {
+        "string" | "boolean" | "date" => inner.clone(),
+        "number" => match inner {
+            Value::Number(_) => inner.clone(),
+            Value::String(s) if s == "-0" => json!(0),
+            _ => Value::Null,
+        },
+        "bigint" => inner
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .map_or_else(|| inner.clone(), Value::from),
+        "array" | "set" => Value::Array(
+            inner
+                .as_array()
+                .map(|items| items.iter().map(remote_value_to_json).collect())
+                .unwrap_or_default(),
+        ),
+        "object" | "map" => {
+            let mut object = Map::new();
+            for pair in inner.as_array().into_iter().flatten() {
+                let key = match &pair[0] {
+                    Value::String(key) => key.clone(),
+                    remote => match remote_value_to_json(remote) {
+                        Value::String(key) => key,
+                        other => other.to_string(),
+                    },
+                };
+                if pair[1]["type"] != "undefined" {
+                    object.insert(key, remote_value_to_json(&pair[1]));
+                }
+            }
+            Value::Object(object)
+        }
+        _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A browser's helper processes can outlive it and keep writing into
+    /// its profile, putting back what a removal took away. Removing the
+    /// profile must stop every process that still names it first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_a_profile_stops_the_processes_still_writing_to_it() {
+        let profile = tempfile::Builder::new()
+            .prefix("spul-test-profile-")
+            .tempdir()
+            .unwrap();
+        let path = profile.path().to_owned();
+        // Like Chrome's helpers, it names the profile on its command line.
+        let mut writer = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "while :; do mkdir -p \"$0/Default\"; touch \"$0/Default/x\"; done",
+            ])
+            .arg(&path)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !path.join("Default/x").exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the writer never wrote"
+            );
+            std::thread::yield_now();
+        }
+        remove_profile(profile);
+        let stopped = writer.try_wait().unwrap();
+        if stopped.is_none() {
+            let _ = writer.kill();
+            let _ = writer.wait();
+            let _ = std::fs::remove_dir_all(&path);
+            panic!("the process writing to the profile still runs");
+        }
+        assert!(!path.exists(), "{}", path.display());
+    }
+
+    fn options() -> LaunchOptions {
+        LaunchOptions {
+            binary: Some("/opt/chrome".into()),
+            args: vec!["--no-sandbox".into()],
+            ..LaunchOptions::chrome("chromedriver")
+        }
+    }
+
+    fn firefox() -> LaunchOptions {
+        LaunchOptions {
+            args: vec!["-safe-mode".into()],
+            ..LaunchOptions::firefox("/opt/firefox")
+        }
+    }
+
+    #[test]
+    fn spul_settings_join_the_callers_firefox_options_for_geckodriver() {
+        let mut caps = json!({"alwaysMatch": {"moz:firefoxOptions": {"args": ["-private"], "binary": "/mine"}}});
+        firefox().apply_for_driver(&mut caps);
+        assert_eq!(
+            caps,
+            json!({"alwaysMatch": {"moz:firefoxOptions": {
+                "args": ["-private", "-headless", "-safe-mode"],
+                "binary": "/opt/firefox"
+            }}})
+        );
+    }
+
+    #[test]
+    fn firefox_bidi_capabilities_pass_as_they_are() {
+        // Spul starts Firefox itself; it ignores moz:firefoxOptions here.
+        let mut caps = json!({"alwaysMatch": {"acceptInsecureCerts": true}});
+        firefox().apply(&mut caps);
+        assert_eq!(caps, json!({"alwaysMatch": {"acceptInsecureCerts": true}}));
+        let mut caps = json!(null);
+        firefox().apply(&mut caps);
+        assert_eq!(caps, json!({}));
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.into())
+    }
+
+    fn nothing_on_path(_: &str) -> Option<PathBuf> {
+        None
+    }
+
+    #[test]
+    fn the_environment_chooses_chrome_by_default() {
+        let options = LaunchOptions::from_vars(
+            vars(&[
+                ("SPUL_CHROMEDRIVER", "/cd"),
+                ("SPUL_CHROME_ARGS", "--a  --b"),
+            ]),
+            nothing_on_path,
+        )
+        .unwrap();
+        assert_eq!(
+            options,
+            LaunchOptions {
+                args: vec!["--a".into(), "--b".into()],
+                ..LaunchOptions::chrome("/cd")
+            }
+        );
+    }
+
+    #[test]
+    fn the_environment_can_choose_firefox() {
+        let options = LaunchOptions::from_vars(
+            vars(&[
+                ("SPUL_BROWSER", "Firefox"),
+                ("SPUL_FIREFOX_ARGS", "-safe-mode"),
+                ("SPUL_CHROMEDRIVER", "/cd"),
+            ]),
+            |program| (program == "firefox").then(|| PathBuf::from("/usr/bin/firefox")),
+        )
+        .unwrap();
+        assert_eq!(
+            options,
+            LaunchOptions {
+                args: vec!["-safe-mode".into()],
+                ..LaunchOptions::firefox("/usr/bin/firefox")
+            }
+        );
+        let with_driver = LaunchOptions::from_vars(
+            vars(&[
+                ("SPUL_BROWSER", "firefox"),
+                ("SPUL_FIREFOX", "/ff"),
+                ("SPUL_GECKODRIVER", "/gd"),
+            ]),
+            nothing_on_path,
+        )
+        .unwrap();
+        assert_eq!(with_driver.driver, Some("/gd".into()));
+    }
+
+    #[test]
+    fn the_environment_says_what_is_missing() {
+        let no_firefox =
+            LaunchOptions::from_vars(vars(&[("SPUL_BROWSER", "firefox")]), nothing_on_path);
+        assert!(no_firefox.unwrap_err().contains("SPUL_FIREFOX"));
+        let no_driver = LaunchOptions::from_vars(vars(&[]), nothing_on_path);
+        assert!(no_driver.unwrap_err().contains("SPUL_CHROMEDRIVER"));
+        let unknown =
+            LaunchOptions::from_vars(vars(&[("SPUL_BROWSER", "netscape")]), nothing_on_path);
+        assert!(unknown.unwrap_err().contains("netscape"));
+    }
+
+    #[test]
+    fn a_firefox_without_geckodriver_cannot_serve_classic_clients() {
+        let err = LaunchOptions::firefox("/ff").driver().unwrap_err();
+        assert!(err.to_string().contains("SPUL_GECKODRIVER"), "{err}");
+    }
+
+    #[test]
+    fn browser_names_read_back() {
+        for kind in BrowserKind::ALL {
+            assert_eq!(BrowserKind::from_name(kind.name()), Some(kind));
+        }
+        assert_eq!(
+            BrowserKind::from_name("chromium"),
+            Some(BrowserKind::Chrome)
+        );
+        assert_eq!(BrowserKind::from_name("safari"), None);
+    }
+
+    #[test]
+    fn either_browsers_pid_is_guarded() {
+        let mut chrome =
+            BrowserGuard::from_session(&json!({"capabilities": {"goog:processID": 7}}));
+        let mut firefox =
+            BrowserGuard::from_session(&json!({"capabilities": {"moz:processID": 8}}));
+        assert_eq!((chrome.pid, firefox.pid), (Some(7), Some(8)));
+        chrome.disarm();
+        firefox.disarm();
+    }
+
+    #[test]
+    fn only_driven_browsers_are_killed() {
+        assert!(is_driven_browser("/opt/chrome\0--test-type=webdriver"));
+        assert!(is_driven_browser("/opt/firefox/firefox\0-marionette"));
+        assert!(is_driven_browser(
+            "/opt/firefox/firefox\0--remote-debugging-port=0"
+        ));
+        assert!(!is_driven_browser("/usr/bin/firefox\0https://example.com"));
+        assert!(!is_driven_browser("/bin/sleep\0forever"));
+    }
+
+    #[test]
+    fn spul_settings_join_the_callers_chrome_options() {
+        let mut caps = json!({"alwaysMatch": {"goog:chromeOptions": {"args": ["--lang=fr"]}}});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps,
+            json!({"alwaysMatch": {"goog:chromeOptions": {
+                "args": ["--lang=fr", "--headless=new", "--no-sandbox"],
+                "binary": "/opt/chrome"
+            }}})
+        );
+    }
+
+    #[test]
+    fn chrome_options_in_first_match_are_extended_there_not_duplicated() {
+        let mut caps = json!({"firstMatch": [
+            {"goog:chromeOptions": {"binary": "/mine"}},
+            {"browserName": "chrome"}
+        ]});
+        options().apply(&mut caps);
+        assert_eq!(
+            caps["alwaysMatch"].get("goog:chromeOptions"),
+            None,
+            "{caps}"
+        );
+        assert_eq!(
+            caps["firstMatch"][0]["goog:chromeOptions"],
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]}),
+            "Spul's configured Chrome wins over a client's binary"
+        );
+        assert_eq!(
+            caps["firstMatch"][1]["goog:chromeOptions"],
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]})
+        );
+    }
+
+    #[test]
+    fn capabilities_that_are_not_an_object_are_replaced() {
+        let mut caps = json!("nonsense");
+        options().apply(&mut caps);
+        assert!(caps["alwaysMatch"]["goog:chromeOptions"]["args"].is_array());
+    }
+
+    #[test]
+    fn remote_values_become_plain_json() {
+        let remote = json!({
+            "type": "object",
+            "value": [
+                ["type", {"type": "string", "value": "busy"}],
+                ["reasons", {"type": "array", "value": [
+                    {"type": "string", "value": "fetch"},
+                    {"type": "number", "value": 2},
+                    {"type": "boolean", "value": true},
+                    {"type": "null"},
+                    {"type": "undefined"},
+                ]}],
+            ]
+        });
+        assert_eq!(
+            remote_value_to_json(&remote),
+            json!({"type": "busy", "reasons": ["fetch", 2, true, null, null]})
+        );
+    }
+
+    #[test]
+    fn special_numbers_and_unserialisable_values_become_null() {
+        for remote in [
+            json!({"type": "number", "value": "NaN"}),
+            json!({"type": "number", "value": "-0"}),
+            json!({"type": "function"}),
+            json!({"type": "node", "sharedId": "x"}),
+        ] {
+            let plain = remote_value_to_json(&remote);
+            assert!(
+                plain.is_null() || plain == json!(0),
+                "{remote} gave {plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn undefined_object_fields_are_left_out() {
+        let remote = json!({"type": "object", "value": [
+            ["kept", {"type": "number", "value": 1}],
+            ["gone", {"type": "undefined"}],
+        ]});
+        assert_eq!(remote_value_to_json(&remote), json!({"kept": 1}));
+    }
+
+    #[test]
+    fn a_map_with_string_keys_becomes_an_object() {
+        let remote = json!({"type": "map", "value": [["a", {"type": "number", "value": 1}]]});
+        assert_eq!(remote_value_to_json(&remote), json!({"a": 1}));
+    }
+}

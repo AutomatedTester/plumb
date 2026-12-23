@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the history records which run and event were chosen, in order",
+  "test": "@spul/e2e::the history records which run and event were chosen, in order",
   "recorded_at": "2026-12-22T11:34:41Z",
   "entries": [
     {

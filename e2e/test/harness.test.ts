@@ -1,4 +1,4 @@
-// The harness names the test each session checks, so the run Plumb records
+// The harness names the test each session checks, so the run Spul records
 // for it carries the same name as the test's result.
 import assert from "node:assert/strict";
 import type { Session } from "../../client/ts/src/index.ts";
@@ -7,7 +7,7 @@ import { liveViewSuite, sessionOptions, test } from "../src/harness.ts";
 const open = liveViewSuite();
 
 test("a session opened in a test is named after that test", async () => {
-  assert.deepEqual(sessionOptions(), { test: "@plumb/e2e::a session opened in a test is named after that test" });
+  assert.deepEqual(sessionOptions(), { test: "@spul/e2e::a session opened in a test is named after that test" });
 });
 
 // A session a test opened ends with that test, so its browser is gone

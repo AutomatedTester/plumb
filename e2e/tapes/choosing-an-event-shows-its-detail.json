@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::choosing an event shows its detail",
+  "test": "@spul/e2e::choosing an event shows its detail",
   "recorded_at": "2026-12-21T23:28:04Z",
   "entries": [
     {

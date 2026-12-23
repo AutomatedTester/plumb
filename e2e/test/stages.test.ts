@@ -11,7 +11,7 @@ test("every stage runs even when an earlier one fails, and the run fails at the 
     [
       { name: "lint", command: "lint" },
       { name: "simulated", command: "sim" },
-      { name: "real daemon", command: "plumb" },
+      { name: "real daemon", command: "spul" },
     ],
     async (stage) => {
       ran.push(stage.name);
