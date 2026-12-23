@@ -41,21 +41,22 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           browser: ${{ matrix.browser }}
-      - id: base
-        uses: ./.github/actions/speed-base
+      - id: commits
+        uses: ./.github/actions/speed-checkouts
         with:
           base: HEAD
       # All of them run, and any that finds a slowdown or cannot measure
       # fails the job.
       - name: Compare
         env:
-          BASE: ${{ steps.base.outputs.dir }}
+          OURS: ${{ steps.commits.outputs.ours }}
+          BASE: ${{ steps.commits.outputs.base }}
           BUDGETS: ${{ matrix.budgets }}
           TIMES: ${{ inputs.times || '5' }}
         run: |
           failed=0
           for _ in $(seq "$TIMES"); do
-            ./target/release/spul-bench compare --base "$BASE" $BUDGETS \
+            ./target/release/spul-bench compare --repo "$OURS" --base "$BASE" $BUDGETS \
               --report "$GITHUB_STEP_SUMMARY" --out comparisons.jsonl || failed=1
           done
           # Those that only report do not fail the comparison itself.
