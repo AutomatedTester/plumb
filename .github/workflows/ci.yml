@@ -1,8 +1,14 @@
 # CI is the self-hosting bootstrap: build plumb with cargo, then let
-# it build, check and test the whole repo with `./plumb ci`. It runs once per
-# browser: Plumb drives Chrome (through chromedriver) and Firefox (over its
-# own BiDi server, with geckodriver for classic WebDriver clients), and
+# it build, check and test the whole repo with `./plumb ci`. It does so once
+# per browser: Plumb drives Chrome (through chromedriver) and Firefox (over
+# its own BiDi server, with geckodriver for classic WebDriver clients), and
 # PLUMB_BROWSER picks which one every browser test and daemon uses.
+#
+# Each browser's run is split into parts that run side by side, each a
+# `plumb ci --filter`. On each browser one part is the rest: it names only
+# what the others test (`!cargo:`), so a target added later is tested there,
+# and the parts leave nothing out between them. The Rust parts do the same
+# with a rest of their own.
 name: CI
 
 on:
@@ -23,108 +29,95 @@ env:
 
 jobs:
   plumb:
-    name: Plumb builds and tests Plumb (plumb ci, ${{ matrix.browser }})
+    name: Plumb builds and tests Plumb (${{ matrix.part }}, ${{ matrix.browser }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox]
+        include:
+          # Everything but the parts below, and the static checks.
+          - { browser: chrome, part: plumb ci, filter: "!cargo:,!npm:@plumb/skill-scenarios" }
+          - { browser: firefox, part: plumb ci, filter: "!cargo:,!npm:@plumb/skill-scenarios" }
+          - { browser: chrome, part: skills, filter: "npm:@plumb/skill-scenarios" }
+          - { browser: firefox, part: skills, filter: "npm:@plumb/skill-scenarios" }
+          - { browser: chrome, part: Rust, filter: "cargo:" }
+          # Firefox takes three times as long to start as Chrome, and most
+          # browser tests start one. These three take about as long as each
+          # other.
+          - { browser: firefox, part: Rust engine, filter: "cargo:plumb-engine" }
+          - { browser: firefox, part: Rust act and browser, filter: "cargo:plumb-act,cargo:plumb-browser" }
+          - { browser: firefox, part: Rust rest, filter: "cargo:,!cargo:plumb-engine,!cargo:plumb-act,!cargo:plumb-browser" }
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@nextest
-      # Every browser test, rung 1 included, drives the browser
-      # PLUMB_BROWSER names, so only the Chrome leg installs Chrome.
-      - name: Install Chrome and a matching chromedriver
-        if: matrix.browser == 'chrome'
-        id: chrome
-        uses: browser-actions/setup-chrome@v1
+      - uses: ./.github/actions/setup
         with:
-          chrome-version: stable
-          install-chromedriver: true
-      - name: Install Firefox
-        if: matrix.browser == 'firefox'
-        id: firefox
-        uses: browser-actions/setup-firefox@v1
-        with:
-          firefox-version: latest
-      - name: Point Plumb at Firefox and the runner's geckodriver
-        if: matrix.browser == 'firefox'
-        env:
-          FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
-        run: |
-          echo "PLUMB_FIREFOX=$FIREFOX_PATH" >> "$GITHUB_ENV"
-          echo "PLUMB_GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
-          "$FIREFOX_PATH" --version
-          "$GECKOWEBDRIVER/geckodriver" --version
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm ci --prefix crates/plumb-browser/tests/wdio
-      - name: "Stage 0: build plumb with cargo"
-        run: cargo build --release -p plumb
+          browser: ${{ matrix.browser }}
+          save-cache: ${{ matrix.part == 'plumb ci' && matrix.browser == 'chrome' }}
       # The skills and the block in AGENTS.md that agents working here read
       # are what this plumb writes. Its --check keeps, and passes, a file
       # someone edited, as it should in a project; here those edits belong
       # in skills/, so the files are written afresh and compared.
       - name: Plumb's files for agents are up to date
+        if: matrix.part == 'plumb ci'
         run: |
           rm -rf .agents/skills/plumb-* .claude/skills/plumb-* .claude/agents/plumb-*
           ./target/release/plumb init --agents agents,claude
           git add --all AGENTS.md CLAUDE.md .agents .claude
           git diff --cached --exit-code -- AGENTS.md CLAUDE.md .agents .claude
-      # The Rust cache restores target/, which holds Plumb's own state;
-      # start clean so this run tests everything.
-      - name: Forget the Rust cache's Plumb state
-        run: rm -rf target/plumb
       # Earlier runs' timelines are the baselines a failing test is compared
       # with: the last passing run of each test at the nearest ancestor
       # commit. Each browser keeps its own, since their timelines differ.
       # A pull request reads its base branch's; plumb prunes what no
-      # baseline needs.
+      # baseline needs. The other parts' tests record theirs in repositories
+      # of their own, so they have none to keep.
       - name: Restore earlier runs' timelines
+        if: matrix.part == 'plumb ci'
         uses: actions/cache@v4
         with:
           path: target/plumb/timelines
           key: plumb-timelines-${{ matrix.browser }}-${{ github.sha }}
           restore-keys: plumb-timelines-${{ matrix.browser }}-
-      - name: "Stage 1: plumb builds and tests everything"
-        # A failing test's line names its first divergence from its baseline.
-        run: ./target/release/plumb ci
+      # The scenarios play each skill whole on every run. Playing it again
+      # with a step cut out shows that the step matters, which only a change
+      # to the skills or to what plays them can alter. skills-replays.yml
+      # does it each night for everything else.
+      - name: Does it touch the skills or what plays them?
+        if: matrix.part == 'skills'
         env:
-          PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
-          PLUMB_BROWSER: ${{ matrix.browser }}
-          PLUMB_REQUIRE_BROWSER: "1"
-          # The runner has Postgres, so a test that needs it fails rather
-          # than skips when it cannot find it.
-          PLUMB_REQUIRE_POSTGRES: "1"
-          # Log how long each cargo and npm command takes.
-          PLUMB_TIMINGS: "1"
-          # Keep what each command printed, such as a hung test's node
-          # output and the daemon's stderr, for the artifact below.
-          PLUMB_LOG_DIR: ${{ github.workspace }}/target/plumb/logs
-          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
-          PLUMB_CHROME_ARGS: --no-sandbox
-          CHROMEDRIVER_PATH: ${{ steps.chrome.outputs.chromedriver-path }}
-          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          files=""
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename')
+          fi
+          pattern='^(skills/|examples/checkout/(skills|harness)/|\.github/(actions/|workflows/ci\.yml$))'
+          if ! printf '%s\n' "$files" | grep -qE "$pattern"; then
+            echo "PLUMB_SKILL_REPLAYS=0" >> "$GITHUB_ENV"
+          fi
+      - name: "Stage 1: plumb builds everything and tests its part"
+        # A failing test's line names its first divergence from its baseline.
+        run: ./target/release/plumb ci --filter "$FILTER"
+        env:
+          FILTER: ${{ matrix.filter }}
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plumb-timelines-${{ matrix.browser }}
+          name: plumb-timelines-${{ matrix.browser }}-${{ matrix.part }}
           path: target/plumb/timelines
           retention-days: 7
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: plumb-logs-${{ matrix.browser }}
+          name: plumb-logs-${{ matrix.browser }}-${{ matrix.part }}
           path: target/plumb/logs
           retention-days: 7
           if-no-files-found: ignore

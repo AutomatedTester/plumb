@@ -82,8 +82,11 @@ browser sessions in real Chrome over WebDriver BiDi, and
 `PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e` runs the e2e
 suite through it.
 
-CI runs `plumb ci` once on Chrome and once on Firefox, both on Linux. A
-smaller macOS job runs `plumb test --filter plumb-act` in real Chrome,
+CI runs `plumb ci` once on Chrome and once on Firefox, both on Linux, each
+split with `--filter` into jobs that run side by side: the Rust tests, the
+skills' scenarios, and everything else. `.github/workflows/ci.yml` lists the
+parts. A pull request that does not touch the skills or their scenarios
+leaves out the plays with a step cut out, which run each night. A smaller macOS job runs `plumb test --filter plumb-act` in real Chrome,
 because typing selects a field's text with Command+A on a Mac.
 
 ### Plumb on Plumb, as you write
