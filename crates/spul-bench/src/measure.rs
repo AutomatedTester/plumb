@@ -611,6 +611,8 @@ async fn suite(
     Ok(values)
 }
 
+/// All of it is one turn: the slice's services listen on the ports spul.toml
+/// gives them, so two slices cannot be up at once.
 async fn reset(
     spul: &Spul,
     project: &Path,
@@ -620,15 +622,13 @@ async fn reset(
     n: u32,
     turns: &Turns,
 ) -> Result<Vec<f64>, String> {
-    let turn = turns.next().await;
+    let _turn = turns.next().await;
     let new = json!({"client": "none", "test": test});
     let mut daemon = spul.up(project).await?;
     let mut session = daemon.call(Method::SessionNew, new.clone()).await?;
     let first = answer(&mut daemon, &session, service, request).await?;
     let mut values = Vec::new();
-    drop(turn);
     for i in 0..WARM_UP + n {
-        let _turn = turns.next().await;
         let start = Instant::now();
         daemon
             .call(Method::SessionEnd, json!({"session": session["session"]}))
@@ -645,7 +645,6 @@ async fn reset(
             ));
         }
     }
-    let _turn = turns.next().await;
     drop(daemon);
     Ok(values)
 }
