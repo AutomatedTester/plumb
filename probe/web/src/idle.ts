@@ -422,6 +422,37 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
   );
 }
 
+/** How often a page waiting for a frame looks whether it was hidden. */
+const HIDDEN_CHECK_MS = 50;
+
+/**
+ * Runs a callback at the next frame, or once the page turns out to be
+ * hidden: Chrome then runs no more frames, and the one asked for would come
+ * only when the page is shown again. A timer looks, because Chrome does not
+ * always fire `visibilitychange` when it hides a page.
+ */
+export function nextFrame(
+  win: Pick<IdleWindow, "document">,
+  raf: (cb: (t: number) => void) => number,
+  setTimeout: (cb: () => void, ms: number) => unknown,
+): (cb: () => void) => void {
+  return (cb) => {
+    let waiting = true;
+    const run = () => {
+      if (!waiting) return;
+      waiting = false;
+      cb();
+    };
+    const look = () => {
+      if (!waiting) return;
+      if (win.document?.hidden) run();
+      else setTimeout(look, HIDDEN_CHECK_MS);
+    };
+    raf(run);
+    setTimeout(look, HIDDEN_CHECK_MS);
+  };
+}
+
 /**
  * Instruments a window so the tracker sees its pending work. Run it before
  * any page script, from the preload script.
@@ -502,17 +533,19 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   // Looks again after the next frame, untracked. Chrome runs no animation
   // frames in a hidden page, nor in a hidden cross-origin frame, so a frame
   // and a hidden page use a short timer instead.
+  const frame = nextFrame(win, raf, setTimeout);
   const later = (cb: () => void) =>
-    isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
-  if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+    isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
+  if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
 
   trackImages(win, tracker, later);
 
   const getAnimations = win.document?.getAnimations;
   if (getAnimations) {
     tracker.addCheck(() => {
-      // The virtual clock pauses animations and moves them itself.
-      if (clock.virtual) return [];
+      // The virtual clock pauses animations and moves them itself, and a
+      // hidden page draws none.
+      if (clock.virtual || win.document?.hidden) return [];
       const running = (win.document?.getAnimations?.() ?? []).some(
         (a) =>
           a.playState === "running" &&
@@ -536,6 +569,7 @@ function trackTimers(
   setTimeout: (cb: () => void, ms?: number) => number,
   clearTimeout: (id: number | undefined) => void,
   raf: (cb: (t: number) => void) => number,
+  frame: (cb: () => void) => void,
 ): void {
   const timers = new Map<number, () => void>();
   let inTimer = false;
@@ -588,6 +622,8 @@ function trackTimers(
       }
     });
     frames.set(id, end);
+    // Asked for after the page's own, so in the same frame it comes later.
+    frame(end);
     return id;
   };
   win.cancelAnimationFrame = (id) => {
@@ -1010,9 +1046,10 @@ export function startIdle(
   // (work started while rendering, such as an observer's, is seen when
   // the frame renders). The timer is the page's own, not a tracked one.
   const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
+  const frame = nextFrame(target as unknown as IdleWindow, raf, setTimer);
   const afterFrame = (cb: () => void) => {
     if (target.document.hidden) return task(cb);
-    if (!inFrame) return void raf(() => task(cb));
+    if (!inFrame) return frame(() => task(cb));
     let done = false;
     const go = () => {
       if (done) return;

@@ -320,8 +320,11 @@ async fn a_snapshot_saved_while_recording_tapes_is_not_restored_in_replay() {
     recording.end(&s).await;
 
     // A recording's snapshot lasts only as long as the engine that saved
-    // it: the next recording sees the live network afresh.
+    // it: the next recording sees the live network afresh. An engine that
+    // opens no session, as for a query, records nothing and forgets nothing.
     let next = Client::recording(dir.path(), browser().unwrap());
+    let recordings = dir.path().join("timelines/snapshots/recording");
+    assert!(recordings.exists(), "{}", recordings.display());
     let (s, _) = next.session().await;
     let err = next
         .call(

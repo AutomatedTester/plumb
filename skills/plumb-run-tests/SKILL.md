@@ -11,13 +11,13 @@ its mind.
 
 ## Steps
 
-1. **Build what you changed.** {{call build.run}} builds everything. Name
+1. **Build what you changed.** `{{call build.run}}` builds everything. Name
    what you changed in `{{param build.run targets}}` to build only that. When
    one of `{{field build.run items}}` is a
    `{{value build.run items.outcome fail}}`, fix that first: its
    `{{field build.run items.reason}}` has the compiler's error.
 2. **Run the tests your change reaches.**
-   {{call test.run {"selection": "affected"}}}. It leaves out what has not
+   `{{call test.run {"selection": "affected"}}}`. It leaves out what has not
    changed since it last passed. `{{param test.run filter}}` keeps the
    targets whose id contains a text, such as a package's name. It does not
    look at the names of tests, and one that fits no target runs nothing, which
@@ -26,7 +26,7 @@ its mind.
    `{{param test.run max_bytes}}`, ends early. If there are any
    `{{field test.run handles}}`, a failed test may be missing from the list.
    The run has them all, one event for each item:
-   {{call timeline.query {"run": "<run>", "streams": ["log"]}}}, with
+   `{{call timeline.query {"run": "<run>", "streams": ["log"]}}}`, with
    `{{field test.run run}}`. If that has a `{{field timeline.query next_seq}}`,
    go on from there with `{{param timeline.query from_seq}}`.
 4. **Sort every item.** Use its `{{field test.run items.outcome}}` and
@@ -41,9 +41,9 @@ its mind.
    change. If not, report it. A daemon that is already up reads the `[world]`
    of `plumb.toml` only when it starts, so start it again after a change there.
 7. **Run them again after the change.**
-   {{call test.run {"selection": "affected"}}} runs what did not pass, and
+   `{{call test.run {"selection": "affected"}}}` runs what did not pass, and
    what your change reached. Sort every item again. Once a change is
-   committed and passes, {{call test.run {"selection": "all", "filter": "<target>"}}}
+   committed and passes, `{{call test.run {"selection": "all", "filter": "<target>"}}}`
    for what it touched: only a run of committed files can be what a later
    failure is compared with, and the affected tests are unchanged by then.
 
@@ -77,7 +77,7 @@ Without `--daemon`, each command runs a daemon of its own and stops it, and
 what was open there is gone. That is fine for tests and for reading runs,
 which are kept on disk. A session lives in one daemon, and so do the handles
 of a cut reply, so to use them, start
-{{command up --listen 127.0.0.1:0}} in the background first. It prints the
+`{{command up --listen 127.0.0.1:0}}` in the background first. It prints the
 address it listens on. Give that to each command as `--daemon <address>`, and
 stop it when you are done.
 

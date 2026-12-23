@@ -17,7 +17,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -247,7 +247,7 @@ impl Scribe {
             answered_by: step.answered_by,
             periodic: step.periodic.then_some(true),
             faults: (!step.faults.is_empty()).then_some(step.faults),
-            differs: None,
+            differs: step.differs,
             request_body: request_body.map(|h| h.0),
             response_body: response_body.map(|h| h.0),
         };
@@ -503,8 +503,8 @@ pub(crate) struct Live {
     /// Requests sent in that may still be waiting for their answer.
     sending: Mutex<JoinSet<()>>,
     sends: AtomicU64,
-    /// How many refused calls a check has already failed for.
-    refusals_told: AtomicUsize,
+    /// Which calls that fail the test a check has already named.
+    told: verdict::Told,
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many timers each process had set when the slice last settled
     /// with nothing under way.
@@ -1012,12 +1012,20 @@ impl Live {
         result
     }
 
-    /// Fails a passing check when a service made a call nothing answers
-    /// since the last check that said so.
+    /// Fails a passing check when a service made a call that fails the test,
+    /// such as one nothing answers, since the last check that said so.
     pub(crate) fn with_refusals(&self, assert: &mut AssertResult) {
-        let refused = self.gate.refused();
-        let told = self.refusals_told.swap(refused.len(), Ordering::SeqCst);
-        verdict::with_refusals(assert, refused.get(told..).unwrap_or_default());
+        let unrecorded = match self.reliance.fails() {
+            true => self.gate.unrecorded(),
+            false => Vec::new(),
+        };
+        self.told.fail(assert, &self.gate.refused(), &unrecorded);
+    }
+
+    /// The services' calls so far that the tape did not record, each named
+    /// with how it differs from the one whose answer it was given.
+    pub(crate) fn unrecorded(&self) -> Vec<String> {
+        self.gate.unrecorded()
     }
 
     /// Refuses a check on what a service did when it records nothing here:
@@ -1249,7 +1257,8 @@ impl Live {
                 self.scribe.verdict.fail();
             }
         }
-        if !self.gate.refused().is_empty() {
+        let unrecorded = self.reliance.fails() && !self.gate.unrecorded().is_empty();
+        if unrecorded || !self.gate.refused().is_empty() {
             self.scribe.verdict.fail();
         }
         self.scribe.closed.store(true, Ordering::SeqCst);
@@ -1260,6 +1269,7 @@ impl Live {
     pub(crate) async fn stop(self) -> RunOutcome {
         self.close().await;
         let used = self.gate.from_tape();
+        let unrecorded = !self.gate.unrecorded().is_empty();
         self.hub.close(&self.session);
         let running = self.running.into_inner().expect("running lock");
         let mut stopping = JoinSet::new();
@@ -1289,7 +1299,7 @@ impl Live {
                 self.scribe.tool_error(&e.to_string());
             }
         }
-        for what in self.reliance.among(&used).await {
+        for what in self.reliance.among(&used, unrecorded, false).await {
             if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
                 self.scribe.lose(e.to_string());
             }
@@ -1364,6 +1374,8 @@ fn is_json(content_type: &str) -> bool {
 /// The slices an engine has running, one to a browserless session.
 pub(crate) struct Slices {
     root: PathBuf,
+    /// See [`Driver::led`].
+    led: BTreeMap<String, String>,
     tapes: Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
     /// The test whose world each run was in, for the forks of it: a fork's
@@ -1375,9 +1387,10 @@ pub(crate) struct Slices {
 }
 
 impl Slices {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf, led: BTreeMap<String, String>) -> Self {
         Slices {
             root,
+            led,
             tapes: Mode::Replay,
             live: Mutex::new(HashMap::new()),
             tests: Mutex::new(HashMap::new()),
@@ -1429,7 +1442,16 @@ impl Slices {
             return Err(internal("the engine is shutting down: it starts no more sessions").into());
         }
         let part = Part::Slice(slice, test);
-        let live = begin(&self.root, store, session, run, part, &world, &admitted).await?;
+        let live = begin(
+            (&self.root, &self.led),
+            store,
+            session,
+            run,
+            part,
+            &world,
+            &admitted,
+        )
+        .await?;
         if let Some(test) = test {
             let mut tests = self.tests.lock().expect("tests lock");
             tests.insert(session.run.clone(), test.to_owned());
@@ -1469,7 +1491,16 @@ impl Slices {
         }
         let world = admitted.world.clone().unwrap_or_default();
         let part = Part::Service(service, tape, path);
-        let live = begin(&self.root, store, session, run, part, &world, &admitted).await?;
+        let live = begin(
+            (&self.root, &self.led),
+            store,
+            session,
+            run,
+            part,
+            &world,
+            &admitted,
+        )
+        .await?;
         self.keep(session, live).await
     }
 
@@ -1562,6 +1593,12 @@ impl Slices {
     pub(crate) fn passed_through(&self, session: &Session) -> bool {
         let live = self.live_of(session);
         live.is_ok_and(|l| l.passed_through())
+    }
+
+    /// [`Live::unrecorded`]; empty for a session with no slice of its own.
+    pub(crate) fn unrecorded(&self, session: &Session) -> Vec<String> {
+        let live = self.live_of(session);
+        live.map(|l| l.unrecorded()).unwrap_or_default()
     }
 
     /// [`Live::tape_entries`]; empty for a session with no slice of its own.
@@ -1672,7 +1709,7 @@ pub(crate) const SNAPSHOTS: ToolError =
 
 /// Starts a browserless session's run, and its slice.
 async fn begin(
-    root: &Path,
+    (root, led): (&Path, &BTreeMap<String, String>),
     store: &Store,
     session: &Session,
     mut run: RunOptions,
@@ -1728,6 +1765,7 @@ async fn begin(
             causes: None,
             clock,
             open: admitted.world.is_none(),
+            led,
             started,
         };
         prepared.raise(behind).await
@@ -1780,6 +1818,8 @@ pub(crate) struct Behind<'a> {
     pub(crate) clock: Option<Arc<Position>>,
     /// Whether nothing gates the session, for want of a `[world]`.
     pub(crate) open: bool,
+    /// See [`Driver::led`].
+    pub(crate) led: &'a BTreeMap<String, String>,
     pub(crate) started: Instant,
 }
 
@@ -1874,6 +1914,7 @@ impl Prepared {
             causes,
             clock,
             open,
+            led,
             started,
         } = behind;
         let seed = world.seed.unwrap_or(0);
@@ -1992,7 +2033,13 @@ impl Prepared {
             },
             inherited: ["NODE_OPTIONS", "PYTHONPATH"]
                 .iter()
-                .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+                .filter_map(|name| {
+                    let led = led.get(*name).cloned();
+                    Some((
+                        (*name).to_owned(),
+                        led.or_else(|| std::env::var(name).ok())?,
+                    ))
+                })
                 .collect(),
             ..Environment::default()
         };
@@ -2007,7 +2054,9 @@ impl Prepared {
                     .collect(),
                 ..environment.clone()
             };
-            let mut vars = environment.for_service(&planned)?;
+            let mut vars = led.clone();
+            vars.retain(|name, _| !plumb_service::is_withheld(name));
+            vars.extend(environment.for_service(&planned)?);
             vars.extend(receiver.variables(&run, &planned.name));
             starting.spawn(async move { (order, start(&planned, &vars, READY_TIMEOUT).await) });
         }
@@ -2039,7 +2088,7 @@ impl Prepared {
             started,
             sending: Mutex::new(JoinSet::new()),
             sends: AtomicU64::new(0),
-            refusals_told: AtomicUsize::new(0),
+            told: verdict::Told::default(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             idle_timers: Mutex::new(BTreeMap::new()),
             still_at: Mutex::new(None),

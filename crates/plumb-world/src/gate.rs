@@ -2,9 +2,9 @@
 //! "Answering a request"): a fixture, then a pass-through host, then the
 //! test's tape, and otherwise nothing, so the request is refused.
 
-use plumb_protocol::world::{Fixture, NetworkMode, RequestMatch, Tape, World};
+use plumb_protocol::world::{Fixture, NetworkMode, RequestMatch, Tape, TapeRequest, World};
 
-use crate::{glob, host::HostPattern, WorldError};
+use crate::{glob, host::HostPattern, requests::Rules, WorldError};
 
 /// Whether the test replays its tape or records a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +24,12 @@ pub enum Decision {
     /// The real network, because the pattern `host` names its host. Never
     /// taped.
     PassThrough { host: String },
-    /// The tape's entry at this index.
-    Tape { entry: usize },
+    /// The tape's entry at this index. `differs` says how the request is not
+    /// the taped one, when the two were compared.
+    Tape {
+        entry: usize,
+        differs: Option<String>,
+    },
     /// The real network, and the exchange goes on the tape (record mode).
     Record,
     /// Nothing declared answers it: the test fails with its name.
@@ -44,8 +48,9 @@ pub struct Gate {
     fixtures: Vec<(String, Fixture)>,
     pass_through: Vec<HostPattern>,
     polls: Vec<RequestMatch>,
-    tape: Vec<(String, String)>,
+    tape: Vec<TapeRequest>,
     used: Vec<bool>,
+    rules: Rules,
     /// The app's origin, once the session has opened it.
     app: Option<String>,
 }
@@ -61,11 +66,7 @@ impl Gate {
             .map(|h| HostPattern::parse(h))
             .collect::<Result<_, _>>()?;
         let tape: Vec<_> = match (mode, tape) {
-            (Mode::Replay, Some(t)) => t
-                .entries
-                .iter()
-                .map(|e| (e.request.method.clone(), e.request.url.clone()))
-                .collect(),
+            (Mode::Replay, Some(t)) => t.entries.iter().map(|e| e.request.clone()).collect(),
             _ => Vec::new(),
         };
         Ok(Self {
@@ -81,6 +82,7 @@ impl Gate {
             polls: world.polls.clone().unwrap_or_default(),
             used: vec![false; tape.len()],
             tape,
+            rules: Rules::of(world),
             app: None,
         })
     }
@@ -112,10 +114,69 @@ impl Gate {
     }
 
     /// Decides what answers a request, and in replay marks the tape entry
-    /// it uses as used.
+    /// it uses as used. The request is not compared with the taped one.
     pub fn decide(&mut self, method: &str, url: &str) -> Result<Decision, WorldError> {
+        self.decide_sent(method, url, None)
+    }
+
+    /// The same for a request whose body is known: `sent` is what a tape
+    /// would keep of it. The first unused entry with the same body answers
+    /// it, before one that only has its method and URL.
+    pub fn decide_sent(
+        &mut self,
+        method: &str,
+        url: &str,
+        sent: Option<&TapeRequest>,
+    ) -> Result<Decision, WorldError> {
+        if let Some(decision) = self.before_tape(method, url)? {
+            return Ok(decision);
+        }
+        // 3. The tape.
+        let mut like = self.like(method, url);
+        let Some(first) = like.next() else {
+            // 4. Nothing declared answers it.
+            return Ok(Decision::Refused);
+        };
+        let differs = |at: usize| {
+            let app = self.app.as_deref();
+            self.rules.differs(&self.tape[at], sent?, app)
+        };
+        let (entry, differs) = match differs(first) {
+            None => (first, None),
+            how => match like.find(|at| differs(*at).is_none()) {
+                Some(same) => (same, None),
+                None => (first, how),
+            },
+        };
+        drop(like);
+        self.used[entry] = true;
+        Ok(Decision::Tape { entry, differs })
+    }
+
+    /// Whether the tape answers a request, so that its body matters.
+    pub fn asks_tape(&self, method: &str, url: &str) -> bool {
+        matches!(self.before_tape(method, url), Ok(None)) && self.like(method, url).next().is_some()
+    }
+
+    /// The unused tape entries with this method and URL, in order. An entry
+    /// names the app as `{app}`; one taped before the app was opened, or
+    /// before tapes wrote `{app}`, names it as it was.
+    fn like<'a>(&'a self, method: &'a str, url: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let taped = crate::tape::to_taped(url, self.app.as_deref());
+        let entries = self.tape.iter().enumerate();
+        entries
+            .filter(move |(i, r)| {
+                !self.used[*i]
+                    && r.method.eq_ignore_ascii_case(method)
+                    && (r.url == taped || r.url == url)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// What answers a request before the tape is asked, if anything does.
+    fn before_tape(&self, method: &str, url: &str) -> Result<Option<Decision>, WorldError> {
         if self.open {
-            return Ok(Decision::Open);
+            return Ok(Some(Decision::Open));
         }
         // 1. The most specific fixture that fits; a tie is the author's to fix.
         let mut best: Vec<&(String, Fixture)> = Vec::new();
@@ -136,10 +197,10 @@ impl Gate {
         match best.as_slice() {
             [] => {}
             [(name, fixture)] => {
-                return Ok(Decision::Fixture {
+                return Ok(Some(Decision::Fixture {
                     name: name.clone(),
                     fixture: fixture.clone(),
-                })
+                }))
             }
             tied => {
                 return Err(WorldError::FixtureTie {
@@ -151,28 +212,11 @@ impl Gate {
         }
         // 2. A pass-through host.
         if let Some(h) = self.pass_through.iter().find(|h| h.matches(url)) {
-            return Ok(Decision::PassThrough {
+            return Ok(Some(Decision::PassThrough {
                 host: h.text.clone(),
-            });
+            }));
         }
-        if self.mode == Mode::Record {
-            return Ok(Decision::Record);
-        }
-        // 3. The first unused tape entry with the same method and URL.
-        // An entry names the app as `{app}`; one taped before the app
-        // was opened, or before tapes wrote `{app}`, names it as it was.
-        let taped = crate::tape::to_taped(url, self.app.as_deref());
-        let found = self.tape.iter().enumerate().position(|(i, (m, u))| {
-            !self.used[i] && m.eq_ignore_ascii_case(method) && (*u == taped || u == url)
-        });
-        Ok(match found {
-            Some(entry) => {
-                self.used[entry] = true;
-                Decision::Tape { entry }
-            }
-            // 4. Nothing declared answers it.
-            None => Decision::Refused,
-        })
+        Ok((self.mode == Mode::Record).then_some(Decision::Record))
     }
 
     /// Whether a request is a declared poll: periodic work that settling
@@ -254,6 +298,13 @@ mod tests {
         }
     }
 
+    fn taped(entry: usize) -> Decision {
+        Decision::Tape {
+            entry,
+            differs: None,
+        }
+    }
+
     fn fixture_name(d: Decision) -> String {
         match d {
             Decision::Fixture { name, .. } => name,
@@ -277,6 +328,31 @@ mod tests {
         let mut gate = Gate::new(&world(), Mode::Replay, None).unwrap();
         let d = gate.decide("Get", "http://127.0.0.1:1/timelines/index.json");
         assert_eq!(fixture_name(d.unwrap()), "index");
+    }
+
+    #[test]
+    fn the_entry_with_the_same_body_answers_before_an_earlier_one() {
+        let sent = |body: &str| TapeRequest {
+            body: Some(body.into()),
+            ..entry("PUT", "https://a.test/item").request
+        };
+        let taped = ["{\"n\":1}", "{\"n\":2}", "{\"n\":2}"].map(|body| TapeEntry {
+            request: sent(body),
+            ..entry("PUT", "https://a.test/item")
+        });
+        let tape = tape(taped.into());
+        let mut gate = Gate::new(&World::default(), Mode::Replay, Some(&tape)).unwrap();
+        let url = "https://a.test/item";
+        assert!(!gate.asks_tape("GET", url));
+        let mut next = |body: &str| {
+            assert!(gate.asks_tape("PUT", url));
+            gate.decide_sent("PUT", url, Some(&sent(body))).unwrap()
+        };
+        let differs = Some("$.n is 3, was 1".to_owned());
+        assert_eq!(next("{\"n\":2}"), self::taped(1));
+        assert_eq!(next("{\"n\":3}"), Decision::Tape { entry: 0, differs });
+        assert_eq!(next("{\"n\":2}"), self::taped(2));
+        assert!(!gate.asks_tape("PUT", url));
     }
 
     #[test]
@@ -332,10 +408,10 @@ mod tests {
         ]);
         let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
         let mut next = |m: &str| gate.decide(m, "https://api.test/runs").unwrap();
-        assert_eq!(next("GET"), Decision::Tape { entry: 0 });
-        assert_eq!(next("GET"), Decision::Tape { entry: 2 });
+        assert_eq!(next("GET"), taped(0));
+        assert_eq!(next("GET"), taped(2));
         assert_eq!(next("GET"), Decision::Refused);
-        assert_eq!(next("post"), Decision::Tape { entry: 1 });
+        assert_eq!(next("post"), taped(1));
         assert_eq!(next("POST"), Decision::Refused);
     }
 
@@ -352,22 +428,13 @@ mod tests {
             Ok(Decision::Refused)
         );
         gate.set_app_origin("http://app.test:5");
-        assert_eq!(
-            gate.decide("GET", "http://app.test:5/api"),
-            Ok(Decision::Tape { entry: 0 })
-        );
-        assert_eq!(
-            gate.decide("GET", "https://api.test/runs"),
-            Ok(Decision::Tape { entry: 1 })
-        );
+        assert_eq!(gate.decide("GET", "http://app.test:5/api"), Ok(taped(0)));
+        assert_eq!(gate.decide("GET", "https://api.test/runs"), Ok(taped(1)));
         // An entry taped with the app's URL as it was still answers it.
         let t = tape(vec![entry("GET", "http://app.test:5/old")]);
         let mut gate = Gate::new(&world(), Mode::Replay, Some(&t)).unwrap();
         gate.set_app_origin("http://app.test:5");
-        assert_eq!(
-            gate.decide("GET", "http://app.test:5/old"),
-            Ok(Decision::Tape { entry: 0 })
-        );
+        assert_eq!(gate.decide("GET", "http://app.test:5/old"), Ok(taped(0)));
     }
 
     #[test]

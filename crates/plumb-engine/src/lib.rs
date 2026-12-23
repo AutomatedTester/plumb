@@ -17,6 +17,7 @@
 //! Every run is recorded with the commit it ran at, so a run's evidence
 //! outlives it.
 
+mod beside;
 mod browser;
 mod components;
 mod contracts;
@@ -98,6 +99,9 @@ pub struct Wired {
     dep_hash: Option<Hash>,
     /// The harness pages `component.mount` has built.
     pages: Arc<components::Pages>,
+    /// While recording: whether the snapshots of earlier recordings have
+    /// been forgotten.
+    fresh: Option<Arc<std::sync::Once>>,
 }
 
 impl Wired {
@@ -183,17 +187,19 @@ impl Wired {
     pub fn new(driver: Driver, timelines: impl Into<PathBuf>) -> ToolResult<Wired> {
         let root = driver.root().to_path_buf();
         let world = world::Table::new(&root)?;
+        let led = driver.led();
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             asking: Arc::default(),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, root.clone()),
-            slices: Arc::new(slice::Slices::new(root.clone())),
+            browsers: browser::Browsers::new(None, root.clone(), led.clone()),
+            slices: Arc::new(slice::Slices::new(root.clone(), led)),
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
+            fresh: None,
         })
     }
 
@@ -241,13 +247,15 @@ impl Wired {
     ///
     /// Snapshots saved while recording last only as long as this engine:
     /// each recording sees the live network afresh, and the app it records
-    /// may be served at another origin each time.
+    /// may be served at another origin each time. An earlier engine's are
+    /// forgotten when this one's first session starts, so one that opens
+    /// none leaves those of an engine still recording alone.
     pub fn recording_tapes(self) -> Wired {
-        snapshots::forget_recordings(&self.store);
-        let slices = slice::Slices::new(self.root.clone());
+        let slices = slice::Slices::new(self.root.clone(), self.driver.led());
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),
+            fresh: Some(Arc::new(std::sync::Once::new())),
             ..self
         }
     }
@@ -474,6 +482,9 @@ impl Engine for Wired {
     /// itself, and the fork's partial run must never stand as the test's
     /// baseline nor overwrite its tape.
     async fn session_started(&self, session: &Session) -> EngineResult<Option<SessionSnapshot>> {
+        if let Some(fresh) = &self.fresh {
+            fresh.call_once(|| snapshots::forget_recordings(&self.store));
+        }
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
@@ -760,13 +771,15 @@ impl Engine for Wired {
         self.recorded(run, true, move |d| d.test(&params)).await
     }
 
-    /// A session whose app reached a pass-through host cannot be promoted:
-    /// its test would need the real network, which no tape replays.
     fn starts_empty(&self, test: Option<&str>) -> EngineResult<bool> {
         let world = world::for_session(self.world.now()?.as_ref(), test);
         Ok(world.map_or(true, |w| w.snapshot.is_none()))
     }
 
+    /// A session whose app reached a pass-through host cannot be promoted:
+    /// its test would need the real network, which no tape replays. Nor can
+    /// one that asked its tape for what that did not record: the answer was to
+    /// another request.
     async fn promote_to(
         &self,
         session: &Session,
@@ -797,17 +810,38 @@ impl Engine for Wired {
                 why: Some("a session whose requests are all fixtures or tape".into()),
             }]));
         }
+        let mut unrecorded = self.browsers.unrecorded(session);
+        unrecorded.extend(self.slices.unrecorded(session));
+        if let Some(first) = unrecorded.first() {
+            return Err(Error::new(
+                ErrorKind::InvalidParams,
+                format!(
+                    "the session's tape answered {first}, a request it did not record, so a test \
+                     made from it would hold an answer to another one: record the tape again, or \
+                     undo what changed the request, and repeat the session's steps"
+                ),
+            ));
+        }
         promote::target(&self.root, session, params)
     }
 
-    async fn graph_gaps(&self, params: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    async fn graph_gaps(
+        &self,
+        params: GraphGapsParams,
+        ceiling: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         let (driver, store, root) = (self.driver.clone(), self.store.clone(), self.root.clone());
         let world = self.world.now()?;
+        let (browser, ceiling) = (self.browsers.options(), ceiling.to_vec());
         let asking = self.asking.clone();
         tokio::task::spawn_blocking(move || {
             let _asking = asking.read();
+            let beside = beside::Beside {
+                browser,
+                ceiling: &ceiling,
+            };
             let recorded = gaps::Recorded { store: &store };
-            gaps::gaps(&driver, recorded, &root, world.as_ref(), &params)
+            gaps::gaps(&driver, recorded, &beside, &root, world.as_ref(), &params)
         })
         .await
         .unwrap_or_else(|e| Err(ToolError::Internal(format!("graph.gaps panicked: {e}")).into()))

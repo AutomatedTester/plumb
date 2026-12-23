@@ -11,7 +11,7 @@
 //! page: see [`crate::slice`] and [`Front`].
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -111,6 +111,9 @@ struct Tracked {
     /// The gate's decisions, once the session's network is gated: network
     /// events are written with them (see [`gate::Annotator`]).
     annotator: std::sync::OnceLock<gate::Annotator>,
+    /// The network events that wait for the gate's decision, each with its
+    /// cause.
+    undecided: Mutex<Vec<(Option<String>, Value)>>,
     /// Set while a snapshot is restored: the restore's own pages are
     /// Plumb's, not the app's, so their network and log events are not
     /// the run's.
@@ -122,6 +125,16 @@ struct Tracked {
 }
 
 impl Tracked {
+    /// Writes the events that waited for a decision the gate has made since.
+    fn decided(&self) {
+        let waited = std::mem::take(&mut *self.undecided.lock().expect("undecided lock"));
+        for (cause, body) in waited {
+            // One the run cannot take fails its next event too, which the
+            // recorder reports.
+            let _ = self.append_from(Stream::Network, cause.as_deref(), None, body);
+        }
+    }
+
     fn trace(&self, change: impl FnOnce(&mut Traces)) {
         change(&mut self.traces.lock().expect("traces lock").0);
     }
@@ -145,6 +158,14 @@ impl TimelineWriter for Tracked {
         let mut body = body;
         if stream == Stream::Network {
             if let Some(annotator) = self.annotator.get() {
+                // Locked while the gate is asked, so that `decided` finds it.
+                let mut undecided = self.undecided.lock().expect("undecided lock");
+                if annotator.deciding(&body) {
+                    undecided.push((cause.map(str::to_owned), body));
+                    // Not written yet; the recorder ignores its number.
+                    return Ok(0);
+                }
+                drop(undecided);
                 annotator.annotate(&mut body);
             }
         }
@@ -198,8 +219,8 @@ struct Live {
     gate: tokio::sync::Mutex<Option<SessionGate>>,
     /// The services running behind the page, if its world names a slice.
     slice: Mutex<Option<Arc<slice::Live>>>,
-    /// How many refused requests a check has already failed for.
-    refusals_told: std::sync::atomic::AtomicUsize,
+    /// Which requests that fail the test a check has already named.
+    told: verdict::Told,
     /// The URL the session last opened its app at, whose origin a
     /// component's harness page opens on.
     app_url: Mutex<Option<String>>,
@@ -378,6 +399,8 @@ pub(crate) struct Browsers {
     /// The repository root: `plumb.toml`'s `[world]`, which each session's
     /// test runs in, fixture files and tapes are found from it.
     root: std::path::PathBuf,
+    /// See [`plumb_build::driver::Driver::led`].
+    led: BTreeMap<String, String>,
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
@@ -449,10 +472,15 @@ impl Launches {
 }
 
 impl Browsers {
-    pub(crate) fn new(options: Option<LaunchOptions>, root: std::path::PathBuf) -> Self {
+    pub(crate) fn new(
+        options: Option<LaunchOptions>,
+        root: std::path::PathBuf,
+        led: BTreeMap<String, String>,
+    ) -> Self {
         Browsers {
             options,
             root,
+            led,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
             idle: Mutex::new(Vec::new()),
@@ -545,6 +573,10 @@ impl Browsers {
         }
     }
 
+    pub(crate) fn options(&self) -> Option<LaunchOptions> {
+        self.options.clone()
+    }
+
     pub(crate) fn with_options(self, options: Option<LaunchOptions>) -> Self {
         Browsers { options, ..self }
     }
@@ -575,6 +607,18 @@ impl Browsers {
         })
     }
 
+    /// The session's requests so far, and the calls of the services behind it,
+    /// that its tape did not record: each named with how it differs.
+    pub(crate) fn unrecorded(&self, session: &Session) -> Vec<String> {
+        let Some(live) = self.live_of(&session.id) else {
+            return Vec::new();
+        };
+        let page = live.writer.annotator.get().map(|a| a.unrecorded());
+        let mut all = page.unwrap_or_default();
+        all.extend(live.slice().iter().flat_map(|s| s.unrecorded()));
+        all
+    }
+
     /// The tape entries that answered the session's requests so far, and
     /// the calls of the services behind it: empty for a session with no
     /// browser or no gate, `None` when its gate records.
@@ -603,7 +647,8 @@ impl Browsers {
         world: Option<World>,
         tape: Option<&str>,
     ) -> EngineResult<()> {
-        let world = world::for_session(world.as_ref(), session.test.as_deref());
+        let table = world;
+        let world = world::for_session(table.as_ref(), session.test.as_deref());
         // A fork only replays its test's tape: it never writes it.
         let tapes = if session.fork.is_some() {
             plumb_world::gate::Mode::Replay
@@ -685,6 +730,7 @@ impl Browsers {
             inner: Arc::new(store.create_run(&session.run, run)?),
             last_action: Mutex::new(None),
             annotator: std::sync::OnceLock::new(),
+            undecided: Mutex::default(),
             quiet: std::sync::atomic::AtomicBool::new(false),
             traces: Mutex::new((Traces::new(seed), 0)),
         });
@@ -724,6 +770,7 @@ impl Browsers {
                         })),
                         clock: start_ms.map(|ms| Arc::new(slice::Position::new(ms))),
                         open: false,
+                        led: &self.led,
                         started,
                     };
                     let live = slice.raise(behind).await?;
@@ -736,9 +783,16 @@ impl Browsers {
             // Before any page loads: every request of the test is gated.
             let gate = match &world {
                 Some(world) => {
+                    let mut world = world.clone();
+                    if tape != session.test.as_deref() {
+                        // A snapshot's own tape follows the world of the test
+                        // it is named after, whichever test has it built.
+                        let named = world::for_session(table.as_ref(), tape);
+                        world.tapes = named.and_then(|w| w.tapes);
+                    }
                     let gate = SessionGate::start(
                         browser.clone(),
-                        world,
+                        &world,
                         &self.root,
                         tape,
                         mode,
@@ -753,6 +807,12 @@ impl Browsers {
                         let writer = traced.upgrade()?;
                         let mut traces = writer.traces.lock().expect("traces lock");
                         traces.0.traceparent(id)
+                    });
+                    let waiting = Arc::downgrade(&writer);
+                    gate.on_decided(move || {
+                        if let Some(writer) = waiting.upgrade() {
+                            writer.decided();
+                        }
                     });
                     Some(gate)
                 }
@@ -804,7 +864,7 @@ impl Browsers {
             clock,
             gate: tokio::sync::Mutex::new(gate),
             slice: running,
-            refusals_told: std::sync::atomic::AtomicUsize::new(0),
+            told: verdict::Told::default(),
             app_url: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
             open_world,
@@ -860,12 +920,13 @@ impl Browsers {
             slice.close().await;
         }
         // The gate first: it answers what it still holds, and the recorder
-        // then writes those answers. A refused request fails the test,
+        // then writes those answers. A refused request fails the test, as
+        // one its tape did not record can,
         // whether or not a check saw it.
         let gate = live.gate.lock().await.take();
         if let Some(gate) = gate {
             let finished = gate.finish().await;
-            if !finished.refused.is_empty() {
+            if finished.failed {
                 live.verdict.fail();
             }
             for what in &finished.relies_on {
@@ -1595,9 +1656,9 @@ fn to_body(value: &impl serde::Serialize) -> ToolResult<Value> {
 /// A failed check names the frame and tree it failed on, after any events
 /// it already named; a failed lookup leaves them as the run's last events.
 impl Live {
-    /// Fails a passing check when the app asked for requests nothing in
-    /// `[world]` answers since the last check that said so: the test fails
-    /// with their names (`spec/world.md`).
+    /// Fails a passing check when the app made requests that fail the test,
+    /// such as those nothing in `[world]` answers, since the last check that
+    /// said so: the test fails with their names (`spec/world.md`).
     async fn with_refusals(
         &self,
         result: EngineResult<AssertResult>,
@@ -1608,13 +1669,10 @@ impl Live {
         if let Some(slice) = self.slice() {
             slice.with_refusals(&mut assert);
         }
-        let refused = match self.gate.lock().await.as_ref() {
-            Some(gate) => gate.refused(),
-            None => return Ok(assert),
-        };
-        let told = self.refusals_told.swap(refused.len(), Ordering::SeqCst);
-        let new = refused.get(told..).unwrap_or_default();
-        verdict::with_refusals(&mut assert, new);
+        if let Some(gate) = self.gate.lock().await.as_ref() {
+            let (refused, unrecorded) = (gate.refused(), gate.unrecorded().await);
+            self.told.fail(&mut assert, &refused, &unrecorded);
+        }
         Ok(assert)
     }
 }

@@ -32,6 +32,7 @@ var __plumbIdle = (() => {
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
     frameSender: () => frameSender,
     installIdle: () => installIdle,
+    nextFrame: () => nextFrame,
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
@@ -303,6 +304,24 @@ var __plumbIdle = (() => {
       { capture: true }
     );
   }
+  var HIDDEN_CHECK_MS = 50;
+  function nextFrame(win, raf, setTimeout) {
+    return (cb) => {
+      let waiting = true;
+      const run = () => {
+        if (!waiting) return;
+        waiting = false;
+        cb();
+      };
+      const look = () => {
+        if (!waiting) return;
+        if (win.document?.hidden) run();
+        else setTimeout(look, HIDDEN_CHECK_MS);
+      };
+      raf(run);
+      setTimeout(look, HIDDEN_CHECK_MS);
+    };
+  }
   function installIdle(target, tracker) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
@@ -364,13 +383,14 @@ var __plumbIdle = (() => {
     }
     const setTimeout = clock.native?.setTimeout ?? win.setTimeout.bind(win);
     const clearTimeout = win.clearTimeout.bind(win);
-    const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
-    if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
+    const frame = nextFrame(win, raf, setTimeout);
+    const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
+    if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
     trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
     if (getAnimations) {
       tracker.addCheck(() => {
-        if (clock.virtual) return [];
+        if (clock.virtual || win.document?.hidden) return [];
         const running = (win.document?.getAnimations?.() ?? []).some(
           (a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming?.().iterations ?? 1)
         );
@@ -380,7 +400,7 @@ var __plumbIdle = (() => {
     }
     installInputs(win, tracker, isChild, later, setTimeout);
   }
-  function trackTimers(win, tracker, setTimeout, clearTimeout, raf) {
+  function trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame) {
     const timers = /* @__PURE__ */ new Map();
     let inTimer = false;
     const nativeSetTimeout = setTimeout;
@@ -431,6 +451,7 @@ var __plumbIdle = (() => {
         }
       });
       frames.set(id, end);
+      frame(end);
       return id;
     };
     win.cancelAnimationFrame = (id) => {
@@ -706,9 +727,10 @@ var __plumbIdle = (() => {
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
     const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
+    const frame = nextFrame(target, raf, setTimer);
     const afterFrame = (cb) => {
       if (target.document.hidden) return task(cb);
-      if (!inFrame) return void raf(() => task(cb));
+      if (!inFrame) return frame(() => task(cb));
       let done = false;
       const go = () => {
         if (done) return;

@@ -17,8 +17,8 @@ use plumb_daemon::{
 };
 use plumb_protocol::{
     protocol::{
-        BuildRunParams, DivergeParams, DivergeResult, Error, ErrorKind, GapList, GraphGapsParams,
-        GraphGapsResult, ItemOutcome, RunItem, TestRunParams, TimelineQueryParams,
+        BuildRunParams, Capability, DivergeParams, DivergeResult, Error, ErrorKind, GapList,
+        GraphGapsParams, GraphGapsResult, ItemOutcome, RunItem, TestRunParams, TimelineQueryParams,
     },
     timeline::{Event, Stream},
 };
@@ -142,7 +142,11 @@ impl Engine for Shared {
             .unwrap()
         })
     }
-    async fn graph_gaps(&self, p: GraphGapsParams) -> EngineResult<GraphGapsResult> {
+    async fn graph_gaps(
+        &self,
+        p: GraphGapsParams,
+        _: &[Capability],
+    ) -> EngineResult<GraphGapsResult> {
         self.calls
             .lock()
             .unwrap()

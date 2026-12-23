@@ -280,7 +280,7 @@ function ownRepository(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * project's tests as its own. Recording is for the suite's own tapes, not a
  * project's. */
 function environment(): NodeJS.ProcessEnv {
-  const { PLUMB_URL, PLUMB_DEP_HASH, PLUMB_LOG_DIR, PLUMB_TIMINGS, PLUMB_CHECKOUT_RECORD, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
+  const { PLUMB_URL, PLUMB_DEP_HASH, PLUMB_LOG_DIR, PLUMB_TIMINGS, PLUMB_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
     ownRepository(process.env);
   const options = NODE_OPTIONS?.replace(/"?--test-reporter(-destination)?=[^\s"]*"?/g, "").trim();
   return { ...env, ...(options ? { NODE_OPTIONS: options } : {}), PLUMB_BIN: plumb() };

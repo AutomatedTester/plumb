@@ -124,6 +124,9 @@ pub struct Step {
     pub error: Option<String>,
     /// What the world answered a response with; `None` when a service did.
     pub answered_by: Option<AnsweredBy>,
+    /// On the step that ends a call the tape answered: how it differs from
+    /// the taped one.
+    pub differs: Option<String>,
     /// Whether it matched a declared poll.
     pub periodic: bool,
     /// The declared faults applied to it, in list order.
@@ -304,6 +307,15 @@ pub struct Report {
     pub tool_errors: Vec<String>,
 }
 
+/// An entry of the tape, given to a call.
+struct FromTape {
+    entry: usize,
+    /// What the call asked.
+    request: TapeRequest,
+    /// How that differs from the entry's request.
+    differs: Option<String>,
+}
+
 struct State {
     gate: Gate,
     calls: u64,
@@ -315,8 +327,8 @@ struct State {
     /// Set once the recording was taken: later calls are not on it.
     taken: bool,
     /// The tape's entries given to a call so far, whether or not the call
-    /// has heard its answer, each with what the call asked.
-    from_tape: Vec<(usize, TapeRequest)>,
+    /// has heard its answer.
+    from_tape: Vec<FromTape>,
     faults: Faults,
     now_ms: Option<f64>,
     /// The held calls, each with what it asked and what lets it go on.
@@ -714,13 +726,31 @@ impl ServiceGate {
     /// The entries of the test's tape that calls were given so far.
     pub fn from_tape(&self) -> Vec<usize> {
         let state = self.shared.lock();
-        state.from_tape.iter().map(|(entry, _)| *entry).collect()
+        state.from_tape.iter().map(|given| given.entry).collect()
+    }
+
+    /// The calls so far that differ from the taped ones whose answers they
+    /// were given, each `METHOD url (how)`.
+    pub fn unrecorded(&self) -> Vec<String> {
+        let state = self.shared.lock();
+        let differ = state.from_tape.iter().filter_map(|given| {
+            let (request, how) = (&given.request, given.differs.as_ref()?);
+            Some(format!("{} {} ({how})", request.method, request.url))
+        });
+        differ.collect()
+    }
+
+    /// Sets the origin of the app whose page this runs behind: a taped call
+    /// that named it is compared as if it named this one.
+    pub(crate) fn set_app_origin(&self, app: &str) {
+        self.shared.lock().gate.set_app_origin(app);
     }
 
     /// The same after the first `seen`, each with what its call asked.
     pub fn asked_of_tape(&self, seen: usize) -> Vec<(usize, TapeRequest)> {
         let state = self.shared.lock();
-        state.from_tape.iter().skip(seen).cloned().collect()
+        let given = state.from_tape.iter().skip(seen);
+        given.map(|g| (g.entry, g.request.clone())).collect()
     }
 
     /// The place on the tape of a request asked now, among the calls this
@@ -942,7 +972,8 @@ impl Shared {
         let url = call.base.url.clone();
         let decision = call.asked(&asked, None, |gate| {
             if !in_slice {
-                return gate.decide(&asked.method, &url);
+                let sent = taped_request(&asked, &url);
+                return gate.decide_sent(&asked.method, &url, Some(&sent));
             }
             // It answers for itself, and the tape keeps the answer, unless
             // something else gives it in replay.
@@ -975,17 +1006,19 @@ impl Shared {
                 given(fixture_answer(&self.options.root, &fixture)),
                 Some(AnsweredBy::Fixture { name }),
             ),
-            Decision::Tape { entry } => {
-                let request = taped_request(&asked, &url);
-                self.lock().from_tape.push((entry, request));
+            Decision::Tape { entry, differs } => {
+                let by = AnsweredBy::Tape {
+                    tape: self.options.tape_path.clone().unwrap_or_default(),
+                    entry: entry as u64,
+                };
+                call.differs = differs.clone().map(|how| (by.clone(), how));
+                self.lock().from_tape.push(FromTape {
+                    entry,
+                    request: taped_request(&asked, &url),
+                    differs,
+                });
                 let tape = self.options.tape.as_ref().expect("a tape decision has one");
-                (
-                    given(taped_answer(&tape.entries[entry])),
-                    Some(AnsweredBy::Tape {
-                        tape: self.options.tape_path.clone().unwrap_or_default(),
-                        entry: entry as u64,
-                    }),
-                )
+                (given(taped_answer(&tape.entries[entry])), Some(by))
             }
             Decision::PassThrough { host } => (
                 self.forward(&asked).await,
@@ -1115,6 +1148,9 @@ struct Call<'a> {
     base: Step,
     to: String,
     faults: Applied,
+    /// The entry of the tape that answers it and how it differs from that
+    /// one's request, if it does.
+    differs: Option<(AnsweredBy, String)>,
     /// Whether its request step has been told.
     asked: bool,
     ended: bool,
@@ -1144,6 +1180,7 @@ impl<'a> Call<'a> {
             mime_type: None,
             error: None,
             answered_by: None,
+            differs: None,
             periodic: state.gate.is_poll(method, &url),
             faults: Vec::new(),
             body: None,
@@ -1169,6 +1206,7 @@ impl<'a> Call<'a> {
             base,
             to: to.to_owned(),
             faults: Applied::default(),
+            differs: None,
             asked: false,
             ended: false,
         }
@@ -1264,6 +1302,7 @@ impl<'a> Call<'a> {
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.split(';').next().unwrap_or_default().trim().to_owned()),
             answered_by: by,
+            differs: self.differs.take().map(|(_, how)| how),
             body: not_empty(&answer.body),
             ..self.base.clone()
         };
@@ -1347,9 +1386,12 @@ impl Drop for Call<'_> {
             self.shared.notify();
             return;
         }
+        let (answered_by, differs) = self.differs.take().unzip();
         let step = Step {
             phase: NetworkPhase::Error,
             error: Some("the caller gave up waiting for the answer".into()),
+            answered_by,
+            differs,
             ..self.base.clone()
         };
         self.end(step, |_| {});
@@ -1495,7 +1537,7 @@ fn tape_headers(headers: &HeaderMap, keep: impl Fn(&str) -> bool) -> Option<Tape
 }
 
 /// A body as a tape keeps it: UTF-8 text when it is, else base64.
-fn tape_body(body: &Bytes) -> (Option<String>, Option<BodyEncoding>) {
+pub(crate) fn tape_body(body: &Bytes) -> (Option<String>, Option<BodyEncoding>) {
     if body.is_empty() {
         return (None, None);
     }
