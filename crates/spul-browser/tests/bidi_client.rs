@@ -307,3 +307,25 @@ async fn a_forwarded_command_waits_as_long_as_its_client_does() {
     drop(client);
     fake.done().await;
 }
+
+#[tokio::test]
+async fn each_command_sent_counts_as_a_round_trip() {
+    let fake = fake(|mut peer| async move {
+        for _ in 0..2 {
+            let sent = peer.recv().await;
+            peer.send(json!({"type": "success", "id": sent["id"], "result": {}}))
+                .await;
+        }
+    })
+    .await;
+    let client = BidiClient::connect(&fake.url).await.unwrap();
+    // Tests may share the process, and so the count.
+    let before = spul_browser::counts::round_trips();
+    for _ in 0..2 {
+        within(client.command("session.status", json!({})))
+            .await
+            .unwrap();
+    }
+    assert!(spul_browser::counts::round_trips() >= before + 2);
+    fake.done().await;
+}

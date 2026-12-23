@@ -405,9 +405,7 @@ impl Python {
     fn version(&self) -> ToolResult<String> {
         let mut cmd = Command::new(&self.python);
         cmd.arg("--version").current_dir(&self.root);
-        let out = self
-            .commands
-            .output(&mut cmd, None)
+        let out = crate::timing::noted(&self.commands, "python --version", &mut cmd, None)
             .map_err(|e| internal(format!("cannot run {}: {e}", self.python.to_string_lossy())))?;
         // Python 2 printed its version to stderr.
         let text = String::from_utf8_lossy(&out.stdout).to_string()

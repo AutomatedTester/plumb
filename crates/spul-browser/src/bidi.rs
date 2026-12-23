@@ -269,6 +269,9 @@ impl BidiClient {
         if self.outgoing.send(Message::Text(text.into())).is_err() {
             return Err(BidiError::Closed);
         }
+        // Counted as it is sent: how long its answer takes, and whether
+        // anyone still waits for it by then, vary from run to run.
+        crate::counts::sent();
         rx.await.unwrap_or(Err(BidiError::Closed))
     }
 

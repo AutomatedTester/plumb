@@ -28,7 +28,7 @@ pub mod npm;
 pub mod python;
 pub mod rerun;
 pub mod services;
-mod timing;
+pub mod timing;
 pub mod world;
 
 use std::path::PathBuf;

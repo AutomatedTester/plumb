@@ -351,3 +351,69 @@ fn mcp_forwards_tool_calls_to_the_daemon() {
     drop(stdin);
     assert!(mcp.wait().unwrap().success());
 }
+
+/// A run's timings say what each call and each tool command took, also
+/// those of a daemon that a test starts itself.
+#[test]
+fn a_timings_file_holds_a_line_for_each_call_and_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("timings.jsonl");
+    std::fs::write(dir.path().join("spul.toml"), "").unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["app"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("app")).unwrap();
+    std::fs::write(
+        dir.path().join("app/package.json"),
+        r#"{"name":"@x/a","scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("app/a.test.js"),
+        "const { test } = require('node:test');\n\
+         const { spawnSync } = require('node:child_process');\n\
+         test('asks a daemon of its own', () => {\n\
+           spawnSync(process.env.SPUL_BIN, ['timeline', 'query', '--run', 'none'], { stdio: 'ignore' });\n\
+         });\n",
+    )
+    .unwrap();
+    let out = spul()
+        .args(["test"])
+        .current_dir(dir.path())
+        // The test runs in the package, and writes to the same file.
+        .env("SPUL_TIMINGS_FILE", "timings.jsonl")
+        .env("SPUL_BIN", env!("CARGO_BIN_EXE_spul"))
+        .output()
+        .unwrap();
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| panic!("{e}: {out:?}"))
+        .lines()
+        .map(|line| json_of(line.as_bytes()))
+        .collect();
+    let call = |name: &str| {
+        lines
+            .iter()
+            .find(|line| line["call"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {lines:?}"))
+    };
+    let run = call("test.run");
+    let command = lines
+        .iter()
+        .find(|line| {
+            line["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("npm "))
+        })
+        .unwrap_or_else(|| panic!("no npm command in {lines:?}"));
+    assert!(run["ms"].as_f64() >= command["ms"].as_f64(), "{lines:?}");
+    assert!(run["at"].as_f64() <= command["at"].as_f64(), "{lines:?}");
+    assert_eq!(run["pid"], command["pid"], "the daemon ran it");
+    assert_eq!(run["round_trips"], serde_json::json!([0, 0]));
+    assert_eq!(run["browser_starts"], serde_json::json!([0, 0]));
+    assert_ne!(call("timeline.query")["pid"], run["pid"]);
+    let last = lines.last().unwrap();
+    assert_eq!(last["end"], true, "{last}");
+    assert_eq!(last["pid"], run["pid"]);
+}
