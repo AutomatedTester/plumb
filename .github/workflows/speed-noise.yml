@@ -5,6 +5,8 @@
 name: Speed budgets' noise
 
 on:
+  push:
+    branches: [claude/project-thread-bx2qmw-noise]
   workflow_dispatch:
     inputs:
       times:
