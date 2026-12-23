@@ -1,8 +1,9 @@
-// Runs the checkout's suite through a real Spul daemon, `$SPUL_BIN up`,
-// started at the repository's root, so the root spul.toml's [world]
-// applies: the network is gated, the web client's page and script come
-// from fixtures over dist/web, and everything it asks the cart service
-// for comes from the test's tape in tapes/. No service runs, except for the
+// Runs the checkout's suite through a real Spul daemon: the one that runs
+// the suite, or else `$SPUL_BIN up` (e2e/src/daemon.ts). It serves the
+// repository's root, so the root spul.toml's [world] applies: the network
+// is gated, the web client's page and script come from fixtures over
+// dist/web, and everything it asks the cart service for comes from the
+// test's tape in tapes/. No service runs, except for the
 // tests of apiSuite, which run both: with no browser, or behind the page.
 // Its openSeeded, startUnprobed and startTraced start another daemon, on a
 // copy of the repository made of links: with a bug in a database, without
@@ -25,9 +26,9 @@ import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SpulClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
+import { onInputs, startDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
-import { startDaemon } from "./daemon.ts";
 import { startApp, type App } from "./app.ts";
 
 const bin = process.env["SPUL_BIN"];
@@ -151,7 +152,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
 
   before(async () => {
     if (skip) return;
-    client = await SpulClient.connect(await daemonAt(repo, children));
+    client = await SpulClient.connect(await suiteDaemon(repo, children));
     caller = new Watching(client);
   });
 
@@ -178,7 +179,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
   return async () => {
     const title = running.getStore();
     if (title === undefined) throw new Error("open the checkout inside a suite test");
-    const options = { test: `@spul/checkout::${title}` };
+    const options = onInputs({ test: `@spul/checkout::${title}` });
     let base = TAPED;
     if (recording && title.startsWith("client: ")) {
       base = SERVED;
@@ -243,7 +244,7 @@ export function apiSuite(): ApiSuite {
   let session: Session | undefined;
 
   before(async () => {
-    if (!skip) client = await SpulClient.connect(await daemonAt(repo, children));
+    if (!skip) client = await SpulClient.connect(await suiteDaemon(repo, children));
   });
   const finish = async () => {
     const ending = session;
@@ -261,7 +262,7 @@ export function apiSuite(): ApiSuite {
   const begin = async (browserless: boolean, caller = client!) => {
     const title = running.getStore();
     if (title === undefined) throw new Error("start the session inside a suite test");
-    const options = { test: `@spul/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
+    const options = onInputs({ test: `@spul/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) });
     session = await Session.start(caller, options);
     opened = session;
     return session;
