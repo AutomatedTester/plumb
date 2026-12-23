@@ -335,8 +335,9 @@ var __plumbIdle = (() => {
     const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
       const end = isChild ? tracker.begin(LOAD) : tracker.loading();
-      if (win.document.readyState === "complete") end();
-      else win.addEventListener("load", end, { once: true });
+      const passing = !isChild && win.location?.href === "";
+      if (win.document.readyState !== "complete") win.addEventListener("load", end, { once: true });
+      else if (!passing) end();
     }
     const fetch = win.fetch;
     if (fetch) {
