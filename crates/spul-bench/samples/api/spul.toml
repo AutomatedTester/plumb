@@ -1,0 +1,14 @@
+# A Node.js service, and a test that asks it with no browser.
+[services.shop]
+start = ["node", "server.js"]
+dir = "shop"
+runtime = "node"
+port = 4310
+ready = "/price?quantity=1"
+
+[slices.shop]
+services = ["shop"]
+
+[world]
+seed = 0
+slice = "shop"
