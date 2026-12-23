@@ -28,7 +28,8 @@ pub const ROOT_INPUTS: &[&str] = &[
 
 /// How long what cargo and rustc said is used again while no file they
 /// read in the repository changes. A new compiler, or a crate in a
-/// directory [`files::walk_code`] skips, is seen after that at the latest.
+/// directory [`files::walk_code`] skips, is seen after that at the latest,
+/// and always before a result is kept: see [`BuildAdapter::look_again`].
 const KEEP: Duration = Duration::from_secs(10);
 
 /// How tests are run.
@@ -79,24 +80,30 @@ impl Read {
             }
         }
         // Cargo and rustup take these from every directory above, too.
-        for dir in root.ancestors() {
-            for name in SETTINGS {
-                let file = dir.join(name);
-                if let Ok(bytes) = std::fs::read(&file) {
-                    contents.insert(file, bytes);
-                }
+        let above = root.ancestors();
+        let mut settings: Vec<PathBuf> = above
+            .flat_map(|dir| SETTINGS.iter().map(move |name| dir.join(name)))
+            .collect();
+        if let Some(home) = std::env::var_os("CARGO_HOME") {
+            settings.push(Path::new(&home).join("config.toml"));
+        }
+        for file in settings {
+            if let Ok(bytes) = std::fs::read(&file) {
+                contents.insert(file, bytes);
             }
         }
         Some(Read { contents, sources })
     }
 
-    /// Whether every crate `metadata` names has a manifest among these.
+    /// Whether these hold the manifests of the workspace `metadata` is of
+    /// and of every crate in it.
     fn covers(&self, metadata: &str) -> bool {
         let Ok(meta) = serde_json::from_str::<Metadata>(metadata) else {
             return false;
         };
-        let known = |p: &Package| self.contents.contains_key(&p.manifest_path);
-        meta.packages.iter().all(known)
+        let known = |manifest: &Path| self.contents.contains_key(manifest);
+        known(&meta.workspace_root.join("Cargo.toml"))
+            && meta.packages.iter().all(|p| known(&p.manifest_path))
     }
 }
 
@@ -163,6 +170,10 @@ impl BuildAdapter for Cargo {
 
     fn run_among(&mut self, commands: Commands) {
         self.commands = commands;
+    }
+
+    fn look_again(&self) {
+        *self.said.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
@@ -1108,10 +1119,13 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     fn counted() -> (tempfile::TempDir, Cargo, impl Fn() -> usize) {
         use std::os::unix::fs::PermissionsExt;
         let t = workspace("");
-        let tools = t.path().join(".tools");
+        // Cargo names files by their real path.
+        let root = t.path().canonicalize().unwrap();
+        let tools = root.join(".tools");
         fs::create_dir(&tools).unwrap();
         let (script, log) = (tools.join("cargo"), tools.join("asked"));
-        let mut cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        let mut cargo = Cargo::with_runner(root, TestRunner::Libtest);
+        cargo.keep = Duration::from_secs(600);
         let real = cargo.cargo.to_string_lossy().into_owned();
         let text = format!(
             "#!/bin/sh\necho \"$1\" >> '{}'\nexec '{real}' \"$@\"\n",
@@ -1198,6 +1212,36 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[cfg(unix)]
     #[test]
+    fn cargo_is_asked_each_time_when_the_workspace_starts_above() {
+        // Its root manifest names the crates, and is not among what is read.
+        let (t, mut cargo, asked) = counted();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::rename(root.join("core"), root.join("sub/core")).unwrap();
+        fs::remove_dir_all(root.join("app")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"sub/core\"]\n",
+        )
+        .unwrap();
+        cargo.root = root.join("sub/core");
+        assert_eq!(ids(&cargo), ["cargo:core"]);
+        ids(&cargo);
+        assert_eq!(asked(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_and_rustc_are_asked_afresh_when_told_to_look_again() {
+        let (_t, cargo, asked) = counted();
+        cargo.targets().unwrap();
+        cargo.look_again();
+        cargo.targets().unwrap();
+        assert_eq!(asked(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn what_cargo_said_is_not_kept_for_long() {
         // The compiler can change with no file of the repository.
         let (_t, mut cargo, asked) = counted();
@@ -1212,7 +1256,8 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     fn cargo_is_asked_each_time_when_a_crate_is_where_nothing_is_watched() {
         // As in a hidden directory, or outside the repository.
         let (t, cargo, asked) = counted();
-        let elsewhere = tempfile::tempdir_in(t.path().join(".tools")).unwrap();
+        let tools = t.path().canonicalize().unwrap().join(".tools");
+        let elsewhere = tempfile::tempdir_in(tools).unwrap();
         let at = elsewhere.path().join("Cargo.toml");
         let manifest = "[package]\nname = \"apart\"\nversion = \"0.1.0\"\n";
         fs::write(at, manifest).unwrap();
