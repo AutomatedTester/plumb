@@ -318,3 +318,41 @@ fn an_inherited_ceiling_that_cannot_be_read_starts_nothing() {
         assert!(why.contains("everything"), "{command:?}: {why}");
     }
 }
+
+/// Each subagent's file starts a server held to what spec/skills.md lets it
+/// do, whatever its host allows: `(name, capabilities, records)`.
+#[test]
+fn every_subagents_server_is_held_to_its_capabilities() {
+    let expected = [
+        ("plumb-flake-investigator", "fork", false),
+        ("plumb-gap-closer", "fork,promote", false),
+        ("plumb-tape-refresher", "record,pass_through", true),
+    ];
+    let shipped = &plumb_skills::Library::shipped().subagents;
+    let names: Vec<&str> = shipped.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, expected.map(|(name, ..)| name));
+
+    for (subagent, (name, capabilities, records)) in shipped.iter().zip(expected) {
+        let args = subagent
+            .claude
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("args: "))
+            .unwrap();
+        let args: Vec<String> = serde_json::from_str(args).unwrap();
+        assert_eq!(args[0], "mcp");
+        let args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+
+        let repo = repo();
+        let mut mcp = Mcp::start(repo.path(), &args, &[]);
+        let run = mcp.tool("test_run", json!({"selection": "all"}));
+        assert_eq!(run["outcome"], "pass", "{name}: {run}");
+        let env = script_env(repo.path());
+        assert_eq!(env["capabilities"], capabilities, "{name}");
+        assert_eq!(env.get("record").is_some(), records, "{name}");
+        if !capabilities.contains("fork") {
+            let error = mcp.tool("session_fork", json!({"run": "r-none", "seq": 0}));
+            assert_eq!(lacked(&error), ["fork"], "{name}");
+        }
+        mcp.end();
+    }
+}
