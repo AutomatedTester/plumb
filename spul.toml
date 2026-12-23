@@ -76,7 +76,7 @@ deps = ["py:spul-probe"]
 
 # Its test measures the spul binary, with a browser too where there is one.
 [build.targets."cargo:spul-bench"]
-inputs = ["budgets.toml", "probe/web/generated"]
+inputs = ["budgets.toml", "probe/web/generated", "liveview/src/badge.ts"]
 deps = ["cargo:spul"]
 env = [
   "SPUL_BIN", "SPUL_BROWSER", "SPUL_REQUIRE_BROWSER",

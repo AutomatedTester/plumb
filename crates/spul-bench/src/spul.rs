@@ -4,7 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -18,7 +18,7 @@ use tokio::{
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 /// How long a daemon gets to close its browsers when it is stopped.
-const STOPPING: Duration = Duration::from_secs(30);
+const STOPPING: Duration = Duration::from_secs(20);
 
 /// The binary to measure, and the browser it is to drive.
 #[derive(Debug, Clone)]
@@ -40,6 +40,7 @@ impl Spul {
             .kill_on_drop(true);
         for name in [
             "SPUL_URL",
+            "SPUL_DAEMON",
             "SPUL_CAPABILITIES",
             "SPUL_RECORD_TAPES",
             "SPUL_DEP_HASH",
@@ -133,21 +134,26 @@ impl Daemon {
             .map_err(|e| format!("cannot read the timings file: {e}"))?;
         round_trips(&notes, method)
     }
+}
 
-    /// Stops the daemon as Ctrl-C does, so that it closes its browsers.
-    pub async fn stop(mut self) -> Result<(), String> {
-        if let Some(pid) = self.process.id() {
-            // Without unsafe code, only a command can send a signal.
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status()
-                .await;
+/// Stops the daemon as Ctrl-C does, so that it closes its browsers and ends
+/// the commands it runs, however the measuring ended. Killed outright, it
+/// would leave them behind, to slow what is measured next.
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let Some(pid) = self.process.id() else { return };
+        // Without unsafe code, only a command can send a signal.
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        let asked = Instant::now();
+        while asked.elapsed() < STOPPING {
+            if !matches!(self.process.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        tokio::time::timeout(STOPPING, self.process.wait())
-            .await
-            .map_err(|_| "the daemon did not stop".to_owned())?
-            .map_err(|e| format!("cannot wait for the daemon: {e}"))?;
-        Ok(())
+        eprintln!("spul-bench: a daemon did not stop, so it is killed");
     }
 }
 

@@ -2,7 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use spul_bench::{machine, measure::Samples, result, spul::Spul, Run};
+use spul_bench::{
+    machine,
+    measure::{Dirs, Measure, Samples},
+    result,
+    spul::Spul,
+    Run,
+};
 use spul_protocol::{
     performance::{Budget, BudgetResult, Unit},
     validate::{errors, Schema},
@@ -52,8 +58,13 @@ fn of(id: &str, samples: &Samples) -> Result<BudgetResult, String> {
 /// one the spec allows.
 async fn measured(id: &str, spul: &Spul) -> BudgetResult {
     let (_, measures) = spul_bench::read(&repo()).unwrap();
+    let repo = repo();
+    let dirs = Dirs {
+        ours: &repo,
+        tested: &repo,
+    };
     let samples = measures[id]
-        .take(spul, &repo(), budget(id).unit, 3)
+        .take(spul, dirs, budget(id).unit, 3)
         .await
         .unwrap();
     let result = of(id, &samples).unwrap();
@@ -89,6 +100,46 @@ async fn a_tap_makes_the_same_round_trips_every_time() {
     let result = measured("tap-round-trips", &spul).await;
     assert!(result.value >= 1.0, "{result:?}");
     assert_eq!(result.on(), Some(browser.as_str()));
+}
+
+/// An edit is found again in the file it changes, or a change to that file
+/// would only show the next time someone measures.
+#[test]
+fn every_edit_still_fits_its_file() {
+    let (_, measures) = spul_bench::read(&repo()).unwrap();
+    for (id, measure) in measures {
+        if let Measure::Edit {
+            sample, file, find, ..
+        } = measure
+        {
+            let project = match sample {
+                Some(name) => repo().join("crates/spul-bench/samples").join(name),
+                None => repo(),
+            };
+            let text = std::fs::read_to_string(project.join(&file)).unwrap();
+            assert_eq!(text.matches(&find).count(), 1, "{id}: {find:?} in {file:?}");
+        }
+    }
+}
+
+#[test]
+fn a_place_no_budget_is_measured_is_refused() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_spul-bench"))
+        .args([
+            "measure",
+            "--on",
+            "crome",
+            "--spul",
+            env!("CARGO_BIN_EXE_spul-bench"),
+        ])
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no budget"),
+        "{out:?}"
+    );
 }
 
 #[test]

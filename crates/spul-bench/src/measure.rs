@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -49,6 +49,21 @@ pub enum Measure {
     },
 }
 
+/// The Spul checkouts a measurement reads, which are one unless a commit is
+/// compared with another.
+#[derive(Debug, Clone, Copy)]
+pub struct Dirs<'a> {
+    /// The one that says what to measure: the budgets, the measurements and the
+    /// sample projects. Both commits do the same work.
+    pub ours: &'a Path,
+    /// The one being measured, that the binary was built from.
+    pub tested: &'a Path,
+}
+
+/// The most one number may take to measure, so that one that hangs does not
+/// keep the others from being measured.
+const CEILING: Duration = Duration::from_secs(5 * 60);
+
 /// Samples of one number, and where the app ran if one did.
 #[derive(Debug)]
 pub struct Samples {
@@ -73,18 +88,34 @@ impl Measure {
         }
     }
 
-    /// Takes `n` samples in `unit` with `spul`. `repo` is the Spul repository
-    /// the binary was built from.
+    /// Takes `n` samples in `unit` with `spul`.
     pub async fn take(
         &self,
         spul: &Spul,
-        repo: &Path,
+        dirs: Dirs<'_>,
         unit: Unit,
         n: u32,
     ) -> Result<Samples, String> {
-        let values = match (self, unit) {
-            (Measure::Session {}, Unit::Ms) => session(spul, repo, n).await,
-            (Measure::Tap {}, Unit::Ms | Unit::Count) => tap(spul, repo, unit, n).await,
+        let platform = platform(spul).await?;
+        let taking = self.values(spul, dirs, unit, n);
+        // Cutting it off stops its daemon and puts an edited file back.
+        let values = tokio::time::timeout(CEILING, taking)
+            .await
+            .map_err(|_| format!("it took over {} minutes", CEILING.as_secs() / 60))??;
+        Ok(Samples { values, platform })
+    }
+
+    async fn values(
+        &self,
+        spul: &Spul,
+        dirs: Dirs<'_>,
+        unit: Unit,
+        n: u32,
+    ) -> Result<Vec<f64>, String> {
+        let Dirs { ours, tested } = dirs;
+        match (self, unit) {
+            (Measure::Session {}, Unit::Ms) => session(spul, ours, n).await,
+            (Measure::Tap {}, Unit::Ms | Unit::Count) => tap(spul, ours, unit, n).await,
             (
                 Measure::Edit {
                     sample,
@@ -96,10 +127,10 @@ impl Measure {
                 Unit::Ms,
             ) => {
                 let copied = match sample {
-                    Some(name) => Some(samples::copy(repo, name)?),
+                    Some(name) => Some(samples::copy(ours, name)?),
                     None => None,
                 };
-                let project = copied.as_ref().map_or(repo, |dir| dir.path());
+                let project = copied.as_ref().map_or(tested, |dir| dir.path());
                 let edit = Edit::new(project.join(file), find, replace)?;
                 edit_to_result(spul, project, edit, tests, n).await
             }
@@ -114,13 +145,9 @@ impl Measure {
                 let project = samples::large(*packages, *tests, *modules)?;
                 idle(spul, project.path(), packages * tests, n).await
             }
-            (Measure::Size { files }, Unit::Bytes) => size(repo, files),
+            (Measure::Size { files }, Unit::Bytes) => size(tested, files),
             _ => Err(format!("this measurement does not give {unit:?}")),
-        }?;
-        Ok(Samples {
-            values,
-            platform: platform(spul).await?,
-        })
+        }
     }
 }
 
@@ -137,17 +164,19 @@ async fn platform(spul: &Spul) -> Result<Option<Platform>, String> {
     let Some(browser) = &spul.browser else {
         return Ok(None);
     };
-    let (variable, usual) = match browser.as_str() {
-        "chrome" => ("SPUL_CHROME", "google-chrome"),
-        "firefox" => ("SPUL_FIREFOX", "firefox"),
+    let variable = match browser.as_str() {
+        "chrome" => "SPUL_CHROME",
+        "firefox" => "SPUL_FIREFOX",
         other => return Err(format!("this spul-bench cannot measure on {other}")),
     };
-    let binary = std::env::var_os(variable).unwrap_or_else(|| usual.into());
+    // Without it, who picks the browser is chromedriver, and it does not say.
+    let binary = std::env::var_os(variable)
+        .ok_or_else(|| format!("set {variable} to the {browser} to measure on"))?;
     let out = tokio::process::Command::new(&binary)
         .arg("--version")
         .output()
         .await
-        .map_err(|e| format!("cannot run {binary:?} for its version; set {variable}: {e}"))?;
+        .map_err(|e| format!("cannot run {binary:?} for its version: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout);
     let version = said
         .split_whitespace()
@@ -176,7 +205,6 @@ async fn session(spul: &Spul, repo: &Path, n: u32) -> Result<Vec<f64>, String> {
             values.push(took);
         }
     }
-    daemon.stop().await?;
     Ok(values)
 }
 
@@ -221,7 +249,6 @@ async fn tap(spul: &Spul, repo: &Path, unit: Unit, n: u32) -> Result<Vec<f64>, S
     if counted["outcome"] != "pass" {
         return Err(format!("the page did not count every tap: {counted}"));
     }
-    daemon.stop().await?;
     Ok(values)
 }
 
@@ -273,7 +300,6 @@ async fn edit_to_result(
             values.push(ms(start));
         }
     }
-    daemon.stop().await?;
     Ok(values)
 }
 
