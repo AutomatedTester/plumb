@@ -323,11 +323,18 @@ impl Wired {
         Ok(Some(key))
     }
 
+    /// The hash of the inputs `session` runs on: the one its test script
+    /// gave, else the one this engine was started on.
+    fn dep_hash_of(&self, session: &Session) -> Option<Hash> {
+        let given = session.dep_hash.clone().map(Hash);
+        given.or_else(|| self.dep_hash.clone())
+    }
+
     /// Starts a browserless session's slice.
     async fn slice_started(&self, session: &Session) -> EngineResult<()> {
         let run = RunOptions {
             test: session.test.clone(),
-            dep_hash: self.dep_hash.clone(),
+            dep_hash: self.dep_hash_of(session),
             ..self.run_options().await
         };
         let world = self.world.now()?;
@@ -520,13 +527,7 @@ impl Engine for Wired {
             } else {
                 session.test.clone()
             },
-            // The hash its test script gave, else the one this engine
-            // was started on.
-            dep_hash: session
-                .dep_hash
-                .clone()
-                .map(Hash)
-                .or_else(|| self.dep_hash.clone()),
+            dep_hash: self.dep_hash_of(session),
             ..self.run_options().await
         };
         // The session that builds a snapshot has the snapshot's own tape,
