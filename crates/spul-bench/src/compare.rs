@@ -76,8 +76,10 @@ struct Side {
 /// of each side each time. A slow set-up is worth fewer starts.
 fn plan(measure: &Measure) -> (u32, u32) {
     match measure {
-        Measure::Session {} | Measure::Tap { .. } => (3, 8),
-        Measure::Edit { .. } | Measure::Reset { .. } => (2, 6),
+        Measure::Session {} | Measure::Tap { .. } => (3, 12),
+        // An edit here runs a browser suite, seconds each time.
+        Measure::Edit { sample: None, .. } => (1, 8),
+        Measure::Edit { .. } | Measure::Reset { .. } => (2, 8),
         Measure::Memory { .. } => (2, 4),
         Measure::Idle { .. } => (1, 15),
         Measure::Suite { .. } | Measure::Size { .. } => (1, 7),
