@@ -1641,6 +1641,27 @@ async fn a_tap_reaches_every_service_behind_the_page_in_one_trace() {
     assert!(run.nondeterminism.is_empty(), "{:?}", run.nondeterminism);
 }
 
+/// The page's gate has no say over a call between services, so its error is
+/// written at once, and as the caller's.
+#[tokio::test]
+async fn a_call_that_fails_behind_the_page_is_told_as_its_services() {
+    let fault = r#"faults = [{ kind = "partition", between = ["shop", "pricing"] }]"#;
+    let dir = repo(&format!("{TIMED}\n{fault}"), "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Order").await;
+    let calls = api.events(Stream::Network);
+    let failed: Vec<_> = calls
+        .iter()
+        .filter(|e| e.body["phase"] == "error")
+        .map(|e| (e.origin.clone().unwrap().process, e.body["url"].clone()))
+        .collect();
+    let quote = json!("http://pricing/quote");
+    assert_eq!(failed, [("service:shop".to_owned(), quote)]);
+    api.end().await;
+}
+
 #[tokio::test]
 async fn a_page_settles_while_a_service_it_asked_waits_for_the_clock() {
     let dir = repo(TIMED, "");

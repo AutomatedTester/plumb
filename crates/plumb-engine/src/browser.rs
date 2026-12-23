@@ -160,7 +160,8 @@ impl TimelineWriter for Tracked {
             if let Some(annotator) = self.annotator.get() {
                 // Locked while the gate is asked, so that `decided` finds it.
                 let mut undecided = self.undecided.lock().expect("undecided lock");
-                if annotator.deciding(&body) {
+                // One with an origin is a service's, which this gate never holds.
+                if origin.is_none() && annotator.deciding(&body) {
                     undecided.push((cause.map(str::to_owned), body));
                     // Not written yet; the recorder ignores its number.
                     return Ok(0);
