@@ -1,6 +1,6 @@
 // The conformance suite's service in Node.js. Every probe's fixture answers
 // the same paths the same way (see fixtures/README.md); this one knows
-// nothing of Plumb beyond the probe's optional `__plumbService` global.
+// nothing of Spul beyond the probe's optional `__spulService` global.
 
 import http from "node:http";
 import pg from "pg";
@@ -9,7 +9,7 @@ const declared = new Map();
 
 /** A job on a queue, through the probe's API where it is loaded. */
 function job(queue, kind, id) {
-  const api = globalThis.__plumbService;
+  const api = globalThis.__spulService;
   return api?.job ? api.job(queue, kind, id) : { queued() {}, run: async (fn) => fn() };
 }
 
@@ -34,7 +34,7 @@ async function query(res) {
 }
 
 function declare(id) {
-  const api = globalThis.__plumbService;
+  const api = globalThis.__spulService;
   return api ? api.declare(id) : () => {};
 }
 

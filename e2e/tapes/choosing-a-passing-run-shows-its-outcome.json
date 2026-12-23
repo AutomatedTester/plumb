@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::choosing a passing run shows its outcome",
+  "test": "@spul/e2e::choosing a passing run shows its outcome",
   "recorded_at": "2026-12-21T23:28:10Z",
   "entries": [
     {

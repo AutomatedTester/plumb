@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the tree after payment shows the confirmation and no dialog",
+  "test": "@spul/e2e::the tree after payment shows the confirmation and no dialog",
   "recorded_at": "2026-12-21T23:28:19Z",
   "entries": [
     {

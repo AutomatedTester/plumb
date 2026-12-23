@@ -17,8 +17,8 @@ const SUITE = '"suite/**/*.e2e.ts"';
 export const STAGES: Stage[] = [
   { name: "lint", command: "npm run lint" },
   { name: "unit and simulated", command: `node --test "test/**/*.test.ts" ${SUITE}` },
-  { name: "mock daemon", command: `PLUMB_E2E_DAEMON=mock node --test ${SUITE}` },
-  { name: "real daemon", command: "npm run e2e:plumb" },
+  { name: "mock daemon", command: `SPUL_E2E_DAEMON=mock node --test ${SUITE}` },
+  { name: "real daemon", command: "npm run e2e:spul" },
   { name: "rung 1", command: "npm run rung1" },
 ];
 

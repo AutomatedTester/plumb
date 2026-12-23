@@ -1,9 +1,9 @@
 {
-  "name": "@plumb/e2e",
+  "name": "@spul/e2e",
   "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
-  "description": "Plumb's own end-to-end tests of the live view",
+  "description": "Spul's own end-to-end tests of the live view",
   "type": "module",
   "scripts": {
     "build": "true",
@@ -11,7 +11,7 @@
     "lint": "node src/lint.ts suite snapshots src/liveview.ts src/harness.ts",
     "test": "node src/stages.ts",
     "e2e": "node --test \"suite/**/*.e2e.ts\"",
-    "e2e:plumb": "PLUMB_E2E_DAEMON=plumb node --test ${PLUMB_RECORD_TAPES:+--test-concurrency=1} --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\"",
+    "e2e:spul": "SPUL_E2E_DAEMON=spul node --test ${SPUL_RECORD_TAPES:+--test-concurrency=1} --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\"",
     "rung1": "node --test --test-timeout=120000 --test-force-exit \"rung1/**/*.rung1.ts\""
   },
   "devDependencies": {

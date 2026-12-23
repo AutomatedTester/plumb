@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from plumb_probe._clock import VirtualClock  # noqa: E402
+from spul_probe._clock import VirtualClock  # noqa: E402
 
 START = 946684800000
 

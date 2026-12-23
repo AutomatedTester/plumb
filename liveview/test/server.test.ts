@@ -17,7 +17,7 @@ test("the page loads the app as a module and has a title", async () => {
   assert.equal(res.status, 200);
   assert.match(res.headers.get("content-type") ?? "", /text\/html/);
   const html = await res.text();
-  assert.match(html, /<title>Plumb live view<\/title>/);
+  assert.match(html, /<title>Spul live view<\/title>/);
   assert.match(html, /<html lang="en">/);
   assert.match(html, /<script type="module" src="\.\/app\.js"><\/script>/);
 });

@@ -1,0 +1,27 @@
+[package]
+name = "spul-protocol"
+description = "Spul protocol, semantic tree and timeline types, checked against spec/"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+jsonschema = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+## Validate JSON against the spec's schemas at runtime (used by tests and the daemon).
+validate = ["dep:jsonschema"]
+
+[dev-dependencies]
+jsonschema.workspace = true
+toml = "1"
+
+[lints]
+workspace = true

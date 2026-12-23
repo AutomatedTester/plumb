@@ -1,0 +1,169 @@
+//! The build driver: adapters to each project's own compiler, joined into one
+//! hashed, acyclic dependency graph.
+//!
+//! - [`cargo::Cargo`], [`npm::Npm`] and [`python::Python`] wrap each
+//!   ecosystem's own tools; [`components::Components`] builds the harness
+//!   pages of the components `spul.toml` declares and runs their tests.
+//! - [`graph::Graph`] joins their targets into one acyclic graph, hashing
+//!   each node over its inputs and its dependencies' hashes. [`world`] and
+//!   [`services`] add what `spul.toml` declares, from snapshots to slices.
+//! - [`driver::Driver`] builds and tests through the adapters, skipping a
+//!   node whose hash and last (passing) result are unchanged, and
+//!   [`driver::Watcher`] reruns what a change affects.
+//! - [`impact`] says which nodes' tests a change since a commit reaches.
+//!
+//! [`Unimplemented`] remains for callers that want an adapter that answers
+//! every call with a tool error.
+
+pub mod cargo;
+mod commands;
+pub mod components;
+pub mod driver;
+pub mod files;
+pub mod graph;
+pub mod impact;
+pub mod junit;
+mod lead;
+pub mod npm;
+pub mod python;
+pub mod rerun;
+pub mod services;
+mod timing;
+pub mod world;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub use commands::Commands;
+pub use lead::moved;
+use spul_protocol::{
+    protocol::RunItem,
+    tool::{ToolError, ToolResult},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Library,
+    Binary,
+    Test,
+}
+
+/// One node of the static dependency layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Stable id, such as `cargo:spul-protocol`, `npm:@spul/probe-web` or
+    /// `py:spul-probe`.
+    pub id: String,
+    pub kind: TargetKind,
+    /// Files whose content feeds this target's hash.
+    pub inputs: Vec<PathBuf>,
+    /// Ids of targets this one depends on.
+    pub deps: Vec<String>,
+    /// Facts outside the files that change what the target does, such as a
+    /// compiler version or an environment variable, also fed to its hash.
+    pub stamps: Vec<String>,
+}
+
+/// One node's test results, and how long they took where that is known.
+pub type Timed = (ToolResult<Vec<RunItem>>, Option<Duration>);
+
+/// Runs `test` for each node in turn, timing each.
+pub(crate) fn one_by_one(
+    nodes: &[&[String]],
+    hashes: &[&str],
+    test: impl Fn(&[String], &str) -> ToolResult<Vec<RunItem>>,
+) -> Vec<Timed> {
+    nodes
+        .iter()
+        .zip(hashes)
+        .map(|(targets, hash)| {
+            let start = Instant::now();
+            let ran = test(targets, hash);
+            (ran, Some(start.elapsed()))
+        })
+        .collect()
+}
+
+/// Wraps one ecosystem's existing build and test tools.
+pub trait BuildAdapter: Send + Sync {
+    /// Short name, such as `cargo` or `npm`.
+    fn name(&self) -> &str;
+    /// Every target and its static edges.
+    fn targets(&self) -> ToolResult<Vec<Target>>;
+    /// Builds the named targets with the project's own compiler.
+    fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+    /// Runs the named test targets.
+    fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+    /// Runs the tests of several graph nodes, each given as its targets,
+    /// and answers with each node's result in the same order. An adapter
+    /// whose tool can run them all in one go, sharing its build and its
+    /// parallelism, overrides this; by default each node runs on its own.
+    fn test_nodes(&self, nodes: &[&[String]]) -> Vec<ToolResult<Vec<RunItem>>> {
+        nodes.iter().map(|targets| self.test(targets)).collect()
+    }
+    /// [`test_nodes`](Self::test_nodes), given each node's dependency hash
+    /// as well (`hashes[i]` is `nodes[i]`'s). An adapter whose tests start
+    /// processes that record runs, such as a daemon, hands each node's hash
+    /// on to them (npm's sets `SPUL_DEP_HASH`), so those runs say which
+    /// inputs they ran on. By default the hashes go unused.
+    fn test_hashed_nodes(
+        &self,
+        nodes: &[&[String]],
+        hashes: &[&str],
+    ) -> Vec<ToolResult<Vec<RunItem>>> {
+        let _ = hashes;
+        self.test_nodes(nodes)
+    }
+    /// Hands the adapter the commands to run its own among, so that
+    /// [`Driver::stop`](driver::Driver::stop) stops them. By default they are not stopped.
+    fn run_among(&mut self, commands: Commands) {
+        let _ = commands;
+    }
+    /// [`test_hashed_nodes`](Self::test_hashed_nodes), with how long each
+    /// node's tests took where the adapter can tell, so tests can be
+    /// ordered by what they cost. By default only a node run by itself is
+    /// timed.
+    fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        let start = Instant::now();
+        let ran = self.test_hashed_nodes(nodes, hashes);
+        let took = (nodes.len() == 1).then(|| start.elapsed());
+        ran.into_iter().map(|r| (r, took)).collect()
+    }
+    /// Runs the project's static checks (formatting, lints, type checks)
+    /// over the whole project, one item per check. None by default.
+    fn check(&self) -> ToolResult<Vec<RunItem>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The stub for callers with no build driver.
+#[derive(Debug, Default)]
+pub struct Unimplemented;
+
+const NI: ToolError = ToolError::NotImplemented("build adapter");
+
+impl BuildAdapter for Unimplemented {
+    fn name(&self) -> &str {
+        "unimplemented"
+    }
+    fn targets(&self) -> ToolResult<Vec<Target>> {
+        Err(NI)
+    }
+    fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+        Err(NI)
+    }
+    fn test(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+        Err(NI)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stub_reports_a_tool_error() {
+        let a: &dyn BuildAdapter = &Unimplemented;
+        assert_eq!(a.targets(), Err(NI));
+    }
+}

@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://plumb.dev/spec/components.schema.json",
-  "title": "Plumb components",
-  "description": "The [components] table of plumb.toml: the components a test can mount alone in a harness page with component.mount. See spec/components.md.",
+  "$id": "https://spul.dev/spec/components.schema.json",
+  "title": "Spul components",
+  "description": "The [components] table of spul.toml: the components a test can mount alone in a harness page with component.mount. See spec/components.md.",
   "$defs": {
     "ComponentsConfig": {
-      "description": "The table this schema covers, as it sits in plumb.toml.",
+      "description": "The table this schema covers, as it sits in spul.toml.",
       "type": "object",
       "properties": {
         "components": {
@@ -23,7 +23,7 @@
       "pattern": "^[a-z][a-z0-9_-]*$"
     },
     "Path": {
-      "description": "A file relative to plumb.toml.",
+      "description": "A file relative to spul.toml.",
       "type": "string",
       "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\]+$"
     },

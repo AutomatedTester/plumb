@@ -1,6 +1,6 @@
-name = "plumb-flake-investigator"
+name = "spul-flake-investigator"
 description = "Says why a run changed on the same inputs. Use when a test passes and fails on the same code."
-skills = ["plumb-read-divergence"]
+skills = ["spul-read-divergence"]
 methods = ["timeline.diverge", "timeline.query", "handle.read", "session.fork", "tree.get", "session.end"]
 capabilities = ["fork"]
 started_by = "agent"

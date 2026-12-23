@@ -6,7 +6,7 @@
 //   Copyright 2011-2026 Software Freedom Conservancy
 //   Copyright 2004-2011 Selenium committers
 "use strict";
-var __plumbTree = (() => {
+var __spulTree = (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
   var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -1573,10 +1573,10 @@ var __plumbTree = (() => {
     }
     if (kind === "role") {
       if (role === "textbox" && isEditableRoot(el)) {
-        return "Plumb reports an editable region as a textbox; the browser calls it generic";
+        return "Spul reports an editable region as a textbox; the browser calls it generic";
       }
       if (role === "textbox" && t === "input" && TEXTLIKE_INPUTS.has(el.type)) {
-        return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+        return "Spul reports date, time and colour inputs as textboxes; the browser has its own roles";
       }
       if (role === "button" && t === "summary") {
         return "the browser gives a summary its own disclosure role";
@@ -1589,7 +1589,7 @@ var __plumbTree = (() => {
       }
       const modal = el.ownerDocument.querySelector(":modal");
       if (hidden && modal && !contains(modal, el)) {
-        return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+        return "the browser leaves content behind a modal dialog out of its tree; Spul marks it hidden";
       }
       return null;
     }
@@ -1652,7 +1652,7 @@ var __plumbTree = (() => {
       if (tag(host) === "input" && TEXTLIKE_INPUTS.has(host.type)) {
         return "the browser lists the parts of a date, time or colour input's own controls";
       }
-      return "Plumb cannot see into closed shadow roots";
+      return "Spul cannot see into closed shadow roots";
     }
     if (tag(el) === "form" && !["aria-label", "aria-labelledby", "title"].some((a) => el.hasAttribute(a))) {
       return "ARIA gives a form without a name no role; the browser still calls it form";

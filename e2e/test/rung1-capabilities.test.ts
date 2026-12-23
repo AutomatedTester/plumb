@@ -1,4 +1,4 @@
-// Rung 1 runs on the browser PLUMB_BROWSER names, as the rest of Plumb's
+// Rung 1 runs on the browser SPUL_BROWSER names, as the rest of Spul's
 // tests do: Chrome by default, or Firefox.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -13,8 +13,8 @@ test("Chrome is the default, headless, with CHROME_BIN", () => {
   });
 });
 
-test("PLUMB_BROWSER=firefox drives Firefox, headless, with PLUMB_FIREFOX and PLUMB_GECKODRIVER", () => {
-  const env = { PLUMB_BROWSER: "firefox", PLUMB_FIREFOX: "/f/firefox", PLUMB_GECKODRIVER: "/f/geckodriver" };
+test("SPUL_BROWSER=firefox drives Firefox, headless, with SPUL_FIREFOX and SPUL_GECKODRIVER", () => {
+  const env = { SPUL_BROWSER: "firefox", SPUL_FIREFOX: "/f/firefox", SPUL_GECKODRIVER: "/f/geckodriver" };
   assert.deepEqual(capabilities(env, false), {
     browserName: "firefox",
     webSocketUrl: true,
@@ -24,7 +24,7 @@ test("PLUMB_BROWSER=firefox drives Firefox, headless, with PLUMB_FIREFOX and PLU
 });
 
 test("without paths, WebdriverIO finds the browser and its driver", () => {
-  assert.deepEqual(capabilities({ PLUMB_BROWSER: "firefox" }, false), {
+  assert.deepEqual(capabilities({ SPUL_BROWSER: "firefox" }, false), {
     browserName: "firefox",
     webSocketUrl: true,
     "moz:firefoxOptions": { args: ["-headless", "--width=1200", "--height=900"] },
@@ -32,10 +32,10 @@ test("without paths, WebdriverIO finds the browser and its driver", () => {
 });
 
 test("a remote endpoint starts its own driver, so none is named", () => {
-  const caps = capabilities({ PLUMB_BROWSER: "firefox", PLUMB_GECKODRIVER: "/f/geckodriver" }, true);
+  const caps = capabilities({ SPUL_BROWSER: "firefox", SPUL_GECKODRIVER: "/f/geckodriver" }, true);
   assert.equal("wdio:geckodriverOptions" in caps, false);
 });
 
 test("an unknown browser fails loudly", () => {
-  assert.throws(() => capabilities({ PLUMB_BROWSER: "safari" }, false), /PLUMB_BROWSER=safari/);
+  assert.throws(() => capabilities({ SPUL_BROWSER: "safari" }, false), /SPUL_BROWSER=safari/);
 });

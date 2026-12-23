@@ -1,12 +1,12 @@
-# Scenarios for Plumb's skills
+# Scenarios for Spul's skills
 
-Each skill Plumb ships for agents (`skills/<name>/SKILL.md` at the
+Each skill Spul ships for agents (`skills/<name>/SKILL.md` at the
 repository's root) has a scenario here, `<name>.skill.ts`. A scripted agent
 follows the skill on the checkout with a real daemon, and must reach the end
 state. A skill whose steps no longer work fails its scenario.
 
 ```sh
-PLUMB_BIN=$PWD/target/debug/plumb npm run skills -w @plumb/checkout
+SPUL_BIN=$PWD/target/debug/spul npm run skills -w @spul/checkout
 ```
 
 It needs what the checkout's suite needs.
@@ -37,8 +37,8 @@ scenario has the reason in place of a move.
 ## What a scenario runs in
 
 `harness/project.ts` makes a git repository of its own for each play: the
-checkout, the TypeScript client and the service probes, with a `plumb.toml`
-that names only those, and none of Plumb's crates. The files are this
+checkout, the TypeScript client and the service probes, with a `spul.toml`
+that names only those, and none of Spul's crates. The files are this
 repository's as they are now, and nothing a build writes there reaches it. `seed` changes and commits what the scenario
 needs, such as a bug, once; each play gets a copy. `suites` keeps only the
 suite files a scenario needs, so that its test runs are quick. The test

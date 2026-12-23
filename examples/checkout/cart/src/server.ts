@@ -1,6 +1,6 @@
 // Runs the cart service: `node src/server.ts`.
 //
-// Reads PORT (0 picks a free one), DATABASE_URL, PLUMB_SERVICE_PRICING_URL
+// Reads PORT (0 picks a free one), DATABASE_URL, SPUL_SERVICE_PRICING_URL
 // (where pricing is) and, optionally, MAIL_URL (a mail provider that takes
 // a POST of {to, subject, text}). Serves the web client from WEB_DIR
 // (../dist/web by default, where the package's build puts it). Prints "cart listening on <url>" once it
@@ -22,7 +22,7 @@ function required(name: string): string {
 const pool = new pg.Pool({ connectionString: required("DATABASE_URL"), max: 8 });
 const now = () => new Date();
 const queue = new Queue(pool, { "order-email": orderEmail({ pool, now }, process.env["MAIL_URL"] || undefined) }, now);
-const pricing = new Pricing(required("PLUMB_SERVICE_PRICING_URL"));
+const pricing = new Pricing(required("SPUL_SERVICE_PRICING_URL"));
 const web = process.env["WEB_DIR"] || join(import.meta.dirname, "../../dist/web");
 const server = createServer(handler({ web, pool, pricing, queue, now }));
 

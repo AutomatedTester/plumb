@@ -26,12 +26,12 @@
   "snapshot": "two-runs-one-failed",
   "overrides": [
     {
-      "tests": "npm:@plumb/e2e::live view/*",
+      "tests": "npm:@spul/e2e::live view/*",
       "device": { "viewport": { "width": 390, "height": 844 } },
       "snapshot": "two-runs-one-failed"
     },
     {
-      "tests": "npm:@plumb/e2e::network log shows a failed request",
+      "tests": "npm:@spul/e2e::network log shows a failed request",
       "fixtures": {
         "server-error": {
           "match": { "method": "GET", "url": "http://127.0.0.1:*/api/runs" },

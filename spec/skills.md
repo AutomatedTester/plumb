@@ -1,14 +1,14 @@
 # The skills contract
 
-Plumb ships instructions for the agents of a project that uses it: skills,
+Spul ships instructions for the agents of a project that uses it: skills,
 subagents, and a block in the project's AGENTS.md. This file fixes how their
-sources are written, what they turn into, and what `plumb init` may touch.
+sources are written, what they turn into, and what `spul init` may touch.
 The shapes are in [`skills.schema.json`](skills.schema.json); the names below
 are its `$defs`. The protocol they teach is in [`agents.md`](agents.md).
 
 ## What there is
 
-The sources live in `skills/`, and the `plumb` binary carries them:
+The sources live in `skills/`, and the `spul` binary carries them:
 
 | Source | What it is | What it becomes |
 | --- | --- | --- |
@@ -18,12 +18,12 @@ The sources live in `skills/`, and the `plumb` binary carries them:
 
 | Skill | An agent uses it when |
 | --- | --- |
-| `plumb-run-tests` | it runs any test, or meets a tool error |
-| `plumb-read-divergence` | a test went red, or its run changed on the same inputs |
-| `plumb-close-gap` | a change leaves something no test checks |
-| `plumb-refresh-tapes` | a tape is missing or stale, or a request was refused |
-| `plumb-test-component` | a change touches one UI component |
-| `plumb-probe-service` | a service in a slice runs without a probe |
+| `spul-run-tests` | it runs any test, or meets a tool error |
+| `spul-read-divergence` | a test went red, or its run changed on the same inputs |
+| `spul-close-gap` | a change leaves something no test checks |
+| `spul-refresh-tapes` | a tape is missing or stale, or a request was refused |
+| `spul-test-component` | a change touches one UI component |
+| `spul-probe-service` | a service in a slice runs without a probe |
 
 A skill's source is front matter (`SkillHeader`: `name` and `description`,
 each on a line of its own, its value the rest of the line as it is) and a
@@ -38,18 +38,18 @@ A source never writes the name of a method, param, field or value of the
 protocol itself. It writes a reference, which is checked against
 [`protocol.schema.json`](protocol.schema.json) and written out for one of two
 targets: `cli`, for an agent with a shell, or `mcp`, for one with
-`plumb mcp`'s tools.
+`spul mcp`'s tools.
 
 | Reference | On `cli` | On `mcp` |
 | --- | --- | --- |
-| `{{tool session.fork}}` | `plumb session fork` | `session_fork` |
+| `{{tool session.fork}}` | `spul session fork` | `session_fork` |
 | `{{param session.fork seq}}` | `--seq` | `seq` |
-| `{{call session.fork {"run": "r-1", "seq": "<seq>"}}}` | `plumb session fork --run r-1 --seq <seq> --json` | `session_fork {"run":"r-1","seq":<seq>}` |
+| `{{call session.fork {"run": "r-1", "seq": "<seq>"}}}` | `spul session fork --run r-1 --seq <seq> --json` | `session_fork {"run":"r-1","seq":<seq>}` |
 | `{{field timeline.diverge first.causes}}` | `first.causes` | `first.causes` |
 | `{{value Capability fork}}` | `fork` | `fork` |
 | `{{value test.run selection affected}}` | `affected` | `affected` |
-| `{{command tapes check}}` | `plumb tapes check` | `plumb tapes check` |
-| `{{skill plumb-close-gap}}` | `plumb-close-gap` | `plumb-close-gap` |
+| `{{command tapes check}}` | `spul tapes check` | `spul tapes check` |
+| `{{skill spul-close-gap}}` | `spul-close-gap` | `spul-close-gap` |
 | `{{literal name}}` | `name` | `name` |
 
 - `tool` names a method.
@@ -76,8 +76,8 @@ targets: `cli`, for an agent with a shell, or `mcp`, for one with
   reads the same on both targets, so on `mcp` it is something to tell a
   person.
 - `skill` names another skill in `skills/`.
-- `literal` is a word that only looks like one of Plumb's names, such as a
-  key of `plumb.toml` that is spelled as a param is. It is not checked.
+- `literal` is a word that only looks like one of Spul's names, such as a
+  key of `spul.toml` that is spelled as a param is. It is not checked.
 
 A part for one target only stands between a line that is just `{{only cli}}`
 or `{{only mcp}}` and a line that is just `{{end}}`. They do not nest.
@@ -86,11 +86,11 @@ Every other `{{` is an error. So is a name written out where a reference
 belongs:
 
 - a method (`session.fork`), its tool (`session_fork`) or its command
-  (`plumb session fork`), in prose, code spans and checked blocks;
+  (`spul session fork`), in prose, code spans and checked blocks;
 - as the whole of a code span: a param (`max_bytes`), its option
   (`--max-bytes`), or a value of `Capability`, `ErrorKind` or `GapList`;
 - in a code span or a checked block: any other command that starts with
-  `plumb`.
+  `spul`.
 
 A fenced block is checked when it has no language or is `sh`, `bash`,
 `shell`, `console`, `json` or `text`. One in any other language (such as
@@ -107,16 +107,16 @@ A skill folder is written for `cli`, since every agent that reads one has a
 shell. Its front matter gains `license`, its strings are quoted as YAML
 needs, and its first line is the mark.
 
-The mark is how `plumb init` knows a file is still as Plumb wrote it. In a
+The mark is how `spul init` knows a file is still as Spul wrote it. In a
 skill file and in a subagent file it is the first line of the front matter:
 
 ```yaml
-# plumb:generated sha256:<hex>
+# spul:generated sha256:<hex>
 ```
 
 The hash is of the file's bytes without that line, with each CRLF read as LF.
 
-`plumb mcp` serves every skill as an MCP prompt, written for `mcp`: the
+`spul mcp` serves every skill as an MCP prompt, written for `mcp`: the
 prompt's name is the skill's, its description the skill's, it takes no
 arguments, and `prompts/get` answers with the body as one user message. An
 unknown name is JSON-RPC's invalid params (-32602). The server declares the
@@ -126,35 +126,35 @@ unknown name is JSON-RPC's invalid params (-32602). The server declares the
 
 | Subagent | Job | `capabilities` | `started_by` |
 | --- | --- | --- | --- |
-| `plumb-flake-investigator` | Say why a run changed on the same inputs | `fork` | `agent` |
-| `plumb-gap-closer` | Turn what a change left untested into promoted tests | `fork`, `promote` | `agent` |
-| `plumb-tape-refresher` | Record again the tapes a person asked for | `record`, `pass_through` | `person` |
+| `spul-flake-investigator` | Say why a run changed on the same inputs | `fork` | `agent` |
+| `spul-gap-closer` | Turn what a change left untested into promoted tests | `fork`, `promote` | `agent` |
+| `spul-tape-refresher` | Record again the tapes a person asked for | `record`, `pass_through` | `person` |
 
 A subagent is held twice. Its host allows it only the tools of its `methods`
 and reading files: no shell, no editing, and no tool of another MCP server.
-And its `plumb mcp` runs its own daemon under a ceiling of its
+And its `spul mcp` runs its own daemon under a ceiling of its
 `capabilities`, so a host that ignores the first list still cannot have a
-session do more. For this `plumb mcp` takes two options of `plumb up`:
+session do more. For this `spul mcp` takes two options of `spul up`:
 
 - `--capabilities LIST`: the most any session may be granted;
 - `--record-tapes`: the daemon records tapes, for a subagent with
   `record_tapes`.
 
-Both are about the daemon `plumb mcp` starts, so either one together with
+Both are about the daemon `spul mcp` starts, so either one together with
 `--daemon` is a bad request (exit code 2). The MCP server itself still only
-forwards. That daemon sets `PLUMB_URL` to its own address for the test
-scripts it runs, replacing one it inherited, as `plumb up` does, so the
+forwards. That daemon sets `SPUL_URL` to its own address for the test
+scripts it runs, replacing one it inherited, as `spul up` does, so the
 sessions a test opens there are under the same ceiling and record when it
 records. Daemons its test scripts start inherit both.
 
-The rendered file names that server after the subagent, never `plumb`: a
+The rendered file names that server after the subagent, never `spul`: a
 host may let a subagent inherit a server the project already has, and under
 the same name the uncapped one could win. It carries its skills written out
 for `mcp` rather than naming the skill files, which are for a shell.
 
 A subagent is written only for a host whose subagent files can start an MCP
 server of their own. On any other it would run with its parent's
-server and no ceiling, so `plumb init` leaves it out and says so.
+server and no ceiling, so `spul init` leaves it out and says so.
 
 The ceiling has limits, and a subagent's `methods` leave out what its job
 does not need because of them:
@@ -164,8 +164,8 @@ does not need because of them:
   `graph.gaps` run those as the user, and the last runs code broken on
   purpose. The gap closer asks for `unverified` only when a person did.
 - A suite that starts a daemon of its own, rather than using the one at
-  `PLUMB_URL`, is held and recorded only through `PLUMB_CAPABILITIES` and
-  `PLUMB_RECORD_TAPES`, which its daemon inherits (see "Capabilities" in
+  `SPUL_URL`, is held and recorded only through `SPUL_CAPABILITIES` and
+  `SPUL_RECORD_TAPES`, which its daemon inherits (see "Capabilities" in
   [`agents.md`](agents.md)). One that clears them, or whose harness opens
   its app where nothing real answers, records nothing useful. The tape
   refresher then says so, with the suite's own way to record if the
@@ -178,9 +178,9 @@ A world on a real clock or an open network needs more than `fork` (see
 are answered with `capability_denied`, which they report and do not work
 around.
 
-## `plumb init`
+## `spul init`
 
-`plumb init` writes these at the root of the repository it runs in, the
+`spul init` writes these at the root of the repository it runs in, the
 directory every other command works on:
 
 | `--agents` | Written | By default |
@@ -192,8 +192,8 @@ directory every other command works on:
 in `AGENTS.md` is written whichever is chosen. What belongs to a choice not
 made is not touched, even if an earlier run wrote it.
 
-- **The block** is the lines from `<!-- plumb:begin -->` to
-  `<!-- plumb:end -->` (`BlockMarkers`), each a whole line. A file without
+- **The block** is the lines from `<!-- spul:begin -->` to
+  `<!-- spul:end -->` (`BlockMarkers`), each a whole line. A file without
   one has it added at the end; a missing `AGENTS.md` is created; a file with
   one has only that block replaced, edits inside it included, which its
   first line says. Every byte outside the markers stays as it was. The
@@ -203,10 +203,10 @@ made is not touched, even if an earlier run wrote it.
   block, or where `CLAUDE.md` and `AGENTS.md` are the same file through a
   link.
 - **A skill or subagent file** is written where there is none, or over one
-  whose mark still matches. One with no mark, or changed since Plumb wrote
+  whose mark still matches. One with no mark, or changed since Spul wrote
   it, is a person's: it is kept and named in the output, and that is no
-  error. Deleting it brings Plumb's back.
-- **One Plumb no longer ships** is removed if its mark still matches, and
+  error. Deleting it brings Spul's back.
+- **One Spul no longer ships** is removed if its mark still matches, and
   its folder if that leaves it empty. No other file is removed.
 - **An error** (exit code 2) is a file with one marker and not the other,
   with the two out of order, or with more than one pair, and any path that
@@ -218,7 +218,7 @@ made is not touched, even if an earlier run wrote it.
 
 ## Changing it
 
-The reference forms, the shapes, the options and what `plumb init` may touch
+The reference forms, the shapes, the options and what `spul init` may touch
 change only in a contract pull request, with the schema, the Rust types in
-`crates/plumb-protocol` and the TypeScript types in `client/ts` together. A
+`crates/spul-protocol` and the TypeScript types in `client/ts` together. A
 skill's words are not part of the contract.

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::switching runs replaces the run on screen",
+  "test": "@spul/e2e::switching runs replaces the run on screen",
   "recorded_at": "2026-12-22T11:34:46Z",
   "entries": [
     {

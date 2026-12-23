@@ -1,13 +1,13 @@
-# The checkout: Plumb's reference app
+# The checkout: Spul's reference app
 
-A small checkout built to be tested, not to be clever. Plumb climbs its
+A small checkout built to be tested, not to be clever. Spul climbs its
 adoption ladder on it, as it did on its own live view, with services
 behind the client written in more than one language.
 
 | Part | Here | What it is |
 | --- | --- | --- |
 | Web client | `web/` | TypeScript, no framework. Add items, apply a discount code, choose a saved card, pay, see the confirmation. Built into `dist/web`, which the cart service serves. |
-| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Plumb, by role and name only, with both services answered from tapes. `suite/services.e2e.ts` runs both services instead. |
+| Suite | `suite/`, `harness/`, `tapes/` | The web client's tests, through Spul, by role and name only, with both services answered from tapes. `suite/services.e2e.ts` runs both services instead. |
 | Cart service | `cart/` | Node.js (`node:http`, `pg`). Carts, saved cards, orders, and a job queue in Postgres that emails each order's receipt. Calls pricing for every price. |
 | Pricing service | `pricing/` | Python (asyncio, aiohttp, asyncpg). Quotes a cart's lines: the catalogue, discount codes with tiers, VAT. |
 | Databases | `db/<name>/migrations` | One Postgres database per service, built by applying its `.sql` files in name order. |
@@ -17,9 +17,9 @@ is added to what is left; every percentage rounds half up.
 
 ## The suite
 
-The suite drives the web client through a real Plumb daemon
-(`$PLUMB_BIN up`, started at the repository's root), so the root
-`plumb.toml`'s `[world]` applies: the network is gated, the page and its
+The suite drives the web client through a real Spul daemon
+(`$SPUL_BIN up`, started at the repository's root), so the root
+`spul.toml`'s `[world]` applies: the network is gated, the page and its
 script come from fixtures over `dist/web`, and every call to `/api` is
 answered from the test's tape, `tapes/<test>.json`. No service and no
 Postgres run, and the client opens at `http://checkout.test/`, which
@@ -28,7 +28,7 @@ its name.
 
 The rules are the e2e suite's (`AGENTS.md`): elements are found by role
 and accessible name only (`harness/checkout.ts`), with no sleeps, waits,
-retries or polling, which `npm run lint -w @plumb/checkout` checks with
+retries or polling, which `npm run lint -w @spul/checkout` checks with
 the e2e suite's lint (over the snapshots' setup functions too); each file names its one live dependency; tests take
 `test` from `harness/harness.ts`, which reports a tool error as a TODO.
 
@@ -39,21 +39,21 @@ session of its own, which the harness saves before the test's session
 restores it.
 
 ```sh
-PLUMB_BIN=$PWD/target/debug/plumb npm run e2e -w @plumb/checkout                            # from tapes (needs a browser, as the browser tests do)
-PLUMB_BIN=$PWD/target/debug/plumb npm run record -w @plumb/checkout                         # re-record tapes/
+SPUL_BIN=$PWD/target/debug/spul npm run e2e -w @spul/checkout                            # from tapes (needs a browser, as the browser tests do)
+SPUL_BIN=$PWD/target/debug/spul npm run record -w @spul/checkout                         # re-record tapes/
 ```
 
 Recording runs the pricing service from `pricing/.venv`, so build it first
-with `plumb build py:checkout-pricing`.
+with `spul build py:checkout-pricing`.
 
-That sets `PLUMB_RECORD_TAPES=1`, with which the suite's daemon records, and
+That sets `SPUL_RECORD_TAPES=1`, with which the suite's daemon records, and
 its files run one at a time, since the services have fixed ports. A daemon
 started with `--record-tapes` sets it too, so
-`plumb mcp --record-tapes` and its `test_run` re-record these tapes as well.
+`spul mcp --record-tapes` and its `test_run` re-record these tapes as well.
 For the `client: ...` and
-`API: ...` tests Plumb starts both services itself, each on a fresh
+`API: ...` tests Spul starts both services itself, each on a fresh
 database, and writes down what they answered: the page, and each other. The
-root `plumb.toml` says where a `client: ...` test's tape comes from
+root `spul.toml` says where a `client: ...` test's tape comes from
 (`tapes = { slice = "checkout" }`), since the test itself runs no service.
 The page and its script are not taped: the world's fixtures answer them from
 `dist/web`. The test that starts from a snapshot is the exception: the
@@ -74,8 +74,8 @@ the cart's with the page. `npm run e2e` checks them first
 one by itself with:
 
 ```sh
-$PLUMB_BIN contract check --service pricing --direction receiver
-$PLUMB_BIN contract check --service cart --direction sender
+$SPUL_BIN contract check --service pricing --direction receiver
+$SPUL_BIN contract check --service cart --direction sender
 ```
 
 The first starts pricing alone, asks it each recorded request again and
@@ -86,7 +86,7 @@ second does the same with the cart, and compares what the cart asks pricing.
 ## The tests across both services
 
 `suite/services.e2e.ts` tests the two services together. Each `API: ...`
-test starts a browserless session: Plumb starts the cart with its Node.js
+test starts a browserless session: Spul starts the cart with its Node.js
 probe and pricing with its Python one, each on a Postgres database built
 from its migrations, on the world's virtual clock. A request goes in with
 `session.send`, which resolves once both services have settled, the
@@ -97,22 +97,22 @@ both services have, and the run holds what each did, in one trace. One of
 them puts a wrong discount tier in pricing's database and checks that the
 run's first divergence names the call to pricing and the query behind the
 wrong total. Two run the same slice with pricing's probe switched off
-(`probe = false`): the call to pricing still goes through Plumb, in the
+(`probe = false`): the call to pricing still goes through Spul, in the
 payment's trace and subject to the world's faults, and the run declares
 `service:pricing has no probe` instead of failing. A third starts that
 pricing with OpenTelemetry's `opentelemetry-instrument`, and checks that the
 spans it exports are under the cart's calls that led to them. The root
-`plumb.toml` declares the services (`[services]`, `[databases]`) and gives
+`spul.toml` declares the services (`[services]`, `[databases]`) and gives
 both sets of tests the `checkout` slice.
 
 They need `pricing/.venv` and the Node.js probe
-(`plumb build py:checkout-pricing npm:@plumb/probe-node`) and Postgres, so
+(`spul build py:checkout-pricing npm:@spul/probe-node`) and Postgres, so
 not root, and ports 4001 and 4002 free. The `whole: ...` tests also need
 `dist/web` and a browser.
 
-## Scenarios for Plumb's skills
+## Scenarios for Spul's skills
 
-`skills/` holds a scenario for each skill Plumb ships for agents: a scripted
+`skills/` holds a scenario for each skill Spul ships for agents: a scripted
 agent follows the skill in a copy of the checkout with a seeded bug, and must
 reach the end state. [skills/README.md](skills/README.md) says how to write
 one. `npm test` runs them after the suite.
@@ -134,9 +134,9 @@ GET    /api/orders/:number        {order}, with its receipt's status: queued, se
 
 It also serves the built web client (`/` and its script) from `WEB_DIR`,
 `dist/web` by default, so the client calls `/api` on its own origin.
-It reads `PORT`, `DATABASE_URL` and `PLUMB_SERVICE_PRICING_URL`, the only
+It reads `PORT`, `DATABASE_URL` and `SPUL_SERVICE_PRICING_URL`, the only
 way it reaches pricing, so every call between the two passes through
-Plumb's world. `MAIL_URL`, when set, is a mail provider it POSTs each
+Spul's world. `MAIL_URL`, when set, is a mail provider it POSTs each
 receipt to (`{to, subject, text}`); either way the receipt is recorded in
 the `emails` table. It prints `cart listening on <url>`.
 
@@ -154,9 +154,9 @@ its periodic work, so advancing the clock to the next timer can stop at it.
 The queue reports each job to that probe with `job("jobs", kind, id)`
 (`probe/node`): queued once the transaction that made it due commits, or the
 retry or a restart queues it again, and run through it, up to marking its
-row done or failed. So under Plumb a receipt is work from the order until it
+row done or failed. So under Spul a receipt is work from the order until it
 is sent, in the checkout's trace, and settling waits for it, though it runs
-after the response. Without Plumb the report only runs the job. Times come from the service's
+after the response. Without Spul the report only runs the job. Times come from the service's
 own clock, never Postgres's `now()`, so a virtual clock decides them, as
 it decides which cards have expired. The one customer, Sam Taylor, has
 three saved cards: a Visa ending 4242, a Mastercard ending 4444 and a Visa
@@ -188,13 +188,13 @@ POST /quote     {lines: [{sku, quantity}], code?}
                 -> 400 {error: "bad_json"}: the body is not a JSON object
 ```
 
-It reads `PORT` (`0` picks a free one) and `DATABASE_URL`, as Plumb sets
+It reads `PORT` (`0` picks a free one) and `DATABASE_URL`, as Spul sets
 them (`spec/services.md`), and prints `pricing listening on <url>` once it
 accepts connections. It is a Python project of its own,
-`pricing/pyproject.toml`, which Plumb builds and tests as one
+`pricing/pyproject.toml`, which Spul builds and tests as one
 (`py:checkout-pricing`): its environment is `pricing/.venv`, holding its
 dependencies and the test extra's, and its unit tests run with pytest. In
-`plumb.toml` it is declared with that environment's interpreter:
+`spul.toml` it is declared with that environment's interpreter:
 
 ```toml
 [services.pricing]
@@ -216,28 +216,28 @@ Each service has its own database, so migrations live under
 ## Building and testing
 
 ```sh
-plumb build py:checkout-pricing npm:@plumb/checkout   # pricing/.venv for the pricing service, dist/web for the web client
-plumb test --filter checkout-pricing                  # the pricing service's unit tests, with pytest
-npm test -w @plumb/checkout                           # the lint, both services against a real Postgres, then the suite
+spul build py:checkout-pricing npm:@spul/checkout   # pricing/.venv for the pricing service, dist/web for the web client
+spul test --filter checkout-pricing                  # the pricing service's unit tests, with pytest
+npm test -w @spul/checkout                           # the lint, both services against a real Postgres, then the suite
 ```
 
 The pricing service is its own target, `py:checkout-pricing`.
-`npm:@plumb/checkout` depends on it, so its hash follows the pricing
+`npm:@spul/checkout` depends on it, so its hash follows the pricing
 service's, but a build that names targets builds only those: name both,
-or run `plumb build` with no targets or `plumb ci`, which build every
-target. Plumb's Python adapter makes `pricing/.venv` with `PLUMB_PYTHON`,
+or run `spul build` with no targets or `spul ci`, which build every
+target. Spul's Python adapter makes `pricing/.venv` with `SPUL_PYTHON`,
 or `python3` (`python` on Windows), which must be 3.11 or later, and, since
 the project has no build system, installs only what
 `pricing/pyproject.toml` lists: the service runs from its source
 directory. Without that environment the checkout's own tests stop at once
-and say to run `plumb build py:checkout-pricing`.
+and say to run `spul build py:checkout-pricing`.
 
 The tests against Postgres start a throwaway server of their own (see
-`scripts/postgres.ts`): Postgres from `PLUMB_POSTGRES_BIN`, `pg_config` or
+`scripts/postgres.ts`): Postgres from `SPUL_POSTGRES_BIN`, `pg_config` or
 `/usr/lib/postgresql/<version>/bin`. Postgres will not run as root. Without
-a usable Postgres those tests skip, unless `PLUMB_REQUIRE_POSTGRES=1`.
+a usable Postgres those tests skip, unless `SPUL_REQUIRE_POSTGRES=1`.
 
 `test/probe.test.ts` runs the cart with the Node.js service probe loaded
-(`probe/node/dist/probe.js`, from `npm run build -w @plumb/probe-node`)
+(`probe/node/dist/probe.js`, from `npm run build -w @spul/probe-node`)
 against a small fake daemon, and checks that a paid order's receipt is
 work, in the checkout's trace, until its job is marked done.

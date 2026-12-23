@@ -1,0 +1,33 @@
+[package]
+name = "spul-engine"
+description = "Spul's wired engine: the daemon's methods joined to the timeline, build driver, browser and actions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+spul-protocol.workspace = true
+spul-daemon.workspace = true
+spul-timeline.workspace = true
+spul-build.workspace = true
+spul-browser.workspace = true
+spul-semantic.workspace = true
+spul-act.workspace = true
+spul-diverge.workspace = true
+spul-gaps.workspace = true
+spul-service.workspace = true
+spul-world.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "1"
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+
+[dev-dependencies]
+spul-mcp.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

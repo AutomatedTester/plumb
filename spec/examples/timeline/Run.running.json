@@ -1,1 +1,1 @@
-{"id":"r1","started_at":"2026-12-19T23:00:00Z","outcome":"running","nondeterminism":["wall-clock","live:plumb-daemon"]}
+{"id":"r1","started_at":"2026-12-19T23:00:00Z","outcome":"running","nondeterminism":["wall-clock","live:spul-daemon"]}

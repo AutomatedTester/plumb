@@ -2,4 +2,4 @@
 // both talk to the daemon over one BiDi script.message channel.
 
 /** The BiDi channel name the probe and the daemon share. */
-export const CHANNEL = "plumb.probe";
+export const CHANNEL = "spul.probe";

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::snapshot cart-with-3-items",
+  "test": "@spul/checkout::snapshot cart-with-3-items",
   "recorded_at": "2026-12-21T12:14:19Z",
   "entries": [
     {

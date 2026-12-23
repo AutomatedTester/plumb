@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://plumb.dev/spec/timeline.schema.json",
-  "title": "Plumb timeline",
+  "$id": "https://spul.dev/spec/timeline.schema.json",
+  "title": "Spul timeline",
   "description": "One append-only log per run, ordered by the run clock. Without a world, the clock is wall time and the run declares its nondeterminism; under a virtual clock, t is virtual time, with no format change.",
   "$defs": {
     "Stream": { "enum": ["action", "tree", "network", "log", "clock", "frame", "service", "span"] },
@@ -89,12 +89,12 @@
       "additionalProperties": false
     },
     "Process": {
-      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, plumb is Plumb's own records, service:<name> is a service in [services] (spec/services.md), and test is a test runner's own process in a browserless session. The kinds are open: other platforms add their own.",
+      "description": "A process's name in a run: a kind, then optionally a colon and a name. browser is the client in a browser, spul is Spul's own records, service:<name> is a service in [services] (spec/services.md), and test is a test runner's own process in a browserless session. The kinds are open: other platforms add their own.",
       "type": "string",
       "pattern": "^[a-z]+(:[a-z][a-z0-9_-]*)?$"
     },
     "TraceId": {
-      "description": "A W3C Trace Context trace id: 32 lowercase hex digits, not all zero. Plumb derives each user action's trace id from the run's seed and the action's cause, so a replay carries the same ids. spec/services.md gives the rule and a test vector.",
+      "description": "A W3C Trace Context trace id: 32 lowercase hex digits, not all zero. Spul derives each user action's trace id from the run's seed and the action's cause, so a replay carries the same ids. spec/services.md gives the rule and a test vector.",
       "type": "string",
       "pattern": "^(?!0{32})[0-9a-f]{32}$"
     },
@@ -286,7 +286,7 @@
       ]
     },
     "SpanBody": {
-      "description": "An OpenTelemetry span a service in the slice exported to the run's OTLP receiver, imported as detail. Its Event's origin carries the span's trace_id, span_id and parent_span_id and the service's process; t is the run clock when the span arrived, so a span may sit after the events it describes. It belongs under the Plumb event in the same trace whose span is its parent (a root server span under the request that caused it) and, through its parent spans, the rest of its trace. Spans may be sampled and their bounds come from whatever clock the service's SDK reads, so they are shown and never compared: divergence skips the span stream, nothing settles on it, and history assertions cannot match it. name and kind are the span's (OTLP's unspecified kind becomes internal); start_unix_nano and end_unix_nano its bounds as decimal strings (OTLP's fixed64); status its status code with an optional message; attributes its attributes, with arrays, maps, bytes, integers beyond 2^53 and non-finite numbers given as their JSON or decimal text. spec/services.md gives the details.",
+      "description": "An OpenTelemetry span a service in the slice exported to the run's OTLP receiver, imported as detail. Its Event's origin carries the span's trace_id, span_id and parent_span_id and the service's process; t is the run clock when the span arrived, so a span may sit after the events it describes. It belongs under the Spul event in the same trace whose span is its parent (a root server span under the request that caused it) and, through its parent spans, the rest of its trace. Spans may be sampled and their bounds come from whatever clock the service's SDK reads, so they are shown and never compared: divergence skips the span stream, nothing settles on it, and history assertions cannot match it. name and kind are the span's (OTLP's unspecified kind becomes internal); start_unix_nano and end_unix_nano its bounds as decimal strings (OTLP's fixed64); status its status code with an optional message; attributes its attributes, with arrays, maps, bytes, integers beyond 2^53 and non-finite numbers given as their JSON or decimal text. spec/services.md gives the details.",
       "type": "object",
       "required": ["name", "kind", "start_unix_nano", "end_unix_nano"],
       "properties": {
@@ -308,11 +308,11 @@
       "additionalProperties": false
     },
     "HttpSentBody": {
-      "description": "Plumb's record, on the action stream, of a request it sent in from outside a slice (protocol http.send): the service, method, path, the headers the caller gave, and body or text as given, so replay, session.fork and session.promote can send it again. Written before the request leaves, with the next action id as its Event cause, so the services' events are traced to it. The request and its response are on the network stream like any other.",
+      "description": "Spul's record, on the action stream, of a request it sent in from outside a slice (protocol http.send): the service, method, path, the headers the caller gave, and body or text as given, so replay, session.fork and session.promote can send it again. Written before the request leaves, with the next action id as its Event cause, so the services' events are traced to it. The request and its response are on the network stream like any other.",
       "type": "object",
       "required": ["source", "event", "service", "method", "path"],
       "properties": {
-        "source": { "const": "plumb" },
+        "source": { "const": "spul" },
         "event": { "const": "http.sent" },
         "service": { "$ref": "services.schema.json#/$defs/Name" },
         "method": { "type": "string", "pattern": "^[A-Z]+$" },
@@ -325,11 +325,11 @@
       "additionalProperties": false
     },
     "ComponentMountedBody": {
-      "description": "Plumb's record, on the action stream, of a component it mounted (protocol component.mount): the component's name and the props it was given. Written before the harness mounts it, with the next action id as its Event cause.",
+      "description": "Spul's record, on the action stream, of a component it mounted (protocol component.mount): the component's name and the props it was given. Written before the harness mounts it, with the next action id as its Event cause.",
       "type": "object",
       "required": ["source", "event", "component", "props"],
       "properties": {
-        "source": { "const": "plumb" },
+        "source": { "const": "spul" },
         "event": { "const": "component.mounted" },
         "component": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
         "props": { "type": "object" }
@@ -337,11 +337,11 @@
       "additionalProperties": false
     },
     "LifecycleBody": {
-      "description": "Plumb's record, on the action stream, of a lifecycle event it sent the app (protocol app.lifecycle): kind is the event, url and payload as it was sent, with the same rule as AppLifecycleParams. Written when the event is sent, before the app reacts, so what the app does follows it. Its Event carries the next action id as cause, as an action does, so the app's reaction is traced to it.",
+      "description": "Spul's record, on the action stream, of a lifecycle event it sent the app (protocol app.lifecycle): kind is the event, url and payload as it was sent, with the same rule as AppLifecycleParams. Written when the event is sent, before the app reacts, so what the app does follows it. Its Event carries the next action id as cause, as an action does, so the app's reaction is traced to it.",
       "type": "object",
       "required": ["source", "event", "kind"],
       "properties": {
-        "source": { "const": "plumb" },
+        "source": { "const": "spul" },
         "event": { "const": "lifecycle" },
         "kind": { "$ref": "protocol.schema.json#/$defs/Lifecycle" },
         "url": { "type": "string", "minLength": 1 },
@@ -362,11 +362,11 @@
       "additionalProperties": false
     },
     "SnapshotRestoredBody": {
-      "description": "Plumb's record, on the action stream, that a run's browser state was restored from a snapshot (snapshot.restore), written when the restore finishes and before the app opens, so the run started from it. name and id are the snapshot's (protocol SnapshotInfo), state is the blob holding its SnapshotState and bytes that blob's size. The blob is named state, not blob, because a body with a blob field is a BlobRef.",
+      "description": "Spul's record, on the action stream, that a run's browser state was restored from a snapshot (snapshot.restore), written when the restore finishes and before the app opens, so the run started from it. name and id are the snapshot's (protocol SnapshotInfo), state is the blob holding its SnapshotState and bytes that blob's size. The blob is named state, not blob, because a body with a blob field is a BlobRef.",
       "type": "object",
       "required": ["source", "event", "name", "id", "state", "bytes"],
       "properties": {
-        "source": { "const": "plumb" },
+        "source": { "const": "spul" },
         "event": { "const": "snapshot.restored" },
         "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
         "id": { "$ref": "#/$defs/Hash" },

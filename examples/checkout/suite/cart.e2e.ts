@@ -1,4 +1,4 @@
-// @live plumb-daemon: a real Plumb daemon drives the web client in a browser, with the services answered from tapes.
+// @live spul-daemon: a real Spul daemon drives the web client in a browser, with the services answered from tapes.
 // Filling the cart and pricing it.
 import { expect } from "../../../client/ts/src/index.ts";
 import { checkoutSuite, test } from "../harness/harness.ts";

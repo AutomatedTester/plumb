@@ -1,0 +1,147 @@
+---
+# spul:generated sha256:37b1ed3bef3f1e94bb63e91449dc74ffddfc1a825f887eb30d6f3f85b9ae3d68
+name: spul-test-component
+description: "Write a test that mounts one UI component alone in a real browser with Spul and drives it by role and name. Use when a change adds or touches one component."
+license: Apache-2.0
+---
+
+# Test a component
+
+A component test mounts one component with the props you give it, in a real
+browser, with no app around it. It is the cheapest test that still clicks and
+renders for real. Use it for what the component does by itself. For what the
+page around it does, test the page.
+
+A session lives in a daemon, and a command without `--daemon` starts one that
+ends with it. So first run `spul up --listen 127.0.0.1:0` in the
+background, and add `--daemon` with the address it prints to every command
+below. Stop it when you are done.
+
+## Steps
+
+1. **Declare it.** Skip this if `spul.toml` already names the component under
+   `[components]`. Otherwise add it, with paths relative to `spul.toml`. The
+   file also needs a `[world]` table whose network is not `"open"`:
+
+   ```toml
+   [components.quantity]
+   module = "web/src/quantity.ts"       # the file that exports it
+   export = "Quantity"                  # leave out for the default export
+   harness = "web/test/harness.ts"      # how to mount this project's components
+   css = ["web/src/style.css"]          # optional
+
+   [build.targets."component:quantity"]
+   world = true                         # test it again when [world] changes
+   ```
+
+   The harness is one module for the whole project. Use the one the other
+   components name. If there is none, write one, such as this for plain DOM:
+
+   ```ts
+   export function mount(root: HTMLElement, component: unknown, props: Record<string, unknown>): void {
+     root.append((component as (props: Record<string, unknown>) => HTMLElement)(props));
+   }
+   ```
+
+   With a framework, call its render function, and also export `unmount(root)`
+   that calls its unmount, or old effects and timers outlive the next mount.
+   Packages, JSX and CSS imports need `esbuild` installed at the root.
+
+2. **Mount it.** Start a session, mount the component with props that put it in
+   the state the change is about, and read what is there:
+
+   ```sh
+   spul session new --json
+   spul component mount --component quantity --props '{"max":2,"name":"Enamel mug","value":1}' --session <session> --json
+   spul tree get --session <session> --json
+   ```
+
+   If mounting fails, read the message. By `data.kind`:
+
+   - `not_found`: the name is not in `[components]`.
+     `data.choices` lists those that are.
+   - `tool_error`: there is no page to mount in: a file did
+     not compile, an import was not found, or `[world]` or the browser is
+     missing. Fix what it names, or report it.
+   - `not_actionable`: no such `export`, which is a mistake
+     in `spul.toml`, or the harness or the component threw. If it was the
+     component, that is a bug in it, or props it cannot take.
+
+3. **Drive it.** Act by role and name, and assert what the component is for:
+
+   ```sh
+   spul act perform --intent tap --locator '{"name":"One more","role":"button"}' --session <session> --json
+   spul assert state --expect '{"enabled":false}' --locator '{"name":"One more","role":"button"}' --session <session> --json
+   ```
+
+   For another state, `spul component mount` again in the same session with
+   other props: the component starts afresh. If an element has no role or name
+   to find it by, neither can a person using a screen reader: fix the component.
+   Call `spul session end` when you know the steps.
+
+4. **Write the test.** Write the same steps in a file of its own, one test for
+   each thing the component does:
+
+   ```ts
+   // @live spul-daemon: mounts the component in a real browser.
+   import { expect, promoted } from "@spul/client";
+
+   const title = "stops at the most the shop has";
+   promoted(title, async (session) => {
+     await session.mount("quantity", { name: "Enamel mug", value: 1, max: 2 });
+     await session.app.button("One more").tap();
+     await expect(session.app.status("2 Enamel mug")).toBeVisible();
+     await expect(session.app.button("One more")).toBeDisabled();
+   }, { test: `component:quantity::${title}` });
+   ```
+
+   Then list the file in the component's table, or Spul never runs it:
+
+   ```toml
+   tests = ["web/test/quantity.component.ts"]
+   ```
+
+   Keep the `component:<name>::<title>` form: it ties the run to this
+   component, so that a later failure has a baseline. If the project already
+   has a helper for component tests, use that. Do not use
+   `spul session promote` here: it writes tests for a package's suite, not
+   for a component.
+
+5. **Run it.** Tests are skipped while nothing they use has changed:
+
+   ```sh
+   spul test run --filter component:quantity --selection affected --json
+   ```
+
+   The filter also picks any other target whose name holds that text.
+   Every test you wrote must be in `items` with the outcome
+   `pass`. One that is missing is not listed in
+   `tests`. One that is skipped with a tool error as its reason has not run: fix
+   the cause and run it again.
+
+6. **See it fail.** Break what the test is about in the component, such as its
+   limit, and call `spul test run` as in step 5. The test must be
+   `fail`. If it passes, it checks too little:
+   go back to step 3. Put the code back and run it once more. It must pass.
+
+## What a component test cannot do
+
+- Props go over the wire as JSON, so a callback cannot be passed. Assert what
+  the component shows or requests. Test what its parent does with a callback
+  on the page.
+- Only `[world]`'s fixtures and the test's own tape answer a request the
+  component makes. The tape and any overrides go by the test's name, so to have
+  them in step 2, start the session with `--test` set to it.
+  To record a tape, the test must open the app with `session.open` before it
+  mounts: with no page open, the component is served from an address where no
+  server answers.
+- If you cannot edit files, do steps 2 and 3 with a component that is declared,
+  and report the steps and the test to add.
+
+## Never
+
+- Never find an element by CSS, XPath or test id, and never add a sleep, a wait
+  or a retry. Every call answers once the component has settled.
+- Never mount it in a simulated DOM to get around a tool error. Report the
+  tool error: it is neither a pass nor a fail.
+- Never reach into the component's state. Assert what a person perceives.

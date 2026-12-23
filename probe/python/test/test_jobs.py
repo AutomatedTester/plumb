@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from plumb_probe import _http, _jobs, _service  # noqa: E402
+from spul_probe import _http, _jobs, _service  # noqa: E402
 
 TRACE = _http.parse_traceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01")
 JOB = {"kind": "job", "queue": "jobs", "job": "send-receipt", "id": "7"}
@@ -81,10 +81,10 @@ def test_a_job_queued_twice_is_one_piece_of_work(probe):
     assert len(probe.records) == 2
 
 
-def test_without_plumb_job_does_nothing():
-    import plumb_probe
+def test_without_spul_job_does_nothing():
+    import spul_probe
 
-    j = plumb_probe.job("jobs", "send-receipt", "7")
+    j = spul_probe.job("jobs", "send-receipt", "7")
     j.queued()
     with j.run():
         pass
@@ -121,10 +121,10 @@ def test_a_job_queued_twice_keeps_the_latest_trace(probe):
     assert [t for _, t in probe.records] == [None, TRACE.trace_id, TRACE.trace_id, TRACE.trace_id]
 
 
-def test_a_jobs_queue_kind_and_id_are_checked_with_or_without_plumb():
-    import plumb_probe
+def test_a_jobs_queue_kind_and_id_are_checked_with_or_without_spul():
+    import spul_probe
 
     with pytest.raises(ValueError):
-        plumb_probe.job("jobs", "", "7")
+        spul_probe.job("jobs", "", "7")
     with pytest.raises(TypeError):
-        plumb_probe.job("jobs", "send-receipt", True)
+        spul_probe.job("jobs", "send-receipt", True)

@@ -1,13 +1,13 @@
-// Rung 1 of Plumb's adoption ladder, applied to Plumb itself: a stock
+// Rung 1 of Spul's adoption ladder, applied to Spul itself: a stock
 // WebdriverIO suite in BiDi mode, written the way an existing suite would be,
-// with no Plumb code in it. Today it drives Chrome through chromedriver, or
+// with no Spul code in it. Today it drives Chrome through chromedriver, or
 // Firefox through geckodriver (see capabilities.ts for the browser it picks).
-// Setting PLUMB_WEBDRIVER_URL points it at Plumb, the only change rung 1
-// asks of a suite, and Plumb records each session as a timeline.
+// Setting SPUL_WEBDRIVER_URL points it at Spul, the only change rung 1
+// asks of a suite, and Spul records each session as a timeline.
 //
-//   PLUMB_WEBDRIVER_URL   http(s)://host:port of a WebDriver endpoint, such as
-//                         Plumb's; the BiDi WebSocket URL comes from its session reply
-//   PLUMB_BROWSER         chrome (the default) or firefox; see capabilities.ts
+//   SPUL_WEBDRIVER_URL   http(s)://host:port of a WebDriver endpoint, such as
+//                         Spul's; the BiDi WebSocket URL comes from its session reply
+//   SPUL_BROWSER         chrome (the default) or firefox; see capabilities.ts
 //
 // Without a probe there is no idle signal, so these runs rely on WebdriverIO's
 // own waiting and are declared nondeterministic, as the architecture requires.
@@ -36,7 +36,7 @@ export function rung1Suite(): { browser: () => Browser; url: (hash?: string) => 
   let browser: Browser | undefined;
   let server: RunningServer | undefined;
   before(async () => {
-    const given = process.env["PLUMB_WEBDRIVER_URL"];
+    const given = process.env["SPUL_WEBDRIVER_URL"];
     const target = given ? webdriverTarget(given) : undefined;
     server = await startServer({ timelines, assets, host: "127.0.0.1", port: 0 });
     // If this throws part way, WebdriverIO may already have started a local
