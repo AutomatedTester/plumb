@@ -1,0 +1,109 @@
+# Tries the skills Plumb ships for agents with live models, each night: Claude
+# Code and Codex fix a bug and close a gap in the checkout, starting from what
+# `plumb init` writes (examples/checkout/skills/README.md). It reports, and
+# gates no pull request.
+#
+# An agent runs only when its key is a repository secret: ANTHROPIC_API_KEY or
+# OPENAI_API_KEY. With neither, the job ends at once and costs nothing.
+name: Skills with live models
+
+on:
+  schedule:
+    - cron: "43 3 * * *" # nightly, 03:43 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skills-live
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  agents:
+    name: Which agents have a key
+    # Only this branch's code gets a key.
+    if: github.ref == 'refs/heads/trunk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      agents: ${{ steps.keys.outputs.agents }}
+    steps:
+      - id: keys
+        env:
+          CLAUDE: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          CODEX: ${{ secrets.OPENAI_API_KEY != '' }}
+        run: |
+          agents=()
+          if [ "$CLAUDE" = true ]; then
+            agents+=('{"name":"claude","package":"@anthropic-ai/claude-code"}')
+          fi
+          if [ "$CODEX" = true ]; then
+            agents+=('{"name":"codex","package":"@openai/codex"}')
+          fi
+          list=$(IFS=,; echo "[${agents[*]}]")
+          echo "agents=$list" >> "$GITHUB_OUTPUT"
+          if [ "$list" = "[]" ]; then
+            echo "No key is set, so no agent ran. Add ANTHROPIC_API_KEY or OPENAI_API_KEY as a repository secret." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  live:
+    name: ${{ matrix.agent.name }} uses the skills
+    needs: agents
+    if: needs.agents.outputs.agents != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: ${{ fromJSON(needs.agents.outputs.agents) }}
+    steps:
+      # The agent may run any command, so nothing here can push.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Chrome and a matching chromedriver
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+          install-chromedriver: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build plumb and what the checkout runs on
+        run: |
+          cargo build --release -p plumb
+          ./target/release/plumb build py:checkout-pricing npm:@plumb/probe-node
+      # The newest one, as people who use it have.
+      - name: Install the agent
+        run: npm install --global "${{ matrix.agent.package }}@latest"
+      - name: Fix a bug and close a gap
+        run: npm run live -w @plumb/checkout -- "$AGENT" "$MODEL"
+        env:
+          AGENT: ${{ matrix.agent.name }}
+          MODEL: ${{ matrix.agent.name == 'claude' && vars.SKILLS_CLAUDE_MODEL || matrix.agent.name == 'codex' && vars.SKILLS_CODEX_MODEL || '' }}
+          ANTHROPIC_API_KEY: ${{ matrix.agent.name == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ matrix.agent.name == 'codex' && secrets.OPENAI_API_KEY || '' }}
+          PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
+          PLUMB_BROWSER: chrome
+          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          PLUMB_CHROME_ARGS: --no-sandbox
+      - name: Keep the report, the transcripts and the changes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skills-live-${{ matrix.agent.name }}
+          path: target/live
+          retention-days: 14
+          if-no-files-found: ignore
