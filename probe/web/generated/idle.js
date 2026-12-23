@@ -215,7 +215,7 @@ var __spulIdle = (() => {
       case "forward":
         return navigation.canGoForward === true;
       case "traverseTo":
-        return navigation.entries?.().some((entry) => entry.key === to) === true;
+        return to !== navigation.currentEntry?.key && navigation.entries?.().some((entry) => entry.key === to) === true;
       default: {
         const steps = Math.trunc(Number(to ?? 0)) || 0;
         const index = navigation.currentEntry?.index;
@@ -486,6 +486,9 @@ var __spulIdle = (() => {
     navigation.addEventListener("navigate", (e) => {
       if (e.destination.sameDocument) {
         if (e.hashChange) settingOff?.();
+        else if (e.navigationType === "traverse") {
+          e.signal.addEventListener("abort", () => settingOff?.());
+        }
         return;
       }
       settingOff?.();

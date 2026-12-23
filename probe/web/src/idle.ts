@@ -243,7 +243,7 @@ interface NavigationLike {
   addEventListener: (type: string, cb: (e: NavigateLike) => void) => void;
   canGoBack?: boolean;
   canGoForward?: boolean;
-  currentEntry?: { index: number } | null;
+  currentEntry?: { index: number; key: string } | null;
   entries?: () => Array<{ key: string }>;
 }
 
@@ -255,7 +255,10 @@ function hasPage(navigation: NavigationLike, move: string, to: unknown): boolean
     case "forward":
       return navigation.canGoForward === true;
     case "traverseTo":
-      return navigation.entries?.().some((entry) => entry.key === to) === true;
+      return (
+        to !== navigation.currentEntry?.key &&
+        navigation.entries?.().some((entry) => entry.key === to) === true
+      );
     default: {
       // `go`. By no steps, it loads the page again.
       const steps = Math.trunc(Number(to ?? 0)) || 0;
@@ -269,6 +272,7 @@ function hasPage(navigation: NavigationLike, move: string, to: unknown): boolean
 interface NavigateLike {
   destination: { url: string; sameDocument: boolean };
   hashChange?: boolean;
+  navigationType?: string;
   /** The file name a download link asks for; null if it is not one. */
   downloadRequest?: string | null;
   signal: { addEventListener: (type: string, cb: () => void) => void };
@@ -319,9 +323,9 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 export const SETTING_OFF_MS = 64;
 
 /**
- * How long a move in the history has if there is a page to move to. It will
- * set off, however busy the browser is, unless the page asks to stay or the
- * move is a frame's.
+ * How long a move in the history has if there is a page to move to. It
+ * nearly always sets off, however long a busy browser takes. It may not if
+ * the page asks to stay or moves again, or if the move is a frame's.
  */
 export const MOVING_MS = 1000;
 
@@ -696,6 +700,10 @@ function trackLeaving(
       // A link to a fragment has arrived; a script's `pushState` says
       // nothing of where the link or form it runs for is going.
       if (e.hashChange) settingOff?.();
+      // A page can cancel a move back, which then says no more.
+      else if (e.navigationType === "traverse") {
+        e.signal.addEventListener("abort", () => settingOff?.());
+      }
       return;
     }
     settingOff?.();
