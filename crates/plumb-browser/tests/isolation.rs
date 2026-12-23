@@ -240,20 +240,12 @@ async fn a_popup_in_the_tabs_user_context_runs_its_probe_too() {
 }
 
 #[tokio::test]
-async fn input_brings_back_a_page_that_a_new_tab_hid() {
-    // Chrome holds each pointer move to a hidden page for 5 seconds.
+async fn a_page_that_another_tab_hid_is_shown_again() {
     let Some(browser) = launch().await else {
         return;
     };
     let browser = Arc::new(browser);
-    let url = serve(
-        "<title>shop</title><script>\
-         const seen = [];\
-         addEventListener('visibilitychange', () => seen.push(document.visibilityState));\
-         addEventListener('pointermove', () => seen.push('move'));\
-         </script>",
-    )
-    .await;
+    let url = serve("<title>shop</title>").await;
     let tab = within(browser.isolated()).await.unwrap();
     let sessions: [(&dyn BrowserSession, &str); 2] =
         [(&*browser, browser.context()), (&tab, tab.context())];
@@ -271,25 +263,38 @@ async fn input_brings_back_a_page_that_a_new_tab_hid() {
                 r.await.unwrap()["result"]["value"].clone()
             }
         };
-        let to = |x: u32| {
-            json!([{"type": "pointer", "id": "p", "actions": [
-                {"type": "pointerMove", "x": x, "y": 10},
-            ]}])
-        };
         // Whichever page the browser showed first, this one is in front.
         let front = json!({"context": context});
         within(browser.bidi().command("browsingContext.activate", front))
             .await
             .unwrap();
-        run("seen.length = 0; open('about:blank'); 1").await;
-        while run("document.hidden").await != json!(true) {}
-        for x in [10, 20] {
-            within(session.perform_input(to(x))).await.unwrap();
-        }
-        assert_eq!(
-            run("seen.filter((s) => s !== 'hidden').join()").await,
-            json!("visible,move,move"),
-            "{context}"
+        let hidden = || within(async { while run("document.hidden").await != json!(true) {} });
+        assert!(
+            !within(session.show()).await.unwrap(),
+            "{context}: in front"
+        );
+        run("globalThis.other = open('about:blank'); 1").await;
+        hidden().await;
+        assert!(within(session.show()).await.unwrap(), "{context}: hidden");
+        assert_eq!(run("document.hidden").await, json!(false), "{context}");
+        assert!(!within(session.show()).await.unwrap(), "{context}: shown");
+
+        // The other tab hides it again without a new one opening.
+        let tree = within(browser.bidi().command("browsingContext.getTree", json!({})));
+        let tree = tree.await.unwrap();
+        let other = tree["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["originalOpener"] == context);
+        let front = json!({"context": other.expect("the other tab")["context"]});
+        within(browser.bidi().command("browsingContext.activate", front))
+            .await
+            .unwrap();
+        hidden().await;
+        assert!(
+            within(session.show()).await.unwrap(),
+            "{context}: hidden again"
         );
     }
 
