@@ -58,7 +58,10 @@ impl Beside<'_> {
             .block_on(TcpListener::bind("127.0.0.1:0"))
             .map_err(failed)?;
         let url = format!("ws://{}", listener.local_addr().map_err(failed)?);
-        runtime.spawn(spul_daemon::serve(listener, daemon.clone()));
+        runtime.spawn(spul_daemon::serve(
+            listener,
+            crate::timed::timed(daemon.clone()),
+        ));
         Ok(Serving {
             url,
             daemon,

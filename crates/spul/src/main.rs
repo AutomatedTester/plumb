@@ -540,6 +540,12 @@ fn parse_ceiling(list: &str) -> Result<Ceiling, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // The commands this runs, in other directories, write to the same file.
+    if let Some(file) = spul_build::timing::file() {
+        if let Ok(file) = std::path::absolute(file) {
+            std::env::set_var("SPUL_TIMINGS_FILE", file);
+        }
+    }
     // `spul <noun> <verb>` calls a protocol method (spec/agents.md); the
     // short commands (`spul test`, `spul build`) keep their meaning when
     // no verb follows.
@@ -773,7 +779,7 @@ async fn serve(listen: SocketAddr, what: &str, dispatch: Arc<dyn spul_daemon::Di
     if what == DAEMON {
         tell_scripts(addr);
     }
-    match spul_daemon::serve(listener, dispatch).await {
+    match spul_daemon::serve(listener, spul_engine::timed::timed(dispatch)).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("spul: {what} stopped: {e}");
@@ -831,7 +837,10 @@ async fn in_process(limits: Limits) -> Result<(String, Arc<Daemon>), Failure> {
         .and_then(|listener| Ok((listener.local_addr()?, listener)));
     let (addr, listener) = bound.map_err(cannot_start)?;
     tell_scripts(addr);
-    tokio::spawn(spul_daemon::serve(listener, daemon.clone()));
+    tokio::spawn(spul_daemon::serve(
+        listener,
+        spul_engine::timed::timed(daemon.clone()),
+    ));
     Ok((format!("ws://{addr}"), daemon))
 }
 

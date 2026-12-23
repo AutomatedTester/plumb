@@ -1221,6 +1221,7 @@ async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
             "Firefox exited before starting its BiDi server:\n{said}"
         ))
     })?;
+    crate::counts::started();
     Ok(BidiServer {
         url: format!("{}/session", listening.trim_end_matches('/')),
         kind: BrowserKind::Firefox,
@@ -1279,11 +1280,12 @@ pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<Driver> 
         let started = try_start_driver(options.browser, binary, scratch.path());
         match timeout(SERVER_STARTUP, started).await {
             Ok(Ok((process, port))) => {
+                crate::counts::started();
                 return Ok(Driver {
                     process,
                     port,
                     scratch,
-                })
+                });
             }
             Ok(Err(e)) => failures.push(e.to_string()),
             Err(_) => {

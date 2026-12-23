@@ -90,9 +90,7 @@ impl BuildAdapter for Cargo {
         let mut targets = targets_from_metadata(&self.metadata()?)?;
         let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
         rustc.arg("-vV").current_dir(&self.root);
-        let rustc = self
-            .commands
-            .output(&mut rustc, None)
+        let rustc = crate::timing::noted(&self.commands, "rustc -vV", &mut rustc, None)
             .map_err(|e| internal(format!("cannot run rustc: {e}")))?;
         let stamps = [
             String::from_utf8_lossy(&rustc.stdout).trim().to_string(),
