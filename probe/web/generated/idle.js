@@ -25,6 +25,7 @@ var __spulIdle = (() => {
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
+    MOVING_MS: () => MOVING_MS,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
@@ -207,6 +208,21 @@ var __spulIdle = (() => {
       );
     }
   };
+  function hasPage(navigation, move, to) {
+    switch (move) {
+      case "back":
+        return navigation.canGoBack === true;
+      case "forward":
+        return navigation.canGoForward === true;
+      case "traverseTo":
+        return to !== navigation.currentEntry?.key && navigation.entries?.().some((entry) => entry.key === to) === true;
+      default: {
+        const steps = Math.trunc(Number(to ?? 0)) || 0;
+        const index = navigation.currentEntry?.index;
+        return steps === 0 || index !== void 0 && navigation.entries?.()[index + steps] !== void 0;
+      }
+    }
+  }
   var IMAGE_REASON_URL = 120;
   function trackImages(win, tracker, later) {
     const doc = win.document;
@@ -232,6 +248,7 @@ var __spulIdle = (() => {
   }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
+  var MOVING_MS = 1e3;
   var BRINGS_A_PAGE = /^(https?|file|blob|about):/i;
   var WHEEL_FRAMES = 2;
   var WHEEL_SCROLL_FRAMES = 60;
@@ -469,6 +486,9 @@ var __spulIdle = (() => {
     navigation.addEventListener("navigate", (e) => {
       if (e.destination.sameDocument) {
         if (e.hashChange) settingOff?.();
+        else if (e.navigationType === "traverse") {
+          e.signal.addEventListener("abort", () => settingOff?.());
+        }
         return;
       }
       settingOff?.();
@@ -485,8 +505,15 @@ var __spulIdle = (() => {
         leaving.get(this)?.();
       };
     }
-    win.addEventListener("pagehide", () => tracker.staying(), { capture: true, passive: true });
-    const mayLeave = (reason) => {
+    win.addEventListener(
+      "pagehide",
+      () => {
+        settingOff?.();
+        tracker.staying();
+      },
+      { capture: true, passive: true }
+    );
+    const mayLeave = (reason, ms = SETTING_OFF_MS) => {
       settingOff?.();
       const end = tracker.begin(reason);
       const mine = () => {
@@ -494,7 +521,7 @@ var __spulIdle = (() => {
         if (settingOff === mine) settingOff = void 0;
       };
       settingOff = mine;
-      setTimeout(() => setTimeout(mine, SETTING_OFF_MS), 0);
+      setTimeout(() => setTimeout(mine, ms), 0);
       return mine;
     };
     for (const [target, names] of [
@@ -505,7 +532,7 @@ var __spulIdle = (() => {
         const move = target?.[name];
         if (!target || !move) continue;
         target[name] = function(...args) {
-          mayLeave("history");
+          mayLeave("history", hasPage(navigation, name, args[0]) ? MOVING_MS : SETTING_OFF_MS);
           return move.apply(this, args);
         };
       }
