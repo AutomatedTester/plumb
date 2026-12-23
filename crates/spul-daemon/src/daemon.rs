@@ -37,7 +37,7 @@ struct Entry {
     session: Session,
     /// Held for the length of each call on this session, so calls on one
     /// session never interleave. Calls on different sessions run side by side.
-    turn: tokio::sync::Mutex<()>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     /// Set, while holding `turn`, once the session has ended. A call that
     /// found this entry before `session.end` removed it sees this after
     /// taking its turn, and stops.
@@ -231,7 +231,7 @@ impl Daemon {
             let snapshot = engine.session_started(&started).await?;
             let entry = Arc::new(Entry {
                 session: started,
-                turn: tokio::sync::Mutex::new(()),
+                turn: Arc::default(),
                 ended: AtomicBool::new(false),
                 steps: Mutex::new(Vec::new()),
                 start: snapshot
@@ -1070,7 +1070,7 @@ impl Daemon {
         method: Method,
         params: Value,
     ) -> EngineResult<Value> {
-        let _turn = entry.turn.lock().await;
+        let turn = entry.turn.clone().lock_owned().await;
         if entry.ended.load(Ordering::SeqCst) {
             return Err(unknown_session(&entry.session.id));
         }
@@ -1092,7 +1092,7 @@ impl Daemon {
             Err(e)
                 if method == Method::ComponentMount && e.data.kind == ErrorKind::NotActionable =>
             {
-                step.end = self.last_seq(&entry).await;
+                step.end = last_seq(&*self.engine, &entry).await;
                 step.failed = true;
                 entry.steps.lock().expect("steps lock").push(step);
                 return Err(e);
@@ -1101,9 +1101,18 @@ impl Daemon {
         };
         if promote::kept(method, &result) {
             if step.replayed() {
-                step.end = self.last_seq(&entry).await;
+                // The engine may still be recording the call, such as the
+                // frame of an action, which the reply does not wait for.
+                // The session's next call does: it gets its turn after this.
+                let engine = self.engine.clone();
+                tokio::spawn(async move {
+                    step.end = last_seq(&*engine, &entry).await;
+                    entry.steps.lock().expect("steps lock").push(step);
+                    drop(turn);
+                });
+            } else {
+                entry.steps.lock().expect("steps lock").push(step);
             }
-            entry.steps.lock().expect("steps lock").push(step);
         }
         if method == Method::HttpSend {
             // Only now: a request that was sent is a step of the session,
@@ -1112,30 +1121,6 @@ impl Daemon {
             return self.http_reply(result, budget.unwrap_or(DEFAULT_MAX_BYTES));
         }
         Ok(result)
-    }
-
-    /// The seq of the last event the session's run has recorded, reading
-    /// only what is new since the last step. `None` where the engine
-    /// cannot say.
-    async fn last_seq(&self, entry: &Entry) -> Option<u64> {
-        let from = *entry.next_seq.lock().expect("seq lock");
-        let query = TimelineQueryParams {
-            run: entry.session.run.clone(),
-            streams: None,
-            from_seq: Some(from),
-            to_seq: None,
-            max_bytes: None,
-        };
-        let events = self.engine.events(&query).await.ok()?;
-        match events.last() {
-            Some(e) => {
-                *entry.next_seq.lock().expect("seq lock") = e.seq + 1;
-                Some(e.seq)
-            }
-            // Nothing new: it ends where the step before it did, or, as
-            // the first, before any event.
-            None => Some(from.saturating_sub(1)),
-        }
     }
 
     async fn dispatch_on(
@@ -1594,6 +1579,30 @@ fn events_reply(all: Vec<Event>, query: &TimelineQueryParams, budget: u64, read:
     }
     bound::sized(&mut reply);
     reply
+}
+
+/// The seq of the last event the session's run has recorded, reading
+/// only what is new since the last step. `None` where the engine
+/// cannot say.
+async fn last_seq(engine: &dyn Engine, entry: &Entry) -> Option<u64> {
+    let from = *entry.next_seq.lock().expect("seq lock");
+    let query = TimelineQueryParams {
+        run: entry.session.run.clone(),
+        streams: None,
+        from_seq: Some(from),
+        to_seq: None,
+        max_bytes: None,
+    };
+    let events = engine.events(&query).await.ok()?;
+    match events.last() {
+        Some(e) => {
+            *entry.next_seq.lock().expect("seq lock") = e.seq + 1;
+            Some(e.seq)
+        }
+        // Nothing new: it ends where the step before it did, or, as
+        // the first, before any event.
+        None => Some(from.saturating_sub(1)),
+    }
 }
 
 /// Ends a session the session map no longer holds: once its last call

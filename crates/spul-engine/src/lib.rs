@@ -756,6 +756,7 @@ impl Engine for Wired {
                 ),
             );
         }
+        self.browsers.framed(&params.run).await;
         let query = Query {
             streams: params.streams.clone(),
             from_seq: params.from_seq,
@@ -766,6 +767,9 @@ impl Engine for Wired {
     }
 
     async fn diverge(&self, params: &DivergeParams) -> EngineResult<DivergeResult> {
+        for run in std::iter::once(&params.run).chain(&params.baseline) {
+            self.browsers.framed(run).await;
+        }
         let (store, root, params) = (self.store.clone(), self.root.clone(), params.clone());
         tokio::task::spawn_blocking(move || diverge(&store, &root, &params))
             .await
