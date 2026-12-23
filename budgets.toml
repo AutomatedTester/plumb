@@ -41,6 +41,7 @@ sample = "liveview"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
+limit = 1
 
 [budgets.component-suite-round-trips]
 measures = "Browser round trips of the outcome badge's three component tests"
@@ -48,6 +49,7 @@ sample = "liveview"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
+limit = { chrome = 76, firefox = 79 }
 
 [budgets.slice-reset]
 measures = "End a session on a slice and start the next, on databases as new"
@@ -88,6 +90,7 @@ sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
+limit = 11
 
 [budgets.tap-to-settled]
 measures = "One tap to a settled page, small page"
@@ -102,3 +105,4 @@ blocks = false
 measures = "Script the web probe adds to a page"
 unit = "bytes"
 gate = "exact"
+limit = 122392
