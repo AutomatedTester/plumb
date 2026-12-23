@@ -5,6 +5,7 @@
 //! types, so a change to one without the other fails CI.
 
 pub mod components;
+pub mod performance;
 pub mod protocol;
 pub mod services;
 pub mod skills;
