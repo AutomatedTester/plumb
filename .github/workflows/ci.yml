@@ -83,8 +83,9 @@ jobs:
           restore-keys: spul-timelines-${{ matrix.browser }}-
       # The scenarios play each skill whole on every run. Playing it again
       # with a step cut out shows that the step matters, which only a change
-      # to the skills or to what plays them can alter. skills-replays.yml
-      # does it each night for everything else.
+      # to the skills or to what plays them can alter. A pull request that
+      # touches those does it, and skills-replays.yml does each night; a push
+      # to trunk does not.
       - name: Does it touch the skills or what plays them?
         if: matrix.part == 'skills'
         env:
@@ -98,7 +99,7 @@ jobs:
             files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename')
           fi
           pattern='^(skills/|examples/checkout/(skills|harness)/|\.github/(actions/|workflows/ci\.yml$))'
-          if ! printf '%s\n' "$files" | grep -qE "$pattern"; then
+          if ! grep -qE "$pattern" <<< "$files"; then
             echo "SPUL_SKILL_REPLAYS=0" >> "$GITHUB_ENV"
           fi
       - name: "Stage 1: spul builds everything and tests its part"
@@ -123,8 +124,7 @@ jobs:
           if-no-files-found: ignore
 
   # What a pull request touches, so the macOS job below runs only for one
-  # that could change what it proves. Pushes to trunk skip this and run
-  # everything.
+  # that could change what it proves. Pushes to trunk skip this and run it.
   changes:
     name: What the pull request touches
     if: github.event_name == 'pull_request'
