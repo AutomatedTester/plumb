@@ -5,6 +5,7 @@ import {
   frameSender,
   WHEEL_SCROLL_FRAMES,
   installIdle,
+  MOVING_MS,
   nextFrame,
   registerIdleHandlers,
   SETTING_OFF_MS,
@@ -224,8 +225,11 @@ function navigable() {
       back(this: unknown) {
         return `${this} went back`;
       },
+      forward() {},
+      go() {},
     },
   };
+  w.win.Navigation = { prototype: { back() {}, traverseTo() {} } };
   w.win.navigation = {
     addEventListener: (_: string, cb: (e?: unknown) => void) => navigates.push(cb),
   };
@@ -327,6 +331,53 @@ test("a move in the history is busy until it sets off, or a while if it cannot",
   p.navigate("http://a.test/x", { navigationType: "traverse" });
   await tick();
   assert.deepEqual(p.sent.at(-1), LEAVING);
+});
+
+test("a move to a page the history has waits longer for the browser to set off", async () => {
+  const entries = [{ key: "a" }, { key: "b" }, { key: "c" }];
+  const at = (index: number) => ({
+    canGoBack: index > 0,
+    canGoForward: index < 2,
+    currentEntry: { index },
+    entries: () => entries,
+  });
+  const moves: Array<[at: number, target: string, name: string, args: unknown[], there: boolean]> = [
+    [1, "History", "back", [], true],
+    [0, "History", "back", [], false],
+    [1, "History", "forward", [], true],
+    [2, "History", "forward", [], false],
+    [2, "History", "go", [-2], true],
+    [1, "History", "go", [-2], false],
+    [1, "History", "go", [], true], // Loads the page again.
+    [1, "Navigation", "back", [], true],
+    [0, "Navigation", "traverseTo", ["c"], true],
+    [0, "Navigation", "traverseTo", ["x"], false],
+  ];
+  for (const [index, target, name, args, there] of moves) {
+    const p = navigable();
+    Object.assign(p.win.navigation as object, at(index));
+    const move = (p.win[target] as { prototype: Record<string, (...a: unknown[]) => void> }).prototype[name]!;
+    move.apply(target, args);
+    p.after(0);
+    p.after(SETTING_OFF_MS);
+    await tick();
+    const what = `${target}.${name}(${args}) at ${index}`;
+    assert.deepEqual(p.sent.at(-1), there ? { type: "busy", reasons: ["history"] } : IDLE, what);
+    // It may not set off after all, if the page asks to stay.
+    p.after(MOVING_MS);
+    await tick();
+    assert.deepEqual(p.sent.at(-1), IDLE, what);
+  }
+});
+
+test("a page put aside on its way back is not held when it is shown again", async () => {
+  const p = navigable();
+  Object.assign(p.win.navigation as object, { canGoBack: true });
+  (p.win.History as { prototype: Record<string, () => unknown> }).prototype["back"]!();
+  p.fire("pagehide", { persisted: true });
+  p.fire("pageshow", { persisted: true });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), IDLE);
 });
 
 test("a form is busy from gathering its data until it sets off", async () => {
