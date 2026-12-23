@@ -203,5 +203,5 @@ liveTest("live: a gap closed by a promoted test passes", async () => {
 liveTest("live: a gap left open does not pass", async () => {
   const result = await attempt(gap, standIn("idle"));
   assert.equal(result.outcome, "failed");
-  assert.deepEqual(wrong(result), ["it promoted a session", "no gap is left", "there is a new test", "a new test fails when the button does nothing", "it committed its work"], JSON.stringify(result));
+  assert.deepEqual(wrong(result), ["it promoted a session", "the gap is closed", "there is a new test", "a new test fails when the button does nothing", "it committed its work"], JSON.stringify(result));
 });
