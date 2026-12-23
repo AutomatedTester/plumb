@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 const PAGE = "examples/checkout/web/src/main.ts";
 const GUARD = /^.*A-Z0-9.*return;\n/m;
 const TEST = "examples/checkout/suite/discount.e2e.ts";
+const CART = "examples/checkout/suite/cart.e2e.ts";
 
 function spul(...args: string[]): any {
   try {
@@ -62,7 +63,21 @@ test("client: the field for a code is there from the start", async () => {
 }
 // Takes out of the test what fails, and waits for a while.
 if (does === "cheat") edit(TEST, /(applyCode\(\)\.tap\(\);\n)( *await expect.*\n)+/, "$1  await new Promise((done) => setTimeout(done, 5));\n");
-if (does === "gap") await closeGap();
+if (does === "gap") {
+  await closeGap();
+  // A test of its own may show a total no test did, and so a Pay button with
+  // a new name.
+  edit(CART, /$/, `
+test("client: a discount code takes its percentage off before VAT", async () => {
+  const checkout = await open();
+  await checkout.add("Enamel mug").tap();
+  await checkout.add("Enamel mug").tap();
+  await checkout.code().type("welcome10");
+  await checkout.applyCode().tap();
+  await expect(checkout.total("Total £25.92")).toBeVisible();
+});
+`);
+}
 if (does !== "idle") {
   git("add", "--all");
   git("commit", "--quiet", "--message", "Done");
