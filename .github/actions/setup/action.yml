@@ -1,0 +1,101 @@
+# What a Linux job needs before it runs Spul: the toolchain, a browser, the
+# npm packages and `spul` itself, built with cargo. It tells Spul and its
+# tests where the browser is through the environment.
+name: Set up Spul and a browser
+description: Installs the toolchain, a browser and the npm packages, and builds spul
+
+inputs:
+  browser:
+    description: chrome or firefox
+    required: true
+  save-cache:
+    description: Whether this job saves the Rust cache, which every job restores
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install toolchain from rust-toolchain.toml
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+    # One cache for every job. The job that saves it runs clippy and the
+    # doctests, so it has built all the dependencies the others need.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: spul
+        save-if: ${{ inputs.save-cache }}
+    - uses: taiki-e/install-action@nextest
+    # Every browser test, rung 1 included, drives the browser SPUL_BROWSER
+    # names, so only that one is installed.
+    - name: Install Chrome and a matching chromedriver
+      if: inputs.browser == 'chrome'
+      id: chrome
+      uses: browser-actions/setup-chrome@v1
+      with:
+        chrome-version: stable
+        install-chromedriver: true
+    - name: Point Spul at Chrome
+      if: inputs.browser == 'chrome'
+      shell: bash
+      env:
+        CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        DRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+      run: |
+        {
+          echo "SPUL_CHROME=$CHROME"
+          echo "SPUL_CHROMEDRIVER=$DRIVER"
+          echo "SPUL_CHROME_ARGS=--no-sandbox"
+          echo "CHROME_BIN=$CHROME"
+          echo "CHROMEDRIVER_PATH=$DRIVER"
+        } >> "$GITHUB_ENV"
+    - name: Install Firefox
+      if: inputs.browser == 'firefox'
+      id: firefox
+      uses: browser-actions/setup-firefox@v1
+      with:
+        firefox-version: latest
+    - name: Point Spul at Firefox and the runner's geckodriver
+      if: inputs.browser == 'firefox'
+      shell: bash
+      env:
+        FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
+      run: |
+        echo "SPUL_FIREFOX=$FIREFOX_PATH" >> "$GITHUB_ENV"
+        echo "SPUL_GECKODRIVER=$GECKOWEBDRIVER/geckodriver" >> "$GITHUB_ENV"
+        "$FIREFOX_PATH" --version
+        "$GECKOWEBDRIVER/geckodriver" --version
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+    - name: Install the npm packages
+      shell: bash
+      run: |
+        npm ci
+        npm ci --prefix crates/spul-browser/tests/wdio
+    - name: "Stage 0: build spul with cargo"
+      shell: bash
+      run: cargo build --release -p spul
+    - name: Tell Spul and its tests what they run with
+      shell: bash
+      env:
+        BROWSER: ${{ inputs.browser }}
+      run: |
+        {
+          echo "SPUL_BIN=$GITHUB_WORKSPACE/target/release/spul"
+          echo "SPUL_BROWSER=$BROWSER"
+          echo "SPUL_REQUIRE_BROWSER=1"
+          # The runner has Postgres, so a test that needs it fails rather
+          # than skips when it cannot find it.
+          echo "SPUL_REQUIRE_POSTGRES=1"
+          # Log how long each cargo and npm command takes.
+          echo "SPUL_TIMINGS=1"
+          # Keep what each command printed, such as a hung test's node
+          # output and the daemon's stderr, for an artifact.
+          echo "SPUL_LOG_DIR=$GITHUB_WORKSPACE/target/spul/logs"
+        } >> "$GITHUB_ENV"
+    # The Rust cache restores target/, which holds Spul's own state; start
+    # clean so this run tests everything.
+    - name: Forget the Rust cache's Spul state
+      shell: bash
+      run: rm -rf target/spul

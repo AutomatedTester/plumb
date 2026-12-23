@@ -1067,16 +1067,32 @@ impl Opened {
         }
     }
 
-    /// Whether any has, other than `context`.
-    fn any(&self, context: &str) -> bool {
+    /// Which have, other than `context`.
+    fn since_last_asked(&self, context: &str) -> Tabs {
         let mut events = self.events.lock().expect("opened tabs lock");
+        let mut new = false;
         while let Ok(event) = events.try_recv() {
-            if event.params["context"] != context {
-                self.any.store(true, Ordering::Relaxed);
-            }
+            new |= event.params["context"] != context;
         }
-        self.any.load(Ordering::Relaxed)
+        if new {
+            self.any.store(true, Ordering::Relaxed);
+            Tabs::New
+        } else if self.any.load(Ordering::Relaxed) {
+            Tabs::Known
+        } else {
+            Tabs::None
+        }
     }
+}
+
+/// The tabs and windows beside the one a session drives.
+enum Tabs {
+    /// None has opened.
+    None,
+    /// One has opened since the last time this was asked.
+    New,
+    /// Some have, all before that.
+    Known,
 }
 
 /// Asks for the events [`Opened`] reads. They are about contexts other than
@@ -1487,20 +1503,28 @@ impl Driving<'_> {
         );
     }
 
-    async fn show(&self) -> ToolResult<bool> {
-        // Only another tab hides a page, so a session that has opened none
-        // is not asked.
-        if !self.opened.any(self.context) {
-            return Ok(false);
-        }
+    /// Whether the page says it is hidden. Between two pages there may be
+    /// none to ask, and none to show.
+    async fn hidden(&self) -> bool {
         let hidden = json!({
             "expression": "document.hidden",
             "target": {"context": self.context},
             "awaitPromise": false,
         });
-        // Between two pages there may be none to ask, and none to show.
         let hidden = self.bidi.command("script.evaluate", hidden).await;
-        if !hidden.is_ok_and(|r| r["result"]["value"] == true) {
+        hidden.is_ok_and(|r| r["result"]["value"] == true)
+    }
+
+    async fn show(&self) -> ToolResult<bool> {
+        // Only another tab hides a page, so a session that has opened none
+        // is not asked. Firefox makes a tab before it brings it to the
+        // front, so a page still visible may be hidden the next moment.
+        let shown = match self.opened.since_last_asked(self.context) {
+            Tabs::None => true,
+            Tabs::New => false,
+            Tabs::Known => !self.hidden().await,
+        };
+        if shown {
             return Ok(false);
         }
         self.bidi

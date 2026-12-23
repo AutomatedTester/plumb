@@ -1,0 +1,42 @@
+# Plays each of Spul's skills again with a step cut out, for each step its
+# scenario says is needed (examples/checkout/skills/README.md). A pull request
+# does so only when it touches the skills or what plays them; this runs them
+# all each night, in case something else changed what a step is worth.
+name: Skills without a step
+
+on:
+  schedule:
+    - cron: "13 4 * * *" # nightly, 04:13 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skills-replays
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  replays:
+    name: Each needed step is needed
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          browser: chrome
+      - name: Play the skills, whole and with a step cut out
+        run: ./target/release/spul ci --filter npm:@spul/skill-scenarios
+      - name: Keep what each command printed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skills-replays-logs
+          path: target/spul/logs
+          retention-days: 7
+          if-no-files-found: ignore
