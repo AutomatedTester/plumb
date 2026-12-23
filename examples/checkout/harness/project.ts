@@ -160,7 +160,7 @@ export class Project {
 
   git(...args: string[]): string {
     const settings = ["-c", "user.name=Checkout", "-c", "user.email=checkout@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath="];
-    return execFileSync("git", [...settings, ...args], { cwd: this.dir, env: ownRepository(process.env), encoding: "utf8" }).trim();
+    return execFileSync("git", [...settings, ...args], { cwd: this.dir, env: ownRepository(process.env), encoding: "utf8", maxBuffer: 1 << 28 }).trim();
   }
 
   /** Commits everything, and gives the commit. */
@@ -236,7 +236,7 @@ export class Project {
   }
 }
 
-function spul(): string {
+export function spul(): string {
   const bin = process.env["SPUL_BIN"];
   if (!bin) throw new Error("set SPUL_BIN to the spul to use");
   return resolve(bin);
@@ -278,7 +278,7 @@ function ownRepository(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * daemon, its hash, its logs, and its reporters, which would report a
  * project's tests as its own. Recording is for the suite's own tapes, not a
  * project's. */
-function environment(): NodeJS.ProcessEnv {
+export function environment(): NodeJS.ProcessEnv {
   const { SPUL_URL, SPUL_DEP_HASH, SPUL_LOG_DIR, SPUL_TIMINGS, SPUL_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
     ownRepository(process.env);
   const options = NODE_OPTIONS?.replace(/"?--test-reporter(-destination)?=[^\s"]*"?/g, "").trim();

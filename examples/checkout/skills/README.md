@@ -61,3 +61,39 @@ led there. One while seeding is a TODO, as in the suite: without a browser or
 Postgres, the scenario says nothing of the skill.
 
 Scenarios run one at a time, since the services' ports are fixed.
+
+## With a live model
+
+A scripted agent shows that a skill's steps work, not that a model finds the
+skill and follows it. `live/` tries that with Claude Code and Codex, each in a
+project that has nothing of Spul's but what `spul init` wrote:
+
+- **Fix a bug.** The last commit broke a test. The agent must read the first
+  divergence and fix the app, with the tests as they were.
+- **Close a gap.** A branch adds a button no test presses. The agent must
+  promote a test that passes in a fresh clone and fails when the button does
+  nothing, and leave no gap.
+
+The prompts name no skill and no command of Spul's. A run is judged by what
+the agent leaves and the `spul` commands it ran (`live/tasks.ts`), never by
+what it says. No test it wrote may sleep, retry or use a CSS locator.
+
+```sh
+ANTHROPIC_API_KEY=... SPUL_BIN=$PWD/target/debug/spul npm run live -w @spul/checkout -- claude
+OPENAI_API_KEY=... SPUL_BIN=$PWD/target/debug/spul npm run live -w @spul/checkout -- codex
+```
+
+Each agent has 30 minutes for a task. Claude Code also stops at $5 a task;
+Codex has no such limit, so set one on the account its key is from.
+
+This costs money, and the agent may run any command without asking, so run it
+only in a container or a virtual machine. The report, the transcripts and what
+each agent changed are in `target/live/`. An agent that could not run to its
+end, such as one with a wrong key, "could not tell" and says nothing of the
+skills.
+
+The [nightly job](../../../.github/workflows/skills-live.yml) runs each agent
+whose key is there as a repository secret: `ANTHROPIC_API_KEY` for Claude Code
+and `OPENAI_API_KEY` for Codex. Without a key it does nothing. It gates no
+pull request, since what a model does varies. `SKILLS_CLAUDE_MODEL` and
+`SKILLS_CODEX_MODEL`, as repository variables, pick another model.

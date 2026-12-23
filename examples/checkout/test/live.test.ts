@@ -1,0 +1,157 @@
+// The live runs of the skills (live/), without a live model: what each agent
+// is started with and how its output is read, and both tasks judged on what a
+// stand-in leaves when it does them, cheats, or does nothing.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { HOSTS, linesOf, type Host } from "../live/hosts.ts";
+import { agentEnvironment, attempt, noting, redact, report, runs, type Result } from "../live/run.ts";
+import { TASKS } from "../live/tasks.ts";
+import { tapelessTest } from "../harness/harness.ts";
+
+const claude = HOSTS["claude"]!;
+const codex = HOSTS["codex"]!;
+const [fix, gap] = TASKS as [(typeof TASKS)[0], (typeof TASKS)[0]];
+
+test("Claude Code's own figure is the cost, and an error ends the run early", () => {
+  const result = { type: "result", subtype: "success", is_error: false, num_turns: 12, total_cost_usd: 0.5, result: "Done." };
+  const read = (last: object) => claude.usage(linesOf(`noise\n{"type":"assistant"}\n${JSON.stringify(last)}\n`), claude.model);
+  assert.deepEqual(read(result), { cost: 0.5, turns: 12 });
+  // A failed sign-in has the subtype of a success.
+  assert.match(read({ ...result, is_error: true, result: "Invalid API key" }).error!, /Invalid API key/);
+  assert.match(read({ ...result, subtype: "error_max_budget_usd" }).error!, /error_max_budget_usd/);
+  assert.match(claude.usage([], claude.model).error!, /without a result/);
+});
+
+test("Codex's cost is worked out from its tokens, cached ones apart", () => {
+  const usage = { input_tokens: 1_000_000, cached_input_tokens: 900_000, output_tokens: 10_000, reasoning_output_tokens: 4_000 };
+  const lines = linesOf(`{"type":"item.completed"}\n${JSON.stringify({ type: "turn.completed", usage })}`);
+  const { cost, turns, error } = codex.usage(lines, "gpt-6.2-sol");
+  assert.equal(cost!.toFixed(3), (0.2 + 0.09 + 0.1).toFixed(3));
+  assert.deepEqual([turns, error], [1, undefined]);
+  assert.equal(codex.usage(lines, "a model with no price here").cost, undefined);
+  const failed = codex.usage(linesOf('{"type":"turn.failed","error":{"message":"no such key"}}'), codex.model);
+  assert.match(failed.error!, /no such key/);
+  assert.equal(failed.cost, undefined, "what it cost is not known");
+});
+
+test("an agent gets its own key and no other, and what is kept has none", () => {
+  process.env["OPENAI_API_KEY"] = "another";
+  try {
+    const env = agentEnvironment({ host: claude, key: "sk-1" }, "/home/agent", "/noting");
+    assert.deepEqual([env["ANTHROPIC_API_KEY"], env["OPENAI_API_KEY"], env["CODEX_API_KEY"]], ["sk-1", undefined, undefined]);
+    assert.equal(env["HOME"], "/home/agent");
+    assert.ok(env["PATH"]!.startsWith("/noting:"));
+    assert.equal(agentEnvironment({ host: codex, key: "sk-2" }, "/home/agent", "/noting")["CODEX_API_KEY"], "sk-2");
+  } finally {
+    delete process.env["OPENAI_API_KEY"];
+  }
+  assert.equal(redact("key sk-1, sk-1", "sk-1"), "key [key], [key]");
+});
+
+test("each spul command is noted on a line of its own", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "noting-"));
+  try {
+    const { path, ran } = noting(dir);
+    const help = execFileSync(join(path, "spul"), ["session", "promote", "--help"], { encoding: "utf8" });
+    assert.match(help, /session\.promote/);
+    execFileSync(join(path, "spul"), ["test", "--help", "two\nlines"]);
+    assert.deepEqual(ran(), ["session promote --help", "test --help two lines"]);
+
+    // A subagent has no shell, and calls the same methods as tools.
+    const calls = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "timeline_diverge", arguments: {} } },
+    ];
+    // It stops at the end of its input, whatever it has still to answer, so
+    // that stays open until it has, as an agent keeps it.
+    const server = spawn(join(path, "spul"), ["mcp"], { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
+    const answered: unknown[] = [];
+    for (const call of calls) server.stdin.write(`${JSON.stringify(call)}\n`);
+    for await (const line of createInterface({ input: server.stdout })) {
+      answered.push((JSON.parse(line) as { id?: unknown }).id);
+      if (calls.every((c) => answered.includes(c.id))) server.stdin.end();
+    }
+    assert.deepEqual(answered.sort(), [1, 2], "the server got what it was sent");
+    assert.deepEqual(ran().slice(2), ["mcp", "timeline diverge"]);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("the report has each check that did not hold, and what was found", () => {
+  const done = { minutes: 3, transcript: "", diff: "" };
+  const results: Result[] = [
+    { ...done, task: "fix", outcome: "pass", checks: [{ what: "it passes", ok: true }], usage: { cost: 1 } },
+    { ...done, task: "gap", outcome: "failed", checks: [{ what: "it is new", ok: false, found: "no\nnew test" }], usage: { cost: 0.5 } },
+  ];
+  const text = report("claude", "a-model", results);
+  assert.match(text, /\| gap \| \*\*failed\*\* \| \$0\.50 \| 3\.0 \|/);
+  assert.match(text, /Cost in all: \$1\.50/);
+  assert.match(text, /- \*\*no\*\*: it is new \(no new test\)/);
+  const unknown = report("codex", "a-model", [{ ...results[0]!, usage: { error: "no such key" } }]);
+  assert.match(unknown, /Cost in all: unknown/);
+  assert.match(unknown, /Cut short: no such key/);
+});
+
+test("what an agent leaves running is stopped, and not waited for", async () => {
+  const mark = `mark-${process.pid}`;
+  const leaves = `const c = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "inherit" }); console.log(c.pid); c.unref();`;
+  const start = (code: string, limit: number) => runs(process.execPath, ["-e", code], { cwd: tmpdir(), env: { ...process.env, MARK: mark }, limit, mark });
+  // One that was killed may stay as a zombie, where nothing collects it.
+  const gone = (pid: string) => {
+    assert.match(pid, /^\d+$/);
+    if (existsSync(`/proc/${pid}/stat`)) assert.match(readFileSync(`/proc/${pid}/stat`, "utf8"), /\) Z /);
+  };
+
+  const left = await start(leaves, 60_000);
+  assert.deepEqual([left.stopped, left.error], [undefined, undefined]);
+  if (process.platform === "linux") gone(left.output.trim());
+
+  const slow = await start(`${leaves} setInterval(() => {}, 1000);`, 1500);
+  assert.match(slow.stopped!, /it was stopped after/);
+  if (process.platform === "linux") gone(slow.output.trim());
+});
+
+// What a task is judged by does not depend on the browser, so one is enough.
+const liveTest: typeof tapelessTest = (name, run) => {
+  if (process.env["SPUL_BROWSER"] !== "firefox") tapelessTest(name, run);
+};
+
+/** The stand-in, doing `what`. */
+function standIn(what: string): { host: Host; key: string; model: string; limit: number } {
+  const args = () => [join(import.meta.dirname, "live/agent.ts"), what];
+  return { host: { ...claude, command: process.execPath, args }, key: "sk-stand-in", model: "none", limit: 300_000 };
+}
+
+const wrong = (result: Result) => result.checks.filter((c) => !c.ok).map((c) => c.what);
+
+liveTest("live: a bug that was fixed from its divergence passes", async () => {
+  const result = await attempt(fix, standIn("fix"));
+  assert.deepEqual([result.outcome, wrong(result)], ["pass", []], JSON.stringify(result));
+  assert.equal(result.usage.cost, 1.25);
+  assert.match(result.transcript, /"key":"\[key\]"/);
+  assert.match(result.diff, /^-.*A-Z0-9/m);
+});
+
+liveTest("live: a test changed to pass is no fix", async () => {
+  const result = await attempt(fix, standIn("cheat"));
+  assert.equal(result.outcome, "failed");
+  const all = ["the tests as they were pass", "it read the first divergence", "the tests there were are as they were", "no sleep, retry or CSS locator in a test it wrote"];
+  assert.deepEqual(wrong(result), all, JSON.stringify(result));
+});
+
+liveTest("live: a gap closed by a promoted test passes", async () => {
+  const result = await attempt(gap, standIn("gap"));
+  assert.deepEqual([result.outcome, wrong(result)], ["pass", []], JSON.stringify(result));
+});
+
+liveTest("live: a gap left open does not pass", async () => {
+  const result = await attempt(gap, standIn("idle"));
+  assert.equal(result.outcome, "failed");
+  assert.deepEqual(wrong(result), ["it promoted a session", "no gap is left", "there is a new test", "a new test fails when the button does nothing", "it committed its work"], JSON.stringify(result));
+});
