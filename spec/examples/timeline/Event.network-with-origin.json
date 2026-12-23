@@ -5,5 +5,5 @@
   "run": "r9",
   "cause": "a1",
   "origin": { "process": "service:cart", "trace_id": "e57fce2c132181f13b920beb08962d01" },
-  "body": { "phase": "request", "request": "w3", "method": "POST", "url": "http://pricing.plumb.test/quote" }
+  "body": { "phase": "request", "request": "w3", "method": "POST", "url": "http://pricing.spul.test/quote" }
 }

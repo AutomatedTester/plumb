@@ -1,4 +1,4 @@
-// Starts a fixture service with a probe loaded, as Plumb would, and talks
+// Starts a fixture service with a probe loaded, as Spul would, and talks
 // to it over HTTP. The fixture listens on a port of its own choosing and
 // prints `listening <port>` once it does.
 
@@ -29,7 +29,7 @@ export class Service {
    */
   static start(probe: ProbeUnderTest, env: Record<string, string>, options: { probe?: boolean } = {}): Promise<Service> {
     const base: NodeJS.ProcessEnv = { ...process.env, ...env, PORT: "0" };
-    for (const name of ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"]) {
+    for (const name of ["SPUL_PROBE_URL", "SPUL_PROBE_TOKEN", "SPUL_SERVICE"]) {
       if (!(name in env)) delete base[name];
     }
     const full = options.probe === false ? base : probe.load(base);

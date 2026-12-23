@@ -1,5 +1,5 @@
 // The timeline fixtures in testdata/timelines are what the live view shows in
-// Plumb's own end-to-end tests, so they must be valid timelines: every run and
+// Spul's own end-to-end tests, so they must be valid timelines: every run and
 // event matches spec/timeline.schema.json, sequence numbers have no gaps, and
 // every blob is stored under its own SHA-256.
 import { test } from "node:test";
@@ -22,7 +22,7 @@ ajv.addSchema(read(join(root, "spec/timeline.schema.json")) as object);
 ajv.addSchema(read(join(root, "spec/world.schema.json")) as object);
 ajv.addSchema(read(join(root, "spec/services.schema.json")) as object);
 const def = (schema: string, name: string) => {
-  const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${name}`);
+  const fn = ajv.getSchema(`https://spul.dev/spec/${schema}.schema.json#/$defs/${name}`);
   assert.ok(fn, `no definition ${schema}#${name}`);
   return fn;
 };
@@ -57,7 +57,7 @@ test("the fixtures include a run in a gated world on a virtual clock", () => {
 test("the fixtures include a run whose services, queries and spans share an action's trace", () => {
   const events = readFileSync(join(timelines, "discount-fail", "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { stream: string; origin: { process: string; trace_id?: string } });
   const processes = new Set(events.map((e) => e.origin.process));
-  assert.deepEqual([...processes].sort(), ["browser", "plumb", "service:cart", "service:pricing"]);
+  assert.deepEqual([...processes].sort(), ["browser", "spul", "service:cart", "service:pricing"]);
   const traces = new Set(events.filter((e) => e.stream === "service" || e.stream === "span").map((e) => e.origin.trace_id));
   assert.equal(traces.size, 1);
 });
@@ -130,7 +130,7 @@ test("a run's diverge.json is a valid divergence whose events and frames are the
 
 /** The first divergence as spec/diverge.md defines it, walked here so the
  * fixtures say what timeline.diverge would. A wall-clock run's clock
- * start leaves out `wall`, as plumb-diverge does, or two such runs would
+ * start leaves out `wall`, as spul-diverge does, or two such runs would
  * always differ at their first event. */
 function firstDivergence(run: Ev[], baseline: Ev[]): { aligned: number; kind?: string; seq?: number } {
   const takesPart = (e: Ev) => e.stream !== "frame" && e.body["periodic"] !== true && !(e.stream === "clock" && e.body["kind"] === "escaped");
@@ -159,7 +159,7 @@ interface Ev {
 }
 
 /** A difference in a run with services is followed across processes, which
- * only plumb-diverge does: their diverge.json is its output, not checked
+ * only spul-diverge does: their diverge.json is its output, not checked
  * against the plain walk below. */
 const hasServices = (run: string): boolean => eventsOf(run).some((e) => e.stream === "service");
 

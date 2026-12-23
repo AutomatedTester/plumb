@@ -6,11 +6,11 @@
   "origins": [
     {
       "origin": "http://127.0.0.1:7778",
-      "local_storage": { "plumb.view.selected": "r2" },
+      "local_storage": { "spul.view.selected": "r2" },
       "session_storage": {},
       "indexed_db": [
         {
-          "name": "plumb-cache",
+          "name": "spul-cache",
           "version": 2,
           "stores": [
             {

@@ -1,19 +1,19 @@
-// The browser rung 1 drives: the one PLUMB_BROWSER names, as for the rest of
-// Plumb's browser tests.
+// The browser rung 1 drives: the one SPUL_BROWSER names, as for the rest of
+// Spul's browser tests.
 //
-//   PLUMB_BROWSER       chrome (the default) or firefox
+//   SPUL_BROWSER       chrome (the default) or firefox
 //   CHROME_BIN          the Chrome to drive (else WebdriverIO finds one);
 //                       WebdriverIO reads CHROMEDRIVER_PATH for its driver
-//   PLUMB_FIREFOX       the Firefox to drive (else WebdriverIO finds one)
-//   PLUMB_GECKODRIVER   the geckodriver to start (else one is downloaded)
+//   SPUL_FIREFOX       the Firefox to drive (else WebdriverIO finds one)
+//   SPUL_GECKODRIVER   the geckodriver to start (else one is downloaded)
 //
-// Through a remote endpoint (PLUMB_WEBDRIVER_URL) the endpoint starts the
+// Through a remote endpoint (SPUL_WEBDRIVER_URL) the endpoint starts the
 // driver, so none is named.
 
 type Env = Record<string, string | undefined>;
 
 export function capabilities(env: Env, remote: boolean): WebdriverIO.Capabilities {
-  const browser = env["PLUMB_BROWSER"] ?? "chrome";
+  const browser = env["SPUL_BROWSER"] ?? "chrome";
   if (browser === "chrome") {
     const chrome = env["CHROME_BIN"];
     return {
@@ -26,8 +26,8 @@ export function capabilities(env: Env, remote: boolean): WebdriverIO.Capabilitie
     };
   }
   if (browser === "firefox") {
-    const firefox = env["PLUMB_FIREFOX"];
-    const geckodriver = env["PLUMB_GECKODRIVER"];
+    const firefox = env["SPUL_FIREFOX"];
+    const geckodriver = env["SPUL_GECKODRIVER"];
     return {
       browserName: "firefox",
       webSocketUrl: true,
@@ -39,5 +39,5 @@ export function capabilities(env: Env, remote: boolean): WebdriverIO.Capabilitie
       ...(!remote && geckodriver ? { "wdio:geckodriverOptions": { binary: geckodriver } } : {}),
     };
   }
-  throw new Error(`PLUMB_BROWSER=${browser}: rung 1 drives chrome or firefox`);
+  throw new Error(`SPUL_BROWSER=${browser}: rung 1 drives chrome or firefox`);
 }

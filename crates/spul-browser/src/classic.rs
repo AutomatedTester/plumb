@@ -1,0 +1,750 @@
+//! The endpoint's classic WebDriver side.
+//!
+//! WebdriverIO and most other clients create their session over classic
+//! WebDriver HTTP with `webSocketUrl: true`, then open the BiDi socket that
+//! the new session names, and keep sending some commands over HTTP. Spul
+//! starts a driver (chromedriver or geckodriver) and a browser for each such session, passes every
+//! HTTP request and BiDi message through, hands the client a
+//! `webSocketUrl` that points back at Spul, and records the session:
+//!
+//! - each HTTP command is an action event,
+//!   `{source: "webdriver", id, method, path, body}`, and its response
+//!   another, `{source: "webdriver", reply_to, status}`, with cause
+//!   `webdriver-<id>`;
+//! - each BiDi command on the client's socket and its reply, as in
+//!   [`crate::endpoint`];
+//! - network and log events, through Spul's own BiDi connection to the
+//!   session (the browser sends each connection only the events it
+//!   subscribed to, so nothing leaks to the client);
+//! - a frame after each HTTP or BiDi command that changes what is on
+//!   screen, before the response goes back.
+//!
+//! A session ends when its client deletes it, when the browser or its driver
+//! goes away, or when it has been idle for the endpoint's idle timeout:
+//! no HTTP command in flight and no BiDi socket open. Spul then deletes
+//! the session in the driver, records an action
+//! `{source: "spul", event: "session.reaped", idle_ms}` and finishes the
+//! recording.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
+use hyper_util::{
+    client::legacy::{connect::HttpConnector, Client},
+    rt::TokioExecutor,
+};
+use serde_json::{json, Value};
+use spul_protocol::tool::ToolResult;
+use tokio::{process::Child, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::{
+    bidi::BidiClient,
+    browser::{internal, remove_profile, start_driver, BrowserGuard, BrowserKind, LaunchOptions},
+    endpoint::{Socket, Timelines},
+    record::{self, Recorder},
+};
+
+/// HTTP commands after whose success the endpoint records a frame.
+const CHANGES_SCREEN: [&str; 6] = [
+    "/url", "/back", "/forward", "/refresh", "/click", "/actions",
+];
+/// BiDi commands after whose success the endpoint records a frame.
+const BIDI_CHANGES_SCREEN: [&str; 4] = [
+    "browsingContext.navigate",
+    "browsingContext.reload",
+    "browsingContext.traverseHistory",
+    "input.performActions",
+];
+/// How long a frame may take; an open dialog can stall a screenshot.
+const FRAME: Duration = Duration::from_secs(5);
+/// How long deleting an idle session may take before the browser is killed.
+const SESSION_END: Duration = Duration::from_secs(10);
+
+pub(crate) type Body = Full<Bytes>;
+
+/// Classic sessions by id, and how to start new ones.
+pub(crate) struct Classic {
+    options: LaunchOptions,
+    timelines: Timelines,
+    /// Where the endpoint listens, for `webSocketUrl` without a Host.
+    addr: SocketAddr,
+    ends: Ends,
+    http: Client<HttpConnector, Body>,
+    idle_timeout: Option<Duration>,
+}
+
+/// What ending a session needs, shared with the task that notices the
+/// browser going away.
+#[derive(Clone)]
+struct Ends {
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
+}
+
+impl Ends {
+    /// Ends a session, if it has not ended already. `deleted` says the
+    /// client deleted it, so the browser has already closed.
+    async fn end(&self, id: &str, deleted: bool) {
+        let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        else {
+            return;
+        };
+        self.finish(&session, deleted).await;
+    }
+
+    /// Ends a session whose browser went away, unless its client is
+    /// deleting it: the DELETE then ends it once the driver answers.
+    async fn browser_gone(&self, id: &str) {
+        let deleting = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|session| session.deleting.load(Ordering::SeqCst));
+        if !deleting {
+            self.end(id, false).await;
+        }
+    }
+
+    /// Takes a session that has been idle for at least `timeout` out of
+    /// the table, or says how long to wait before asking again. `None`
+    /// means the session has ended. Checked under the table's lock, which
+    /// [`Classic::session`] marks a session busy under, so no command can
+    /// start on a session that is being taken.
+    fn take_if_idle(&self, id: &str, timeout: Duration) -> Option<Idle> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = sessions.get(id)?;
+        let activity = session.activity.lock().unwrap_or_else(|e| e.into_inner());
+        if activity.open > 0 {
+            return Some(Idle::InUse(Arc::clone(session)));
+        }
+        let idle = activity.last.elapsed();
+        if idle < timeout {
+            return Some(Idle::For(timeout - idle));
+        }
+        drop(activity);
+        let session = sessions.remove(id)?;
+        Some(Idle::Taken(session, idle))
+    }
+
+    /// Finishes a session's recording and stops its driver.
+    async fn finish(&self, session: &Session, deleted: bool) {
+        if deleted {
+            session
+                .browser
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disarm();
+        }
+        let _ = session.driver.lock().await.kill().await;
+        // A killed driver leaves the browser's profile behind: stop the
+        // browser, if the client did not, then remove it.
+        let browser = std::mem::replace(
+            &mut *session.browser.lock().unwrap_or_else(|e| e.into_inner()),
+            BrowserGuard::none(),
+        );
+        browser.stop().await;
+        let scratch = session
+            .scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // Removing a whole profile is blocking file work.
+        if let Some(scratch) = scratch {
+            let _ = tokio::task::spawn_blocking(move || remove_profile(scratch)).await;
+        }
+        let _ = self.finished.send(session.recorder.stop().await);
+    }
+}
+
+/// Marks a session's DELETE as with the driver until dropped.
+struct Deleting<'a>(&'a AtomicBool);
+
+impl<'a> Deleting<'a> {
+    fn start(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The largest request body Spul accepts.
+const MAX_BODY: usize = 64 << 20;
+
+/// What the reaper finds when it looks at a session.
+enum Idle {
+    /// A command or socket is using it: wait until they end.
+    InUse(Arc<Session>),
+    /// Not idle for long enough yet: look again after this long.
+    For(Duration),
+    /// Idle for this long, and taken out of the table.
+    Taken(Arc<Session>, Duration),
+}
+
+/// When a session was last used, and how many commands and BiDi sockets
+/// are using it now.
+struct Activity {
+    last: Instant,
+    open: usize,
+}
+
+/// Marks a session in use until dropped.
+pub(crate) struct Busy(Arc<Session>);
+
+impl Busy {
+    fn new(session: Arc<Session>) -> Self {
+        session
+            .activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open += 1;
+        Self(session)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut activity = self.0.activity.lock().unwrap_or_else(|e| e.into_inner());
+        activity.open -= 1;
+        activity.last = Instant::now();
+        if activity.open == 0 {
+            // Stores a permit if the reaper is not waiting yet.
+            self.0.unused.notify_one();
+        }
+    }
+}
+
+/// One classic session and the browser behind it.
+struct Session {
+    port: u16,
+    activity: Mutex<Activity>,
+    /// Signalled when the last command or socket using the session ends.
+    unused: tokio::sync::Notify,
+    recorder: Arc<Recorder>,
+    next_id: AtomicU64,
+    /// Set while the client's DELETE is with the driver. Firefox closes
+    /// its BiDi socket before geckodriver answers the DELETE, and that
+    /// must not stop geckodriver mid-reply.
+    deleting: AtomicBool,
+    /// Spul's own BiDi connection, for recording.
+    _bidi: Arc<BidiClient>,
+    /// The browser's BiDi socket for this session, as the driver gave it:
+    /// chromedriver serves it on its own port, Firefox on another.
+    upstream: String,
+    // Field order matters: the browser is stopped before its driver.
+    browser: Mutex<BrowserGuard>,
+    driver: tokio::sync::Mutex<Child>,
+    /// The driver's temp directory, holding the browser's profile, removed
+    /// once both have stopped.
+    scratch: Mutex<Option<tempfile::TempDir>>,
+}
+
+pub(crate) fn json_response(status: StatusCode, value: Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Full::new(Bytes::from(value.to_string())))
+        .expect("a valid response")
+}
+
+/// A WebDriver error response.
+fn error(status: StatusCode, error: &str, message: &str) -> Response<Body> {
+    json_response(
+        status,
+        json!({"value": {"error": error, "message": message, "stacktrace": ""}}),
+    )
+}
+
+/// The session id in `/session/<id>[/...]`.
+pub(crate) fn session_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/session/")?
+        .split('/')
+        .next()
+        .filter(|id| !id.is_empty())
+}
+
+impl Classic {
+    pub(crate) fn new(
+        options: LaunchOptions,
+        timelines: Timelines,
+        addr: SocketAddr,
+        finished: tokio::sync::mpsc::UnboundedSender<ToolResult<()>>,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
+        let browser = options.browser;
+        Self {
+            options,
+            timelines,
+            addr,
+            ends: Ends {
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                finished,
+            },
+            // geckodriver closes each connection after its reply, so a
+            // pooled connection would fail the next request.
+            http: Client::builder(TokioExecutor::new())
+                .pool_max_idle_per_host(match browser {
+                    BrowserKind::Chrome => usize::MAX,
+                    BrowserKind::Firefox => 0,
+                })
+                .build_http(),
+            idle_timeout,
+        }
+    }
+
+    /// A session, marked busy until the guard drops, so it cannot be
+    /// reaped while it is in use. `None` if there is no such session.
+    pub(crate) fn claim(&self, id: &str) -> Option<Busy> {
+        self.ends
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+            .map(Busy::new)
+    }
+
+    /// Answers one classic HTTP request.
+    pub(crate) async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
+        let method = request.method().clone();
+        // Forwarded with its query, matched without.
+        let target = request
+            .uri()
+            .path_and_query()
+            .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
+        let path = request.uri().path().to_owned();
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned);
+        // Claimed before the body is read, so a slow upload is not idle.
+        let claimed = session_id(&path).map(|id| (id.to_owned(), self.claim(id)));
+        let body = match http_body_util::Limited::new(request.into_body(), MAX_BODY)
+            .collect()
+            .await
+        {
+            Ok(body) => body.to_bytes(),
+            Err(e) => return error(StatusCode::BAD_REQUEST, "invalid argument", &e.to_string()),
+        };
+        match (&method, path.as_str()) {
+            (&Method::GET, "/status") => json_response(
+                StatusCode::OK,
+                json!({"value": {"ready": true, "message": "Spul starts a browser for each new session"}}),
+            ),
+            (&Method::POST, "/session") => match self.new_session(&body, host.as_deref()).await {
+                Ok(response) => response,
+                Err(e) => error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "session not created",
+                    &e.to_string(),
+                ),
+            },
+            _ => match claimed {
+                None => error(
+                    StatusCode::NOT_FOUND,
+                    "unknown command",
+                    &format!("{method} {path} is not a WebDriver command"),
+                ),
+                Some((id, Some(busy))) => {
+                    self.command(&id, &busy.0, method, &path, &target, body)
+                        .await
+                }
+                Some((_, None)) => error(
+                    StatusCode::NOT_FOUND,
+                    "invalid session id",
+                    "no such session",
+                ),
+            },
+        }
+    }
+
+    /// Sends a request to a session's driver and returns its status
+    /// and JSON body.
+    async fn forward(
+        &self,
+        port: u16,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> ToolResult<(StatusCode, Value)> {
+        forward(&self.http, port, method, path, body).await
+    }
+
+    async fn new_session(&self, body: &Bytes, host: Option<&str>) -> ToolResult<Response<Body>> {
+        let mut request: Value = match serde_json::from_slice(body) {
+            Ok(value @ Value::Object(_)) => value,
+            _ => {
+                return Ok(error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid argument",
+                    "the new session request must be a JSON object",
+                ))
+            }
+        };
+        let caps = &mut request["capabilities"];
+        let wants_bidi = caps["alwaysMatch"]["webSocketUrl"] == true
+            || caps["firstMatch"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|c| c["webSocketUrl"] == true));
+        self.options.apply_for_driver(caps);
+        // Spul records over BiDi whether or not the client asked for it.
+        // A key may not be in both alwaysMatch and firstMatch.
+        // `get_mut`, not indexing: indexing a missing key adds it as null,
+        // which the drivers refuse.
+        let first_match = caps.get_mut("firstMatch").and_then(Value::as_array_mut);
+        for entry in first_match.into_iter().flatten() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("webSocketUrl");
+            }
+        }
+        if !caps["alwaysMatch"].is_object() {
+            caps["alwaysMatch"] = json!({});
+        }
+        caps["alwaysMatch"]["webSocketUrl"] = json!(true);
+
+        // Until the session is stored, a failure kills the driver and the
+        // browser on drop, and no timeline has been started.
+        let driver = start_driver(&self.options).await?;
+        let port = driver.port;
+        let (status, mut value) = self
+            .forward(
+                port,
+                Method::POST,
+                "/session",
+                Bytes::from(request.to_string()),
+            )
+            .await?;
+        if status != StatusCode::OK {
+            return Ok(json_response(status, value));
+        }
+        let created = &mut value["value"];
+        let browser = BrowserGuard::from_session(created);
+        let id = created["sessionId"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "{} returned no session id: {created}",
+                    self.options.browser.driver_name()
+                ))
+            })?
+            .to_owned();
+        let upstream = created["capabilities"]["webSocketUrl"]
+            .as_str()
+            .ok_or_else(|| {
+                internal(format!(
+                    "{} returned no webSocketUrl",
+                    self.options.browser.driver_name()
+                ))
+            })?
+            .to_owned();
+        let bidi = Arc::new(BidiClient::connect(&upstream).await?);
+        let events = bidi.events();
+        record::subscribe_everywhere(&bidi).await?;
+        let writer = (self.timelines)()?;
+        writer.declare_nondeterminism("wall-clock")?;
+        writer.declare_nondeterminism("no-probe")?;
+        let recorder = Arc::new(Recorder::start(events, writer));
+
+        let wd = cause(0);
+        recorder.set_cause(Some(wd.clone())).await;
+        recorder
+            .action(
+                json!({"source": "webdriver", "id": 0, "method": "POST", "path": "/session",
+                           "body": serde_json::from_slice::<Value>(body).unwrap_or(Value::Null)}),
+            )
+            .await?;
+        recorder
+            .action_caused_by(
+                json!({"source": "webdriver", "reply_to": 0, "status": 200}),
+                Some(wd),
+            )
+            .await?;
+
+        if wants_bidi {
+            let host = host.map_or_else(|| self.addr.to_string(), str::to_owned);
+            created["capabilities"]["webSocketUrl"] = json!(format!("ws://{host}/session/{id}"));
+        } else if let Some(caps) = created["capabilities"].as_object_mut() {
+            caps.remove("webSocketUrl");
+        }
+        self.ends
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id.clone(),
+                Arc::new(Session {
+                    port,
+                    activity: Mutex::new(Activity {
+                        last: Instant::now(),
+                        open: 0,
+                    }),
+                    unused: tokio::sync::Notify::new(),
+                    recorder,
+                    next_id: AtomicU64::new(1),
+                    deleting: AtomicBool::new(false),
+                    _bidi: Arc::clone(&bidi),
+                    upstream,
+                    browser: Mutex::new(browser),
+                    driver: tokio::sync::Mutex::new(driver.process),
+                    scratch: Mutex::new(Some(driver.scratch)),
+                }),
+            );
+        // If the browser or its driver goes away without a DELETE, end the
+        // session so its recording is finished.
+        let ends = self.ends.clone();
+        let closed = id.clone();
+        tokio::spawn(async move {
+            bidi.closed().await;
+            ends.browser_gone(&closed).await;
+        });
+        // A client that just stops talking loses its session once it has
+        // been idle for the timeout.
+        if let Some(timeout) = self.idle_timeout {
+            tokio::spawn(reap(self.ends.clone(), self.http.clone(), id, timeout));
+        }
+        Ok(json_response(StatusCode::OK, value))
+    }
+
+    async fn command(
+        &self,
+        id: &str,
+        session: &Session,
+        method: Method,
+        path: &str,
+        target: &str,
+        body: Bytes,
+    ) -> Response<Body> {
+        let n = session.next_id.fetch_add(1, Ordering::Relaxed);
+        let caused = cause(n);
+        session.recorder.set_cause(Some(caused.clone())).await;
+        let _ = session
+            .recorder
+            .action(json!({
+                "source": "webdriver", "id": n, "method": method.as_str(), "path": path,
+                "body": serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            }))
+            .await;
+        let deleting =
+            method == Method::DELETE && path.trim_end_matches('/') == format!("/session/{id}");
+        // Cleared however this ends, so a client that hangs up mid-DELETE
+        // leaves the session to end when its browser goes.
+        let _deleting = deleting.then(|| Deleting::start(&session.deleting));
+        let result = self
+            .forward(session.port, method.clone(), target, body)
+            .await;
+        let status = result
+            .as_ref()
+            .map_or(StatusCode::INTERNAL_SERVER_ERROR, |(s, _)| *s);
+        let _ = session
+            .recorder
+            .action_caused_by(
+                json!({"source": "webdriver", "reply_to": n, "status": status.as_u16()}),
+                Some(caused.clone()),
+            )
+            .await;
+
+        if status.is_success()
+            && method == Method::POST
+            && CHANGES_SCREEN.iter().any(|end| path.ends_with(end))
+        {
+            self.frame(id, session, caused).await;
+        }
+        if deleting {
+            self.ends.end(id, status.is_success()).await;
+        }
+        match result {
+            Ok((status, value)) => json_response(status, value),
+            Err(e) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown error",
+                &e.to_string(),
+            ),
+        }
+    }
+
+    /// Records a frame through classic `screenshot`, bounded in time.
+    async fn frame(&self, id: &str, session: &Session, cause: String) {
+        let path = format!("/session/{id}/screenshot");
+        let Ok(Ok((StatusCode::OK, shot))) = timeout(
+            FRAME,
+            self.forward(session.port, Method::GET, &path, Bytes::new()),
+        )
+        .await
+        else {
+            return;
+        };
+        let png = shot["value"].as_str().and_then(|data| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.decode(data).ok()
+        });
+        if let Some(png) = png {
+            let _ = session.recorder.frame_caused_by(&png, Some(cause)).await;
+        }
+    }
+
+    /// Passes a client's BiDi socket for a classic session through to
+    /// the browser's, recording commands and replies.
+    /// The socket was claimed before the upgrade, so the session cannot
+    /// be reaped between the upgrade and this call.
+    pub(crate) async fn bidi(&self, busy: Busy, id: &str, client: Socket) {
+        let session = Arc::clone(&busy.0);
+        let Ok((upstream, _)) = tokio_tungstenite::connect_async(&session.upstream).await else {
+            return;
+        };
+        let (mut up_sink, mut up_stream) = upstream.split();
+        let (mut client_sink, mut client_stream) = client.split();
+        let recorder = Arc::clone(&session.recorder);
+        // Commands sent and not yet answered that change the screen.
+        let changing = Mutex::new(std::collections::HashSet::<u64>::new());
+        let to_browser = async {
+            while let Some(Ok(message)) = client_stream.next().await {
+                if let Message::Text(text) = &message {
+                    if let Ok(command) = serde_json::from_str::<Value>(text) {
+                        if let (Some(n), Some(method)) =
+                            (command["id"].as_u64(), command["method"].as_str())
+                        {
+                            if BIDI_CHANGES_SCREEN.contains(&method) {
+                                changing.lock().unwrap_or_else(|e| e.into_inner()).insert(n);
+                            }
+                            recorder.set_cause(Some(bidi_cause(n))).await;
+                            let _ = recorder
+                                .action(json!({"source": "bidi", "command": method, "id": n, "params": command["params"]}))
+                                .await;
+                        }
+                    }
+                }
+                let closing = matches!(message, Message::Close(_));
+                if up_sink.send(message).await.is_err() || closing {
+                    break;
+                }
+            }
+        };
+        let to_client = async {
+            while let Some(Ok(message)) = up_stream.next().await {
+                if let Message::Text(text) = &message {
+                    if let Ok(reply) = serde_json::from_str::<Value>(text) {
+                        if let Some(n) = reply["id"].as_u64() {
+                            let mut body = json!({"source": "bidi", "reply_to": n, "ok": reply["type"] == "success"});
+                            if reply["type"] == "error" {
+                                body["error"] = reply["error"].clone();
+                                body["message"] = reply["message"].clone();
+                            }
+                            let _ = recorder.action_caused_by(body, Some(bidi_cause(n))).await;
+                            let changed = changing
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&n);
+                            if changed && reply["type"] == "success" {
+                                // Before the reply, so the client cannot
+                                // end the session first.
+                                self.frame(id, &session, bidi_cause(n)).await;
+                            }
+                        }
+                    }
+                }
+                let closing = matches!(message, Message::Close(_));
+                if client_sink.send(message).await.is_err() || closing {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = to_browser => {}
+            () = to_client => {}
+        }
+    }
+}
+
+/// Sends a request to the driver on `port` and returns its status and
+/// JSON body.
+async fn forward(
+    http: &Client<HttpConnector, Body>,
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> ToolResult<(StatusCode, Value)> {
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("http://127.0.0.1:{port}{path}"))
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(Full::new(body))
+        .map_err(internal)?;
+    let response = http.request(request).await.map_err(internal)?;
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(internal)?
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(internal)?
+    };
+    Ok((status, value))
+}
+
+/// Ends a session once it has been idle for `timeout`: deletes it in
+/// the driver, so the browser closes, records why, and finishes the
+/// recording. Returns when the session has ended, however it ended.
+async fn reap(ends: Ends, http: Client<HttpConnector, Body>, id: String, timeout: Duration) {
+    let (session, idle) = loop {
+        match ends.take_if_idle(&id, timeout) {
+            None => return,
+            Some(Idle::Taken(session, idle)) => break (session, idle),
+            Some(Idle::For(wait)) => tokio::time::sleep(wait).await,
+            // Every user holds a `Busy`, whose drop wakes this.
+            Some(Idle::InUse(session)) => session.unused.notified().await,
+        }
+    };
+    session.recorder.set_cause(None).await;
+    let _ = session
+        .recorder
+        .action(json!({
+            "source": "spul", "event": "session.reaped",
+            "idle_ms": u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+        }))
+        .await;
+    let deleted = matches!(
+        tokio::time::timeout(
+            SESSION_END,
+            forward(&http, session.port, Method::DELETE, &format!("/session/{id}"), Bytes::new()),
+        )
+        .await,
+        Ok(Ok((status, _))) if status.is_success()
+    );
+    ends.finish(&session, deleted).await;
+}
+
+fn cause(n: u64) -> String {
+    format!("webdriver-{n}")
+}
+
+fn bidi_cause(n: u64) -> String {
+    format!("bidi-{n}")
+}

@@ -20,7 +20,7 @@ take part:
 - network events marked `periodic` (declared polls);
 - `clock` events of kind `escaped`, which are reported as nondeterminism;
 - service events that belong to declared periodic work: a job whose `job`
-  is one of its service's `periodic` names, as `plumb.toml` declares them
+  is one of its service's `periodic` names, as `spul.toml` declares them
   now. Only the job's own events are left out: a query or a call it makes
   still counts;
 - `span` events, spans imported over OTLP, which run on real time and may
@@ -32,7 +32,7 @@ after leaving out the fields that differ between any two runs:
 
 - on every event: `seq`, `t`, `run` and `cause`, and in `origin` the
   trace ids (`trace_id`, `span_id`, `parent_span_id`). `origin.process`
-  is compared, except that `browser`, `plumb` and no origin read as the
+  is compared, except that `browser`, `spul` and no origin read as the
   same: the stream already tells them apart, and a run recorded before
   the browser's events had origins still compares;
 - on the network stream: `request` (the browser's id), `duration_ms` and
@@ -150,5 +150,5 @@ the frame events just before and after the difference in each run, by run,
 seq and blob hash. `same_inputs` is true only when both runs have a
 `dep_hash` and it is the same; when it is true and the outcomes differ, the
 difference is undeclared nondeterminism, and `nondeterminism.escaped` names
-the dependency that escaped where Plumb can tell (an escaped clock source,
+the dependency that escaped where Spul can tell (an escaped clock source,
 a pass-through request).

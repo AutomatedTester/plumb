@@ -66,7 +66,7 @@ export class FakeDaemon implements Caller {
   readonly answers: unknown[] = [];
 
   call<M extends Method>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]> {
-    const validate = ajv.getSchema(`https://plumb.dev/spec/protocol.schema.json#/$defs/${paramsDef[method]}`);
+    const validate = ajv.getSchema(`https://spul.dev/spec/protocol.schema.json#/$defs/${paramsDef[method]}`);
     assert.ok(validate, `no params definition for ${method}`);
     assert.ok(validate(params), `${method} params: ${JSON.stringify(validate.errors)}`);
     this.calls.push({ method, params });
@@ -74,7 +74,7 @@ export class FakeDaemon implements Caller {
     if (answer instanceof Error) return Promise.reject(answer);
     const result = resultDef[method];
     if (result !== undefined) {
-      const check = ajv.getSchema(`https://plumb.dev/spec/protocol.schema.json#/$defs/${result}`);
+      const check = ajv.getSchema(`https://spul.dev/spec/protocol.schema.json#/$defs/${result}`);
       assert.ok(check, `no result definition ${result}`);
       assert.ok(check(answer), `${method} answer: ${JSON.stringify(check.errors)}`);
     }

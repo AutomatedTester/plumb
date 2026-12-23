@@ -1,4 +1,4 @@
-// Plumb protocol types, mirroring spec/protocol.schema.json.
+// Spul protocol types, mirroring spec/protocol.schema.json.
 // The schema is the source of truth; test/spec.test.ts keeps the two in step.
 
 export const METHODS = [
@@ -39,7 +39,7 @@ export function methodOfMcpTool(tool: string): Method | undefined {
   return METHODS.find((m) => mcpToolName(m) === tool);
 }
 
-/** The CLI command for a method, after plumb: its name split at the dot. */
+/** The CLI command for a method, after spul: its name split at the dot. */
 export function cliCommand(method: Method): [string, string] {
   const [noun, verb] = method.split(".") as [string, string];
   return [noun, verb];
@@ -140,9 +140,9 @@ export interface AppLifecycleResult {
   seq: number;
 }
 
-/** Plumb's record, on the action stream, of a lifecycle event it sent the app. */
+/** Spul's record, on the action stream, of a lifecycle event it sent the app. */
 export interface LifecycleBody {
-  source: "plumb";
+  source: "spul";
   event: "lifecycle";
   kind: Lifecycle;
   url?: string;
@@ -163,10 +163,10 @@ export interface TreeDiff {
 }
 
 /** The BiDi channel the in-page probe sends ProbeMessages on. See spec/probe.md. */
-export const PROBE_CHANNEL = "plumb.probe";
+export const PROBE_CHANNEL = "spul.probe";
 
 /** The property of globalThis that holds the probe hook. */
-export const PROBE_GLOBAL = "__plumbProbe";
+export const PROBE_GLOBAL = "__spulProbe";
 
 /**
  * Busy reasons with a fixed meaning: a fresh page before its load event,
@@ -187,7 +187,7 @@ export type ProbeMessage =
   /** A timer or time source the clock probe could not take over. */
   | { type: "clock.escaped"; api: string; detail?: string };
 
-/** Sent by the daemon to the in-page probe through globalThis.__plumbProbe.call. */
+/** Sent by the daemon to the in-page probe through globalThis.__spulProbe.call. */
 export type ProbeCommand =
   | { type: "snapshot" }
   | { type: "hitTest"; x: number; y: number }
@@ -236,7 +236,7 @@ export interface ProbeReplies {
   "clock.now": ProbeClockState;
 }
 
-/** globalThis.__plumbProbe: shared by every probe in a page. */
+/** globalThis.__spulProbe: shared by every probe in a page. */
 export interface ProbeHook {
   /** By command type. A handler answers with ProbeReplies[type], or a promise of it. */
   handlers: {
@@ -253,7 +253,7 @@ export interface ProbeHook {
 export type Stream = "action" | "tree" | "network" | "log" | "clock" | "frame" | "service" | "span";
 
 /**
- * Where an event happened and which trace it belongs to: browser, plumb or
+ * Where an event happened and which trace it belongs to: browser, spul or
  * service:<name>, and W3C Trace Context ids in lowercase hex. Divergence
  * compares process and leaves the ids out.
  */
@@ -284,8 +284,8 @@ export interface TraceContext {
 
 /**
  * The trace ids of the action cause in a world seeded with seed: the first
- * 32 and 16 hex digits of the SHA-256 of plumb.trace.v1, the seed and the
- * cause, and of plumb.span.v1, the seed and the cause, joined by newlines.
+ * 32 and 16 hex digits of the SHA-256 of spul.trace.v1, the seed and the
+ * cause, and of spul.span.v1, the seed and the cause, joined by newlines.
  * See spec/services.md.
  */
 export async function traceContext(seed: number, cause: string): Promise<TraceContext> {
@@ -294,7 +294,7 @@ export async function traceContext(seed: number, cause: string): Promise<TraceCo
     const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, length);
   };
-  return { trace_id: await hex("plumb.trace.v1", 32), span_id: await hex("plumb.span.v1", 16) };
+  return { trace_id: await hex("spul.trace.v1", 32), span_id: await hex("spul.span.v1", 16) };
 }
 
 /** The traceparent header the world adds to an action's requests. */
@@ -315,11 +315,11 @@ export type ServiceBody =
   | { kind: "job"; phase: "failed"; queue: string; job: string; id: string; error: string };
 
 /**
- * The variables Plumb sets in a service that carries a probe: the daemon's
+ * The variables Spul sets in a service that carries a probe: the daemon's
  * WebSocket URL for service probes, the token that admits this one, and the
  * service's name. See spec/probe.md.
  */
-export const SERVICE_PROBE_ENV = ["PLUMB_PROBE_URL", "PLUMB_PROBE_TOKEN", "PLUMB_SERVICE"] as const;
+export const SERVICE_PROBE_ENV = ["SPUL_PROBE_URL", "SPUL_PROBE_TOKEN", "SPUL_SERVICE"] as const;
 
 /** One piece of a service's pending work. */
 export interface ServiceWork {
@@ -400,11 +400,11 @@ export type ClockBody =
   | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
   | { kind: "escaped"; api: string; detail?: string };
 
-/** Plumb's record, on the action stream, that a run's browser state was
+/** Spul's record, on the action stream, that a run's browser state was
  * restored from a snapshot before the app opened. state is the blob holding
  * the SnapshotState (not blob: a body with a blob field is a BlobRef). */
 export interface SnapshotRestoredBody {
-  source: "plumb";
+  source: "spul";
   event: "snapshot.restored";
   name: string;
   id: string;
@@ -539,9 +539,9 @@ export interface SpanBody {
   attributes?: Record<string, string | number | boolean>;
 }
 
-/** Plumb's record of a request it sent in at a slice's edge. */
+/** Spul's record of a request it sent in at a slice's edge. */
 export interface HttpSentBody {
-  source: "plumb";
+  source: "spul";
   event: "http.sent";
   service: string;
   method: string;
@@ -551,9 +551,9 @@ export interface HttpSentBody {
   text?: string;
 }
 
-/** Plumb's record of a component it mounted. */
+/** Spul's record of a component it mounted. */
 export interface ComponentMountedBody {
-  source: "plumb";
+  source: "spul";
   event: "component.mounted";
   component: string;
   props: Record<string, unknown>;
@@ -672,9 +672,9 @@ export interface SessionSnapshot extends SnapshotKey {
   restored: boolean;
 }
 
-/** A snapshot's id: sha256 of "plumb.snapshot.v1", name, setup and inputs, joined by newlines. */
+/** A snapshot's id: sha256 of "spul.snapshot.v1", name, setup and inputs, joined by newlines. */
 export async function snapshotId(key: SnapshotKey): Promise<string> {
-  const text = ["plumb.snapshot.v1", key.name, key.setup, key.inputs].join("\n");
+  const text = ["spul.snapshot.v1", key.name, key.setup, key.inputs].join("\n");
   const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
   return `sha256:${hex}`;
@@ -778,7 +778,7 @@ export interface Methods {
   "session.new": {
     /** capabilities: those to grant; all of them when absent. dep_hash:
      * the dependency hash of the code the session's test runs on
-     * (PLUMB_DEP_HASH in a test script test.run starts). */
+     * (SPUL_DEP_HASH in a test script test.run starts). */
     params: { capabilities?: Capability[]; test?: string; client?: SessionClient; dep_hash?: string };
     result: {
       session: string;

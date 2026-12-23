@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::a failing run's final tree holds the error the app showed",
+  "test": "@spul/e2e::a failing run's final tree holds the error the app showed",
   "recorded_at": "2026-12-22T11:34:53Z",
   "entries": [
     {

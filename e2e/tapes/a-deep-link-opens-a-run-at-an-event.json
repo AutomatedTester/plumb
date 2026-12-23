@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::a deep link opens a run at an event",
+  "test": "@spul/e2e::a deep link opens a run at an event",
   "recorded_at": "2026-12-22T11:34:40Z",
   "entries": [
     {

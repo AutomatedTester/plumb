@@ -1,4 +1,4 @@
-// Starts the checkout's services as Plumb would (spec/services.md): each in
+// Starts the checkout's services as Spul would (spec/services.md): each in
 // its own directory, with PORT and DATABASE_URL set, and the URL of every
 // other service it calls. PORT=0 picks a free port; each service prints
 // "<name> listening on <url>" once it accepts connections.
@@ -61,7 +61,7 @@ export const CART = join(CHECKOUT, "cart");
 /** The Node.js cart service, on its own database, calling pricing and,
  * when given, a mail provider, with `extra` added to its environment. */
 export function startCart(databaseUrl: string, pricingUrl: string, mailUrl?: string, extra: Record<string, string> = {}): Promise<Running> {
-  const env: Record<string, string> = { ...extra, DATABASE_URL: databaseUrl, PLUMB_SERVICE_PRICING_URL: pricingUrl };
+  const env: Record<string, string> = { ...extra, DATABASE_URL: databaseUrl, SPUL_SERVICE_PRICING_URL: pricingUrl };
   if (mailUrl !== undefined) env["MAIL_URL"] = mailUrl;
   return startService("cart", process.execPath, ["src/server.ts"], CART, env);
 }

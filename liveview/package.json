@@ -1,9 +1,9 @@
 {
-  "name": "@plumb/liveview",
+  "name": "@spul/liveview",
   "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
-  "description": "Read-only timeline viewer, and Plumb's own app under test",
+  "description": "Read-only timeline viewer, and Spul's own app under test",
   "type": "module",
   "exports": {
     ".": {

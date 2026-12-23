@@ -1,5 +1,5 @@
 {
-  "name": "@plumb/probe-conformance",
+  "name": "@spul/probe-conformance",
   "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
@@ -11,7 +11,7 @@
     "test": "node --test --test-timeout=180000 \"test/**/*.test.ts\""
   },
   "devDependencies": {
-    "@plumb/probe-node": "0.1.0",
+    "@spul/probe-node": "0.1.0",
     "@types/ws": "^8.18.2",
     "pg": "^8.23.1",
     "ws": "^8.21.0"

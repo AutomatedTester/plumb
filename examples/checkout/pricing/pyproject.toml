@@ -1,7 +1,7 @@
 # The pricing service runs from this directory (`python -m pricing`). It has
-# no build system, so Plumb's Python build adapter (`plumb build
+# no build system, so Spul's Python build adapter (`spul build
 # py:checkout-pricing`) installs only its dependencies and the test extra's
-# into .venv, and `plumb test py:checkout-pricing` runs pytest.
+# into .venv, and `spul test py:checkout-pricing` runs pytest.
 [project]
 name = "checkout-pricing"
 version = "0.1.0"

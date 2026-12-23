@@ -1,10 +1,10 @@
-// What Plumb ships for the agents of a project that uses it, mirroring
+// What Spul ships for the agents of a project that uses it, mirroring
 // spec/skills.schema.json. See spec/skills.md.
 import type { Capability, Method } from "./protocol.ts";
 
-/** The lines that open and close the block plumb init manages in AGENTS.md
+/** The lines that open and close the block spul init manages in AGENTS.md
  * and CLAUDE.md. Each is a whole line. */
-export const BLOCK_MARKERS = ["<!-- plumb:begin -->", "<!-- plumb:end -->"] as const;
+export const BLOCK_MARKERS = ["<!-- spul:begin -->", "<!-- spul:end -->"] as const;
 
 /** The front matter of a skill's source, skills/<name>/SKILL.md. */
 export interface SkillHeader {

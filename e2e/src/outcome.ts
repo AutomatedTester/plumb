@@ -1,21 +1,21 @@
-// Plumb has three outcomes. A tool error (Plumb itself failed, or the daemon
+// Spul has three outcomes. A tool error (Spul itself failed, or the daemon
 // answered with a stub) is neither a pass nor a fail of the app under test.
-import { PlumbError, PlumbToolError, type ErrorKind, type Stream } from "../../client/ts/src/index.ts";
+import { SpulError, SpulToolError, type ErrorKind, type Stream } from "../../client/ts/src/index.ts";
 
-/** Daemon error kinds that are not the app's failures: Plumb's own, and
+/** Daemon error kinds that are not the app's failures: Spul's own, and
  * capability_denied, which means the session was set up without what the
  * test needs (spec/agents.md). */
 const TOOL_KINDS: ReadonlySet<ErrorKind> = new Set(["tool_error", "not_implemented", "not_idle", "capability_denied"]);
 
 /** The detail of a tool error, or undefined if the error is the app's. */
 export function toolErrorOf(error: unknown): string | undefined {
-  if (error instanceof PlumbToolError) return error.message;
-  if (error instanceof PlumbError && TOOL_KINDS.has(error.kind)) return error.message;
+  if (error instanceof SpulToolError) return error.message;
+  if (error instanceof SpulError && TOOL_KINDS.has(error.kind)) return error.message;
   return undefined;
 }
 
 /** Where a failing test's evidence is: its run, and the last frame and tree
- * the run recorded (Plumb records both when an action or check fails). */
+ * the run recorded (Spul records both when an action or check fails). */
 export interface Evidence {
   run: string;
   frame?: number;
@@ -60,5 +60,5 @@ export function evidenceNote(evidence: Evidence, dir?: string): string {
   const link = `#run=${run}&event=${tree ?? frame}`;
   return dir === undefined
     ? `evidence: run ${run}, ${events}; open it in the daemon's live view at ${link}`
-    : `evidence: run ${run}, ${events}; open it with \`plumb view\` in ${dir} at ${link}`;
+    : `evidence: run ${run}, ${events}; open it with \`spul view\` in ${dir} at ${link}`;
 }

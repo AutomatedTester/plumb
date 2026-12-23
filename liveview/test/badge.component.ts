@@ -1,4 +1,4 @@
-// The outcome badge, mounted alone in a real browser through Plumb.
+// The outcome badge, mounted alone in a real browser through Spul.
 import { expect } from "../../client/ts/src/index.ts";
 import { componentTests } from "./component.ts";
 

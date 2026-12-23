@@ -14,7 +14,7 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 PRELUDE = """
 import asyncio, collections, json, sys, types
 sys.path.insert(0, %r)
-from plumb_probe import _db, _http, _service
+from spul_probe import _db, _http, _service
 
 class Probe:
     def __init__(self):
@@ -77,7 +77,7 @@ def run(*code, timeout=30):
         capture_output=True,
         text=True,
         timeout=timeout,
-        env={k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")},
+        env={k: v for k, v in os.environ.items() if not k.startswith("SPUL_")},
     )
     if out.returncode != 0:
         raise AssertionError("the script failed:\n" + out.stderr)
@@ -227,7 +227,7 @@ def test_asyncpg_is_instrumented_when_it_is_imported():
         print(asyncpg.connection.Connection._execute.__module__, getattr(asyncpg.connection.Connection, "_Connection__execute").__module__)
         """
     )
-    assert out == "asyncpg.connection plumb_probe._db"
+    assert out == "asyncpg.connection spul_probe._db"
 
 
 def test_whitespace_inside_a_quoted_literal_or_name_stays_as_it_is():

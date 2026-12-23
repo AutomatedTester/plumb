@@ -1,6 +1,6 @@
 // The probes the suite checks, and how each loads into a service: the
 // same small service, written in each probe's language, with the probe
-// loaded the way Plumb loads it (spec/services.md, "What Plumb sets in a
+// loaded the way Spul loads it (spec/services.md, "What Spul sets in a
 // service").
 
 import { existsSync } from "node:fs";
@@ -28,7 +28,7 @@ export const node: ProbeUnderTest = {
   queries: true,
   start: [process.execPath, fileURLToPath(new URL("node/app.mjs", fixtures))],
   load(env) {
-    const probe = fileURLToPath(import.meta.resolve("@plumb/probe-node/probe"));
+    const probe = fileURLToPath(import.meta.resolve("@spul/probe-node/probe"));
     const options = [env.NODE_OPTIONS, `--import=${JSON.stringify(probe)}`].filter(Boolean).join(" ");
     return { ...env, NODE_OPTIONS: options };
   },
@@ -46,7 +46,7 @@ export const python: ProbeUnderTest = {
   name: "python",
   runtime: "python",
   queries: false,
-  start: [process.env.PLUMB_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
+  start: [process.env.SPUL_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
   load: loadPython,
 };
 
@@ -56,7 +56,7 @@ export const python: ProbeUnderTest = {
  */
 const venvPython = fileURLToPath(new URL("../../python/.venv/bin/python", import.meta.url));
 if (!existsSync(venvPython)) {
-  throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in with \`plumb build py:plumb-probe\`, or as probe/python/README.md says`);
+  throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in with \`spul build py:spul-probe\`, or as probe/python/README.md says`);
 }
 
 export const pythonAiohttp: ProbeUnderTest = {

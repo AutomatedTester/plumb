@@ -1,0 +1,2232 @@
+//! Browserless sessions (`spec/services.md`, "Browserless sessions and API
+//! tests"): the slice a test's world names, run for real. Its services
+//! start in the world, on databases built from their migrations, with
+//! their probes on the session's clock; `http.send` drives them from the
+//! edge; and what each does is written to the session's run.
+//!
+//! The same slice runs behind a browser session ([`Prepared`]): the page's
+//! requests reach it through the session's gate, and what it does is
+//! written to the session's own run.
+//!
+//! A call answers once the whole slice has settled: every probe idle and
+//! no call between services open, or nothing left but work that waits for
+//! the virtual clock.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use spul_build::driver::Driver;
+use spul_daemon::{
+    engine::{EngineResult, Session},
+    handle::Handle,
+};
+use spul_protocol::{
+    protocol::{
+        AssertHistoryParams, AssertResult, Choice, ClockAdvanceParams, ClockAdvanceResult,
+        ClockState, ClockTarget, Error, ErrorKind, HttpFailure, HttpOutcome, HttpSendParams,
+        HttpSendResult, Outcome, ProbeAccess, ProbeClockState, ServiceWork, SessionClient,
+        WorkKind,
+    },
+    services::ServicesConfig,
+    timeline::{
+        trace_context, AdvanceReason, AnsweredBy, ClockBody, ClockMode, HttpSentBody,
+        HttpSentEvent, NetworkBody, NetworkPhase, Origin, RunOutcome, SpulSource, Stream,
+    },
+    tool::{ToolError, ToolResult},
+    world::{NetworkMode, Tape, TapeRequest, World},
+};
+use spul_service::{
+    env::{Environment, ProbeLoad},
+    hub::{Hub, HubEvent, Listener, SessionClock as HubClock},
+    otlp,
+    plan::{plan, Planned},
+    run::{start, Running, READY_TIMEOUT, READY_TRACE_ID},
+    token::TokenKey,
+    Postgres,
+};
+use spul_timeline::{RunOptions, Store, TimelineWriter};
+use spul_world::{
+    gate::Mode,
+    services::{
+        Answer, Failure, Observer, OpenCall, Options, Outgoing, SendError, Service, ServiceGate,
+        Step, BROWSER, EDGE,
+    },
+};
+use tokio::{
+    sync::{mpsc::UnboundedReceiver, oneshot},
+    task::{JoinHandle, JoinSet},
+};
+
+use crate::{
+    gate,
+    verdict::{self, Verdict},
+    world::{self, Admitted, SessionClock},
+};
+
+/// How long a slice may take to settle before a call fails, unless
+/// [`crate::Wired::settling_services_within`] says otherwise.
+pub(crate) const SETTLE_CEILING: Duration = Duration::from_secs(30);
+
+/// How long work that looks as if it waits for the clock must stay as it
+/// is before Spul believes it.
+const STILL: Duration = Duration::from_millis(100);
+
+/// The same, when no timer was set since the request it waits on began: the
+/// request is more likely at work that no probe reports (a file, a child
+/// process, a long computation) than waiting for a timer set before it.
+/// Work of that kind that takes longer than this is taken for waiting.
+const STILL_UNSURE: Duration = Duration::from_secs(3);
+
+/// How long a request already answered has to say so.
+const ANSWER_CEILING: Duration = Duration::from_secs(5);
+
+/// How long a ready service's probe has to connect: it does so before the
+/// service binds its port, so only its hello can still be on its way.
+const PROBE_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a service whose probe has gone has to exit.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// How long one `clock.advance` may take, on real time.
+const ADVANCE_CEILING: Duration = Duration::from_secs(120);
+
+/// How many timers one `clock.advance` stops at, at most.
+const MAX_STEPS: usize = 100_000;
+
+/// The service name a test runner's own process connects its probe as.
+const RUNNER: &str = "test";
+
+/// The headers Spul sets on the requests it sends in.
+pub(crate) const SPULS_HEADERS: [&str; 4] = ["traceparent", "tracestate", "host", "content-length"];
+
+fn internal(message: impl Into<String>) -> ToolError {
+    ToolError::Internal(message.into())
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidParams, message)
+}
+
+/// Where a session's virtual clock stands, a `Date.now` value.
+pub(crate) struct Position {
+    start_ms: f64,
+    now_ms: Mutex<f64>,
+}
+
+impl Position {
+    pub(crate) fn new(start_ms: f64) -> Position {
+        Position {
+            start_ms,
+            now_ms: Mutex::new(start_ms),
+        }
+    }
+
+    fn now(&self) -> f64 {
+        *self.now_ms.lock().expect("clock lock")
+    }
+
+    fn set(&self, to_ms: f64) {
+        *self.now_ms.lock().expect("clock lock") = to_ms;
+    }
+
+    /// `ms` on the run clock: nanoseconds since the clock's start.
+    fn t(&self, ms: f64) -> u64 {
+        ((ms - self.start_ms).max(0.0) * 1e6).round() as u64
+    }
+}
+
+/// The run clock under a virtual clock: where the clock stands.
+struct RunClock(Arc<Position>);
+
+impl spul_timeline::Clock for RunClock {
+    fn now(&self) -> u64 {
+        self.0.t(self.0.now())
+    }
+}
+
+/// Writes what the slice does to the session's run.
+struct Scribe {
+    writer: Arc<dyn TimelineWriter>,
+    /// The cause a trace of the page's stands for.
+    page: Option<Causes>,
+    /// Each request sent in, by its trace.
+    sent: Mutex<HashMap<String, Sent>>,
+    /// Whether a pass-through host answered a call.
+    passed_through: AtomicBool,
+    /// Set once the slice is ready and has settled.
+    ready: AtomicBool,
+    /// Set when the services are told to stop: what they do from then on
+    /// is no part of the run.
+    closed: AtomicBool,
+    /// The first event that could not be written.
+    lost: Mutex<Option<String>>,
+    verdict: Verdict,
+}
+
+/// What a page's traces come from, by trace id.
+pub(crate) type Causes = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+struct Sent {
+    /// The request's action, which everything in its trace names.
+    cause: String,
+    /// The seq of its response's event, once it is answered.
+    answered: Option<u64>,
+}
+
+impl Scribe {
+    fn write(
+        &self,
+        stream: Stream,
+        cause: Option<&str>,
+        origin: &Origin,
+        body: Value,
+    ) -> Option<u64> {
+        match self.writer.append_from(stream, cause, Some(origin), body) {
+            Ok(seq) => Some(seq),
+            Err(e) => {
+                self.lose(e.to_string());
+                None
+            }
+        }
+    }
+
+    fn lose(&self, why: String) {
+        self.lost.lock().expect("lost lock").get_or_insert(why);
+    }
+
+    fn cause(&self, origin: &Origin) -> Option<String> {
+        let trace = origin.trace_id.as_deref()?;
+        let sent = self.sent.lock().expect("sent lock");
+        let cause = sent.get(trace).map(|s| s.cause.clone());
+        cause.or_else(|| self.page.as_ref()?(trace))
+    }
+
+    /// One step of a call between services, or of one Spul sent in.
+    fn step(&self, mut step: Step) {
+        // A refused call fails the test, so the run always says which.
+        let refused = step.phase == NetworkPhase::Refused;
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if matches!(step.answered_by, Some(AnsweredBy::PassThrough { .. })) {
+            self.passed_through.store(true, Ordering::SeqCst);
+        }
+        if !refused && self.starting(&step.origin) {
+            return;
+        }
+        step.origin = without_ready_trace(step.origin);
+        let blob = step.body.as_ref().and_then(|b| {
+            let stored = self.writer.put_blob(b);
+            stored.map_err(|e| self.lose(e.to_string())).ok()
+        });
+        let (request_body, response_body) = match step.phase {
+            NetworkPhase::Request => (blob, None),
+            _ => (None, blob),
+        };
+        let body = NetworkBody {
+            phase: step.phase,
+            request: step.request,
+            method: step.method,
+            url: step.url,
+            redirect_count: None,
+            status: step.status,
+            mime_type: step.mime_type,
+            from_cache: None,
+            error: step.error,
+            duration_ms: None,
+            answered_by: step.answered_by,
+            periodic: step.periodic.then_some(true),
+            faults: (!step.faults.is_empty()).then_some(step.faults),
+            differs: step.differs,
+            request_body: request_body.map(|h| h.0),
+            response_body: response_body.map(|h| h.0),
+        };
+        let cause = self.cause(&step.origin);
+        let seq = self.write(Stream::Network, cause.as_deref(), &step.origin, json!(body));
+        if step.phase == NetworkPhase::Response && step.origin.process == EDGE {
+            let mut sent = self.sent.lock().expect("sent lock");
+            let trace = step.origin.trace_id.as_deref().unwrap_or_default();
+            if let Some(sent) = sent.get_mut(trace) {
+                sent.answered = seq;
+            }
+        }
+    }
+
+    /// Whether something happened only because Spul asked if a service was
+    /// ready: no part of the run. What such a poll started and left running
+    /// (a worker, say) is part of it from when the slice is ready.
+    fn starting(&self, origin: &Origin) -> bool {
+        polls_ready(origin) && !self.ready.load(Ordering::SeqCst)
+    }
+
+    /// Something a probe reported.
+    fn heard(&self, event: HubEvent) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        match event {
+            HubEvent::Record { origin, body, .. } => {
+                if self.starting(&origin) {
+                    return;
+                }
+                let origin = without_ready_trace(origin);
+                let cause = self.cause(&origin);
+                self.write(Stream::Service, cause.as_deref(), &origin, json!(body));
+            }
+            HubEvent::Escaped {
+                service,
+                api,
+                detail,
+                ..
+            } => {
+                let what = format!("clock: {api} in service:{service}");
+                let body = ClockBody::Escaped { api, detail };
+                self.write(Stream::Clock, None, &of(&service), json!(body));
+                if let Err(e) = self.writer.declare_nondeterminism(&what) {
+                    self.lose(e.to_string());
+                }
+            }
+            HubEvent::Log {
+                service,
+                level,
+                text,
+                ..
+            } => {
+                let body = json!({"level": level, "text": text});
+                self.write(Stream::Log, None, &of(&service), body);
+            }
+            HubEvent::Connected { .. } | HubEvent::Disconnected { .. } => {}
+        }
+    }
+
+    /// A span a service exported. One of a ready poll can come once the
+    /// slice is ready, since a span leaves after what it describes, so
+    /// none of that trace is kept. That leaves out, too, what a worker that
+    /// a poll started does later, which its probe still records.
+    fn span(&self, span: otlp::Span) {
+        if self.closed.load(Ordering::SeqCst) || polls_ready(&span.origin) {
+            return;
+        }
+        let cause = self.cause(&span.origin);
+        self.write(
+            Stream::Span,
+            cause.as_deref(),
+            &span.origin,
+            json!(span.body),
+        );
+    }
+
+    fn tool_error(&self, why: &str) {
+        self.verdict.tool_error();
+        let _ = self
+            .writer
+            .append(Stream::Log, None, json!({"tool_error": why}));
+    }
+}
+
+fn polls_ready(origin: &Origin) -> bool {
+    origin.trace_id.as_deref() == Some(READY_TRACE_ID)
+}
+
+/// `origin`, without the trace of Spul's ready polls: no action made it.
+fn without_ready_trace(origin: Origin) -> Origin {
+    if polls_ready(&origin) {
+        Origin::process(origin.process)
+    } else {
+        origin
+    }
+}
+
+fn of(service: &str) -> Origin {
+    Origin::process(format!("service:{service}"))
+}
+
+/// What the probes report, written in the order it came, whether a call
+/// or the background task gets to it first.
+struct Reports {
+    /// The spans the services export, which come when they come: a span's
+    /// place is given by its trace.
+    spans: Mutex<UnboundedReceiver<otlp::Span>>,
+    rx: Mutex<UnboundedReceiver<HubEvent>>,
+    scribe: Arc<Scribe>,
+}
+
+impl Reports {
+    /// Writes everything already here.
+    fn drain(&self) {
+        let mut rx = self.rx.lock().expect("reports lock");
+        while let Ok(event) = rx.try_recv() {
+            self.scribe.heard(event);
+        }
+        let mut spans = self.spans.lock().expect("spans lock");
+        while let Ok(span) = spans.try_recv() {
+            self.scribe.span(span);
+        }
+    }
+
+    /// Writes each report as it comes, until the hub is gone.
+    async fn pump(self: Arc<Self>) {
+        std::future::poll_fn(|cx| {
+            let mut spans = self.spans.lock().expect("spans lock");
+            while let std::task::Poll::Ready(Some(span)) = spans.poll_recv(cx) {
+                self.scribe.span(span);
+            }
+            drop(spans);
+            let mut rx = self.rx.lock().expect("reports lock");
+            loop {
+                match rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(event)) => self.scribe.heard(event),
+                    std::task::Poll::Ready(None) => return std::task::Poll::Ready(()),
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// How long a call between services is held to hear what a service did
+/// before it. Past that the call goes on, and the run may have what the
+/// two did in another order.
+const HEAR_CEILING: Duration = Duration::from_secs(1);
+
+/// How long a page's request is held for what the page asked before it to
+/// settle. Past that it goes on: the earlier one may wait for it.
+const TURN_CEILING: Duration = Duration::from_secs(5);
+
+/// Writes the gate's steps among what the probes report, in the order
+/// things happened: the two reach Spul on connections of their own, so
+/// before each step it waits for the reports that go first.
+struct Steps {
+    session: String,
+    hub: Hub,
+    reports: Arc<Reports>,
+    /// The slice, once it is ready.
+    live: Arc<OnceLock<Weak<Live>>>,
+}
+
+#[async_trait]
+impl Observer for Steps {
+    fn step(&self, step: Step) {
+        self.reports.drain();
+        self.reports.scribe.step(step);
+    }
+
+    async fn calling(&self, service: &str) {
+        let heard = self.hub.caught_up(&self.session, service);
+        let _ = tokio::time::timeout(HEAR_CEILING, heard).await;
+    }
+
+    async fn asking(&self) {
+        let Some(live) = self.live.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        // One that does not settle fails the call that waits for it.
+        let _ = tokio::time::timeout(TURN_CEILING, live.settle_for(true)).await;
+    }
+
+    /// The answer can come before the probe says the request is answered,
+    /// so it waits until the service handles fewer requests than there are
+    /// calls to it.
+    async fn answering(&self, service: &str, open: usize) {
+        let mut changes = self.hub.changes();
+        let heard = async {
+            loop {
+                changes.borrow_and_update();
+                let _ = self.hub.caught_up(&self.session, service).await;
+                let handling = self.hub.busy(&self.session);
+                let handling = handling
+                    .iter()
+                    .filter(|(s, w)| s == service && w.kind == WorkKind::Request);
+                if handling.count() < open || changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(HEAR_CEILING, heard).await;
+    }
+}
+
+/// Stops a task when dropped.
+struct Task(JoinHandle<()>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How the slice stands.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Standing {
+    Idle,
+    /// What is left waits for the virtual clock to move.
+    Waiting,
+    /// Work Spul waits for, named.
+    Busy(Vec<String>),
+}
+
+/// One running slice.
+pub(crate) struct Live {
+    session: String,
+    scribe: Arc<Scribe>,
+    reports: Arc<Reports>,
+    _pump: Task,
+    hub: Hub,
+    _listener: Listener,
+    /// Where the services export their spans, and this run's place there.
+    _receiver: (otlp::Receiver, otlp::OpenRun),
+    probe: ProbeAccess,
+    gate: Arc<ServiceGate>,
+    running: Mutex<Vec<Running>>,
+    /// The slice's services, and those of them with a probe.
+    services: Vec<String>,
+    probed: BTreeSet<String>,
+    postgres: Option<Postgres>,
+    /// `None` when time is real.
+    clock: Option<Arc<Position>>,
+    seed: u32,
+    started: Instant,
+    settle_within: Duration,
+    /// The tape to write when it ends, in record mode.
+    recording: Option<gate::Recording>,
+    reliance: gate::Reliance,
+    /// Requests sent in that may still be waiting for their answer.
+    sending: Mutex<JoinSet<()>>,
+    sends: AtomicU64,
+    /// Which calls that fail the test a check has already named.
+    told: verdict::Told,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// How many timers each process had set when the slice last settled
+    /// with nothing under way.
+    idle_timers: Mutex<BTreeMap<(String, u64), u64>>,
+    /// What the hub's and the gate's changes read when the slice was last
+    /// sure to stand still. Until one moves on, or a timer runs, it still
+    /// does.
+    still_at: Mutex<Option<(u64, u64)>>,
+}
+
+impl Live {
+    /// The work under way in the services and the calls open between them,
+    /// without the declared polls and the work each one is at both ends:
+    /// settling never waits for those. Nor does a page's request that is
+    /// next to go (`turn`) wait for itself and those behind it.
+    fn under_way(&self, turn: bool) -> (Vec<(String, ServiceWork)>, Vec<OpenCall>) {
+        let mut busy = self.hub.busy(&self.session);
+        let open = self.gate.open_calls().into_iter();
+        let (polls, calls): (Vec<_>, Vec<_>) = open
+            .filter(|c| !(turn && c.queued))
+            .partition(|c| c.periodic);
+        for poll in &polls {
+            // One whose answer a fault holds is no work at its service.
+            let asked = poll.held.is_none().then_some((&poll.to, WorkKind::Request));
+            let ends = [(&poll.from, WorkKind::Message)];
+            for (service, kind) in ends.into_iter().chain(asked) {
+                let its = |(s, w): &(String, ServiceWork)| s == service && w.kind == kind;
+                if let Some(at) = busy.iter().position(its) {
+                    busy.remove(at);
+                }
+            }
+        }
+        (busy, calls)
+    }
+
+    /// Whether each service has had as many timers set since the slice last
+    /// stood idle as it has requests, jobs and pieces of declared work under
+    /// way that wait for no other service: one of them each, as far as Spul
+    /// can tell.
+    fn timers_set(&self, states: &[(String, u64, ProbeClockState)], turn: bool) -> bool {
+        let (busy, calls) = self.under_way(turn);
+        let before = self.idle_timers.lock().expect("timers lock");
+        let set = |service: &str| {
+            let its = states.iter().filter(|(name, _, _)| name == service);
+            let set = its.map(|(name, pid, state)| {
+                let had = before.get(&(name.clone(), *pid)).copied().unwrap_or(0);
+                state.pending.saturating_sub(had)
+            });
+            set.sum::<u64>() as usize
+        };
+        let mut work: BTreeMap<&str, usize> = BTreeMap::new();
+        for (service, w) in &busy {
+            if matches!(w.kind, WorkKind::Request | WorkKind::Job | WorkKind::Other) {
+                *work.entry(service).or_default() += 1;
+            }
+        }
+        let all = work.into_iter().all(|(service, work)| {
+            let asking = calls.iter().filter(|c| c.from == service).count();
+            set(service) >= work.saturating_sub(asking)
+        });
+        all
+    }
+
+    pub(crate) fn standing(&self) -> Standing {
+        self.standing_for(false)
+    }
+
+    fn standing_for(&self, turn: bool) -> Standing {
+        let (busy, calls) = self.under_way(turn);
+        if busy.is_empty() && calls.is_empty() {
+            return Standing::Idle;
+        }
+        let names = || {
+            let work = busy
+                .iter()
+                .map(|(service, w)| format!("{service}: {}", w.detail.as_deref().unwrap_or(&w.id)));
+            let open = calls
+                .iter()
+                .map(|c| format!("{} {} from {}", c.method, c.url, c.from));
+            work.chain(open).collect()
+        };
+        let later = match (&self.clock, self.next_due()) {
+            (Some(clock), Some(due)) => due > clock.now(),
+            _ => false,
+        };
+        // An answer a fault holds is Spul's to release, now or later.
+        let held = calls.iter().any(|c| c.held.is_some());
+        // Work that real time ends, not the clock: a query, a call that
+        // left the gate's sight, or one to a service that has no probe or
+        // has not yet said it received it.
+        let real = busy.iter().any(|(service, w)| match w.kind {
+            WorkKind::Timer => true,
+            WorkKind::Message => {
+                let through_the_gate = calls.iter().filter(|c| c.from == *service).count();
+                let messages = busy
+                    .iter()
+                    .filter(|(s, w)| s == service && w.kind == WorkKind::Message);
+                messages.count() > through_the_gate
+            }
+            WorkKind::Other => w.id == "first work report",
+            WorkKind::Request | WorkKind::Job => false,
+        }) || calls.iter().filter(|c| c.held.is_none()).any(|c| {
+            // As many calls as it says it handles, and none on its way.
+            let asked = calls.iter().filter(|o| o.to == c.to && o.held.is_none());
+            let handling = busy
+                .iter()
+                .filter(|(service, w)| *service == c.to && w.kind == WorkKind::Request);
+            c.queued || asked.count() > handling.count()
+        });
+        if (later || held) && !real {
+            Standing::Waiting
+        } else {
+            Standing::Busy(names())
+        }
+    }
+
+    /// When the next timer in a service, or answer a fault holds, is due.
+    pub(crate) fn next_due(&self) -> Option<f64> {
+        let timers = self.hub.next_due(&self.session).into_iter();
+        timers.chain(self.gate.next_due()).reduce(f64::min)
+    }
+
+    /// Waits until the slice is idle, or waits for nothing but the clock.
+    /// Each answer a `reorder` holds goes out on the way, one at a time,
+    /// whenever the rest has settled.
+    pub(crate) async fn settle(&self) -> EngineResult<()> {
+        self.settle_for(false).await
+    }
+
+    /// `turn` is for a page's request that waits to go: see
+    /// [`Live::under_way`].
+    async fn settle_for(&self, turn: bool) -> EngineResult<()> {
+        let deadline = tokio::time::Instant::now() + self.settle_within;
+        let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
+        loop {
+            // Seen from here on: any later change wakes the waits below.
+            let seen = (*work.borrow_and_update(), *calls.borrow_and_update());
+            let changed = async {
+                tokio::select! {
+                    _ = work.changed() => {}
+                    _ = calls.changed() => {}
+                }
+            };
+            let was_still = *self.still_at.lock().expect("still lock") == Some(seen);
+            let standing = self.standing_for(turn);
+            if let Standing::Busy(what) = &standing {
+                if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                    return Err(Error::new(
+                        ErrorKind::NotIdle,
+                        format!(
+                            "the slice did not settle in {:?}: {}",
+                            self.settle_within,
+                            what.join(", ")
+                        ),
+                    ));
+                }
+                continue;
+            }
+            // Every report a probe had on its way is here once it answers.
+            let asked = tokio::time::timeout_at(deadline, self.hub.now(&self.session)).await;
+            let states =
+                asked.map_err(|_| internal("the services' probes stopped answering"))??;
+            let still = match standing {
+                Standing::Waiting if was_still => Duration::ZERO,
+                Standing::Waiting if self.timers_set(&states, turn) => STILL,
+                Standing::Waiting => STILL_UNSURE,
+                _ => Duration::ZERO,
+            };
+            if tokio::time::timeout(still, changed).await.is_ok() {
+                continue;
+            }
+            self.reports.drain();
+            if self.gate.release_reordered() {
+                continue;
+            }
+            if standing == Standing::Idle {
+                let timers = states.into_iter().map(|(s, pid, c)| ((s, pid), c.pending));
+                *self.idle_timers.lock().expect("timers lock") = timers.collect();
+            }
+            *self.still_at.lock().expect("still lock") = Some(seen);
+            return Ok(());
+        }
+    }
+
+    /// Reads the clock of every process, as one.
+    fn combined(&self, states: &[(String, u64, ProbeClockState)]) -> (u64, u64, Option<f64>) {
+        let fired = states.iter().map(|(_, _, s)| s.fired).sum();
+        let pending: u64 = states.iter().map(|(_, _, s)| s.pending).sum();
+        // An answer a fault holds is a timer of the world's own.
+        (fired, pending + self.gate.held() as u64, self.next_due())
+    }
+
+    async fn clock_now(&self) -> EngineResult<ClockState> {
+        let Some(clock) = &self.clock else {
+            return Ok(ClockState {
+                mode: ClockMode::Real,
+                t: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                wall_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+                pending: 0,
+                next_due: None,
+            });
+        };
+        let states = self.hub.now(&self.session).await?;
+        let (_, pending, next_due) = self.combined(&states);
+        Ok(ClockState {
+            mode: ClockMode::Virtual,
+            t: clock.t(clock.now()),
+            wall_ms: clock.now(),
+            pending,
+            next_due: next_due.map(|d| clock.t(d)),
+        })
+    }
+
+    /// Moves every service's clock to `stop`, the next time one has a timer
+    /// due or before it, and lets the slice settle there. Gives how many
+    /// timers ran.
+    pub(crate) async fn step_to(&self, stop: f64) -> EngineResult<u64> {
+        // Before the probes: what their timers do happens at `stop`.
+        if let Some(clock) = &self.clock {
+            clock.set(stop);
+        }
+        self.gate.set_now(stop);
+        let states = self.hub.advance(&self.session, stop).await?;
+        let mut fired = self.combined(&states).0;
+        if fired > 0 {
+            *self.still_at.lock().expect("still lock") = None;
+        }
+        self.settle().await?;
+        // Then each answer due by now, once what came before it settled.
+        while self.gate.release_due(stop) {
+            fired += 1;
+            self.settle().await?;
+        }
+        Ok(fired)
+    }
+
+    /// How many timers wait for the clock, and when the next is due.
+    pub(crate) async fn timers(&self) -> EngineResult<(u64, Option<f64>)> {
+        let states = self.hub.now(&self.session).await?;
+        let (_, pending, next_due) = self.combined(&states);
+        Ok((pending, next_due))
+    }
+
+    /// Moves every service's clock together, stopping at each timer on the
+    /// way to let the slice settle, so what one service's timer starts in
+    /// another happens at the time it was due.
+    async fn clock_advance(&self, params: &ClockAdvanceParams) -> EngineResult<ClockAdvanceResult> {
+        let clock = self.clock.as_ref().ok_or_else(|| {
+            invalid(
+                "this session's clock is real; a [world] table in spul.toml runs sessions on a \
+                 virtual clock",
+            )
+        })?;
+        // The next timer is the one that is next once the slice settled.
+        self.settle().await?;
+        let from_ms = clock.now();
+        let due = || self.next_due();
+        let (to_ms, reason) = match (params.ms, params.to) {
+            (Some(ms), None) if ms.is_finite() && ms >= 0.0 => {
+                (from_ms + ms, AdvanceReason::Duration)
+            }
+            (None, Some(ClockTarget::NextTimer)) => (
+                due().map_or(from_ms, |d| d.max(from_ms)),
+                AdvanceReason::NextTimer,
+            ),
+            _ => {
+                return Err(invalid(
+                    "clock.advance takes exactly one of ms (a duration of 0 or more) and to",
+                ))
+            }
+        };
+        if to_ms > MAX_WALL_MS {
+            return Err(invalid(format!(
+                "cannot move the clock to {to_ms}: past the latest time Date can hold"
+            )));
+        }
+        let mut fired = 0;
+        let mut moved = Ok(());
+        let begun = Instant::now();
+        for step in 1.. {
+            let stop = due().map_or(to_ms, |d| d.clamp(clock.now(), to_ms));
+            if step > MAX_STEPS {
+                moved = Err(internal(format!(
+                    "the services had more than {MAX_STEPS} timers due in one clock.advance"
+                ))
+                .into());
+                break;
+            }
+            match self.step_to(stop).await {
+                Ok(ran) => fired += ran,
+                Err(e) => {
+                    moved = Err(e);
+                    break;
+                }
+            }
+            if stop >= to_ms && due().map_or(true, |d| d > to_ms) {
+                break;
+            }
+            if begun.elapsed() > ADVANCE_CEILING {
+                moved = Err(Error::new(
+                    ErrorKind::NotIdle,
+                    format!(
+                        "clock.advance took over {ADVANCE_CEILING:?} for {step} of the timers on \
+                         its way: advance less at a time"
+                    ),
+                ));
+                break;
+            }
+        }
+        // The clock moved, whether or not the slice then settled.
+        let (from, to) = (clock.t(from_ms), clock.t(clock.now()));
+        let body = ClockBody::Advance {
+            from,
+            to,
+            reason,
+            fired,
+        };
+        self.scribe
+            .writer
+            .append(Stream::Clock, None, json!(body))?;
+        moved?;
+        let states = self.hub.now(&self.session).await?;
+        let (_, pending, next_due) = self.combined(&states);
+        Ok(ClockAdvanceResult {
+            from,
+            to,
+            fired,
+            wall_ms: clock.now(),
+            pending,
+            next_due: next_due.map(|d| clock.t(d)),
+        })
+    }
+
+    /// `http.send`: records the request, sends it in, and answers once the
+    /// slice has settled.
+    async fn send(&self, params: HttpSendParams) -> EngineResult<HttpSendResult> {
+        let (headers, body) = self.checked(&params)?;
+        let mut asked = self.ask(params, headers, body)?;
+        let answer = self.answer(&mut asked).await?;
+        self.sent(answer, asked.seq, &asked.trace_id)
+    }
+
+    /// Sends a request in and waits for its answer, moving a virtual clock
+    /// to the slice's next timer for as long as the answer waits for one.
+    /// `None` when that does not bring it. `headers` and `body` are what is
+    /// sent, and `params` what the run says of it.
+    async fn exchange(
+        &self,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        stopping: &AtomicBool,
+    ) -> EngineResult<Option<Result<Answer, SendError>>> {
+        // It hangs, at work that never ends or that no timer ends.
+        let given_up = |e: Error| match e.data.kind {
+            ErrorKind::NotIdle => Ok(None),
+            _ => Err(e),
+        };
+        let _turn = self.turn.lock().await;
+        let mut asked = self.ask(params, headers, body)?;
+        let begun = Instant::now();
+        loop {
+            match self.answer(&mut asked).await {
+                Ok(None) => {}
+                Ok(answer) => return Ok(answer),
+                Err(e) => return given_up(e),
+            }
+            if stopping.load(Ordering::SeqCst) {
+                return Err(internal("the engine is shutting down").into());
+            }
+            if self.next_due().is_none() || begun.elapsed() > ADVANCE_CEILING {
+                return Ok(None);
+            }
+            let next = ClockAdvanceParams {
+                session: self.session.clone(),
+                ms: None,
+                to: Some(ClockTarget::NextTimer),
+            };
+            if let Err(e) = self.clock_advance(&next).await {
+                return given_up(e);
+            }
+        }
+    }
+
+    /// Records a request and sends it in.
+    fn ask(
+        &self,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> EngineResult<Asked> {
+        let cause = format!("send-{}", self.sends.fetch_add(1, Ordering::SeqCst) + 1);
+        let trace = trace_context(self.seed, &cause);
+        self.scribe.sent.lock().expect("sent lock").insert(
+            trace.trace_id.clone(),
+            Sent {
+                cause: cause.clone(),
+                answered: None,
+            },
+        );
+        let origin = Origin {
+            trace_id: Some(trace.trace_id.clone()),
+            span_id: Some(trace.span_id.clone()),
+            ..Origin::process(EDGE)
+        };
+        let record = HttpSentBody {
+            source: SpulSource::Spul,
+            event: HttpSentEvent::HttpSent,
+            service: params.service.clone(),
+            method: params.method.clone(),
+            path: params.path.clone(),
+            headers: params.headers,
+            body: params.body,
+            text: params.text,
+        };
+        let seq = self.scribe.writer.append_from(
+            Stream::Action,
+            Some(&cause),
+            Some(&origin),
+            json!(record),
+        )?;
+        let out = Outgoing {
+            service: params.service,
+            method: params.method,
+            path: params.path,
+            headers,
+            body,
+            trace: trace.clone(),
+        };
+        // On a task of its own: a caller that goes away does not cut it
+        // short, and one left waiting for the clock goes on.
+        let (done, answer) = oneshot::channel();
+        let gate = self.gate.clone();
+        let scribe = self.scribe.clone();
+        let opened = self.gate.changes();
+        self.sending
+            .lock()
+            .expect("sending lock")
+            .spawn(async move {
+                let answer = gate.send(out).await;
+                let failed = matches!(&answer, Err(SendError::Service(_)));
+                // Here, as the caller may have left with it still waiting.
+                if failed && !scribe.closed.load(Ordering::SeqCst) {
+                    scribe.verdict.fail();
+                }
+                let _ = done.send(answer);
+            });
+        Ok(Asked {
+            seq,
+            trace_id: trace.trace_id,
+            answer,
+            opened,
+        })
+    }
+
+    /// The answer to a request sent in, once the slice has settled: `None`
+    /// while it waits for the clock.
+    async fn answer(&self, asked: &mut Asked) -> EngineResult<Option<Result<Answer, SendError>>> {
+        let Asked {
+            trace_id,
+            answer,
+            opened,
+            ..
+        } = asked;
+        let open = || {
+            let mut calls = self.gate.open_calls().into_iter();
+            calls.any(|c| c.from == EDGE && c.trace_id.as_ref() == Some(trace_id))
+        };
+        // Once it is under way, settling waits for it.
+        let mut early = None;
+        while early.is_none() && !open() {
+            tokio::select! {
+                _ = opened.changed() => {}
+                answer = &mut *answer => early = Some(answer.ok()),
+            }
+        }
+        self.settle().await?;
+        let answer = match early {
+            Some(answer) => answer,
+            None if open() => return Ok(None),
+            None => {
+                let answer = tokio::time::timeout(ANSWER_CEILING, answer).await;
+                answer
+                    .map_err(|_| internal("the request ended without an answer"))?
+                    .ok()
+            }
+        };
+        let dropped = || internal("the request was dropped before its answer").into();
+        answer.map(Some).ok_or_else(dropped)
+    }
+
+    /// `http.send`, with how it went noted on the run.
+    pub(crate) async fn http_send(&self, params: HttpSendParams) -> EngineResult<HttpSendResult> {
+        let result = self.send(params).await;
+        // A service not in the slice is the caller's mistake, not the
+        // app's; so is a request HTTP cannot carry.
+        if !matches!(&result, Err(e) if e.data.kind == ErrorKind::NotFound) {
+            // A connection refused or reset is the service's failure.
+            self.scribe.verdict.note(&result, |r| match r.outcome {
+                HttpOutcome::Failed => Outcome::Fail,
+                HttpOutcome::Answered | HttpOutcome::Pending => Outcome::Pass,
+            });
+        }
+        result
+    }
+
+    /// Fails a passing check when a service made a call that fails the test,
+    /// such as one nothing answers, since the last check that said so.
+    pub(crate) fn with_refusals(&self, assert: &mut AssertResult) {
+        let unrecorded = match self.reliance.fails() {
+            true => self.gate.unrecorded(),
+            false => Vec::new(),
+        };
+        self.told.fail(assert, &self.gate.refused(), &unrecorded);
+    }
+
+    /// The services' calls so far that the tape did not record, each named
+    /// with how it differs from the one whose answer it was given.
+    pub(crate) fn unrecorded(&self) -> Vec<String> {
+        self.gate.unrecorded()
+    }
+
+    /// Refuses a check on what a service did when it records nothing here:
+    /// its `never` would pass whatever it did.
+    pub(crate) fn records(&self, params: &AssertHistoryParams) -> EngineResult<()> {
+        let matchers = std::iter::once(&params.subject).chain(&params.other);
+        for matcher in matchers.filter(|m| m.stream == Stream::Service) {
+            let process = matcher.process.as_deref().unwrap_or_default();
+            let Some(name) = process.strip_prefix("service:") else {
+                let unseen = self.services.iter().find(|s| !self.probed.contains(*s));
+                if let (true, Some(name)) = (process.is_empty(), unseen) {
+                    return Err(invalid(format!(
+                        "service {name} runs without a probe, so nothing records what it does: \
+                         name the process to check, or match calls on the network stream"
+                    )));
+                }
+                continue;
+            };
+            if !self.services.iter().any(|s| s == name) {
+                return Err(invalid(format!(
+                    "the session's slice runs no service {name:?}: match its calls on the \
+                     network stream instead"
+                )));
+            }
+            if !self.probed.contains(name) {
+                return Err(invalid(format!(
+                    "service {name} runs without a probe, so nothing records what it does: match \
+                     its calls on the network stream instead"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The headers and body to send, or why the request is refused.
+    #[allow(clippy::type_complexity)]
+    fn checked(&self, params: &HttpSendParams) -> EngineResult<(Vec<(String, String)>, Vec<u8>)> {
+        if !self.services.contains(&params.service) {
+            let mut error = Error::new(
+                ErrorKind::NotFound,
+                format!("the session's slice runs no service {:?}", params.service),
+            );
+            let choices = self.services.iter().map(|s| Choice {
+                value: s.clone(),
+                detail: None,
+            });
+            error.data.choices = Some(choices.collect());
+            return Err(error);
+        }
+        let mut headers: Vec<(String, String)> =
+            params.headers.clone().into_iter().flatten().collect();
+        let named = |headers: &[(String, String)], wanted: &str| {
+            let found = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+            found.map(|(_, value)| value.clone())
+        };
+        if let Some(name) = SPULS_HEADERS.iter().find(|n| named(&headers, n).is_some()) {
+            return Err(invalid(format!("Spul sets {name} itself: leave it out")));
+        }
+        let body = match (&params.body, &params.text) {
+            (Some(_), Some(_)) => {
+                return Err(invalid("http.send takes at most one of body and text"))
+            }
+            (Some(json), None) => {
+                match named(&headers, "content-type") {
+                    None => headers.push(("content-type".into(), "application/json".into())),
+                    Some(kind) if is_json(&kind) => {}
+                    Some(kind) => {
+                        return Err(invalid(format!(
+                            "body is sent as JSON, but content-type is {kind}: send it as text"
+                        )))
+                    }
+                }
+                json.to_string().into_bytes()
+            }
+            (None, Some(text)) => text.clone().into_bytes(),
+            (None, None) => Vec::new(),
+        };
+        // Before it is recorded, so a request never sent leaves no record.
+        spul_world::services::check_request(&params.method, &params.path, &headers)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok((headers, body))
+    }
+
+    /// The result of a request: its answer, or `None` while it waits.
+    fn sent(
+        &self,
+        answer: Option<Result<Answer, SendError>>,
+        seq: u64,
+        trace: &str,
+    ) -> EngineResult<HttpSendResult> {
+        let mut result = HttpSendResult {
+            outcome: HttpOutcome::Pending,
+            status: None,
+            headers: None,
+            body: None,
+            text: None,
+            failure: None,
+            seq,
+            bytes: 0,
+            handles: Vec::new(),
+        };
+        let answer = match answer {
+            None => return Ok(result),
+            Some(Ok(answer)) => answer,
+            Some(Err(SendError::Service(failure))) => {
+                result.outcome = HttpOutcome::Failed;
+                result.failure = Some(match failure {
+                    Failure::Refused => HttpFailure::Refused,
+                    Failure::Reset => HttpFailure::Reset,
+                });
+                return Ok(result);
+            }
+            Some(Err(SendError::BadRequest(why))) => return Err(invalid(why)),
+            Some(Err(e)) => return Err(internal(e.to_string()).into()),
+        };
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in &answer.headers {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            let joined = headers.entry(name.to_string());
+            joined
+                .and_modify(|all| {
+                    *all += if name == "set-cookie" { "\n" } else { ", " };
+                    *all += &value;
+                })
+                .or_insert_with(|| value.clone().into_owned());
+        }
+        result.outcome = HttpOutcome::Answered;
+        result.status = Some(answer.status);
+        let json = headers.get("content-type").is_some_and(|k| is_json(k));
+        result.headers = Some(headers);
+        if answer.body.is_empty() {
+            return Ok(result);
+        }
+        if json {
+            result.body = serde_json::from_slice(&answer.body).ok();
+        }
+        if result.body.is_none() {
+            match String::from_utf8(answer.body.to_vec()) {
+                Ok(text) => result.text = Some(text),
+                Err(_) => {
+                    // Its response's event names the blob that holds it.
+                    let sent = self.scribe.sent.lock().expect("sent lock");
+                    let event = sent.get(trace).and_then(|s| s.answered);
+                    result.handles.extend(event.map(|seq| {
+                        Handle::Events {
+                            run: self.scribe.writer.run().to_owned(),
+                            from: seq,
+                            to: Some(seq),
+                            streams: Some(vec![Stream::Network]),
+                        }
+                        .render()
+                    }));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// The page's requests its services have yet to answer.
+    pub(crate) fn asked_by_page(&self) -> Vec<OpenCall> {
+        let mut calls = self.gate.open_calls();
+        calls.retain(|c| c.from == BROWSER);
+        calls
+    }
+
+    /// The cause of what the next request sent in leads to.
+    pub(crate) fn next_send(&self) -> String {
+        format!("send-{}", self.sends.load(Ordering::SeqCst) + 1)
+    }
+
+    /// The gate its calls pass through.
+    pub(crate) fn gate(&self) -> Arc<ServiceGate> {
+        self.gate.clone()
+    }
+
+    pub(crate) fn probe(&self) -> ProbeAccess {
+        self.probe.clone()
+    }
+
+    /// The tape entries given to the services' calls so far, by tape and
+    /// index: `None` when the session records its tape.
+    pub(crate) fn tape_entries(&self) -> Option<Vec<(String, u64)>> {
+        if self.recording.is_some() {
+            return None;
+        }
+        let used = self.gate.from_tape().into_iter();
+        let entry = |entry| (self.reliance.path().to_owned(), entry as u64);
+        Some(used.map(entry).collect())
+    }
+
+    pub(crate) fn passed_through(&self) -> bool {
+        self.scribe.passed_through.load(Ordering::SeqCst)
+    }
+
+    /// Waits for each service whose probe is gone to exit: its connection
+    /// closes a moment before the process can be seen to have exited.
+    async fn see_exits(&self) {
+        let connected = self.hub.connected(&self.session);
+        let gone = |name: &String| self.probed.contains(name) && !connected.contains(name);
+        let going = || {
+            let mut running = self.running.lock().expect("running lock");
+            let mut gone = running.iter_mut().filter(|s| gone(&s.name));
+            gone.any(|s| s.exited().is_none())
+        };
+        let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+        while going() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Ends the run's record of the slice: what its services do from now
+    /// on, as they lose their callers and stop, is no part of it.
+    pub(crate) async fn close(&self) {
+        if self.scribe.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.see_exits().await;
+        self.reports.drain();
+        let mut running = self.running.lock().expect("running lock");
+        for service in running.iter_mut() {
+            // Nothing but the service itself ends it while the run goes on.
+            if let Some(status) = service.exited() {
+                let text = format!("the service exited while the test ran: {status}");
+                let body = json!({"level": "error", "text": text});
+                let origin = of(&service.name);
+                self.scribe.write(Stream::Log, None, &origin, body);
+                self.scribe.verdict.fail();
+            }
+        }
+        let unrecorded = self.reliance.fails() && !self.gate.unrecorded().is_empty();
+        if unrecorded || !self.gate.refused().is_empty() {
+            self.scribe.verdict.fail();
+        }
+        self.scribe.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the slice: its probes, its services, then the calls between
+    /// them, then its databases. Gives how its part of the run went.
+    pub(crate) async fn stop(self) -> RunOutcome {
+        self.close().await;
+        let used = self.gate.from_tape();
+        let unrecorded = !self.gate.unrecorded().is_empty();
+        self.hub.close(&self.session);
+        let running = self.running.into_inner().expect("running lock");
+        let mut stopping = JoinSet::new();
+        for service in running {
+            stopping.spawn(service.stop());
+        }
+        while let Some(stopped) = stopping.join_next().await {
+            if let Ok(Err(e)) = stopped {
+                self.scribe.tool_error(&e.to_string());
+            }
+        }
+        let mut sending = self.sending.into_inner().expect("sending lock");
+        sending.shutdown().await;
+        match Arc::try_unwrap(self.gate) {
+            Ok(gate) => {
+                let report = gate.stop().await;
+                for e in &report.tool_errors {
+                    self.scribe.tool_error(e);
+                }
+            }
+            Err(_) => self
+                .scribe
+                .tool_error("a call was still using the services' gate when the session ended"),
+        }
+        if let Some(postgres) = self.postgres {
+            if let Err(e) = postgres.stop().await {
+                self.scribe.tool_error(&e.to_string());
+            }
+        }
+        for what in self.reliance.among(&used, unrecorded, false).await {
+            if let Err(e) = self.scribe.writer.declare_nondeterminism(&what) {
+                self.scribe.lose(e.to_string());
+            }
+        }
+        let lost = self.scribe.lost.lock().expect("lost lock").take();
+        if let Some(why) = lost {
+            self.scribe
+                .tool_error(&format!("part of the run is missing: {why}"));
+        }
+        self.scribe.verdict.outcome()
+    }
+
+    /// Writes the test's tape, in record mode: once the test is done, before
+    /// its services are told to stop. A session that did not get there, or
+    /// that lacks an answer it needed, leaves the tape there is as it was.
+    pub(crate) async fn keep_tape(&self) {
+        let Some(recording) = &self.recording else {
+            return;
+        };
+        self.close().await;
+        let Some(recorded) = self.gate.take_recorded() else {
+            return;
+        };
+        // Services that call nobody need no tape.
+        let none = recorded.entries.is_empty() && recorded.incomplete.is_empty();
+        if none && !recording.exists() {
+            return;
+        }
+        for e in recording.write_whole(recorded) {
+            self.scribe.tool_error(&e);
+        }
+    }
+
+    /// Ends a browserless session's slice, and its run.
+    async fn finish(self) -> EngineResult<()> {
+        let writer = self.scribe.writer.clone();
+        let outcome = self.stop().await;
+        writer.finish(outcome).map_err(Into::into)
+    }
+}
+
+/// A request sent in to a service.
+struct Asked {
+    /// The seq of its action's event.
+    seq: u64,
+    trace_id: String,
+    answer: oneshot::Receiver<Result<Answer, SendError>>,
+    /// Ticks when it is under way.
+    opened: tokio::sync::watch::Receiver<u64>,
+}
+
+/// What a browserless session runs.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    /// A slice, for a test, whose tape answers for the services it does
+    /// not run.
+    Slice(&'a str, Option<&'a str>),
+    /// One service, with the rest answered from a tape, by its path.
+    Service(&'a str, &'a Tape, &'a str),
+}
+
+/// The latest time `Date` can hold, in ms.
+const MAX_WALL_MS: f64 = 8.64e15;
+
+/// Whether a content type is JSON: `application/json` or any `+json`.
+fn is_json(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    let kind = kind.to_ascii_lowercase();
+    kind == "application/json" || kind.ends_with("+json")
+}
+
+/// The slices an engine has running, one to a browserless session.
+pub(crate) struct Slices {
+    root: PathBuf,
+    /// See [`Driver::led`].
+    led: BTreeMap<String, String>,
+    /// How long each may take to settle.
+    pub(crate) settle_within: Duration,
+    tapes: Mode,
+    live: Mutex<HashMap<String, Arc<Live>>>,
+    /// The test whose world each run was in, for the forks of it: a fork's
+    /// own run names no test.
+    tests: Mutex<HashMap<String, String>>,
+    stopping: AtomicBool,
+    /// Held while contracts are checked.
+    pub(crate) checking: tokio::sync::Mutex<()>,
+}
+
+impl Slices {
+    pub(crate) fn new(root: PathBuf, led: BTreeMap<String, String>) -> Self {
+        Slices {
+            root,
+            led,
+            settle_within: SETTLE_CEILING,
+            tapes: Mode::Replay,
+            live: Mutex::new(HashMap::new()),
+            tests: Mutex::new(HashMap::new()),
+            stopping: AtomicBool::new(false),
+            checking: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn recording_tapes(self) -> Self {
+        Slices {
+            tapes: Mode::Record,
+            ..self
+        }
+    }
+
+    /// Starts the slice `world` names for the session's test, and its run. A
+    /// forked session runs in the world of the run it was forked from.
+    pub(crate) async fn start(
+        &self,
+        store: &Store,
+        session: &Session,
+        run: RunOptions,
+        world: Option<World>,
+    ) -> EngineResult<()> {
+        let test = match &session.fork {
+            Some(fork) => self
+                .tests
+                .lock()
+                .expect("tests lock")
+                .get(&fork.run)
+                .cloned(),
+            None => session.test.clone(),
+        };
+        let test = test.as_deref();
+        let world = world::for_session(world.as_ref(), test);
+        let admitted = world::admit(session, world, self.tapes)?;
+        let world = admitted.world.clone().unwrap_or_default();
+        world::check_recorded_from(&self.root, &world)?;
+        let slice = world.slice.as_deref().ok_or_else(|| {
+            invalid(
+                "a browserless session runs its test's slice, and the test's world names none: \
+                 set slice in [world] or in one of its overrides",
+            )
+        })?;
+        if world.snapshot.is_some() {
+            return Err(SNAPSHOTS.into());
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(internal("the engine is shutting down: it starts no more sessions").into());
+        }
+        let part = Part::Slice(slice, test);
+        let live = begin(
+            (&self.root, &self.led, self.settle_within),
+            store,
+            session,
+            run,
+            part,
+            &world,
+            &admitted,
+        )
+        .await?;
+        if let Some(test) = test {
+            let mut tests = self.tests.lock().expect("tests lock");
+            tests.insert(session.run.clone(), test.to_owned());
+        }
+        self.keep(session, live).await
+    }
+
+    /// Starts one service on its own, in `world`, with `tape`, by its path,
+    /// answering what it asks of others.
+    pub(crate) async fn start_alone(
+        &self,
+        store: &Store,
+        session: &Session,
+        run: RunOptions,
+        service: &str,
+        (tape, path): (&Tape, &str),
+        world: Option<World>,
+    ) -> EngineResult<()> {
+        if world.as_ref().is_some_and(|w| w.snapshot.is_some()) {
+            return Err(SNAPSHOTS.into());
+        }
+        // Nothing but the tape and the world's fixtures answers it.
+        let world = world.map(|world| World {
+            network: None,
+            pass_through: None,
+            ..world
+        });
+        let admitted = Admitted {
+            clock: world::clock(world.as_ref())?,
+            closed: Vec::new(),
+            recording: false,
+            open: false,
+            world: Some(world.unwrap_or_default()),
+        };
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(internal("the engine is shutting down: it starts no more services").into());
+        }
+        let world = admitted.world.clone().unwrap_or_default();
+        let part = Part::Service(service, tape, path);
+        let live = begin(
+            (&self.root, &self.led, self.settle_within),
+            store,
+            session,
+            run,
+            part,
+            &world,
+            &admitted,
+        )
+        .await?;
+        self.keep(session, live).await
+    }
+
+    /// The running slice of `session`.
+    async fn keep(&self, session: &Session, live: Arc<Live>) -> EngineResult<()> {
+        let late = {
+            let mut all = self.live.lock().expect("slices lock");
+            // Looked at again under the lock shutdown takes its slices
+            // under: one it did not see is ended here.
+            let late = self.stopping.load(Ordering::SeqCst);
+            if !late {
+                all.insert(session.id.clone(), live.clone());
+            }
+            late
+        };
+        if late {
+            let why = "the engine shut down as the session started";
+            live.scribe.tool_error(why);
+            let _ = end(live).await;
+            return Err(internal(why).into());
+        }
+        Ok(())
+    }
+
+    fn live_of(&self, session: &Session) -> EngineResult<Arc<Live>> {
+        let live = self.live.lock().expect("slices lock");
+        live.get(&session.id).cloned().ok_or_else(|| {
+            internal(format!(
+                "the engine has no slice for session {}",
+                session.id
+            ))
+            .into()
+        })
+    }
+
+    /// [`Live::exchange`], when nothing but the service can be why it
+    /// answers as it does: a call of its own that its tape does not answer,
+    /// or that Spul fails, is a tool error.
+    pub(crate) async fn exchange(
+        &self,
+        session: &Session,
+        params: HttpSendParams,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> EngineResult<Option<Result<Answer, SendError>>> {
+        let live = self.live_of(session)?;
+        let answer = live.exchange(params, headers, body, &self.stopping).await?;
+        match live.gate.tool_errors().into_iter().next() {
+            Some(why) => Err(internal(why).into()),
+            None => Ok(answer),
+        }
+    }
+
+    /// The first of the services' own calls that nothing answered, named
+    /// `METHOD url`.
+    pub(crate) fn refused(&self, session: &Session) -> EngineResult<Option<String>> {
+        let refused = self.live_of(session)?.gate.refused();
+        Ok(refused.into_iter().next())
+    }
+
+    /// The services' own calls that the tape answered, after the first
+    /// `seen`: each entry, and what the call asked.
+    pub(crate) fn asked_of_tape(
+        &self,
+        session: &Session,
+        seen: usize,
+    ) -> EngineResult<Vec<(usize, TapeRequest)>> {
+        Ok(self.live_of(session)?.gate.asked_of_tape(seen))
+    }
+
+    /// Fails the session's run, for what its caller found.
+    pub(crate) fn failed(&self, session: &Session) {
+        if let Ok(live) = self.live_of(session) {
+            live.scribe.verdict.fail();
+        }
+    }
+
+    /// Makes the session's run a tool error, for what its caller could not
+    /// do.
+    pub(crate) fn tool_error(&self, session: &Session, why: &str) {
+        if let Ok(live) = self.live_of(session) {
+            live.scribe.tool_error(why);
+        }
+    }
+
+    pub(crate) fn probe(&self, session: &Session) -> Option<ProbeAccess> {
+        self.live_of(session).ok().map(|live| live.probe())
+    }
+
+    pub(crate) fn passed_through(&self, session: &Session) -> bool {
+        let live = self.live_of(session);
+        live.is_ok_and(|l| l.passed_through())
+    }
+
+    /// [`Live::unrecorded`]; empty for a session with no slice of its own.
+    pub(crate) fn unrecorded(&self, session: &Session) -> Vec<String> {
+        let live = self.live_of(session);
+        live.map(|l| l.unrecorded()).unwrap_or_default()
+    }
+
+    /// [`Live::tape_entries`]; empty for a session with no slice of its own.
+    pub(crate) fn tape_entries(&self, session: &Session) -> Option<Vec<(String, u64)>> {
+        match self.live_of(session) {
+            Ok(live) => live.tape_entries(),
+            Err(_) => Some(Vec::new()),
+        }
+    }
+
+    pub(crate) async fn end(&self, session: &Session) -> EngineResult<()> {
+        let live = self.live.lock().expect("slices lock").remove(&session.id);
+        match live {
+            Some(live) => {
+                let live = alone(live).await?;
+                live.keep_tape().await;
+                live.finish().await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Ends every slice still running as a tool error, and starts no more.
+    pub(crate) async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let running: Vec<_> = self.live.lock().expect("slices lock").drain().collect();
+        for (_, live) in running {
+            live.scribe
+                .tool_error("the engine shut down before the session ended");
+            let _ = end(live).await;
+        }
+        // It starts no more services, and finishes its run.
+        drop(self.checking.lock().await);
+    }
+
+    pub(crate) async fn http_send(
+        &self,
+        session: &Session,
+        params: HttpSendParams,
+    ) -> EngineResult<HttpSendResult> {
+        let live = self.live_of(session)?;
+        let _turn = live.turn.lock().await;
+        live.http_send(params).await
+    }
+
+    pub(crate) async fn assert_history(
+        &self,
+        store: &Store,
+        session: &Session,
+        params: AssertHistoryParams,
+    ) -> EngineResult<AssertResult> {
+        let live = self.live_of(session)?;
+        let _turn = live.turn.lock().await;
+        let mut result = live
+            .records(&params)
+            .and_then(|()| spul_act::assert_history(store, &session.run, &params));
+        if let Ok(assert) = &mut result {
+            live.with_refusals(assert);
+        }
+        live.scribe.verdict.note(&result, |r| r.outcome);
+        result
+    }
+
+    pub(crate) async fn clock_advance(
+        &self,
+        session: &Session,
+        params: ClockAdvanceParams,
+    ) -> EngineResult<ClockAdvanceResult> {
+        let live = self.live_of(session)?;
+        let _turn = live.turn.lock().await;
+        let result = live.clock_advance(&params).await;
+        live.scribe.verdict.note(&result, |_| Outcome::Pass);
+        result
+    }
+
+    pub(crate) async fn clock_now(&self, session: &Session) -> EngineResult<ClockState> {
+        let live = self.live_of(session)?;
+        let _turn = live.turn.lock().await;
+        let result = live.clock_now().await;
+        live.scribe.verdict.note(&result, |_| Outcome::Pass);
+        result
+    }
+}
+
+/// Waits for the call in flight, if any, and finishes the slice.
+async fn end(live: Arc<Live>) -> EngineResult<()> {
+    alone(live).await?.finish().await
+}
+
+/// The slice, once the call in flight, if any, has let go of it.
+pub(crate) async fn alone(live: Arc<Live>) -> EngineResult<Live> {
+    drop(live.turn.clone().lock_owned().await);
+    let mut live = live;
+    // That call gives up its turn just before the slice itself.
+    for _ in 0..100 {
+        match Arc::try_unwrap(live) {
+            Ok(live) => return Ok(live),
+            Err(shared) => live = shared,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(internal("the slice was still in use when its session ended").into())
+}
+
+/// What a session that runs a slice cannot do yet.
+pub(crate) const SNAPSHOTS: ToolError =
+    ToolError::NotImplemented("snapshots in a session that runs services");
+
+/// Starts a browserless session's run, and its slice.
+async fn begin(
+    (root, led, settle_within): (&Path, &BTreeMap<String, String>, Duration),
+    store: &Store,
+    session: &Session,
+    mut run: RunOptions,
+    part: Part<'_>,
+    world: &World,
+    admitted: &Admitted,
+) -> EngineResult<Arc<Live>> {
+    let started_at = run.started_at.clone();
+    // A fork is not a run of its test, so it records nothing for it.
+    // An open world's requests are never taped.
+    let open = world.network == Some(NetworkMode::Open);
+    let recording = admitted.recording && session.fork.is_none() && !open;
+    let recording = recording.then_some(&*started_at);
+    let prepared = match part {
+        Part::Slice(slice, test) => Prepared::new(root, slice, test, world, recording).await?,
+        Part::Service(service, tape, path) => {
+            Prepared::alone(root, service, (tape, path), world).await?
+        }
+    };
+    let (clock, start_body) = match &admitted.clock {
+        SessionClock::Virtual(config) => {
+            let position = Arc::new(Position::new(config.start_ms));
+            run.clock = Some(Box::new(RunClock(position.clone())));
+            let start = ClockBody::Start {
+                mode: ClockMode::Virtual,
+                wall: config.wall.clone(),
+                seed: Some(config.seed),
+            };
+            (Some(position), start)
+        }
+        _ => {
+            let start = ClockBody::Start {
+                mode: ClockMode::Real,
+                wall: started_at.clone(),
+                seed: None,
+            };
+            (None, start)
+        }
+    };
+    run.client = Some(SessionClient::None);
+    // Just before the run's own clock starts, so the two agree.
+    let started = Instant::now();
+    let writer: Arc<dyn TimelineWriter> = Arc::new(store.create_run(&session.run, run)?);
+    let live = async {
+        writer.append(Stream::Clock, None, json!(start_body))?;
+        if !admitted.closed.is_empty() {
+            let note = world::closed_hosts(&admitted.closed, recording.is_some());
+            writer.append(Stream::Log, None, note)?;
+        }
+        let behind = Behind {
+            session: &session.id,
+            writer: writer.clone(),
+            causes: None,
+            clock,
+            open: admitted.world.is_none(),
+            led,
+            started,
+            settle_within,
+        };
+        prepared.raise(behind).await
+    };
+    let live: EngineResult<Arc<Live>> = live.await;
+    if let Err(e) = &live {
+        // The caller never learns this run.
+        let _ = writer.append(Stream::Log, None, json!({"tool_error": e.message}));
+        let _ = writer.finish(RunOutcome::ToolError);
+    }
+    live
+}
+
+/// The dependency hash of the code of `slice`, which its answers are taped
+/// with. It reads every source file, so off the async threads.
+pub(crate) async fn code_of(root: &Path, slice: &str) -> EngineResult<String> {
+    let (root, slice) = (root.to_path_buf(), slice.to_owned());
+    let code = move || Driver::for_repo(root).slice_code(&slice);
+    tokio::task::spawn_blocking(code)
+        .await
+        .unwrap_or_else(|e| Err(internal(format!("hashing the slice's code: {e}"))))
+        .map_err(Into::into)
+}
+
+/// A slice ready to start: its tables read, its probes found and its
+/// databases built, so that what is wrong with them is said before the
+/// session has a run.
+pub(crate) struct Prepared {
+    root: PathBuf,
+    world: World,
+    config: ServicesConfig,
+    planned: Vec<Planned>,
+    tape: Option<Tape>,
+    tape_path: Option<String>,
+    reliance: gate::Reliance,
+    /// The tape to record, and the hash of the code it is recorded from.
+    recording: Option<(gate::Recording, String)>,
+    load: ProbeLoad,
+    postgres: Option<Postgres>,
+}
+
+/// The session a slice runs in.
+pub(crate) struct Behind<'a> {
+    pub(crate) session: &'a str,
+    /// The session's run, which has started: it holds the clock's start.
+    pub(crate) writer: Arc<dyn TimelineWriter>,
+    /// What the traces of the page's requests come from.
+    pub(crate) causes: Option<Causes>,
+    /// `None` when time is real.
+    pub(crate) clock: Option<Arc<Position>>,
+    /// Whether nothing gates the session, for want of a `[world]`.
+    pub(crate) open: bool,
+    /// See [`Driver::led`].
+    pub(crate) led: &'a BTreeMap<String, String>,
+    pub(crate) started: Instant,
+    /// How long it may take to settle.
+    pub(crate) settle_within: Duration,
+}
+
+impl Prepared {
+    /// `test` finds the tape that answers for the services the slice does
+    /// not run. With `recording`, when the session started, it is the one
+    /// to record instead.
+    pub(crate) async fn new(
+        root: &Path,
+        slice: &str,
+        test: Option<&str>,
+        world: &World,
+        recording: Option<&str>,
+    ) -> EngineResult<Prepared> {
+        let config = world::services(root)?;
+        let planned = plan(&config, Some(slice), root)?;
+        let recording = match recording {
+            Some(started_at) => {
+                let recording = gate::Recording::new(root, world, test, started_at)?;
+                Some((recording, code_of(root, slice).await?))
+            }
+            None => None,
+        };
+        let (tape, tape_path) = match test {
+            Some(test) if recording.is_none() => gate::replayed(root, world, test)?,
+            _ => (None, None),
+        };
+        let path = tape_path.as_deref().unwrap_or_default();
+        let reliance = gate::Reliance::on(root, world, tape.as_ref(), path);
+        let tape = (tape, tape_path, reliance);
+        Prepared::with(root, world, config, planned, tape, recording).await
+    }
+
+    /// One service alone, with a tape that answers for the others.
+    async fn alone(
+        root: &Path,
+        service: &str,
+        (tape, path): (&Tape, &str),
+        world: &World,
+    ) -> EngineResult<Prepared> {
+        let config = world::services(root)?;
+        let mut planned = plan(&config, None, root)?;
+        planned.retain(|p| p.name == service);
+        let reliance = gate::Reliance::on_checked(Some(tape), path);
+        let tape = (Some(tape.clone()), Some(path.to_owned()), reliance);
+        Prepared::with(root, world, config, planned, tape, None).await
+    }
+
+    async fn with(
+        root: &Path,
+        world: &World,
+        config: ServicesConfig,
+        planned: Vec<Planned>,
+        (tape, tape_path, reliance): (Option<Tape>, Option<String>, gate::Reliance),
+        recording: Option<(gate::Recording, String)>,
+    ) -> EngineResult<Prepared> {
+        let load = probes(root, &planned)?;
+        let postgres = databases(root, &config, &planned).await?;
+        Ok(Prepared {
+            root: root.to_path_buf(),
+            world: world.clone(),
+            config,
+            planned,
+            tape,
+            tape_path,
+            reliance,
+            recording,
+            load,
+            postgres,
+        })
+    }
+
+    /// Starts the services, and waits until they are ready and have
+    /// settled. On an error nothing is left running.
+    pub(crate) async fn raise(self, behind: Behind<'_>) -> EngineResult<Arc<Live>> {
+        let Prepared {
+            root,
+            world,
+            config,
+            planned,
+            tape,
+            tape_path,
+            reliance,
+            recording,
+            load,
+            postgres,
+        } = self;
+        let (recording, code) = recording.unzip();
+        let Behind {
+            session,
+            writer,
+            causes,
+            clock,
+            open,
+            led,
+            started,
+            settle_within,
+        } = behind;
+        let seed = world.seed.unwrap_or(0);
+        let mode = match clock {
+            Some(_) => ClockMode::Virtual,
+            None => ClockMode::Real,
+        };
+        let scribe = Arc::new(Scribe {
+            writer,
+            page: causes,
+            sent: Mutex::new(HashMap::new()),
+            passed_through: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            lost: Mutex::new(None),
+            verdict: Verdict::default(),
+        });
+        let probed: BTreeSet<String> = planned
+            .iter()
+            .filter(|p| p.service.has_probe())
+            .map(|p| p.name.clone())
+            .collect();
+        for name in planned
+            .iter()
+            .map(|p| &p.name)
+            .filter(|n| !probed.contains(*n))
+        {
+            let what = format!("service:{name} has no probe");
+            scribe.writer.declare_nondeterminism(&what)?;
+        }
+
+        let run = scribe.writer.run().to_owned();
+        let receiver = otlp::Receiver::start().await?;
+        let (open_run, spans) = receiver.open(&run);
+        let (hub, events) = Hub::new(TokenKey::generate());
+        let reports = Arc::new(Reports {
+            spans: Mutex::new(spans),
+            rx: Mutex::new(events),
+            scribe: scribe.clone(),
+        });
+        let pump = Task(tokio::spawn(reports.clone().pump()));
+        let (url, listener) = hub
+            .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .map_err(|e| internal(format!("the service hub: {e}")))?;
+        let now_ms = match &clock {
+            Some(clock) => clock.now(),
+            None => 0.0,
+        };
+        let hub_clock = HubClock {
+            clock: mode,
+            now_ms,
+            seed,
+        };
+        let mut connecting: BTreeMap<String, _> = planned
+            .iter()
+            .filter(|p| p.service.has_probe())
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.service.periodic.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        connecting.insert(RUNNER.into(), Vec::new());
+        hub.open(session, hub_clock, connecting);
+        let probe = ProbeAccess {
+            url: url.clone(),
+            token: hub.key().sign(session, RUNNER),
+        };
+
+        let mut gated = world.clone();
+        if open {
+            // Nothing gates a repository with no [world].
+            gated.network = Some(NetworkMode::Open);
+        }
+        let declared = config.services.iter().flatten();
+        let services = declared.map(|(name, service)| {
+            let service = Service {
+                port: service.port,
+                in_slice: planned.iter().any(|p| p.name == *name),
+            };
+            (name.clone(), service)
+        });
+        let itself = Arc::new(OnceLock::new());
+        let steps = Steps {
+            session: session.to_owned(),
+            hub: hub.clone(),
+            reports: reports.clone(),
+            live: itself.clone(),
+        };
+        let gate = ServiceGate::start(
+            Options {
+                world: gated,
+                mode: match &recording {
+                    Some(_) => Mode::Record,
+                    None => Mode::Replay,
+                },
+                tape,
+                tape_path,
+                root,
+                services: services.collect(),
+                code,
+                now_ms: clock.as_ref().map(|c| c.now()),
+            },
+            Arc::new(steps),
+        )
+        .await?;
+
+        let environment = Environment {
+            database_urls: match &postgres {
+                Some(postgres) => names(&planned)
+                    .map(|db| (db.clone(), postgres.url(db)))
+                    .collect(),
+                None => BTreeMap::new(),
+            },
+            inherited: ["NODE_OPTIONS", "PYTHONPATH"]
+                .iter()
+                .filter_map(|name| {
+                    let led = led.get(*name).cloned();
+                    Some((
+                        (*name).to_owned(),
+                        led.or_else(|| std::env::var(name).ok())?,
+                    ))
+                })
+                .collect(),
+            ..Environment::default()
+        };
+        let load = ProbeLoad { url, ..load };
+        let environment = environment.with_probe(load, hub.key().clone(), session);
+        let mut starting = JoinSet::new();
+        for (order, planned) in planned.iter().cloned().enumerate() {
+            let callees = config.services.iter().flatten().map(|(name, _)| name);
+            let environment = Environment {
+                service_urls: callees
+                    .filter_map(|to| Some((to.clone(), gate.url(&planned.name, to)?)))
+                    .collect(),
+                ..environment.clone()
+            };
+            let mut vars = led.clone();
+            vars.retain(|name, _| !spul_service::is_withheld(name));
+            vars.extend(environment.for_service(&planned)?);
+            vars.extend(receiver.variables(&run, &planned.name));
+            starting.spawn(async move { (order, start(&planned, &vars, READY_TIMEOUT).await) });
+        }
+        let mut running = Vec::new();
+        let mut failed = None;
+        while let Some(started) = starting.join_next().await {
+            match started.map_err(|e| internal(format!("starting a service: {e}")))? {
+                (order, Ok(service)) => running.push((order, service)),
+                (_, Err(e)) => failed = failed.or(Some(e)),
+            }
+        }
+        running.sort_by_key(|(order, _)| *order);
+        let live = Live {
+            session: session.to_owned(),
+            scribe,
+            reports,
+            _pump: pump,
+            hub,
+            _listener: listener,
+            _receiver: (receiver, open_run),
+            probe,
+            gate: Arc::new(gate),
+            running: Mutex::new(running.into_iter().map(|(_, service)| service).collect()),
+            services: planned.iter().map(|p| p.name.clone()).collect(),
+            probed,
+            postgres,
+            clock,
+            seed,
+            started,
+            settle_within,
+            sending: Mutex::new(JoinSet::new()),
+            sends: AtomicU64::new(0),
+            told: verdict::Told::default(),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            idle_timers: Mutex::new(BTreeMap::new()),
+            still_at: Mutex::new(None),
+            recording,
+            reliance,
+        };
+        let ready = match failed {
+            Some(e) => Err(e.into()),
+            None => live.ready().await,
+        };
+        match ready {
+            Ok(()) => {
+                let live = Arc::new(live);
+                let _ = itself.set(Arc::downgrade(&live));
+                Ok(live)
+            }
+            Err(e) => {
+                live.stop().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Live {
+    /// Waits until every probe is connected and the services have settled
+    /// from starting: from here on, what they do is the test's.
+    async fn ready(&self) -> EngineResult<()> {
+        let mut changes = self.hub.changes();
+        let missing = || {
+            let connected = self.hub.connected(&self.session);
+            self.probed.difference(&connected).next().cloned()
+        };
+        let all_in = async {
+            while missing().is_some() {
+                let _ = changes.changed().await;
+            }
+        };
+        if tokio::time::timeout(PROBE_GRACE, all_in).await.is_err() {
+            let name = missing().unwrap_or_default();
+            return Err(internal(format!(
+                "service {name} is ready but its probe never connected: see its output, or run \
+                 it without one (probe = false in [services.{name}])"
+            ))
+            .into());
+        }
+        self.settle().await?;
+        self.scribe.ready.store(true, Ordering::SeqCst);
+        self.gate.begin_faults();
+        Ok(())
+    }
+}
+
+/// The databases the slice's services use, each once.
+fn names(planned: &[Planned]) -> impl Iterator<Item = &String> {
+    let names: BTreeSet<&String> = planned
+        .iter()
+        .filter_map(|p| p.service.database.as_ref())
+        .collect();
+    names.into_iter()
+}
+
+/// Starts Postgres with the slice's databases, if it uses any.
+async fn databases(
+    root: &Path,
+    config: &spul_protocol::services::ServicesConfig,
+    planned: &[Planned],
+) -> ToolResult<Option<Postgres>> {
+    if names(planned).next().is_none() {
+        return Ok(None);
+    }
+    let postgres = Postgres::start().await?;
+    for name in names(planned) {
+        let database = config.databases.as_ref().and_then(|d| d.get(name));
+        // `plan` has checked that it is declared.
+        let Some(database) = database else { continue };
+        let created = postgres
+            .create(name, &root.join(&database.migrations))
+            .await;
+        if let Err(e) = created {
+            let _ = postgres.stop().await;
+            return Err(e);
+        }
+    }
+    Ok(Some(postgres))
+}
+
+/// Where the probes the slice loads are: the paths `SPUL_PROBE_NODE` and
+/// `SPUL_PROBE_PYTHON` give, then the repository's own copy, then the
+/// source tree this Spul was built from. One that is needed and not there
+/// is a tool error that says so.
+fn probes(root: &Path, planned: &[Planned]) -> ToolResult<ProbeLoad> {
+    use spul_protocol::services::Runtime;
+    let built_from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let find = |runtime: Runtime, var: &str, paths: &[&str], what: &str| {
+        if let Some(given) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(given));
+        }
+        let found = [root, &built_from]
+            .iter()
+            .flat_map(|dir| paths.iter().map(|p| dir.join(p)))
+            .find(|p| p.exists());
+        let needed = |p: &&Planned| p.service.runtime == runtime && p.service.has_probe();
+        match (found, planned.iter().find(needed)) {
+            (Some(path), _) => Ok(path.canonicalize().unwrap_or(path)),
+            (None, None) => Ok(PathBuf::new()),
+            (None, Some(service)) => Err(internal(format!(
+                "service {} needs the {what}, which is not here: set {var} to it",
+                service.name
+            ))),
+        }
+    };
+    Ok(ProbeLoad {
+        url: String::new(),
+        node: find(
+            Runtime::Node,
+            "SPUL_PROBE_NODE",
+            &[
+                "node_modules/@spul/probe-node/dist/probe.js",
+                "probe/node/dist/probe.js",
+            ],
+            "Node.js probe (its built dist/probe.js)",
+        )?,
+        python: find(
+            Runtime::Python,
+            "SPUL_PROBE_PYTHON",
+            &["probe/python/src"],
+            "Python probe (the directory that holds spul_probe)",
+        )?,
+    })
+}

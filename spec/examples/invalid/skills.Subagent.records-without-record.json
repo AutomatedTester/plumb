@@ -1,1 +1,1 @@
-{ "name": "plumb-x", "description": "x", "prompt": "x", "skills": [], "started_by": "agent", "methods": ["test.run"], "capabilities": ["pass_through"], "record_tapes": true }
+{ "name": "spul-x", "description": "x", "prompt": "x", "skills": [], "started_by": "agent", "methods": ["test.run"], "capabilities": ["pass_through"], "record_tapes": true }

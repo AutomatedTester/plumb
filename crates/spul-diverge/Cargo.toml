@@ -1,0 +1,21 @@
+[package]
+name = "spul-diverge"
+description = "Spul's first divergence: where a run's timeline first differs from its baseline's"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+spul-protocol.workspace = true
+spul-timeline.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+spul-protocol = { workspace = true, features = ["validate"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

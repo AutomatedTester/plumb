@@ -1,13 +1,13 @@
 # The Node.js service probe
 
-Plumb loads this probe into each Node.js service it starts with a probe
+Spul loads this probe into each Node.js service it starts with a probe
 (`runtime = "node"` in `[services]`, see `spec/services.md`), by adding
 `--import=<dist/probe.js>` to the service's `NODE_OPTIONS`. It needs no
 change to the application and runs on Node.js 20.6 or later. What it does
 is fixed by `spec/probe.md`, "Service probes"; `probe/conformance` checks it.
 
-- **Connecting.** With `PLUMB_PROBE_URL`, `PLUMB_PROBE_TOKEN` and
-  `PLUMB_SERVICE` set, it opens a WebSocket to the daemon, says `hello` and
+- **Connecting.** With `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN` and
+  `SPUL_SERVICE` set, it opens a WebSocket to the daemon, says `hello` and
   holds the application back (a top-level `await`) until the daemon answers
   `welcome`. Without them, or if the daemon cannot be reached or refuses it,
   the service runs unchanged.
@@ -38,13 +38,13 @@ An application declares work the probe cannot see, such as a message it
 waits on, with `declare`:
 
 ```js
-import { declare } from "@plumb/probe-node";
+import { declare } from "@spul/probe-node";
 const done = declare("order-email-retry");
 // ...
 done();
 ```
 
-or, without the package, through `globalThis.__plumbService?.declare(id)`.
+or, without the package, through `globalThis.__spulService?.declare(id)`.
 
 It reports the jobs it queues and runs with `job(queue, kind, id)`: a job
 is work from when it is queued until it starts, and while it runs, and is
@@ -52,7 +52,7 @@ recorded queued, started, and finished or failed, in the trace it was
 queued in, which it also runs in:
 
 ```js
-import { job } from "@plumb/probe-node";
+import { job } from "@spul/probe-node";
 // After the transaction that queued it commits:
 job("jobs", "order-email", String(id)).queued();
 // In the worker:
@@ -61,8 +61,8 @@ await job("jobs", "order-email", String(id)).run(() => sendEmail(payload));
 
 `run` gives back what its function does, and throws on what it throws
 (recorded as failed, with the error's message). Without the package it is
-`globalThis.__plumbService?.job`. All of these do nothing, or only run
-the job, when the service runs without Plumb. A job queued in one process and
+`globalThis.__spulService?.job`. All of these do nothing, or only run
+the job, when the service runs without Spul. A job queued in one process and
 run in another stays work in the first, so that service never settles:
 call `queued()` only where the same process runs the job.
 
@@ -70,7 +70,7 @@ Not yet: `pg` cursors and streams,
 and `http2` servers.
 
 ```sh
-npm run build -w probe/node     # dist/probe.js, what Plumb loads
+npm run build -w probe/node     # dist/probe.js, what Spul loads
 npm test -w probe/node          # unit tests
 npm test -w probe/conformance   # the shared contract suite
 ```

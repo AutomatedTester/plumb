@@ -1,4 +1,4 @@
-# Rules for agents working on Plumb
+# Rules for agents working on Spul
 
 These rules apply to every coding agent (Claude Code, Codex and others) and
 to people. [CONTRIBUTING.md](CONTRIBUTING.md) has the commands that build and
@@ -20,7 +20,7 @@ test everything; read it too.
 
 - Keep pull requests small and against `trunk`. CI must pass before merge.
 - Contract changes (`spec/` plus the matching types in
-  `crates/plumb-protocol` and `client/ts`) go in their own pull request, with
+  `crates/spul-protocol` and `client/ts`) go in their own pull request, with
   nothing else in it, because all other work builds on them. The schema
   tests fail until the types match, so a schema change alone will not pass
   CI. See "The spec is the source of truth" in CONTRIBUTING.md for the order
@@ -49,37 +49,37 @@ CONTRIBUTING.md; change both together.
 
 | Path | Area |
 | --- | --- |
-| `spec/`, `crates/plumb-protocol` | Contracts |
-| `crates/plumb-daemon`, `crates/plumb` | Daemon, protocol server, CLI |
-| `crates/plumb-timeline` | Timeline store and queries |
-| `crates/plumb-browser` | Browser driver and BiDi endpoint |
-| `crates/plumb-semantic`, `probe/web` (tree) | Semantic model for web |
-| `crates/plumb-act`, `probe/web` (idle) | Settling, actions, assertions |
-| `crates/plumb-build` | Build driver and hashed graph |
+| `spec/`, `crates/spul-protocol` | Contracts |
+| `crates/spul-daemon`, `crates/spul` | Daemon, protocol server, CLI |
+| `crates/spul-timeline` | Timeline store and queries |
+| `crates/spul-browser` | Browser driver and BiDi endpoint |
+| `crates/spul-semantic`, `probe/web` (tree) | Semantic model for web |
+| `crates/spul-act`, `probe/web` (idle) | Settling, actions, assertions |
+| `crates/spul-build` | Build driver and hashed graph |
 | `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
-| `crates/plumb-engine`, `.github/workflows` | Integration: the wired engine and CI |
-| `crates/plumb-diverge` | First divergence |
-| `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
+| `crates/spul-engine`, `.github/workflows` | Integration: the wired engine and CI |
+| `crates/spul-diverge` | First divergence |
+| `crates/spul-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
-| `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
-| `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
-| `crates/plumb-mcp` | MCP server: one tool per protocol method |
-| `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
-| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `plumb init` from `skills`: change them there, then run it again |
+| `crates/spul-service` | Services: starting them, warm reset, slices and template database clones |
+| `crates/spul-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
+| `crates/spul-mcp` | MCP server: one tool per protocol method |
+| `skills`, `crates/spul-skills` | Agent skills: the skills, subagents and AGENTS.md block Spul ships, and what checks and writes them out |
+| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `spul init` from `skills`: change them there, then run it again |
 
-## Running Plumb on itself
+## Running Spul on itself
 
-The block at the end of this file and the skills it names are the ones Plumb
-ships to every project. Here, `plumb` is the one you build:
+The block at the end of this file and the skills it names are the ones Spul
+ships to every project. Here, `spul` is the one you build:
 
 ```sh
-cargo build -p plumb
-export PATH="$PWD/target/debug:$PATH" PLUMB_BIN="$PWD/target/debug/plumb"
+cargo build -p spul
+export PATH="$PWD/target/debug:$PATH" SPUL_BIN="$PWD/target/debug/spul"
 ```
 
 Start your agent from that shell: the subagents in `.claude/agents` run
-`plumb` too. Build it again after you change Plumb. When Plumb itself is what is broken,
+`spul` too. Build it again after you change Spul. When Spul itself is what is broken,
 or you want one crate's tests as you write them, the `cargo` and `npm`
 commands in CONTRIBUTING.md are fine here.
 
@@ -93,41 +93,41 @@ See [e2e/README.md](e2e/README.md) for how to run it.
 
 - Find elements by role and accessible name only, never by CSS selector,
   XPath, test id or test handle.
-- No sleeps, waits, retries or polling. Plumb tells the test when the app is
+- No sleeps, waits, retries or polling. Spul tells the test when the app is
   settled. `e2e/src/lint.ts` enforces this for `e2e/suite/` and the helpers
   every suite file imports (`src/liveview.ts`, `src/harness.ts`); run it with
   `npm run lint -w e2e`.
 - Every suite file opens with a `// @live <dependency>: <why>` header that
-  names its one live dependency, for example `// @live plumb-daemon: ...`.
+  names its one live dependency, for example `// @live spul-daemon: ...`.
   The lint checks for it.
 - Suite files take `test` from `e2e/src/harness.ts`, not `node:test`.
-- A tool error (`PlumbToolError`, or a daemon error of kind `tool_error`,
+- A tool error (`SpulToolError`, or a daemon error of kind `tool_error`,
   `not_implemented`, `not_idle` or `capability_denied`) is never a pass or
   a fail. The harness reports it as a TODO. Every other error is the app's and fails the test:
   locator errors (`not_found`, `ambiguous`), `not_actionable`, and failed
-  actions or assertions (`PlumbFailure`).
+  actions or assertions (`SpulFailure`).
 
-<!-- plumb:begin -->
-<!-- Plumb writes this block and edits inside it are replaced. Put your own rules outside it. -->
-## Testing with Plumb
+<!-- spul:begin -->
+<!-- Spul writes this block and edits inside it are replaced. Put your own rules outside it. -->
+## Testing with Spul
 
-This project builds and tests with Plumb.
+This project builds and tests with Spul.
 
-- Run tests with `plumb test run --selection affected --json`, never with the
-  test runner itself. Build with `plumb build run --json`.
+- Run tests with `spul test run --selection affected --json`, never with the
+  test runner itself. Build with `spul build run --json`.
 - Find elements by role and accessible name only: no CSS selectors, XPath or
   test ids.
-- Never add a sleep, a wait, a retry or polling to a test. Plumb answers once
+- Never add a sleep, a wait, a retry or polling to a test. Spul answers once
   the app has settled.
 - A test that fails is not run again to see if it passes. Its first
-  divergence is the bug report: `plumb timeline diverge`.
+  divergence is the bug report: `spul timeline diverge`.
 - `tool_error`, `not_implemented`,
   `not_idle` and `capability_denied`
-  mean that Plumb could not tell. Report them as that, never as a pass or a
+  mean that Spul could not tell. Report them as that, never as a pass or a
   fail.
 - Do not raise a session's capabilities, record tapes or accept one unless a
   person asked.
 
-Plumb's skills, whose names start with `plumb-`, say how to do each job. Read
+Spul's skills, whose names start with `spul-`, say how to do each job. Read
 the one that fits before you start.
-<!-- plumb:end -->
+<!-- spul:end -->

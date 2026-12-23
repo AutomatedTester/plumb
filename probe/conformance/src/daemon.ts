@@ -19,8 +19,8 @@ addFormats(ajv);
 for (const name of ["protocol.schema.json", "timeline.schema.json", "world.schema.json", "services.schema.json"]) {
   ajv.addSchema(read(name));
 }
-const validMessage = ajv.getSchema("https://plumb.dev/spec/protocol.schema.json#/$defs/ServiceProbeMessage")!;
-const validCommand = ajv.getSchema("https://plumb.dev/spec/protocol.schema.json#/$defs/ServiceProbeCommand")!;
+const validMessage = ajv.getSchema("https://spul.dev/spec/protocol.schema.json#/$defs/ServiceProbeMessage")!;
+const validCommand = ajv.getSchema("https://spul.dev/spec/protocol.schema.json#/$defs/ServiceProbeCommand")!;
 
 /** A message from the probe, loosely typed: the schema has checked it. */
 export interface Message {

@@ -1,4 +1,4 @@
-// @live plumb-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a real daemon driving Chrome over BiDi).
+// @live spul-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a real daemon driving Chrome over BiDi).
 // The world of a run: what answered each request, what was refused, and the
 // clock, each scrubbed with the chosen event.
 import { expect } from "../../client/ts/src/index.ts";

@@ -1,4 +1,4 @@
-# The TOML twin of ServicesConfig.checkout.json, as it sits in plumb.toml.
+# The TOML twin of ServicesConfig.checkout.json, as it sits in spul.toml.
 [services.cart]
 start = ["node", "src/server.js"]
 dir = "examples/checkout/cart"

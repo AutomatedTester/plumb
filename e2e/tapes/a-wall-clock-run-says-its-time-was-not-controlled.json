@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::a wall-clock run says its time was not controlled",
+  "test": "@spul/e2e::a wall-clock run says its time was not controlled",
   "recorded_at": "2026-12-21T23:28:32Z",
   "entries": [
     {

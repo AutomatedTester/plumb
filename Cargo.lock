@@ -842,237 +842,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "plumb"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "clap",
- "futures-util",
- "plumb-browser",
- "plumb-build",
- "plumb-daemon",
- "plumb-engine",
- "plumb-mcp",
- "plumb-protocol",
- "plumb-skills",
- "plumb-world",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "plumb-act"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "plumb-browser",
- "plumb-protocol",
- "plumb-semantic",
- "plumb-timeline",
- "plumb-world",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "plumb-browser"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "bytes",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "plumb-protocol",
- "plumb-timeline",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "plumb-build"
-version = "0.1.0"
-dependencies = [
- "plumb-protocol",
- "roxmltree",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "plumb-daemon"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "futures-util",
- "plumb-protocol",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "plumb-diverge"
-version = "0.1.0"
-dependencies = [
- "plumb-protocol",
- "plumb-timeline",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
-name = "plumb-engine"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "plumb-act",
- "plumb-browser",
- "plumb-build",
- "plumb-daemon",
- "plumb-diverge",
- "plumb-gaps",
- "plumb-mcp",
- "plumb-protocol",
- "plumb-semantic",
- "plumb-service",
- "plumb-timeline",
- "plumb-world",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "plumb-gaps"
-version = "0.1.0"
-dependencies = [
- "plumb-build",
- "plumb-protocol",
- "tempfile",
- "tree-sitter",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-typescript",
-]
-
-[[package]]
-name = "plumb-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "jsonschema",
- "plumb-protocol",
- "plumb-skills",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "plumb-protocol"
-version = "0.1.0"
-dependencies = [
- "jsonschema",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "plumb-semantic"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "plumb-browser",
- "plumb-protocol",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "plumb-service"
-version = "0.1.0"
-dependencies = [
- "base64",
- "flate2",
- "futures-util",
- "getrandom",
- "http-body-util",
- "hyper",
- "hyper-util",
- "plumb-protocol",
- "prost",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "plumb-skills"
-version = "0.1.0"
-dependencies = [
- "plumb-protocol",
- "serde_json",
- "sha2 0.10.9",
- "toml",
-]
-
-[[package]]
-name = "plumb-timeline"
-version = "0.1.0"
-dependencies = [
- "plumb-protocol",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
-name = "plumb-world"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "bytes",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "plumb-browser",
- "plumb-protocol",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1373,6 +1142,237 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spul"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "futures-util",
+ "serde_json",
+ "spul-browser",
+ "spul-build",
+ "spul-daemon",
+ "spul-engine",
+ "spul-mcp",
+ "spul-protocol",
+ "spul-skills",
+ "spul-world",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "spul-act"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "spul-browser",
+ "spul-protocol",
+ "spul-semantic",
+ "spul-timeline",
+ "spul-world",
+ "tokio",
+]
+
+[[package]]
+name = "spul-browser"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "spul-protocol",
+ "spul-timeline",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "spul-build"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "spul-protocol",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "spul-daemon"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "spul-protocol",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "spul-diverge"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+ "spul-protocol",
+ "spul-timeline",
+ "tempfile",
+]
+
+[[package]]
+name = "spul-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "spul-act",
+ "spul-browser",
+ "spul-build",
+ "spul-daemon",
+ "spul-diverge",
+ "spul-gaps",
+ "spul-mcp",
+ "spul-protocol",
+ "spul-semantic",
+ "spul-service",
+ "spul-timeline",
+ "spul-world",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "spul-gaps"
+version = "0.1.0"
+dependencies = [
+ "spul-build",
+ "spul-protocol",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-typescript",
+]
+
+[[package]]
+name = "spul-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "jsonschema",
+ "serde_json",
+ "spul-protocol",
+ "spul-skills",
+ "tokio",
+]
+
+[[package]]
+name = "spul-protocol"
+version = "0.1.0"
+dependencies = [
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "spul-semantic"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "spul-browser",
+ "spul-protocol",
+ "tokio",
+]
+
+[[package]]
+name = "spul-service"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "futures-util",
+ "getrandom",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "serde_json",
+ "sha2 0.10.9",
+ "spul-protocol",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "spul-skills"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+ "spul-protocol",
+ "toml",
+]
+
+[[package]]
+name = "spul-timeline"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "spul-protocol",
+ "tempfile",
+]
+
+[[package]]
+name = "spul-world"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "spul-browser",
+ "spul-protocol",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

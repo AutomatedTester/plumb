@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::API: an expired card is refused, and no receipt is queued",
+  "test": "@spul/checkout::API: an expired card is refused, and no receipt is queued",
   "recorded_at": "2026-12-23T08:38:11Z",
   "entries": [
     {
