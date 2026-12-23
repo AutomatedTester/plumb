@@ -1,7 +1,7 @@
 {
   "type": "work",
   "items": [
-    { "kind": "request", "id": "POST /quote", "trace_id": "e57fce2c132181f13b920beb08962d01" },
+    { "kind": "request", "id": "POST /quote", "trace_id": "a21624277586e6a45bcb144877366f07" },
     { "kind": "job", "id": "send-order-email#42", "detail": "queue emails" },
     { "kind": "timer", "id": "order-email-retry", "periodic": true }
   ],

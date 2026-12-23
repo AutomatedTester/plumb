@@ -1552,7 +1552,7 @@ async fn requests_that_reach_the_network_carry_the_actions_trace() {
     let before = echoed(fetch(&browser, "/before").await);
     assert!(!before.contains("traceparent"), "{before}");
 
-    let parent = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01";
+    let parent = "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01";
     gate.trace_requests(move |_| Some(parent.into()));
     let line = format!("traceparent: {parent}");
     let during = echoed(fetch(&browser, "/during").await);
@@ -1596,7 +1596,7 @@ async fn a_tape_never_holds_the_trace() {
     ))
     .await
     .unwrap();
-    gate.trace_requests(|_| Some("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01".into()));
+    gate.trace_requests(|_| Some("00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01".into()));
     within(browser.navigate(&format!("{origin}/")))
         .await
         .unwrap();
