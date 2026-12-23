@@ -49,7 +49,7 @@ sample = "liveview"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
-limit = { chrome = 76, firefox = 79 }
+limit = { chrome = 73, firefox = 76 }
 
 [budgets.slice-reset]
 measures = "End a session on a slice and start the next, on databases as new"
