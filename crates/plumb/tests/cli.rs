@@ -1,8 +1,13 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
+/// `plumb`, held to nothing by a daemon that runs these tests.
 fn plumb() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_plumb"))
+    let mut plumb = Command::new(env!("CARGO_BIN_EXE_plumb"));
+    plumb
+        .env_remove("PLUMB_CAPABILITIES")
+        .env_remove("PLUMB_RECORD_TAPES");
+    plumb
 }
 
 #[test]

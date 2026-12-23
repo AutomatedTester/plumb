@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 plumb-protocol = { workspace = true, features = ["validate"] }
+plumb-skills.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true

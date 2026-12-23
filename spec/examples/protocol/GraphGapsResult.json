@@ -6,7 +6,7 @@
       "id": "g:unexercised.1",
       "target": "screen:cart/button \"Apply\"",
       "line": "the cart screen gained a button \"Apply\" that no test presses",
-      "next": [{ "method": "session.fork", "params": { "run": "r20", "seq": 41 }, "why": "start from the nearest snapshot with the cart open" }]
+      "next": [{ "method": "session.fork", "params": { "run": "r20", "seq": 41 }, "why": "start where a test has it on screen" }]
     }
   ],
   "unverified": [],

@@ -48,7 +48,8 @@ they import for the browser, as ES modules: TypeScript as the package's
 where the build supports them, and the `css` files loaded first. An import
 the build cannot serve fails the build, naming it, and the mount fails
 with `tool_error`. The node's hash covers the
-module, the harness, the css, the tests and everything they import, so an
+module, the harness, the css, the tests, everything they import and the
+tests' tapes, so an
 unchanged component skips its tests, as any unchanged node does, and a
 change reruns only the tests of the components it reaches.
 
@@ -57,8 +58,11 @@ change reruns only the tests of the components it reaches.
 `component.mount` (`ComponentMountParams`) mounts a component in a browser
 session. The first mount opens the component's harness page at
 `/__plumb/components/<name>` on the origin the world serves the app from,
-so the component's relative fetches meet the app's fixtures and tapes; the
-reply gives the URL. A later mount in the same session unmounts what is
+so the component's relative fetches meet the app's fixtures and its test's
+tape ([world.md](world.md), "Tapes"); the
+reply gives the URL. That origin is the one of the session's first
+`app.open`, or `http://components.test`, which nothing serves: a test
+whose tape is recorded from a real server opens the app there first. A later mount in the same session unmounts what is
 there (the harness's `unmount`, or Plumb empties the root when it has
 none) and mounts again with the new props. When the harness page was
 rebuilt since the last mount, as after a save under `plumb watch`, Plumb

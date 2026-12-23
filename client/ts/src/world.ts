@@ -24,6 +24,11 @@ export interface TapesDecl {
   /** The slice whose services answer while a tape is recorded. Defaults to
    * the world's `slice`. */
   slice?: string;
+  /** What a replayed request that differs from the taped one does: the run
+   * says so ("report", the default) or the test fails. */
+  requests?: "report" | "fail";
+  /** Body fields that are not compared with the tape's. */
+  varies?: string[];
 }
 
 export interface ClockDecl {
