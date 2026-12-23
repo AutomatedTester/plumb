@@ -813,24 +813,25 @@ impl Browser {
             context: String::new(),
             closed: false,
         };
-        let opened = self
-            .bidi
-            .command(
-                "browsingContext.create",
-                json!({"type": "tab", "userContext": tab.user_context}),
-            )
-            .await?;
+        // Asked for together, as each takes the browser a while: a user
+        // context can be listened to before it has a tab.
+        let create = self.bidi.command(
+            "browsingContext.create",
+            json!({"type": "tab", "userContext": tab.user_context}),
+        );
+        let subscribe = self.bidi.command(
+            "session.subscribe",
+            json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
+        );
+        let watch = watch_for_tabs(&self.bidi, &tab.user_context);
+        let (subscribed, watched, opened) = tokio::join!(subscribe, watch, create);
+        subscribed?;
+        watched?;
+        let opened = opened?;
         tab.context = opened["context"]
             .as_str()
             .ok_or_else(|| internal(format!("browsingContext.create named no context: {opened}")))?
             .to_owned();
-        self.bidi
-            .command(
-                "session.subscribe",
-                json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
-            )
-            .await?;
-        watch_for_tabs(&self.bidi, &tab.user_context).await?;
         Ok(tab)
     }
 }

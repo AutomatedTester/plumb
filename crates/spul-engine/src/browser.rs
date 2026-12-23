@@ -806,7 +806,6 @@ impl Browsers {
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let running = Mutex::new(None);
         let probes = async {
-            record::subscribe(tab.bidi(), tab.context()).await?;
             if !closed.is_empty() {
                 writer.append(Stream::Log, None, world::closed_hosts(&closed, recording))?;
             }
@@ -851,58 +850,68 @@ impl Browsers {
                 None => None,
             };
             // Before any page loads: every request of the test is gated.
-            let gate = match &world {
-                Some(world) => {
-                    let mut world = world.clone();
-                    if tape != session.test.as_deref() {
-                        // A snapshot's own tape follows the world of the test
-                        // it is named after, whichever test has it built.
-                        let named = world::for_session(table.as_ref(), tape);
-                        world.tapes = named.and_then(|w| w.tapes);
+            let gate = async {
+                let Some(world) = &world else {
+                    return ToolResult::Ok(None);
+                };
+                let mut world = world.clone();
+                if tape != session.test.as_deref() {
+                    // A snapshot's own tape follows the world of the test
+                    // it is named after, whichever test has it built.
+                    let named = world::for_session(table.as_ref(), tape);
+                    world.tapes = named.and_then(|w| w.tapes);
+                }
+                let gate = SessionGate::start(
+                    browser.clone(),
+                    &world,
+                    &self.root,
+                    tape,
+                    mode,
+                    &started_at,
+                    services,
+                )
+                .await?;
+                let _ = writer.annotator.set(gate.annotator());
+                // Weak: the writer holds the gate's annotator.
+                let traced = Arc::downgrade(&writer);
+                gate.trace_requests(move |id| {
+                    let writer = traced.upgrade()?;
+                    let mut traces = writer.traces.lock().expect("traces lock");
+                    traces.0.traceparent(id)
+                });
+                let waiting = Arc::downgrade(&writer);
+                gate.on_decided(move || {
+                    if let Some(writer) = waiting.upgrade() {
+                        writer.decided();
                     }
-                    let gate = SessionGate::start(
-                        browser.clone(),
-                        &world,
-                        &self.root,
-                        tape,
-                        mode,
-                        &started_at,
-                        services,
-                    )
+                });
+                Ok(Some(gate))
+            };
+            let idle_script = idle_preload_script();
+            let clock = async {
+                let Some(clock) = clock else {
+                    return ToolResult::Ok(None);
+                };
+                let id = tab
+                    .add_preload_script(&clock_preload_script(&clock.probe_config()))
                     .await?;
-                    let _ = writer.annotator.set(gate.annotator());
-                    // Weak: the writer holds the gate's annotator.
-                    let traced = Arc::downgrade(&writer);
-                    gate.trace_requests(move |id| {
-                        let writer = traced.upgrade()?;
-                        let mut traces = writer.traces.lock().expect("traces lock");
-                        traces.0.traceparent(id)
-                    });
-                    let waiting = Arc::downgrade(&writer);
-                    gate.on_decided(move || {
-                        if let Some(writer) = waiting.upgrade() {
-                            writer.decided();
-                        }
-                    });
-                    Some(gate)
-                }
-                None => None,
+                Ok(Some(LiveClock {
+                    clock,
+                    preload: tokio::sync::Mutex::new(id),
+                }))
             };
-            let tree = WebTree::install(tab.clone()).await?;
-            let idle = tab.add_preload_script(&idle_preload_script()).await?;
-            let clock = match clock {
-                Some(clock) => {
-                    let id = tab
-                        .add_preload_script(&clock_preload_script(&clock.probe_config()))
-                        .await?;
-                    Some(LiveClock {
-                        clock,
-                        preload: tokio::sync::Mutex::new(id),
-                    })
-                }
-                None => None,
-            };
-            EngineResult::Ok((tree, idle, clock, gate))
+            // None needs another's answer, so the browser is asked for all
+            // of them together. The probes are asked for in this order,
+            // which is the order they run in.
+            let (recorded, gate, tree, idle, clock) = tokio::join!(
+                record::subscribe(tab.bidi(), tab.context()),
+                gate,
+                WebTree::install(tab.clone()),
+                tab.add_preload_script(&idle_script),
+                clock,
+            );
+            recorded?;
+            EngineResult::Ok((tree?, idle?, clock?, gate?))
         };
         let (tree, idle, clock, gate) = match probes.await {
             Ok(probes) => probes,
