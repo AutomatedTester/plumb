@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:85fdafd9edace29c164cab3c5407c82154b17fdc803656e4c215c818f0d8f59e
+# spul:generated sha256:72d88ee88a100a56b7689612523c02607fa577dd48ed49d82577d8fd704c9ef1
 name: spul-tape-refresher
 description: "Records a package's tapes again from the real services, and says what changed in them. Give it the package, such as npm:@acme/shop, which of its tapes were asked for, and the person's words. Never start it unless a person asked for it."
 tools: Read, Grep, Glob, mcp__spul-tape-refresher__test_run, mcp__spul-tape-refresher__timeline_query, mcp__spul-tape-refresher__handle_read

@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:c88f31cc7dc152b8770d0a5b3b1ef833ed4cb4e44375db9669b54a2a8205357d
+# spul:generated sha256:24d4c19e887f06406781244cbe21b9277eb2afa1cdcb938862b69932d6d5b3f0
 name: spul-close-gap
 description: "Find what a code change leaves untested with Spul, and turn each gap into a test that fails when the code is broken. Use after changing an app's code, before calling the change done."
 license: Apache-2.0

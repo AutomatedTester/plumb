@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:59219127dbb5c1fe0c39273fd6686509ee5ac9299f67921b87dd647518679cce
+# spul:generated sha256:0edb192e761fb24a4ed3c08eeb70d819baa074c2ed089085d4b4c1eef8b2d5c6
 name: spul-refresh-tapes
 description: "Record the tapes that answer a test's network requests, for the first time or again. Use when a request was refused because no tape holds it, when a run says a tape is stale, or when a test is new and has no tape. Recording reaches real services, so a person has to have asked for it."
 license: Apache-2.0

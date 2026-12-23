@@ -1,7 +1,7 @@
 # Spul
 
 One tool for building and testing web and mobile apps, including the
-services behind them. Spul replaces each guess a test makes with a fact:
+services behind them. Spul, said "spool", replaces each guess a test makes with a fact:
 the app says when it is settled, the tool owns time, network and data, and
 every run is recorded.
 
