@@ -441,6 +441,24 @@ async fn a_page_come_back_to_settles_and_takes_the_next_actions() {
 }
 
 #[tokio::test]
+async fn going_back_settles_there_when_the_browser_is_slow_to_set_off() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    // Below the probe, so to it the browser itself is slow.
+    let slow = "() => {
+        const [back, later] = [History.prototype.back, setTimeout];
+        History.prototype.back = function () { later(() => back.call(this), 300); };
+    }";
+    within(browser.add_preload_script(slow)).await.unwrap();
+    let app = App::install(browser, None, serve().await).await;
+    app.open().await;
+    app.act(Intent::Tap, "link", "Link 0", None).await;
+    assert_eq!(app.act(Intent::Tap, "button", "Back", None).await, "Home");
+    app.close().await;
+}
+
+#[tokio::test]
 async fn going_back_settles_on_a_page_that_loads_again() {
     let Some(app) = App::launch().await else {
         return;
@@ -569,6 +587,9 @@ async fn a_page_that_refreshes_when_shown_again_is_aimed_at_once_it_has() {
         );
         app.run(&with_a_tab("_blank", &refresh)).await;
         app.act(Intent::Tap, "link", "Help", None).await;
+        // Firefox opens the tab a little later. An action that comes first
+        // keeps the page in front, and then nothing tells it to refresh.
+        within(async { while app.run("document.hidden").await != true {} }).await;
         app.act(Intent::Tap, "button", "Pay", None).await;
         assert_eq!(app.run("log.join()").await, "refresh,pay", "{delay} ms");
     }

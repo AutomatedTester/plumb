@@ -217,7 +217,7 @@ interface IdleWindow {
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
   History?: { prototype: Moves };
   Navigation?: { prototype: Moves };
-  navigation?: { addEventListener: (type: string, cb: (e: NavigateLike) => void) => void };
+  navigation?: NavigationLike;
   CSS?: { supports?: (property: string, value: string) => boolean };
   getComputedStyle?: (el: never) => { overflowX: string; overflowY: string };
   document?: {
@@ -238,10 +238,41 @@ interface IdleWindow {
 /** The methods of a prototype that move in the history. */
 type Moves = Partial<Record<string, (...args: unknown[]) => unknown>>;
 
+/** The Navigation API. Its entries are the pages of this origin only. */
+interface NavigationLike {
+  addEventListener: (type: string, cb: (e: NavigateLike) => void) => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  currentEntry?: { index: number; key: string } | null;
+  entries?: () => Array<{ key: string }>;
+}
+
+/** Whether a move in the history is known to have a page to move to. */
+function hasPage(navigation: NavigationLike, move: string, to: unknown): boolean {
+  switch (move) {
+    case "back":
+      return navigation.canGoBack === true;
+    case "forward":
+      return navigation.canGoForward === true;
+    case "traverseTo":
+      return (
+        to !== navigation.currentEntry?.key &&
+        navigation.entries?.().some((entry) => entry.key === to) === true
+      );
+    default: {
+      // `go`. By no steps, it loads the page again.
+      const steps = Math.trunc(Number(to ?? 0)) || 0;
+      const index = navigation.currentEntry?.index;
+      return steps === 0 || (index !== undefined && navigation.entries?.()[index + steps] !== undefined);
+    }
+  }
+}
+
 /** The Navigation API's `navigate` event. */
 interface NavigateLike {
   destination: { url: string; sameDocument: boolean };
   hashChange?: boolean;
+  navigationType?: string;
   /** The file name a download link asks for; null if it is not one. */
   downloadRequest?: string | null;
   signal: { addEventListener: (type: string, cb: () => void) => void };
@@ -290,6 +321,13 @@ const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
  * the history has to set off.
  */
 export const SETTING_OFF_MS = 64;
+
+/**
+ * How long a move in the history has if there is a page to move to. It
+ * nearly always sets off, however long a busy browser takes. It may not if
+ * the page asks to stay or moves again, or if the move is a frame's.
+ */
+export const MOVING_MS = 1000;
 
 /**
  * The URLs a page can be left for. Browsers block the rest (`data:`), or
@@ -662,6 +700,10 @@ function trackLeaving(
       // A link to a fragment has arrived; a script's `pushState` says
       // nothing of where the link or form it runs for is going.
       if (e.hashChange) settingOff?.();
+      // A page can cancel a move back, which then says no more.
+      else if (e.navigationType === "traverse") {
+        e.signal.addEventListener("abort", () => settingOff?.());
+      }
       return;
     }
     settingOff?.();
@@ -682,12 +724,19 @@ function trackLeaving(
     };
   }
   // From here on installInputs holds the page, until it is shown again.
-  win.addEventListener("pagehide", () => tracker.staying(), { capture: true, passive: true });
+  win.addEventListener(
+    "pagehide",
+    () => {
+      settingOff?.();
+      tracker.staying();
+    },
+    { capture: true, passive: true },
+  );
 
   // A form gathers its data at once, and a link hears its click, but the
   // browser can set off in a later task, and the page go idle in between.
   // Neither has to lead anywhere, so the wait for that task is short.
-  const mayLeave = (reason: string) => {
+  const mayLeave = (reason: string, ms = SETTING_OFF_MS) => {
     settingOff?.();
     const end = tracker.begin(reason);
     const mine = () => {
@@ -696,10 +745,11 @@ function trackLeaving(
     };
     settingOff = mine;
     // Counted from the next task: a handler can take its time.
-    setTimeout(() => setTimeout(mine, SETTING_OFF_MS), 0);
+    setTimeout(() => setTimeout(mine, ms), 0);
     return mine;
   };
-  // A move in the history sets off in a later task, if there is a page there.
+  // A move in the history sets off in a later task, if there is a page
+  // there. One of another origin is not known of.
   for (const [target, names] of [
     [win.History?.prototype, ["back", "forward", "go"]],
     [win.Navigation?.prototype, ["back", "forward", "traverseTo"]],
@@ -708,7 +758,7 @@ function trackLeaving(
       const move = target?.[name];
       if (!target || !move) continue;
       target[name] = function (this: unknown, ...args: unknown[]) {
-        mayLeave("history");
+        mayLeave("history", hasPage(navigation, name, args[0]) ? MOVING_MS : SETTING_OFF_MS);
         return move.apply(this, args);
       };
     }

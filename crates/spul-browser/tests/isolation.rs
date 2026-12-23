@@ -301,3 +301,42 @@ async fn a_page_that_another_tab_hid_is_shown_again() {
     within(tab.close()).await.unwrap();
     Arc::into_inner(browser).unwrap().close().await.unwrap();
 }
+
+/// Firefox makes the tab a link opens before it brings it to the front.
+#[tokio::test]
+async fn a_page_that_a_new_tab_is_about_to_hide_is_shown() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    let url = serve("<title>shop</title><a href='about:blank' target='_blank'>Help</a>").await;
+    let tab = within(browser.isolated()).await.unwrap();
+    within(tab.navigate(&url)).await.unwrap();
+    let mut opened = browser.bidi().events_where(|e| {
+        e.method == "browsingContext.contextCreated" && e.params["parent"].is_null()
+    });
+    for round in 0..5 {
+        eval(&tab, "document.querySelector('a').click()").await;
+        let other = within(opened.recv()).await.unwrap().params["context"].clone();
+        assert!(within(tab.show()).await.unwrap(), "round {round}");
+
+        // One of the two pages ends up hidden, and it is the other one.
+        let is_hidden = |context: serde_json::Value| {
+            let params = json!({
+                "expression": "document.hidden",
+                "target": {"context": context},
+                "awaitPromise": false,
+            });
+            let asked = browser.bidi().command("script.evaluate", params);
+            async { asked.await.is_ok_and(|r| r["result"]["value"] == true) }
+        };
+        within(async {
+            while !is_hidden(other.clone()).await && !is_hidden(json!(tab.context())).await {}
+        })
+        .await;
+        assert_eq!(eval(&tab, "document.hidden").await, json!(false), "{round}");
+    }
+
+    within(tab.close()).await.unwrap();
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}

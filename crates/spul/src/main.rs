@@ -76,7 +76,8 @@ enum Command {
         /// Run only tests whose dependency hash changed.
         #[arg(long)]
         affected: bool,
-        /// Run only tests whose name contains this text.
+        /// Run only the tests of targets whose id contains this text. Commas
+        /// separate several, and `!` before one leaves its targets out.
         #[arg(long)]
         filter: Option<String>,
         #[command(flatten)]
@@ -84,6 +85,11 @@ enum Command {
     },
     /// Build everything, then test everything. Stops if the build fails.
     Ci {
+        /// Test only a part, so that several machines can share the work.
+        /// Read as `spul test --filter`. A part that only leaves targets
+        /// out, such as `!cargo:`, also runs the static checks.
+        #[arg(long)]
+        filter: Option<String>,
         #[command(flatten)]
         daemon: DaemonArg,
     },
@@ -152,7 +158,7 @@ enum Command {
         /// harm may be what is broken. To use other services, set the
         /// variables that name them on this command or, with --daemon, on
         /// the `spul up` that started the daemon. More:
-        /// https://github.com/AutomatedTester/plumb/blob/trunk/docs/adopting.md
+        /// https://github.com/AutomatedTester/spul/blob/trunk/docs/adopting.md
         #[arg(long)]
         unverified: bool,
         /// Byte budget for the reply.
@@ -664,13 +670,17 @@ async fn main() -> ExitCode {
             })
             .await
         }
-        Command::Ci { daemon } => {
+        Command::Ci { filter, daemon } => {
+            let mut params = json!({"selection": "all"});
+            if let Some(f) = filter {
+                params["filter"] = json!(f);
+            }
             client_run(daemon, |mut c| async move {
                 let built = run(&mut c, "build", Method::BuildRun, json!({})).await?;
                 if built != 0 {
                     return Ok(built);
                 }
-                run(&mut c, "test", Method::TestRun, json!({"selection": "all"})).await
+                run(&mut c, "test", Method::TestRun, params).await
             })
             .await
         }

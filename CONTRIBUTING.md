@@ -52,10 +52,18 @@ environment at `.venv` in the project (`SPUL_PYTHON` picks the interpreter
 that creates it), `pip install -e '.[test]'` (only the requirements, for a
 project with no `[build-system]`), and its tests run with pytest, which is
 installed there when the project does not require it. `spul test`
-runs them too; `spul test --affected` and `--filter` leave them out. It
-records the run as a timeline under `target/spul/timelines`. With
-`SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command took,
-as CI does.
+runs them too, except with `--affected`, or with a `--filter` that names what
+to keep.
+
+`--filter` keeps the targets whose id contains its text: several with commas
+between them, less those of a term that starts with `!`. A filter of only
+such terms, such as `!cargo:`, keeps everything else, the static checks
+included, so `spul ci --filter` can split the work between machines and
+leave nothing out.
+
+A run is recorded as a timeline under `target/spul/timelines`. With
+`SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command
+took, as CI does.
 `spul test --affected` skips tests whose dependency hash has not changed
 since they last passed. It runs tests that need no world before those that
 drive an app in it, and skips those of the second kind, as `blocked`, that
@@ -77,9 +85,13 @@ browser sessions in real Chrome over WebDriver BiDi, and
 `SPUL_BIN=$PWD/target/debug/spul npm run e2e:spul -w e2e` runs the e2e
 suite through it.
 
-CI runs `spul ci` once on Chrome and once on Firefox, both on Linux. A
-smaller macOS job runs `spul test --filter spul-act` in real Chrome,
-because typing selects a field's text with Command+A on a Mac.
+CI runs `spul ci` once on Chrome and once on Firefox, both on Linux, each
+split with `--filter` into jobs that run side by side: the Rust tests, the
+skills' scenarios, and everything else. `.github/workflows/ci.yml` lists the
+parts. A pull request that does not touch the skills or their scenarios
+leaves out the plays with a step cut out, which run each night. A smaller
+macOS job runs `spul test --filter spul-act` in real Chrome, because typing
+selects a field's text with Command+A on a Mac.
 
 ### Spul on Spul, as you write
 
