@@ -232,6 +232,68 @@ mod tests {
     }
 
     #[test]
+    fn every_record_of_what_is_installed_counts() {
+        let t = tempfile::tempdir().unwrap();
+        let packages = t.path().join("tests/node_modules");
+        for f in [".package-lock.json", ".pnpm/lock.yaml", "dep/index.js"] {
+            let p = packages.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        assert_eq!(
+            walk(t.path(), &["Cargo.toml"]).unwrap(),
+            [
+                packages.join(".package-lock.json"),
+                packages.join(".pnpm/lock.yaml")
+            ],
+            "pnpm leaves npm's record behind"
+        );
+    }
+
+    #[test]
+    fn packages_from_a_local_directory_are_read_whole() {
+        for (record, text, whole) in [
+            (".package-lock.json", r#"{"resolved": "file:../lib"}"#, true),
+            (
+                ".package-lock.json",
+                r#"{"resolved": "../lib", "link": true}"#,
+                true,
+            ),
+            (
+                ".package-lock.json",
+                r#"{"resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"}"#,
+                false,
+            ),
+            (
+                ".pnpm/lock.yaml",
+                "resolution: {directory: ../lib, type: directory}",
+                true,
+            ),
+            (
+                ".pnpm/lock.yaml",
+                "settings:\n  excludeLinksFromLockfile: false",
+                false,
+            ),
+            (".yarn-integrity", r#"["lib@file:../lib"]"#, true),
+            (".yarn-state.yml", r#""lib@portal:../lib":"#, true),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let packages = t.path().join("tests/node_modules");
+            for (f, text) in [(record, text), ("lib/index.js", "x")] {
+                let p = packages.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, text).unwrap();
+            }
+            let got = walk(t.path(), &["Cargo.toml"]).unwrap();
+            assert_eq!(
+                got.contains(&packages.join("lib/index.js")),
+                whole,
+                "{record}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_node_modules_someone_wrote_is_read_whole() {
         let t = tempfile::tempdir().unwrap();
         let fixture = t.path().join("tests/fixture/node_modules/dep/index.js");
