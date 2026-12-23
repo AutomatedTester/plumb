@@ -431,6 +431,94 @@ async fn an_element_that_starts_taking_an_action_is_new_too() {
 }
 
 #[tokio::test]
+async fn a_control_whose_name_shows_another_amount_is_not_new() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let pay = |amount: &str| [button(1, &format!("Pay £{amount}"), press)];
+    r.record("r1", "shop::pays", At::Base, &[&pay("39.00")], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::pays", At::Now, &[&pay("39.00")], &[]);
+    r.record("r3", "shop::discounts", At::Now, &[&pay("1,076.74")], &[]);
+    assert_eq!(
+        lines(&r.unexercised().await),
+        [""; 0],
+        "Pay was there before the change, though nothing presses it"
+    );
+}
+
+#[tokio::test]
+async fn a_new_control_is_one_finding_whatever_amounts_its_name_shows() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let refund = |amount: &str| [button(1, &format!("Refund £{amount}"), press)];
+    r.record("r1", "shop::pays", At::Base, &[&[]], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::adds", At::Now, &[&refund("5.00")], &[]);
+    r.record("r3", "shop::pays", At::Now, &[&refund("1,076.74")], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        ["the new button \"Refund £5.00\" in region \"Payment\" is on screen in 2 tests and no test acts on it"]
+    );
+    // It goes by the name it has where the first call leads.
+    r.keep("r3", &Capability::ALL).await;
+    let forked = r.unexercised().await;
+    assert_eq!(forked[0].next[0].params.as_ref().unwrap()["run"], "r3");
+    assert_eq!(forked[0].target, "button \"Refund £1,076.74\"");
+    assert_eq!(forked[0].id, found[0].id);
+    let why = forked[0].next[1].why.as_deref().unwrap();
+    assert!(
+        why.ends_with("; there it is button \"Refund £5.00\""),
+        "{why}"
+    );
+
+    // One test that presses it, at any amount, is enough.
+    let used = refund("12.50");
+    r.record(
+        "r4",
+        "shop::uses",
+        At::Now,
+        &[&used, &used],
+        &["Refund £12.50"],
+    );
+    assert_eq!(lines(&r.unexercised().await), [""; 0]);
+}
+
+#[tokio::test]
+async fn numbers_that_tell_controls_apart_still_do() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let old = [button(1, "Page 1", press), button(2, "Export MP3", press)];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    // Both pages are on one screen, so they are two controls; a number that
+    // is part of a word is no amount.
+    let now = [
+        button(1, "Page 1", press),
+        button(2, "Page 2", press),
+        button(3, "Export MP4", press),
+    ];
+    r.record("r2", "shop::pays", At::Now, &[&now, &now], &["Page 1"]);
+    let found = r.unexercised().await;
+    let targets: Vec<&str> = found.iter().map(|f| f.target.as_str()).collect();
+    assert_eq!(targets, ["button \"Page 2\"", "button \"Export MP4\""]);
+}
+
+#[tokio::test]
+async fn a_control_that_takes_an_action_only_at_a_new_amount_is_listed() {
+    let r = Repo::new();
+    let old = [button(1, "Pay £0.00", &[])];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    let now = [button(1, "Pay £5.00", &["press"])];
+    r.record("r2", "shop::pays", At::Now, &[&now], &[]);
+    assert_eq!(
+        lines(&r.unexercised().await),
+        ["the button \"Pay £5.00\" in region \"Payment\", which now takes press, is on screen in 1 test and no test acts on it"]
+    );
+}
+
+#[tokio::test]
 async fn what_cannot_be_told_is_said_rather_than_left_out() {
     let r = Repo::new();
     let old = [button(1, "Pay", &["press"])];
