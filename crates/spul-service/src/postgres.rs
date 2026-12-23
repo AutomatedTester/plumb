@@ -183,6 +183,11 @@ pub(crate) struct Template {
 }
 
 impl Template {
+    #[cfg(test)]
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
     /// Starts a server on a copy of the cluster, which is all its own.
     pub(crate) async fn serve(self: Arc<Self>) -> ToolResult<Postgres> {
         let bin = self.bin.clone();

@@ -218,3 +218,21 @@ async fn a_migration_that_reads_another_file_is_applied_each_time() {
     assert_eq!(pg.query("cart", "SELECT n FROM t").await.unwrap(), "2");
     pg.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_time_a_migration_writes_is_when_its_own_server_was_built() {
+    let databases = Databases::default();
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "CREATE TABLE t (at timestamptz DEFAULT now()); INSERT INTO t VALUES (now());";
+    write(dir.path(), "001_t.sql", sql);
+    let from = migrations("cart", dir.path());
+    let mut times = Vec::new();
+    for _ in 0..2 {
+        let Some(pg) = serve(&databases, &from).await else {
+            return;
+        };
+        times.push(pg.query("cart", "SELECT at FROM t").await.unwrap());
+        pg.stop().await.unwrap();
+    }
+    assert_ne!(times[0], times[1]);
+}

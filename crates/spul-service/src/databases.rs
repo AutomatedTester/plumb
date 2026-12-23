@@ -55,6 +55,12 @@ impl Databases {
         template.serve().await
     }
 
+    #[cfg(test)]
+    async fn kept(&self, databases: &BTreeMap<String, PathBuf>) -> Option<Arc<Template>> {
+        let names: Vec<String> = databases.keys().cloned().collect();
+        Some(self.0.lock().await.get(&names)?.template.clone())
+    }
+
     /// Deletes what it keeps. Servers already started go on.
     pub async fn forget(&self) {
         self.0.lock().await.clear();
@@ -120,7 +126,7 @@ fn reads_elsewhere(sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_elsewhere;
+    use super::*;
 
     #[test]
     fn a_migration_that_reads_more_than_itself_is_told_apart() {
@@ -132,6 +138,8 @@ mod tests {
             "COPY t (a, b)\n  FROM '/srv/rows.csv' WITH (FORMAT csv);",
             "copy t from program 'curl x';",
             "INSERT INTO t VALUES (pg_read_file('/etc/hostname'));",
+            "COPY t FROM'/srv/rows.csv'",
+            "CREATE FOREIGN TABLE f (n int) SERVER files;",
         ] {
             assert!(reads_elsewhere(sql), "{sql}");
         }
@@ -143,5 +151,24 @@ mod tests {
         ] {
             assert!(!reads_elsewhere(sql), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn databases_whose_files_went_are_built_again() {
+        let databases = Databases::default();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1.sql"), "CREATE TABLE t (n int);").unwrap();
+        let from = BTreeMap::from([("cart".to_owned(), dir.path().to_path_buf())]);
+        match databases.serve(&from).await {
+            Ok(pg) => pg.stop().await.unwrap(),
+            Err(e) if std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1") => panic!("{e}"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        }
+        // As a cleaner of temporary files does.
+        let kept = databases.kept(&from).await.unwrap();
+        std::fs::remove_dir_all(kept.dir()).unwrap();
+        let pg = databases.serve(&from).await.unwrap();
+        pg.query("cart", "SELECT n FROM t").await.unwrap();
+        pg.stop().await.unwrap();
     }
 }
