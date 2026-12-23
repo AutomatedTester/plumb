@@ -344,7 +344,7 @@ impl SessionGate {
         self.interceptor.trace_requests(of);
     }
 
-    /// Calls `then` once a request has its verdict that
+    /// Calls `then` once the gate has decided, or never will, a request that
     /// [`Annotator::deciding`] was asked about too early.
     pub(crate) fn on_decided(&self, then: impl Fn() + Send + Sync + 'static) {
         self.interceptor.on_decided(then);
@@ -482,8 +482,8 @@ pub(crate) struct Annotator {
 }
 
 impl Annotator {
-    /// Whether a network event is the error of a request the gate is still
-    /// deciding: the page gave up on it before its body was read.
+    /// Whether a network event is the error of a request the gate may still
+    /// decide: the page gave up on it before the gate had.
     pub(crate) fn deciding(&self, body: &Value) -> bool {
         let redirect_count = body["redirect_count"].as_u64().unwrap_or(0);
         let request = body["request"].as_str().unwrap_or_default();
