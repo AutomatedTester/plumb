@@ -171,11 +171,8 @@ pub(crate) async fn perform(
             }
             let keys = replace_keys(params.text.as_deref().unwrap_or_default());
             let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
-            actor
-                .browser
-                .perform_input(json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]))
-                .await?;
-            let settled = settle_and_log(actor, presses, Some(&cause)).await?;
+            let keys = json!([{"type": "key", "id": "plumb-keyboard", "actions": keys}]);
+            let settled = perform_and_settle(actor, keys, presses, &cause).await?;
             if landed_elsewhere(&settled, &aim) {
                 return Err(not_actionable(
                     format!(
@@ -247,14 +244,11 @@ async fn mark(actor: &Actor<'_>) -> ActResult<()> {
 /// aimed at after the last look, the press landed there: an error, not a
 /// pass.
 async fn press(actor: &Actor<'_>, aim: &Aim, session: &str, cause: &str) -> ActResult<bool> {
-    actor
-        .browser
-        .perform_input(pointer(vec![
-            json!({"type": "pointerDown", "button": 0}),
-            json!({"type": "pointerUp", "button": 0}),
-        ]))
-        .await?;
-    let settled = settle_and_log(actor, 1, Some(cause)).await?;
+    let press = pointer(vec![
+        json!({"type": "pointerDown", "button": 0}),
+        json!({"type": "pointerUp", "button": 0}),
+    ]);
+    let settled = perform_and_settle(actor, press, 1, cause).await?;
     if landed_elsewhere(&settled, aim) {
         return Err(not_actionable(
             format!(
@@ -313,6 +307,27 @@ fn webdriver_key(c: char) -> String {
         '\n' => "\u{E007}".into(),
         '\t' => "\u{E004}".into(),
         c => c.to_string(),
+    }
+}
+
+/// Performs an action's input and settles after its `inputs` marks.
+///
+/// Firefox cannot release a button or key on a page that has gone, and says
+/// that the whole input failed. If the page saw every press and another page
+/// came, the action goes on. That page may have come by itself and not from
+/// the press, which no browser tells apart.
+async fn perform_and_settle(
+    actor: &Actor<'_>,
+    actions: Value,
+    inputs: usize,
+    cause: &str,
+) -> ActResult<Settled> {
+    let performed = actor.browser.perform_input(actions).await;
+    let settled = settle_and_log(actor, inputs, Some(cause)).await;
+    match performed {
+        Ok(()) => settled,
+        Err(_) if settled.as_ref().is_ok_and(|s| s.navigated) => settled,
+        Err(failed) => Err(failed.into()),
     }
 }
 
@@ -754,6 +769,40 @@ mod tests {
         let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
 
         assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+    }
+
+    /// Firefox cannot release a button or key on a page that has gone, and
+    /// says that the whole input failed.
+    #[tokio::test]
+    async fn an_input_cut_short_by_the_page_it_leads_to_is_no_error() {
+        let failed = || {
+            Some(plumb_protocol::tool::ToolError::Internal(
+                "NS_ERROR_FAILURE".into(),
+            ))
+        };
+        let receipt = page(vec![node("b1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))]);
+        let t = FakeTimeline::default();
+        let p = FakePage::new(page(vec![pay()]));
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| {
+            s.rerender(next_page);
+            s.navigates = true;
+            s.input_error = failed();
+        });
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+
+        // The same failure on a page that stays is the browser's.
+        let p = FakePage::new(page(vec![pay()]));
+        p.skip_input();
+        p.on_input(move |s| s.input_error = failed());
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError, "{err:?}");
+        assert!(err.message.contains("NS_ERROR_FAILURE"), "{err:?}");
     }
 
     #[tokio::test]
