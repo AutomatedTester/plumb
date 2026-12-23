@@ -1121,6 +1121,105 @@ mod tests {
         again("code put back");
     }
 
+    /// `@x/app`, whose build copies what `@x/dep`'s wrote, `how` it is said
+    /// to depend on it: in its manifest, or only in spul.toml.
+    fn app_on_dep(declared: bool) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, c: &str| write(t.path(), p, c);
+        w(
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        let copies = "import { cpSync, mkdirSync } from 'node:fs';\nmkdirSync('dist', { recursive: true });\n";
+        w(
+            "packages/dep/package.json",
+            r#"{"name":"@x/dep","type":"module","scripts":{"build":"node build.js"}}"#,
+        );
+        w(
+            "packages/dep/build.js",
+            &format!("{copies}cpSync('src.txt', 'dist/out.txt');\n"),
+        );
+        w("packages/dep/src.txt", "old");
+        let deps = if declared {
+            r#","dependencies":{"@x/dep":"*"}"#
+        } else {
+            ""
+        };
+        w(
+            "packages/app/package.json",
+            &format!(
+                r#"{{"name":"@x/app","type":"module","scripts":{{"build":"node build.js"}}{deps}}}"#
+            ),
+        );
+        w(
+            "packages/app/build.js",
+            &format!("{copies}cpSync('../dep/dist/out.txt', 'dist/out.txt');\n"),
+        );
+        if !declared {
+            w(
+                "spul.toml",
+                "[build.targets.\"npm:@x/app\"]\ndeps = [\"npm:@x/dep\"]\n",
+            );
+        }
+        t
+    }
+
+    #[test]
+    fn a_package_built_on_the_old_output_of_another_is_built_again_on_the_new() {
+        for declared in [true, false] {
+            let t = app_on_dep(declared);
+            let root = t.path();
+            build(root, "npm:@x/dep");
+            build(root, "npm:@x/app");
+            assert_eq!(build(root, "npm:@x/app").outcome, ItemOutcome::Skipped);
+            fs::write(root.join("packages/dep/src.txt"), "new").unwrap();
+            // Built alone, on what is there of the other: the old.
+            build(root, "npm:@x/app");
+            build(root, "npm:@x/dep");
+            assert_eq!(build(root, "npm:@x/app").outcome, ItemOutcome::Pass);
+            let out = fs::read_to_string(root.join("packages/app/dist/out.txt"));
+            assert_eq!(out.unwrap(), "new", "declared: {declared}");
+        }
+    }
+
+    #[test]
+    fn output_with_a_manifest_of_its_own_is_seen_to_be_gone() {
+        // As packages that ship both kinds of module have.
+        let t = built_workspace();
+        let lib = t.path().join("packages/lib");
+        let script = fs::read_to_string(lib.join("build.js")).unwrap();
+        let more = "mkdirSync('lib/cjs', { recursive: true });\nappendFileSync('lib/cjs/package.json', '');\n";
+        fs::write(lib.join("build.js"), script + more).unwrap();
+        build(t.path(), "npm:@x/lib");
+        fs::remove_dir_all(lib.join("lib")).unwrap();
+        assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Pass);
+    }
+
+    #[test]
+    fn a_package_that_depends_on_another_tool_s_target_is_always_built() {
+        // Spul does not know what cargo wrote for it, or whether it has yet.
+        let t = built_workspace();
+        write(
+            t.path(),
+            "spul.toml",
+            "[build.targets.\"npm:@x/lib\"]\ndeps = [\"cargo:core\"]\n",
+        );
+        write(
+            t.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\"]\n",
+        );
+        write(
+            t.path(),
+            "core/Cargo.toml",
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        );
+        write(t.path(), "core/src/lib.rs", "");
+        for _ in 0..2 {
+            assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Pass);
+        }
+    }
+
     #[test]
     fn a_failed_build_runs_again() {
         let t = built_workspace();
