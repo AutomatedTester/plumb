@@ -6,7 +6,12 @@
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use spul_bench::{machine, measure::Dirs, spul::Spul, Run};
+use spul_bench::{
+    machine,
+    measure::{Dirs, Kept},
+    spul::Spul,
+    Run,
+};
 use spul_protocol::performance::{BudgetResult, Unit};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
@@ -140,6 +145,7 @@ async fn measure(command: Command) -> Result<u8, String> {
         measured_at: said("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"], &ours).await?,
         machine: machine::here()?,
     };
+    let mut kept = Kept::default();
     let mut code = 0;
     let mut measured_any = false;
     for (id, budget) in &config.budgets {
@@ -165,12 +171,13 @@ async fn measure(command: Command) -> Result<u8, String> {
             };
             let spul = Spul {
                 binary: binary.clone(),
+                checkout: tested.clone(),
                 browser: place,
             };
             let how = &measures[id];
             let n = samples.unwrap_or_else(|| how.usual_samples());
             let measured = how
-                .take(&spul, dirs, budget.unit, n)
+                .take(&spul, dirs, &mut kept, budget.unit, n)
                 .await
                 .and_then(|samples| spul_bench::result(id, budget, &samples, &run));
             match measured {

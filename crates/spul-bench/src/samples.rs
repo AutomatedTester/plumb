@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-/// Copies the sample project `name` out of `repo` to a directory of its own.
+/// Copies the sample project `name` out of `repo` to a directory of its own. A
+/// file kept as `<name>.sample` becomes `<name>`: under its own name, a
+/// `pyproject.toml` would make the sample one of this repository's projects.
 pub fn copy(repo: &Path, name: &str) -> Result<TempDir, String> {
     let from = repo.join("crates/spul-bench/samples").join(name);
     let to = temp()?;
@@ -25,7 +27,9 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let to = to.join(entry.file_name());
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let to = to.join(name.strip_suffix(".sample").unwrap_or(&name));
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &to)?;
         } else {
@@ -159,6 +163,18 @@ mod tests {
         drop(edit);
         assert_eq!(read(), "const n = 0;\n");
         assert!(Edit::new(path, "absent", "x").is_err());
+    }
+
+    #[test]
+    fn a_copy_gives_a_sample_its_files_own_names() {
+        let repo = temp().unwrap();
+        let from = repo.path().join("crates/spul-bench/samples/one/inner");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("pyproject.toml.sample"), "a").unwrap();
+        std::fs::write(from.join("b.py"), "b").unwrap();
+        let copy = copy(repo.path(), "one").unwrap();
+        assert!(copy.path().join("inner/pyproject.toml").is_file());
+        assert!(copy.path().join("inner/b.py").is_file());
     }
 
     #[test]

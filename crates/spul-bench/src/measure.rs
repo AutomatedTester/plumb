@@ -2,7 +2,7 @@
 //! takes the samples.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -13,6 +13,8 @@ use spul_protocol::{
     performance::Unit,
     protocol::{ItemOutcome, Method, Outcome, Platform, PlatformName, RunResult},
 };
+
+use tempfile::TempDir;
 
 use crate::{
     samples::{self, Edit},
@@ -28,6 +30,29 @@ pub const MEASURES: &str = "crates/spul-bench/measures.toml";
 pub enum Measure {
     Session {},
     Tap {},
+    Suite {
+        /// The filter for the tests to run.
+        tests: String,
+        reads: Asked,
+    },
+    Reset {
+        /// A test's name, whose world picks the slice.
+        test: String,
+        /// A request that leaves something for the reset to undo.
+        service: String,
+        /// Its method and path.
+        request: [String; 2],
+        #[serde(default)]
+        needs: Vec<String>,
+    },
+    Memory {
+        /// A test's name, whose world picks the slice.
+        test: String,
+        /// The page to open.
+        url: String,
+        #[serde(default)]
+        needs: Vec<String>,
+    },
     Edit {
         /// The sample project; this repository when absent.
         sample: Option<String>,
@@ -36,6 +61,9 @@ pub enum Measure {
         replace: String,
         /// The filter for the tests the edit affects.
         tests: String,
+        /// Targets of the checkout under test to build first.
+        #[serde(default)]
+        needs: Vec<String>,
     },
     Idle {
         packages: u32,
@@ -47,6 +75,35 @@ pub enum Measure {
     Size {
         files: Vec<PathBuf>,
     },
+}
+
+/// What a suite can ask of the browser, as the timings file names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Asked {
+    BrowserStarts,
+    RoundTrips,
+}
+
+impl Asked {
+    fn key(self) -> &'static str {
+        match self {
+            Asked::BrowserStarts => "browser_starts",
+            Asked::RoundTrips => "round_trips",
+        }
+    }
+}
+
+/// What was made ready for a measurement and serves the next that needs it:
+/// a comparison takes each several times. The large repositories are removed
+/// with it.
+#[derive(Default)]
+pub struct Kept {
+    /// Targets built, by the binary that built them.
+    built: BTreeSet<(PathBuf, String)>,
+    /// Generated repositories whose tests have all passed, by the binary that
+    /// ran them and their size.
+    large: BTreeMap<(PathBuf, [u32; 3]), TempDir>,
 }
 
 /// The Spul checkouts a measurement reads, which are one unless a commit is
@@ -83,7 +140,9 @@ impl Measure {
     pub fn usual_samples(&self) -> u32 {
         match self {
             Measure::Session {} | Measure::Tap {} => 20,
-            Measure::Edit { .. } | Measure::Idle { .. } => 10,
+            Measure::Edit { .. } | Measure::Idle { .. } | Measure::Reset { .. } => 10,
+            Measure::Memory { .. } => 5,
+            Measure::Suite { .. } => 2,
             Measure::Size { .. } => 1,
         }
     }
@@ -93,11 +152,12 @@ impl Measure {
         &self,
         spul: &Spul,
         dirs: Dirs<'_>,
+        kept: &mut Kept,
         unit: Unit,
         n: u32,
     ) -> Result<Samples, String> {
         let platform = platform(spul).await?;
-        let taking = self.values(spul, dirs, unit, n);
+        let taking = self.values(spul, dirs, kept, unit, n);
         // Cutting it off stops its daemon and puts an edited file back.
         let values = tokio::time::timeout(CEILING, taking)
             .await
@@ -109,6 +169,7 @@ impl Measure {
         &self,
         spul: &Spul,
         dirs: Dirs<'_>,
+        kept: &mut Kept,
         unit: Unit,
         n: u32,
     ) -> Result<Vec<f64>, String> {
@@ -123,14 +184,19 @@ impl Measure {
                     find,
                     replace,
                     tests,
+                    needs,
                 },
                 Unit::Ms,
             ) => {
+                build(spul, tested, kept, needs).await?;
                 let copied = match sample {
                     Some(name) => Some(samples::copy(ours, name)?),
                     None => None,
                 };
                 let project = copied.as_ref().map_or(tested, |dir| dir.path());
+                if sample.is_some() {
+                    built(spul, project, &[]).await?;
+                }
                 let edit = Edit::new(project.join(file), find, replace)?;
                 edit_to_result(spul, project, edit, tests, n).await
             }
@@ -142,8 +208,32 @@ impl Measure {
                 },
                 Unit::Ms,
             ) => {
-                let project = samples::large(*packages, *tests, *modules)?;
-                idle(spul, project.path(), packages * tests, n).await
+                let key = (spul.binary.clone(), [*packages, *tests, *modules]);
+                if !kept.large.contains_key(&key) {
+                    let project = samples::large(*packages, *tests, *modules)?;
+                    first_run(spul, project.path(), packages * tests).await?;
+                    kept.large.insert(key.clone(), project);
+                }
+                idle(spul, kept.large[&key].path(), n).await
+            }
+            (Measure::Suite { tests, reads }, Unit::Count) => {
+                suite(spul, tested, tests, *reads, n).await
+            }
+            (
+                Measure::Reset {
+                    test,
+                    service,
+                    request,
+                    needs,
+                },
+                Unit::Ms,
+            ) => {
+                build(spul, tested, kept, needs).await?;
+                reset(spul, tested, test, service, request, n).await
+            }
+            (Measure::Memory { test, url, needs }, Unit::Bytes) => {
+                build(spul, tested, kept, needs).await?;
+                memory(spul, tested, test, url, n).await
             }
             (Measure::Size { files }, Unit::Bytes) => size(tested, files),
             _ => Err(format!("this measurement does not give {unit:?}")),
@@ -252,10 +342,10 @@ async fn tap(spul: &Spul, repo: &Path, unit: Unit, n: u32) -> Result<Vec<f64>, S
     Ok(values)
 }
 
-/// Runs the tests that changed, of those `filter` keeps. At least one has to
-/// run and all have to pass, or there was nothing to time.
-async fn affected(daemon: &mut Daemon, filter: &str) -> Result<(), String> {
-    let params = json!({"selection": "affected", "filter": filter});
+/// Runs `selection` of the tests `filter` keeps. At least one has to run and
+/// all have to pass, or there was nothing to measure.
+async fn passes(daemon: &mut Daemon, selection: &str, filter: &str) -> Result<(), String> {
+    let params = json!({"selection": selection, "filter": filter});
     let reply = daemon.call(Method::TestRun, params).await?;
     let run: RunResult = serde_json::from_value(reply)
         .map_err(|e| format!("test.run gave an unreadable result: {e}"))?;
@@ -276,7 +366,7 @@ async fn affected(daemon: &mut Daemon, filter: &str) -> Result<(), String> {
                 })
                 .collect();
             Err(format!(
-                "the edit's tests did not run and pass: {}",
+                "its tests did not run and pass: {}",
                 said.join("; ")
             ))
         }
@@ -295,7 +385,7 @@ async fn edit_to_result(
     for i in 0..WARM_UP + n {
         edit.save()?;
         let start = Instant::now();
-        affected(&mut daemon, filter).await?;
+        passes(&mut daemon, "affected", filter).await?;
         if i >= WARM_UP {
             values.push(ms(start));
         }
@@ -303,41 +393,170 @@ async fn edit_to_result(
     Ok(values)
 }
 
-/// Runs every test of `project`, `tests` in all, then times runs that have
-/// none to run.
-async fn idle(spul: &Spul, project: &Path, tests: u32, n: u32) -> Result<Vec<f64>, String> {
-    let run = || async {
-        let out = spul
-            .command(project, &["test", "--affected"])
-            .output()
-            .await
-            .map_err(|e| format!("cannot run spul test: {e}"))?;
-        let said = String::from_utf8_lossy(&out.stdout).into_owned();
-        let last = said.lines().last().unwrap_or_default().to_owned();
-        if out.status.success() {
-            Ok(last)
-        } else {
-            Err(format!(
-                "spul test failed: {last} {}",
-                String::from_utf8_lossy(&out.stderr)
-            ))
-        }
-    };
-    let first = run().await?;
-    let all = format!("{tests} passed");
-    if !first.contains(&all) {
-        return Err(format!("the first run should say {all}, not: {first}"));
+/// Builds `targets` of the checkout under test, once for each binary.
+async fn build(
+    spul: &Spul,
+    tested: &Path,
+    kept: &mut Kept,
+    targets: &[String],
+) -> Result<(), String> {
+    let key = |target: &String| (spul.binary.clone(), target.clone());
+    let missing: Vec<&str> = targets
+        .iter()
+        .filter(|target| !kept.built.contains(&key(target)))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        built(spul, tested, &missing).await?;
+        kept.built.extend(targets.iter().map(key));
     }
+    Ok(())
+}
+
+/// Runs `spul build` in `project` for `targets`, or for all of them.
+async fn built(spul: &Spul, project: &Path, targets: &[&str]) -> Result<(), String> {
+    let args: Vec<&str> = std::iter::once("build")
+        .chain(targets.iter().copied())
+        .collect();
+    run(spul, project, &args).await.map(drop)
+}
+
+/// Runs `spul` in `project` and gives the last line it prints, its summary.
+async fn run(spul: &Spul, project: &Path, args: &[&str]) -> Result<String, String> {
+    let out = spul
+        .command(project, args)
+        .output()
+        .await
+        .map_err(|e| format!("cannot run spul {}: {e}", args[0]))?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        Ok(said.lines().last().unwrap_or_default().to_owned())
+    } else {
+        let problems: Vec<&str> = said.lines().filter(|l| !l.starts_with("pass ")).collect();
+        Err(format!(
+            "spul {} failed: {} {}",
+            args.join(" "),
+            problems.join("; "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Runs every test of `project`, `tests` in all, so that none is left to run.
+async fn first_run(spul: &Spul, project: &Path, tests: u32) -> Result<(), String> {
+    let last = run(spul, project, &["test", "--affected"]).await?;
+    let all = format!("{tests} passed");
+    if last.contains(&all) {
+        Ok(())
+    } else {
+        Err(format!("the first run should say {all}, not: {last}"))
+    }
+}
+
+async fn idle(spul: &Spul, project: &Path, n: u32) -> Result<Vec<f64>, String> {
     let mut values = Vec::new();
     for _ in 0..n {
         let start = Instant::now();
-        let last = run().await?;
+        let last = run(spul, project, &["test", "--affected"]).await?;
         values.push(ms(start));
         if last.contains("passed") || !last.contains("skipped") {
             return Err(format!(
                 "a run with nothing to do should skip every test, not: {last}"
             ));
         }
+    }
+    Ok(values)
+}
+
+/// Each sample is a daemon of its own, so that the browsers it starts are all
+/// counted, and those of the daemons its tests start.
+async fn suite(
+    spul: &Spul,
+    project: &Path,
+    tests: &str,
+    reads: Asked,
+    n: u32,
+) -> Result<Vec<f64>, String> {
+    let mut values = Vec::new();
+    for _ in 0..n {
+        let mut daemon = spul.up(project).await?;
+        passes(&mut daemon, "all", tests).await?;
+        values.push(daemon.asked_in_all(reads.key()).await? as f64);
+    }
+    Ok(values)
+}
+
+async fn reset(
+    spul: &Spul,
+    project: &Path,
+    test: &str,
+    service: &str,
+    request: &[String; 2],
+    n: u32,
+) -> Result<Vec<f64>, String> {
+    let new = json!({"client": "none", "test": test});
+    let mut daemon = spul.up(project).await?;
+    let mut session = daemon.call(Method::SessionNew, new.clone()).await?;
+    let mut first = None;
+    let mut values = Vec::new();
+    for i in 0..WARM_UP + n {
+        let reply = daemon
+            .call(
+                Method::HttpSend,
+                json!({
+                    "session": session["session"],
+                    "service": service,
+                    "method": request[0],
+                    "path": request[1],
+                }),
+            )
+            .await?;
+        if !(200..300).contains(&reply["status"].as_u64().unwrap_or(0)) {
+            return Err(format!("{service} did not do what was asked: {reply}"));
+        }
+        // On databases as new, the same request always gets the same answer.
+        let answer = first.get_or_insert_with(|| reply["body"].clone());
+        if *answer != reply["body"] {
+            return Err(format!(
+                "a reset left something behind: {} was {answer} at first",
+                reply["body"]
+            ));
+        }
+        let start = Instant::now();
+        daemon
+            .call(Method::SessionEnd, json!({"session": session["session"]}))
+            .await?;
+        session = daemon.call(Method::SessionNew, new.clone()).await?;
+        if i >= WARM_UP {
+            values.push(ms(start));
+        }
+    }
+    Ok(values)
+}
+
+async fn memory(
+    spul: &Spul,
+    project: &Path,
+    test: &str,
+    url: &str,
+    n: u32,
+) -> Result<Vec<f64>, String> {
+    let mut daemon = spul.up(project).await?;
+    let mut values = Vec::new();
+    for i in 0..WARM_UP + n {
+        let session = daemon
+            .call(Method::SessionNew, json!({"test": test}))
+            .await?;
+        let id = &session["session"];
+        daemon
+            .call(Method::AppOpen, json!({"session": id, "url": url}))
+            .await?;
+        if i >= WARM_UP {
+            values.push(daemon.memory()? as f64);
+        }
+        daemon
+            .call(Method::SessionEnd, json!({"session": id}))
+            .await?;
     }
     Ok(values)
 }
