@@ -178,6 +178,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn installed_packages_count_as_what_their_installer_wrote_down() {
+        for record in [
+            ".package-lock.json",
+            ".pnpm/lock.yaml",
+            ".yarn-integrity",
+            ".yarn-state.yml",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let packages = t.path().join("tests/wdio/node_modules");
+            for f in ["dep/index.js", "dep/lib/deep.js", record] {
+                let p = packages.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "x").unwrap();
+            }
+            fs::write(t.path().join("tests/wdio/session.mjs"), "x").unwrap();
+            let got = walk(t.path(), &["Cargo.toml"]).unwrap();
+            assert_eq!(
+                got,
+                [
+                    packages.join(record),
+                    t.path().join("tests/wdio/session.mjs")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_modules_someone_wrote_is_read_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let fixture = t.path().join("tests/fixture/node_modules/dep/index.js");
+        fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        fs::write(&fixture, "x").unwrap();
+        assert_eq!(walk(t.path(), &["Cargo.toml"]).unwrap(), [fixture]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn follows_symlinked_files() {

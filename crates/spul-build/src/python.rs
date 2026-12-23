@@ -988,6 +988,18 @@ mod tests {
     }
 
     #[test]
+    fn packages_installed_below_a_project_count_as_their_record() {
+        let t = repo();
+        let packages = "libs/core/tests/web/node_modules";
+        write(t.path(), &format!("{packages}/.package-lock.json"), "{}");
+        write(t.path(), &format!("{packages}/dep/index.js"), "");
+        let core = sorted_targets(t.path()).remove(0);
+        let inputs: Vec<_> = core.inputs.iter().map(|p| rel(t.path(), p)).collect();
+        assert!(inputs.contains(&format!("{packages}/.package-lock.json")));
+        assert!(!inputs.contains(&format!("{packages}/dep/index.js")));
+    }
+
+    #[test]
     fn a_project_name_finds_its_directory() {
         let t = repo();
         let py = Python::new(t.path());
