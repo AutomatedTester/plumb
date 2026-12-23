@@ -73,15 +73,15 @@ and stop it at the end.
    `{{tool assert.history}}` checks how often a request was sent. On a failure:
 
    - this test's tape lacks the request. Either the
-     `{{field assert.state detail}}` says nothing in [world] answers it, or the
-     test sends it with another body: a tape ignores bodies, so it gave the
-     answer to that one. `{{tool session.end}}`, then `{{tool session.new}}` as
-     another of the finding's `{{field GapFinding tests}}`, one that sends the
-     same request and body. In it, `{{tool app.open}}` and
-     `{{tool act.perform}}` as that test does, then use the element and assert
-     again. If no test sends it, it is new: write the test file by hand, as step
-     6 would, and have its tape recorded with {{skill plumb-refresh-tapes}}, or
-     report the gap as open.
+     `{{field assert.state detail}}` says nothing in [world] answers it, or
+     `{{call timeline.query {"run": "<run>", "streams": ["network"]}}}` has
+     `differs` on it: the tape gave the answer to another body.
+     `{{tool session.end}}`, then `{{tool session.new}}` as another of the
+     finding's `{{field GapFinding tests}}`, one that sends the same request and
+     body. In it, `{{tool app.open}}` and `{{tool act.perform}}` as that test
+     does, then use the element and assert again. If no test sends it, write the
+     test file by hand, as step 6 would, and have its tape recorded with
+     {{skill plumb-refresh-tapes}}, or report the gap as open.
    - else the app is wrong: you found a bug. End the session, fix the app and go
      back to step 1. Never change the assertion to match the bug.
 
@@ -96,9 +96,9 @@ and stop it at the end.
 
    The reply's `{{field session.promote code}}` holds only the assertions that
    passed: check that yours is there. Keep the files at
-   `{{field session.promote path}}` and `{{field session.promote tape}}`. A
-   session restored from a snapshot is refused: end it, and start again with
-   `{{tool session.new}}` as a test that has none.
+   `{{field session.promote path}}` and `{{field session.promote tape}}`. If it
+   is refused, for a snapshot or a request the tape lacks, end the session and
+   start again with `{{tool session.new}}` as a test without that problem.
 
 7. **See it fail.** Break the code the test is about: make the function do
    nothing, or return the wrong thing. Then `{{tool build.run}}` and
@@ -140,8 +140,8 @@ is not known, step 7 is how to tell.
 
 ## Never
 
-- Never take a pass as proof that a request's body was right: a tape ignores
-  it. If the body changed, test with the service running, or report the gap.
+- Never take a pass as proof that a request's body was right, unless the test's
+  world has `tapes.requests = "fail"`. Else a wrong body is only noted.
 - Never promote a session with no assertion of what the change does, nor edit a
   promoted test until it passes.
 - Never use CSS, XPath, test ids, sleeps, waits or retries. Every call answers
