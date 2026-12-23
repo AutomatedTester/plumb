@@ -50,7 +50,7 @@ unit = "count"
 gate = "exact"
 
 [budgets.slice-reset]
-measures = "Reset of a warm slice, both its databases included"
+measures = "End a session on a slice and start the next, on databases as new"
 sample = "checkout"
 unit = "ms"
 gate = "compared"
@@ -58,7 +58,7 @@ limit = 1000
 blocks = false
 
 [budgets.warm-memory]
-measures = "Memory of a warm daemon, browser and slice"
+measures = "Memory of a warm daemon and browser, with a page open on a slice"
 sample = "checkout"
 on = ["chrome", "firefox"]
 unit = "bytes"

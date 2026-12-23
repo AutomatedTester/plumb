@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use spul_protocol::{
     performance::Unit,
     protocol::{ItemOutcome, Method, Outcome, Platform, PlatformName, RunResult},
@@ -95,8 +95,8 @@ impl Asked {
 }
 
 /// What was made ready for a measurement and serves the next that needs it:
-/// a comparison takes each several times. The large repositories are removed
-/// with it.
+/// a comparison takes each several times. The projects it holds are removed with
+/// it.
 #[derive(Default)]
 pub struct Kept {
     /// Targets built, by the binary that built them.
@@ -104,6 +104,9 @@ pub struct Kept {
     /// Generated repositories whose tests have all passed, by the binary that
     /// ran them and their size.
     large: BTreeMap<(PathBuf, [u32; 3]), TempDir>,
+    /// Copies of sample projects, built, by the binary that built them and the
+    /// sample's name.
+    samples: BTreeMap<(PathBuf, String), TempDir>,
 }
 
 /// The Spul checkouts a measurement reads, which are one unless a commit is
@@ -113,7 +116,8 @@ pub struct Dirs<'a> {
     /// The one that says what to measure: the budgets, the measurements and the
     /// sample projects. Both commits do the same work.
     pub ours: &'a Path,
-    /// The one being measured, that the binary was built from.
+    /// The one being measured, that the binary was built from. Its tests run in
+    /// it, so their runs are recorded in its timelines.
     pub tested: &'a Path,
 }
 
@@ -189,14 +193,18 @@ impl Measure {
                 Unit::Ms,
             ) => {
                 build(spul, tested, kept, needs).await?;
-                let copied = match sample {
-                    Some(name) => Some(samples::copy(ours, name)?),
-                    None => None,
+                let project = match sample {
+                    Some(name) => {
+                        let key = (spul.binary.clone(), name.clone());
+                        if !kept.samples.contains_key(&key) {
+                            let copy = samples::copy(ours, name)?;
+                            built(spul, copy.path(), &[]).await?;
+                            kept.samples.insert(key.clone(), copy);
+                        }
+                        kept.samples[&key].path()
+                    }
+                    None => tested,
                 };
-                let project = copied.as_ref().map_or(tested, |dir| dir.path());
-                if sample.is_some() {
-                    built(spul, project, &[]).await?;
-                }
                 let edit = Edit::new(project.join(file), find, replace)?;
                 edit_to_result(spul, project, edit, tests, n).await
             }
@@ -497,31 +505,9 @@ async fn reset(
     let new = json!({"client": "none", "test": test});
     let mut daemon = spul.up(project).await?;
     let mut session = daemon.call(Method::SessionNew, new.clone()).await?;
-    let mut first = None;
+    let first = answer(&mut daemon, &session, service, request).await?;
     let mut values = Vec::new();
     for i in 0..WARM_UP + n {
-        let reply = daemon
-            .call(
-                Method::HttpSend,
-                json!({
-                    "session": session["session"],
-                    "service": service,
-                    "method": request[0],
-                    "path": request[1],
-                }),
-            )
-            .await?;
-        if !(200..300).contains(&reply["status"].as_u64().unwrap_or(0)) {
-            return Err(format!("{service} did not do what was asked: {reply}"));
-        }
-        // On databases as new, the same request always gets the same answer.
-        let answer = first.get_or_insert_with(|| reply["body"].clone());
-        if *answer != reply["body"] {
-            return Err(format!(
-                "a reset left something behind: {} was {answer} at first",
-                reply["body"]
-            ));
-        }
         let start = Instant::now();
         daemon
             .call(Method::SessionEnd, json!({"session": session["session"]}))
@@ -530,8 +516,35 @@ async fn reset(
         if i >= WARM_UP {
             values.push(ms(start));
         }
+        // On databases as new, the same request always gets the same answer.
+        let again = answer(&mut daemon, &session, service, request).await?;
+        if again != first {
+            return Err(format!(
+                "a reset left something behind: {again} was {first} at first"
+            ));
+        }
     }
     Ok(values)
+}
+
+/// What `service` answers to `request`, which it has to accept.
+async fn answer(
+    daemon: &mut Daemon,
+    session: &Value,
+    service: &str,
+    request: &[String; 2],
+) -> Result<Value, String> {
+    let params = json!({
+        "session": session["session"],
+        "service": service,
+        "method": request[0],
+        "path": request[1],
+    });
+    let mut reply = daemon.call(Method::HttpSend, params).await?;
+    if !(200..300).contains(&reply["status"].as_u64().unwrap_or(0)) {
+        return Err(format!("{service} did not do what was asked: {reply}"));
+    }
+    Ok(reply["body"].take())
 }
 
 async fn memory(

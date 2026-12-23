@@ -48,11 +48,13 @@ fn browser() -> String {
 /// Whether there is a browser to measure on. CI always has one.
 fn has_browser() -> bool {
     let named = |variable| std::env::var_os(variable).is_some();
-    let has = named("SPUL_REQUIRE_BROWSER")
-        || (named("SPUL_CHROMEDRIVER") && named("SPUL_CHROME"))
-        || named("SPUL_FIREFOX");
+    let needs: &[&str] = match browser().as_str() {
+        "firefox" => &["SPUL_FIREFOX"],
+        _ => &["SPUL_CHROMEDRIVER", "SPUL_CHROME"],
+    };
+    let has = named("SPUL_REQUIRE_BROWSER") || needs.iter().all(|variable| named(variable));
     if !has {
-        eprintln!("skipped: SPUL_CHROMEDRIVER and SPUL_CHROME name no browser");
+        eprintln!("skipped: {} not set", needs.join(" and "));
     }
     has
 }
