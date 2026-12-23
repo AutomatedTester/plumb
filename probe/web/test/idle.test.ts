@@ -338,7 +338,7 @@ test("a move to a page the history has waits longer for the browser to set off",
   const at = (index: number) => ({
     canGoBack: index > 0,
     canGoForward: index < 2,
-    currentEntry: { index },
+    currentEntry: { index, key: entries[index]!.key },
     entries: () => entries,
   });
   const moves: Array<[at: number, target: string, name: string, args: unknown[], there: boolean]> = [
@@ -352,6 +352,7 @@ test("a move to a page the history has waits longer for the browser to set off",
     [1, "Navigation", "back", [], true],
     [0, "Navigation", "traverseTo", ["c"], true],
     [0, "Navigation", "traverseTo", ["x"], false],
+    [0, "Navigation", "traverseTo", ["a"], false], // It is there already.
   ];
   for (const [index, target, name, args, there] of moves) {
     const p = navigable();
@@ -368,6 +369,18 @@ test("a move to a page the history has waits longer for the browser to set off",
     await tick();
     assert.deepEqual(p.sent.at(-1), IDLE, what);
   }
+});
+
+test("a move within the document that the page cancels is not waited for", async () => {
+  const p = navigable();
+  Object.assign(p.win.navigation as object, { canGoBack: true });
+  (p.win.History as { prototype: Record<string, () => unknown> }).prototype["back"]!();
+  const event = p.navigate("http://a.test/", { sameDocument: true, navigationType: "traverse" });
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["history"] });
+  event.abort();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), IDLE);
 });
 
 test("a page put aside on its way back is not held when it is shown again", async () => {
