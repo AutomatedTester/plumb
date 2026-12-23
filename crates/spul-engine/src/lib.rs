@@ -89,6 +89,8 @@ pub struct Wired {
     browsers: browser::Browsers,
     /// The slices of browserless sessions.
     slices: Arc<slice::Slices>,
+    /// The databases of the slices, which `browsers` start too.
+    databases: spul_service::Databases,
     /// The repository: its git history gives each run's commit and the
     /// accepted baseline.
     root: PathBuf,
@@ -188,14 +190,16 @@ impl Wired {
         let root = driver.root().to_path_buf();
         let world = world::Table::new(&root)?;
         let led = driver.led();
+        let databases = spul_service::Databases::default();
         Ok(Wired {
             root: root.clone(),
             driver: Arc::new(driver),
             turn: Arc::new(Mutex::new(())),
             asking: Arc::default(),
             store: Store::open(timelines.into())?,
-            browsers: browser::Browsers::new(None, root.clone(), led.clone()),
-            slices: Arc::new(slice::Slices::new(root.clone(), led)),
+            browsers: browser::Browsers::new(None, root.clone(), led.clone(), databases.clone()),
+            slices: Arc::new(slice::Slices::new(root.clone(), led, databases.clone())),
+            databases,
             world,
             dep_hash: None,
             pages: Arc::new(components::Pages::new(&root)),
@@ -260,7 +264,8 @@ impl Wired {
     /// forgotten when this one's first session starts, so one that opens
     /// none leaves those of an engine still recording alone.
     pub fn recording_tapes(self) -> Wired {
-        let mut slices = slice::Slices::new(self.root.clone(), self.driver.led());
+        let mut slices =
+            slice::Slices::new(self.root.clone(), self.driver.led(), self.databases.clone());
         slices.settle_within = self.slices.settle_within;
         Wired {
             browsers: self.browsers.recording_tapes(),
