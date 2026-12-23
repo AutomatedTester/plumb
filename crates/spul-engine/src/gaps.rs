@@ -11,8 +11,8 @@
 //!   run on this code yet is itself a finding that says so, never a
 //!   silently shorter list. An element is told by its role and name, as
 //!   tests find it, so two of one name on different screens count as one,
-//!   and so do two whose names differ only in their numbers, such as an
-//!   amount to pay, unless one screen shows both (see `Controls`). A
+//!   and so do two whose names differ only in an amount of money, such as
+//!   the total to pay, unless one screen shows both (see `Controls`). A
 //!   transition is recorded only when a test drives it, so an undriven one
 //!   shows as the element nothing acts on.
 //! - `blocked` has one finding for each failure that kept tests from
@@ -410,11 +410,12 @@ type Element = (String, String);
 
 /// Which elements are one control. A name can show data, as `Pay £39.00`
 /// does, and the control is the same whatever the amount. Two such names on
-/// one screen are two controls, though, as `Page 1` and `Page 2` are, so
-/// these are told apart by their whole names.
+/// one screen are two controls, though, as `Donate £5` and `Donate £10` are.
+/// Once any run shows that, at the base or now, names like them are told
+/// apart whole on every screen.
 #[derive(Default)]
 struct Controls {
-    /// The names one screen showed together that differ only in numbers, by
+    /// The names one screen showed together that differ only in amounts, by
     /// what they share.
     apart: BTreeSet<Element>,
 }
@@ -424,7 +425,7 @@ impl Controls {
     fn see(&mut self, root: &Node) {
         let mut names: HashMap<Element, &str> = HashMap::new();
         visit(root, None, &mut |n, _| {
-            let shared = (n.role.clone(), without_numbers(&n.name));
+            let shared = (n.role.clone(), without_amounts(&n.name));
             match names.get(&shared) {
                 Some(name) if *name != n.name => {
                     self.apart.insert(shared);
@@ -440,7 +441,7 @@ impl Controls {
     /// What stands for the control `role` and `name` find: the same for
     /// each name it has.
     fn of(&self, role: &str, name: &str) -> Element {
-        let shared = (role.to_owned(), without_numbers(name));
+        let shared = (role.to_owned(), without_amounts(name));
         if self.apart.contains(&shared) {
             return (shared.0, name.to_owned());
         }
@@ -448,18 +449,22 @@ impl Controls {
     }
 }
 
-/// `name` with each number in it, such as the `1,076.74` of `£1,076.74`,
-/// as one NUL, which no name has. Digits that touch a letter are part of a
-/// word, such as `MP3`, and stay.
-fn without_numbers(name: &str) -> String {
+/// `name` with each amount of money in it, such as the `1,076.74` of
+/// `£1,076.74`, as one NUL, which no name has. Only a number beside a
+/// currency sign is one: any other may be what tells a control from another
+/// on a later screen, as in `Continue to step 3`, and to miss a new control
+/// is worse than to list an old one. So is a name that is all amount.
+fn without_amounts(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
-    let digit = |i: usize| chars.get(i).is_some_and(|c| c.is_numeric());
-    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
-    // What may stand between the digits of one number. The spaces are the
-    // ones that do not break.
-    let within = |i: usize| {
-        let mark = chars.get(i);
-        mark.is_some_and(|c| matches!(c, ',' | '.' | '\'' | '’' | '\u{a0}' | '\u{202f}'))
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let space = |i: usize| chars.get(i).is_some_and(|c| c.is_whitespace());
+    let sign = |i: usize| chars.get(i).copied().is_some_and(is_currency);
+    // What may stand between the digits of one number. A space does only
+    // before three of them.
+    let within = |i: usize| match chars.get(i) {
+        Some(',' | '.' | '\'' | '’') => digit(i + 1),
+        Some(_) if space(i) => (1..4).all(|n| digit(i + n)) && !digit(i + 4),
+        _ => false,
     };
     let mut out = String::new();
     let mut i = 0;
@@ -470,16 +475,33 @@ fn without_numbers(name: &str) -> String {
             continue;
         }
         let start = i;
-        while digit(i) || (within(i) && digit(i + 1)) {
+        while digit(i) || within(i) {
             i += 1;
         }
-        if letter(i) || (start > 0 && letter(start - 1)) {
-            out.extend(&chars[start..i]);
-        } else {
+        let before =
+            start > 0 && sign(start - 1) || start > 1 && space(start - 1) && sign(start - 2);
+        // A sign with a number after it is that one's, as in `2 £5 vouchers`.
+        let after = [i, i + usize::from(space(i))]
+            .iter()
+            .any(|&at| sign(at) && !digit(at + 1));
+        if before || after {
             out.push('\0');
+        } else {
+            out.extend(&chars[start..i]);
         }
     }
-    out
+    if out.chars().any(char::is_alphabetic) {
+        out
+    } else {
+        name.to_owned()
+    }
+}
+
+fn is_currency(c: char) -> bool {
+    matches!(
+        c,
+        '$' | '¢' | '£' | '¤' | '¥' | '฿' | '\u{20a0}'..='\u{20cf}'
+    )
 }
 
 /// Where a new element was first on screen in one run.
@@ -772,7 +794,7 @@ fn unexercised(
         if there.name != first.name {
             // It is looked for by name.
             let why = call.why.get_or_insert_with(String::new);
-            *why += &format!("; there it is {}", named(there));
+            *why += &format!("; in that test it is {}", named(there));
         }
         next.push(call);
     }

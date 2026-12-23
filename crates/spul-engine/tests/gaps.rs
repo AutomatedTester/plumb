@@ -468,7 +468,7 @@ async fn a_new_control_is_one_finding_whatever_amounts_its_name_shows() {
     assert_eq!(forked[0].id, found[0].id);
     let why = forked[0].next[1].why.as_deref().unwrap();
     assert!(
-        why.ends_with("; there it is button \"Refund £5.00\""),
+        why.ends_with("; in that test it is button \"Refund £5.00\""),
         "{why}"
     );
 
@@ -485,23 +485,60 @@ async fn a_new_control_is_one_finding_whatever_amounts_its_name_shows() {
 }
 
 #[tokio::test]
-async fn numbers_that_tell_controls_apart_still_do() {
-    let r = Repo::new();
+async fn amounts_on_one_screen_tell_controls_apart() {
     let press = &["press"][..];
-    let old = [button(1, "Page 1", press), button(2, "Export MP3", press)];
-    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
-    r.write("shop/main.ts", "edited");
-    // Both pages are on one screen, so they are two controls; a number that
-    // is part of a word is no amount.
-    let now = [
-        button(1, "Page 1", press),
-        button(2, "Page 2", press),
-        button(3, "Export MP4", press),
-    ];
-    r.record("r2", "shop::pays", At::Now, &[&now, &now], &["Page 1"]);
-    let found = r.unexercised().await;
-    let targets: Vec<&str> = found.iter().map(|f| f.target.as_str()).collect();
-    assert_eq!(targets, ["button \"Page 2\"", "button \"Export MP4\""]);
+    let five = button(1, "Donate £5", press);
+    let ten = button(2, "Donate £10", press);
+    let twenty = button(3, "Donate £20", press);
+    // Two at once now, or two at once before.
+    for (old, now, new) in [
+        (vec![&five], vec![&five, &ten], "Donate £10"),
+        (vec![&five, &ten], vec![&twenty], "Donate £20"),
+    ] {
+        let r = Repo::new();
+        let [old, now] = [old, now].map(|s| s.into_iter().cloned().collect::<Vec<_>>());
+        r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+        r.write("shop/main.ts", "edited");
+        r.record("r2", "shop::pays", At::Now, &[&now, &now], &["Donate £5"]);
+        let found = r.unexercised().await;
+        let targets: Vec<&str> = found.iter().map(|f| f.target.as_str()).collect();
+        assert_eq!(targets, [format!("button {new:?}")]);
+    }
+}
+
+#[tokio::test]
+async fn only_an_amount_of_money_is_left_out_of_a_name() {
+    let press = &["press"][..];
+    // The first at the base, the second now.
+    for (old, now, same) in [
+        ("Pay £39.00", "Pay £1,076.74", true),
+        ("Pay 39,00 €", "Pay 1 076,74 €", true),
+        ("Pay $ 5 now", "Pay $ 12 now", true),
+        ("Continue to step 2", "Continue to step 3", false),
+        ("Sign with SHA-256", "Sign with SHA-512", false),
+        ("Add 2 for £5", "Add 3 for £5", false),
+        ("Add 2 £5 vouchers", "Add 3 £5 vouchers", false),
+        ("£5.00", "£7.00", false),
+    ] {
+        let r = Repo::new();
+        r.record(
+            "r1",
+            "shop::pays",
+            At::Base,
+            &[&[button(1, old, press)]],
+            &[],
+        );
+        r.write("shop/main.ts", "edited");
+        r.record(
+            "r2",
+            "shop::pays",
+            At::Now,
+            &[&[button(1, now, press)]],
+            &[],
+        );
+        let found = r.unexercised().await;
+        assert_eq!(found.is_empty(), same, "{old} and {now}: {found:?}");
+    }
 }
 
 #[tokio::test]
