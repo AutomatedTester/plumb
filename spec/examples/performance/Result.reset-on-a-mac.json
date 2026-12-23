@@ -1,0 +1,25 @@
+{
+  "budget": "simulator-reset",
+  "value": 2140,
+  "unit": "ms",
+  "samples": 30,
+  "spread": {
+    "p25": 2080,
+    "p75": 2310
+  },
+  "commit": "42688b57a16006583cdf8cd335da9cbba720ef63",
+  "measured_at": "2026-12-24T03:12:45Z",
+  "machine": {
+    "runner": "self-hosted",
+    "processor": "Apple M2",
+    "cores": 8,
+    "memory_bytes": 17179869184,
+    "os": "macOS 26.1",
+    "arch": "aarch64"
+  },
+  "platform": {
+    "name": "ios",
+    "version": "26.1",
+    "form": "phone"
+  }
+}

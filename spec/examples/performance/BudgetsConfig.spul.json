@@ -1,0 +1,47 @@
+{
+  "budgets": {
+    "tap-round-trips": {
+      "measures": "Browser round trips for one tap on a small page",
+      "sample": "small-page",
+      "on": [
+        "chrome",
+        "firefox"
+      ],
+      "unit": "count",
+      "gate": "exact",
+      "limit": {
+        "chrome": 9,
+        "firefox": 12
+      }
+    },
+    "tap-to-settled": {
+      "measures": "One tap to a settled page, small page",
+      "sample": "small-page",
+      "on": [
+        "chrome",
+        "firefox"
+      ],
+      "unit": "ms",
+      "gate": "compared",
+      "limit": 50,
+      "margin": 0.1,
+      "blocks": false
+    },
+    "warm-memory": {
+      "measures": "Memory of a warm daemon, browser and slice",
+      "sample": "checkout",
+      "on": [
+        "chrome"
+      ],
+      "unit": "bytes",
+      "gate": "compared",
+      "blocks": false
+    },
+    "slowest-ci-job": {
+      "measures": "The slowest job of a commit's CI run",
+      "unit": "ms",
+      "gate": "nightly",
+      "limit": 600000
+    }
+  }
+}

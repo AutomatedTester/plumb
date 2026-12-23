@@ -11,6 +11,7 @@ pub const WORLD_SCHEMA: &str = include_str!("../../../spec/world.schema.json");
 pub const SERVICES_SCHEMA: &str = include_str!("../../../spec/services.schema.json");
 pub const COMPONENTS_SCHEMA: &str = include_str!("../../../spec/components.schema.json");
 pub const SKILLS_SCHEMA: &str = include_str!("../../../spec/skills.schema.json");
+pub const PERFORMANCE_SCHEMA: &str = include_str!("../../../spec/performance.schema.json");
 
 const BASE: &str = "https://spul.dev/spec/";
 
@@ -23,6 +24,7 @@ pub enum Schema {
     Services,
     Components,
     Skills,
+    Performance,
 }
 
 impl Schema {
@@ -34,6 +36,7 @@ impl Schema {
             Schema::Services => "services.schema.json",
             Schema::Components => "components.schema.json",
             Schema::Skills => "skills.schema.json",
+            Schema::Performance => "performance.schema.json",
         }
     }
 
@@ -45,6 +48,7 @@ impl Schema {
             Schema::Services => SERVICES_SCHEMA,
             Schema::Components => COMPONENTS_SCHEMA,
             Schema::Skills => SKILLS_SCHEMA,
+            Schema::Performance => PERFORMANCE_SCHEMA,
         }
     }
 
@@ -56,6 +60,7 @@ impl Schema {
             "services" => Some(Schema::Services),
             "components" => Some(Schema::Components),
             "skills" => Some(Schema::Skills),
+            "performance" => Some(Schema::Performance),
             _ => None,
         }
     }
@@ -75,6 +80,7 @@ impl jsonschema::Retrieve for Embedded {
             Some("services.schema.json") => Schema::Services,
             Some("components.schema.json") => Schema::Components,
             Some("skills.schema.json") => Schema::Skills,
+            Some("performance.schema.json") => Schema::Performance,
             _ => return Err(format!("unknown schema {}", uri.as_str()).into()),
         };
         Ok(serde_json::from_str(schema.source())?)
