@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use spul_protocol::performance::{Budget, Gate, Machine};
+use spul_protocol::performance::{Budget, BudgetsConfig, Gate, Machine};
 
 use crate::{
     checkout, machine,
@@ -97,11 +97,12 @@ pub async fn run(args: Args) -> Result<u8, String> {
         repo: base,
     };
     let (config, measures) = crate::read(&ours.repo)?;
+    let base_has = budgets_of(&base.repo);
     crate::known(&config, &args.budgets)?;
     let machine = machine::here()?;
     let run = Run {
         commit: checkout::commit(&ours.repo).await?,
-        measured_at: crate::now(&ours.repo).await?,
+        measured_at: crate::now(None, &ours.repo).await?,
         machine: machine.clone(),
     };
     let mut rows = Vec::new();
@@ -116,6 +117,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
                 budget,
                 how: &measures[id],
                 place: place.as_deref(),
+                new: !base_has.contains(id),
             };
             rows.push(match budget.gate {
                 Gate::Exact => one.exact(&ours, &run).await,
@@ -137,6 +139,16 @@ pub async fn run(args: Args) -> Result<u8, String> {
     report::give(&title, &rows, args.report.as_deref())
 }
 
+/// The ids of the budgets a base has: none when it is from before there were
+/// any.
+fn budgets_of(base: &Path) -> Vec<String> {
+    std::fs::read_to_string(base.join("budgets.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<BudgetsConfig>(&text).ok())
+        .map(|config| config.budgets.into_keys().collect())
+        .unwrap_or_default()
+}
+
 fn short(commit: &str) -> &str {
     commit.get(..9).unwrap_or(commit)
 }
@@ -147,6 +159,8 @@ struct One<'a> {
     budget: &'a Budget,
     how: &'a Measure,
     place: Option<&'a str>,
+    /// Whether the base has no such budget, and so may have no such number.
+    new: bool,
 }
 
 impl One<'_> {
@@ -186,26 +200,34 @@ impl One<'_> {
         let (mut our_values, mut base_values) = (Vec::new(), Vec::new());
         let mut no_base = None;
         for start in 0..starts {
-            let turns = Turns::default();
-            let of = |side| self.take(&ours.repo, side, n, &turns);
+            let (our_turns, base_turns) = Turns::shared();
+            let our = self.take(&ours.repo, ours, n, &our_turns);
+            let their = self.take(&ours.repo, base, n, &base_turns);
             // Each goes first in turn, in case that is worth something.
             let (our, their) = if start % 2 == 0 {
-                tokio::join!(of(ours), of(base))
+                tokio::join!(our, their)
             } else {
-                let (their, our) = tokio::join!(of(base), of(ours));
+                let (their, our) = tokio::join!(their, our);
                 (our, their)
             };
-            match our {
-                Ok(samples) => our_values.extend(samples.values),
-                Err(why) => return Ok(Row::tool_error(self.id, self.place, self.budget, &why)),
-            }
-            match their {
-                Ok(samples) => base_values.extend(samples.values),
-                Err(why) => {
+            let failed = match (our, their) {
+                (Ok(our), Ok(their)) => {
+                    our_values.extend(our.values);
+                    base_values.extend(their.values);
+                    continue;
+                }
+                (Ok(our), Err(why)) if self.new => {
+                    our_values.extend(our.values);
                     no_base = Some(why);
                     break;
                 }
+                (Err(why), _) => why,
+                (_, Err(why)) => format!("the base: {why}"),
+            };
+            if let Some(out) = out {
+                self.keep(out, Answer::ToolError, None, (&[], &[]), machine)?;
             }
+            return Ok(Row::tool_error(self.id, self.place, self.budget, &failed));
         }
         let change = match no_base {
             Some(_) => None,
@@ -222,27 +244,39 @@ impl One<'_> {
             None => "no margin yet".to_owned(),
         };
         row.note = match (no_base, change) {
-            (Some(why), _) => format!("The base has no such number: {why}"),
+            (Some(why), _) => format!("New here, and the base has no such number: {why}"),
             (None, Some(change)) => {
                 against(change, &row.show(crate::stats::summary(&base_values).0))
             }
             (None, None) => "The samples give no ratio.".to_owned(),
         };
         if let Some(out) = out {
-            let kept = Kept {
-                budget: self.id,
-                on: self.place,
-                answer,
-                margin: self.budget.margin,
-                change,
-                ours: &our_values,
-                base: &base_values,
-                machine,
-            };
-            let line = serde_json::to_string(&kept).expect("comparisons always serialize");
-            report::append(out, &format!("{line}\n"))?;
+            let samples = (&our_values[..], &base_values[..]);
+            self.keep(out, answer, change, samples, machine)?;
         }
         Ok(row)
+    }
+
+    fn keep(
+        &self,
+        out: &Path,
+        answer: Answer,
+        change: Option<Change>,
+        (ours, base): (&[f64], &[f64]),
+        machine: &Machine,
+    ) -> Result<(), String> {
+        let kept = Kept {
+            budget: self.id,
+            on: self.place,
+            answer,
+            margin: self.budget.margin,
+            change,
+            ours,
+            base,
+            machine,
+        };
+        let line = serde_json::to_string(&kept).expect("comparisons always serialize");
+        report::append(out, &format!("{line}\n"))
     }
 }
 

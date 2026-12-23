@@ -101,12 +101,17 @@ impl Measure {
         n: u32,
         turns: &Turns,
     ) -> Result<Samples, String> {
-        let platform = platform(spul).await?;
-        let taking = self.values(spul, dirs, unit, n, turns);
+        let platform = {
+            let _turn = turns.next().await;
+            platform(spul).await?
+        };
         // Cutting it off stops its daemon and puts an edited file back.
-        let values = tokio::time::timeout(CEILING, taking)
-            .await
-            .map_err(|_| format!("it took over {} minutes", CEILING.as_secs() / 60))??;
+        let values = tokio::select! {
+            values = self.values(spul, dirs, unit, n, turns) => values?,
+            () = turns.spent(CEILING) => {
+                return Err(format!("it took over {} minutes", CEILING.as_secs() / 60));
+            }
+        };
         Ok(Samples { values, platform })
     }
 
@@ -215,6 +220,8 @@ async fn session(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<
             values.push(took);
         }
     }
+    let _turn = turns.next().await;
+    drop(daemon);
     Ok(values)
 }
 
@@ -258,6 +265,7 @@ async fn tap(
             });
         }
     }
+    let _turn = turns.next().await;
     let state = json!({
         "session": id,
         "locator": {"role": "status", "name": format!("{} in cart", WARM_UP + n)},
@@ -268,6 +276,7 @@ async fn tap(
     if counted["outcome"] != "pass" {
         return Err(format!("the page did not count every tap: {counted}"));
     }
+    drop(daemon);
     Ok(values)
 }
 
@@ -323,6 +332,8 @@ async fn edit_to_result(
             values.push(ms(start));
         }
     }
+    let _turn = turns.next().await;
+    drop(daemon);
     Ok(values)
 }
 

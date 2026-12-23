@@ -68,7 +68,12 @@ fn night(completed: &str) -> (Value, Option<i32>, String) {
     let args = ["--jobs", "jobs.json", "--artifacts", "artifacts"];
     let read = bench(
         dir,
-        &[&["ci-job"], &args[..], &["--out", "found.jsonl"]].concat(),
+        &[
+            &["ci-job"],
+            &args[..],
+            &["--at", "2026-12-24T02:23:00Z", "--out", "found.jsonl"],
+        ]
+        .concat(),
     );
     assert!(read.status.success(), "{read:?}");
     let found = std::fs::read_to_string(dir.join("found.jsonl")).unwrap();
@@ -86,6 +91,7 @@ fn a_ci_job_within_its_limit_passes_and_its_result_names_its_machine() {
     let problems = errors(Schema::Performance, "Result", &result);
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(result["value"], 480_000.0);
+    assert_eq!(result["measured_at"], "2026-12-24T02:23:00Z");
     assert_eq!(result["commit"], "cd".repeat(20));
     assert_eq!(result["machine"]["processor"], "A processor");
     assert_eq!(code, Some(0), "{report}");
