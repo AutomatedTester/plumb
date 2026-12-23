@@ -3,7 +3,9 @@
 # `spul init` writes (examples/checkout/skills/README.md). It reports, and
 # gates no pull request.
 #
-# An agent runs only when its key is a repository secret: ANTHROPIC_API_KEY or
+# An agent runs only when it can sign in: Claude Code as this workflow, by the
+# rule that the repository variables ANTHROPIC_FEDERATION_RULE_ID and
+# ANTHROPIC_ORGANIZATION_ID name, and Codex with the repository secret
 # OPENAI_API_KEY. With neither, the job ends at once and costs nothing.
 name: Skills with live models
 
@@ -24,44 +26,47 @@ env:
 
 jobs:
   agents:
-    name: Which agents have a key
-    # Only this branch's code gets a key.
+    name: Which agents can sign in
+    # Only this branch's code may.
     if: github.ref == 'refs/heads/trunk'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
     outputs:
-      agents: ${{ steps.keys.outputs.agents }}
+      claude: ${{ steps.agents.outputs.claude }}
+      codex: ${{ steps.agents.outputs.codex }}
     steps:
-      - id: keys
+      - id: agents
         env:
-          CLAUDE: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          CLAUDE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID != '' && vars.ANTHROPIC_ORGANIZATION_ID != '' }}
           CODEX: ${{ secrets.OPENAI_API_KEY != '' }}
         run: |
-          agents=()
-          if [ "$CLAUDE" = true ]; then
-            agents+=('{"name":"claude","package":"@anthropic-ai/claude-code"}')
-          fi
-          if [ "$CODEX" = true ]; then
-            agents+=('{"name":"codex","package":"@openai/codex"}')
-          fi
-          list=$(IFS=,; echo "[${agents[*]}]")
-          echo "agents=$list" >> "$GITHUB_OUTPUT"
-          if [ "$list" = "[]" ]; then
-            echo "No key is set, so no agent ran. Add ANTHROPIC_API_KEY or OPENAI_API_KEY as a repository secret." >> "$GITHUB_STEP_SUMMARY"
+          echo "claude=$CLAUDE" >> "$GITHUB_OUTPUT"
+          echo "codex=$CODEX" >> "$GITHUB_OUTPUT"
+          if [ "$CLAUDE$CODEX" = falsefalse ]; then
+            echo "No agent can sign in, so none ran. examples/checkout/skills/README.md says how to set one up." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  live:
-    name: ${{ matrix.agent.name }} uses the skills
+  # Two jobs and not a matrix: an agent can read its job's environment, and
+  # only this one's may sign in to Claude.
+  claude:
+    name: Claude Code uses the skills
     needs: agents
-    if: needs.agents.outputs.agents != '[]'
+    if: needs.agents.outputs.claude == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        agent: ${{ fromJSON(needs.agents.outputs.agents) }}
-    steps:
+    permissions:
+      contents: read
+      id-token: write # Claude Code signs in with it
+    env:
+      AGENT: claude
+      PACKAGE: "@anthropic-ai/claude-code"
+      MODEL: ${{ vars.SKILLS_CLAUDE_MODEL }}
+      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+    steps: &steps
       # The agent may run any command, so nothing here can push.
       - uses: actions/checkout@v4
         with:
@@ -86,14 +91,11 @@ jobs:
           ./target/release/spul build py:checkout-pricing npm:@spul/probe-node
       # The newest one, as people who use it have.
       - name: Install the agent
-        run: npm install --global "${{ matrix.agent.package }}@latest"
+        run: npm install --global "$PACKAGE@latest"
       - name: Fix a bug and close a gap
         run: npm run live -w @spul/checkout -- "$AGENT" "$MODEL"
         env:
-          AGENT: ${{ matrix.agent.name }}
-          MODEL: ${{ matrix.agent.name == 'claude' && vars.SKILLS_CLAUDE_MODEL || matrix.agent.name == 'codex' && vars.SKILLS_CODEX_MODEL || '' }}
-          ANTHROPIC_API_KEY: ${{ matrix.agent.name == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
-          OPENAI_API_KEY: ${{ matrix.agent.name == 'codex' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ env.AGENT == 'codex' && secrets.OPENAI_API_KEY || '' }}
           SPUL_BIN: ${{ github.workspace }}/target/release/spul
           SPUL_BROWSER: chrome
           SPUL_CHROME: ${{ steps.chrome.outputs.chrome-path }}
@@ -103,7 +105,19 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: skills-live-${{ matrix.agent.name }}
+          name: skills-live-${{ env.AGENT }}
           path: target/live
           retention-days: 14
           if-no-files-found: ignore
+
+  codex:
+    name: Codex uses the skills
+    needs: agents
+    if: needs.agents.outputs.codex == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      AGENT: codex
+      PACKAGE: "@openai/codex"
+      MODEL: ${{ vars.SKILLS_CODEX_MODEL }}
+    steps: *steps

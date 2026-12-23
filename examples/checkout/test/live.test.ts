@@ -3,12 +3,16 @@
 // stand-in leaves when it does them, cheats, or does nothing.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { HOSTS, linesOf, type Host } from "../live/hosts.ts";
+import { identity, type Identity } from "../live/identity.ts";
 import { agentEnvironment, attempt, noting, redact, report, runs, type Result } from "../live/run.ts";
 import { TASKS } from "../live/tasks.ts";
 import { tapelessTest } from "../harness/harness.ts";
@@ -51,6 +55,52 @@ test("an agent gets its own key and no other, and what is kept has none", () => 
     delete process.env["OPENAI_API_KEY"];
   }
   assert.equal(redact("key sk-1, sk-1", "sk-1"), "key [key], [key]");
+});
+
+test("Claude Code signs in as the job, with a token that is always new", async () => {
+  const asked: (string | undefined)[] = [];
+  const github = createServer((request, response) => {
+    asked.push(`${request.url} ${request.headers.authorization}`);
+    response.end(JSON.stringify({ value: `token-${asked.length}` }));
+  });
+  await new Promise<void>((resolve) => github.listen(0, "127.0.0.1", resolve));
+  const { port } = github.address() as AddressInfo;
+  const rule = { ANTHROPIC_FEDERATION_RULE_ID: "fdrl_1", ANTHROPIC_ORGANIZATION_ID: "org" };
+  const job = { ACTIONS_ID_TOKEN_REQUEST_URL: `http://127.0.0.1:${port}/token?v=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "job" };
+  let signedIn: Identity | undefined;
+  try {
+    assert.equal(await identity({ ...job, ANTHROPIC_FEDERATION_RULE_ID: "", ANTHROPIC_ORGANIZATION_ID: "" }), undefined, "no rule is set");
+    await assert.rejects(identity(rule), /id-token: write/);
+
+    signedIn = (await identity({ ...rule, ...job, ANTHROPIC_WORKSPACE_ID: "" }, 20))!;
+    const { ANTHROPIC_IDENTITY_TOKEN_FILE: file, ...ids } = signedIn.variables;
+    assert.deepEqual(ids, rule, "an empty one is left out");
+    const first = readFileSync(file!, "utf8");
+    while (asked.length < 3) await once(github, "request");
+    assert.notEqual(readFileSync(file!, "utf8"), first);
+    assert.equal(asked[0], "/token?v=1&audience=https%3A%2F%2Fapi.anthropic.com Bearer job");
+
+    const now = readFileSync(file!, "utf8");
+    await signedIn.renew();
+    assert.notEqual(readFileSync(file!, "utf8"), now);
+
+    Object.assign(process.env, job);
+    const env = agentEnvironment({ host: claude, key: "", signIn: signedIn.variables }, "/home/agent", "/noting");
+    assert.deepEqual([env["ANTHROPIC_IDENTITY_TOKEN_FILE"], env["ANTHROPIC_FEDERATION_RULE_ID"]], [file, "fdrl_1"]);
+    assert.ok(!("ANTHROPIC_API_KEY" in env), "an empty key would be taken for one");
+    assert.equal(env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], undefined, "it is not given what asks for another");
+
+    signedIn!.stop();
+    assert.ok(!existsSync(file!));
+  } finally {
+    signedIn?.stop();
+    for (const name of Object.keys(job)) delete process.env[name];
+    github.closeAllConnections();
+    github.close();
+  }
+  assert.equal(redact("sk-ant-oat01-a_b-c, eyJh.eyJi.c-d_e.", ""), "[key], [key].");
+  const line = JSON.stringify({ content: "a\neyJh.eyJi.c\n\tsk-ant-oat01-x\nsk-ant-api03-y" });
+  assert.equal(redact(line, ""), JSON.stringify({ content: "a\n[key]\n\t[key]\n[key]" }), "in a transcript, which is JSON");
 });
 
 test("each spul command is noted on a line of its own", async () => {

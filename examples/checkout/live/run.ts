@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { delimiter, join, resolve } from "node:path";
 import { environment, spul, Project } from "../harness/project.ts";
 import { HOSTS, linesOf, type Host, type Usage } from "./hosts.ts";
+import { SIGN_IN } from "./identity.ts";
 import type { Check, Task } from "./tasks.ts";
 
 /** Where what is built goes, which git ignores. */
@@ -12,7 +13,10 @@ const TARGET = resolve(import.meta.dirname, "../../../target");
 
 export interface Options {
   host: Host;
+  /** Empty when the agent signs in without one. */
   key: string;
+  /** The variables it signs in with then. */
+  signIn?: Record<string, string>;
   model: string;
   /** How long the agent may take, in milliseconds. */
   limit: number;
@@ -31,9 +35,12 @@ export interface Result {
   diff: string;
 }
 
-/** Leaves a key out of what is kept: what a run keeps can be downloaded. */
+/** Leaves keys out of what is kept, as what a run keeps can be downloaded:
+ * the key it was given, any other of Anthropic's, and identity tokens. */
 export function redact(text: string, key: string): string {
-  return key === "" ? text : text.replaceAll(key, "[key]");
+  const rest = key === "" ? text : text.replaceAll(key, "[key]");
+  // In JSON, what comes before one may be the n of a new line.
+  return rest.replace(/sk-ant-[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "[key]");
 }
 
 /** A `spul` that notes each command before it runs it, in `dir`, and each
@@ -61,21 +68,23 @@ export function noting(dir: string): { path: string; ran: () => string[] } {
   return { path, ran: () => readFileSync(log, "utf8").split("\n").map(command).filter(Boolean) };
 }
 
-/** The agent's variables: the key it reads, a home with nothing in it, and
- * no other vendor's key. */
-export function agentEnvironment({ host, key }: Pick<Options, "host" | "key">, home: string, path: string): NodeJS.ProcessEnv {
+/** The agent's variables: what it signs in with, a home with nothing in it,
+ * and no other vendor's key. */
+export function agentEnvironment({ host, key, signIn }: Pick<Options, "host" | "key" | "signIn">, home: string, path: string): NodeJS.ProcessEnv {
   const env = environment();
   for (const { key: name, reads } of Object.values(HOSTS)) {
     delete env[name];
     delete env[reads];
   }
+  for (const name of SIGN_IN) delete env[name];
   const person = { NAME: "Checkout", EMAIL: "checkout@example.com" };
   return {
     ...env,
     HOME: home,
     PATH: [path, env["PATH"]].join(delimiter),
     ...Object.fromEntries(["AUTHOR", "COMMITTER"].flatMap((who) => Object.entries(person).map(([what, value]) => [`GIT_${who}_${what}`, value]))),
-    [host.reads]: key,
+    // An empty key would be taken for one.
+    ...(key === "" ? signIn : { [host.reads]: key }),
   };
 }
 
