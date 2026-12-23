@@ -38,9 +38,9 @@ what was recorded as the skill's step 4 says.
   tape, or the old tape may have been kept.
 - If something failed, do not run it again to see. Report why.
 - If every run ended well and no tape changed, either the services answered as
-  before, or the package's suite may start a Plumb of its own in a way
-  that does not record. Say which you think it is, and why, with the suite's own way to record if the
-  project's instructions name one.
+  before, or the package's suite may start a Plumb of its own in a way that
+  does not record. Say which you think it is, and why, with the suite's own
+  way to record if the project's instructions name one.
 
 You cannot put a file back or replay on this Plumb. So never call a tape good
 because it was recorded: say that the tests still have to pass from it.
