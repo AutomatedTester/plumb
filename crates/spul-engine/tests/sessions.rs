@@ -341,6 +341,55 @@ async fn every_settled_action_leaves_a_frame_caused_by_it() {
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
+/// The browser takes a while to draw this page once its button is pressed,
+/// though its tree is there at once.
+const SLOW_TO_DRAW: &str = r#"<style>
+  .on div { position: fixed; inset: 0; backdrop-filter: blur(90px) invert(1); }
+</style><button onclick="this.textContent = 'Done'; document.body.className = 'on'">Draw</button>
+<script>for (let i = 0; i < 20; i++) document.body.append(document.createElement('div'))</script>
+<style>button { position: relative; z-index: 1 }</style>"#;
+
+#[tokio::test]
+async fn an_action_replies_before_its_frame_and_no_later_call_misses_it() {
+    let Some(options) = browser() else { return };
+    let c = Client::new(Some(options));
+    let new = c.ok(Method::SessionNew, json!({})).await;
+    let (s, run) = (
+        new["session"].as_str().unwrap(),
+        new["run"].as_str().unwrap(),
+    );
+    c.ok(
+        Method::AppOpen,
+        json!({"session": s, "url": url(SLOW_TO_DRAW)}),
+    )
+    .await;
+    let tap = |name: &'static str| json!({"session": s, "intent": "tap", "locator": {"role": "button", "name": name}});
+    let store = spul_timeline::Store::open(c.engine_timelines.clone()).unwrap();
+    let recorded = || {
+        let all = store.query(run, &Default::default()).unwrap().events;
+        all.into_iter().map(|e| e.stream).collect::<Vec<_>>()
+    };
+
+    c.ok(Method::ActPerform, tap("Draw")).await;
+    assert!(!recorded().contains(&Stream::Frame), "{:?}", recorded());
+
+    // Whoever asks for the run waits for the frame.
+    let all = events(&c, run).await;
+    assert!(all.iter().any(|e| e["stream"] == "frame"), "{all:?}");
+
+    // So does whatever could change the page: each action's frame comes
+    // before the next action, and the last one's before the session ends.
+    c.ok(Method::ActPerform, tap("Done")).await;
+    c.ok(Method::ActPerform, tap("Done")).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let of_interest = [Stream::Action, Stream::Frame];
+    let seen: Vec<_> = recorded()
+        .into_iter()
+        .filter(|s| of_interest.contains(s))
+        .collect();
+    assert_eq!(seen, of_interest.repeat(3));
+}
+
 #[tokio::test]
 async fn without_a_browser_a_session_is_a_tool_error_that_says_what_is_missing() {
     let c = Client::new(None);
