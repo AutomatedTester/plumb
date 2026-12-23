@@ -105,6 +105,52 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Whether a pull request makes Spul slower: it is measured against its base
+  # on the same machine, by the budgets in budgets.toml (spec/performance.md).
+  # Counts block. Times are only reported while their budgets say
+  # `blocks = false`. The nightly run on trunk is speed-nightly.yml.
+  speed:
+    name: Spul keeps to its speed budgets (${{ matrix.part }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: chrome, browser: chrome, budgets: "--on chrome" }
+          - { part: firefox, browser: firefox, budgets: "--on firefox" }
+          - { part: no app, browser: chrome, budgets: "--no-app" }
+    steps:
+      # The merge of the pull request into its base, whose first parent is
+      # the base: the pull request's own changes are all that differs.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup
+        with:
+          browser: ${{ matrix.browser }}
+      - id: base
+        uses: ./.github/actions/speed-base
+        with:
+          base: HEAD^1
+      - name: Measure the pull request and its base in turn
+        env:
+          BASE: ${{ steps.base.outputs.dir }}
+          BUDGETS: ${{ matrix.budgets }}
+        # BUDGETS is one or two words of the matrix above.
+        run: |
+          ./target/release/spul-bench compare --base "$BASE" $BUDGETS \
+            --report "$GITHUB_STEP_SUMMARY" --out target/spul/logs/comparisons.jsonl
+      - name: Keep every sample
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spul-logs-speed-${{ matrix.part }}
+          path: target/spul/logs
+          retention-days: 7
+          if-no-files-found: ignore
+
   # What a pull request touches, so the two jobs below run only for one that
   # could change what they prove. Pushes to trunk skip this and run the
   # macOS one.

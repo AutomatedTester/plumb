@@ -99,3 +99,16 @@ runs:
     - name: Forget the Rust cache's Spul state
       shell: bash
       run: rm -rf target/spul
+    # The nightly run says what machine a CI run's slowest job had
+    # (`spul-bench ci-job`), and GitHub does not keep that. Every job keeps
+    # its logs.
+    - name: Keep what this machine is
+      shell: bash
+      run: |
+        dir=target/spul/logs/machine
+        mkdir -p "$dir"
+        cp /proc/cpuinfo /proc/meminfo /etc/os-release "$dir"
+        nproc > "$dir/cores"
+        uname -m > "$dir/arch"
+        echo "$RUNNER_NAME" > "$dir/runner-name"
+        echo "$RUNNER_ENVIRONMENT" > "$dir/runner-environment"
