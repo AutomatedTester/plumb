@@ -10,20 +10,20 @@ repository = "https://github.com/AutomatedTester/plumb"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-plumb-protocol = { path = "crates/plumb-protocol" }
-plumb-timeline = { path = "crates/plumb-timeline" }
-plumb-browser = { path = "crates/plumb-browser" }
-plumb-semantic = { path = "crates/plumb-semantic" }
-plumb-act = { path = "crates/plumb-act" }
-plumb-build = { path = "crates/plumb-build" }
-plumb-daemon = { path = "crates/plumb-daemon" }
-plumb-engine = { path = "crates/plumb-engine" }
-plumb-world = { path = "crates/plumb-world" }
-plumb-diverge = { path = "crates/plumb-diverge" }
-plumb-service = { path = "crates/plumb-service" }
-plumb-mcp = { path = "crates/plumb-mcp" }
-plumb-gaps = { path = "crates/plumb-gaps" }
-plumb-skills = { path = "crates/plumb-skills" }
+spul-protocol = { path = "crates/spul-protocol" }
+spul-timeline = { path = "crates/spul-timeline" }
+spul-browser = { path = "crates/spul-browser" }
+spul-semantic = { path = "crates/spul-semantic" }
+spul-act = { path = "crates/spul-act" }
+spul-build = { path = "crates/spul-build" }
+spul-daemon = { path = "crates/spul-daemon" }
+spul-engine = { path = "crates/spul-engine" }
+spul-world = { path = "crates/spul-world" }
+spul-diverge = { path = "crates/spul-diverge" }
+spul-service = { path = "crates/spul-service" }
+spul-mcp = { path = "crates/spul-mcp" }
+spul-gaps = { path = "crates/spul-gaps" }
+spul-skills = { path = "crates/spul-skills" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

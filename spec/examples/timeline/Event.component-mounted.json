@@ -1,1 +1,1 @@
-{"seq":4,"t":0,"stream":"action","run":"r4","cause":"a1","body":{"source":"plumb","event":"component.mounted","component":"outcome-badge","props":{"outcome":"fail","run":"r7"}},"origin":{"process":"plumb"}}
+{"seq":4,"t":0,"stream":"action","run":"r4","cause":"a1","body":{"source":"spul","event":"component.mounted","component":"outcome-badge","props":{"outcome":"fail","run":"r7"}},"origin":{"process":"spul"}}

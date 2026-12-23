@@ -1,5 +1,5 @@
 // The pricing service runs from the environment the Python build adapter
-// makes at pricing/.venv (`plumb build py:checkout-pricing`).
+// makes at pricing/.venv (`spul build py:checkout-pricing`).
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +24,7 @@ test("the pricing service's interpreter is the one in pricing/.venv", () => {
 test("a missing environment says how to build it", () => {
   const dir = mkdtempSync(join(tmpdir(), "pricing-"));
   try {
-    assert.throws(() => venvPython(dir), /plumb build py:checkout-pricing/);
+    assert.throws(() => venvPython(dir), /spul build py:checkout-pricing/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,9 +1,9 @@
 {
-  "name": "@plumb/skill-scenarios",
+  "name": "@spul/skill-scenarios",
   "license": "Apache-2.0",
   "version": "0.1.0",
   "private": true,
-  "description": "Scenarios that play each skill Plumb ships for agents, on the checkout",
+  "description": "Scenarios that play each skill Spul ships for agents, on the checkout",
   "type": "module",
   "scripts": {
     "lint": "node ../../../e2e/src/lint.ts .",

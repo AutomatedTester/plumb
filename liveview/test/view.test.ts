@@ -1,6 +1,6 @@
-// The live view is Plumb's own app under test, so every control must be
+// The live view is Spul's own app under test, so every control must be
 // findable by role and name. These tests render the view for every fixture
-// and look at it the way Plumb will: through its semantic outline.
+// and look at it the way Spul will: through its semantic outline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { find, outline, type AxNode } from "../src/outline.ts";
@@ -32,7 +32,7 @@ const view = (state: State): AxNode => outline(render(state, blobUrl));
 
 test("before any run is chosen the view says what to do", () => {
   const ax = view(withRuns());
-  one(ax, { role: "heading", name: "Plumb live view" });
+  one(ax, { role: "heading", name: "Spul live view" });
   one(ax, { role: "navigation", name: "Runs" });
   for (const id of fixtureIds()) one(ax, { role: "button", name: id, within: { role: "navigation", name: "Runs" } });
   one(ax, { role: "note", name: "Choose a run to see its timeline." });
@@ -184,7 +184,7 @@ test("an event that does not exist is ignored", () => {
 test("a tool_error run says it is neither a pass nor a fail", () => {
   const ax = view(open("login-tool-error"));
   one(ax, { role: "status", name: "Outcome: tool_error" });
-  one(ax, { role: "note", name: "Plumb itself failed during this run: this is neither a pass nor a fail." });
+  one(ax, { role: "note", name: "Spul itself failed during this run: this is neither a pass nor a fail." });
 });
 
 test("the location hash round-trips the selected run and event", () => {
@@ -298,7 +298,7 @@ test("a divergence that could not be read says so and still shows the run", () =
 
 test("the view opens the deep link's run, else the run chosen last if it is still there", () => {
   const runs = withRuns().runs;
-  assert.equal(REMEMBERED_RUN, "plumb.view.selected");
+  assert.equal(REMEMBERED_RUN, "spul.view.selected");
   assert.deepEqual(startingRun({ run: "checkout-fail", event: 3 }, "checkout-pass", runs), { run: "checkout-fail", event: 3 });
   assert.deepEqual(startingRun({}, "checkout-pass", runs), { run: "checkout-pass" });
   assert.deepEqual(startingRun({}, "a run since removed", runs), {});
@@ -307,11 +307,11 @@ test("the view opens the deep link's run, else the run chosen last if it is stil
 
 const QUERY = "query SELECT percent FROM discount_tiers WHERE code = $1 AND min_cents <= $2: 2 rows";
 
-test("each process has a lane, the client's first and Plumb's own last", () => {
+test("each process has a lane, the client's first and Spul's own last", () => {
   const ax = view(open("discount-fail", 8));
   const processes = one(ax, { role: "region", name: "Processes" });
   const lanes = find(processes, { role: "list" }).map((l) => l.name);
-  assert.deepEqual(lanes, ["Lane of browser", "Lane of service:cart", "Lane of service:pricing", "Lane of plumb"]);
+  assert.deepEqual(lanes, ["Lane of browser", "Lane of service:cart", "Lane of service:pricing", "Lane of spul"]);
   const { events } = fixture("discount-fail");
   assert.equal(find(processes, { role: "button" }).length, events.length, "every event is in one lane");
   const pricing = one(processes, { role: "list", name: "Lane of service:pricing" });
@@ -321,7 +321,7 @@ test("each process has a lane, the client's first and Plumb's own last", () => {
 test("the lanes move together: each says what its process had last done by the chosen event", () => {
   const notes = (seq: number) => find(one(view(open("discount-fail", seq)), { role: "region", name: "Processes" }), { role: "note" }).map((n) => n.name);
   const at8 = notes(8);
-  assert.ok(at8.includes("service:cart, by event 8: POST http://pricing.plumb.test/quote sent (event 6)"), at8.join("\n"));
+  assert.ok(at8.includes("service:cart, by event 8: POST http://pricing.spul.test/quote sent (event 6)"), at8.join("\n"));
   assert.ok(at8.includes(`service:pricing, by event 8: ${QUERY} (event 8)`));
   assert.ok(notes(3).includes("service:pricing had done nothing by event 3"));
 });
@@ -345,7 +345,7 @@ test("the trace of an event shows spans under the call that caused them", () => 
   const ax = view(open("discount-fail", 14));
   const trace = one(one(ax, { role: "region", name: "Trace of event 14" }), { role: "list", name: "Trace" });
   one(trace, { role: "listitem", name: '3: browser: tap button "Apply": pass' });
-  const call = { role: "listitem", name: "6: service:cart: POST http://pricing.plumb.test/quote sent" };
+  const call = { role: "listitem", name: "6: service:cart: POST http://pricing.spul.test/quote sent" };
   const served = { role: "listitem", name: "16: service:pricing: span POST /quote (1.1 ms)", within: call };
   one(trace, served);
   one(trace, { role: "listitem", name: "15: service:pricing: span SELECT discount_tiers (0.5 ms)", within: served });
@@ -368,6 +368,6 @@ test("the divergence lists the causes behind it, each a way to its event", () =>
 
 test("the network log says which service sent a call", () => {
   const log = one(view(open("discount-fail")), { role: "table", name: "Network log" });
-  one(log, { role: "row", name: "Event 6 POST http://pricing.plumb.test/quote from service:cart 200 0 ms, answered by the network" });
+  one(log, { role: "row", name: "Event 6 POST http://pricing.spul.test/quote from service:cart 200 0 ms, answered by the network" });
   one(log, { role: "row", name: "Event 4 PUT http://checkout.test/api/carts/1/code 200 0 ms, answered by the network" });
 });

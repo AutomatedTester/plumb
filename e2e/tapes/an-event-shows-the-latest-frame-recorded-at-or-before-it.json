@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::an event shows the latest frame recorded at or before it",
+  "test": "@spul/e2e::an event shows the latest frame recorded at or before it",
   "recorded_at": "2026-12-21T23:28:22Z",
   "entries": [
     {

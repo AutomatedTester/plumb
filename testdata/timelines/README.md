@@ -1,7 +1,7 @@
 # Timeline fixtures
 
 Fixed runs, in the format of `spec/timeline.schema.json`, that the live view
-displays in Plumb's end-to-end tests. Fixed data keeps those tests
+displays in Spul's end-to-end tests. Fixed data keeps those tests
 deterministic before the world controller exists.
 
 ## Layout
@@ -35,7 +35,7 @@ The live view shows `diverge.json` when it is there; a run without one
 `checkout-pass` and `checkout-fail` share frames, so their blobs are stored once.
 `checkout-fail/diverge.json` records its first divergence from `checkout-pass`:
 the payment answered 502 where the baseline's answered 200.
-`discount-fail/diverge.json` is what `plumb timeline diverge` answers for it
+`discount-fail/diverge.json` is what `spul timeline diverge` answers for it
 against `discount-pass`: the total on screen, and the three events behind it (`spec/diverge.md`).
 
 ## Event bodies
@@ -46,7 +46,7 @@ understands:
 
 | Stream | Body |
 | --- | --- |
-| `action` | `{intent, locator?, url?, text?, expect?, node?, outcome, detail?}`; `intent` is a protocol intent, `open` or `assert`. Plumb's own records are `{source: "plumb", event, ...}`, such as `snapshot.restored` (`SnapshotRestoredBody`) |
+| `action` | `{intent, locator?, url?, text?, expect?, node?, outcome, detail?}`; `intent` is a protocol intent, `open` or `assert`. Spul's own records are `{source: "spul", event, ...}`, such as `snapshot.restored` (`SnapshotRestoredBody`) |
 | `tree` | `{version, root}` for a full snapshot (protocol `Node`), or `{diff}` (protocol `TreeDiff`) |
 | `network` | `NetworkBody`: one step of one request (`phase` request, response, error or refused), paired by `request`, with `answered_by` in a gated world |
 | `log` | `{level, source, text}` |

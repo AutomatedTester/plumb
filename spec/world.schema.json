@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://plumb.dev/spec/world.schema.json",
-  "title": "Plumb world",
-  "description": "What a test's world is made of: the [world] table of plumb.toml (fixtures, tapes, pass-through hosts, periodic polls, the clock, the random seed, device settings and snapshots, with per-test overrides) and the tape file format. See spec/world.md. Unstable draft.",
+  "$id": "https://spul.dev/spec/world.schema.json",
+  "title": "Spul world",
+  "description": "What a test's world is made of: the [world] table of spul.toml (fixtures, tapes, pass-through hosts, periodic polls, the clock, the random seed, device settings and snapshots, with per-test overrides) and the tape file format. See spec/world.md. Unstable draft.",
   "$defs": {
     "World": {
-      "description": "The [world] table of plumb.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2): its session needs the pass_through and real_clock capabilities.",
+      "description": "The [world] table of spul.toml. Every field is optional. With no [world] table, a run's world is not controlled (rungs 1 and 2): its session needs the pass_through and real_clock capabilities.",
       "type": "object",
       "properties": {
         "network": {
@@ -62,7 +62,7 @@
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
     },
     "TestGlob": {
-      "description": "A glob over test names as RunItem.name gives them, such as npm:@plumb/e2e::live view/*. * matches any run of characters.",
+      "description": "A glob over test names as RunItem.name gives them, such as npm:@spul/e2e::live view/*. * matches any run of characters.",
       "type": "string",
       "minLength": 1
     },
@@ -103,7 +103,7 @@
       "additionalProperties": false
     },
     "FixtureResponse": {
-      "description": "At most one of body (text), json (any JSON value, sent as application/json unless headers say otherwise) and file (a path relative to the directory of plumb.toml, which the build graph hashes as an input). None means an empty body.",
+      "description": "At most one of body (text), json (any JSON value, sent as application/json unless headers say otherwise) and file (a path relative to the directory of spul.toml, which the build graph hashes as an input). None means an empty body.",
       "type": "object",
       "properties": {
         "status": { "$ref": "#/$defs/Status", "description": "Defaults to 200." },
@@ -196,7 +196,7 @@
       "$ref": "#/$defs/Name"
     },
     "SnapshotDecl": {
-      "description": "How to build a snapshot. setup names the function that builds it: a module path relative to the directory of plumb.toml, then optionally # and an export name (the default export when absent). The build graph hashes the module and what it imports; with the device, clock and seed that hash makes the snapshot's inputs (see spec/world.md).",
+      "description": "How to build a snapshot. setup names the function that builds it: a module path relative to the directory of spul.toml, then optionally # and an export name (the default export when absent). The build graph hashes the module and what it imports; with the device, clock and seed that hash makes the snapshot's inputs (see spec/world.md).",
       "type": "object",
       "required": ["setup"],
       "properties": {
@@ -270,7 +270,7 @@
       ]
     },
     "Redact": {
-      "description": "Values Plumb replaces with RedactedValue at capture, before a tape or a timeline body is written: header values by name (compared without regard to case, cookies included), URL query parameters by name, and fields of JSON and form-urlencoded bodies. A field with no dot matches that name anywhere in the body; a dotted path (card.number) matches from the root, crossing arrays item by item. fill names, for a redacted request header, the environment variable whose value contract.check sends in its place when it replays the request to a real service. spec/world.md says what is not covered.",
+      "description": "Values Spul replaces with RedactedValue at capture, before a tape or a timeline body is written: header values by name (compared without regard to case, cookies included), URL query parameters by name, and fields of JSON and form-urlencoded bodies. A field with no dot matches that name anywhere in the body; a dotted path (card.number) matches from the root, crossing arrays item by item. fill names, for a redacted request header, the environment variable whose value contract.check sends in its place when it replays the request to a real service. spec/world.md says what is not covered.",
       "type": "object",
       "properties": {
         "headers": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$" } },
@@ -286,7 +286,7 @@
     },
     "RedactedValue": {
       "description": "What a redacted header value or field holds, in tapes and timelines alike, so replay and divergence still match it.",
-      "const": "plumb:redacted"
+      "const": "spul:redacted"
     },
     "Tape": {
       "description": "One test's recorded traffic, in <package>/<tapes.dir>/<suite>/<test>.json. In replay, each request is answered by the first unused entry with the same method, URL and body, or else the first with the same method and URL.",
@@ -301,7 +301,7 @@
       "additionalProperties": false
     },
     "TapeProvenance": {
-      "description": "Where a tape entry answered by a service came from: the service that answered it, the dependency hash of the code of the slice it was recorded in (every service in it, since the answer can depend on each), and whether a person has accepted it. A change to that code makes the entry stale: Plumb re-records the test's tape from a slice run, and its new service entries are provisional until accepted in review. Entries from other sources have no provenance.",
+      "description": "Where a tape entry answered by a service came from: the service that answered it, the dependency hash of the code of the slice it was recorded in (every service in it, since the answer can depend on each), and whether a person has accepted it. A change to that code makes the entry stale: Spul re-records the test's tape from a slice run, and its new service entries are provisional until accepted in review. Entries from other sources have no provenance.",
       "type": "object",
       "required": ["service", "code", "status"],
       "properties": {

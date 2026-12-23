@@ -7,10 +7,10 @@
 // job left running. A failed job waits for retryFailed, which the service
 // runs on a schedule (its periodic work), up to MAX_ATTEMPTS attempts.
 //
-// Each job is reported to Plumb's service probe with job("jobs", kind, id):
+// Each job is reported to Spul's service probe with job("jobs", kind, id):
 // queued once it is due, then run through it, so a job is work while it
 // waits and while it runs, and runs in the trace it was queued in. Without
-// Plumb the report only runs the job.
+// Spul the report only runs the job.
 import type pg from "pg";
 import { job, type Job } from "../../../../probe/node/src/index.ts";
 

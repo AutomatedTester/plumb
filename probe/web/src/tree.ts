@@ -9,13 +9,13 @@
 // (a node that is rendered but cannot really be seen, being zero-size,
 // transparent, clipped, off the page or covered, is "hidden"), focusability
 // and the actions a user can take, in the vocabulary documented in
-// crates/plumb-semantic, plus change notifications as versioned diffs.
+// crates/spul-semantic, plus change notifications as versioned diffs.
 //
 // Deliberate departures from the snapshot: an editable root (contenteditable)
 // is a textbox, a file input is a button, and date, time and colour inputs
 // are textboxes. Chromium's own tree differs on the first and last (it calls
 // an editable root generic and gives date inputs their own roles); the
-// cross-check (crates/plumb-semantic, web::cross_check) explains each
+// cross-check (crates/spul-semantic, web::cross_check) explains each
 // difference through `explain` and `identify` below. Each browser's tree
 // differs in its own places, and each reason is given only for the browser
 // it was seen in, so no browser's quirk excuses a wrong tree in another.
@@ -104,7 +104,7 @@ export interface TreeProbe {
   stop(): void;
 }
 
-/** Input types Plumb reports as textboxes although ARIA gives them no role. */
+/** Input types Spul reports as textboxes although ARIA gives them no role. */
 const TEXTLIKE_INPUTS = new Set(["date", "datetime-local", "month", "week", "time", "color"]);
 
 /** Known reasons the probe's node differs from the browser's own tree. */
@@ -123,10 +123,10 @@ function departure(
   }
   if (kind === "role") {
     if (role === "textbox" && isEditableRoot(el)) {
-      return "Plumb reports an editable region as a textbox; the browser calls it generic";
+      return "Spul reports an editable region as a textbox; the browser calls it generic";
     }
     if (role === "textbox" && t === "input" && TEXTLIKE_INPUTS.has((el as HTMLInputElement).type)) {
-      return "Plumb reports date, time and colour inputs as textboxes; the browser has its own roles";
+      return "Spul reports date, time and colour inputs as textboxes; the browser has its own roles";
     }
     if (role === "button" && t === "summary") {
       return "the browser gives a summary its own disclosure role";
@@ -139,7 +139,7 @@ function departure(
     }
     const modal = el.ownerDocument.querySelector(":modal");
     if (hidden && modal && !contains(modal, el)) {
-      return "the browser leaves content behind a modal dialog out of its tree; Plumb marks it hidden";
+      return "the browser leaves content behind a modal dialog out of its tree; Spul marks it hidden";
     }
     return null;
   }
@@ -161,7 +161,7 @@ function departure(
 
 /**
  * Where Firefox's own tree differs from the probe's, found by running the
- * fixtures in crates/plumb-semantic against Firefox 162.
+ * fixtures in crates/spul-semantic against Firefox 162.
  */
 function firefoxDeparture(el: Element, role: string, kind: "role" | "name", name: string): string | null {
   const t = tag(el);
@@ -229,7 +229,7 @@ function browserOnly(el: Element, browser: Browser): string | null {
     if (tag(host) === "input" && TEXTLIKE_INPUTS.has((host as HTMLInputElement).type)) {
       return "the browser lists the parts of a date, time or colour input's own controls";
     }
-    return "Plumb cannot see into closed shadow roots";
+    return "Spul cannot see into closed shadow roots";
   }
   if (tag(el) === "form" && !["aria-label", "aria-labelledby", "title"].some((a) => el.hasAttribute(a))) {
     return "ARIA gives a form without a name no role; the browser still calls it form";
@@ -358,7 +358,7 @@ function deepActive(doc: Document): Element | null {
   return a;
 }
 
-/** The states Plumb reports: the snapshot's ARIA states plus its own. */
+/** The states Spul reports: the snapshot's ARIA states plus its own. */
 function statesOf(
   el: Element,
   role: string,
@@ -493,8 +493,8 @@ class Builder {
     const html = this.doc.documentElement;
     if (!html) return root;
     this.findShadowRoots(html);
-    // Every rendered element, so Plumb can keep unnamed controls the default
-    // snapshot would prune; Plumb prunes plain unnamed wrappers itself.
+    // Every rendered element, so Spul can keep unnamed controls the default
+    // snapshot would prune; Spul prunes plain unnamed wrappers itself.
     const snapshot = accessibilitySnapshot(this.doc, { interestingOnly: false });
     this.collect(snapshot);
     root.children = this.children(snapshot, html, "n0", new Map());
@@ -584,7 +584,7 @@ class Builder {
         value = collapse((el as HTMLElement).innerText);
         leaf = true;
       } else if (tag(el) === "input") {
-        // Date, time and colour inputs have no ARIA role; Plumb treats them
+        // Date, time and colour inputs have no ARIA role; Spul treats them
         // as text fields holding their value.
         role = "textbox";
         value = (el as HTMLInputElement).value;
@@ -830,7 +830,7 @@ export function createTreeProbe(doc: Document, send: (m: ProbeMessage) => void):
 }
 
 // ---------------------------------------------------------------------------
-// Diffing: the same rules as crates/plumb-semantic/src/diff.rs.
+// Diffing: the same rules as crates/spul-semantic/src/diff.rs.
 
 function walk(n: TreeNode, out: TreeNode[] = []): TreeNode[] {
   out.push(n);

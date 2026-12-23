@@ -1,6 +1,6 @@
 # Platforms
 
-Plumb drives web apps in a browser today. This file sets the parts of the
+Spul drives web apps in a browser today. This file sets the parts of the
 contract that would otherwise take the shape of the web, so native apps on
 Android and iOS can come later without changing them. The shapes are in
 [`protocol.schema.json`](protocol.schema.json) and
@@ -73,25 +73,25 @@ else. The payload is delivered as its JSON text, so `event.data.json()`
 returns it on web; native drivers put it in the platform's data fields.
 
 An event the platform has none of fails with `invalid_params`, whose
-`choices` list the events it has. An event the platform has but Plumb
+`choices` list the events it has. An event the platform has but Spul
 cannot send there yet fails with `not_implemented`, a tool error, never
 the app's failure. WebDriver BiDi has no command for page visibility or
-push today, so on web Plumb sends `background` and `foreground` by
+push today, so on web Spul sends `background` and `foreground` by
 switching the active browsing context, and `push` only where the browser
 offers a way to deliver one; elsewhere they fail with `not_implemented`.
 
 ### Settling, the clock and the timeline
 
-Plumb records each event on the action stream before the app reacts
-(`LifecycleBody`: `source: "plumb"`, `event: "lifecycle"`, `kind`), with
+Spul records each event on the action stream before the app reacts
+(`LifecycleBody`: `source: "spul"`, `event: "lifecycle"`, `kind`), with
 the next action id as its `cause`, so the app's reaction is traced to it
 ([services.md](services.md)) and divergence sees it as an input like any
 action. Replay and `session.fork` send it again at the same point, and
 `session.promote` writes it as a `session.lifecycle(...)` step.
 
 The top-level document's probe marks the event with a `lifecycle` busy
-([probe.md](probe.md)), and Plumb settles on the idle after it. A push
-runs in a service worker, which has no probe: Plumb answers once the
+([probe.md](probe.md)), and Spul settles on the idle after it. A push
+runs in a service worker, which has no probe: Spul answers once the
 worker's handler has finished and the page is idle. The virtual clock
 does not move on its own while the page is hidden, as at any other time.
 
@@ -102,5 +102,5 @@ until `foreground` starts the app again.
 ## Changing it
 
 A new platform, owner or lifecycle event is a contract change: the
-schema, the Rust types in `crates/plumb-protocol` and the TypeScript types
+schema, the Rust types in `crates/spul-protocol` and the TypeScript types
 in `client/ts` change together, and tests check that their lists match.

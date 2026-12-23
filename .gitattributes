@@ -1,4 +1,4 @@
-# plumb init writes these: reviews show them folded.
-/.agents/skills/plumb-*/** linguist-generated
-/.claude/skills/plumb-*/** linguist-generated
-/.claude/agents/plumb-*.md linguist-generated
+# spul init writes these: reviews show them folded.
+/.agents/skills/spul-*/** linguist-generated
+/.claude/skills/spul-*/** linguist-generated
+/.claude/agents/spul-*.md linguist-generated

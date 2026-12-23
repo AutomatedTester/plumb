@@ -1,10 +1,10 @@
 // The components a test can mount alone: the [components] table of
-// plumb.toml, mirroring spec/components.schema.json. See
+// spul.toml, mirroring spec/components.schema.json. See
 // spec/components.md.
 
 /** One component that component.mount can mount alone in a harness page. */
 export interface Component {
-  /** The file that exports it, relative to plumb.toml. */
+  /** The file that exports it, relative to spul.toml. */
   module: string;
   /** The export's name; default when absent. */
   export?: string;
@@ -16,7 +16,7 @@ export interface Component {
   tests?: string[];
 }
 
-/** The [components] table, as it sits in plumb.toml. */
+/** The [components] table, as it sits in spul.toml. */
 export interface ComponentsConfig {
   components?: Record<string, Component>;
 }

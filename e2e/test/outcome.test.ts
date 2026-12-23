@@ -1,15 +1,15 @@
-// A tool error is never a pass or a fail: the harness must tell Plumb's own
+// A tool error is never a pass or a fail: the harness must tell Spul's own
 // failures apart from the live view's.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PlumbError, PlumbFailure, PlumbToolError, type ErrorKind } from "../../client/ts/src/index.ts";
+import { SpulError, SpulFailure, SpulToolError, type ErrorKind } from "../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../src/outcome.ts";
 
 const protocolError = (kind: ErrorKind) =>
-  new PlumbError({ code: -32000, message: `${kind} happened`, data: { kind, candidates: [], next: [] } });
+  new SpulError({ code: -32000, message: `${kind} happened`, data: { kind, candidates: [], next: [] } });
 
 test("tool errors and daemon stubs are tool errors", () => {
-  assert.equal(toolErrorOf(new PlumbToolError("browser gone")), "browser gone");
+  assert.equal(toolErrorOf(new SpulToolError("browser gone")), "browser gone");
   assert.equal(toolErrorOf(protocolError("tool_error")), "tool_error happened");
   assert.equal(toolErrorOf(protocolError("not_implemented")), "not_implemented happened");
   assert.equal(toolErrorOf(protocolError("not_idle")), "not_idle happened");
@@ -21,7 +21,7 @@ test("a capability the session was not granted is a tool error, not the app's fa
 });
 
 test("failures and locator errors are the app's, so they fail the test", () => {
-  assert.equal(toolErrorOf(new PlumbFailure("no heading")), undefined);
+  assert.equal(toolErrorOf(new SpulFailure("no heading")), undefined);
   assert.equal(toolErrorOf(protocolError("not_found")), undefined);
   assert.equal(toolErrorOf(protocolError("ambiguous")), undefined);
   assert.equal(toolErrorOf(new Error("assertion")), undefined);
@@ -58,8 +58,8 @@ test("a run with no frame names only the run", async () => {
 
 test("the note says where to open the frame in the live view", () => {
   assert.equal(
-    evidenceNote({ run: "r-7", frame: 4, tree: 5 }, "/work/plumb"),
-    "evidence: run r-7, frame event 4, tree event 5; open it with `plumb view` in /work/plumb at #run=r-7&event=5",
+    evidenceNote({ run: "r-7", frame: 4, tree: 5 }, "/work/spul"),
+    "evidence: run r-7, frame event 4, tree event 5; open it with `spul view` in /work/spul at #run=r-7&event=5",
   );
   assert.equal(evidenceNote({ run: "r-7" }), "evidence: run r-7 (no frame recorded)");
   assert.equal(

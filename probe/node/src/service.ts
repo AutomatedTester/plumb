@@ -20,7 +20,7 @@ import { instrumentPg, type QueryBody, type QueryProbe } from "./pg.ts";
 import { connect as wsConnect, type Socket } from "./ws.ts";
 import { Work, type WorkItem } from "./work.ts";
 
-export const PROBE_NAME = "@plumb/probe-node";
+export const PROBE_NAME = "@spul/probe-node";
 export const PROBE_VERSION = "0.1.0";
 /** How long the probe waits for the daemon before letting the service run without it. */
 export const CONNECT_TIMEOUT_MS = 10_000;
@@ -35,7 +35,7 @@ export interface Welcome {
   periodic: Array<{ name: string; every_ms: number }>;
 }
 
-/** What the application can call: `globalThis.__plumbService`. */
+/** What the application can call: `globalThis.__spulService`. */
 export interface ServiceApi {
   /**
    * Declares work the probe cannot see for itself. The function it returns
@@ -52,7 +52,7 @@ export interface ServiceApi {
   readonly connected: boolean;
 }
 
-const API_KEY = "__plumbService";
+const API_KEY = "__spulService";
 
 /** The API with no daemon: declaring work does nothing. */
 function idleApi(): ServiceApi {
@@ -81,9 +81,9 @@ export interface Probe {
 export async function start(options: StartOptions): Promise<Probe | undefined> {
   const g = globalThis as Record<string, unknown>;
   g[API_KEY] = idleApi();
-  const url = options.env.PLUMB_PROBE_URL;
-  const token = options.env.PLUMB_PROBE_TOKEN;
-  const service = options.env.PLUMB_SERVICE;
+  const url = options.env.SPUL_PROBE_URL;
+  const token = options.env.SPUL_PROBE_TOKEN;
+  const service = options.env.SPUL_SERVICE;
   if (!url || !token || !service) return undefined;
   // A worker thread shares its process's pid, and Node.js runs --import in
   // it too; the main thread's probe is the process's, and covers its
@@ -118,7 +118,7 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
   } catch (e) {
     // The service runs on without the probe rather than fail to start.
     socket.close();
-    process.emitWarning(`the Plumb service probe could not install: ${e instanceof Error ? e.message : String(e)}`);
+    process.emitWarning(`the Spul service probe could not install: ${e instanceof Error ? e.message : String(e)}`);
     return undefined;
   }
 }

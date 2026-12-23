@@ -1,7 +1,7 @@
 // Setup functions for the snapshots the e2e suite's tests start from. Each
 // builds browser state through the live view, as a person would, in the
 // session it is given; the harness then saves it with snapshot.save. The
-// root plumb.toml names them in [world.snapshots], and the build graph
+// root spul.toml names them in [world.snapshots], and the build graph
 // hashes this module and what it imports into each snapshot's inputs.
 import { expect, type Session } from "../../client/ts/src/index.ts";
 import { LiveView } from "../src/liveview.ts";

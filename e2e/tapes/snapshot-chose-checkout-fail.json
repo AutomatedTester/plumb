@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::snapshot chose-checkout-fail",
+  "test": "@spul/e2e::snapshot chose-checkout-fail",
   "recorded_at": "2026-12-22T11:35:28Z",
   "entries": [
     {

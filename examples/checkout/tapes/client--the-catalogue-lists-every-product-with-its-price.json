@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: the catalogue lists every product with its price",
+  "test": "@spul/checkout::client: the catalogue lists every product with its price",
   "recorded_at": "2026-12-23T08:37:03Z",
   "entries": [
     {

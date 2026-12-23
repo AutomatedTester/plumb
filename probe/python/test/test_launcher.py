@@ -25,7 +25,7 @@ os.environ["LAUNCHER_SITE"] = "ran"
 
 APP = """
 import os, sys
-print(os.environ.get("LAUNCHER_SITE"), "plumb_probe._service" in sys.modules)
+print(os.environ.get("LAUNCHER_SITE"), "spul_probe._service" in sys.modules)
 print(os.environ["PYTHONPATH"].split(os.pathsep)[:2] == [%r, %r])
 """
 
@@ -37,7 +37,7 @@ def test_a_launcher_that_puts_its_sitecustomize_first_and_execs_keeps_the_probe_
     (launcher / "sitecustomize.py").write_text(textwrap.dedent(THEIRS))
     app = tmp_path / "app.py"
     app.write_text(textwrap.dedent(APP % (SRC, str(launcher))))
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPUL_")}
     env["PYTHONPATH"] = SRC
     out = subprocess.run(
         [sys.executable, str(launcher / "launch.py"), str(app)],
@@ -61,7 +61,7 @@ def test_an_exec_with_its_own_environment_keeps_the_probe_first_too(tmp_path):
         """
         % str(app)
     )
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPUL_")}
     env["PYTHONPATH"] = SRC
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, env=env)
     assert out.returncode == 0, out.stderr
@@ -76,7 +76,7 @@ def test_an_exec_that_drops_pythonpath_is_left_alone(tmp_path):
         os.execve(sys.executable, [sys.executable, "-c", "import os; print(os.environ.get('PYTHONPATH'))"], env)
         """
     )
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPUL_")}
     env["PYTHONPATH"] = SRC
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, env=env)
     assert out.returncode == 0, out.stderr
@@ -93,7 +93,7 @@ os.environ["PYTHONPATH"] = os.pathsep.join([here, os.environ.get("PYTHONPATH", "
 
 PARENT = """
 import os, subprocess, sys
-child = "import sys; print('child', 'plumb_probe._service' in sys.modules)"
+child = "import sys; print('child', 'spul_probe._service' in sys.modules)"
 print(subprocess.run([sys.executable, "-c", child], capture_output=True, text=True).stdout.strip())
 """
 
@@ -105,7 +105,7 @@ def test_a_child_the_service_starts_loads_the_probe_after_a_launcher_put_its_dir
     (launcher / "sitecustomize.py").write_text(textwrap.dedent(THEIRS_AGAIN))
     app = tmp_path / "app.py"
     app.write_text(textwrap.dedent(PARENT))
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPUL_")}
     env["PYTHONPATH"] = SRC
     out = subprocess.run(
         [sys.executable, str(launcher / "launch.py"), str(app)], capture_output=True, text=True, timeout=20, env=env

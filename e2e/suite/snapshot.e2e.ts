@@ -1,4 +1,4 @@
-// @live plumb-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a real daemon driving Chrome over BiDi).
+// @live spul-daemon: the daemon this suite talks to (simulated, the Rust mock server, or a real daemon driving Chrome over BiDi).
 // The starting state of a run: the snapshot it was restored from, if any.
 import { expect } from "../../client/ts/src/index.ts";
 import { liveViewSuite, test } from "../src/harness.ts";

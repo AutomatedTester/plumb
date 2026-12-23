@@ -1,0 +1,342 @@
+//! JUnit XML, the machine format both `cargo nextest` and `node --test`
+//! report in, read into run items.
+
+use std::time::Duration;
+
+use spul_protocol::{
+    protocol::{ItemOutcome, RunItem},
+    tool::{ToolError, ToolResult},
+};
+
+/// Reads every `<testcase>` in the document, however deeply its suites
+/// nest. Items are named `classname::name`, or just `name` when the case
+/// has no class name.
+pub fn parse(xml: &str) -> ToolResult<Vec<RunItem>> {
+    parse_named(xml, |case| match case.class {
+        Some(class) if !class.is_empty() => format!("{class}::{}", case.name),
+        _ => case.name.to_string(),
+    })
+}
+
+/// How long each `<testcase>` took, by the name [`parse`] gives it. A case
+/// that does not say is left out.
+pub fn times(xml: &str) -> ToolResult<Vec<(String, Duration)>> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| ToolError::Internal(format!("unreadable JUnit report: {e}")))?;
+    let cases = doc.descendants().filter(|n| n.has_tag_name("testcase"));
+    Ok(cases
+        .filter_map(|case| {
+            let secs: f64 = case.attribute("time")?.parse().ok()?;
+            let took = Duration::try_from_secs_f64(secs).ok()?;
+            let name = case.attribute("name").unwrap_or_default();
+            Some(match case.attribute("classname") {
+                Some(class) if !class.is_empty() => (format!("{class}::{name}"), took),
+                _ => (name.to_string(), took),
+            })
+        })
+        .collect())
+}
+
+/// What a test case is called in the report.
+#[derive(Debug, Clone, Copy)]
+pub struct Case<'a> {
+    pub class: Option<&'a str>,
+    /// Names of the `<testsuite>`s nested below the root `<testsuites>`,
+    /// outermost first.
+    pub suites: &'a [&'a str],
+    pub name: &'a str,
+}
+
+/// Like [`parse`], naming each item with `item_name`.
+pub fn parse_named(xml: &str, item_name: impl Fn(Case) -> String) -> ToolResult<Vec<RunItem>> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| ToolError::Internal(format!("unreadable JUnit report: {e}")))?;
+    let items = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("testcase"))
+        .map(|case| {
+            let mut suites: Vec<&str> = case
+                .ancestors()
+                .filter(|a| a.has_tag_name("testsuite"))
+                .filter_map(|a| a.attribute("name"))
+                .collect();
+            suites.reverse();
+            let name = item_name(Case {
+                class: case.attribute("classname"),
+                suites: &suites,
+                name: case.attribute("name").unwrap_or_default(),
+            });
+            let child = |tag: &str| case.children().find(|c| c.has_tag_name(tag));
+            let (outcome, reason) = if let Some(f) = child("failure").or_else(|| child("error")) {
+                let output = [Some(f), child("system-err"), child("system-out")];
+                (
+                    ItemOutcome::Fail,
+                    Some(reason(f, output.into_iter().flatten())),
+                )
+            } else if let Some(s) = child("skipped") {
+                // Node writes `true` for a test skipped without a reason.
+                let why = s.attribute("message").map(str::trim);
+                let why = why.filter(|m| !m.is_empty() && *m != "true");
+                (ItemOutcome::Skipped, why.map(str::to_owned))
+            } else {
+                (ItemOutcome::Pass, None)
+            };
+            RunItem {
+                name,
+                outcome,
+                reason,
+            }
+        })
+        .collect();
+    Ok(items)
+}
+
+/// The failure's message, or the first non-blank line of its text. A
+/// message that only says where a test panicked (nextest's) gets the
+/// panic's message from `output`, the failure's text and the test's
+/// captured output (up to its backtrace or backtrace note, on one line), so a reason
+/// says why as well as where.
+fn reason<'a, 'i: 'a>(
+    n: roxmltree::Node<'a, 'i>,
+    output: impl Iterator<Item = roxmltree::Node<'a, 'i>>,
+) -> String {
+    let Some(m) = n
+        .attribute("message")
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    else {
+        return n
+            .text()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("failed")
+            .to_string();
+    };
+    if !m.contains(" panicked at ") {
+        return m.to_string();
+    }
+    let header = format!("{m}:");
+    for node in output {
+        let text = node.text().unwrap_or_default();
+        let mut lines = text.lines().map(str::trim);
+        if lines.any(|l| l == header) {
+            let why: Vec<&str> = lines
+                .take_while(|l| {
+                    *l != "stack backtrace:"
+                        && !(l.starts_with("note: ") && l.contains("RUST_BACKTRACE"))
+                })
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !why.is_empty() {
+                return clip(&format!("{m}: {}", why.join(" ")));
+            }
+        }
+    }
+    m.to_string()
+}
+
+/// The most of a panic message a reason keeps.
+const MAX_REASON: usize = 2000;
+
+/// `reason`, cut at [`MAX_REASON`] bytes on a character boundary.
+fn clip(reason: &str) -> String {
+    if reason.len() <= MAX_REASON {
+        return reason.to_string();
+    }
+    let mut end = MAX_REASON;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &reason[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, outcome: ItemOutcome, reason: Option<&str>) -> RunItem {
+        RunItem {
+            name: name.into(),
+            outcome,
+            reason: reason.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn reads_a_nextest_report() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="3" failures="1" errors="0">
+  <testsuite name="spul-build" tests="3" disabled="0" errors="0" failures="1">
+    <testcase name="graph::tests::ok" classname="spul-build" timestamp="x" time="0.001"/>
+    <testcase name="graph::tests::bad" classname="spul-build" time="0.002">
+      <failure message="thread panicked at src/graph.rs:1:1" type="test failure">long output</failure>
+      <system-out>out</system-out>
+    </testcase>
+    <testcase name="graph::tests::later" classname="spul-build" time="0">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![
+                item("spul-build::graph::tests::ok", ItemOutcome::Pass, None),
+                item(
+                    "spul-build::graph::tests::bad",
+                    ItemOutcome::Fail,
+                    Some("thread panicked at src/graph.rs:1:1")
+                ),
+                item(
+                    "spul-build::graph::tests::later",
+                    ItemOutcome::Skipped,
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_how_long_each_case_took() {
+        let xml = r#"<testsuites><testsuite name="a">
+    <testcase name="x::ok" classname="a" time="1.5"/>
+    <testcase name="bare" time="0.002"/>
+    <testcase name="silent" classname="a"/>
+    <testcase name="odd" classname="a" time="-1"/>
+</testsuite></testsuites>"#;
+        assert_eq!(
+            times(xml).unwrap(),
+            [
+                ("a::x::ok".to_string(), Duration::from_millis(1500)),
+                ("bare".to_string(), Duration::from_millis(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_names_its_message_not_only_where_it_happened() {
+        // nextest's message is only the panic's location; the panic's own
+        // message follows it in the captured output, up to the note.
+        let xml = r#"<testsuites><testsuite name="spul-browser">
+    <testcase name="browser::profile_goes" classname="spul-browser">
+      <failure message="thread 'profile_goes' (12) panicked at tests/browser.rs:394:5" type="test failure">
+running 1 test
+thread 'profile_goes' (12) panicked at tests/browser.rs:394:5:
+the profile is still there after 30s: /tmp/x
+left: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</failure>
+    </testcase>
+    <testcase name="browser::silent" classname="spul-browser">
+      <failure message="thread 'silent' (13) panicked at tests/browser.rs:9:1" type="test failure">no panic text here</failure>
+    </testcase>
+  </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![
+                item(
+                    "spul-browser::browser::profile_goes",
+                    ItemOutcome::Fail,
+                    Some(
+                        "thread 'profile_goes' (12) panicked at tests/browser.rs:394:5: \
+                         the profile is still there after 30s: /tmp/x left: []"
+                    )
+                ),
+                item(
+                    "spul-browser::browser::silent",
+                    ItemOutcome::Fail,
+                    Some("thread 'silent' (13) panicked at tests/browser.rs:9:1")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_message_stops_before_its_backtrace() {
+        let xml = r#"<testsuites><testsuite name="x">
+    <testcase name="t" classname="x">
+      <failure message="thread 't' (1) panicked at src/lib.rs:2:13">thread 't' (1) panicked at src/lib.rs:2:13:
+boom
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.</failure>
+    </testcase>
+  </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![item(
+                "x::t",
+                ItemOutcome::Fail,
+                Some("thread 't' (1) panicked at src/lib.rs:2:13: boom")
+            )]
+        );
+    }
+
+    #[test]
+    fn reads_a_node_test_report_with_nested_suites() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="client" time="0.1" tests="2" failures="1" skipped="0" hostname="h">
+    <testcase name="sends a request" time="0.01" classname="test"/>
+    <testsuite name="errors" tests="1">
+      <testcase name="rejects junk" time="0.01" classname="test">
+        <failure type="testCodeFailure" message="Expected values to be equal">
+[Error [ERR_TEST_FAILURE]: Expected values to be equal]
+        </failure>
+      </testcase>
+    </testsuite>
+  </testsuite>
+  <testcase name="top level" time="0.01" classname="test"/>
+</testsuites>"#;
+        let items = parse(xml).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                item("test::sends a request", ItemOutcome::Pass, None),
+                item(
+                    "test::rejects junk",
+                    ItemOutcome::Fail,
+                    Some("Expected values to be equal")
+                ),
+                item("test::top level", ItemOutcome::Pass, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_can_include_the_enclosing_suites() {
+        let xml = r#"<testsuites>
+          <testsuite name="X"><testcase name="same" classname="test"/></testsuite>
+          <testsuite name="Y"><testsuite name="inner"><testcase name="same" classname="test"/></testsuite></testsuite>
+          <testcase name="top" classname="test"/>
+        </testsuites>"#;
+        let items = parse_named(xml, |case| {
+            let mut parts: Vec<&str> = case.suites.to_vec();
+            parts.push(case.name);
+            parts.join(" > ")
+        })
+        .unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["X > same", "Y > inner > same", "top"]);
+    }
+
+    #[test]
+    fn an_error_element_fails_and_falls_back_to_its_text() {
+        let xml = r#"<testsuites><testsuite name="s">
+            <testcase name="t"><error>
+              boom
+              more
+            </error></testcase>
+        </testsuite></testsuites>"#;
+        assert_eq!(
+            parse(xml).unwrap(),
+            vec![item("t", ItemOutcome::Fail, Some("boom"))]
+        );
+    }
+
+    #[test]
+    fn junk_is_a_tool_error() {
+        assert!(matches!(parse("<testsuites"), Err(ToolError::Internal(_))));
+    }
+}

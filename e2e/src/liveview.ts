@@ -11,7 +11,7 @@ export class LiveView {
     this.session = session;
   }
 
-  title(): Element { return this.session.app.heading("Plumb live view"); }
+  title(): Element { return this.session.app.heading("Spul live view"); }
   runs(): Element { return this.session.app.navigation("Runs"); }
   run(id: string): Element { return this.runs().button(id); }
   runHeading(id: string): Element { return this.session.app.heading(`Run ${id}`); }
@@ -43,7 +43,7 @@ export class LiveView {
   showDivergentEvent(baseline: string, seq: number): Element { return this.divergence(baseline).button(`Show event ${seq}`); }
   divergenceFrame(baseline: string, name: string): Element { return this.divergence(baseline).img(name); }
 
-  /** One process's lane: `browser`, `plumb` or `service:<name>`. */
+  /** One process's lane: `browser`, `spul` or `service:<name>`. */
   lane(process: string): Element { return this.session.app.region("Processes").list(`Lane of ${process}`); }
   /** An event in its process's lane, by its number and what it was. */
   laneEvent(process: string, seq: number, text: string): Element { return this.lane(process).button(`${seq}: ${text}`); }

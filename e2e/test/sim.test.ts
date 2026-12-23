@@ -3,7 +3,7 @@
 // be schema-valid and its errors actionable, or the suite proves nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PlumbError, Session, expect, PlumbFailure } from "../../client/ts/src/index.ts";
+import { SpulError, Session, expect, SpulFailure } from "../../client/ts/src/index.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
@@ -31,13 +31,13 @@ test("tapping a button dispatches its message and re-renders", async () => {
 
 test("a locator that matches nothing is a not_found error", async () => {
   const s = await start();
-  await assert.rejects(s.app.button("Nope").tap(), (e: unknown) => e instanceof PlumbError && e.kind === "not_found");
+  await assert.rejects(s.app.button("Nope").tap(), (e: unknown) => e instanceof SpulError && e.kind === "not_found");
 });
 
 test("an ambiguous locator lists every candidate", async () => {
   const s = await start("http://liveview.test/#run=checkout-pass");
   await assert.rejects(s.app.button().tap(), (e: unknown) => {
-    assert.ok(e instanceof PlumbError);
+    assert.ok(e instanceof SpulError);
     assert.equal(e.kind, "ambiguous");
     assert.ok(e.candidates.length > 5);
     return true;
@@ -46,13 +46,13 @@ test("an ambiguous locator lists every candidate", async () => {
 
 test("tapping something with no action is not_actionable", async () => {
   const s = await start("http://liveview.test/#run=checkout-pass");
-  await assert.rejects(s.app.heading("Run checkout-pass").tap(), (e: unknown) => e instanceof PlumbError && e.kind === "not_actionable");
+  await assert.rejects(s.app.heading("Run checkout-pass").tap(), (e: unknown) => e instanceof SpulError && e.kind === "not_actionable");
 });
 
 test("state assertions check name and fail with a reason", async () => {
   const s = await start();
-  await expect(s.app.heading("Plumb live view")).toHaveName("Plumb live view");
-  await assert.rejects(expect(s.app.heading("Plumb live view")).toBeHidden(), PlumbFailure);
+  await expect(s.app.heading("Spul live view")).toHaveName("Spul live view");
+  await assert.rejects(expect(s.app.heading("Spul live view")).toBeHidden(), SpulFailure);
   await assert.rejects(expect(s.app.heading("Missing")).toBeVisible(), /no heading "Missing"/);
 });
 
@@ -65,12 +65,12 @@ test("history assertions see the session's actions", async () => {
   const event = s.app.table("Events").button("Event 3");
   await event.tap();
   await s.history.before(run, event);
-  await assert.rejects(s.history.never(run), PlumbFailure);
+  await assert.rejects(s.history.never(run), SpulFailure);
 });
 
 test("intents the live view has no use for are not_implemented", async () => {
   const s = await start();
-  await assert.rejects(s.app.button("checkout-pass").hover(), (e: unknown) => e instanceof PlumbError && e.kind === "not_implemented");
+  await assert.rejects(s.app.button("checkout-pass").hover(), (e: unknown) => e instanceof SpulError && e.kind === "not_implemented");
 });
 
 test("every answer and error is schema-valid", async () => {
@@ -81,7 +81,7 @@ test("every answer and error is schema-valid", async () => {
   ajv.addSchema(read("protocol.schema.json"));
   ajv.addSchema(read("timeline.schema.json"));
   const valid = (def: string, value: unknown) => {
-    const fn = ajv.getSchema(`https://plumb.dev/spec/protocol.schema.json#/$defs/${def}`)!;
+    const fn = ajv.getSchema(`https://spul.dev/spec/protocol.schema.json#/$defs/${def}`)!;
     assert.ok(fn(value), `${def}: ${JSON.stringify(fn.errors)}`);
   };
   const sim = new SimDaemon();
@@ -94,7 +94,7 @@ test("every answer and error is schema-valid", async () => {
     await sim.call("assert.history", { session: "s", predicate: "once", subject: { stream: "action", locator: { role: "button", name: "Event 1" } } }),
   );
   await assert.rejects(sim.call("act.perform", { session: "s", intent: "tap", locator: { role: "button" } }), (e: unknown) => {
-    assert.ok(e instanceof PlumbError);
+    assert.ok(e instanceof SpulError);
     valid("Error", { code: e.code, message: e.message, data: { kind: e.kind, candidates: e.candidates, next: e.next } });
     return true;
   });
@@ -112,31 +112,31 @@ setup = "s.ts#base"
 setup = "s.ts#other"
 
 [[world.overrides]]
-tests = "@plumb/e2e::themed *"
+tests = "@spul/e2e::themed *"
 snapshot = "other"
 
 [[world.overrides]]
-tests = "@plumb/e2e::plain"
+tests = "@spul/e2e::plain"
 `);
-  assert.deepEqual(of("@plumb/e2e::themed page"), { name: "other", setup: "s.ts#other" });
-  assert.deepEqual(of("@plumb/e2e::plain"), { name: "base", setup: "s.ts#base" });
+  assert.deepEqual(of("@spul/e2e::themed page"), { name: "other", setup: "s.ts#other" });
+  assert.deepEqual(of("@spul/e2e::plain"), { name: "base", setup: "s.ts#base" });
 });
 
 test("a session keeps the run chosen last only through a saved snapshot", async () => {
-  const world = `[world.snapshots.chose]\nsetup = "s.ts#chose"\n[[world.overrides]]\ntests = "@plumb/e2e::t"\nsnapshot = "chose"\n`;
+  const world = `[world.snapshots.chose]\nsetup = "s.ts#chose"\n[[world.overrides]]\ntests = "@spul/e2e::t"\nsnapshot = "chose"\n`;
   const sim = new SimDaemon(undefined, world);
-  const build = await Session.start(sim, { test: "@plumb/e2e::t" });
+  const build = await Session.start(sim, { test: "@spul/e2e::t" });
   assert.equal(build.snapshot?.restored, false);
   await build.open("http://liveview.test/#run=checkout-fail");
   await build.saveSnapshot();
   await build.end();
 
-  const plain = await Session.start(sim, { test: "@plumb/e2e::other" });
+  const plain = await Session.start(sim, { test: "@spul/e2e::other" });
   assert.equal(plain.snapshot, undefined);
   await plain.open("http://liveview.test/");
   await expect(plain.app.heading("Run checkout-fail")).toBeHidden();
 
-  const restored = await Session.start(sim, { test: "@plumb/e2e::t" });
+  const restored = await Session.start(sim, { test: "@spul/e2e::t" });
   assert.equal(restored.snapshot?.restored, true);
   await restored.open("http://liveview.test/");
   await expect(restored.app.heading("Run checkout-fail")).toBeVisible();

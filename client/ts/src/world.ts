@@ -1,4 +1,4 @@
-// The world a test runs in: the [world] table of plumb.toml and the tape
+// The world a test runs in: the [world] table of spul.toml and the tape
 // file format, mirroring spec/world.schema.json. See spec/world.md.
 
 /** A request's method (any case) and a URL glob, where * matches any run of characters. */
@@ -7,7 +7,7 @@ export interface RequestMatch {
   url: string;
 }
 
-/** At most one of body, json and file. file is relative to the directory of plumb.toml. */
+/** At most one of body, json and file. file is relative to the directory of spul.toml. */
 export type FixtureResponse = {
   status?: number;
   headers?: Record<string, string>;
@@ -51,7 +51,7 @@ export interface Device {
 }
 
 export interface SnapshotDecl {
-  /** A module path relative to plumb.toml, optionally #export. */
+  /** A module path relative to spul.toml, optionally #export. */
   setup: string;
   /** Keys of [databases] the snapshot captures with the browser state. */
   databases?: string[];
@@ -85,7 +85,7 @@ export interface Redact {
 }
 
 /** What a redacted header value or field holds. */
-export const REDACTED = "plumb:redacted";
+export const REDACTED = "spul:redacted";
 
 /** The fields a per-test override may change. */
 export interface WorldSettings {
@@ -110,7 +110,7 @@ export interface WorldOverride extends WorldSettings {
   tests: string;
 }
 
-/** The [world] table of plumb.toml. Every field is optional. */
+/** The [world] table of spul.toml. Every field is optional. */
 export interface World extends WorldSettings {
   /** "gated" by default. */
   network?: "gated" | "open";
@@ -163,7 +163,7 @@ export async function snapshotInputs(
   const v = device.viewport;
   const viewport = v ? `${v.width}x${v.height}${v.device_pixel_ratio === undefined ? "" : `@${v.device_pixel_ratio}`}` : "";
   const text = [
-    "plumb.snapshot-inputs.v1",
+    "spul.snapshot-inputs.v1",
     `setup=${setupHash}`,
     `locale=${device.locale ?? ""}`,
     `timezone=${device.timezone ?? ""}`,
@@ -181,7 +181,7 @@ async function sha256(text: string): Promise<string> {
 
 /** A database's inputs: its migrations' and seed's dependency hashes. The same as Rust's database_inputs; see spec/world.md. */
 export function databaseInputs(migrationsHash: string, seedHash?: string): Promise<string> {
-  return sha256(["plumb.database-inputs.v1", `migrations=${migrationsHash}`, `seed=${seedHash ?? ""}`].join("\n"));
+  return sha256(["spul.database-inputs.v1", `migrations=${migrationsHash}`, `seed=${seedHash ?? ""}`].join("\n"));
 }
 
 /** A snapshot's inputs with its databases' inputs folded in, by name. The same as Rust's fold_databases. */
@@ -189,5 +189,5 @@ export function foldDatabases(inputs: string, databases: Record<string, string>)
   const lines = Object.keys(databases)
     .sort()
     .map((name) => `${name}=${databases[name]}`);
-  return sha256(["plumb.snapshot-databases.v1", `inputs=${inputs}`, ...lines].join("\n"));
+  return sha256(["spul.snapshot-databases.v1", `inputs=${inputs}`, ...lines].join("\n"));
 }
