@@ -1,5 +1,5 @@
 ---
-# spul:generated sha256:37b1ed3bef3f1e94bb63e91449dc74ffddfc1a825f887eb30d6f3f85b9ae3d68
+# spul:generated sha256:07d85f05cae05b52c75158c9b426f0a67d7f7852191e5a89fbd7d736df336efd
 name: spul-test-component
 description: "Write a test that mounts one UI component alone in a real browser with Spul and drives it by role and name. Use when a change adds or touches one component."
 license: Apache-2.0

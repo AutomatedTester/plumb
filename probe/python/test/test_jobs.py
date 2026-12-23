@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from spul_probe import _http, _jobs, _service  # noqa: E402
 
-TRACE = _http.parse_traceparent("00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01")
+TRACE = _http.parse_traceparent("00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01")
 JOB = {"kind": "job", "queue": "jobs", "job": "send-receipt", "id": "7"}
 ITEM = {"kind": "job", "id": "jobs 7", "detail": "send-receipt", "trace_id": TRACE.trace_id}
 

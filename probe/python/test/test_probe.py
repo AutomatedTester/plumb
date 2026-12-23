@@ -12,7 +12,7 @@ sys.path.insert(0, SRC)
 from spul_probe._http import parse_traceparent  # noqa: E402
 from spul_probe._service import Work  # noqa: E402
 
-HEADER = "00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01"
+HEADER = "00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01"
 
 
 class TestWork:
@@ -56,13 +56,13 @@ def test_the_service_waits_on_a_library_timer_only_while_a_call_is_out():
 class TestTraceparent:
     def test_reads_w3c_trace_context(self):
         t = parse_traceparent(HEADER)
-        assert (t.header, t.trace_id, t.span_id) == (HEADER, "e57fce2c132181f13b920beb08962d01", "4c379aa17da9771c")
+        assert (t.header, t.trace_id, t.span_id) == (HEADER, "a21624277586e6a45bcb144877366f07", "fa0a615d3301a694")
         assert parse_traceparent(None) is None
-        assert parse_traceparent("00-" + "0" * 32 + "-4c379aa17da9771c-01") is None
-        assert parse_traceparent("00-e57fce2c132181f13b920beb08962d01-" + "0" * 16 + "-01") is None
+        assert parse_traceparent("00-" + "0" * 32 + "-fa0a615d3301a694-01") is None
+        assert parse_traceparent("00-a21624277586e6a45bcb144877366f07-" + "0" * 16 + "-01") is None
         assert parse_traceparent("ff" + HEADER[2:]) is None
         assert parse_traceparent(HEADER + "-extra") is None
-        assert parse_traceparent("01" + HEADER[2:] + "-extra").span_id == "4c379aa17da9771c"
+        assert parse_traceparent("01" + HEADER[2:] + "-extra").span_id == "fa0a615d3301a694"
 
 
 class TestSitecustomize:
