@@ -43,6 +43,9 @@ const GUARD = "    if (!/^[A-Z0-9]+$/.test(input.value)) return;\n";
 const DISCOUNT = "@spul/checkout::client: a discount code takes its percentage off before VAT";
 export const EMPTIES = "for (const line of lines) await setQuantity(line.sku, 0);";
 
+/** The button the branch adds, as a gap names it. */
+const ADDED = 'button "Empty cart"';
+
 /** Runs a method as a command, as an agent with a shell does. */
 async function shell<M extends "build.run" | "test.run" | "graph.gaps">(project: Project, method: M, ...args: string[]): Promise<Methods[M]["result"]> {
   const { stdout, stderr } = await project.spul([...method.split("."), ...args, "--json"]);
@@ -172,7 +175,11 @@ const gap: Task = {
       // The gaps are what no run since the base shows, so with its runs kept.
       await shell(copy, "test.run", "--selection", "affected", "--filter", TARGET);
       const { unexercised } = await shell(copy, "graph.gaps", "--base", "trunk");
-      checks.push(check("no gap is left", (unexercised ?? []).map((f) => f.line)));
+      // A new test can bring other elements to the screen, such as a Pay button
+      // with another total in its name. Those are not what the branch adds. A
+      // line about no element says that Spul could not tell.
+      const left = (unexercised ?? []).filter((f) => f.target === ADDED || !f.line.includes("no test acts on it"));
+      checks.push(check("the gap is closed", left.map((f) => f.line)));
 
       forget(copy);
       const after = await testAll(copy);

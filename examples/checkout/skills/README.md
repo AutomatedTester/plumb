@@ -73,7 +73,7 @@ project that has nothing of Spul's but what `spul init` wrote:
   divergence and fix the app, with the tests as they were.
 - **Close a gap.** A branch adds a button no test presses. The agent must
   promote a test that passes in a fresh clone and fails when the button does
-  nothing, and leave no gap.
+  nothing, and the button must no longer be a gap.
 
 The prompts name no skill and no command of Spul's. A run is judged by what
 the agent leaves and the `spul` commands it ran (`live/tasks.ts`), never by
