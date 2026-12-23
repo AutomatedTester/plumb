@@ -59,6 +59,10 @@ struct MeasureArgs {
     /// Also add each result to this file, a line of JSON each.
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
+    /// When the run that measures started, such as 2026-12-24T03:00:00Z, for
+    /// results taken in several jobs. Default: now.
+    #[arg(long, value_name = "TIME")]
+    at: Option<String>,
     /// The Spul checkout whose budgets, measurements and samples to use.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -138,7 +142,7 @@ async fn measure(args: MeasureArgs) -> Result<u8, String> {
     spul_bench::known(&config, &ids)?;
     let run = Run {
         commit: checkout::commit(&tested).await?,
-        measured_at: spul_bench::now(&ours).await?,
+        measured_at: spul_bench::now(args.at, &ours).await?,
         machine: machine::here()?,
     };
     let mut code = report::PASSED;

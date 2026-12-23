@@ -24,6 +24,10 @@ pub struct Args {
     /// Add the result to this file, a line of JSON.
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
+    /// When the run that measures started, such as 2026-12-24T03:00:00Z, for
+    /// results taken in several jobs. Default: now.
+    #[arg(long, value_name = "TIME")]
+    at: Option<String>,
     /// The checkout whose budgets to use.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -62,7 +66,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
     let runner = job.runner_name.as_deref().unwrap_or_default();
     let run = Run {
         commit: job.head_sha.clone(),
-        measured_at: crate::now(&repo).await?,
+        measured_at: crate::now(args.at, &repo).await?,
         machine: machine::kept(&machine_of(&args.artifacts, runner)?)?,
     };
     let samples = Samples {
@@ -106,7 +110,7 @@ fn slowest(jobs: &Jobs) -> Result<(&Job, f64), String> {
 
 /// The seconds since 1970 at a time as GitHub writes it, such as
 /// `2026-12-23T21:55:22Z`.
-fn seconds(time: &str) -> Option<i64> {
+pub(crate) fn seconds(time: &str) -> Option<i64> {
     let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
     let three = |text: &str, by: char| -> Option<[i64; 3]> {
         let parts: Result<Vec<i64>, _> = text.split(by).map(str::parse).collect();

@@ -97,8 +97,14 @@ pub fn places(budget: &Budget, on: Option<&[String]>, no_app: bool) -> Vec<Optio
     }
 }
 
-/// The time now, as a result gives it.
-pub async fn now(dir: &Path) -> Result<String, String> {
+/// The time a run started, as a result gives it: the one `given`, or now.
+pub async fn now(given: Option<String>, dir: &Path) -> Result<String, String> {
+    if let Some(time) = given {
+        return match ci_job::seconds(&time) {
+            Some(_) => Ok(time),
+            None => Err(format!("{time} is not a time such as 2026-12-24T03:00:00Z")),
+        };
+    }
     checkout::said("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"], dir).await
 }
 
