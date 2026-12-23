@@ -15,13 +15,16 @@ const NEEDED = ["ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"];
 const OPTIONAL = ["ANTHROPIC_SERVICE_ACCOUNT_ID", "ANTHROPIC_WORKSPACE_ID"];
 const GITHUB = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
 
-/** What no agent gets unless it signs in with it. The last two would let it
- * ask GitHub for a token of its own. */
+/** What no agent is given unless it signs in with it. The job's own variables,
+ * the last two, stay readable to a program that looks for them, so an agent
+ * that must not sign in as the job runs in one without id-token: write. */
 export const SIGN_IN = [...NEEDED, ...OPTIONAL, FILE, "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_AUTH_TOKEN", ...GITHUB];
 
 export interface Identity {
   /** The variables Claude Code signs in with. */
   variables: Record<string, string>;
+  /** Puts a new token there now, as one works once. */
+  renew: () => Promise<void>;
   stop: () => void;
 }
 
@@ -68,6 +71,7 @@ export async function identity(env: NodeJS.ProcessEnv, every = 60_000): Promise<
   const given = [...NEEDED, ...OPTIONAL].filter((name) => env[name]).map((name) => [name, env[name]!]);
   return {
     variables: { ...Object.fromEntries(given), [FILE]: file },
+    renew,
     stop: () => {
       stopped = true;
       clearTimeout(timer);

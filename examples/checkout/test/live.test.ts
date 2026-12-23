@@ -80,11 +80,15 @@ test("Claude Code signs in as the job, with a token that is always new", async (
     assert.notEqual(readFileSync(file!, "utf8"), first);
     assert.equal(asked[0], "/token?v=1&audience=https%3A%2F%2Fapi.anthropic.com Bearer job");
 
+    const now = readFileSync(file!, "utf8");
+    await signedIn.renew();
+    assert.notEqual(readFileSync(file!, "utf8"), now);
+
     Object.assign(process.env, job);
     const env = agentEnvironment({ host: claude, key: "", signIn: signedIn.variables }, "/home/agent", "/noting");
     assert.deepEqual([env["ANTHROPIC_IDENTITY_TOKEN_FILE"], env["ANTHROPIC_FEDERATION_RULE_ID"]], [file, "fdrl_1"]);
     assert.ok(!("ANTHROPIC_API_KEY" in env), "an empty key would be taken for one");
-    assert.equal(env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], undefined, "it cannot ask for a token of its own");
+    assert.equal(env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], undefined, "it is not given what asks for another");
 
     signedIn!.stop();
     assert.ok(!existsSync(file!));
@@ -95,6 +99,8 @@ test("Claude Code signs in as the job, with a token that is always new", async (
     github.close();
   }
   assert.equal(redact("sk-ant-oat01-a_b-c, eyJh.eyJi.c-d_e.", ""), "[key], [key].");
+  const line = JSON.stringify({ content: "a\neyJh.eyJi.c\n\tsk-ant-oat01-x\nsk-ant-api03-y" });
+  assert.equal(redact(line, ""), JSON.stringify({ content: "a\n[key]\n\t[key]\n[key]" }), "in a transcript, which is JSON");
 });
 
 test("each spul command is noted on a line of its own", async () => {

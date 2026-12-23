@@ -19,8 +19,13 @@ if (!host) {
   console.error(`usage: node live/live.ts <${Object.keys(HOSTS).join("|")}> [model]`);
   process.exit(2);
 }
+function cannotTell(error: unknown): never {
+  console.error(String(error));
+  process.exit(3);
+}
+
 const key = process.env[host.key]?.trim() ?? "";
-const signedIn = key === "" && name === "claude" ? await identity(process.env) : undefined;
+const signedIn = key === "" && name === "claude" ? await identity(process.env).catch(cannotTell) : undefined;
 if (key === "" && !signedIn) {
   console.error(`set ${host.key}`);
   process.exit(2);
@@ -36,6 +41,8 @@ mkdirSync(out, { recursive: true });
 const results: Result[] = [];
 for (const task of TASKS) {
   console.log(`${name}: ${task.name}`);
+  // The last task may have used the one there is.
+  await signedIn?.renew().catch((e: unknown) => console.error(String(e)));
   const result = await attempt(task, { host, key, model, limit: LIMIT, ...(signedIn ? { signIn: signedIn.variables } : {}) }).catch((error: unknown) => untold(task, error));
   results.push(result);
   const file = join(out, task.name.replaceAll(" ", "-"));

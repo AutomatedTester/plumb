@@ -39,7 +39,8 @@ export interface Result {
  * the key it was given, any other of Anthropic's, and identity tokens. */
 export function redact(text: string, key: string): string {
   const rest = key === "" ? text : text.replaceAll(key, "[key]");
-  return rest.replace(/\bsk-ant-[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, "[key]");
+  // In JSON, what comes before one may be the n of a new line.
+  return rest.replace(/sk-ant-[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "[key]");
 }
 
 /** A `spul` that notes each command before it runs it, in `dir`, and each
