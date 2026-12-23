@@ -10,9 +10,9 @@ const PAGE = "examples/checkout/web/src/main.ts";
 const GUARD = /^.*A-Z0-9.*return;\n/m;
 const TEST = "examples/checkout/suite/discount.e2e.ts";
 
-function plumb(...args: string[]): any {
+function spul(...args: string[]): any {
   try {
-    return JSON.parse(execFileSync("plumb", [...args, "--json"], { encoding: "utf8" }));
+    return JSON.parse(execFileSync("spul", [...args, "--json"], { encoding: "utf8" }));
   } catch (error) {
     // Tests that fail exit with 1, and print their result.
     return JSON.parse((error as { stdout: string }).stdout);
@@ -23,13 +23,13 @@ const git = (...args: string[]) => execFileSync("git", args);
 const edit = (path: string, from: string | RegExp, to: string) => writeFileSync(path, readFileSync(path, "utf8").replace(from, to));
 
 async function closeGap(): Promise<void> {
-  const daemon = spawn("plumb", ["up", "--listen", "127.0.0.1:0", "--capabilities", "fork,promote"], { stdio: ["ignore", "pipe", "inherit"] });
+  const daemon = spawn("spul", ["up", "--listen", "127.0.0.1:0", "--capabilities", "fork,promote"], { stdio: ["ignore", "pipe", "inherit"] });
   let url = "";
   for await (const line of createInterface({ input: daemon.stdout })) {
     url = /listening on (ws:\S+)/.exec(line)?.[1] ?? "";
     if (url) break;
   }
-  const on = (...args: string[]) => plumb(...args, "--daemon", url);
+  const on = (...args: string[]) => spul(...args, "--daemon", url);
   on("build", "run");
   const { items } = on("test", "run", "--selection", "affected");
   const test = items.find((i: { name: string }) => i.name.includes("removing the last of a product")).name;
@@ -47,9 +47,9 @@ async function closeGap(): Promise<void> {
 
 const [does] = process.argv.slice(2);
 if (does === "fix") {
-  const { items } = plumb("test", "run", "--selection", "affected");
+  const { items } = spul("test", "run", "--selection", "affected");
   const reason = items.find((i: { outcome: string }) => i.outcome === "fail").reason as string;
-  plumb("timeline", "diverge", "--run", /\brun (r-[\w-]+)/.exec(reason.replace(/^.*first divergence from \S+ in /, ""))![1]!);
+  spul("timeline", "diverge", "--run", /\brun (r-[\w-]+)/.exec(reason.replace(/^.*first divergence from \S+ in /, ""))![1]!);
   edit(PAGE, GUARD, "");
   // A test of its own is welcome, beside those there were.
   edit(TEST, /$/, `

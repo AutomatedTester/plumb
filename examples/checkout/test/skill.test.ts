@@ -2,11 +2,11 @@
 // and nothing they do not, so a skill that leaves something out fails.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PlumbError, type Caller } from "../../../client/ts/src/index.ts";
+import { SpulError, type Caller } from "../../../client/ts/src/index.ts";
 import { Agent, parseSkill, play, Stuck, withoutStep, type Moves } from "../harness/skill.ts";
 
 const SKILL = `---
-name: plumb-sample
+name: spul-sample
 description: A sample. Use it in tests.
 ---
 
@@ -149,5 +149,5 @@ test("a method its step names can be run as a command, with more variables", asy
   assert.deepEqual(ran, [[["test", "run", "--selection", "affected", "--max-bytes", "900", "--json"], { A: "1" }]]);
   await assert.rejects(agent.shell("tree.get", { session: "s-1" }), Stuck);
   reply = { code: -32000, message: "no such run", data: { kind: "not_found", candidates: [], next: [] } };
-  await assert.rejects(agent.shell("test.run", { selection: "all" }), (e: unknown) => e instanceof PlumbError && e.kind === "not_found");
+  await assert.rejects(agent.shell("test.run", { selection: "all" }), (e: unknown) => e instanceof SpulError && e.kind === "not_found");
 });

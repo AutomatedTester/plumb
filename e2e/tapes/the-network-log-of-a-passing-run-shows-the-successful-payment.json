@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the network log of a passing run shows the successful payment",
+  "test": "@spul/e2e::the network log of a passing run shows the successful payment",
   "recorded_at": "2026-12-21T23:28:07Z",
   "entries": [
     {

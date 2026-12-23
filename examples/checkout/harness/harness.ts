@@ -1,5 +1,5 @@
-// Runs the checkout's suite through a real Plumb daemon, `$PLUMB_BIN up`,
-// started at the repository's root, so the root plumb.toml's [world]
+// Runs the checkout's suite through a real Spul daemon, `$SPUL_BIN up`,
+// started at the repository's root, so the root spul.toml's [world]
 // applies: the network is gated, the web client's page and script come
 // from fixtures over dist/web, and everything it asks the cart service
 // for comes from the test's tape in tapes/. No service runs, except for the
@@ -8,7 +8,7 @@
 // copy of the repository made of links: with a bug in a database, without
 // pricing's probe, or with OpenTelemetry in its place.
 //
-// PLUMB_RECORD_TAPES=1 (npm run record) records the tapes instead. A daemon
+// SPUL_RECORD_TAPES=1 (npm run record) records the tapes instead. A daemon
 // that records sets it for the scripts its test.run runs, so those record
 // too. The suite's daemon records when it finds it: it starts the services
 // of the slice each test's world names behind it, and writes the test's
@@ -16,7 +16,7 @@
 // A slice cannot hold a snapshot's databases yet, so for the test that
 // starts from one the harness runs the services itself.
 //
-// Without PLUMB_BIN the suite is skipped. A tool error is reported as a
+// Without SPUL_BIN the suite is skipped. A tool error is reported as a
 // TODO naming it, never as a pass or a fail of the checkout.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
@@ -24,21 +24,21 @@ import type { ChildProcess } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { PlumbClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
+import { SpulClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
 import { startDaemon } from "./daemon.ts";
 import { startApp, type App } from "./app.ts";
 
-const bin = process.env["PLUMB_BIN"];
-const recording = process.env["PLUMB_RECORD_TAPES"] === "1";
+const bin = process.env["SPUL_BIN"];
+const recording = process.env["SPUL_RECORD_TAPES"] === "1";
 /** Where the client opens when tapes answer it: an origin nothing serves. */
 const TAPED = "http://checkout.test/";
 /** Where it opens when the cart serves it, running behind the page. */
 const SERVED = "http://cart/";
-/** The repository whose plumb.toml declares the world. */
+/** The repository whose spul.toml declares the world. */
 const repo = resolve(import.meta.dirname, "../../..");
-const skip = bin ? false : "set PLUMB_BIN to run the checkout's suite through Plumb";
+const skip = bin ? false : "set SPUL_BIN to run the checkout's suite through Spul";
 const skipTapeless = skip || (recording && "it has no tape to record");
 
 const running = new AsyncLocalStorage<string>();
@@ -81,14 +81,14 @@ export interface RunInfo {
 }
 
 function runInfo(run: string): RunInfo {
-  return JSON.parse(readFileSync(resolve(repo, "target/plumb/timelines/runs", run, "run.json"), "utf8")) as RunInfo;
+  return JSON.parse(readFileSync(resolve(repo, "target/spul/timelines/runs", run, "run.json"), "utf8")) as RunInfo;
 }
 
 /** Ends a session that records, and fails its test if its tape could not be
  * written: only the session's run says so. */
 async function recorded(session: Session): Promise<void> {
   await session.end();
-  if (runInfo(session.run!).outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with plumb query`);
+  if (runInfo(session.run!).outcome === "tool_error") throw new Error(`run ${session.run} did not record its tape: see its log with spul query`);
 }
 
 const daemonAt = (cwd: string, children: ChildProcess[]): Promise<string> => startDaemon(bin!, children, { cwd });
@@ -97,15 +97,15 @@ const daemonAt = (cwd: string, children: ChildProcess[]): Promise<string> => sta
 const SEEDED = "999_seeded.sql";
 
 /** Makes the empty directory `dir` a repository like this one, but for
- * `now` in place of `was` in its plumb.toml: everything else is a link to
+ * `now` in place of `was` in its spul.toml: everything else is a link to
  * the real thing, its recorded runs included. */
 function linkRepo(dir: string, was: string, now: string): void {
   for (const entry of readdirSync(repo)) {
-    if (entry !== "plumb.toml") symlinkSync(join(repo, entry), join(dir, entry));
+    if (entry !== "spul.toml") symlinkSync(join(repo, entry), join(dir, entry));
   }
-  const config = readFileSync(join(repo, "plumb.toml"), "utf8");
-  if (!config.includes(was)) throw new Error(`plumb.toml does not say ${was}`);
-  writeFileSync(join(dir, "plumb.toml"), config.replace(was, () => now));
+  const config = readFileSync(join(repo, "spul.toml"), "utf8");
+  if (!config.includes(was)) throw new Error(`spul.toml does not say ${was}`);
+  writeFileSync(join(dir, "spul.toml"), config.replace(was, () => now));
 }
 
 /** The same with `sql` as pricing's last migration. */
@@ -146,17 +146,17 @@ export function checkoutSuite(): () => Promise<Checkout> {
     app = undefined;
     await stopping?.stop().catch((error: unknown) => console.error("the checkout did not stop:", error));
   };
-  let client: PlumbClient | undefined;
+  let client: SpulClient | undefined;
   let caller: Watching | undefined;
 
   before(async () => {
     if (skip) return;
-    client = await PlumbClient.connect(await daemonAt(repo, children));
+    client = await SpulClient.connect(await daemonAt(repo, children));
     caller = new Watching(client);
   });
 
   // Each recorded test gets fresh services, stopped when it ends. Those
-  // Plumb starts have fixed ports, so they make way for the next test's.
+  // Spul starts have fixed ports, so they make way for the next test's.
   afterEach(async () => {
     try {
       if (recording && opened) await recorded(opened);
@@ -178,7 +178,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
   return async () => {
     const title = running.getStore();
     if (title === undefined) throw new Error("open the checkout inside a suite test");
-    const options = { test: `@plumb/checkout::${title}` };
+    const options = { test: `@spul/checkout::${title}` };
     let base = TAPED;
     if (recording && title.startsWith("client: ")) {
       base = SERVED;
@@ -207,7 +207,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
 
 export interface ApiSuite {
   /** Starts the running test's session: no browser, the slice its world
-   * names in the root plumb.toml, and databases of its own. The services
+   * names in the root spul.toml, and databases of its own. The services
    * listen on their declared ports, so a test that starts a second one
    * finishes the first. */
   start(): Promise<Session>;
@@ -238,12 +238,12 @@ export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
   /** The repositories made of links, and clients of their daemons. */
   const dirs: string[] = [];
-  const clients: PlumbClient[] = [];
-  let client: PlumbClient | undefined;
+  const clients: SpulClient[] = [];
+  let client: SpulClient | undefined;
   let session: Session | undefined;
 
   before(async () => {
-    if (!skip) client = await PlumbClient.connect(await daemonAt(repo, children));
+    if (!skip) client = await SpulClient.connect(await daemonAt(repo, children));
   });
   const finish = async () => {
     const ending = session;
@@ -261,12 +261,12 @@ export function apiSuite(): ApiSuite {
   const begin = async (browserless: boolean, caller = client!) => {
     const title = running.getStore();
     if (title === undefined) throw new Error("start the session inside a suite test");
-    const options = { test: `@plumb/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
+    const options = { test: `@spul/checkout::${title}`, ...(browserless ? { client: "none" as const } : {}) };
     session = await Session.start(caller, options);
     opened = session;
     return session;
   };
-  const inBrowser = async (caller?: PlumbClient) => {
+  const inBrowser = async (caller?: SpulClient) => {
     const session = await begin(false, caller);
     await session.open(SERVED);
     return new Checkout(session);
@@ -276,14 +276,14 @@ export function apiSuite(): ApiSuite {
     const dir = mkdtempSync(join(tmpdir(), "checkout-linked-"));
     dirs.push(dir);
     make(dir);
-    const client = await PlumbClient.connect(await daemonAt(dir, children));
+    const client = await SpulClient.connect(await daemonAt(dir, children));
     clients.push(client);
     return client;
   };
   const pricing = "[services.pricing]\nstart = [";
   const launcher = '".venv/bin/opentelemetry-instrument", ';
-  let unprobed: Promise<PlumbClient> | undefined;
-  let traced: Promise<PlumbClient> | undefined;
+  let unprobed: Promise<SpulClient> | undefined;
+  let traced: Promise<SpulClient> | undefined;
   return {
     start: () => begin(true),
     async startUnprobed() {
@@ -297,7 +297,7 @@ export function apiSuite(): ApiSuite {
         // does not start: as a tool error that would only be a TODO, and
         // nobody would notice that no span is checked any more.
         const detail = toolErrorOf(error);
-        if (detail && /cannot start service pricing|service pricing exited/.test(detail)) throw new Error(`pricing did not start under OpenTelemetry (plumb build py:checkout-pricing installs it): ${detail}`);
+        if (detail && /cannot start service pricing|service pricing exited/.test(detail)) throw new Error(`pricing did not start under OpenTelemetry (spul build py:checkout-pricing installs it): ${detail}`);
         throw error;
       });
     },
@@ -323,7 +323,7 @@ export function apiSuite(): ApiSuite {
 }
 
 /** The setup function a snapshot names: a module relative to the
- * repository's plumb.toml, then `#` and its export. */
+ * repository's spul.toml, then `#` and its export. */
 async function setupOf(setup: string): Promise<Setup> {
   const [path, name = "default"] = setup.split("#") as [string, string?];
   const module = (await import(resolve(repo, path))) as Record<string, unknown>;

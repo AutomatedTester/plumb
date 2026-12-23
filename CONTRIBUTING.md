@@ -1,4 +1,4 @@
-# Contributing to Plumb
+# Contributing to Spul
 
 ## Test first
 
@@ -14,7 +14,7 @@ message. To change the protocol:
 1. Change the schema and add or update an example in `spec/examples/`
    (and a rejected one in `spec/examples/invalid/` where it helps).
 2. Run the tests: the Rust round-trip tests and the TypeScript schema tests
-   fail until the types in `crates/plumb-protocol` and `client/ts` match.
+   fail until the types in `crates/spul-protocol` and `client/ts` match.
 3. Update the types.
 
 Contract changes go in their own small pull request, because all other
@@ -26,99 +26,99 @@ work builds on them.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
-cargo build -p plumb
+cargo build -p spul
 
 npm ci
 npm run typecheck
 npm run build
-./target/debug/plumb build py:checkout-pricing   # the checkout's pricing service, which its npm tests run
-PLUMB_BIN=$PWD/target/debug/plumb npm test
+./target/debug/spul build py:checkout-pricing   # the checkout's pricing service, which its npm tests run
+SPUL_BIN=$PWD/target/debug/spul npm test
 ```
 
-Or let Plumb do it, as CI does: build `plumb` with cargo (CI builds it with
+Or let Spul do it, as CI does: build `spul` with cargo (CI builds it with
 `--release`), then
 
 ```sh
-PLUMB_BIN=$PWD/target/debug/plumb ./target/debug/plumb ci
+SPUL_BIN=$PWD/target/debug/spul ./target/debug/spul ci
 ```
 
-`plumb ci` builds every Cargo, npm and Python target, runs every test, then
+`spul ci` builds every Cargo, npm and Python target, runs every test, then
 runs the static checks: `cargo fmt --check`, clippy with warnings denied,
 doctests (nextest skips them), each npm package's `typecheck` script and
 `python -m compileall` over each Python project. A Python project is any
-directory whose `pyproject.toml` has a `[project]` table; Plumb builds it
+directory whose `pyproject.toml` has a `[project]` table; Spul builds it
 the way Python projects are built, with no `package.json`: a virtual
-environment at `.venv` in the project (`PLUMB_PYTHON` picks the interpreter
+environment at `.venv` in the project (`SPUL_PYTHON` picks the interpreter
 that creates it), `pip install -e '.[test]'` (only the requirements, for a
 project with no `[build-system]`), and its tests run with pytest, which is
-installed there when the project does not require it. `plumb test`
-runs them too; `plumb test --affected` and `--filter` leave them out. It
-records the run as a timeline under `target/plumb/timelines`. With
-`PLUMB_TIMINGS=1` it also logs how long each cargo, npm and Python command took,
+installed there when the project does not require it. `spul test`
+runs them too; `spul test --affected` and `--filter` leave them out. It
+records the run as a timeline under `target/spul/timelines`. With
+`SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command took,
 as CI does.
-`plumb test --affected` skips tests whose dependency hash has not changed
+`spul test --affected` skips tests whose dependency hash has not changed
 since they last passed. It runs tests that need no world before those that
 drive an app in it, and skips those of the second kind, as `blocked`, that
-depend on something whose tests failed among the first. `plumb query <run>` prints a run's events.
-`plumb diverge <run>` compares a run with its baseline (`--baseline`, or
+depend on something whose tests failed among the first. `spul query <run>` prints a run's events.
+`spul diverge <run>` compares a run with its baseline (`--baseline`, or
 the last passing run of the same test at the nearest ancestor commit) and
 prints the first event that differs, in one line. A run records its commit
 only when no tracked file had changed, and the default baseline also needs
-the run to record its test. When Plumb opens the repo (at most once an hour), it
+the run to record its test. When Spul opens the repo (at most once an hour), it
 prunes what divergence no longer needs and is over a day old: passes of a
 test at a commit behind the last two, and blobs no remaining run names,
 such as bodies a `timeline.diverge` reply stored to fit its budget.
 
-`plumb view` serves the live view of those runs (including runs still going)
+`spul view` serves the live view of those runs (including runs still going)
 at http://127.0.0.1:7778/; build it first with `npm run build -w liveview`.
 
-With `PLUMB_CHROMEDRIVER` set (see the browser tests), the daemon also runs
+With `SPUL_CHROMEDRIVER` set (see the browser tests), the daemon also runs
 browser sessions in real Chrome over WebDriver BiDi, and
-`PLUMB_BIN=$PWD/target/debug/plumb npm run e2e:plumb -w e2e` runs the e2e
+`SPUL_BIN=$PWD/target/debug/spul npm run e2e:spul -w e2e` runs the e2e
 suite through it.
 
-CI runs `plumb ci` once on Chrome and once on Firefox, both on Linux. A
-smaller macOS job runs `plumb test --filter plumb-act` in real Chrome,
+CI runs `spul ci` once on Chrome and once on Firefox, both on Linux. A
+smaller macOS job runs `spul test --filter spul-act` in real Chrome,
 because typing selects a field's text with Command+A on a Mac.
 
-### Plumb on Plumb, as you write
+### Spul on Spul, as you write
 
-`plumb watch` hashes the build graph every half second (`--interval MS`
+`spul watch` hashes the build graph every half second (`--interval MS`
 changes that). When a hash moves, it sends the changed targets and their
 dependents to the daemon as a build, then, if they built, runs the affected
 tests. The first step builds everything. Each build and each test is a run
-the daemon records, so it can be read back with `plumb query <run>` while
+the daemon records, so it can be read back with `spul query <run>` while
 you keep editing.
 
 Keep one daemon up and point watch at it:
 
 ```sh
-cargo build -p plumb
-cp target/debug/plumb target/plumb-daemon   # watch rebuilds target/debug/plumb
-export PLUMB_BIN=$PWD/target/debug/plumb    # the client's tests drive it
-./target/plumb-daemon up --listen 127.0.0.1:7777 &
-./target/debug/plumb watch --daemon ws://127.0.0.1:7777
+cargo build -p spul
+cp target/debug/spul target/spul-daemon   # watch rebuilds target/debug/spul
+export SPUL_BIN=$PWD/target/debug/spul    # the client's tests drive it
+./target/spul-daemon up --listen 127.0.0.1:7777 &
+./target/debug/spul watch --daemon ws://127.0.0.1:7777
 ```
 
-The daemon keeps running the Plumb it started with; the tests always use
-the freshly built `target/debug/plumb`. To pick up changes to the daemon
+The daemon keeps running the Spul it started with; the tests always use
+the freshly built `target/debug/spul`. To pick up changes to the daemon
 itself, copy the binary again and restart the daemon, then watch: when its
-daemon goes away, watch stops with exit code 3. Without `--daemon`, `plumb watch` runs its own daemon
-for as long as it runs. Runs are kept under `target/plumb/timelines`.
+daemon goes away, watch stops with exit code 3. Without `--daemon`, `spul watch` runs its own daemon
+for as long as it runs. Runs are kept under `target/spul/timelines`.
 
-A component's tests (`[components]` in `plumb.toml`, see
+A component's tests (`[components]` in `spul.toml`, see
 `spec/components.md`) rerun when the component, its harness or its tests
 change, and a component mounted in a session still open on the daemon is
 remounted there with its props as soon as its harness page rebuilds.
 
 A test that failed reruns on every change until it passes. A build that
-fails, or that Plumb could not run (a tool error), skips the tests until the
+fails, or that Spul could not run (a tool error), skips the tests until the
 next edit. Stop watch with Ctrl-C.
 
 ### Every method from the command line
 
-`plumb <noun> <verb>` calls any protocol method: `plumb session new`,
-`plumb tree get --session s-1 --max-bytes 4096`, `plumb timeline diverge
+`spul <noun> <verb>` calls any protocol method: `spul session new`,
+`spul tree get --session s-1 --max-bytes 4096`, `spul timeline diverge
 --run r-1`. Each top-level param is an option with `_` read as `-`; text
 params take the text, numbers and objects or arrays take JSON
 (`--capabilities '["fork"]'`). `--json` prints the result, or the
@@ -126,42 +126,42 @@ protocol's error, as JSON on stdout, for agents and scripts; `--help`
 lists a method's options from the schema. An error report lists the
 values that would have worked (`choices`), the elements a locator matched
 (`candidate`) and each next call as a command to run, with why. The short
-commands (`plumb test`, `plumb build`, `plumb diverge`, `plumb gaps`) keep
-their meaning when no verb follows, so `plumb build run` is `build.run`, not
+commands (`spul test`, `spul build`, `spul diverge`, `spul gaps`) keep
+their meaning when no verb follows, so `spul build run` is `build.run`, not
 a build of a target named `run`.
 
-### Plumb for agents: `plumb mcp`
+### Spul for agents: `spul mcp`
 
-`plumb mcp` serves MCP on stdin and stdout, for an agent host to start as a
-stdio server (command `plumb`, args `["mcp"]`). It has one tool per protocol
+`spul mcp` serves MCP on stdin and stdout, for an agent host to start as a
+stdio server (command `spul`, args `["mcp"]`). It has one tool per protocol
 method, named as spec/agents.md says (`session.new` is `session_new`), with
 input and output schemas generated from `spec/protocol.schema.json`, so a
-new method needs no change in `crates/plumb-mcp`. Each call is forwarded to
+new method needs no change in `crates/spul-mcp`. Each call is forwarded to
 the daemon `--daemon` names (without it, one it starts for itself), which
 checks params and capabilities and cuts replies to `max_bytes`; an error
 comes back whole as a tool error, with its next calls. What a reply cut is
-the resource `plumb://handle/<handle>`, read through `handle.read`. Each
+the resource `spul://handle/<handle>`, read through `handle.read`. Each
 skill in `skills/` is a prompt.
 For the daemon it starts itself, `--capabilities` caps what any session may
-be granted and `--record-tapes` records tapes, as for `plumb up`; the daemons
+be granted and `--record-tapes` records tapes, as for `spul up`; the daemons
 that daemon's test scripts start inherit both (spec/agents.md,
 "Capabilities").
 
 ### Skills for agents
 
-`skills/` holds what Plumb teaches the agents of a project that uses it, in
+`skills/` holds what Spul teaches the agents of a project that uses it, in
 the form [spec/skills.md](spec/skills.md) fixes: a folder with a `SKILL.md`
 for each skill, and the block for a project's AGENTS.md. They name methods
 and params only through references, such as `{{tool session.fork}}`, which
-`crates/plumb-skills` checks against the schema and writes out. To see what is
+`crates/spul-skills` checks against the schema and writes out. To see what is
 wrong with one, by file and line:
 
 ```sh
-cargo test -p plumb-skills
-cargo test -p plumb skills    # the plumb commands they name
+cargo test -p spul-skills
+cargo test -p spul skills    # the spul commands they name
 ```
 
-`plumb init` writes them into the repository it runs in, and `plumb init
+`spul init` writes them into the repository it runs in, and `spul init
 --check` says whether they are up to date.
 
 Each night, Claude Code and Codex try them on the checkout, when the
@@ -173,12 +173,12 @@ This repository uses them too. After a change in `skills/`, write them out
 again and commit the result with it; CI fails when they differ:
 
 ```sh
-cargo build -p plumb
-./target/debug/plumb init
+cargo build -p spul
+./target/debug/spul init
 ```
 
-`plumb init` keeps a skill file that was edited by hand. Delete that file and
-run it again to have Plumb's back.
+`spul init` keeps a skill file that was edited by hand. Delete that file and
+run it again to have Spul's back.
 
 A new skill or subagent file is picked up by itself. Renaming a method or a
 param fails these tests until the skills that use it follow, in the same pull
@@ -187,44 +187,44 @@ request.
 ### Browser tests
 
 The browser tests drive a real headless browser over WebDriver BiDi:
-Chrome by default, or Firefox with `PLUMB_BROWSER=firefox`.
+Chrome by default, or Firefox with `SPUL_BROWSER=firefox`.
 
 - Chrome runs through chromedriver, whose major version must match
   Chrome's. The tests look for `chromedriver` on `PATH`, or take
-  `PLUMB_CHROMEDRIVER`, `PLUMB_CHROME` and `PLUMB_CHROME_ARGS` (for example
+  `SPUL_CHROMEDRIVER`, `SPUL_CHROME` and `SPUL_CHROME_ARGS` (for example
   `--no-sandbox` in a container).
-- Firefox speaks BiDi itself, so Plumb starts it directly with its BiDi
+- Firefox speaks BiDi itself, so Spul starts it directly with its BiDi
   server on. The tests look for `firefox` on `PATH`, or take
-  `PLUMB_FIREFOX` and `PLUMB_FIREFOX_ARGS`. Clients that start their session
+  `SPUL_FIREFOX` and `SPUL_FIREFOX_ARGS`. Clients that start their session
   over classic WebDriver HTTP (WebdriverIO, say) also need geckodriver:
-  `geckodriver` on `PATH`, or `PLUMB_GECKODRIVER`.
+  `geckodriver` on `PATH`, or `SPUL_GECKODRIVER`.
 
-Without the browser they skip, except in CI, where `PLUMB_REQUIRE_BROWSER=1`
+Without the browser they skip, except in CI, where `SPUL_REQUIRE_BROWSER=1`
 makes them fail instead.
-The WebdriverIO check also needs `npm ci --prefix crates/plumb-browser/tests/wdio`.
+The WebdriverIO check also needs `npm ci --prefix crates/spul-browser/tests/wdio`.
 
 ## Who owns what
 
 | Path | Area |
 | --- | --- |
-| `spec/`, `crates/plumb-protocol` | Contracts |
-| `crates/plumb-daemon`, `crates/plumb` | Daemon, protocol server, CLI |
-| `crates/plumb-timeline` | Timeline store and queries |
-| `crates/plumb-browser` | Browser driver and BiDi endpoint |
-| `crates/plumb-semantic`, `probe/web` (tree) | Semantic model for web |
-| `crates/plumb-act`, `probe/web` (idle) | Settling, actions, assertions |
-| `crates/plumb-build` | Build driver and hashed graph |
+| `spec/`, `crates/spul-protocol` | Contracts |
+| `crates/spul-daemon`, `crates/spul` | Daemon, protocol server, CLI |
+| `crates/spul-timeline` | Timeline store and queries |
+| `crates/spul-browser` | Browser driver and BiDi endpoint |
+| `crates/spul-semantic`, `probe/web` (tree) | Semantic model for web |
+| `crates/spul-act`, `probe/web` (idle) | Settling, actions, assertions |
+| `crates/spul-build` | Build driver and hashed graph |
 | `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
-| `crates/plumb-engine`, `.github/workflows` | Integration: the wired engine and CI |
-| `crates/plumb-diverge` | First divergence |
-| `crates/plumb-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
+| `crates/spul-engine`, `.github/workflows` | Integration: the wired engine and CI |
+| `crates/spul-diverge` | First divergence |
+| `crates/spul-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
-| `crates/plumb-service` | Services: starting them, warm reset, slices and template database clones |
-| `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
-| `crates/plumb-mcp` | MCP server: one tool per protocol method |
-| `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
-| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `plumb init` from `skills`: change them there, then run it again |
+| `crates/spul-service` | Services: starting them, warm reset, slices and template database clones |
+| `crates/spul-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
+| `crates/spul-mcp` | MCP server: one tool per protocol method |
+| `skills`, `crates/spul-skills` | Agent skills: the skills, subagents and AGENTS.md block Spul ships, and what checks and writes them out |
+| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `spul init` from `skills`: change them there, then run it again |
 
 Stubs answer with a `not_implemented` tool error until the crate that
 owns them replaces them. A tool error is never a pass or a fail.

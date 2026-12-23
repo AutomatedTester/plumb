@@ -1,6 +1,6 @@
 # The probe contract
 
-The probe is the script Plumb runs inside the app under test. In a web page
+The probe is the script Spul runs inside the app under test. In a web page
 it builds the semantic tree (`probe/web/src/tree.ts`) and reports when the
 page is idle (`probe/web/src/idle.ts`). This file fixes how the daemon and
 the probe reach each other over WebDriver BiDi. The message shapes are in
@@ -15,7 +15,7 @@ before any page script on every load.
 - The script is a JavaScript function declaration, such as
   `(send) => { ... }`, not a bare script.
 - It is called with exactly one argument, `send`: a BiDi channel value on
-  the channel `plumb.probe` (`ProbeChannel`).
+  the channel `spul.probe` (`ProbeChannel`).
 - Calling `send(message)` with a `ProbeMessage` delivers it to the daemon
   as a `script.message` event on that channel. The daemon reads it without
   a depth limit, so a message may nest as deeply as the tree does.
@@ -28,13 +28,13 @@ before any page script on every load.
   being put aside and getting it is kept and sent on the new channel, in
   order; a probe goes on calling the `send` it was given.
 
-## Calling: `globalThis.__plumbProbe`
+## Calling: `globalThis.__spulProbe`
 
-Every probe in a page shares one hook object, `globalThis.__plumbProbe`
+Every probe in a page shares one hook object, `globalThis.__spulProbe`
 (`ProbeGlobal`):
 
 ```js
-globalThis.__plumbProbe = {
+globalThis.__spulProbe = {
   handlers: { /* command type -> (command) => reply */ },
   call(command) { /* dispatches on command.type */ },
   version: 1, // only while the tree probe is installed
@@ -122,7 +122,7 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   `pageshow` after a reload, or the navigation a link starts), before
   the page's own handlers run. The daemon settles on the idle after it,
   as it does after an input's mark. A push runs in a service worker,
-  which has no probe; platforms.md says how Plumb settles after one.
+  which has no probe; platforms.md says how Spul settles after one.
 
 ## Leaving the page
 
@@ -188,10 +188,10 @@ the animations the page drives, `Math.random` and
 A service probe runs inside a service (see [`services.md`](services.md)),
 loaded at start-up with no change to the application:
 
-- Node.js (20.6 or later): Plumb appends `--import=<probe>` to any
+- Node.js (20.6 or later): Spul appends `--import=<probe>` to any
   `NODE_OPTIONS` the service has, so wrappers such as `npm start` load it
   too.
-- Python: Plumb puts a directory first on `PYTHONPATH` whose
+- Python: Spul puts a directory first on `PYTHONPATH` whose
   `sitecustomize.py` loads the probe and then imports any `sitecustomize`
   the interpreter would otherwise have found.
 
@@ -202,16 +202,16 @@ messages are `ServiceProbeMessage` (probe to daemon) and
 
 ### Connecting
 
-The probe connects outward and never opens a port. Plumb starts the
+The probe connects outward and never opens a port. Spul starts the
 service with three variables (`ServiceProbeEnv`):
 
-- `PLUMB_PROBE_URL`: the daemon's WebSocket URL for service probes;
-- `PLUMB_PROBE_TOKEN`: a token the daemon signed for this session and this
+- `SPUL_PROBE_URL`: the daemon's WebSocket URL for service probes;
+- `SPUL_PROBE_TOKEN`: a token the daemon signed for this session and this
   service. It admits one connection at a time for each process (`hello`'s
   `pid`): a later `hello` from the same process, such as one that ran
   `exec` (which keeps its pid) after a launcher loaded the probe, takes the
   place of its earlier connection, which the daemon closes;
-- `PLUMB_SERVICE`: the service's name in `[services]`.
+- `SPUL_SERVICE`: the service's name in `[services]`.
 
 Each message is one JSON text frame. The probe's first message is `hello`,
 with `protocol` 1, the token, the service's name, its runtime's version,

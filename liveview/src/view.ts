@@ -1,5 +1,5 @@
 // The live view as a pure function of its state. Every control has a role
-// and an accessible name, because Plumb tests this view by meaning.
+// and an accessible name, because Spul tests this view by meaning.
 import {
   STREAMS,
   clockAt,
@@ -24,7 +24,7 @@ import {
 import { h, type ChildArg, type Msg, type Stream, type VNode } from "./vnode.ts";
 import { OutcomeBadge } from "./badge.ts";
 
-export const TITLE = "Plumb live view";
+export const TITLE = "Spul live view";
 
 export interface State {
   runs: Run[];
@@ -87,7 +87,7 @@ export function parseHash(hash: string): Selection {
 
 /** The localStorage key the view keeps the run chosen last under, so it
  * reopens there. A snapshot of the browser keeps it too. */
-export const REMEMBERED_RUN = "plumb.view.selected";
+export const REMEMBERED_RUN = "spul.view.selected";
 
 /** The run to open first: the deep link's, else the one chosen last
  * (`remembered`) if it is still among `runs`, else none. */
@@ -146,7 +146,7 @@ function runList(state: State): VNode {
 }
 
 const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
-  tool_error: "Plumb itself failed during this run: this is neither a pass nor a fail.",
+  tool_error: "Spul itself failed during this run: this is neither a pass nor a fail.",
   running: "This run has not finished.",
 };
 
@@ -154,7 +154,7 @@ const OUTCOME_NOTES: Partial<Record<Run["outcome"], string>> = {
 function startingState(run: Run, events: TimelineEvent[]): ChildArg[] {
   const snapshot = startingSnapshot(events);
   // A run still going may restore a snapshot before its first action.
-  const opened = events.some((e) => e.stream === "action" && e.body["source"] !== "plumb");
+  const opened = events.some((e) => e.stream === "action" && e.body["source"] !== "spul");
   return [
     h("h3", {}, "Starting state"),
     snapshot

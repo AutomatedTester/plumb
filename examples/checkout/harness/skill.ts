@@ -1,4 +1,4 @@
-// A scripted agent that follows one of the skills Plumb ships for agents
+// A scripted agent that follows one of the skills Spul ships for agents
 // (spec/skills.md), with a script in place of a model. It works through the
 // skill's steps in order and plays the script's move for each. A move may
 // call only the methods its step names, and use only what an earlier move
@@ -8,7 +8,7 @@
 // The steps are the numbered items under the skill's "## Steps" heading,
 // each starting with a bold title. The agent reads the source, with its
 // references still in it, so a scenario needs no rendered skill.
-import { cliCommand, PlumbError, type Caller, type Method, type Methods, type ProtocolError } from "../../../client/ts/src/index.ts";
+import { cliCommand, SpulError, type Caller, type Method, type Methods, type ProtocolError } from "../../../client/ts/src/index.ts";
 
 /** One step of a skill, and what it tells an agent to use. */
 export interface Step {
@@ -99,7 +99,7 @@ export interface Ran {
   stderr: string;
 }
 
-/** Runs the plumb binary with some arguments and more variables. */
+/** Runs the spul binary with some arguments and more variables. */
 export type Run = (args: string[], env?: Record<string, string>) => Promise<Ran>;
 
 /** The agent. It is a Caller, so a move can give it to Session.start or
@@ -129,7 +129,7 @@ export class Agent implements Caller {
     if (!this.#step?.methods.has(method)) throw new Stuck(`the step "${this.#step?.title}" does not name ${method}`);
   }
 
-  /** The same call as a command in a process of its own, `plumb <noun>
+  /** The same call as a command in a process of its own, `spul <noun>
    * <verb> ... --json`, with more variables: for a step that needs another
    * daemon than the agent's, since the command runs its own. */
   async shell<M extends Method>(method: M, params: Methods[M]["params"], env?: Record<string, string>): Promise<Methods[M]["result"]> {
@@ -138,26 +138,26 @@ export class Agent implements Caller {
       `--${name.replaceAll("_", "-")}`,
       typeof value === "string" ? value : JSON.stringify(value),
     ]);
-    const { code, stdout, stderr } = await this.#plumb([...cliCommand(method), ...options, "--json"], env);
+    const { code, stdout, stderr } = await this.#spul([...cliCommand(method), ...options, "--json"], env);
     let reply: unknown;
     try {
       reply = JSON.parse(stdout);
     } catch {
-      throw new Error(`plumb for ${method} exited with ${code} and printed no JSON: ${stderr || stdout}`);
+      throw new Error(`spul for ${method} exited with ${code} and printed no JSON: ${stderr || stdout}`);
     }
-    if (typeof reply === "object" && reply !== null && "code" in reply && "data" in reply) throw new PlumbError(reply as ProtocolError);
+    if (typeof reply === "object" && reply !== null && "code" in reply && "data" in reply) throw new SpulError(reply as ProtocolError);
     return reply as Methods[M]["result"];
   }
 
-  #plumb(args: string[], env?: Record<string, string>): Promise<Ran> {
-    if (this.#run === undefined) throw new Error("this agent has no plumb to run");
+  #spul(args: string[], env?: Record<string, string>): Promise<Ran> {
+    if (this.#run === undefined) throw new Error("this agent has no spul to run");
     return this.#run(args, env);
   }
 
-  /** Runs `plumb <args>`, for a command that is no method. */
+  /** Runs `spul <args>`, for a command that is no method. */
   async command(...args: string[]): Promise<Ran> {
-    if (!this.#step?.commands.some((c) => begins(args, c))) throw new Stuck(`the step "${this.#step?.title}" does not name plumb ${args.join(" ")}`);
-    return this.#plumb(args);
+    if (!this.#step?.commands.some((c) => begins(args, c))) throw new Stuck(`the step "${this.#step?.title}" does not name spul ${args.join(" ")}`);
+    return this.#spul(args);
   }
 
   /** Remembers what a later step needs, or what the scenario checks. */

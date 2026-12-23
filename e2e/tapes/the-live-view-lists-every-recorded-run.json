@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the live view lists every recorded run",
+  "test": "@spul/e2e::the live view lists every recorded run",
   "recorded_at": "2026-12-21T23:28:09Z",
   "entries": [
     {

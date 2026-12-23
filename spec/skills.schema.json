@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://plumb.dev/spec/skills.schema.json",
-  "title": "Plumb agent skills",
-  "description": "What Plumb ships for the agents of a project that uses it: skills, subagents and the managed block in AGENTS.md. See spec/skills.md.",
+  "$id": "https://spul.dev/spec/skills.schema.json",
+  "title": "Spul agent skills",
+  "description": "What Spul ships for the agents of a project that uses it: skills, subagents and the managed block in AGENTS.md. See spec/skills.md.",
   "$defs": {
     "Name": {
-      "description": "A skill's or subagent's name: plumb- and then lowercase words joined by single hyphens, so it never collides with a project's own. A skill's is also its folder's name and its MCP prompt's.",
+      "description": "A skill's or subagent's name: spul- and then lowercase words joined by single hyphens, so it never collides with a project's own. A skill's is also its folder's name and its MCP prompt's.",
       "type": "string",
       "maxLength": 64,
-      "pattern": "^plumb(-[a-z0-9]+)+$"
+      "pattern": "^spul(-[a-z0-9]+)+$"
     },
     "Description": {
       "description": "What it does and when to use it, on one line. An agent reads only this when it decides, so it names the situation.",
@@ -55,8 +55,8 @@
       "additionalProperties": false
     },
     "BlockMarkers": {
-      "description": "The lines that open and close the block plumb init manages in AGENTS.md and CLAUDE.md, in that order. Each is a whole line.",
-      "const": ["<!-- plumb:begin -->", "<!-- plumb:end -->"]
+      "description": "The lines that open and close the block spul init manages in AGENTS.md and CLAUDE.md, in that order. Each is a whole line.",
+      "const": ["<!-- spul:begin -->", "<!-- spul:end -->"]
     }
   }
 }

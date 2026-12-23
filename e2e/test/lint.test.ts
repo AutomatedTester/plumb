@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { lintFile, lintDir } from "../src/lint.ts";
 
-const header = "// @live plumb-daemon: the daemon this suite talks to\n";
+const header = "// @live spul-daemon: the daemon this suite talks to\n";
 
 test("a clean suite file has no findings", () => {
   assert.deepEqual(lintFile("ok.e2e.ts", `${header}await app.button("Pay").tap();\n`), []);

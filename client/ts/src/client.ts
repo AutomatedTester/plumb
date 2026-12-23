@@ -5,7 +5,7 @@ import type { Caller } from "./session.ts";
 import { request, type Method, type Methods, type ProtocolError, type Response } from "./protocol.ts";
 
 /** A protocol error, with its candidates and valid next calls. */
-export class PlumbError extends Error {
+export class SpulError extends Error {
   readonly code: number;
   readonly kind: ProtocolError["data"]["kind"];
   readonly candidates: ProtocolError["data"]["candidates"];
@@ -13,7 +13,7 @@ export class PlumbError extends Error {
 
   constructor(error: ProtocolError) {
     super(error.message);
-    this.name = "PlumbError";
+    this.name = "SpulError";
     this.code = error.code;
     this.kind = error.data.kind;
     this.candidates = error.data.candidates;
@@ -26,7 +26,7 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
-export class PlumbClient implements Caller {
+export class SpulClient implements Caller {
   readonly #socket: WebSocket;
   readonly #pending = new Map<number, Pending>();
   #nextId = 1;
@@ -34,14 +34,14 @@ export class PlumbClient implements Caller {
   private constructor(socket: WebSocket) {
     this.#socket = socket;
     socket.addEventListener("message", (event) => this.#receive(String(event.data)));
-    socket.addEventListener("close", () => this.#failAll(new Error("connection to plumb closed")));
+    socket.addEventListener("close", () => this.#failAll(new Error("connection to spul closed")));
   }
 
   /** Opens a connection to a daemon, such as `ws://127.0.0.1:7777`. */
-  static connect(url: string): Promise<PlumbClient> {
+  static connect(url: string): Promise<SpulClient> {
     const socket = new WebSocket(url);
     return new Promise((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(new PlumbClient(socket)), { once: true });
+      socket.addEventListener("open", () => resolve(new SpulClient(socket)), { once: true });
       socket.addEventListener("error", () => reject(new Error(`cannot connect to ${url}`)), { once: true });
     });
   }
@@ -61,13 +61,13 @@ export class PlumbClient implements Caller {
   #receive(text: string): void {
     const reply = JSON.parse(text) as Response;
     if (reply.id === null) {
-      this.#failAll("error" in reply ? new PlumbError(reply.error) : new Error("reply without id"));
+      this.#failAll("error" in reply ? new SpulError(reply.error) : new Error("reply without id"));
       return;
     }
     const pending = this.#pending.get(reply.id);
     if (!pending) return;
     this.#pending.delete(reply.id);
-    if ("error" in reply) pending.reject(new PlumbError(reply.error));
+    if ("error" in reply) pending.reject(new SpulError(reply.error));
     else pending.resolve(reply.result);
   }
 

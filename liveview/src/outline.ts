@@ -1,7 +1,7 @@
 // The semantic outline of a VNode tree: roles, accessible names and states,
 // following the HTML-AAM mappings and the accessible name rules for the
 // elements the live view uses. It lets unit tests (and the e2e suite's
-// locator check) find the live view's controls the way Plumb will, by role
+// locator check) find the live view's controls the way Spul will, by role
 // and name, before the daemon's real tree source is wired in.
 import type { Child, VNode } from "./vnode.ts";
 

@@ -1,14 +1,14 @@
 // A throwaway git repository for a scenario to change, build and test: the
 // checkout, the client its tests use and the service probes, with a
-// plumb.toml that names only those. None of Plumb's own crates are in it, so
-// it is what a project that uses Plumb looks like. It takes its files from
+// spul.toml that names only those. None of Spul's own crates are in it, so
+// it is what a project that uses Spul looks like. It takes its files from
 // this repository as they are now, committed or not, with what is built or
 // installed. Nothing a build or a test writes there reaches this repository.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { PlumbClient } from "../../../client/ts/src/index.ts";
+import { SpulClient } from "../../../client/ts/src/index.ts";
 import { startDaemon } from "./daemon.ts";
 import type { Ran } from "./skill.ts";
 
@@ -21,8 +21,8 @@ const WRITTEN = new Set(["node_modules", "dist", "target", ".venv", "__pycache__
 /** What tools wrote that a project needs, copied as it is where it is there:
  * a project's own build writes to it. */
 const BUILT = ["probe/node/dist", "probe/python/.venv", "examples/checkout/pricing/.venv"];
-/** The tables of plumb.toml that are about the parts left out. */
-const LEFT_OUT = /^\[(build\.targets\."(cargo:|component:|npm:@plumb\/(client|e2e|probe-conformance)")|components\.|world\.snapshots\.chose-checkout-fail\])/;
+/** The tables of spul.toml that are about the parts left out. */
+const LEFT_OUT = /^\[(build\.targets\."(cargo:|component:|npm:@spul\/(client|e2e|probe-conformance)")|components\.|world\.snapshots\.chose-checkout-fail\])/;
 
 const CHECKOUT = "examples/checkout/package.json";
 const SUITE_SCRIPT = 'node --test --test-timeout=300000 --test-force-exit "suite/**/*.e2e.ts"';
@@ -69,7 +69,7 @@ function directory(): string {
 export class Project {
   readonly dir: string;
   readonly #children: ChildProcess[] = [];
-  #client: PlumbClient | undefined;
+  #client: SpulClient | undefined;
   #url: string | undefined;
 
   private constructor(dir: string) {
@@ -101,7 +101,7 @@ export class Project {
       if (existsSync(join(repo, built))) this.#place(built, (to) => cpSync(join(repo, built), to, { recursive: true, verbatimSymlinks: true }));
     }
     this.#modules();
-    this.write("plumb.toml", config(readFileSync(join(repo, "plumb.toml"), "utf8")));
+    this.write("spul.toml", config(readFileSync(join(repo, "spul.toml"), "utf8")));
     this.write("package.json", json({ ...JSON.parse(this.read("package.json")), workspaces: WORKSPACES }));
     const checkout = JSON.parse(this.read(CHECKOUT));
     // Not the checkout's own script, which names suite files a project may
@@ -120,7 +120,7 @@ export class Project {
     const from = join(repo, "node_modules");
     if (!existsSync(from)) return;
     for (const entry of readdirSync(from)) {
-      if (entry !== "@plumb") this.#place(`node_modules/${entry}`, (to) => symlinkSync(join(from, entry), to));
+      if (entry !== "@spul") this.#place(`node_modules/${entry}`, (to) => symlinkSync(join(from, entry), to));
     }
     for (const workspace of WORKSPACES) {
       const { name } = JSON.parse(this.read(`${workspace}/package.json`)) as { name: string };
@@ -171,20 +171,20 @@ export class Project {
   }
 
   /** A client of the project's daemon, which starts when first asked for.
-   * `args` are options of `plumb up`; other ones start another daemon. */
-  async client(...args: string[]): Promise<PlumbClient> {
+   * `args` are options of `spul up`; other ones start another daemon. */
+  async client(...args: string[]): Promise<SpulClient> {
     if (this.#client && args.length > 0) await this.stop();
     if (!this.#client) {
-      this.#url = await startDaemon(plumb(), this.#children, { cwd: this.dir, args, env: environment() });
-      this.#client = await PlumbClient.connect(this.#url);
+      this.#url = await startDaemon(spul(), this.#children, { cwd: this.dir, args, env: environment() });
+      this.#client = await SpulClient.connect(this.#url);
     }
     return this.#client;
   }
 
-  /** Runs `plumb <args>` in the project, with some more variables, and waits
+  /** Runs `spul <args>` in the project, with some more variables, and waits
    * for it to end. */
-  plumb(args: string[], env: Record<string, string> = {}): Promise<Ran> {
-    const child = spawn(plumb(), args, { cwd: this.dir, env: { ...environment(), ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  spul(args: string[], env: Record<string, string> = {}): Promise<Ran> {
+    const child = spawn(spul(), args, { cwd: this.dir, env: { ...environment(), ...env }, stdio: ["ignore", "pipe", "pipe"] });
     this.#children.push(child);
     const ran: Ran = { code: -1, stdout: "", stderr: "" };
     child.stdout.setEncoding("utf8").on("data", (text: string) => (ran.stdout += text));
@@ -197,7 +197,7 @@ export class Project {
 
   /** The runs recorded for a test, oldest first. */
   runs(test: string): RunInfo[] {
-    const dir = join(this.dir, "target/plumb/timelines/runs");
+    const dir = join(this.dir, "target/spul/timelines/runs");
     const all = existsSync(dir) ? readdirSync(dir).map((id) => JSON.parse(readFileSync(join(dir, id, "run.json"), "utf8"))) : [];
     // Runs are timed to the second; a daemon numbers its own in order.
     const number = (r: RunInfo) => Number(r.id.slice(r.id.lastIndexOf("-") + 1));
@@ -236,9 +236,9 @@ export class Project {
   }
 }
 
-export function plumb(): string {
-  const bin = process.env["PLUMB_BIN"];
-  if (!bin) throw new Error("set PLUMB_BIN to the plumb to use");
+export function spul(): string {
+  const bin = process.env["SPUL_BIN"];
+  if (!bin) throw new Error("set SPUL_BIN to the spul to use");
   return resolve(bin);
 }
 
@@ -255,18 +255,18 @@ function ended(child: ChildProcess): Promise<void> {
   });
 }
 
-/** This repository's plumb.toml, less its comments and what is about the
+/** This repository's spul.toml, less its comments and what is about the
  * parts left out. */
 function config(text: string): string {
   const tables = text.replace(/^#.*\n/gm, "").split(/^(?=\[)/m);
   let skipping = false;
   const kept = tables.filter((table) => {
     if (table.startsWith("[world.overrides.")) return !skipping;
-    skipping = table.startsWith("[[world.overrides]]") && table.includes('"@plumb/e2e::');
+    skipping = table.startsWith("[[world.overrides]]") && table.includes('"@spul/e2e::');
     return !skipping && !LEFT_OUT.test(table);
   });
-  // Plumb's skills are an input of the scenarios, which a project leaves out.
-  return kept.join("").replace('"cargo:plumb", ', "").replace(/^inputs = \["skills"\]\n/m, "");
+  // Spul's skills are an input of the scenarios, which a project leaves out.
+  return kept.join("").replace('"cargo:spul", ', "").replace(/^inputs = \["skills"\]\n/m, "");
 }
 
 /** `env` without what names another repository, as in a git hook. */
@@ -280,8 +280,8 @@ function ownRepository(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * project's tests as its own. Recording is for the suite's own tapes, not a
  * project's. */
 export function environment(): NodeJS.ProcessEnv {
-  const { PLUMB_URL, PLUMB_DEP_HASH, PLUMB_LOG_DIR, PLUMB_TIMINGS, PLUMB_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
+  const { SPUL_URL, SPUL_DEP_HASH, SPUL_LOG_DIR, SPUL_TIMINGS, SPUL_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
     ownRepository(process.env);
   const options = NODE_OPTIONS?.replace(/"?--test-reporter(-destination)?=[^\s"]*"?/g, "").trim();
-  return { ...env, ...(options ? { NODE_OPTIONS: options } : {}), PLUMB_BIN: plumb() };
+  return { ...env, ...(options ? { NODE_OPTIONS: options } : {}), SPUL_BIN: spul() };
 }

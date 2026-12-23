@@ -13,7 +13,7 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 PRELUDE = """
 import sys
 sys.path.insert(0, %r)
-from plumb_probe import _clock
+from spul_probe import _clock
 START = 946684800000
 escaped = []
 class Hooks:
@@ -34,7 +34,7 @@ def run(code, timeout=20):
         capture_output=True,
         text=True,
         timeout=timeout,
-        env={k: v for k, v in os.environ.items() if not k.startswith("PLUMB_")},
+        env={k: v for k, v in os.environ.items() if not k.startswith("SPUL_")},
     )
     if out.returncode != 0:
         raise AssertionError("the script failed:\n" + out.stderr)
@@ -120,7 +120,7 @@ class TestInstall:
             """
             install()
             import os, random, uuid
-            from plumb_probe import _service
+            from spul_probe import _service
             os.register_at_fork(after_in_child=_service._reseed_child, before=_service._count_fork)
             _service.current = type("P", (), {"clock": clock})()
             r, w = os.pipe()
@@ -140,8 +140,8 @@ class TestWsgiref:
     def test_a_wsgiref_request_is_answered_and_its_work_ends(self):
         out = run(
             """
-            from plumb_probe import _http
-            from plumb_probe._service import Work
+            from spul_probe import _http
+            from spul_probe._service import Work
             import threading, urllib.request
             records = []
             class P:

@@ -6,7 +6,7 @@ fixture service written in the probe's language (`fixtures/`), the test
 drives the service over HTTP, and every message the probe sends must
 match `spec/protocol.schema.json`.
 
-`src/probes.ts` lists the probes and how each is loaded, as Plumb loads it.
+`src/probes.ts` lists the probes and how each is loaded, as Spul loads it.
 A new probe adds an entry there and a fixture that answers the paths in
 `fixtures/README.md`.
 
@@ -15,6 +15,6 @@ The aiohttp service runs in the Python probe's environment,
 
 ```sh
 npm run build -w probe/node
-plumb build py:plumb-probe
+spul build py:spul-probe
 npm test -w probe/conformance
 ```

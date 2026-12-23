@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::client: adding products fills the cart and prices it with VAT",
+  "test": "@spul/checkout::client: adding products fills the cart and prices it with VAT",
   "recorded_at": "2026-12-23T08:37:08Z",
   "entries": [
     {

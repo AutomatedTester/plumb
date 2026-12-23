@@ -1,9 +1,9 @@
 // Runs an agent on a task, in a project of its own that has nothing of
-// Plumb's but what `plumb init` writes, and judges what it leaves.
+// Spul's but what `spul init` writes, and judges what it leaves.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
-import { environment, plumb, Project } from "../harness/project.ts";
+import { environment, spul, Project } from "../harness/project.ts";
 import { HOSTS, linesOf, type Host, type Usage } from "./hosts.ts";
 import type { Check, Task } from "./tasks.ts";
 
@@ -36,8 +36,8 @@ export function redact(text: string, key: string): string {
   return key === "" ? text : text.replaceAll(key, "[key]");
 }
 
-/** A `plumb` that notes each command before it runs it, in `dir`, and each
- * tool called through `plumb mcp` as the command it is. */
+/** A `spul` that notes each command before it runs it, in `dir`, and each
+ * tool called through `spul mcp` as the command it is. */
 export function noting(dir: string): { path: string; ran: () => string[] } {
   const log = join(dir, "ran");
   const path = join(dir, "bin");
@@ -47,11 +47,11 @@ export function noting(dir: string): { path: string; ran: () => string[] } {
   const script = [
     "#!/bin/sh",
     `printf '%s\\n' "$(printf '%s ' "$@" | tr '\\n' ' ')" >> ${quoted(log)}`,
-    `if [ "$1" = mcp ]; then tee -a ${quoted(log)} | ${quoted(plumb())} "$@"; exit; fi`,
-    `exec ${quoted(plumb())} "$@"`,
+    `if [ "$1" = mcp ]; then tee -a ${quoted(log)} | ${quoted(spul())} "$@"; exit; fi`,
+    `exec ${quoted(spul())} "$@"`,
     "",
   ].join("\n");
-  writeFileSync(join(path, "plumb"), script, { mode: 0o755 });
+  writeFileSync(join(path, "spul"), script, { mode: 0o755 });
   const command = (line: string) => {
     const [message] = linesOf(line);
     if (!message) return line.trim();
@@ -147,14 +147,14 @@ export function runs(command: string, args: string[], options: { cwd: string; en
   });
 }
 
-/** A project with what `plumb init` writes, as one that adopted Plumb has. */
+/** A project with what `spul init` writes, as one that adopted Spul has. */
 async function adopted(task: Task): Promise<Project> {
   const project = Project.make({ suites: task.suites });
   try {
     project.write("CLAUDE.md", "# The checkout\n\nA small shop: `examples/checkout`.\n");
-    const { code, stderr } = await project.plumb(["init", "--agents", "agents,claude"]);
-    if (code !== 0) throw new Error(`plumb init failed: ${stderr}`);
-    project.commit("Set up Plumb for agents");
+    const { code, stderr } = await project.spul(["init", "--agents", "agents,claude"]);
+    if (code !== 0) throw new Error(`spul init failed: ${stderr}`);
+    project.commit("Set up Spul for agents");
     return project;
   } catch (error) {
     await project.remove();
@@ -228,7 +228,7 @@ export function report(name: string, model: string, results: Result[]): string {
   const costs = results.map((r) => r.usage.cost);
   const total = costs.some((c) => c === undefined) ? undefined : costs.reduce<number>((all, c) => all + c!, 0);
   return [
-    `## Plumb's skills with ${name} (${model})`,
+    `## Spul's skills with ${name} (${model})`,
     "",
     "| Task | Result | Cost | Minutes |",
     "| --- | --- | --- | --- |",

@@ -1,1 +1,1 @@
-{ "name": "plumb-x", "description": "x", "prompt": "x", "skills": [], "started_by": "agent", "methods": ["session.start"], "capabilities": [] }
+{ "name": "spul-x", "description": "x", "prompt": "x", "skills": [], "started_by": "agent", "methods": ["session.start"], "capabilities": [] }

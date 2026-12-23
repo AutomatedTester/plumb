@@ -5,7 +5,7 @@
 // again. Every call is checked against the protocol schema.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { closeFinding, PlumbFailure, PlumbToolError, type GapFinding, type Session } from "../src/index.ts";
+import { closeFinding, SpulFailure, SpulToolError, type GapFinding, type Session } from "../src/index.ts";
 import { FakeDaemon } from "./fake.ts";
 
 const elsewhere: GapFinding = {
@@ -110,10 +110,10 @@ test("when the script fails the session still ends, and nothing is promoted", as
     closeFinding(daemon, {
       ...script,
       exercise: async () => {
-        throw new PlumbFailure("Pay by card is disabled");
+        throw new SpulFailure("Pay by card is disabled");
       },
     }),
-    PlumbFailure,
+    SpulFailure,
   );
   assert.deepEqual(
     daemon.calls.map((c) => c.method),
@@ -151,16 +151,16 @@ test("the script's failure is what arrives, even when ending the session fails t
   daemon.answers.push(
     { base: BASE, unexercised: [payByCard], bytes: 200, handles: [] },
     { session: "s1", run: "r1", from: { run: "r0", seq: 9 }, replayed: 2, capabilities: ["promote"] },
-    new PlumbToolError("daemon gone"),
+    new SpulToolError("daemon gone"),
   );
   await assert.rejects(
     closeFinding(daemon, {
       ...script,
       exercise: async () => {
-        throw new PlumbFailure("Pay by card is disabled");
+        throw new SpulFailure("Pay by card is disabled");
       },
     }),
-    PlumbFailure,
+    SpulFailure,
   );
 });
 
@@ -169,7 +169,7 @@ test("a promoted test is still reported when only ending the session fails", asy
   upToEnd(daemon);
   daemon.answers.pop();
   daemon.answers.push(
-    new PlumbToolError("daemon gone"),
+    new SpulToolError("daemon gone"),
     { outcome: "pass", run: "r2", items: [{ name: "@x/app::pays by card", outcome: "pass" }] },
     { base: BASE, unexercised: [], bytes: 100, handles: [] },
   );
@@ -193,7 +193,7 @@ test("a session that cannot promote is ended before the script drives it", async
         drove = true;
       },
     }),
-    (e: unknown) => e instanceof PlumbToolError && /promote/.test(e.message),
+    (e: unknown) => e instanceof SpulToolError && /promote/.test(e.message),
   );
   assert.equal(drove, false);
   assert.deepEqual(
@@ -216,11 +216,11 @@ test("a session restored from a snapshot is ended before the script drives it", 
     let drove = false;
     const exercise = async () => {
       drove = true;
-      throw new PlumbFailure("far enough");
+      throw new SpulFailure("far enough");
     };
     await assert.rejects(
       closeFinding(daemon, { ...script, exercise }),
-      (e: unknown) => (restored ? e instanceof PlumbToolError && /snapshot cart/.test(e.message) : e instanceof PlumbFailure),
+      (e: unknown) => (restored ? e instanceof SpulToolError && /snapshot cart/.test(e.message) : e instanceof SpulFailure),
     );
     assert.equal(drove, !restored);
     assert.deepEqual(
@@ -230,11 +230,11 @@ test("a session restored from a snapshot is ended before the script drives it", 
   }
 });
 
-test("a finding whose fork call lacks its run or event is Plumb's failure, with no session started", async () => {
+test("a finding whose fork call lacks its run or event is Spul's failure, with no session started", async () => {
   const daemon = new FakeDaemon();
   const broken: GapFinding = { ...payByCard, next: [{ method: "session.fork", params: { run: "r0" } }] };
   daemon.answers.push({ base: BASE, unexercised: [broken], bytes: 200, handles: [] });
-  await assert.rejects(closeFinding(daemon, script), PlumbToolError);
+  await assert.rejects(closeFinding(daemon, script), SpulToolError);
   assert.deepEqual(daemon.calls.map((c) => c.method), ["graph.gaps"]);
 });
 
@@ -251,13 +251,13 @@ test("test results cut behind handles are read to find the promoted test", async
   assert.equal(closed.closed, true);
 });
 
-test("a finding read back from a handle that is not a finding is Plumb's failure", async () => {
+test("a finding read back from a handle that is not a finding is Spul's failure", async () => {
   const daemon = new FakeDaemon();
   daemon.answers.push(
     { base: BASE, unexercised: [elsewhere], bytes: 300, handles: ["h:s.e.1.1"] },
     { value: [{ method: "session.fork" }], bytes: 100, handles: [] },
   );
-  await assert.rejects(closeFinding(daemon, script), PlumbToolError);
+  await assert.rejects(closeFinding(daemon, script), SpulToolError);
 });
 
 test("the promoted test's run can be narrowed to its package", async () => {

@@ -1,0 +1,30 @@
+[package]
+name = "spul"
+description = "Spul: one tool for building and testing web and mobile apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+spul-daemon.workspace = true
+spul-engine.workspace = true
+spul-build.workspace = true
+spul-protocol = { workspace = true, features = ["validate"] }
+spul-browser.workspace = true
+spul-world.workspace = true
+spul-mcp.workspace = true
+spul-skills.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

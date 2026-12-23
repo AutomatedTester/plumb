@@ -53,13 +53,13 @@ test("an agent gets its own key and no other, and what is kept has none", () => 
   assert.equal(redact("key sk-1, sk-1", "sk-1"), "key [key], [key]");
 });
 
-test("each plumb command is noted on a line of its own", async () => {
+test("each spul command is noted on a line of its own", async () => {
   const dir = mkdtempSync(join(tmpdir(), "noting-"));
   try {
     const { path, ran } = noting(dir);
-    const help = execFileSync(join(path, "plumb"), ["session", "promote", "--help"], { encoding: "utf8" });
+    const help = execFileSync(join(path, "spul"), ["session", "promote", "--help"], { encoding: "utf8" });
     assert.match(help, /session\.promote/);
-    execFileSync(join(path, "plumb"), ["test", "--help", "two\nlines"]);
+    execFileSync(join(path, "spul"), ["test", "--help", "two\nlines"]);
     assert.deepEqual(ran(), ["session promote --help", "test --help two lines"]);
 
     // A subagent has no shell, and calls the same methods as tools.
@@ -69,7 +69,7 @@ test("each plumb command is noted on a line of its own", async () => {
     ];
     // It stops at the end of its input, whatever it has still to answer, so
     // that stays open until it has, as an agent keeps it.
-    const server = spawn(join(path, "plumb"), ["mcp"], { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
+    const server = spawn(join(path, "spul"), ["mcp"], { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
     const answered: unknown[] = [];
     for (const call of calls) server.stdin.write(`${JSON.stringify(call)}\n`);
     for await (const line of createInterface({ input: server.stdout })) {
@@ -119,7 +119,7 @@ test("what an agent leaves running is stopped, and not waited for", async () => 
 
 // What a task is judged by does not depend on the browser, so one is enough.
 const liveTest: typeof tapelessTest = (name, run) => {
-  if (process.env["PLUMB_BROWSER"] !== "firefox") tapelessTest(name, run);
+  if (process.env["SPUL_BROWSER"] !== "firefox") tapelessTest(name, run);
 };
 
 /** The stand-in, doing `what`. */

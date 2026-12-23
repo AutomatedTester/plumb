@@ -27,7 +27,7 @@ test("readAll passes max_bytes on to every read", async () => {
   assert.deepEqual(daemon.calls[0]?.params, { handle: "h:s.e.1.0", max_bytes: 4096 });
 });
 
-test("a handle that reads back something other than a list is Plumb's failure", async () => {
+test("a handle that reads back something other than a list is Spul's failure", async () => {
   const daemon = new FakeDaemon();
   daemon.answers.push({ value: { id: "n1" }, bytes: 20, handles: [] });
   await assert.rejects(readAll(daemon, ["h:t.1.2.0.x"]), /not a list/);

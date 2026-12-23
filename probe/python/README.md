@@ -1,6 +1,6 @@
 # The Python service probe
 
-Plumb loads this probe into each Python service it starts with a probe
+Spul loads this probe into each Python service it starts with a probe
 (`runtime = "python"` in `[services]`, see `spec/services.md`) by putting
 `src/` first on the service's `PYTHONPATH`. Its `sitecustomize.py` starts
 the probe and then imports the `sitecustomize` the interpreter would
@@ -8,8 +8,8 @@ otherwise have found. It needs no change to the application and only the
 standard library. What it does is fixed by `spec/probe.md`, "Service
 probes"; `probe/conformance` checks it.
 
-- **Connecting.** With `PLUMB_PROBE_URL`, `PLUMB_PROBE_TOKEN` and
-  `PLUMB_SERVICE` set, it opens a WebSocket to the daemon, says `hello` and
+- **Connecting.** With `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN` and
+  `SPUL_SERVICE` set, it opens a WebSocket to the daemon, says `hello` and
   waits for `welcome` before the application runs. Without them, or if the
   daemon cannot be reached or refuses it, the service runs unchanged. A
   process forked after it connected (gunicorn's workers, say) connects on
@@ -48,8 +48,8 @@ An application declares work the probe cannot see with `declare`:
 
 ```python
 try:
-    from plumb_probe import declare
-except ImportError:  # running without Plumb
+    from spul_probe import declare
+except ImportError:  # running without Spul
     def declare(id, detail=None):
         return lambda: None
 
@@ -64,14 +64,14 @@ recorded queued, started, and finished or failed (with the exception's
 message), in the trace it was queued in, which it also runs in:
 
 ```python
-from plumb_probe import job
+from spul_probe import job
 
 job("jobs", "order-email", str(id)).queued()   # once it is committed
 async with job("jobs", "order-email", str(id)).run():   # or with
     await send_email(payload)
 ```
 
-Without Plumb, `job` only runs the job. A job queued in one process and
+Without Spul, `job` only runs the job. A job queued in one process and
 run in another stays work in the first, so that service never settles:
 call `queued()` only where the same process runs the job.
 
@@ -89,8 +89,8 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`plumb ci` builds and tests it the same way, as the Python project
-`py:plumb-probe`. The conformance suite, which checks this probe and the
+`spul ci` builds and tests it the same way, as the Python project
+`py:spul-probe`. The conformance suite, which checks this probe and the
 Node.js one against the same fake daemon (and serves its aiohttp service
 from `.venv`), is TypeScript:
 

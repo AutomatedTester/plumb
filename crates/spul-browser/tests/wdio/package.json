@@ -1,0 +1,10 @@
+{
+  "name": "spul-browser-wdio-check",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "An unchanged WebdriverIO BiDi script, pointed at Spul's endpoint by crates/spul-browser/tests/webdriverio.rs",
+  "type": "module",
+  "dependencies": {
+    "webdriverio": "9.33.1"
+  }
+}

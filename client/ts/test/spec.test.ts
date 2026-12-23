@@ -28,7 +28,7 @@ ajv.addSchema(read(join(spec, "components.schema.json")) as object);
 ajv.addSchema(read(join(spec, "skills.schema.json")) as object);
 
 function validate(schema: string, def: string, value: unknown): boolean {
-  const fn = ajv.getSchema(`https://plumb.dev/spec/${schema}.schema.json#/$defs/${def}`);
+  const fn = ajv.getSchema(`https://spul.dev/spec/${schema}.schema.json#/$defs/${def}`);
   assert.ok(fn, `no definition ${schema}#${def}`);
   return fn(value) as boolean;
 }
@@ -124,7 +124,7 @@ test("the world types describe schema-valid declarations and tapes", () => {
     device: { locale: "fr-FR", timezone: "Europe/Paris", viewport: { width: 800, height: 600 } },
     snapshots: { empty: { setup: "e2e/snapshots/empty.ts" } },
     snapshot: "empty",
-    overrides: [{ tests: "npm:@plumb/e2e::*", clock: { mode: "real" } }],
+    overrides: [{ tests: "npm:@spul/e2e::*", clock: { mode: "real" } }],
   };
   assert.ok(validate("world", "World", world));
   const tape: Tape = {
@@ -157,7 +157,7 @@ test("the network and clock body types describe schema-valid bodies", () => {
   ];
   for (const b of clock) assert.ok(validate("timeline", "ClockBody", b), JSON.stringify(b));
   const restored: SnapshotRestoredBody = {
-    source: "plumb",
+    source: "spul",
     event: "snapshot.restored",
     name: "two-runs-one-failed",
     id: `sha256:${"ab".repeat(32)}`,
@@ -231,7 +231,7 @@ test("timeline.diverge requests and replies are schema-valid", () => {
     started_at: "2026-12-20T15:00:00Z",
     outcome: "pass",
     nondeterminism: [],
-    test: "npm:@plumb/e2e::t",
+    test: "npm:@spul/e2e::t",
     commit: "5eeb30a0f1c3d6e2b9a4c7d8e1f2a3b4c5d6e7f8",
   };
   assert.ok(validate("timeline", "Run", run));
@@ -273,7 +273,7 @@ test("the services types describe schema-valid tables, probe messages and events
   assert.ok(validate("services", "ServicesConfig", config));
   const trace_id = "e57fce2c132181f13b920beb08962d01";
   const messages: ServiceProbeMessage[] = [
-    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "plumb-probe-node 0.1.0" },
+    { type: "hello", protocol: 1, service: "cart", runtime_version: "node 22.4.0", pid: 10, token: "t", probe: "spul-probe-node 0.1.0" },
     { type: "work", items: [{ kind: "request", id: "POST /cart", trace_id }], next_due_ms: null },
     { type: "escaped", api: "worker_threads" },
     { type: "log", level: "info", text: "up" },
@@ -387,10 +387,10 @@ test("the AGENTS.md block markers match the schema", () => {
 
 test("a typed subagent is schema-valid", () => {
   const subagent: Subagent = {
-    name: "plumb-gap-closer",
+    name: "spul-gap-closer",
     description: "Closes gaps.",
     prompt: "Close one gap.",
-    skills: ["plumb-close-gap"],
+    skills: ["spul-close-gap"],
     methods: ["graph.gaps", "session.fork", "session.promote"],
     capabilities: ["fork", "promote"],
     started_by: "agent",

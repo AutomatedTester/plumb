@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::the view reopens the run chosen last",
+  "test": "@spul/e2e::the view reopens the run chosen last",
   "recorded_at": "2026-12-22T11:35:30Z",
   "entries": [
     {

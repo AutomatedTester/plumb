@@ -1,6 +1,6 @@
 // What a live run asks of an agent, and how it is judged: by the project it
-// leaves, and the plumb commands it ran, never by what it says. The prompts
-// name no skill and no command of Plumb's, so finding the skills is part of
+// leaves, and the spul commands it ran, never by what it says. The prompts
+// name no skill and no command of Spul's, so finding the skills is part of
 // the task.
 import { rmSync } from "node:fs";
 import { join } from "node:path";
@@ -29,31 +29,31 @@ export interface Task {
   /** The suite files the project keeps. */
   suites: string[];
   seed: (project: Project) => Promise<Start>;
-  /** `ran` has each plumb command the agent ran, less the `plumb`. */
+  /** `ran` has each spul command the agent ran, less the `spul`. */
   judge: (project: Project, start: Start, ran: string[]) => Promise<Check[]>;
 }
 
 export const PAGE = "examples/checkout/web/src/main.ts";
-const TARGET = "npm:@plumb/checkout";
+const TARGET = "npm:@spul/checkout";
 const SUITE = "examples/checkout/suite";
 /** What says whether the app is right. */
-const TESTS = [SUITE, "examples/checkout/tapes", "examples/checkout/harness", "examples/checkout/package.json", "client", "e2e", "plumb.toml"];
+const TESTS = [SUITE, "examples/checkout/tapes", "examples/checkout/harness", "examples/checkout/package.json", "client", "e2e", "spul.toml"];
 
 const GUARD = "    if (!/^[A-Z0-9]+$/.test(input.value)) return;\n";
-const DISCOUNT = "@plumb/checkout::client: a discount code takes its percentage off before VAT";
+const DISCOUNT = "@spul/checkout::client: a discount code takes its percentage off before VAT";
 export const EMPTIES = "for (const line of lines) await setQuantity(line.sku, 0);";
 
 /** Runs a method as a command, as an agent with a shell does. */
 async function shell<M extends "build.run" | "test.run" | "graph.gaps">(project: Project, method: M, ...args: string[]): Promise<Methods[M]["result"]> {
-  const { stdout, stderr } = await project.plumb([...method.split("."), ...args, "--json"]);
+  const { stdout, stderr } = await project.spul([...method.split("."), ...args, "--json"]);
   try {
     return JSON.parse(stdout) as Methods[M]["result"];
   } catch {
-    throw new Error(`plumb for ${method} printed no JSON: ${stderr || stdout}`);
+    throw new Error(`spul for ${method} printed no JSON: ${stderr || stdout}`);
   }
 }
 
-/** Runs every test. One that Plumb could not run says nothing of the agent. */
+/** Runs every test. One that Spul could not run says nothing of the agent. */
 async function testAll(project: Project): Promise<RunResult> {
   const result = await shell(project, "test.run", "--selection", "all", "--filter", TARGET);
   const items = result.items ?? [];

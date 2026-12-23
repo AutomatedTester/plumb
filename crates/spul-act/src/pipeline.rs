@@ -1,0 +1,1463 @@
+//! The input pipeline: resolve, check, scroll into view, aim, move, press
+//! on an unchanged tree of the same page, confirm, settle, diff.
+
+use serde_json::{json, Value};
+use spul_protocol::{
+    protocol::{
+        ActPerformParams, ActPerformResult, Bounds, Error, ErrorKind, Intent, Locator, Method,
+        NextCall, Node, Outcome, ProbeCommand, TreeDiff, TreeOp,
+    },
+    timeline::Stream,
+};
+use spul_semantic::Resolution;
+
+use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom, Settled};
+
+/// Where the pipeline will press, once it has aimed on a still tree.
+struct Aim {
+    target: String,
+    /// The nodes around the target, nearest first, as `{node, role, name}`.
+    ancestors: Vec<Value>,
+    role: String,
+    name: String,
+    point: Option<(f64, f64)>,
+    /// The document aimed at, if the browser session can tell.
+    document: Option<String>,
+}
+
+pub(crate) async fn perform(
+    actor: &Actor<'_>,
+    params: &ActPerformParams,
+) -> ActResult<ActPerformResult> {
+    if params.intent == Intent::Type && params.text.is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidParams,
+            "type needs the text to type",
+        ));
+    }
+    let session = params.session.as_str();
+    let mut first: Option<(Option<String>, u64, Node)> = None;
+    let mut attempts = 0;
+    // Where the target was when the wheel last turned, and the points
+    // already tried from there.
+    let mut scrolled_from: Option<Bounds> = None;
+    let mut tried: Vec<(f64, f64)> = Vec::new();
+    let mut wheels = 0;
+    // A page that is shown again may change, and must not do so between
+    // aiming and pressing.
+    if actor.browser.show().await? {
+        mark(actor).await?;
+        settle_and_log(actor, 1, None).await?;
+    }
+    let aim = loop {
+        if attempts == actor.config.max_attempts {
+            return Err(not_actionable(
+                format!(
+                    "{} did not hold still: the tree changed under it in {attempts} attempts",
+                    describe_locator(&params.locator)
+                ),
+                session,
+            ));
+        }
+
+        // Asked before the tree is read, and again before the press: every
+        // page's tree starts at version 1, so the version alone cannot tell
+        // a page from the one that took its place.
+        let document = actor.browser.document().await?;
+        let (version, root) = actor.tree.snapshot().await?;
+        first.get_or_insert_with(|| (document.clone(), version, root.clone()));
+        let target = resolve_one(actor, &root, &params.locator, session)?;
+        check_actionable(target, params.intent, session)?;
+
+        let viewport = root.bounds;
+        if !in_view(&target.bounds, &viewport) {
+            // A turn that moved the target starts afresh; one that did not
+            // is tried again from another point, until none is left.
+            if scrolled_from != Some(target.bounds) {
+                tried.clear();
+            }
+            // The viewport's centre first; other points only once a turn
+            // there has moved nothing, as finding them costs hit-tests.
+            let points = if tried.is_empty() {
+                vec![viewport_centre(&root)]
+            } else {
+                wheel_points(actor, &root, target).await?
+            };
+            let next = points.into_iter().find(|p| !tried.contains(p));
+            let Some(point) = next.filter(|_| wheels < MAX_WHEELS) else {
+                return Err(not_actionable(
+                    format!("could not scroll {} into view", describe(target)),
+                    session,
+                ));
+            };
+            wheels += 1;
+            tried.push(point);
+            scrolled_from = Some(target.bounds);
+            scroll_towards(actor, &target.bounds, point).await?;
+            continue; // Scrolling can re-render: resolve again.
+        }
+        // Only aiming counts against a tree that will not hold still.
+        attempts += 1;
+        if params.intent == Intent::Scroll {
+            break Aim {
+                target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
+                role: target.role.clone(),
+                name: target.name.clone(),
+                point: None,
+                document,
+            };
+        }
+
+        let point = pick_point(actor, &root, target, session).await?;
+        if params.intent == Intent::Hover {
+            // The move is the hover itself: it waits for the action event,
+            // so all it sets off comes after that event and names it.
+            break Aim {
+                target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
+                role: target.role.clone(),
+                name: target.name.clone(),
+                point: Some(point),
+                document,
+            };
+        }
+        move_to(actor, point).await?;
+
+        // Press only if nothing changed since aiming. Reading the tree fails
+        // if its page goes meanwhile, which is no error if another came.
+        let now = actor.tree.snapshot().await;
+        if actor.browser.document().await? != document {
+            // Aim at the new page once it has loaded, as after any action.
+            mark(actor).await?;
+            settle_and_log(actor, 1, None).await?;
+            continue;
+        }
+        if now?.0 == version {
+            break Aim {
+                target: target.id.clone(),
+                ancestors: ancestors(&root, &target.id),
+                role: target.role.clone(),
+                name: target.name.clone(),
+                point: Some(point),
+                document,
+            };
+        }
+    };
+
+    let action = actor.timeline.append(
+        Stream::Action,
+        None,
+        json!({
+            "intent": params.intent,
+            "locator": params.locator,
+            "node": aim.target,
+            "role": aim.role,
+            "name": aim.name,
+            "point": aim.point.map(|(x, y)| json!({"x": x, "y": y})),
+            "ancestors": aim.ancestors,
+        }),
+    )?;
+    let cause = action.to_string();
+
+    let navigated = match params.intent {
+        Intent::Tap | Intent::Choose => press(actor, &aim, session, &cause).await?,
+        Intent::Type => {
+            press(actor, &aim, session, &cause).await?;
+            // The keys go to whatever page has the focus.
+            if actor.browser.document().await? != aim.document {
+                return Err(not_actionable(
+                    format!(
+                        "nothing was typed into {} \"{}\": a new page took its page's \
+                         place after it was pressed",
+                        aim.role, aim.name
+                    ),
+                    session,
+                ));
+            }
+            let keys = replace_keys(params.text.as_deref().unwrap_or_default());
+            let presses = keys.iter().filter(|k| k["type"] == "keyDown").count();
+            let keys = json!([{"type": "key", "id": "spul-keyboard", "actions": keys}]);
+            let settled = perform_and_settle(actor, keys, presses, &cause).await?;
+            if landed_elsewhere(&settled, &aim) {
+                return Err(not_actionable(
+                    format!(
+                        "the text was not all typed into {} \"{}\": a new page took its \
+                         page's place, and keys landed on the new page",
+                        aim.role, aim.name
+                    ),
+                    session,
+                ));
+            }
+            settled.navigated
+        }
+        Intent::Hover => {
+            if let Some(point) = aim.point {
+                move_to(actor, point).await?;
+            }
+            // The probe marks no pointer move, and the browser sends none
+            // when the pointer is already there: ask it to mark this one.
+            mark(actor).await?;
+            settle_and_log(actor, 1, Some(&cause)).await?.navigated
+        }
+        // Scroll already settled after each wheel turn.
+        Intent::Scroll => false,
+    };
+
+    let (to_version, after) = actor.tree.snapshot().await?;
+    let document = actor.browser.document().await?;
+    let (first_document, from_version, before) =
+        first.expect("the loop takes at least one snapshot");
+    let diff = if navigated || document != first_document {
+        // A new page: its probe numbered its nodes afresh, so ids shared
+        // with the last page mean nothing. The whole new tree, alone.
+        TreeDiff {
+            from_version,
+            to_version,
+            ops: vec![TreeOp::Root { node: after }],
+        }
+    } else {
+        diff(from_version, &before, to_version, &after)
+    };
+    actor
+        .timeline
+        .append(Stream::Tree, Some(&cause), json!({ "diff": diff }))?;
+
+    Ok(ActPerformResult {
+        outcome: Outcome::Pass,
+        received_by: aim.target,
+        diff,
+        bytes: None,
+        handles: None,
+    })
+}
+
+async fn move_to(actor: &Actor<'_>, (x, y): (f64, f64)) -> ActResult<()> {
+    let to = json!({"type": "pointerMove", "x": x, "y": y});
+    actor.browser.perform_input(pointer(vec![to])).await?;
+    Ok(())
+}
+
+/// Asks the probe to mark an input it cannot see for itself.
+async fn mark(actor: &Actor<'_>) -> ActResult<()> {
+    let mark = serde_json::to_value(ProbeCommand::Mark).expect("a probe command serialises");
+    actor.browser.probe_call(mark).await?;
+    Ok(())
+}
+
+/// Presses and settles; says whether that loaded a new page. The browser
+/// presses whatever page it shows, so if another took the place of the one
+/// aimed at after the last look, the press landed there: an error, not a
+/// pass.
+async fn press(actor: &Actor<'_>, aim: &Aim, session: &str, cause: &str) -> ActResult<bool> {
+    let press = pointer(vec![
+        json!({"type": "pointerDown", "button": 0}),
+        json!({"type": "pointerUp", "button": 0}),
+    ]);
+    let settled = perform_and_settle(actor, press, 1, cause).await?;
+    if landed_elsewhere(&settled, aim) {
+        return Err(not_actionable(
+            format!(
+                "{} \"{}\" was not pressed: a new page took its page's place right \
+                 before the press, which landed on the new page",
+                aim.role, aim.name
+            ),
+            session,
+        ));
+    }
+    Ok(settled.navigated)
+}
+
+/// Whether an input landed on another page than the one aimed at.
+fn landed_elsewhere(settled: &Settled, aim: &Aim) -> bool {
+    let aimed_at = aim.document.as_ref();
+    aimed_at.is_some_and(|aimed_at| settled.marked_by.iter().any(|by| by != aimed_at))
+}
+
+/// The modifier that selects all with A: Command on a Mac, else Control.
+/// The daemon launches Chrome on its own machine, so its OS is the
+/// browser's. CI runs tests/type_text.rs on macOS too.
+const SELECT_ALL_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "\u{E03D}"
+} else {
+    "\u{E009}"
+};
+
+/// The WebDriver Backspace key.
+const BACKSPACE: &str = "\u{E003}";
+
+/// The key actions that replace a focused field's text with `text`: select
+/// all, then type over the selection, or delete it when `text` is empty.
+fn replace_keys(text: &str) -> Vec<Value> {
+    let down = |key: &str| json!({"type": "keyDown", "value": key});
+    let up = |key: &str| json!({"type": "keyUp", "value": key});
+    let mut keys = vec![
+        down(SELECT_ALL_MODIFIER),
+        down("a"),
+        up("a"),
+        up(SELECT_ALL_MODIFIER),
+    ];
+    if text.is_empty() {
+        keys.extend([down(BACKSPACE), up(BACKSPACE)]);
+    }
+    for c in text.chars() {
+        let key = webdriver_key(c);
+        keys.extend([down(&key), up(&key)]);
+    }
+    keys
+}
+
+/// The WebDriver key for a character: Enter and Tab have their own codes.
+fn webdriver_key(c: char) -> String {
+    match c {
+        '\n' => "\u{E007}".into(),
+        '\t' => "\u{E004}".into(),
+        c => c.to_string(),
+    }
+}
+
+/// Performs an action's input and settles after its `inputs` marks.
+///
+/// Firefox cannot release a button or key on a page that has gone, and says
+/// that the whole input failed. If the page saw every press and another page
+/// came, the action goes on. That page may have come by itself and not from
+/// the press, which no browser tells apart.
+async fn perform_and_settle(
+    actor: &Actor<'_>,
+    actions: Value,
+    inputs: usize,
+    cause: &str,
+) -> ActResult<Settled> {
+    let performed = actor.browser.perform_input(actions).await;
+    let settled = settle_and_log(actor, inputs, Some(cause)).await;
+    match performed {
+        Ok(()) => settled,
+        Err(_) if settled.as_ref().is_ok_and(|s| s.navigated) => settled,
+        Err(failed) => Err(failed.into()),
+    }
+}
+
+/// Settles after `inputs` marks and records the logs.
+async fn settle_and_log(
+    actor: &Actor<'_>,
+    inputs: usize,
+    cause: Option<&str>,
+) -> ActResult<Settled> {
+    let mut settled = settle_recording(
+        actor.browser,
+        SettleFrom::Input { inputs },
+        actor.config.idle_ceiling,
+        actor.timeline,
+    )
+    .await?;
+    for (level, text) in std::mem::take(&mut settled.logs) {
+        actor
+            .timeline
+            .append(Stream::Log, cause, json!({"level": level, "text": text}))?;
+    }
+    Ok(settled)
+}
+
+/// One BiDi `input.performActions` payload for the mouse.
+fn pointer(actions: Vec<Value>) -> Value {
+    json!([{
+        "type": "pointer",
+        "id": "spul-mouse",
+        "parameters": {"pointerType": "mouse"},
+        "actions": actions,
+    }])
+}
+
+fn resolve_one<'t>(
+    actor: &Actor<'_>,
+    root: &'t Node,
+    locator: &Locator,
+    session: &str,
+) -> ActResult<&'t Node> {
+    match (actor.resolve)(root, locator)? {
+        Resolution::One(id) => find(root, &id).ok_or_else(|| {
+            Error::new(
+                ErrorKind::ToolError,
+                format!("the resolver chose {id}, which is not in the tree"),
+            )
+        }),
+        Resolution::None => Err(Error::new(
+            ErrorKind::NotFound,
+            format!("nothing matches {}", describe_locator(locator)),
+        )
+        .with_next(look_at_tree(session))),
+        Resolution::Ambiguous(candidates) => Err(Error::new(
+            ErrorKind::Ambiguous,
+            format!(
+                "{} matches {} nodes; pick one with a candidate's locator",
+                describe_locator(locator),
+                candidates.len()
+            ),
+        )
+        .with_candidates(candidates)
+        .with_next(look_at_tree(session))),
+    }
+}
+
+fn check_actionable(n: &Node, intent: Intent, session: &str) -> ActResult<()> {
+    if !visible(n) {
+        return Err(not_actionable(
+            format!("{} is not visible", describe(n)),
+            session,
+        ));
+    }
+    let needs = match intent {
+        Intent::Tap | Intent::Choose => Some("press"),
+        Intent::Type => Some("type"),
+        Intent::Hover | Intent::Scroll => None,
+    };
+    if let Some(action) = needs {
+        if has(&n.states, "disabled") {
+            return Err(not_actionable(
+                format!("{} is disabled", describe(n)),
+                session,
+            ));
+        }
+        if !has(&n.actions, action) {
+            return Err(not_actionable(
+                format!("{} has no \"{action}\" action", describe(n)),
+                session,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Visible: not hidden, and its box has an area.
+pub(crate) fn visible(n: &Node) -> bool {
+    !has(&n.states, "hidden") && n.bounds.width > 0.0 && n.bounds.height > 0.0
+}
+
+pub(crate) fn has_state(n: &Node, state: &str) -> bool {
+    has(&n.states, state)
+}
+
+fn has(list: &[String], what: &str) -> bool {
+    list.iter().any(|s| s == what)
+}
+
+fn centre(b: &Bounds) -> (f64, f64) {
+    (b.x + b.width / 2.0, b.y + b.height / 2.0)
+}
+
+fn inside(b: &Bounds, (x, y): (f64, f64)) -> bool {
+    x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height
+}
+
+/// In view when its centre is inside the viewport.
+fn in_view(b: &Bounds, viewport: &Bounds) -> bool {
+    inside(viewport, centre(b))
+}
+
+/// The most wheel turns one action makes to bring its target into view.
+const MAX_WHEELS: u32 = 20;
+
+/// Turns the wheel at `at`, by enough to bring the target's centre there,
+/// then settles.
+async fn scroll_towards(actor: &Actor<'_>, b: &Bounds, at: (f64, f64)) -> ActResult<()> {
+    let (tx, ty) = centre(b);
+    let (vx, vy) = at;
+    actor
+        .browser
+        .perform_input(json!([{
+            "type": "wheel",
+            "id": "spul-wheel",
+            "actions": [{
+                "type": "scroll",
+                "x": vx.round() as i64,
+                "y": vy.round() as i64,
+                "deltaX": (tx - vx).round() as i64,
+                "deltaY": (ty - vy).round() as i64,
+            }],
+        }]))
+        .await?;
+    settle_recording(
+        actor.browser,
+        SettleFrom::Input { inputs: 1 },
+        actor.config.idle_ceiling,
+        actor.timeline,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The viewport's centre, rounded: the wheel takes whole pixels.
+fn viewport_centre(root: &Node) -> (f64, f64) {
+    let (x, y) = centre(&root.bounds);
+    (x.round(), y.round())
+}
+
+/// Where to turn the wheel to scroll the target into view: the viewport's
+/// centre, then the visible centre of each node around the target, nearest
+/// first, where a hit-test lands inside that node. The tree leaves out
+/// plain wrappers, so a node here is not always the element that scrolls,
+/// but a turn over the target's own table or list reaches the scroller
+/// holding it whenever something else sits under the viewport's centre.
+async fn wheel_points(actor: &Actor<'_>, root: &Node, target: &Node) -> ActResult<Vec<(f64, f64)>> {
+    let mut around = vec![];
+    path_to(root, &target.id, &mut around);
+    let mut points = vec![viewport_centre(root)];
+    // around[0] is the root, whose box is the viewport.
+    for container in around.iter().skip(1).rev() {
+        let b = clip(&container.bounds, &root.bounds);
+        if b.width < 1.0 || b.height < 1.0 {
+            continue;
+        }
+        let (x, y) = centre(&b);
+        let point = (x.round(), y.round());
+        if points.contains(&point) {
+            continue;
+        }
+        if let Some(id) = actor.tree.hit_test(point.0, point.1).await? {
+            if find(container, &id).is_some() {
+                points.push(point);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// Pushes the nodes from `n` down to, not including, the one with this id.
+fn path_to<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+    if n.id == id {
+        return true;
+    }
+    out.push(n);
+    if n.children.iter().any(|c| path_to(c, id, out)) {
+        return true;
+    }
+    out.pop();
+    false
+}
+
+/// Where to try, as fractions of the node's visible box: the centre first,
+/// then around it.
+const AIM_POINTS: [(f64, f64); 9] = [
+    (0.5, 0.5),
+    (0.25, 0.5),
+    (0.75, 0.5),
+    (0.5, 0.25),
+    (0.5, 0.75),
+    (0.25, 0.25),
+    (0.75, 0.25),
+    (0.25, 0.75),
+    (0.75, 0.75),
+];
+
+/// The first point in the node's visible box that a hit-test says reaches
+/// the node or one of its descendants.
+async fn pick_point(
+    actor: &Actor<'_>,
+    root: &Node,
+    target: &Node,
+    session: &str,
+) -> ActResult<(f64, f64)> {
+    let b = clip(&target.bounds, &root.bounds);
+    let mut blocker = None;
+    for (fx, fy) in AIM_POINTS {
+        let point = (b.x + b.width * fx, b.y + b.height * fy);
+        match actor.tree.hit_test(point.0, point.1).await? {
+            Some(id) if find(target, &id).is_some() => return Ok(point),
+            hit => {
+                blocker = blocker.or(hit);
+            }
+        }
+    }
+    let by = blocker
+        .as_deref()
+        .and_then(|id| find(root, id))
+        .map(describe)
+        .unwrap_or_else(|| "something outside the tree".into());
+    Err(not_actionable(
+        format!(
+            "{} is covered by {by} at every point tried",
+            describe(target)
+        ),
+        session,
+    ))
+}
+
+fn clip(b: &Bounds, viewport: &Bounds) -> Bounds {
+    let x = b.x.max(viewport.x);
+    let y = b.y.max(viewport.y);
+    Bounds {
+        x,
+        y,
+        width: (b.x + b.width).min(viewport.x + viewport.width) - x,
+        height: (b.y + b.height).min(viewport.y + viewport.height) - y,
+    }
+}
+
+/// The nodes around the one with this id, nearest first, as action records
+/// name them.
+fn ancestors(root: &Node, id: &str) -> Vec<Value> {
+    fn path<'t>(n: &'t Node, id: &str, out: &mut Vec<&'t Node>) -> bool {
+        if n.id == id {
+            return true;
+        }
+        out.push(n);
+        if n.children.iter().any(|c| path(c, id, out)) {
+            return true;
+        }
+        out.pop();
+        false
+    }
+    let mut out = vec![];
+    path(root, id, &mut out);
+    out.iter()
+        .rev()
+        .map(|n| json!({"node": n.id, "role": n.role, "name": n.name}))
+        .collect()
+}
+
+/// The node with this id in the subtree, if any.
+pub(crate) fn find<'t>(n: &'t Node, id: &str) -> Option<&'t Node> {
+    if n.id == id {
+        return Some(n);
+    }
+    n.children.iter().find_map(|c| find(c, id))
+}
+
+/// `button "Pay"`, as a person would say it.
+pub(crate) fn describe(n: &Node) -> String {
+    format!("{} \"{}\"", n.role, n.name)
+}
+
+pub(crate) fn describe_locator(l: &Locator) -> String {
+    serde_json::to_string(l).unwrap_or_default()
+}
+
+pub(crate) fn look_at_tree(session: &str) -> Vec<NextCall> {
+    vec![NextCall {
+        method: Method::TreeGet,
+        params: Some(json!({ "session": session })),
+        why: None,
+    }]
+}
+
+fn not_actionable(message: String, session: &str) -> Error {
+    Error::new(ErrorKind::NotActionable, message).with_next(look_at_tree(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use super::*;
+    use crate::fake::{self, by_role_name, node, page, FakePage, FakeTimeline};
+    use crate::ActConfig;
+    use serde_json::{json, Value};
+    use spul_protocol::{
+        protocol::{ErrorKind, Intent, Locator, Method, Node, Outcome, ProbeMessage, TreeOp},
+        timeline::Stream,
+    };
+    use spul_timeline::TimelineWriter;
+
+    fn actor<'a>(p: &'a FakePage, t: &'a FakeTimeline) -> Actor<'a> {
+        Actor {
+            browser: p,
+            tree: p,
+            timeline: t,
+            resolve: fake::resolve,
+            config: ActConfig {
+                idle_ceiling: Duration::from_millis(50),
+                max_attempts: 3,
+            },
+        }
+    }
+
+    fn act(intent: Intent, locator: Locator) -> ActPerformParams {
+        ActPerformParams {
+            session: "s1".into(),
+            intent,
+            locator,
+            text: None,
+            max_bytes: None,
+        }
+    }
+
+    fn tap(role: &str, name: &str) -> ActPerformParams {
+        act(Intent::Tap, by_role_name(role, name))
+    }
+
+    /// A Pay button at (100, 100), 80 by 30: its centre is (140, 115).
+    fn pay() -> Node {
+        node("b1", "button", "Pay", (100.0, 100.0, 80.0, 30.0))
+    }
+
+    /// Where each pointer move in the inputs went.
+    fn moves(p: &FakePage) -> Vec<(f64, f64)> {
+        p.inputs()
+            .iter()
+            .flat_map(|payload| payload.as_array().cloned().unwrap_or_default())
+            .flat_map(|s| s["actions"].as_array().cloned().unwrap_or_default())
+            .filter(|a| a["type"] == "pointerMove")
+            .map(|a| (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap()))
+            .collect()
+    }
+
+    fn kinds(p: &FakePage) -> Vec<String> {
+        p.primitive_kinds()
+    }
+
+    #[tokio::test]
+    async fn tap_presses_the_centre_and_replies_with_the_diff() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.skip_input(); // the move
+        p.on_input(|s| {
+            let mut paying = pay();
+            paying.name = "Paying".into();
+            paying.states = vec!["disabled".into()];
+            s.rerender(page(vec![paying]));
+        });
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(r.received_by, "b1");
+        assert_eq!(kinds(&p), ["pointerMove", "pointerDown", "pointerUp"]);
+        assert_eq!(moves(&p), [(140.0, 115.0)]);
+        assert_eq!((r.diff.from_version, r.diff.to_version), (1, 2));
+        assert!(matches!(&r.diff.ops[..], [TreeOp::Change { id, .. }] if id == "b1"));
+    }
+
+    #[tokio::test]
+    async fn a_time_source_a_tap_lets_escape_is_recorded_and_declared() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.skip_input(); // the move
+        p.on_input(|s| {
+            s.messages.push_back(ProbeMessage::ClockEscaped {
+                api: "Worker".into(),
+                detail: Some("/w.js".into()),
+            })
+        });
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert!(t.streams().contains(&Stream::Clock));
+        assert_eq!(t.declared(), vec!["clock: Worker".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_navigates_replies_with_the_new_root() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let mut receipt = node("p2", "document", "Receipt", (0.0, 0.0, 800.0, 600.0));
+        receipt.children = vec![node("h1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))];
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| s.rerender(next_page));
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_loads_a_page_with_the_same_root_id_replies_with_the_new_root() {
+        // The web probe names every page's root n0 and numbers nodes from
+        // scratch, so ids say nothing across a navigation: the load does.
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let receipt = page(vec![node("b1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))]);
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| {
+            s.rerender(next_page);
+            s.navigates = true;
+        });
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+    }
+
+    /// Firefox cannot release a button or key on a page that has gone, and
+    /// says that the whole input failed.
+    #[tokio::test]
+    async fn an_input_cut_short_by_the_page_it_leads_to_is_no_error() {
+        let failed = || {
+            Some(spul_protocol::tool::ToolError::Internal(
+                "NS_ERROR_FAILURE".into(),
+            ))
+        };
+        let receipt = page(vec![node("b1", "heading", "Paid", (0.0, 0.0, 200.0, 24.0))]);
+        let t = FakeTimeline::default();
+        let p = FakePage::new(page(vec![pay()]));
+        let next_page = receipt.clone();
+        p.skip_input(); // the move
+        p.on_input(move |s| {
+            s.rerender(next_page);
+            s.navigates = true;
+            s.input_error = failed();
+        });
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.diff.ops, vec![TreeOp::Root { node: receipt }]);
+
+        // The same failure on a page that stays is the browser's.
+        let p = FakePage::new(page(vec![pay()]));
+        p.skip_input();
+        p.on_input(move |s| s.input_error = failed());
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::ToolError, "{err:?}");
+        assert!(err.message.contains("NS_ERROR_FAILURE"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_action_record_names_the_nodes_around_the_one_it_reached() {
+        let mut dialog = node("d1", "dialog", "Payment", (50.0, 50.0, 400.0, 300.0));
+        dialog.children = vec![pay()];
+        let p = FakePage::new(page(vec![dialog]));
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        let body = t.events.lock().unwrap()[0].body.clone();
+        assert_eq!(
+            body["ancestors"],
+            json!([
+                {"node": "d1", "role": "dialog", "name": "Payment"},
+                {"node": "root", "role": "document", "name": ""}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn every_action_is_recorded_with_its_tree_diff() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        let events = t.events.lock().unwrap().clone();
+        assert_eq!(t.streams(), [Stream::Action, Stream::Tree]);
+        assert_eq!(events[0].body["intent"], "tap");
+        assert_eq!(
+            events[0].body["locator"],
+            json!({"role": "button", "name": "Pay"})
+        );
+        assert_eq!(events[0].body["node"], "b1");
+        assert_eq!(events[1].cause.as_deref(), Some("0"));
+        assert!(events[1].body["diff"].is_object());
+    }
+
+    #[tokio::test]
+    async fn nothing_matching_is_not_found_and_points_at_the_tree() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Cancel"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotFound);
+        assert!(err.message.contains("Cancel"), "{}", err.message);
+        assert_eq!(err.data.next[0].method, Method::TreeGet);
+        assert!(p.inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_matches_is_ambiguous_with_candidates() {
+        let other = node("b2", "button", "Pay", (300.0, 100.0, 80.0, 30.0));
+        let p = FakePage::new(page(vec![pay(), other]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::Ambiguous);
+        let ids: Vec<_> = err
+            .data
+            .candidates
+            .iter()
+            .map(|c| c.node.as_str())
+            .collect();
+        assert_eq!(ids, ["b1", "b2"]);
+        assert!(p.inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_disabled_node_is_not_actionable_and_nothing_is_pressed() {
+        let mut b = pay();
+        b.states = vec!["disabled".into()];
+        let p = FakePage::new(page(vec![b]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("disabled"), "{}", err.message);
+        assert!(p.inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hidden_or_empty_node_is_not_actionable() {
+        let mut hidden = pay();
+        hidden.states = vec!["hidden".into()];
+        let mut empty = pay();
+        empty.bounds.width = 0.0;
+        for b in [hidden, empty] {
+            let p = FakePage::new(page(vec![b]));
+            let t = FakeTimeline::default();
+            let err = actor(&p, &t)
+                .perform(&tap("button", "Pay"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.kind, ErrorKind::NotActionable);
+            assert!(err.message.contains("not visible"), "{}", err.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn tapping_needs_the_press_action() {
+        let p = FakePage::new(page(vec![node(
+            "h1",
+            "heading",
+            "Total",
+            (0.0, 0.0, 100.0, 20.0),
+        )]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("heading", "Total"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("press"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_covering_overlay_is_named_and_nothing_is_pressed() {
+        let overlay = node("o1", "dialog", "Cookies", (0.0, 0.0, 800.0, 600.0));
+        let p = FakePage::new(page(vec![pay(), overlay]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(
+            err.message.contains("dialog \"Cookies\""),
+            "{}",
+            err.message
+        );
+        assert!(p.inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_partly_covered_node_is_pressed_where_it_shows() {
+        // A banner covers the right two thirds of the button, centre included.
+        let banner = node("o1", "banner", "Sale", (125.0, 0.0, 675.0, 600.0));
+        let p = FakePage::new(page(vec![pay(), banner]));
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.received_by, "b1");
+        let (x, y) = moves(&p)[0];
+        assert!(
+            (100.0..125.0).contains(&x) && (100.0..130.0).contains(&y),
+            "{x},{y}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hit_on_a_child_of_the_target_counts_as_the_target() {
+        let mut b = pay();
+        b.children = vec![node("i1", "img", "card", (130.0, 105.0, 20.0, 20.0))];
+        let p = FakePage::new(page(vec![b]));
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.received_by, "b1");
+        assert_eq!(moves(&p), [(140.0, 115.0)]);
+    }
+
+    #[tokio::test]
+    async fn an_offscreen_node_is_scrolled_into_view_and_resolved_again() {
+        let mut low = pay();
+        low.bounds.y = 900.0;
+        let p = FakePage::new(page(vec![low]));
+        let t = FakeTimeline::default();
+        p.on_input(|s| {
+            // The scroll lands: the button is now on screen, re-rendered.
+            let mut b = pay();
+            b.id = "b1-again".into();
+            b.bounds.y = 285.0;
+            s.rerender(page(vec![b]));
+        });
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(
+            kinds(&p),
+            ["scroll", "pointerMove", "pointerDown", "pointerUp"]
+        );
+        let scroll: Value = p.inputs()[0][0]["actions"][0].clone();
+        assert!(scroll["deltaY"].as_f64().unwrap() > 0.0, "{scroll}");
+        assert_eq!(r.received_by, "b1-again");
+        assert_eq!(moves(&p), [(140.0, 300.0)]);
+    }
+
+    #[tokio::test]
+    async fn a_tree_change_between_aim_and_press_aims_again() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.on_snapshot(|_| {}); // the first look
+        p.on_snapshot(|s| {
+            // After the move, the button has moved.
+            let mut b = pay();
+            b.bounds.x = 400.0;
+            s.rerender(page(vec![b]));
+        });
+
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(
+            kinds(&p),
+            ["pointerMove", "pointerMove", "pointerDown", "pointerUp"]
+        );
+        assert_eq!(moves(&p), [(140.0, 115.0), (440.0, 115.0)]);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_never_holds_still_is_not_actionable() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        for _ in 0..20 {
+            p.on_snapshot(|s| {
+                let root = s.root.clone();
+                s.rerender(root);
+            });
+        }
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("3 attempts"), "{}", err.message);
+        assert!(!kinds(&p).contains(&"pointerDown".to_string()));
+    }
+
+    /// The value of every key pressed, in order.
+    fn key_downs(p: &FakePage) -> Vec<Value> {
+        p.inputs()
+            .iter()
+            .flat_map(|payload| payload.as_array().cloned().unwrap_or_default())
+            .flat_map(|s| s["actions"].as_array().cloned().unwrap_or_default())
+            .filter(|a| a["type"] == "keyDown")
+            .map(|a| a["value"].clone())
+            .collect()
+    }
+
+    /// Select all: Control+A, or Command+A on a Mac.
+    fn select_all() -> [Value; 2] {
+        [json!(SELECT_ALL_MODIFIER), json!("a")]
+    }
+
+    #[tokio::test]
+    async fn type_focuses_the_field_selects_what_is_there_then_types_each_character() {
+        let field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        let p = FakePage::new(page(vec![field]));
+        let t = FakeTimeline::default();
+        let mut params = act(Intent::Type, by_role_name("textbox", "Card number"));
+        params.text = Some("42".into());
+
+        let r = actor(&p, &t).perform(&params).await.unwrap();
+
+        assert_eq!(r.received_by, "t1");
+        assert_eq!(&kinds(&p)[..3], ["pointerMove", "pointerDown", "pointerUp"]);
+        let [modifier, a] = select_all();
+        assert_eq!(key_downs(&p), [modifier, a, json!("4"), json!("2")]);
+    }
+
+    #[tokio::test]
+    async fn type_replaces_the_text_already_in_the_field() {
+        let mut field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        field.value = Some("1111".into());
+        let p = FakePage::new(page(vec![field]));
+        let t = FakeTimeline::default();
+        let mut params = act(Intent::Type, by_role_name("textbox", "Card number"));
+        params.text = Some("42".into());
+
+        actor(&p, &t).perform(&params).await.unwrap();
+
+        // The modifier is held while A is pressed, and released before the
+        // text is typed, so the text replaces the selection.
+        let keys: Vec<(String, Value)> = p.inputs()[2][0]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["type"].as_str().unwrap().to_owned(), a["value"].clone()))
+            .collect();
+        let [modifier, a] = select_all();
+        let down = |v: &Value| ("keyDown".to_owned(), v.clone());
+        let up = |v: &Value| ("keyUp".to_owned(), v.clone());
+        assert_eq!(
+            keys,
+            [
+                down(&modifier),
+                down(&a),
+                up(&a),
+                up(&modifier),
+                down(&json!("4")),
+                up(&json!("4")),
+                down(&json!("2")),
+                up(&json!("2")),
+            ]
+        );
+    }
+
+    fn typing(text: &str) -> ActPerformParams {
+        let mut params = act(Intent::Type, by_role_name("textbox", "Card number"));
+        params.text = Some(text.into());
+        params
+    }
+
+    fn card_field() -> FakePage {
+        FakePage::new(page(vec![node(
+            "t1",
+            "textbox",
+            "Card number",
+            (100.0, 100.0, 200.0, 30.0),
+        )]))
+    }
+
+    #[tokio::test]
+    async fn typing_waits_for_every_key_and_leaves_nothing_behind() {
+        let p = card_field();
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&typing("4242")).await.unwrap();
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_next_action_does_not_end_on_the_last_actions_leftovers() {
+        let field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        let mut b = pay();
+        b.bounds.y = 200.0;
+        let p = FakePage::new(page(vec![field, b]));
+        let t = FakeTimeline::default();
+        let a = actor(&p, &t);
+        a.perform(&typing("42")).await.unwrap();
+        p.skip_input(); // the move
+        p.on_input(|s| s.rerender(page(vec![])));
+        let r = a.perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.diff.ops.len(), 2);
+        assert!(p.state.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typing_empty_text_clears_the_field() {
+        let p = card_field();
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t).perform(&typing("")).await.unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        let [modifier, a] = select_all();
+        assert_eq!(key_downs(&p), [modifier, a, json!("\u{E003}")]);
+    }
+
+    #[tokio::test]
+    async fn enter_and_tab_are_sent_as_their_webdriver_keys() {
+        let p = card_field();
+        let t = FakeTimeline::default();
+        actor(&p, &t).perform(&typing("a\n\t")).await.unwrap();
+        assert_eq!(
+            key_downs(&p)[2..],
+            [json!("a"), json!("\u{E007}"), json!("\u{E004}")]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_action_record_names_the_node_it_reached() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let by_handle = Locator {
+            handle: Some("b1".into()),
+            ..Locator::default()
+        };
+        actor(&p, &t)
+            .perform(&act(Intent::Tap, by_handle))
+            .await
+            .unwrap();
+        let body = t.events.lock().unwrap()[0].body.clone();
+        assert_eq!(body["node"], "b1");
+        assert_eq!(body["role"], "button");
+        assert_eq!(body["name"], "Pay");
+    }
+
+    /// A row in an Events table on the left, and a detail pane on the
+    /// right under the viewport's centre that takes any wheel turned over
+    /// it (a nested scroller), as in the Live view.
+    fn events_page(row_y: f64) -> Node {
+        let row = node("e12", "button", "Event 12", (20.0, row_y, 200.0, 20.0));
+        let mut table = node("t1", "table", "Events", (0.0, 50.0, 300.0, 550.0));
+        table.children = vec![row];
+        let detail = node("d1", "region", "Detail", (300.0, 0.0, 500.0, 600.0));
+        page(vec![table, detail])
+    }
+
+    /// Where the last wheel turned.
+    fn wheel_at(s: &crate::fake::PageState) -> (f64, f64) {
+        let a = &s.inputs.last().unwrap()[0]["actions"][0];
+        (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap())
+    }
+
+    /// The page scrolls only when the wheel turns outside the detail pane.
+    fn scrolls_unless_over_detail(s: &mut crate::fake::PageState) {
+        let (x, _) = wheel_at(s);
+        if x < 300.0 {
+            s.rerender(events_page(300.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wheel_that_moves_nothing_is_turned_again_over_the_targets_container() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        p.on_input(scrolls_unless_over_detail); // at the centre: nothing
+        p.on_input(scrolls_unless_over_detail); // over the table
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
+        assert_eq!(
+            kinds(&p),
+            [
+                "scroll",
+                "scroll",
+                "pointerMove",
+                "pointerDown",
+                "pointerUp"
+            ]
+        );
+        let at = |i: usize| {
+            let a = &p.inputs()[i][0]["actions"][0];
+            (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap())
+        };
+        assert_eq!(at(0), (400.0, 300.0));
+        let (x, y) = at(1);
+        assert!(
+            (0.0..300.0).contains(&x) && (50.0..600.0).contains(&y),
+            "the second turn was at {x},{y}, outside the table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_target_no_turn_will_move_fails_once_every_point_is_tried() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        // The centre, then the table: the detail pane is not around it.
+        assert_eq!(kinds(&p), ["scroll", "scroll"]);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_moves_but_never_arrives_stops_at_the_wheel_limit() {
+        let p = FakePage::new(events_page(1200.0));
+        let t = FakeTimeline::default();
+        for i in 0..30 {
+            // Each turn moves it, back and forth, never into view.
+            let y = if i % 2 == 0 { 1300.0 } else { 1200.0 };
+            p.on_input(move |s| s.rerender(events_page(y)));
+        }
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        assert_eq!(kinds(&p).len(), MAX_WHEELS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_long_scroll_takes_as_many_wheel_turns_as_it_needs() {
+        // Each turn moves the page 200px, and the row starts 1400px down:
+        // more turns than the attempts allowed for a tree that will not
+        // hold still.
+        let p = FakePage::new(events_page(1700.0));
+        let t = FakeTimeline::default();
+        for y in [1500.0, 1300.0, 1100.0, 900.0, 700.0, 500.0, 300.0] {
+            p.on_input(move |s| s.rerender(events_page(y)));
+        }
+
+        let r = actor(&p, &t)
+            .perform(&tap("button", "Event 12"))
+            .await
+            .unwrap();
+
+        assert_eq!(r.received_by, "e12");
+    }
+
+    #[tokio::test]
+    async fn a_node_the_wheel_cannot_bring_into_view_says_so() {
+        let mut low = pay();
+        low.bounds.y = 900.0;
+        let p = FakePage::new(page(vec![low]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("could not scroll"), "{}", err.message);
+        assert_eq!(kinds(&p), ["scroll"]);
+    }
+
+    #[tokio::test]
+    async fn type_without_text_is_invalid_params() {
+        let field = node("t1", "textbox", "Card number", (100.0, 100.0, 200.0, 30.0));
+        let p = FakePage::new(page(vec![field]));
+        let t = FakeTimeline::default();
+        let err = actor(&p, &t)
+            .perform(&act(Intent::Type, by_role_name("textbox", "Card number")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::InvalidParams);
+    }
+
+    #[tokio::test]
+    async fn an_app_still_busy_at_the_ceiling_fails_not_idle() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.state.lock().unwrap().stuck = Some(vec!["fetch POST /api/pay".into()]);
+        let err = actor(&p, &t)
+            .perform(&tap("button", "Pay"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert!(
+            err.message.contains("fetch POST /api/pay"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn hover_only_moves_the_pointer() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert_eq!(kinds(&p), ["pointerMove"]);
+    }
+
+    #[tokio::test]
+    async fn a_hover_is_recorded_before_the_pointer_moves() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = Arc::new(FakeTimeline::default());
+        // What the move sets off is recorded as soon as it happens: after
+        // the hover that caused it, not on either side of it by luck.
+        let timeline = Arc::clone(&t);
+        p.on_input(move |_| {
+            let request = json!({"phase": "request", "url": "/api/menu"});
+            TimelineWriter::append(&*timeline, Stream::Network, None, request).unwrap();
+        });
+        actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+        let streams: Vec<Stream> = t.events.lock().unwrap().iter().map(|e| e.stream).collect();
+        assert_eq!(streams, [Stream::Action, Stream::Network, Stream::Tree]);
+    }
+
+    #[tokio::test]
+    async fn hover_asks_the_probe_to_mark_it_and_settles_on_what_it_opened() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        // Hovering opens a tooltip once a fetch ends: the page reports
+        // busy with the fetch, then idle on the new tree.
+        p.on_input(|s| {
+            let tip = node("t1", "tooltip", "Pay now", (100.0, 140.0, 80.0, 20.0));
+            s.rerender(page(vec![pay(), tip]));
+        });
+        p.state.lock().unwrap().after_mark = Some(vec!["fetch GET /api/tip".into()]);
+
+        let r = actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+
+        assert_eq!(p.probe_calls(), [json!({"type": "mark"})]);
+        assert!(p.state.lock().unwrap().messages.is_empty());
+        assert!(
+            matches!(&r.diff.ops[..], [TreeOp::Add { node, .. }] if node.id == "t1"),
+            "{:?}",
+            r.diff.ops
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hover_still_busy_at_the_ceiling_fails_not_idle() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        p.state.lock().unwrap().stuck = Some(vec!["timer 300ms".into()]);
+        let err = actor(&p, &t)
+            .perform(&act(Intent::Hover, by_role_name("button", "Pay")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotIdle);
+        assert!(err.message.contains("timer 300ms"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn scroll_on_a_node_in_view_sends_nothing() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t)
+            .perform(&act(Intent::Scroll, by_role_name("button", "Pay")))
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert!(p.inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn choose_presses_the_option() {
+        let p = FakePage::new(page(vec![node(
+            "o1",
+            "option",
+            "Visa",
+            (100.0, 100.0, 80.0, 20.0),
+        )]));
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t)
+            .perform(&act(Intent::Choose, by_role_name("option", "Visa")))
+            .await
+            .unwrap();
+        assert_eq!(r.received_by, "o1");
+        assert_eq!(kinds(&p), ["pointerMove", "pointerDown", "pointerUp"]);
+    }
+
+    #[tokio::test]
+    async fn probe_messages_left_over_from_before_do_not_end_the_wait_early() {
+        let p = FakePage::new(page(vec![pay()]));
+        let t = FakeTimeline::default();
+        // A timer fired while nobody was acting: busy, then idle at v1.
+        p.state.lock().unwrap().messages.extend([
+            ProbeMessage::Busy {
+                reasons: vec!["timer 10ms".into()],
+            },
+            ProbeMessage::Idle { version: 1 },
+        ]);
+        p.skip_input();
+        p.on_input(|s| {
+            let root = page(vec![]);
+            s.rerender(root);
+        });
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.diff.ops, vec![TreeOp::Remove { id: "b1".into() }]);
+    }
+}

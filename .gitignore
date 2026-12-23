@@ -1,6 +1,6 @@
 /target
 node_modules/
 dist/
-.plumb/
+.spul/
 .venv/
 __pycache__/

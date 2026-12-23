@@ -1,6 +1,6 @@
 # The agent contract
 
-Agents use Plumb through the same protocol as every other client: the CLI,
+Agents use Spul through the same protocol as every other client: the CLI,
 the live view, the TypeScript client and an MCP server are equal clients
 of one set of methods. This file fixes what makes the protocol fit for an
 agent: replies of a known size, errors that say what to do next, sessions
@@ -25,16 +25,16 @@ CLI command, and neither exists without a method:
   (as in `ClockAdvanceParams`, `AppLifecycleParams` and `HttpSendParams`) into plain optional
   properties, since some MCP hosts take no combinator at the top of an
   input schema; the daemon still checks the original.
-- The CLI command is `plumb` followed by the method's name split at the
-  `.`: `plumb session new`, `plumb timeline diverge`. Each top-level param
+- The CLI command is `spul` followed by the method's name split at the
+  `.`: `spul session new`, `spul timeline diverge`. Each top-level param
   is an option of the same name with `_` read as `-` (`--max-bytes`); an
   object or array param takes JSON, and so does a param of any type, such
-  as `http.send`'s `body` (`plumb http send --body '"text"'`). `--json` prints the method's result as
+  as `http.send`'s `body` (`spul http send --body '"text"'`). `--json` prints the method's result as
   JSON, exactly as the protocol returns it, and an error as the protocol's
   `Error`. `json`, `daemon` and `help` are the CLI's own options, so no
   method has a param of those names. The CLI's existing short commands
-  (`plumb test`, `plumb build`, `plumb diverge`) stay as shortcuts for
-  people: given a verb (`plumb test run`) they run the method, given only
+  (`spul test`, `spul build`, `spul diverge`) stay as shortcuts for
+  people: given a verb (`spul test run`) they run the method, given only
   options they keep their present meaning.
 - What a bounded reply cut (see below) is an MCP resource behind its
   handle, read through `handle.read`, not inline text.
@@ -79,7 +79,7 @@ over `max_bytes` fail with `invalid_params` as above.
 ## Actionable errors
 
 Every error (`Error`) says what kind of failure it is and lists the valid
-next calls (`NextCall`), each with the params that would work where Plumb
+next calls (`NextCall`), each with the params that would work where Spul
 can tell and a one-line `why`. A locator that matched several elements
 lists them as `candidates`; any other value that named nothing (a test, a
 run, a service) lists the values that would have as `choices`, closest
@@ -126,18 +126,18 @@ The daemon checks them at these points:
   it acts on lacks `fork` or `promote`.
 
 Capabilities are a ceiling, not a sandbox: whoever starts the daemon can
-cap them for every session with `plumb up --capabilities`, and
+cap them for every session with `spul up --capabilities`, and
 `session.new` and `session.fork` grant no more than that. An MCP server
 starts its sessions under the ceiling of the daemon it talks to.
 
 A test script may start a daemon of its own, as a suite with its own
 harness does. So that this does not lift the ceiling, a capped daemon sets
-`PLUMB_CAPABILITIES` to its ceiling for every build and test command it
+`SPUL_CAPABILITIES` to its ceiling for every build and test command it
 runs (a comma-separated list as `--capabilities` takes, or `none`), and a
-daemon any `plumb` command starts with that variable set grants no more
+daemon any `spul` command starts with that variable set grants no more
 than it lists, whatever its own `--capabilities` says. A value that is no
 such list is a bad request (exit code 2), never no ceiling. In the same way
-a daemon that records tapes sets `PLUMB_RECORD_TAPES=1`, and a daemon
+a daemon that records tapes sets `SPUL_RECORD_TAPES=1`, and a daemon
 started with that records too. A harness that opens its app somewhere else
 to record, or runs its tests one at a time, reads the same variable. A
 session's services are given neither. A script that takes the variables out
@@ -149,7 +149,7 @@ accident, not by the project's own code.
 `session.fork` (`SessionForkParams`) branches a new session from a point in
 a finished run (a `seq`): the daemon restores the nearest snapshot at or
 before it and replays the run's actions (`app.open`, `act.perform`,
-`clock.advance`, `snapshot.restore`, and the ones Plumb records on the
+`clock.advance`, `snapshot.restore`, and the ones Spul records on the
 action stream itself: `app.lifecycle`, `http.send` and `component.mount`,
 by their `event`) up to the last one that ends at or before `seq`, in the
 run's world and against the code as it is now, then hands the session
@@ -185,9 +185,9 @@ request. The promoted test gets its own tape beside it,
 named in the result's `tape`: the entries that answered the session's
 requests, each tape's in its order, and promote never writes over an
 existing test or tape. A promoted test runs on the daemon at
-`PLUMB_URL`, which a daemon sets for the test scripts its `test.run`
+`SPUL_URL`, which a daemon sets for the test scripts its `test.run`
 starts (replacing any it inherited), and opens its session with
-`dep_hash` set from `PLUMB_DEP_HASH`, so its run records the inputs it
+`dep_hash` set from `SPUL_DEP_HASH`, so its run records the inputs it
 checked. A forked session's test replays the parent's actions, then the
 fork's own. A session whose browser was restored from a snapshot, as it
 started, by its fork or by `snapshot.restore`, cannot be promoted: it fails
@@ -225,11 +225,11 @@ promoted.
 ## Teaching an agent
 
 The skills, subagents and AGENTS.md block that teach an agent these methods,
-and the `plumb init` that installs them, are fixed in
+and the `spul init` that installs them, are fixed in
 [`skills.md`](skills.md).
 
 ## Changing it
 
 A method, its tool and its command change together in a contract pull
-request, with the schema, the Rust types in `crates/plumb-protocol` and the
+request, with the schema, the Rust types in `crates/spul-protocol` and the
 TypeScript types in `client/ts`.

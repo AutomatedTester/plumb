@@ -35,7 +35,7 @@ function text(name: string, value: unknown): string {
   return s;
 }
 
-/** A job's queue, kind and id as strings, checked the same with or without Plumb. */
+/** A job's queue, kind and id as strings, checked the same with or without Spul. */
 export function checkJob(queue: unknown, kind: unknown, id: unknown): [string, string, string] {
   return [text("queue", queue), text("kind", kind), text("id", id)];
 }

@@ -1,6 +1,6 @@
-# Tries the skills Plumb ships for agents with live models, each night: Claude
+# Tries the skills Spul ships for agents with live models, each night: Claude
 # Code and Codex fix a bug and close a gap in the checkout, starting from what
-# `plumb init` writes (examples/checkout/skills/README.md). It reports, and
+# `spul init` writes (examples/checkout/skills/README.md). It reports, and
 # gates no pull request.
 #
 # An agent runs only when its key is a repository secret: ANTHROPIC_API_KEY or
@@ -80,25 +80,25 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Build plumb and what the checkout runs on
+      - name: Build spul and what the checkout runs on
         run: |
-          cargo build --release -p plumb
-          ./target/release/plumb build py:checkout-pricing npm:@plumb/probe-node
+          cargo build --release -p spul
+          ./target/release/spul build py:checkout-pricing npm:@spul/probe-node
       # The newest one, as people who use it have.
       - name: Install the agent
         run: npm install --global "${{ matrix.agent.package }}@latest"
       - name: Fix a bug and close a gap
-        run: npm run live -w @plumb/checkout -- "$AGENT" "$MODEL"
+        run: npm run live -w @spul/checkout -- "$AGENT" "$MODEL"
         env:
           AGENT: ${{ matrix.agent.name }}
           MODEL: ${{ matrix.agent.name == 'claude' && vars.SKILLS_CLAUDE_MODEL || matrix.agent.name == 'codex' && vars.SKILLS_CODEX_MODEL || '' }}
           ANTHROPIC_API_KEY: ${{ matrix.agent.name == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
           OPENAI_API_KEY: ${{ matrix.agent.name == 'codex' && secrets.OPENAI_API_KEY || '' }}
-          PLUMB_BIN: ${{ github.workspace }}/target/release/plumb
-          PLUMB_BROWSER: chrome
-          PLUMB_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          PLUMB_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
-          PLUMB_CHROME_ARGS: --no-sandbox
+          SPUL_BIN: ${{ github.workspace }}/target/release/spul
+          SPUL_BROWSER: chrome
+          SPUL_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          SPUL_CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+          SPUL_CHROME_ARGS: --no-sandbox
       - name: Keep the report, the transcripts and the changes
         if: always()
         uses: actions/upload-artifact@v4

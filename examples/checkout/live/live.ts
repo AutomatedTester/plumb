@@ -1,6 +1,6 @@
-// Tries Plumb's skills with a live model:
+// Tries Spul's skills with a live model:
 //
-//   ANTHROPIC_API_KEY=... PLUMB_BIN=... node live/live.ts claude [model]
+//   ANTHROPIC_API_KEY=... SPUL_BIN=... node live/live.ts claude [model]
 //
 // Each run costs money. It writes what it found to target/live/<agent>, and
 // exits with 1 when a task was not done and 3 when it could not tell.

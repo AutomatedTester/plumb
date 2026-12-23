@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/e2e::hiding a stream removes its events from the list",
+  "test": "@spul/e2e::hiding a stream removes its events from the list",
   "recorded_at": "2026-12-21T23:28:08Z",
   "entries": [
     {

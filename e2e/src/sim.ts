@@ -8,13 +8,13 @@
 //
 // It is a test double, not a second implementation: no settling, no frames,
 // no timeline. Each session has its own browser storage, which only the
-// view's remembered run uses, and the snapshots the root plumb.toml's
+// view's remembered run uses, and the snapshots the root spul.toml's
 // [world] names for each test are saved and restored as that storage.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  PlumbError,
+  SpulError,
   type AssertResult,
   type Candidate,
   type Caller,
@@ -31,9 +31,9 @@ import { REMEMBERED_RUN, initial, loaded, parseHash, render, startingRun, update
 import { parseEvents, type DivergeResult, type Run } from "../../liveview/src/model.ts";
 
 export const TIMELINES = join(import.meta.dirname, "../../testdata/timelines");
-const PLUMB_TOML = join(import.meta.dirname, "../../plumb.toml");
+const SPUL_TOML = join(import.meta.dirname, "../../spul.toml");
 
-/** Which snapshot each test starts from, read from a plumb.toml's [world]:
+/** Which snapshot each test starts from, read from a spul.toml's [world]:
  * only `[world.snapshots.<name>]` with its `setup`, and `snapshot` in
  * `[world]` and its `[[world.overrides]]`, are read. Later overrides win. */
 export function snapshotsOf(toml: string): (test: string) => Omit<SnapshotKey, "inputs"> | undefined {
@@ -87,7 +87,7 @@ const CODES: Record<ErrorKind, number> = {
 };
 
 function fail(kind: ErrorKind, message: string, candidates: Candidate[] = []): never {
-  throw new PlumbError({ code: CODES[kind], message, data: { kind, candidates, next: [{ method: "tree.get" }] } });
+  throw new SpulError({ code: CODES[kind], message, data: { kind, candidates, next: [{ method: "tree.get" }] } });
 }
 
 function describe(locator: Locator): string {
@@ -112,7 +112,7 @@ export class SimDaemon implements Caller {
   /** Saved snapshots' storage, by id. */
   readonly #saved = new Map<string, Map<string, string>>();
 
-  constructor(timelines: string = TIMELINES, world: string = readFileSync(PLUMB_TOML, "utf8")) {
+  constructor(timelines: string = TIMELINES, world: string = readFileSync(SPUL_TOML, "utf8")) {
     this.#timelines = timelines;
     this.#snapshotOf = snapshotsOf(world);
   }
@@ -198,7 +198,7 @@ export class SimDaemon implements Caller {
     const named = test === undefined ? undefined : this.#snapshotOf(test);
     // No build graph here: every setup's inputs are the same.
     const key = named && { ...named, inputs: sha256("sim") };
-    const id = key && sha256(["plumb.snapshot.v1", key.name, key.setup, key.inputs].join("\n"));
+    const id = key && sha256(["spul.snapshot.v1", key.name, key.setup, key.inputs].join("\n"));
     const saved = id === undefined ? undefined : this.#saved.get(id);
     this.#storage = new Map(saved);
     this.#snapshot = key && { ...key, id: id!, restored: saved !== undefined };
@@ -208,7 +208,7 @@ export class SimDaemon implements Caller {
   }
 
   #save({ name, setup, inputs }: Methods["snapshot.save"]["params"]): Methods["snapshot.save"]["result"] {
-    const id = sha256(["plumb.snapshot.v1", name, setup, inputs].join("\n"));
+    const id = sha256(["spul.snapshot.v1", name, setup, inputs].join("\n"));
     const state = JSON.stringify([...this.#storage]);
     this.#saved.set(id, new Map(this.#storage));
     return { id, name, blob: sha256(state), bytes: state.length };

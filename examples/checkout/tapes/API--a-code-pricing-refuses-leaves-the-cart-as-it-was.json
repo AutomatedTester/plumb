@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "test": "@plumb/checkout::API: a code pricing refuses leaves the cart as it was",
+  "test": "@spul/checkout::API: a code pricing refuses leaves the cart as it was",
   "recorded_at": "2026-12-23T08:38:13Z",
   "entries": [
     {

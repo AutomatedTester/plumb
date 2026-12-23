@@ -1,5 +1,5 @@
-"""Loads Plumb's service probe into a Python service, before the
-application. Plumb puts this directory first on ``PYTHONPATH``; after
+"""Loads Spul's service probe into a Python service, before the
+application. Spul puts this directory first on ``PYTHONPATH``; after
 starting the probe, this module imports the ``sitecustomize`` the
 interpreter would otherwise have found, so the service's own still runs.
 See spec/probe.md, "Service probes".
@@ -19,11 +19,11 @@ import sys
 
 def _start():
     try:
-        from plumb_probe import _service
+        from spul_probe import _service
 
         _service.start()
     except Exception as e:  # noqa: BLE001 - never stop the service from starting
-        sys.stderr.write("plumb: the service probe did not start: %s\n" % e)
+        sys.stderr.write("spul: the service probe did not start: %s\n" % e)
 
 
 def _first(path, here):

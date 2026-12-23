@@ -8,7 +8,7 @@ import { Queue } from "../cart/src/queue.ts";
 import { findPostgres, startPostgres, type Postgres } from "../scripts/postgres.ts";
 
 const found = findPostgres();
-const skip = "missing" in found && process.env["PLUMB_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
+const skip = "missing" in found && process.env["SPUL_REQUIRE_POSTGRES"] !== "1" ? found.missing : false;
 
 let server: Postgres | undefined;
 let pool: pg.Pool;

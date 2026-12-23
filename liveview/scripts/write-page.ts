@@ -1,5 +1,5 @@
 // Writes dist/index.html, the live view's page, for servers that are not
-// this package's own (`plumb view` serves it with the built scripts).
+// this package's own (`spul view` serves it with the built scripts).
 // Runs as part of `npm run build -w liveview`.
 
 import { writeFileSync, mkdirSync } from "node:fs";
