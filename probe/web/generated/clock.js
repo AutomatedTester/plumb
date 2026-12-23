@@ -43,6 +43,25 @@ var __plumbClock = (() => {
       }
     };
   }
+  function taskQueue(win) {
+    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const channel = new Channel();
+    const queue = [];
+    channel.port1.onmessage = () => queue.shift()?.();
+    win.addEventListener?.(
+      "pageshow",
+      (e) => {
+        if (e?.persisted) {
+          queue.forEach(() => channel.port2.postMessage(null));
+        }
+      },
+      { capture: true, passive: true }
+    );
+    return (cb) => {
+      queue.push(cb);
+      channel.port2.postMessage(null);
+    };
+  }
   function clockLink(win) {
     return probeGlobal(win).clock ??= {
       virtual: false,
@@ -335,7 +354,7 @@ var __plumbClock = (() => {
     };
     const realNow = win.performance ? win.performance.now.bind(win.performance) : () => win.Date.now();
     const clock = new VirtualClock(config.now_ms, {
-      task: task ?? messageTask(win),
+      task: task ?? taskQueue(win),
       report,
       changed: () => link.changed(),
       mark: (reason) => link.mark(reason),
@@ -381,16 +400,6 @@ var __plumbClock = (() => {
   }
   function installClock(send, config) {
     return installClockOn(globalThis, send, config);
-  }
-  function messageTask(win) {
-    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
-    const channel = new Channel();
-    const queue = [];
-    channel.port1.onmessage = () => queue.shift()?.();
-    return (cb) => {
-      queue.push(cb);
-      channel.port2.postMessage(null);
-    };
   }
   function installDate(win, now) {
     const NativeDate = win.Date;

@@ -120,7 +120,7 @@ impl Repo {
             &changed,
             &self.reached(),
             budget,
-            &|copy: &Copy| Repo::driver(copy.root()).into(),
+            &|copy: &Copy| Repo::driver(copy.root()),
         )
     }
 }
@@ -162,7 +162,7 @@ impl Project {
             path: path.into(),
             lines: vec![(1, usize::MAX)],
         }];
-        let open = |copy: &Copy| driver.for_copy(copy.root(), copy.places(), None).into();
+        let open = |copy: &Copy| driver.for_copy(copy.root(), copy.places());
         check(root, &changed, &reached, LONG, &open)
     }
 }
@@ -391,7 +391,7 @@ fn functions_corrupted_within_one_second_are_not_mistaken_for_each_other() {
         &changed,
         &repo.reached(),
         LONG,
-        &|copy: &Copy| Repo::driver(copy.root()).into(),
+        &|copy: &Copy| Repo::driver(copy.root()),
     ));
     let noticed: Vec<bool> = found.iter().map(|(_, v)| *v == Verdict::Noticed).collect();
     assert_eq!(
@@ -479,7 +479,7 @@ fn why(verdict: &Verdict) -> &str {
 }
 
 #[test]
-fn a_test_that_runs_on_a_daemon_is_unknown_when_none_serves_the_copy() {
+fn a_test_that_runs_on_a_daemon_is_unknown_as_the_daemon_serves_the_original() {
     let test = "import { test } from \"node:test\";\nimport { tax } from \"./main.js\";\n\
         test(\"plain\", () => { tax(); });\n\
         test(\"promoted\", (t) => { const url = process.env.PLUMB_URL; if (url) t.todo(`tool_error: cannot connect to ${url}`); });\n";
@@ -499,40 +499,15 @@ fn a_test_that_runs_on_a_daemon_is_unknown_when_none_serves_the_copy() {
 }
 
 #[test]
-fn a_test_that_can_no_longer_tell_is_not_one_that_passes() {
-    let test = |when: &str| {
-        format!(
-            "import {{ test }} from \"node:test\";\nimport fs from \"node:fs\";\n\
-             import {{ tax }} from \"./main.js\";\n\
-             test(\"plain\", () => {{ tax(); }});\n\
-             test(\"shown\", (t) => {{ if ({when}) t.todo(\"tool_error: the app is busy\"); }});\n"
-        )
-    };
-    // The app never settles once the function is wrong.
-    let found = app(NODE_TEST, TAX, &test("tax() !== 1")).check("app/main.js");
-    let said = "with it wrong, app::shown could not tell (tool_error: the app is busy)";
-    assert_eq!(why(&found[0].1), said);
-
-    // Another test of that name that never runs is not it.
-    let test_of_two = npm_test("import { tax } from \"./main.js\";", "tax();");
-    let project = app(NODE_TEST, TAX, &test_of_two);
-    let later =
-        "import { test } from \"node:test\";\ntest(\"works\", { skip: \"later\" }, () => {});\n";
-    fs::write(project.0.path().join("app/two.test.js"), later).unwrap();
-    let found = project.check("app/main.js");
-    assert!(
-        matches!(found[0].1, Verdict::Unnoticed { skipped: 1, .. }),
-        "{found:?}"
+fn code_broken_on_purpose_records_no_tapes() {
+    // A suite that records asks the real services, not its tapes.
+    let test = npm_test(
+        "import { tax } from \"./main.js\";",
+        "if (process.env.PLUMB_URL === \"ws://127.0.0.1:1\") \
+         assert.equal(process.env.PLUMB_RECORD_TAPES, \"\"); tax();",
     );
-
-    // Plumb cannot do in a copy what it could in the original.
-    let project = app(NODE_TEST, TAX, &test("!fs.existsSync(\"../target/here\")"));
-    fs::create_dir_all(project.0.path().join("target")).unwrap();
-    fs::write(project.0.path().join("target/here"), "").unwrap();
-    let found = project.check("app/main.js");
-    let said =
-        "in a copy of the repository, app::shown could not tell (tool_error: the app is busy)";
-    assert_eq!(why(&found[0].1), said);
+    let found = app(NODE_TEST, TAX, &test).check("app/main.js");
+    assert!(matches!(found[0].1, Verdict::Unnoticed { .. }), "{found:?}");
 }
 
 #[cfg(unix)]
@@ -618,7 +593,7 @@ fn an_edit_during_the_check_changes_nothing_it_says() {
     let open = |copy: &Copy| {
         let edited = format!("import \"./new.js\";\n{two}");
         fs::write(root.join("app/two.js"), edited).unwrap();
-        driver.for_copy(copy.root(), copy.places(), None).into()
+        driver.for_copy(copy.root(), copy.places())
     };
     let found = verdicts(check(root, &changed, &reached, LONG, &open));
     assert_eq!(found.len(), 2);
@@ -930,7 +905,7 @@ fn a_changed_return_no_test_reaches_is_told_from_the_others() {
             path: "app.py".into(),
             lines: vec![(line, line)],
         }];
-        let open = |copy: &Copy| Repo::driver(copy.root()).into();
+        let open = |copy: &Copy| Repo::driver(copy.root());
         let mut found = check(repo.0.path(), &changed, &repo.reached(), LONG, &open);
         found.remove(0)
     };

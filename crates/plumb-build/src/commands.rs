@@ -101,11 +101,6 @@ impl Commands {
         }
     }
 
-    /// See [`Lead::led`]; none if they are not led.
-    pub(crate) fn led(&self) -> BTreeMap<String, String> {
-        self.lead.as_ref().map(|l| l.led()).unwrap_or_default()
-    }
-
     /// Commands started from now on are stopped once `limit` is up, for as
     /// long as the result is kept; there is one limit at a time. What one
     /// of them started does not outlive it either: a server a test leaves

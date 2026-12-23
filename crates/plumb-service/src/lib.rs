@@ -19,5 +19,5 @@ pub use env::{env_name, Environment, ProbeLoad, Probes};
 pub use hub::{Hub, HubEvent, SessionClock};
 pub use plan::{plan, Planned};
 pub use postgres::Postgres;
-pub use run::{is_withheld, start, Running, READY_TIMEOUT};
+pub use run::{start, Running, READY_TIMEOUT};
 pub use token::TokenKey;

@@ -11,7 +11,7 @@
 //! page: see [`crate::slice`] and [`Front`].
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -399,8 +399,6 @@ pub(crate) struct Browsers {
     /// The repository root: `plumb.toml`'s `[world]`, which each session's
     /// test runs in, fixture files and tapes are found from it.
     root: std::path::PathBuf,
-    /// See [`plumb_build::driver::Driver::led`].
-    led: BTreeMap<String, String>,
     /// Replay, or record each test's tape.
     tapes: plumb_world::gate::Mode,
     live: Mutex<HashMap<String, Arc<Live>>>,
@@ -472,15 +470,10 @@ impl Launches {
 }
 
 impl Browsers {
-    pub(crate) fn new(
-        options: Option<LaunchOptions>,
-        root: std::path::PathBuf,
-        led: BTreeMap<String, String>,
-    ) -> Self {
+    pub(crate) fn new(options: Option<LaunchOptions>, root: std::path::PathBuf) -> Self {
         Browsers {
             options,
             root,
-            led,
             tapes: plumb_world::gate::Mode::Replay,
             live: Mutex::new(HashMap::new()),
             idle: Mutex::new(Vec::new()),
@@ -571,10 +564,6 @@ impl Browsers {
             keep_warm: true,
             ..self
         }
-    }
-
-    pub(crate) fn options(&self) -> Option<LaunchOptions> {
-        self.options.clone()
     }
 
     pub(crate) fn with_options(self, options: Option<LaunchOptions>) -> Self {
@@ -770,7 +759,6 @@ impl Browsers {
                         })),
                         clock: start_ms.map(|ms| Arc::new(slice::Position::new(ms))),
                         open: false,
-                        led: &self.led,
                         started,
                     };
                     let live = slice.raise(behind).await?;

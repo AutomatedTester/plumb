@@ -144,14 +144,6 @@ fn lines(output: &Output) -> Vec<String> {
         .collect()
 }
 
-/// Whether a service is not given the variable `name` that Plumb has.
-pub fn is_withheld(name: &str) -> bool {
-    name == "PORT"
-        || name == "DATABASE_URL"
-        || name.starts_with("PLUMB_")
-        || otlp::OVERRIDES.contains(&name)
-}
-
 /// Starts `planned` with `vars` added to Plumb's own environment, less
 /// `PORT`, `DATABASE_URL`, every `PLUMB_` variable Plumb itself has and
 /// those that would keep its spans from Plumb ([`otlp::OVERRIDES`]), and
@@ -186,7 +178,11 @@ pub async fn start(
         .kill_on_drop(true);
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy();
-        if is_withheld(&name) {
+        if name == "PORT"
+            || name == "DATABASE_URL"
+            || name.starts_with("PLUMB_")
+            || otlp::OVERRIDES.contains(&&*name)
+        {
             command.env_remove(name.as_ref());
         }
     }
