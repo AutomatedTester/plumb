@@ -1,12 +1,12 @@
 {
   "version": 1,
   "test": "@plumb/checkout::client: the catalogue lists every product with its price",
-  "recorded_at": "2026-12-23T08:31:54Z",
+  "recorded_at": "2026-12-23T08:37:03Z",
   "entries": [
     {
       "provenance": {
         "service": "cart",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -20,7 +20,7 @@
         "status": 200,
         "headers": {
           "content-type": "application/json; charset=utf-8",
-          "date": "Wed, 23 Dec 2026 08:32:01 GMT"
+          "date": "Wed, 23 Dec 2026 08:37:05 GMT"
         },
         "body": "{\"products\":[{\"sku\":\"BEANS-250\",\"name\":\"House blend beans, 250 g\",\"unit_cents\":850},{\"sku\":\"MUG\",\"name\":\"Enamel mug\",\"unit_cents\":1200},{\"sku\":\"FILTERS-100\",\"name\":\"Paper filters, pack of 100\",\"unit_cents\":450},{\"sku\":\"GRINDER\",\"name\":\"Hand grinder\",\"unit_cents\":3995}]}"
       }
@@ -28,7 +28,7 @@
     {
       "provenance": {
         "service": "cart",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -42,7 +42,7 @@
         "status": 200,
         "headers": {
           "content-type": "application/json; charset=utf-8",
-          "date": "Wed, 23 Dec 2026 08:32:01 GMT"
+          "date": "Wed, 23 Dec 2026 08:37:05 GMT"
         },
         "body": "{\"cards\":[{\"id\":1,\"brand\":\"Visa\",\"last4\":\"4242\",\"expiry\":\"12/2030\",\"expired\":false},{\"id\":2,\"brand\":\"Mastercard\",\"last4\":\"4444\",\"expiry\":\"08/2028\",\"expired\":false},{\"id\":3,\"brand\":\"Visa\",\"last4\":\"0005\",\"expiry\":\"11/2025\",\"expired\":true}]}"
       }
@@ -50,7 +50,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -73,7 +73,7 @@
     {
       "provenance": {
         "service": "cart",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -87,7 +87,7 @@
         "status": 201,
         "headers": {
           "content-type": "application/json; charset=utf-8",
-          "date": "Wed, 23 Dec 2026 08:32:03 GMT"
+          "date": "Wed, 23 Dec 2026 08:37:07 GMT"
         },
         "body": "{\"cart\":{\"id\":1,\"code\":null,\"quote\":{\"lines\":[],\"subtotal_cents\":0,\"discount\":null,\"tax_cents\":0,\"total_cents\":0,\"currency\":\"GBP\"},\"code_refused\":null}}"
       }
@@ -95,7 +95,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {

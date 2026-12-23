@@ -1,12 +1,12 @@
 {
   "version": 1,
   "test": "@plumb/checkout::API: paying for a cart prices it once and queues its receipt",
-  "recorded_at": "2026-12-23T08:33:03Z",
+  "recorded_at": "2026-12-23T08:38:08Z",
   "entries": [
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -31,7 +31,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -56,7 +56,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
@@ -81,7 +81,7 @@
     {
       "provenance": {
         "service": "pricing",
-        "code": "sha256:caf194c664df6f932bdf98d9373cad77946cbddc2678d5ec29e7e586ab424ffe",
+        "code": "sha256:e123ba27f5f86189ecb710c3f096491f1d96334e040048ae1be10986c13bf569",
         "status": "provisional"
       },
       "request": {
