@@ -11,8 +11,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 const PROTOBUF: &str = "application/x-protobuf";
 const JSON: &str = "application/json";
-const TRACE: &str = "a21624277586e6a45bcb144877366f07";
-const ACTION: &str = "fa0a615d3301a694";
+const TRACE: &str = "e57fce2c132181f13b920beb08962d01";
+const ACTION: &str = "4c379aa17da9771c";
 
 /// POSTs `body` to `url`'s traces, as an exporter does, and returns the
 /// response's status and the rest of it.

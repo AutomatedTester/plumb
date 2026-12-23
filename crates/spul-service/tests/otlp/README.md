@@ -1,6 +1,6 @@
 Bodies that real OpenTelemetry exporters sent, kept as they arrived, for
 `tests/otlp.rs`. Each holds a server span under `traceparent`
-`00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01` and a span under it.
+`00-e57fce2c132181f13b920beb08962d01-4c379aa17da9771c-01` and a span under it.
 
 | File | Exporter |
 | --- | --- |
