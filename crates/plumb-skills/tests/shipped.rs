@@ -66,6 +66,62 @@ fn what_is_written_out_is_marked_and_has_no_reference_left() {
     assert!(library.block.ends_with("\n<!-- plumb:end -->\n"));
 }
 
+/// Outside a code span, a command runs into the sentence around it, and
+/// Markdown takes `<run>` for an HTML tag and shows nothing.
+#[test]
+fn every_reference_and_placeholder_in_prose_is_in_a_code_span() {
+    let mut bare = Vec::new();
+    let block = std::iter::once(&SHIPPED.block);
+    for (path, text) in SHIPPED.skills.iter().chain(SHIPPED.subagents).chain(block) {
+        let mut fence = None;
+        let mut code = false;
+        for (i, line) in text.lines().enumerate() {
+            let start = line.trim_start().get(..3);
+            if let Some(mark @ ("```" | "~~~")) = start {
+                if fence.is_none() {
+                    fence = Some(mark);
+                    continue;
+                } else if fence == Some(mark) {
+                    fence = None;
+                    continue;
+                }
+            }
+            if fence.is_some() {
+                continue;
+            }
+            // A reference, and so its code span, may go over a line's end.
+            for (n, part) in line.split('`').enumerate() {
+                code ^= n > 0;
+                if !code {
+                    let found = shows_badly(part);
+                    bare.extend(found.map(|what| format!("{path}:{}: {what}", i + 1)));
+                }
+            }
+        }
+        assert!(
+            fence.is_none() && !code,
+            "{path}: a code span or a block is left open"
+        );
+    }
+    assert!(bare.is_empty(), "\n{}", bare.join("\n"));
+}
+
+/// Each reference and `<word>` in `prose` that belongs in a code span. The
+/// name of a skill reads well without one.
+fn shows_badly(prose: &str) -> impl Iterator<Item = String> + '_ {
+    let references = prose.split("{{").skip(1).filter_map(|after| {
+        let kind = after.split_whitespace().next()?;
+        let named = ["tool", "param", "call", "field", "value", "command"].contains(&kind);
+        named.then(|| format!("{{{{{kind} ...}}}}"))
+    });
+    let placeholders = prose.split('<').skip(1).filter_map(|after| {
+        let (word, _) = after.split_once('>')?;
+        let named = word.starts_with(|c: char| c.is_ascii_alphabetic());
+        named.then(|| format!("<{word}>"))
+    });
+    references.chain(placeholders)
+}
+
 /// Renaming anything the skills use breaks them, in the same pull request.
 #[test]
 fn renaming_a_method_or_a_param_breaks_the_skills_that_use_it() {
