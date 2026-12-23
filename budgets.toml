@@ -19,6 +19,52 @@ gate = "compared"
 limit = 2000
 blocks = false
 
+[budgets.edit-to-python-result]
+measures = "Save a file to its project's test results, Python, warm daemon"
+sample = "python"
+unit = "ms"
+gate = "compared"
+limit = 2000
+blocks = false
+
+[budgets.edit-to-api-result]
+measures = "Save a service to its API test's result, no browser, warm daemon"
+sample = "api"
+unit = "ms"
+gate = "compared"
+limit = 2000
+blocks = false
+
+[budgets.component-suite-browser-starts]
+measures = "Browsers started by the outcome badge's three component tests"
+sample = "liveview"
+on = ["chrome", "firefox"]
+unit = "count"
+gate = "exact"
+
+[budgets.component-suite-round-trips]
+measures = "Browser round trips of the outcome badge's three component tests"
+sample = "liveview"
+on = ["chrome", "firefox"]
+unit = "count"
+gate = "exact"
+
+[budgets.slice-reset]
+measures = "End a session on a slice and start the next, on databases as new"
+sample = "checkout"
+unit = "ms"
+gate = "compared"
+limit = 1000
+blocks = false
+
+[budgets.warm-memory]
+measures = "Memory of a warm daemon and browser, with a page open on a slice"
+sample = "checkout"
+on = ["chrome", "firefox"]
+unit = "bytes"
+gate = "compared"
+blocks = false
+
 [budgets.idle-affected]
 measures = "spul test --affected when nothing changed, 5,000 tests"
 sample = "large"

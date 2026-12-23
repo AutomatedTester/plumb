@@ -8,7 +8,7 @@ use spul_protocol::performance::{Budget, BudgetsConfig, Gate, Machine};
 
 use crate::{
     checkout, machine,
-    measure::{Dirs, Measure},
+    measure::{Dirs, Kept, Measure},
     report::{self, Row},
     spul::Spul,
     turns::Turns,
@@ -54,7 +54,7 @@ pub struct Args {
 
 /// One comparison, as `--out` keeps it.
 #[derive(Serialize)]
-struct Kept<'a> {
+struct Comparison<'a> {
     budget: &'a str,
     on: Option<&'a str>,
     answer: Answer,
@@ -69,6 +69,7 @@ struct Kept<'a> {
 struct Side {
     repo: PathBuf,
     binary: PathBuf,
+    kept: Kept,
 }
 
 /// How often to start afresh for a comparison, and how many samples to take
@@ -76,9 +77,10 @@ struct Side {
 fn plan(measure: &Measure) -> (u32, u32) {
     match measure {
         Measure::Session {} | Measure::Tap {} => (3, 8),
-        Measure::Edit { .. } => (2, 6),
+        Measure::Edit { .. } | Measure::Reset { .. } => (2, 6),
+        Measure::Memory { .. } => (2, 4),
         Measure::Idle { .. } => (1, 15),
-        _ => (2, 5),
+        Measure::Suite { .. } | Measure::Size { .. } => (1, 7),
     }
 }
 
@@ -88,13 +90,15 @@ pub async fn run(args: Args) -> Result<u8, String> {
     if repo == base {
         return Err("the base is the pull request's own checkout: it needs one of its own".into());
     }
-    let ours = Side {
+    let mut ours = Side {
         binary: checkout::release_build(args.spul, &repo)?,
         repo,
+        kept: Kept::default(),
     };
-    let base = Side {
+    let mut base = Side {
         binary: checkout::release_build(args.base_spul, &base)?,
         repo: base,
+        kept: Kept::default(),
     };
     let (config, measures) = crate::read(&ours.repo)?;
     let base_has = budgets_of(&base.repo);
@@ -120,9 +124,9 @@ pub async fn run(args: Args) -> Result<u8, String> {
                 new: !base_has.contains(id),
             };
             rows.push(match budget.gate {
-                Gate::Exact => one.exact(&ours, &run).await,
+                Gate::Exact => one.exact(&mut ours, &run).await,
                 _ => {
-                    one.compared(&ours, &base, &machine, args.out.as_deref())
+                    one.compared(&mut ours, &mut base, &machine, args.out.as_deref())
                         .await?
                 }
             });
@@ -164,23 +168,27 @@ struct One<'a> {
 }
 
 impl One<'_> {
-    async fn take(&self, ours: &Path, side: &Side, n: u32, turns: &Turns) -> Taken {
+    async fn take(&self, ours: &Path, side: &mut Side, n: u32, turns: &Turns) -> Taken {
         let spul = Spul {
             binary: side.binary.clone(),
+            checkout: side.repo.clone(),
             browser: self.place.map(str::to_owned),
         };
         let dirs = Dirs {
             ours,
             tested: &side.repo,
         };
-        self.how.take(&spul, dirs, self.budget.unit, n, turns).await
+        self.how
+            .take(&spul, dirs, &mut side.kept, self.budget.unit, n, turns)
+            .await
     }
 
     /// An exact number is judged by its limit alone.
-    async fn exact(&self, ours: &Side, run: &Run) -> Row {
+    async fn exact(&self, ours: &mut Side, run: &Run) -> Row {
         let n = self.how.usual_samples();
+        let repo = ours.repo.clone();
         let judged = self
-            .take(&ours.repo, ours, n, &Turns::default())
+            .take(&repo, ours, n, &Turns::default())
             .await
             .and_then(|samples| crate::result(self.id, self.budget, &samples, run));
         match judged {
@@ -191,18 +199,19 @@ impl One<'_> {
 
     async fn compared(
         &self,
-        ours: &Side,
-        base: &Side,
+        ours: &mut Side,
+        base: &mut Side,
         machine: &Machine,
         out: Option<&Path>,
     ) -> Result<Row, String> {
         let (starts, n) = plan(self.how);
+        let repo = ours.repo.clone();
         let (mut our_values, mut base_values) = (Vec::new(), Vec::new());
         let mut no_base = None;
         for start in 0..starts {
             let (our_turns, base_turns) = Turns::shared();
-            let our = self.take(&ours.repo, ours, n, &our_turns);
-            let their = self.take(&ours.repo, base, n, &base_turns);
+            let our = self.take(&repo, ours, n, &our_turns);
+            let their = self.take(&repo, base, n, &base_turns);
             // Each goes first in turn, in case that is worth something.
             let (our, their) = if start % 2 == 0 {
                 tokio::join!(our, their)
@@ -265,7 +274,7 @@ impl One<'_> {
         (ours, base): (&[f64], &[f64]),
         machine: &Machine,
     ) -> Result<(), String> {
-        let kept = Kept {
+        let kept = Comparison {
             budget: self.id,
             on: self.place,
             answer,
