@@ -76,8 +76,8 @@ jobs:
         run: |
           rm -rf .agents/skills/plumb-* .claude/skills/plumb-* .claude/agents/plumb-*
           ./target/release/plumb init --agents agents,claude
-          git add --intent-to-add AGENTS.md CLAUDE.md .agents .claude
-          git diff --exit-code -- AGENTS.md CLAUDE.md .agents .claude
+          git add --all AGENTS.md CLAUDE.md .agents .claude
+          git diff --cached --exit-code -- AGENTS.md CLAUDE.md .agents .claude
       # The Rust cache restores target/, which holds Plumb's own state;
       # start clean so this run tests everything.
       - name: Forget the Rust cache's Plumb state
