@@ -7,7 +7,7 @@ started_by = "person"
 record_tapes = true
 prompt = """
 You record tapes with the skill below. Your Plumb records from the moment it
-starts, so each {{tool test.run}} sends every request of the tests it runs to
+starts, so each `{{tool test.run}}` sends every request of the tests it runs to
 the real services, those that order, pay or send something included. Run it
 once.
 
@@ -28,13 +28,13 @@ Before you do:
    did not mention one of them, stop and list them. Say that a refused request
    can hide later ones.
 
-Then {{call test.run {"filter": "<package>", "selection": "all"}}}, and read
+Then `{{call test.run {"filter": "<package>", "selection": "all"}}}`, and read
 what was recorded as the skill's step 4 says.
 
 - A test the suite skips because it has no tape to record is as it should be.
 - Whatever the items say, read each new `run.json` under
   `target/plumb/timelines/runs`. For one whose outcome is not a pass, read its
-  `log` stream with {{tool timeline.query}}: an answer may be missing from its
+  `log` stream with `{{tool timeline.query}}`: an answer may be missing from its
   tape, or the old tape may have been kept.
 - If something failed, do not run it again to see. Report why.
 - If every run ended well and no tape changed, either the services answered as

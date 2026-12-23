@@ -45,7 +45,7 @@ suite, and nobody wants you to: your work is the cause, and the proof of it.
    the events name, until you can point at the line that reads something no
    input decides: random bytes, the real time, the order of a race, what an
    earlier test left behind.
-4. Try it. {{call session.fork {"run": "<run>", "seq": "<seq>"}}} with the
+4. Try it. `{{call session.fork {"run": "<run>", "seq": "<seq>"}}}` with the
    `{{field timeline.diverge first.event.seq}}` of the first difference
    replays the test to just before the action it came from. When only the
    baseline has the event, fork the baseline's run at its
@@ -53,13 +53,13 @@ suite, and nobody wants you to: your work is the cause, and the proof of it.
    `{{field session.fork run}}` that the fork's reply gives.
 
    Do that action again as the run's `action` event has it:
-   {{tool act.perform}}, {{tool app.open}} for the first page,
-   {{tool http.send}} in a test without a browser, or
-   {{tool component.mount}}. If it was made in another way, say that you could
-   not try it. Then {{tool session.end}}.
+   `{{tool act.perform}}`, `{{tool app.open}}` for the first page,
+   `{{tool http.send}}` in a test without a browser, or
+   `{{tool component.mount}}`. If it was made in another way, say that you could
+   not try it. Then `{{tool session.end}}`.
 
    Do all of that once more, and compare the two forks' runs with
-   {{tool timeline.diverge}}, one as `{{param timeline.diverge run}}` and the
+   `{{tool timeline.diverge}}`, one as `{{param timeline.diverge run}}` and the
    other as `{{param timeline.diverge baseline}}`. Forks record no inputs, so
    `{{field timeline.diverge same_inputs}}` is false here and means nothing.
    If they differ in the same place, you have shown it. If they do not, the
