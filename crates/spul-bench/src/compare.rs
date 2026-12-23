@@ -79,7 +79,9 @@ fn plan(measure: &Measure) -> (u32, u32) {
         Measure::Session {} | Measure::Tap { .. } => (3, 12),
         // An edit here runs a browser suite, seconds each time.
         Measure::Edit { sample: None, .. } => (1, 8),
-        Measure::Edit { .. } | Measure::Reset { .. } => (2, 8),
+        Measure::Edit { .. } => (2, 8),
+        // Each start is one turn, so more of them bring the two sides closer.
+        Measure::Reset { .. } => (4, 4),
         Measure::Memory { .. } => (2, 4),
         Measure::Idle { .. } => (1, 15),
         Measure::Suite { .. } | Measure::Size { .. } => (1, 7),
