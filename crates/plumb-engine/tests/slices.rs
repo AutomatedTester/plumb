@@ -1070,7 +1070,18 @@ async fn a_test_whose_services_call_nobody_has_no_tape_to_keep() {
 
 /// `contract.check` of a service, as the daemon answers it.
 async fn check(dir: &Path, params: Value) -> Result<Value, Error> {
-    let result = call(&daemon(dir), Method::ContractCheck, params).await?;
+    checked(&daemon(dir), params).await
+}
+
+/// The same, for services that never answer: Plumb gives up on them sooner.
+async fn check_briefly(dir: &Path, params: Value) -> Result<Value, Error> {
+    let engine = Wired::new(Driver::new(dir), dir.join(".plumb/timelines")).unwrap();
+    let engine = engine.settling_services_within(Duration::from_secs(5));
+    checked(&Daemon::new(engine), params).await
+}
+
+async fn checked(daemon: &Daemon, params: Value) -> Result<Value, Error> {
+    let result = call(daemon, Method::ContractCheck, params).await?;
     let problems = errors(Schema::Protocol, "ContractCheckResult", &result);
     assert!(problems.is_empty(), "{problems:?}\n{result:#}");
     Ok(result)
@@ -1271,7 +1282,7 @@ async fn a_service_that_no_longer_answers_cannot_have_its_calls_checked() {
     );
     assert_ne!(app, hangs);
     std::fs::write(dir.path().join("app.py"), hangs).unwrap();
-    let error = check(dir.path(), shop()).await.unwrap_err();
+    let error = check_briefly(dir.path(), shop()).await.unwrap_err();
     assert_eq!(error.data.kind, ErrorKind::ToolError);
     assert!(error.message.contains("POST /orders"), "{}", error.message);
 }
@@ -1402,7 +1413,7 @@ async fn a_service_that_hangs_breaks_its_contract() {
     let dir = repo(BOTH, "");
     record(dir.path(), "/orders").await;
     answers(dir.path(), "threading.Event().wait()");
-    let result = check(dir.path(), pricing()).await.unwrap();
+    let result = check_briefly(dir.path(), pricing()).await.unwrap();
     assert_eq!(result["outcome"], "fail", "{result:#}");
     let line = &result["findings"][0]["line"];
     assert_eq!(line, "POST /quote: no answer while Plumb waited");

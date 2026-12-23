@@ -241,6 +241,15 @@ impl Wired {
             .unwrap_or(fallback)
     }
 
+    /// Gives the services of a browserless session `limit` to settle, or to
+    /// answer, before a call fails, in place of 30 seconds. Say so before
+    /// any session starts.
+    pub fn settling_services_within(mut self, limit: std::time::Duration) -> Wired {
+        let slices = Arc::get_mut(&mut self.slices);
+        slices.expect("no session has started").settle_within = limit;
+        self
+    }
+
     /// Runs sessions in record mode: requests that no fixture or
     /// pass-through host answers go to the real network, and each session's
     /// test gets its tape written when the session ends (`spec/world.md`).
@@ -251,7 +260,8 @@ impl Wired {
     /// forgotten when this one's first session starts, so one that opens
     /// none leaves those of an engine still recording alone.
     pub fn recording_tapes(self) -> Wired {
-        let slices = slice::Slices::new(self.root.clone(), self.driver.led());
+        let mut slices = slice::Slices::new(self.root.clone(), self.driver.led());
+        slices.settle_within = self.slices.settle_within;
         Wired {
             browsers: self.browsers.recording_tapes(),
             slices: Arc::new(slices.recording_tapes()),
