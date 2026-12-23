@@ -3,9 +3,11 @@
 //! can measure one built from another commit.
 
 pub mod checkout;
+pub mod ci_job;
 pub mod compare;
 pub mod machine;
 pub mod measure;
+pub mod nightly;
 pub mod report;
 pub mod samples;
 pub mod spul;

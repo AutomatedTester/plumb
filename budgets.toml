@@ -36,6 +36,13 @@ gate = "compared"
 limit = 150
 blocks = false
 
+[budgets.slowest-ci-job]
+measures = "The slowest Linux job of a pull request's CI run"
+unit = "ms"
+gate = "nightly"
+limit = 600000
+blocks = false
+
 [budgets.tap-round-trips]
 measures = "Browser round trips for one tap on a small page"
 sample = "small-page"

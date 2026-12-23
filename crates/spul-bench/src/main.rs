@@ -2,13 +2,18 @@
 //!
 //! Exit codes: 0 every number was measured and no budget that blocks was
 //! broken, 1 one was, 2 the request was wrong, 3 a number could not be
-//! measured. `compare` gives 3 only for a budget that blocks.
+//! measured. `compare` and `nightly` give 3 only for a budget that blocks.
 
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 use spul_bench::{
-    checkout, compare, machine, measure::Dirs, report, spul::Spul, turns::Turns, Run,
+    checkout, ci_job, compare, machine,
+    measure::{Dirs, Measure},
+    nightly, report,
+    spul::Spul,
+    turns::Turns,
+    Run,
 };
 use spul_protocol::performance::BudgetResult;
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -31,6 +36,10 @@ enum Command {
     Measure(MeasureArgs),
     /// Judge a pull request against its base, both measured here in turn.
     Compare(compare::Args),
+    /// Judge what a night's measuring on trunk found against the limits.
+    Nightly(nightly::Args),
+    /// Read how long the slowest job of a CI run took.
+    CiJob(ci_job::Args),
 }
 
 #[derive(clap::Args)]
@@ -67,6 +76,8 @@ async fn run(command: Command) -> Result<u8, String> {
     match command {
         Command::Measure(args) => measure(args).await,
         Command::Compare(args) => compare::run(args).await,
+        Command::Nightly(args) => nightly::run(args),
+        Command::CiJob(args) => ci_job::run(args).await,
     }
 }
 
@@ -134,7 +145,11 @@ async fn measure(args: MeasureArgs) -> Result<u8, String> {
     let mut measured_any = false;
     for (id, budget) in &config.budgets {
         let how = &measures[id];
-        if !ids.is_empty() && !ids.contains(id) {
+        let asked = match ids.is_empty() {
+            true => !matches!(how, Measure::Ci {}),
+            false => ids.contains(id),
+        };
+        if !asked {
             continue;
         }
         for place in spul_bench::places(budget, args.on.as_deref(), args.no_app) {

@@ -48,6 +48,8 @@ pub enum Measure {
     Size {
         files: Vec<PathBuf>,
     },
+    /// Read from a CI run by `spul-bench ci-job`, so nothing here takes it.
+    Ci {},
 }
 
 /// The Spul checkouts a measurement reads, which are one unless a commit is
@@ -85,7 +87,7 @@ impl Measure {
         match self {
             Measure::Session {} | Measure::Tap {} => 20,
             Measure::Edit { .. } | Measure::Idle { .. } => 10,
-            Measure::Size { .. } => 1,
+            Measure::Size { .. } | Measure::Ci {} => 1,
         }
     }
 
@@ -150,6 +152,7 @@ impl Measure {
                 idle(spul, project.path(), packages * tests, n, turns).await
             }
             (Measure::Size { files }, Unit::Bytes) => size(tested, files),
+            (Measure::Ci {}, _) => Err("spul-bench ci-job takes it, from a CI run".to_owned()),
             _ => Err(format!("this measurement does not give {unit:?}")),
         }
     }
