@@ -569,6 +569,9 @@ async fn a_page_that_refreshes_when_shown_again_is_aimed_at_once_it_has() {
         );
         app.run(&with_a_tab("_blank", &refresh)).await;
         app.act(Intent::Tap, "link", "Help", None).await;
+        // Firefox opens the tab a little later. An action that comes first
+        // keeps the page in front, and then nothing tells it to refresh.
+        within(async { while app.run("document.hidden").await != true {} }).await;
         app.act(Intent::Tap, "button", "Pay", None).await;
         assert_eq!(app.run("log.join()").await, "refresh,pay", "{delay} ms");
     }
