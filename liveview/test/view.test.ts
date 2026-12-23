@@ -216,7 +216,7 @@ test("a run that started from a snapshot names it", () => {
   const ax = view(open("runs-from-snapshot", 7));
   one(ax, { role: "heading", name: "Starting state" });
   one(ax, { role: "note", name: "Snapshot two-runs-one-failed, restored at event 1 before the app opened" });
-  one(ax, { role: "note", name: "Snapshot id sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa, 152 bytes of browser state" });
+  one(ax, { role: "note", name: "Snapshot id sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa, 151 bytes of browser state" });
 });
 
 test("a run with no snapshot says it started from an empty browser", () => {

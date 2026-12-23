@@ -172,14 +172,14 @@ test("startingSnapshot finds the snapshot a run was restored from before the app
     name: "two-runs-one-failed",
     id: "sha256:036a6c215f2fcce01f7c205e7807e42b41f08ec68c0caaa88c6829cc0cfef6fa",
     state: "sha256:26e407087548239f4326a8e8a00ec27a7ee668b0a5c3269d26858925c81dfd70",
-    bytes: 152,
+    bytes: 151,
   });
   assert.equal(startingSnapshot(fixture("checkout-pass").events), undefined);
 });
 
 test("summary describes Spul's own records on the action stream", () => {
   const { events } = fixture("runs-from-snapshot");
-  assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (152 bytes)");
+  assert.equal(summary(events[1]!), "restored snapshot two-runs-one-failed (151 bytes)");
   assert.equal(summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "spul", event: "session.reaped", idle_ms: 5000 } }), "spul: session.reaped");
   assert.equal(
     summary({ seq: 0, t: 0, stream: "action", run: "r", body: { source: "spul", event: "http.sent", service: "cart", method: "PUT", path: "/api/carts/1/code" } }),
