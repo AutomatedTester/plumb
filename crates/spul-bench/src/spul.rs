@@ -135,9 +135,10 @@ impl Daemon {
         }
     }
 
-    /// The round trips to the browser that the last answered `method` made.
-    /// A call is noted before it is answered, so its line is there.
-    pub fn round_trips(&self, method: Method) -> Result<u64, String> {
+    /// The daemon's round trips to the browser before and after the last
+    /// answered `method`. A call is noted before it is answered, so its line is
+    /// there.
+    pub fn round_trips(&self, method: Method) -> Result<[u64; 2], String> {
         let notes = std::fs::read_to_string(self.notes.path())
             .map_err(|e| format!("cannot read the timings file: {e}"))?;
         round_trips(&notes, method)
@@ -263,7 +264,7 @@ impl Daemon {
     }
 }
 
-fn round_trips(notes: &str, method: Method) -> Result<u64, String> {
+fn round_trips(notes: &str, method: Method) -> Result<[u64; 2], String> {
     let noted: Value = notes
         .lines()
         .rev()
@@ -272,7 +273,7 @@ fn round_trips(notes: &str, method: Method) -> Result<u64, String> {
         .ok_or_else(|| format!("this spul noted no {}", method.as_str()))?;
     let at = |i: usize| noted["round_trips"][i].as_u64();
     match (at(0), at(1)) {
-        (Some(before), Some(after)) => Ok(after - before),
+        (Some(before), Some(after)) => Ok([before, after]),
         _ => Err(format!(
             "this spul noted no round trips for {}",
             method.as_str()
@@ -315,7 +316,7 @@ mod tests {
                      {\"call\":\"act.perform\",\"round_trips\":[12,20]}\n\
                      {\"command\":\"npm test\"}\n\
                      {\"call\":\"tree.get\",\"round_trips\":[20,21]}\n";
-        assert_eq!(round_trips(notes, Method::ActPerform), Ok(8));
+        assert_eq!(round_trips(notes, Method::ActPerform), Ok([12, 20]));
         assert!(round_trips(notes, Method::SessionNew).is_err());
     }
 }

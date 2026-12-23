@@ -30,7 +30,12 @@ pub const MEASURES: &str = "crates/spul-bench/measures.toml";
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Measure {
     Session {},
-    Tap {},
+    Tap {
+        /// Taps with nothing between them, as a test suite does; otherwise each
+        /// is on its own, as an agent's is.
+        #[serde(default)]
+        in_a_row: bool,
+    },
     Suite {
         /// The filter for the tests to run.
         tests: String,
@@ -144,7 +149,7 @@ impl Measure {
     /// How many samples to take when nobody says.
     pub fn usual_samples(&self) -> u32 {
         match self {
-            Measure::Session {} | Measure::Tap {} => 20,
+            Measure::Session {} | Measure::Tap { .. } => 20,
             Measure::Edit { .. } | Measure::Idle { .. } | Measure::Reset { .. } => 10,
             Measure::Memory { .. } => 5,
             Measure::Suite { .. } => 2,
@@ -189,7 +194,10 @@ impl Measure {
         let Dirs { ours, tested } = dirs;
         match (self, unit) {
             (Measure::Session {}, Unit::Ms) => session(spul, ours, n, turns).await,
-            (Measure::Tap {}, Unit::Ms | Unit::Count) => tap(spul, ours, unit, n, turns).await,
+            (Measure::Tap { in_a_row }, Unit::Ms) => tap(spul, ours, *in_a_row, n, turns).await,
+            (Measure::Tap { in_a_row: false }, Unit::Count) => {
+                tap_trips(spul, ours, n, turns).await
+            }
             (
                 Measure::Edit {
                     sample,
@@ -269,6 +277,9 @@ impl Measure {
 /// Samples taken and not kept, while the daemon and the browser warm up.
 const WARM_UP: u32 = 3;
 
+/// The same for taps: a new Firefox takes about 15 to reach its speed.
+const WARM_UP_TAPS: u32 = 20;
+
 fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
@@ -328,59 +339,120 @@ async fn session(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<
     Ok(values)
 }
 
+/// The time from asking for a tap to its answer, when the page has settled.
+/// Taps in a row take one turn together, or what each leaves to do would be
+/// done while the other side has its turn.
 async fn tap(
     spul: &Spul,
     repo: &Path,
-    unit: Unit,
+    in_a_row: bool,
     n: u32,
     turns: &Turns,
 ) -> Result<Vec<f64>, String> {
-    let turn = turns.next().await;
-    let project = samples::copy(repo, "small-page")?;
-    let mut daemon = spul.up(project.path()).await?;
-    let session = daemon.call(Method::SessionNew, json!({})).await?;
-    let id = &session["session"];
-    daemon
-        .call(
-            Method::AppOpen,
-            json!({"session": id, "url": "http://mugs.test/"}),
-        )
-        .await?;
+    let mut turn = turns.next().await;
+    let mut page = Page::open(spul, repo).await?;
     let mut values = Vec::new();
+    for i in 0..WARM_UP_TAPS + n {
+        if !in_a_row {
+            page.finish().await?;
+            drop(turn);
+            turn = turns.next().await;
+        }
+        let start = Instant::now();
+        page.tap().await?;
+        if i >= WARM_UP_TAPS {
+            values.push(ms(start));
+        }
+    }
+    page.counted(WARM_UP_TAPS + n).await?;
+    drop(page);
     drop(turn);
+    Ok(values)
+}
+
+/// The browser round trips of a tap, those made after its answer included.
+async fn tap_trips(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<f64>, String> {
+    let _turn = turns.next().await;
+    let mut page = Page::open(spul, repo).await?;
+    let mut values = Vec::new();
     for i in 0..WARM_UP + n {
-        let _turn = turns.next().await;
+        page.finish().await?;
+        page.tap().await?;
+        let before = page.daemon.round_trips(Method::ActPerform)?[0];
+        // The first of these also finishes the tap; the second is what one costs.
+        page.finish().await?;
+        let after = page.daemon.round_trips(Method::TreeGet)?[1];
+        page.finish().await?;
+        let [from, to] = page.daemon.round_trips(Method::TreeGet)?;
+        if i >= WARM_UP {
+            values.push((after - before) as f64 - (to - from) as f64);
+        }
+    }
+    page.counted(WARM_UP + n).await?;
+    drop(page);
+    Ok(values)
+}
+
+/// The small page, open in a session.
+struct Page {
+    daemon: Daemon,
+    session: Value,
+    /// Holds the project the daemon serves.
+    _project: TempDir,
+}
+
+impl Page {
+    async fn open(spul: &Spul, repo: &Path) -> Result<Self, String> {
+        let project = samples::copy(repo, "small-page")?;
+        let mut daemon = spul.up(project.path()).await?;
+        let session = daemon.call(Method::SessionNew, json!({})).await?["session"].take();
+        daemon
+            .call(
+                Method::AppOpen,
+                json!({"session": session, "url": "http://mugs.test/"}),
+            )
+            .await?;
+        Ok(Self {
+            daemon,
+            session,
+            _project: project,
+        })
+    }
+
+    async fn tap(&mut self) -> Result<(), String> {
         let params = json!({
-            "session": id,
+            "session": self.session,
             "intent": "tap",
             "locator": {"role": "button", "name": "Add to cart"},
         });
-        let start = Instant::now();
-        let reply = daemon.call(Method::ActPerform, params).await?;
-        let took = ms(start);
-        if reply["outcome"] != "pass" {
-            return Err(format!("a tap did not pass: {reply}"));
-        }
-        if i >= WARM_UP {
-            values.push(match unit {
-                Unit::Count => daemon.round_trips(Method::ActPerform)? as f64,
-                _ => took,
-            });
+        let reply = self.daemon.call(Method::ActPerform, params).await?;
+        match reply["outcome"].as_str() {
+            Some("pass") => Ok(()),
+            _ => Err(format!("a tap did not pass: {reply}")),
         }
     }
-    let _turn = turns.next().await;
-    let state = json!({
-        "session": id,
-        "locator": {"role": "status", "name": format!("{} in cart", WARM_UP + n)},
-        "expect": {"visible": true},
-    });
-    // Every tap reached the page, or the numbers are of something else.
-    let counted = daemon.call(Method::AssertState, state).await?;
-    if counted["outcome"] != "pass" {
-        return Err(format!("the page did not count every tap: {counted}"));
+
+    /// Waits for what an action left to do after its answer, such as its
+    /// screenshot: a session's next call starts after that.
+    async fn finish(&mut self) -> Result<(), String> {
+        let params = json!({"session": self.session});
+        self.daemon.call(Method::TreeGet, params).await.map(drop)
     }
-    drop(daemon);
-    Ok(values)
+
+    /// Every one of the `taps` reached the page, or the numbers are of something
+    /// else.
+    async fn counted(&mut self, taps: u32) -> Result<(), String> {
+        let state = json!({
+            "session": self.session,
+            "locator": {"role": "status", "name": format!("{taps} in cart")},
+            "expect": {"visible": true},
+        });
+        let counted = self.daemon.call(Method::AssertState, state).await?;
+        match counted["outcome"].as_str() {
+            Some("pass") => Ok(()),
+            _ => Err(format!("the page did not count every tap: {counted}")),
+        }
+    }
 }
 
 /// Runs `selection` of the tests `filter` keeps. At least one has to run and
