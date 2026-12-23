@@ -82,6 +82,10 @@ Build it again after you change Plumb. When Plumb itself is what is broken,
 or you want one crate's tests as you write them, the `cargo` and `npm`
 commands in CONTRIBUTING.md are fine here.
 
+A test promoted from a session on the live view does not go into `e2e/suite/`
+as it is: that suite also runs without a daemon, and has the rules below.
+Write the test there by hand, with the promoted one as the draft.
+
 ## End-to-end suite (`e2e/`)
 
 See [e2e/README.md](e2e/README.md) for how to run it.

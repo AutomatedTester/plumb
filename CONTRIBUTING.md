@@ -172,6 +172,9 @@ cargo build -p plumb
 ./target/debug/plumb init
 ```
 
+`plumb init` keeps a skill file that was edited by hand. Delete that file and
+run it again to have Plumb's back.
+
 A new skill or subagent file is picked up by itself. Renaming a method or a
 param fails these tests until the skills that use it follow, in the same pull
 request.
