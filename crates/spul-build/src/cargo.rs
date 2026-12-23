@@ -25,6 +25,11 @@ pub const ROOT_INPUTS: &[&str] = &[
     ".cargo/config.toml",
 ];
 
+/// How long what cargo and rustc said is used again while no file they
+/// read in the repository changes. A new compiler, or a crate in a
+/// directory [`files::walk_code`] skips, is seen after that at the latest.
+const KEEP: Duration = Duration::from_secs(10);
+
 /// How tests are run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestRunner {
@@ -40,6 +45,8 @@ pub struct Cargo {
     cargo: OsString,
     commands: Commands,
     runner: TestRunner,
+    /// How long what cargo and rustc said is used again.
+    keep: Duration,
     #[cfg(test)]
     env_for_test: Option<(&'static str, &'static str)>,
 }
@@ -67,6 +74,7 @@ impl Cargo {
             cargo: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
             commands: Commands::default(),
             runner,
+            keep: KEEP,
             #[cfg(test)]
             env_for_test: None,
         }
@@ -983,6 +991,132 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             items.iter().any(|i| i.name == "core::featured"),
             "{items:?}"
         );
+    }
+
+    /// An adapter for `workspace("")` whose cargo is a script that counts
+    /// the times it is asked for metadata, and that count.
+    #[cfg(unix)]
+    fn counted() -> (tempfile::TempDir, Cargo, impl Fn() -> usize) {
+        use std::os::unix::fs::PermissionsExt;
+        let t = workspace("");
+        let tools = t.path().join(".tools");
+        fs::create_dir(&tools).unwrap();
+        let (script, log) = (tools.join("cargo"), tools.join("asked"));
+        let mut cargo = Cargo::with_runner(t.path(), TestRunner::Libtest);
+        let real = cargo.cargo.to_string_lossy().into_owned();
+        let text = format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\nexec '{real}' \"$@\"\n",
+            log.display()
+        );
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        cargo.cargo = script.into();
+        let asked = move || fs::read_to_string(&log).unwrap_or_default().lines().count();
+        (t, cargo, asked)
+    }
+
+    #[cfg(unix)]
+    fn ids(cargo: &Cargo) -> Vec<String> {
+        let mut ids: Vec<_> = (cargo.targets().unwrap().into_iter())
+            .map(|t| t.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[cfg(unix)]
+    fn target(cargo: &Cargo, id: &str) -> Target {
+        let targets = cargo.targets().unwrap();
+        targets.into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_is_asked_once_while_no_manifest_changes() {
+        let (t, cargo, asked) = counted();
+        let before = cargo.targets().unwrap();
+        fs::write(t.path().join("core/src/lib.rs"), "// edited\n").unwrap();
+        assert_eq!(cargo.targets().unwrap(), before);
+        assert_eq!(cargo.clone().targets().unwrap(), before);
+        assert_eq!(asked(), 1, "an edit to a source file changes no edge");
+        // A file added since is still an input.
+        fs::write(t.path().join("core/src/more.rs"), "").unwrap();
+        let more = cargo.targets().unwrap();
+        assert!(more
+            .iter()
+            .any(|t| t.inputs.iter().any(|i| i.ends_with("core/src/more.rs"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_is_asked_again_when_what_it_reads_changes() {
+        let (t, cargo, asked) = counted();
+        let write = |p: &str, c: &str| {
+            let p = t.path().join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, c).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"c*\", \"app\"]\n",
+        );
+        assert_eq!(ids(&cargo), ["cargo:app", "cargo:core"]);
+        // A crate that only a glob in the root manifest names.
+        write(
+            "crab/Cargo.toml",
+            "[package]\nname = \"crab\"\nversion = \"0.1.0\"\n",
+        );
+        write("crab/src/lib.rs", "");
+        assert_eq!(ids(&cargo), ["cargo:app", "cargo:core", "cargo:crab"]);
+        // A library that gets a binary, from its place alone.
+        write("crab/src/main.rs", "fn main() {}\n");
+        assert_eq!(target(&cargo, "cargo:crab").kind, TargetKind::Binary);
+        // An edge.
+        write(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        );
+        let app = target(&cargo, "cargo:app");
+        assert!(app.deps.is_empty(), "{:?}", app.deps);
+        let settled = asked();
+        write(".cargo/config.toml", "[build]\nincremental = false\n");
+        cargo.targets().unwrap();
+        write("rust-toolchain", "");
+        // Whether cargo likes that toolchain is its own affair.
+        let _ = cargo.targets();
+        assert_eq!(asked(), settled + 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cargo_said_is_not_kept_for_long() {
+        // The compiler can change with no file of the repository.
+        let (_t, mut cargo, asked) = counted();
+        cargo.keep = Duration::ZERO;
+        cargo.targets().unwrap();
+        cargo.targets().unwrap();
+        assert_eq!(asked(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_is_asked_each_time_when_a_crate_is_where_nothing_is_watched() {
+        // As in a hidden directory, or outside the repository.
+        let (t, cargo, asked) = counted();
+        let elsewhere = tempfile::tempdir_in(t.path().join(".tools")).unwrap();
+        let at = elsewhere.path().join("Cargo.toml");
+        let manifest = "[package]\nname = \"apart\"\nversion = \"0.1.0\"\n";
+        fs::write(at, manifest).unwrap();
+        fs::create_dir(elsewhere.path().join("src")).unwrap();
+        fs::write(elsewhere.path().join("src/lib.rs"), "").unwrap();
+        let root = format!(
+            "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"app\", {:?}]\n",
+            elsewhere.path()
+        );
+        fs::write(t.path().join("Cargo.toml"), root).unwrap();
+        assert!(ids(&cargo).contains(&"cargo:apart".to_string()));
+        ids(&cargo);
+        assert_eq!(asked(), 2);
     }
 
     #[test]
