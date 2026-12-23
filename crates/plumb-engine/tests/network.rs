@@ -13,7 +13,11 @@ use plumb_browser::browser::LaunchOptions;
 use plumb_build::driver::Driver;
 use plumb_daemon::{Daemon, Dispatch};
 use plumb_engine::Wired;
-use plumb_protocol::{protocol::Method, timeline::RunOutcome, world::Tape};
+use plumb_protocol::{
+    protocol::{ErrorKind, Method},
+    timeline::RunOutcome,
+    world::{BodyEncoding, Tape},
+};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -589,4 +593,277 @@ async fn each_request_arrives_with_the_trace_its_event_has() {
         checked += 1;
     }
     assert_eq!(checked, 34);
+}
+
+/// A page that sends `requests` (each `[method, path, body]` in JavaScript)
+/// one after another, and then says so.
+fn sender(requests: &str) -> String {
+    format!(
+        r#"<p id="out">waiting</p><script>
+(async () => {{
+  let got = '';
+  for (const [method, path, body, headers] of [{requests}]) {{
+    got += await (await fetch(path, {{method, body, headers}})).text();
+  }}
+  document.getElementById('out').textContent = 'Sent ' + got;
+}})();
+</script>"#
+    )
+}
+
+/// The repository of [`sender`]'s page, whose test, sends, has a tape of
+/// `taped`: each a method, a path, the request's body and its media type.
+/// Each answer is its entry's index. `tapes` is the `[world]`'s.
+fn sending(requests: &str, tapes: &str, taped: &[(&str, &str, &str, &str)]) -> tempfile::TempDir {
+    let page = page_fixture("page", "http://app.test/", &sender(requests));
+    let dir = repo(&format!("{tapes}\n{page}"));
+    let entries = taped.iter().enumerate();
+    let entries: Vec<_> = entries
+        .map(|(at, (method, path, body, kind))| {
+            let mut request = json!({"method": method, "url": format!("http://app.test{path}")});
+            if !body.is_empty() {
+                request["body"] = json!(body);
+                request["headers"] = json!({"content-type": kind});
+            }
+            json!({"request": request, "response": {"status": 200, "body": at.to_string()}})
+        })
+        .collect();
+    let tape = json!({"version": 1, "test": "@x/app::sends", "entries": entries,
+                      "recorded_at": "2026-12-20T00:00:00Z"});
+    std::fs::create_dir_all(dir.path().join("app/tapes")).unwrap();
+    std::fs::write(dir.path().join("app/tapes/sends.json"), tape.to_string()).unwrap();
+    dir
+}
+
+const JSON: &str = "application/json";
+const FORM: &str = "application/x-www-form-urlencoded;charset=UTF-8";
+const TEXT: &str = "text/plain;charset=UTF-8";
+
+impl Client {
+    /// How each response of the run says its request differs, by path.
+    async fn differences(&self, run: &str) -> Vec<(String, String)> {
+        let events = self.network(run).await;
+        let differ = events.iter().filter_map(|e| {
+            let url = e["url"].as_str().unwrap().replace("http://app.test", "");
+            Some((url, e["differs"].as_str()?.to_owned()))
+        });
+        differ.collect()
+    }
+
+    fn declared(&self, run: &str) -> Vec<String> {
+        let store = plumb_timeline::Store::open(&self.timelines).unwrap();
+        let declared = store.run_info(run).unwrap().nondeterminism.into_iter();
+        declared.filter(|d| d.starts_with("tape ")).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_run_says_how_a_request_differs_from_the_taped_one() {
+    let Some(options) = browser() else { return };
+    let requests = r#"
+      ['PUT', '/quantity', '{"sku":"MUG","quantity":5}'],
+      ['PUT', '/order', '{"b":[1,{"c":2.0}],"a":1}'],
+      ['POST', '/key', '{"a":1,"b":true}'],
+      ['POST', '/lost', '{"a":1}'],
+      ['POST', '/form', new URLSearchParams({a: 'x y', b: '2'})],
+      ['POST', '/fields', new URLSearchParams({b: '2', a: '1'})],
+      ['POST', '/text', 'hello'],
+      ['POST', '/blob', new Blob(['{"n":1}'], {type: 'application/json'})],
+      ['POST', '/bytes', new Uint8Array([255, 0, 254])],
+      ['POST', '/none'],
+      ['DELETE', '/both-none'],
+      ['POST', '/file', (() => { const f = new FormData(); f.set('a', '1'); return f; })()],
+      ['POST', '/self', JSON.stringify({back: location.origin + '/done'})],
+      ['GET', '/page']"#;
+    let taped = [
+        ("PUT", "/quantity", r#"{"sku":"MUG","quantity":1}"#, JSON),
+        ("PUT", "/order", r#"{"a":1,"b":[1,{"c":2}]}"#, JSON),
+        ("POST", "/key", r#"{"a":1}"#, JSON),
+        ("POST", "/lost", r#"{"a":1,"b":{"c":1}}"#, JSON),
+        ("POST", "/form", "b=2&a=x%20z", FORM),
+        ("POST", "/fields", "a=1&b=2", FORM),
+        ("POST", "/text", "goodbye", TEXT),
+        ("POST", "/blob", r#"{"n":2}"#, JSON),
+        ("POST", "/bytes", "text", ""),
+        ("POST", "/none", r#"{"a":1}"#, JSON),
+        ("DELETE", "/both-none", "", ""),
+        (
+            "POST",
+            "/file",
+            "--x\r\n",
+            "multipart/form-data; boundary=x",
+        ),
+        (
+            "POST",
+            "/self",
+            r#"{"back":"http://127.0.0.1:41733/done"}"#,
+            JSON,
+        ),
+        ("GET", "/page", "", ""),
+    ];
+    let dir = sending(requests, "", &taped);
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    let seen = c.says(&s, "Sent 012345678910111213").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+
+    let expected = [
+        ("/quantity", "$.quantity is 5, was 1"),
+        ("/key", "$.b is true, was missing"),
+        ("/lost", "$.b is missing, was object"),
+        ("/form", r#"$.a is "x y", was "x z""#),
+        ("/text", "body differs"),
+        ("/blob", "$.n is 1, was 2"),
+        ("/bytes", "body differs"),
+        ("/none", "$ is missing, was object"),
+    ];
+    let expected = expected.map(|(url, how)| (url.to_owned(), how.to_owned()));
+    assert_eq!(c.differences(&run).await, expected);
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+    let once = "tape app/tapes/sends.json answered a request it did not record";
+    assert_eq!(c.declared(&run), [once]);
+}
+
+#[tokio::test]
+async fn a_world_can_fail_a_test_for_a_request_its_tape_did_not_record() {
+    let requests = r#"['PUT', '/item', '{"quantity":5,"sent":{"at":2},"card":{"nonce":"b"}}']"#;
+    let taped = [(
+        "PUT",
+        "/item",
+        r#"{"quantity":1,"sent":{"at":1},"card":{"nonce":"a"}}"#,
+        JSON,
+    )];
+    for (varies, fails) in [
+        (r#""at", "card.nonce""#, true),
+        (r#""at", "card.nonce", "quantity""#, false),
+    ] {
+        let Some(options) = browser() else { return };
+        // An override gives one, the table the other.
+        let world = format!(
+            "tapes = {{ varies = [{varies}] }}\n\
+             overrides = [{{ tests = \"*sends\", tapes = {{ requests = \"fail\" }} }}]"
+        );
+        let dir = sending(requests, &world, &taped);
+        let c = Client::new(dir.path(), options, false);
+        let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+        let seen = c.says(&s, "Sent 0").await;
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        if fails {
+            assert_eq!(seen["outcome"], "fail", "{seen}");
+            let detail = seen["detail"].as_str().unwrap();
+            let named = "PUT http://app.test/item ($.quantity is 5, was 1)";
+            assert!(detail.contains(named), "{detail}");
+            assert_eq!(c.outcome(&run), RunOutcome::Fail);
+        } else {
+            assert_eq!(seen["outcome"], "pass", "{seen}");
+            assert_eq!(c.outcome(&run), RunOutcome::Pass);
+        }
+        assert_eq!(c.declared(&run), [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn requests_that_come_in_another_order_get_their_own_answers() {
+    let Some(options) = browser() else { return };
+    let requests = r#"['POST', '/item', '{"n":2}'], ['POST', '/item', '{"n":3}'],
+                      ['POST', '/item', '{"n":1}']"#;
+    let taped = [
+        ("POST", "/item", r#"{"n":1}"#, JSON),
+        ("POST", "/item", r#"{"n":2}"#, JSON),
+        ("POST", "/item", r#"{"n":4}"#, JSON),
+    ];
+    let dir = sending(requests, "", &taped);
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    // The second is like none of them, so it has the first that is left.
+    let seen = c.says(&s, "Sent 102").await;
+    assert_eq!(seen["outcome"], "pass", "{seen}");
+    let promote = json!({"session": s, "name": "again", "language": "typescript"});
+    let refused = c.daemon.call(Method::SessionPromote, promote).await;
+    let error = refused.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::InvalidParams, "{error:?}");
+    let named = "POST http://app.test/item ($.n is 3, was 1)";
+    assert!(error.message.contains(named), "{error:?}");
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let item = |how: &str| ("/item".to_owned(), how.to_owned());
+    assert_eq!(
+        c.differences(&run).await,
+        [item("$.n is 3, was 1"), item("$.n is 1, was 4")]
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_page_gives_up_on_at_once_still_says_how_it_differs() {
+    let Some(options) = browser() else { return };
+    let requests = r#"['POST', '/kept', '{"n":1}']"#;
+    let taped = [
+        ("POST", "/gone", r#"{"n":1}"#, JSON),
+        ("POST", "/kept", r#"{"n":1}"#, JSON),
+    ];
+    let dir = sending(requests, "", &taped);
+    let path = dir.path().join("plumb.toml");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    let gives_up = "let got = ''; const c = new AbortController(); \
+                    fetch('/gone', {method: 'POST', body: '[]', signal: c.signal}).catch(() => {}); \
+                    c.abort();";
+    std::fs::write(&path, toml.replace("let got = '';", gives_up)).unwrap();
+    let c = Client::new(dir.path(), options, false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    c.says(&s, "Sent 1").await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let events = c.network(&run).await;
+    let gone = steps(&events, "error", "http://app.test/gone");
+    assert_eq!(gone.len(), 1, "{events:#?}");
+    assert_eq!(gone[0]["differs"], "$ is array, was object");
+    assert_eq!(gone[0]["answered_by"]["entry"], 0);
+}
+
+#[tokio::test]
+async fn a_recorded_body_that_is_not_text_replays_as_the_same() {
+    let Some(options) = browser() else { return };
+    let page = sender(r#"['POST', '/api/data', new Uint8Array([255, 0, 254])]"#);
+    let origin = serve(page).await;
+    let dir = repo("");
+    let c = Client::new(dir.path(), options, true);
+    let (s, _) = c.open("@x/app::sends", &format!("{origin}/")).await;
+    c.says(&s, r#"Sent {"value":7}"#).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    let tape = std::fs::read_to_string(dir.path().join("app/tapes/sends.json")).unwrap();
+    let tape: Tape = serde_json::from_str(&tape).unwrap();
+    let sent = &tape.entries[1].request;
+    assert_eq!(sent.body.as_deref(), Some("/wD+"));
+    assert_eq!(sent.encoding, Some(BodyEncoding::Base64));
+
+    let c = Client::new(dir.path(), browser().unwrap(), false);
+    let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+    c.says(&s, r#"Sent {"value":7}"#).await;
+    c.ok(Method::SessionEnd, json!({"session": s})).await;
+    assert_eq!(c.differences(&run).await, []);
+    assert_eq!(c.outcome(&run), RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_snapshot_s_build_follows_the_world_of_the_test_its_tape_is_named_after() {
+    for (tests, outcome) in [
+        ("@x/app::snapshot one", RunOutcome::Fail),
+        ("@x/app::sends", RunOutcome::Pass),
+    ] {
+        let Some(options) = browser() else { return };
+        let world = format!(
+            "snapshots = {{ one = {{ setup = \"app/one.ts#one\" }} }}\n\
+             overrides = [{{ tests = \"@x/app::sends\", snapshot = \"one\" }}, \
+                          {{ tests = \"{tests}\", tapes = {{ requests = \"fail\" }} }}]"
+        );
+        let requests = r#"['POST', '/item', '{"n":2}']"#;
+        let dir = sending(requests, &world, &[("POST", "/item", r#"{"n":1}"#, JSON)]);
+        std::fs::write(dir.path().join("app/one.ts"), "export function one() {}").unwrap();
+        let tapes = dir.path().join("app/tapes");
+        std::fs::rename(tapes.join("sends.json"), tapes.join("snapshot-one.json")).unwrap();
+        let c = Client::new(dir.path(), options, false);
+        let (s, run) = c.open("@x/app::sends", "http://app.test/").await;
+        c.says(&s, "Sent 0").await;
+        c.ok(Method::SessionEnd, json!({"session": s})).await;
+        assert_eq!(c.outcome(&run), outcome, "{tests}");
+    }
 }
