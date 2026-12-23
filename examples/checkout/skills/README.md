@@ -83,6 +83,9 @@ ANTHROPIC_API_KEY=... PLUMB_BIN=$PWD/target/debug/plumb npm run live -w @plumb/c
 OPENAI_API_KEY=... PLUMB_BIN=$PWD/target/debug/plumb npm run live -w @plumb/checkout -- codex
 ```
 
+Each agent has 30 minutes for a task. Claude Code also stops at $5 a task;
+Codex has no such limit, so set one on the account its key is from.
+
 This costs money, and the agent may run any command without asking, so run it
 only in a container or a virtual machine. The report, the transcripts and what
 each agent changed are in `target/live/`. An agent that could not run to its

@@ -164,6 +164,11 @@ cargo test -p plumb skills    # the plumb commands they name
 `plumb init` writes them into the repository it runs in, and `plumb init
 --check` says whether they are up to date.
 
+Each night, Claude Code and Codex try them on the checkout, when the
+repository has a key for them. A red run stops no pull request:
+[examples/checkout/skills/README.md](examples/checkout/skills/README.md) says
+what it means and how to run it by hand.
+
 This repository uses them too. After a change in `skills/`, write them out
 again and commit the result with it; CI fails when they differ:
 
