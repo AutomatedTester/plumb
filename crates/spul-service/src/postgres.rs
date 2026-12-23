@@ -24,6 +24,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const START_EVERY: Duration = Duration::from_millis(5);
 /// How long the server has to stop before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long it has when its data is kept, which it then writes out first.
+const FINISH_GRACE: Duration = Duration::from_secs(30);
 /// How often a start is tried again on another port, when something else
 /// took the free one first.
 const PORT_TRIES: usize = 3;
@@ -86,14 +88,11 @@ impl Postgres {
     }
 
     /// Stops the server and keeps its cluster, for others to start from.
-    pub(crate) async fn into_template(self) -> ToolResult<Template> {
-        let Postgres {
-            mut server,
-            bin,
-            dir,
-            ..
-        } = self;
-        server.finish().await?;
+    pub(crate) async fn into_template(mut self) -> ToolResult<Template> {
+        // Before anything is taken out of it, so that a server that is cut
+        // off here still stops before its data goes.
+        self.server.finish().await?;
+        let Postgres { bin, dir, .. } = self;
         Ok(Template { bin, dir })
     }
 
@@ -276,12 +275,12 @@ impl Server {
     /// Shuts the server down cleanly, so that its data is whole on disk.
     async fn finish(&mut self) -> ToolResult<()> {
         self.signal("INT");
-        match timeout(STOP_GRACE, self.0.wait()).await {
+        match timeout(FINISH_GRACE, self.0.wait()).await {
             Ok(Ok(status)) if status.success() => Ok(()),
             Ok(Ok(status)) => Err(internal(format!("Postgres did not shut down: {status}"))),
             Ok(Err(e)) => Err(internal(format!("Postgres did not shut down: {e}"))),
             Err(_) => Err(internal(format!(
-                "Postgres did not shut down in {STOP_GRACE:?}"
+                "Postgres did not shut down in {FINISH_GRACE:?}"
             ))),
         }
     }
