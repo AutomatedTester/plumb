@@ -1,0 +1,4 @@
+# plumb init writes these: reviews show them folded.
+/.agents/skills/plumb-*/** linguist-generated
+/.claude/skills/plumb-*/** linguist-generated
+/.claude/agents/plumb-*.md linguist-generated

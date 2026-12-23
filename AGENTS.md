@@ -66,6 +66,26 @@ CONTRIBUTING.md; change both together.
 | `crates/plumb-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
 | `crates/plumb-mcp` | MCP server: one tool per protocol method |
 | `skills`, `crates/plumb-skills` | Agent skills: the skills, subagents and AGENTS.md block Plumb ships, and what checks and writes them out |
+| `.agents`, `.claude`, the block in `AGENTS.md` | Written by `plumb init` from `skills`: change them there, then run it again |
+
+## Running Plumb on itself
+
+The block at the end of this file and the skills it names are the ones Plumb
+ships to every project. Here, `plumb` is the one you build:
+
+```sh
+cargo build -p plumb
+export PATH="$PWD/target/debug:$PATH" PLUMB_BIN="$PWD/target/debug/plumb"
+```
+
+Start your agent from that shell: the subagents in `.claude/agents` run
+`plumb` too. Build it again after you change Plumb. When Plumb itself is what is broken,
+or you want one crate's tests as you write them, the `cargo` and `npm`
+commands in CONTRIBUTING.md are fine here.
+
+A test promoted from a session on the live view does not go into `e2e/suite/`
+as it is: that suite also runs without a daemon, and has the rules below.
+Write the test there by hand, with the promoted one as the draft.
 
 ## End-to-end suite (`e2e/`)
 
@@ -86,3 +106,28 @@ See [e2e/README.md](e2e/README.md) for how to run it.
   a fail. The harness reports it as a TODO. Every other error is the app's and fails the test:
   locator errors (`not_found`, `ambiguous`), `not_actionable`, and failed
   actions or assertions (`PlumbFailure`).
+
+<!-- plumb:begin -->
+<!-- Plumb writes this block and edits inside it are replaced. Put your own rules outside it. -->
+## Testing with Plumb
+
+This project builds and tests with Plumb.
+
+- Run tests with `plumb test run --selection affected --json`, never with the
+  test runner itself. Build with `plumb build run --json`.
+- Find elements by role and accessible name only: no CSS selectors, XPath or
+  test ids.
+- Never add a sleep, a wait, a retry or polling to a test. Plumb answers once
+  the app has settled.
+- A test that fails is not run again to see if it passes. Its first
+  divergence is the bug report: `plumb timeline diverge`.
+- `tool_error`, `not_implemented`,
+  `not_idle` and `capability_denied`
+  mean that Plumb could not tell. Report them as that, never as a pass or a
+  fail.
+- Do not raise a session's capabilities, record tapes or accept one unless a
+  person asked.
+
+Plumb's skills, whose names start with `plumb-`, say how to do each job. Read
+the one that fits before you start.
+<!-- plumb:end -->
