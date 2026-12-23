@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PlumbError, PlumbToolError, type RunResult } from "../../../client/ts/src/index.ts";
-import { fellShort, ledTo, scenario } from "../harness/scenario.ts";
+import { fellShort, ledTo, scenario, stepsToCut } from "../harness/scenario.ts";
 import { toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Stuck } from "../harness/skill.ts";
 
@@ -31,6 +31,15 @@ scenario("plumb-sample", "a reworded refusal breaks its test", {
     assert.deepEqual(agent.kept("failed"), ["@plumb/checkout::client: a code the shop does not know is refused by name"]);
   },
   needed: ["Run the tests", "Read what failed"],
+});
+
+test("each needed step is cut out in turn, on one browser, unless told not to", () => {
+  const steps = ["Dance", "Bow"];
+  assert.deepEqual(stepsToCut(steps, {}), { steps, skip: false });
+  assert.deepEqual(stepsToCut(steps, { PLUMB_BROWSER: "firefox" }), { steps: [], skip: false });
+  const { steps: named, skip } = stepsToCut(steps, { PLUMB_SKILL_REPLAYS: "0" });
+  assert.deepEqual(named, steps, "they are named, so a run says what it left out");
+  assert.match(String(skip), /PLUMB_SKILL_REPLAYS/);
 });
 
 test("a play without a needed step has to fall short, and for want of it", () => {
