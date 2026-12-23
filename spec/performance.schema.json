@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spul.dev/spec/performance.schema.json",
+  "title": "Spul performance",
+  "description": "Spul's own speed budgets, budgets.toml, and the record of each number measured against them. See spec/performance.md.",
+  "$defs": {
+    "BudgetsConfig": {
+      "description": "The whole of budgets.toml: each budget by id.",
+      "type": "object",
+      "required": ["budgets"],
+      "properties": {
+        "budgets": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/BudgetId" },
+          "additionalProperties": { "$ref": "#/$defs/Budget" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "BudgetId": {
+      "description": "A budget's id: lowercase words joined by single hyphens. It never changes its meaning, because results from earlier commits carry it.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+    },
+    "Place": {
+      "description": "Where the app under test runs: the browser's name on the web, such as chrome or firefox, and the platform's name elsewhere, such as android or ios.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "Unit": {
+      "description": "What a number counts. ms is milliseconds, bytes is bytes, and count is a number of things, which measures names.",
+      "enum": ["ms", "bytes", "count"]
+    },
+    "Gate": {
+      "description": "How a budget is judged. exact: the number is the same on every run, so a pull request whose number is over the limit fails. compared: the pull request and its base are measured in turn on one machine, and it fails when it is above its base by more than the margin. nightly: a pull request is not judged. The nightly run judges every budget against its limit, whatever its gate.",
+      "enum": ["exact", "compared", "nightly"]
+    },
+    "Limit": {
+      "description": "The most the number may be, itself included: one number wherever the budget is measured, or one for each place in on.",
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/Place" },
+          "additionalProperties": { "type": "number", "minimum": 0 }
+        }
+      ]
+    },
+    "Budget": {
+      "description": "One number Spul keeps to. measures says what it is, for a person. sample is the sample project it is measured on, by the benchmark runner's name for it; absent when it is about no project. on lists the places it is measured, each giving a result of its own; absent when no app runs. limit is absent until a first measurement sets it; until then the number is recorded and judged against no limit, though a compared one is still judged against its base. margin is how far above its base a compared number may be, as a share of the base (0.1 is 10%); one that blocks needs it. blocks says whether a miss fails CI (true when absent) or is only reported.",
+      "type": "object",
+      "required": ["measures", "unit", "gate"],
+      "properties": {
+        "measures": { "type": "string", "minLength": 1, "pattern": "^[^\\r\\n]+$" },
+        "sample": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+        "on": { "type": "array", "items": { "$ref": "#/$defs/Place" }, "minItems": 1, "uniqueItems": true },
+        "unit": { "$ref": "#/$defs/Unit" },
+        "gate": { "$ref": "#/$defs/Gate" },
+        "limit": { "$ref": "#/$defs/Limit" },
+        "margin": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "blocks": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "gate": { "const": "exact" } }, "required": ["gate"] },
+          "then": { "properties": { "unit": { "enum": ["bytes", "count"] } } }
+        },
+        {
+          "if": {
+            "properties": { "gate": { "const": "compared" }, "blocks": { "const": true } },
+            "required": ["gate"]
+          },
+          "then": { "required": ["margin"] }
+        },
+        {
+          "if": { "required": ["margin"] },
+          "then": { "properties": { "gate": { "const": "compared" } } }
+        },
+        {
+          "if": { "properties": { "limit": { "type": "object" } }, "required": ["limit"] },
+          "then": { "required": ["on"] }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "Spread": {
+      "description": "The middle half of the samples, in the result's unit: their 25th and 75th percentiles. Both equal the value when there is one sample or every sample agrees.",
+      "type": "object",
+      "required": ["p25", "p75"],
+      "properties": {
+        "p25": { "type": "number", "minimum": 0 },
+        "p75": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "Machine": {
+      "description": "The machine that measured. runner says whose it is, such as github-hosted, self-hosted or local, and never a person's or a host's name, because results are published. processor is the model as the system names it, cores the logical processors Spul can use, memory_bytes the memory it has, os the operating system with its version, and arch the processor's architecture.",
+      "type": "object",
+      "required": ["runner", "processor", "cores", "memory_bytes", "os", "arch"],
+      "properties": {
+        "runner": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$" },
+        "processor": { "type": "string", "minLength": 1 },
+        "cores": { "type": "integer", "minimum": 1 },
+        "memory_bytes": { "type": "integer", "minimum": 1 },
+        "os": { "type": "string", "minLength": 1 },
+        "arch": { "enum": ["x86_64", "aarch64"] }
+      },
+      "additionalProperties": false
+    },
+    "Result": {
+      "description": "One number, measured. value is the median of the samples. commit is the full name of the commit that was measured. measured_at is when the run that measured it started, the same on each of its results. platform is where the app under test ran, always with the browser's or the system's version, and on the web with the browser; absent when no app ran.",
+      "type": "object",
+      "required": ["budget", "value", "unit", "samples", "spread", "commit", "measured_at", "machine"],
+      "properties": {
+        "budget": { "$ref": "#/$defs/BudgetId" },
+        "value": { "type": "number", "minimum": 0 },
+        "unit": { "$ref": "#/$defs/Unit" },
+        "samples": { "type": "integer", "minimum": 1 },
+        "spread": { "$ref": "#/$defs/Spread" },
+        "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "measured_at": { "type": "string", "format": "date-time" },
+        "machine": { "$ref": "#/$defs/Machine" },
+        "platform": {
+          "$ref": "protocol.schema.json#/$defs/Platform",
+          "required": ["version"],
+          "if": { "properties": { "name": { "const": "web" } } },
+          "then": { "required": ["browser"] }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

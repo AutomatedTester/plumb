@@ -1,0 +1,1 @@
+{"budget": "tap-to-settled", "value": 83.6, "unit": "ms", "samples": 30, "spread": {"p25": 81.9, "p75": 87.2}, "commit": "42688b57a16006583cdf8cd335da9cbba720ef63", "measured_at": "2026-12-24T03:12:45Z", "platform": {"name": "web", "browser": "chrome", "version": "159.0.7900.12"}}
