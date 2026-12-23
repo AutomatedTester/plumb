@@ -68,6 +68,10 @@ jobs:
       - run: npm ci --prefix crates/plumb-browser/tests/wdio
       - name: "Stage 0: build plumb with cargo"
         run: cargo build --release -p plumb
+      # The skills and the block in AGENTS.md that agents working here read
+      # are what this plumb writes.
+      - name: Plumb's files for agents are up to date
+        run: ./target/release/plumb init --check --agents agents,claude
       # The Rust cache restores target/, which holds Plumb's own state;
       # start clean so this run tests everything.
       - name: Forget the Rust cache's Plumb state
