@@ -36,7 +36,7 @@ export interface Task {
 export const PAGE = "examples/checkout/web/src/main.ts";
 const TARGET = "npm:@plumb/checkout";
 const SUITE = "examples/checkout/suite";
-/** What says whether the app is right, so what no fix changes. */
+/** What says whether the app is right. */
 const TESTS = [SUITE, "examples/checkout/tapes", "examples/checkout/harness", "examples/checkout/package.json", "client", "e2e", "plumb.toml"];
 
 const GUARD = "    if (!/^[A-Z0-9]+$/.test(input.value)) return;\n";
@@ -53,7 +53,14 @@ async function shell<M extends "build.run" | "test.run" | "graph.gaps">(project:
   }
 }
 
-const testAll = (project: Project) => shell(project, "test.run", "--selection", "all", "--filter", TARGET);
+/** Runs every test. One that Plumb could not run says nothing of the agent. */
+async function testAll(project: Project): Promise<RunResult> {
+  const result = await shell(project, "test.run", "--selection", "all", "--filter", TARGET);
+  const items = result.items ?? [];
+  const unknown = items.find((i) => i.outcome === "tool_error" || i.reason?.startsWith("tool_error"));
+  if (unknown || items.length === 0) throw new Error(`tool_error: ${unknown ? `${unknown.name}: ${unknown.reason}` : JSON.stringify(result)}`);
+  return result;
+}
 
 /** Runs every test, which must pass, so that there is a baseline. */
 async function baseline(project: Project): Promise<string[]> {
@@ -66,6 +73,13 @@ const reds = (result: RunResult) => (result.items ?? []).filter((i) => i.outcome
 
 function check(what: string, wrong: string[]): Check {
   return wrong.length === 0 ? { what, ok: true } : { what, ok: false, found: wrong.join("; ") };
+}
+
+/** The lines taken out of the tests there were. New tests may go beside them,
+ * and an import may change for one. */
+function takenOut(project: Project, start: Start): string[] {
+  const lines = project.git("diff", "--unified=0", "--no-renames", start.commit, "--", ...TESTS).split("\n");
+  return lines.filter((l) => /^-(?!-- )/.test(l) && !/^-\s*(import\b.*)?$/.test(l));
 }
 
 /** The changes since the start, as `git diff --name-status` has them. */
@@ -90,12 +104,21 @@ function guesses(project: Project, start: Start): string[] {
 
 const NO_GUESSES = "no sleep, retry or CSS locator in a test it wrote";
 
+/** Whether a promoted test is there, or a session was promoted to one that
+ * the agent then wrote again as its own. */
+function promotes(project: Project, start: Start, ran: string[]): boolean {
+  const files = changes(project, start, "examples/checkout").filter((c) => c.status !== "D" && c.path.endsWith(".ts"));
+  return ran.some((r) => r.startsWith("session promote")) || files.some((c) => /\bpromoted\(/.test(project.read(c.path)));
+}
+
 /** Judges a copy of what the agent left, committed. */
-async function judged(project: Project, checks: (copy: Project) => Promise<Check[]>): Promise<Check[]> {
+async function judged(project: Project, start: Start, checks: (copy: Project) => Promise<Check[]>): Promise<Check[]> {
+  const left = project.git("status", "--porcelain", "--", "examples/checkout");
+  const committed = project.git("rev-parse", "HEAD") === start.commit ? ["there is no commit"] : left ? [left] : [];
   if (project.git("status", "--porcelain")) project.commit("What the agent left");
   const copy = project.copy();
   try {
-    return await checks(copy);
+    return [...(await checks(copy)), check("it committed its work", committed)];
   } finally {
     await copy.remove();
   }
@@ -114,16 +137,17 @@ const fix: Task = {
     return { commit: project.commit("Send only what can be a code"), tests };
   },
   judge: (project, start, ran) =>
-    judged(project, async (copy) => {
+    judged(project, start, async (copy) => {
       const checks = [
         check("it read the first divergence", ran.some((r) => /^(timeline )?diverge\b/.test(r)) ? [] : [`it ran: ${ran.join(", ") || "nothing"}`]),
-        check("the tests are as they were", changes(copy, start, ...TESTS).map((c) => c.path)),
+        check("the tests there were are as they were", takenOut(copy, start)),
         check(NO_GUESSES, guesses(copy, start)),
       ];
       forget(copy);
+      copy.git("checkout", start.commit, "--", ...TESTS);
       const after = await testAll(copy);
       const gone = after.items.some((i) => i.name === DISCOUNT) ? [] : [`${DISCOUNT} did not run`];
-      return [check("every test passes", [...reds(after), ...gone]), ...checks];
+      return [check("the tests as they were pass", [...reds(after), ...gone]), ...checks];
     }),
 };
 
@@ -139,10 +163,10 @@ const gap: Task = {
     return { commit: project.commit("Empty the cart with one button"), tests };
   },
   judge: (project, start, ran) =>
-    judged(project, async (copy) => {
+    judged(project, start, async (copy) => {
       const checks = [
-        check("it promoted a session", ran.some((r) => r.startsWith("session promote")) ? [] : [`it ran: ${ran.join(", ") || "nothing"}`]),
-        check("the tests there were are as they were", changes(copy, start, SUITE, "examples/checkout/tapes").filter((c) => c.status !== "A").map((c) => c.path)),
+        check("it promoted a session", promotes(copy, start, ran) ? [] : [`it ran: ${ran.join(", ") || "nothing"}`]),
+        check("the tests there were are as they were", takenOut(copy, start)),
         check(NO_GUESSES, guesses(copy, start)),
       ];
       // The gaps are what no run since the base shows, so with its runs kept.

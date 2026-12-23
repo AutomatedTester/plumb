@@ -160,7 +160,7 @@ export class Project {
 
   git(...args: string[]): string {
     const settings = ["-c", "user.name=Checkout", "-c", "user.email=checkout@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath="];
-    return execFileSync("git", [...settings, ...args], { cwd: this.dir, env: ownRepository(process.env), encoding: "utf8" }).trim();
+    return execFileSync("git", [...settings, ...args], { cwd: this.dir, env: ownRepository(process.env), encoding: "utf8", maxBuffer: 1 << 28 }).trim();
   }
 
   /** Commits everything, and gives the commit. */

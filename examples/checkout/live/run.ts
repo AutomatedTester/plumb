@@ -1,7 +1,7 @@
 // Runs an agent on a task, in a project of its own that has nothing of
 // Plumb's but what `plumb init` writes, and judges what it leaves.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { environment, plumb, Project } from "../harness/project.ts";
 import { HOSTS, linesOf, type Host, type Usage } from "./hosts.ts";
@@ -36,16 +36,29 @@ export function redact(text: string, key: string): string {
   return key === "" ? text : text.replaceAll(key, "[key]");
 }
 
-/** A `plumb` that notes each command before it runs it, in `dir`. */
+/** A `plumb` that notes each command before it runs it, in `dir`, and each
+ * tool called through `plumb mcp` as the command it is. */
 export function noting(dir: string): { path: string; ran: () => string[] } {
   const log = join(dir, "ran");
   const path = join(dir, "bin");
   mkdirSync(path);
   writeFileSync(log, "");
   const quoted = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-  const script = `#!/bin/sh\nprintf '%s\\n' "$(printf '%s ' "$@" | tr '\\n' ' ')" >> ${quoted(log)}\nexec ${quoted(plumb())} "$@"\n`;
+  const script = [
+    "#!/bin/sh",
+    `printf '%s\\n' "$(printf '%s ' "$@" | tr '\\n' ' ')" >> ${quoted(log)}`,
+    `if [ "$1" = mcp ]; then tee -a ${quoted(log)} | ${quoted(plumb())} "$@"; exit; fi`,
+    `exec ${quoted(plumb())} "$@"`,
+    "",
+  ].join("\n");
   writeFileSync(join(path, "plumb"), script, { mode: 0o755 });
-  return { path, ran: () => readFileSync(log, "utf8").split("\n").map((l) => l.trim()).filter(Boolean) };
+  const command = (line: string) => {
+    const [message] = linesOf(line);
+    if (!message) return line.trim();
+    const { name } = (message["params"] ?? {}) as { name?: string };
+    return message["method"] === "tools/call" && name ? name.replace("_", " ") : "";
+  };
+  return { path, ran: () => readFileSync(log, "utf8").split("\n").map(command).filter(Boolean) };
 }
 
 /** The agent's variables: the key it reads, a home with nothing in it, and
@@ -66,37 +79,71 @@ export function agentEnvironment({ host, key }: Pick<Options, "host" | "key">, h
   };
 }
 
-/** Runs a command to its end, or stops it and what it started at `limit`. */
-function runs(command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; limit: number }): Promise<{ output: string; error?: string }> {
-  const { cwd, env, limit } = options;
+/** The processes that have `mark` in their environment: what an agent
+ * started, though its shells have groups of their own. Linux only. */
+function marked(mark: string): number[] {
+  if (!existsSync("/proc/self/environ")) return [];
+  return readdirSync("/proc").filter((pid) => /^\d+$/.test(pid) && Number(pid) !== process.pid).filter((pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/environ`, "utf8").includes(mark);
+    } catch {
+      return false; // It has ended, or is not ours.
+    }
+  }).map(Number);
+}
+
+function kill(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // It has ended.
+  }
+}
+
+export interface Ended {
+  output: string;
+  /** It was stopped at the limit. */
+  stopped?: string;
+  error?: string;
+}
+
+/** Runs a command to its end, or stops it at `limit`, and then whatever it
+ * left running, which has `mark` in its environment. */
+export function runs(command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; limit: number; mark: string }): Promise<Ended> {
+  const { cwd, env, limit, mark } = options;
   return new Promise((resolve) => {
-    // A group of its own, so that what it left running goes with it.
     const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const stop = () => {
-      try {
-        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-      } catch {
-        // It has all ended.
-      }
+      if (child.pid !== undefined) kill(-child.pid);
+      marked(mark).forEach(kill);
     };
-    let output = "";
-    let error: string | undefined;
-    child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
-    child.stderr.setEncoding("utf8").on("data", (text: string) => (output += text));
+    // As when a person ends this with Ctrl-C.
+    process.once("exit", stop);
+    const ended: Ended = { output: "" };
+    const take = (text: string) => (ended.output += text);
+    child.stdout.setEncoding("utf8").on("data", take);
+    child.stderr.setEncoding("utf8").on("data", take);
     const timer = setTimeout(() => {
-      error = `it was stopped after ${Math.round(limit / 60_000)} minutes`;
+      ended.stopped = `it was stopped after ${Math.round(limit / 60_000)} minutes`;
       stop();
     }, limit);
-    child.once("error", (e) => {
+    const finish = () => {
       clearTimeout(timer);
-      resolve({ output, error: `cannot start ${command}: ${e.message}` });
+      process.off("exit", stop);
+      resolve(ended);
+    };
+    child.once("error", (e) => {
+      ended.error = `cannot start ${command}: ${e.message}`;
+      finish();
     });
     child.once("exit", (code, signal) => {
       clearTimeout(timer);
-      if (code !== 0) error ??= `it exited with ${code ?? signal}`;
+      if (code !== 0) ended.error = `it exited with ${code ?? signal}`;
       stop();
+      // What still holds its output, if anything, is not waited for.
+      setTimeout(() => (child.stdout.destroy(), child.stderr.destroy()), 5000).unref();
     });
-    child.once("close", () => resolve({ output, ...(error === undefined ? {} : { error }) }));
+    child.once("close", finish);
   });
 }
 
@@ -115,12 +162,19 @@ async function adopted(task: Task): Promise<Project> {
   }
 }
 
+/** What a task came to when there was nothing to judge. */
+export function untold(task: Task, error: unknown): Result {
+  return { task: task.name, outcome: "unknown", checks: [], usage: { error: String(error) }, minutes: 0, transcript: "", diff: "" };
+}
+
 export async function attempt(task: Task, options: Options): Promise<Result> {
   const { host, key, model, limit } = options;
   const project = await adopted(task);
   // Not in the temporary directory, where Codex does not put its helpers.
   mkdirSync(TARGET, { recursive: true });
   const own = mkdtempSync(join(TARGET, "agent-"));
+  const drop = () => rmSync(own, { recursive: true, force: true });
+  process.once("exit", drop);
   try {
     const start = await task.seed(project);
     await project.stop();
@@ -130,29 +184,39 @@ export async function attempt(task: Task, options: Options): Promise<Result> {
 
     const began = Date.now();
     const env = agentEnvironment(options, home, noted.path);
-    const { output, error } = await runs(host.command, host.args(task.prompt, model), { cwd: project.dir, env, limit });
+    const { output, stopped, error } = await runs(host.command, host.args(task.prompt, model), { cwd: project.dir, env, limit, mark: own });
     const minutes = (Date.now() - began) / 60_000;
 
+    // It has been paid for: nothing from here on may lose what it cost.
     const usage = host.usage(linesOf(output), model);
-    let cut = usage.error ?? error;
-    // A project that cannot be judged must not lose what the run cost.
-    const checks = await task.judge(project, start, noted.ran()).catch((e: unknown): Check[] => {
+    let cut = stopped ?? usage.error ?? error;
+    let checks: Check[] = [];
+    let diff = "";
+    try {
+      checks = await task.judge(project, start, noted.ran());
+      diff = project.git("diff", start.commit);
+    } catch (e) {
       cut ??= `what it left cannot be judged: ${String(e)}`;
-      return [{ what: "what it left can be judged", ok: false, found: String(e) }];
-    });
-    const reached = checks.every((c) => c.ok);
+    }
+    const reached = checks.length > 0 && checks.every((c) => c.ok);
     return {
       task: task.name,
       outcome: reached ? "pass" : cut === undefined ? "failed" : "unknown",
       checks,
-      usage: { ...usage, ...(cut === undefined ? {} : { error: redact(cut, key) }) },
+      usage: { ...usage, ...(cut === undefined ? {} : { error: cut }) },
       minutes,
       transcript: redact(output, key),
-      diff: redact(project.git("diff", start.commit), key),
+      diff: redact(diff, key),
     };
   } finally {
-    await project.remove();
-    rmSync(own, { recursive: true, force: true });
+    process.off("exit", drop);
+    for (const clear of [() => project.remove(), drop]) {
+      try {
+        await clear();
+      } catch (e) {
+        console.error("something is left behind:", e);
+      }
+    }
   }
 }
 
@@ -175,7 +239,7 @@ export function report(name: string, model: string, results: Result[]): string {
       "",
       `### ${r.task}`,
       "",
-      ...(r.usage.error === undefined ? [] : [`The agent did not finish: ${line(r.usage.error)}`, ""]),
+      ...(r.usage.error === undefined ? [] : [`Cut short: ${line(r.usage.error)}`, ""]),
       ...r.checks.map((c) => `- ${c.ok ? "yes" : "**no**"}: ${c.what}${c.found === undefined ? "" : ` (${line(c.found)})`}`),
     ]),
     "",

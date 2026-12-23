@@ -83,7 +83,9 @@ export const HOSTS: Record<string, Host> = {
       const cost = price && ((sum("input_tokens") - cached) * price.input + cached * price.cached + sum("output_tokens") * price.output) / 1e6;
       return {
         turns: lines.filter((l) => l["type"] === "item.completed").length,
-        ...(cost === undefined ? {} : { cost }),
+        // It gives its tokens at the end of a turn, so one cut short cost
+        // something, but not how much.
+        ...(cost === undefined || done.length === 0 ? {} : { cost }),
         ...(done.length === 0 ? { error: failed ? text(failed["message"] ?? failed["error"]) : "it ended without finishing a turn" } : {}),
       };
     },
