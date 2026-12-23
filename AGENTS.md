@@ -78,7 +78,8 @@ cargo build -p plumb
 export PATH="$PWD/target/debug:$PATH" PLUMB_BIN="$PWD/target/debug/plumb"
 ```
 
-Build it again after you change Plumb. When Plumb itself is what is broken,
+Start your agent from that shell: the subagents in `.claude/agents` run
+`plumb` too. Build it again after you change Plumb. When Plumb itself is what is broken,
 or you want one crate's tests as you write them, the `cargo` and `npm`
 commands in CONTRIBUTING.md are fine here.
 
