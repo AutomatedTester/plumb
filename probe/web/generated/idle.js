@@ -32,6 +32,7 @@ var __plumbIdle = (() => {
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
     frameSender: () => frameSender,
     installIdle: () => installIdle,
+    nextFrame: () => nextFrame,
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
@@ -303,6 +304,24 @@ var __plumbIdle = (() => {
       { capture: true }
     );
   }
+  var HIDDEN_CHECK_MS = 50;
+  function nextFrame(win, raf, setTimeout) {
+    return (cb) => {
+      let waiting = true;
+      const run = () => {
+        if (!waiting) return;
+        waiting = false;
+        cb();
+      };
+      const look = () => {
+        if (!waiting) return;
+        if (win.document?.hidden) run();
+        else setTimeout(look, HIDDEN_CHECK_MS);
+      };
+      raf(run);
+      setTimeout(look, HIDDEN_CHECK_MS);
+    };
+  }
   function installIdle(target, tracker) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
@@ -364,7 +383,8 @@ var __plumbIdle = (() => {
     }
     const setTimeout = clock.native?.setTimeout ?? win.setTimeout.bind(win);
     const clearTimeout = win.clearTimeout.bind(win);
-    const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : void raf(cb);
+    const frame = nextFrame(win, raf, setTimeout);
+    const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
     if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf);
     trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
@@ -706,9 +726,10 @@ var __plumbIdle = (() => {
     const top = target.top;
     const inFrame = top !== null && top !== void 0 && top !== target;
     const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
+    const frame = nextFrame(target, raf, setTimer);
     const afterFrame = (cb) => {
       if (target.document.hidden) return task(cb);
-      if (!inFrame) return void raf(() => task(cb));
+      if (!inFrame) return frame(() => task(cb));
       let done = false;
       const go = () => {
         if (done) return;
