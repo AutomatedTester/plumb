@@ -3,12 +3,33 @@
 //! with its time, so a slow run says where the time went. With
 //! `SPUL_LOG_DIR` set, each command's output is also kept there, one file
 //! per command, so CI can show what a test printed after the run.
+//!
+//! With `SPUL_TIMINGS_FILE` set, each command and each call a daemon answers
+//! is also a line of JSON at the end of that file, written when it ends:
+//!
+//! ```json
+//! {"at":1798063965123.4,"ms":84.1,"pid":4211,"call":"act.perform","round_trips":[120,129],"browser_starts":[1,1]}
+//! {"at":1798063966001.0,"ms":912.7,"pid":4211,"command":"npm run test"}
+//! {"at":1798063967444.2,"ms":0.0,"pid":4211,"end":true,"round_trips":[0,140],"browser_starts":[0,1]}
+//! ```
+//!
+//! `at` is when it started, in milliseconds since 1970, and `pid` the `spul`
+//! that ran it: a test can start a daemon of its own, which writes to the
+//! same file. The two counts are those of the whole process before and after
+//! the call, so calls that overlap share what either asked of the browser, and
+//! `test.run` includes what its tests asked of the same daemon. What a process
+//! asked in all is on its last `end` line, written when its engine has shut
+//! down. A call whose client left before the answer has `"unanswered":true`.
+//! Only daemons are counted: a cargo test that starts a browser itself is not.
+//! Keep the file out of the sources, where a package's hash would cover it.
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
 
 use crate::Commands;
 
@@ -21,7 +42,11 @@ pub(crate) fn output(
     input: Option<&[u8]>,
 ) -> io::Result<Output> {
     let start = Instant::now();
-    let out = commands.output(cmd, input);
+    let label = std::iter::once(tool.to_owned())
+        .chain(cmd.get_args().map(|a| a.to_string_lossy().into_owned()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let out = noted(commands, &label, cmd, input);
     if std::env::var_os("SPUL_TIMINGS").is_some_and(|v| !v.is_empty()) {
         eprintln!("{}", line(tool, cmd.get_args(), start.elapsed()));
     }
@@ -33,6 +58,54 @@ pub(crate) fn output(
         }
     }
     out
+}
+
+/// Runs `cmd` like [`output`], noting its time under `label` in the timings
+/// file alone: for the small commands Spul runs to find things out, and those
+/// whose arguments say little.
+pub(crate) fn noted(
+    commands: &Commands,
+    label: &str,
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+) -> io::Result<Output> {
+    let (at, start) = (SystemTime::now(), Instant::now());
+    let out = commands.output(cmd, input);
+    note(at, start.elapsed(), json!({ "command": label }));
+    out
+}
+
+/// The file `SPUL_TIMINGS_FILE` names, if it names one.
+pub fn file() -> Option<PathBuf> {
+    std::env::var_os("SPUL_TIMINGS_FILE")
+        .filter(|file| !file.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Adds a line to the timings file, if there is one: `what`, an object, with
+/// when it started and how long it took. A line that cannot be written is
+/// reported and lost; the work it is about goes on.
+pub fn note(at: SystemTime, took: Duration, what: Value) {
+    let Some(file) = file() else { return };
+    let at = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let mut line = json!({
+        "at": at.as_secs_f64() * 1000.0,
+        "ms": took.as_secs_f64() * 1000.0,
+        "pid": std::process::id(),
+    });
+    if let (Value::Object(line), Value::Object(what)) = (&mut line, what) {
+        line.extend(what);
+    }
+    // One write to a file open for appending, so lines of several processes
+    // do not mix.
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    if let Err(e) = written {
+        eprintln!("spul: cannot note a time in {}: {e}", file.display());
+    }
 }
 
 /// The log line for one command: `spul: <secs>s <tool> <args>`.

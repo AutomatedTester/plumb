@@ -9,6 +9,7 @@ pub mod bidi;
 pub mod browser;
 pub mod chromium;
 mod classic;
+pub mod counts;
 pub mod endpoint;
 mod input;
 mod leaving;

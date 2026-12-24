@@ -491,7 +491,7 @@ impl Cargo {
     fn rustc(&self) -> ToolResult<String> {
         let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
         rustc.arg("-vV").current_dir(&self.root);
-        let out = self.commands.output(&mut rustc, None);
+        let out = crate::timing::noted(&self.commands, "rustc -vV", &mut rustc, None);
         let out = out.map_err(|e| internal(format!("cannot run rustc: {e}")))?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }

@@ -534,9 +534,7 @@ impl BuildAdapter for Components {
         let npm = Npm::new(&self.root);
         let mut node = Command::new("node");
         node.arg("--version").current_dir(&self.root);
-        let node = self
-            .commands
-            .output(&mut node, None)
+        let node = crate::timing::noted(&self.commands, "node --version", &mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let bundler = bundler(&root);
@@ -858,9 +856,13 @@ fn compile(
         COMPILE,
     ])
     .current_dir(root);
-    let done = commands
-        .output(&mut cmd, Some(&input))
-        .map_err(|e| internal(format!("cannot run node: {e}")))?;
+    let done = crate::timing::noted(
+        commands,
+        "node (compile a harness page)",
+        &mut cmd,
+        Some(&input),
+    )
+    .map_err(|e| internal(format!("cannot run node: {e}")))?;
     match done.status.code() {
         Some(0) => serde_json::from_slice(&done.stdout)
             .map(Ok)

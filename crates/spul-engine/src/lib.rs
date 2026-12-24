@@ -29,6 +29,7 @@ mod kept;
 mod promote;
 mod slice;
 mod snapshots;
+pub mod timed;
 mod trace;
 mod verdict;
 pub mod view;
@@ -493,6 +494,7 @@ impl Engine for Wired {
         self.browsers.shutdown().await;
         self.slices.shutdown().await;
         let _ = tokio::time::timeout(STOP_CEILING, stopping).await;
+        timed::note_end();
     }
 
     /// Opens the session's browser. When the test's world names a

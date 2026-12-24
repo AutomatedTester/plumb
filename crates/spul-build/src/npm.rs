@@ -63,9 +63,7 @@ impl BuildAdapter for Npm {
         let packages = self.packages()?;
         let mut node = Command::new("node");
         node.arg("--version").current_dir(&self.root);
-        let node = self
-            .commands
-            .output(&mut node, None)
+        let node = crate::timing::noted(&self.commands, "node --version", &mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
         let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
