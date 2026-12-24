@@ -1,0 +1,93 @@
+# A trial, not for merging: what works and what breaks on Windows.
+name: Windows trial
+on:
+  push:
+    branches: [claude/project-thread-kjbvg5]
+permissions:
+  contents: read
+concurrency:
+  group: windows-trial
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
+jobs:
+  trial:
+    name: ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: rust-chrome, browser: chrome }
+          - { part: rust-firefox, browser: firefox }
+          - { part: npm-and-spul-ci, browser: chrome }
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: windows-trial }
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Environment
+        run: |
+          mkdir -p out
+          {
+            echo "SPUL_CHROME=C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+            echo "SPUL_CHROMEDRIVER=$CHROMEWEBDRIVER\\chromedriver.exe"
+            echo "SPUL_FIREFOX=C:\\Program Files\\Mozilla Firefox\\firefox.exe"
+            echo "SPUL_GECKODRIVER=$GECKOWEBDRIVER\\geckodriver.exe"
+            echo "SPUL_BROWSER=${{ matrix.browser }}"
+            echo "SPUL_REQUIRE_BROWSER=1"
+            echo "SPUL_POSTGRES_BIN=$PGBIN"
+            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\release\\spul.exe"
+            echo "SPUL_TIMINGS=1"
+          } | tee -a "$GITHUB_ENV"
+          python --version; node --version; ls "$PGBIN" | head -30
+      - name: npm ci
+        run: npm ci && npm ci --prefix crates/spul-browser/tests/wdio
+      - name: Build spul
+        run: cargo build --release -p spul 2>&1 | tee out/build.log
+      - name: Rust tests, Chrome
+        if: ${{ !cancelled() && matrix.part == 'rust-chrome' }}
+        run: cargo nextest run --config-file .trial/nextest.toml --workspace --no-fail-fast 2>&1 | tee out/rust.log
+      - name: Rust tests, Firefox
+        if: ${{ !cancelled() && matrix.part == 'rust-firefox' }}
+        run: cargo nextest run --config-file .trial/nextest.toml --no-fail-fast -p spul-browser -p spul-act -p spul-semantic -p spul-world -p spul-engine 2>&1 | tee out/rust.log
+      - name: npm, package by package
+        if: ${{ !cancelled() && matrix.part == 'npm-and-spul-ci' }}
+        run: |
+          set +e
+          npm run typecheck > out/typecheck.log 2>&1; echo "typecheck: $?" | tee -a out/npm.txt
+          npm run build > out/npmbuild.log 2>&1; echo "build: $?" | tee -a out/npm.txt
+          for w in client/ts probe/web probe/node liveview e2e probe/conformance; do
+            timeout 400 npm test -w $w > "out/npm-${w//\//-}.log" 2>&1; echo "test $w: $?" | tee -a out/npm.txt
+            tail -n 12 "out/npm-${w//\//-}.log"
+          done
+      - name: spul builds and tests itself
+        if: ${{ !cancelled() && matrix.part == 'npm-and-spul-ci' }}
+        run: |
+          set +e
+          rm -rf target/spul
+          timeout 300 ./target/release/spul build run --json > out/spul-build.json 2> out/spul-build.log; echo "spul build: $?" | tee -a out/npm.txt
+          timeout 1200 ./target/release/spul ci --filter "!cargo:,!npm:@spul/skill-scenarios" > out/spul-ci.log 2>&1; echo "spul ci: $?" | tee -a out/npm.txt
+          tail -n 60 out/spul-ci.log
+      - name: What was left running
+        if: always()
+        run: |
+          powershell -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'chrome|firefox|gecko|spul|node|postgres|python' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-List" > out/left-running.txt || true
+          grep -c '^Name' out/left-running.txt || true
+          ls "$TEMP" | sed 's/[A-Za-z0-9]\{6,\}$//' | sort | uniq -c | sort -rn | head -20 | tee out/left-in-temp.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.part }}
+          path: |
+            out
+            target/nextest/default/junit.xml
+            target/spul/logs
