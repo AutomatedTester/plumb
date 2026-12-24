@@ -72,7 +72,7 @@ impl Spul {
             .map_err(|e| format!("cannot make a timings file: {e}"))?;
         let mut command = self.command(repo, &["up", "--listen", "127.0.0.1:0"]);
         if cfg!(windows) {
-            command.arg("--until-stdin-closes").stdin(Stdio::piped());
+            command.stdin(Stdio::piped());
         } else {
             command.stdin(Stdio::null());
         }

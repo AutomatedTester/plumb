@@ -24,7 +24,7 @@ export function findPostgres(): { bin: string } | { missing: string } {
     const versions = readdirSync(lib).filter((v) => /^\d+$/.test(v)).sort((a, b) => Number(b) - Number(a));
     candidates.push(...versions.map((v) => join(lib, v, "bin")));
   }
-  const bin = candidates.find((dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")));
+  const bin = candidates.find((dir) => ["initdb", "pg_ctl"].every((p) => existsSync(join(dir, p)) || existsSync(join(dir, `${p}.exe`))));
   return bin ? { bin } : { missing: "no Postgres found: set SPUL_POSTGRES_BIN to its bin directory" };
 }
 
@@ -40,7 +40,7 @@ function freePort(): Promise<number> {
 }
 
 function run(program: string, args: string[]): string {
-  const result = spawnSync(program, args, { encoding: "utf8" });
+  const result = spawnSync(program, args, { ...(process.platform === "win32" && args.includes("start") ? { stdio: "ignore" as const } : {}), encoding: "utf8" });
   if (result.error) throw new Error(`cannot run ${program}: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}: ${result.stderr}`);
   return result.stdout;
@@ -73,7 +73,7 @@ async function startOnce(bin: string): Promise<Postgres> {
   const port = await freePort();
   try {
     run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
-    const options = `-p ${port} -k '${dir}' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
+    const options = `-p ${port} ${process.platform === "win32" ? "" : `-k '${dir}'`} -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
     run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
   } catch (error) {
     spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);

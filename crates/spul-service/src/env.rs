@@ -106,7 +106,14 @@ impl Environment {
             vars.insert("SPUL_SERVICE".into(), planned.name.clone());
             match service.runtime {
                 Runtime::Node => {
-                    let import = format!("--import={}", node_quote(&load.node.to_string_lossy()));
+                    let import = load.node.to_string_lossy();
+                    // On Windows, Node.js imports a file only by its URL.
+                    let import = if cfg!(windows) {
+                        let path = import.trim_start_matches(r"\\?\").replace('\\', "/");
+                        format!("--import=file:///{}", path.replace(' ', "%20"))
+                    } else {
+                        format!("--import={}", node_quote(&import))
+                    };
                     let options = match self
                         .inherited
                         .get("NODE_OPTIONS")

@@ -491,16 +491,24 @@ fn wait_for_exit(pid: u32, limit: Duration) -> bool {
 
 /// Sends a signal to a browser Spul drove, and to nothing else: a pid
 /// that no longer names one (it exited and was reused) is left alone.
-#[cfg_attr(not(unix), allow(unused_variables))]
 fn signal(pid: u32, name: &str) {
-    #[cfg(unix)]
-    if looks_like_a_driven_browser(pid) {
-        let _ = std::process::Command::new("kill")
-            .args([format!("-{name}"), pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if !looks_like_a_driven_browser(pid) {
+        return;
     }
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // Windows has no signal that asks: this ends it and what it started.
+    #[cfg(not(unix))]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .env("SPUL_SIGNAL", name)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Whether a process is still running (a zombie has exited).
@@ -527,8 +535,12 @@ fn is_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_alive(_pid: u32) -> bool {
-    false
+fn is_alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")))
 }
 
 impl Drop for BrowserGuard {
@@ -557,7 +569,7 @@ fn looks_like_a_driven_browser(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn looks_like_a_driven_browser(_pid: u32) -> bool {
     true
 }
@@ -1387,6 +1399,8 @@ async fn try_start_driver(
     // Chrome on macOS may not read TMPDIR, so there a killed driver can
     // still leave a profile behind.
     command.env("TMPDIR", scratch);
+    #[cfg(windows)]
+    command.env("TMP", scratch).env("TEMP", scratch);
     if browser == BrowserKind::Firefox {
         // Firefox's BiDi server on a port it picks, so sessions can run
         // side by side (geckodriver's default is always 9222).

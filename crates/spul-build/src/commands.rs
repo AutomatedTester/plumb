@@ -289,7 +289,18 @@ impl Commands {
             running.stopped = true;
             running.groups.clone()
         };
-        if cfg!(not(unix)) || asked.is_empty() {
+        if asked.is_empty() {
+            return;
+        }
+        if cfg!(not(unix)) {
+            for pid in &asked {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             return;
         }
         // What they started may be in groups of its own, and may outlive
