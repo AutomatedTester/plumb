@@ -424,17 +424,13 @@ async fn spul_s_own_variables_do_not_reach_a_service() {
     assert!(out.iter().any(|l| l == "db None None None"), "{out:?}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn stopping_a_service_stops_the_processes_it_started() {
     let port = free_port();
     // A wrapper, as npm start is: the server is its child.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("server.py"), SERVER).unwrap();
-    let c = config(&format!(
-        r#"{{ "services": {{ "svc": {{ "start": ["sh", "-c", "python3 server.py; echo done"], "runtime": "other", "port": {port} }} }} }}"#
-    ));
-    let planned = plan(&c, None, dir.path()).unwrap().remove(0);
+    let wrapper = "import subprocess, sys\nsubprocess.call([sys.executable, 'child.py'])\n";
+    let (dir, planned) = python_service(port, None, wrapper);
+    std::fs::write(dir.path().join("child.py"), SERVER).unwrap();
     let vars = Environment::default().for_service(&planned).unwrap();
     let running = start(&planned, &vars, Duration::from_secs(20))
         .await
