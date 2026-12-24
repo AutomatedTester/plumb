@@ -1,0 +1,39 @@
+name: Windows try
+on:
+  push:
+    branches: [claude/project-thread-kjbvg5-try]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: rest, browser: chrome, args: "-p spul -p spul-build -p spul-process" }
+          - { part: firefox, browser: firefox, args: "-p spul-browser" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npm ci --prefix crates/spul-browser/tests/wdio
+      - run: |
+          export SPUL_CHROMEDRIVER="$ChromeWebDriver\\chromedriver.exe" SPUL_GECKODRIVER="$GeckoWebDriver\\geckodriver.exe"
+          cargo nextest run ${{ matrix.args }} --no-fail-fast --config "profile.dev.debug=0" 2>&1 | grep -vE '^\s+(PASS|Compiling)' | tail -400
+        env:
+          SPUL_BROWSER: ${{ matrix.browser }}
+          SPUL_REQUIRE_BROWSER: "1"
+          SPUL_CHROME: C:\Program Files\Google\Chrome\Application\chrome.exe
+          SPUL_FIREFOX: C:\Program Files\Mozilla Firefox\firefox.exe
+      - if: always()
+        run: |
+          ls "$TEMP" | sed 's/[A-Za-z0-9]\{6,\}$//' | sort | uniq -c | sort -rn | head -5
+          tasklist | grep -iE 'chrome|firefox|gecko|ping|node' || echo none left
