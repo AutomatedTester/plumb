@@ -5,7 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::time::{Duration, Instant};
 
 use spul_protocol::tool::ToolResult;
 
@@ -19,8 +18,6 @@ const STOP_GRACE: u32 = 5;
 const FINISH_GRACE: u32 = 30;
 /// How many dropping a server waits for it to stop before it is killed.
 const DROP_GRACE: u32 = 1;
-/// How long a server whose start was given up has to say that it runs.
-const APPEARS_WITHIN: Duration = Duration::from_secs(1);
 
 /// Starts the server on `port` and waits until it accepts connections.
 pub(super) async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Server> {
@@ -34,13 +31,15 @@ pub(super) async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> Too
     let mut server = Server {
         bin: bin.to_path_buf(),
         data: data.to_path_buf(),
-        starting: true,
+        starting: None,
     };
     let mut start = server.pg_ctl("start", START_TIMEOUT);
     start.arg("--log").arg(&log).arg("--options").arg(options);
-    let started = tokio::process::Command::from(start).status().await;
-    server.starting = false;
-    let status = started.map_err(|e| internal(format!("cannot start Postgres: {e}")))?;
+    let cannot = |e| internal(format!("cannot start Postgres: {e}"));
+    let started = tokio::process::Command::from(start).spawn();
+    let pg_ctl = server.starting.insert(started.map_err(cannot)?);
+    let status = pg_ctl.wait().await.map_err(cannot)?;
+    server.starting = None;
     if status.success() {
         return Ok(server);
     }
@@ -56,8 +55,9 @@ pub(super) async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> Too
 pub(super) struct Server {
     bin: PathBuf,
     data: PathBuf,
-    /// Whether `pg_ctl` has not said yet that the server runs, or does not.
-    starting: bool,
+    /// The `pg_ctl` that has not said yet whether the server runs. The
+    /// server is its descendant until then.
+    starting: Option<tokio::process::Child>,
 }
 
 impl Server {
@@ -81,8 +81,8 @@ impl Server {
         tokio::process::Command::from(stop).status().await
     }
 
-    /// `pg_ctl` doing `what`, for up to `seconds`. It shares none of Spul's
-    /// output: a server keeps what it is given open for as long as it runs.
+    /// `pg_ctl` doing `what`, for up to `seconds`. It is given no pipe: a
+    /// server keeps that open for as long as it runs.
     fn pg_ctl(&self, what: &str, seconds: u32) -> std::process::Command {
         let mut command = std::process::Command::new(self.bin.join("pg_ctl.exe"));
         command
@@ -105,23 +105,27 @@ impl Server {
     /// crashed leaves its id behind, which may be another program's by now.
     fn kill(&self) {
         if let Some(pid) = self.pid() {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .args(["/FI", "IMAGENAME eq postgres.exe"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            taskkill(pid, "postgres.exe");
         }
     }
 }
 
+/// Ends the process `pid` and all it started, if it runs `program`.
+fn taskkill(pid: u32, program: &str) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .args(["/FI", &format!("IMAGENAME eq {program}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
-        // `pg_ctl` goes on when Spul no longer waits for it.
-        let deadline = Instant::now() + APPEARS_WITHIN;
-        while self.starting && self.pid().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        // Given up as it started: `pg_ctl` would go on, and start it yet.
+        if let Some(pid) = self.starting.as_ref().and_then(|c| c.id()) {
+            taskkill(pid, "pg_ctl.exe");
         }
         if self.pid().is_some() {
             let mut stop = self.pg_ctl("stop", DROP_GRACE);
