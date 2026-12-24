@@ -16,6 +16,7 @@ use spul_bench::{
     Run,
 };
 use spul_protocol::performance::BudgetResult;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 const BAD_REQUEST: u8 = 2;
@@ -100,8 +101,21 @@ async fn main() -> ExitCode {
 }
 
 /// The signals that stop a program, listened for from when it is made.
-struct Signals([(Signal, u8); 3]);
+struct Signals(#[cfg(unix)] [(Signal, u8); 3]);
 
+#[cfg(not(unix))]
+impl Signals {
+    fn new() -> Self {
+        Self()
+    }
+
+    async fn next(&mut self) -> u8 {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
+#[cfg(unix)]
 impl Signals {
     fn new() -> Self {
         let of = |kind, code| {
