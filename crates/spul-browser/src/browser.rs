@@ -904,7 +904,7 @@ impl Tab {
         Ok(())
     }
 
-    /// The ids of the subscriptions that send this tab's events.
+    /// The ids of the subscriptions the tab made, which go when it closes.
     pub fn subscriptions(&self) -> Vec<String> {
         self.left.lock().subscriptions.clone()
     }
