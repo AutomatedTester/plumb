@@ -56,7 +56,8 @@ pub struct Running {
     child: Child,
     /// Its process group, on Unix: the leader's pid.
     group: Option<u32>,
-    /// It and what it started. `None` if it ended as it was started.
+    /// It and what it started. `None` if it ended at once, or if Windows
+    /// would not hold them together.
     #[cfg(windows)]
     family: Option<spul_process::Family>,
     output: Output,
@@ -221,7 +222,19 @@ pub async fn start(
     #[cfg(windows)]
     let family = child
         .raw_handle()
-        .and_then(|process| spul_process::Family::of(process).ok());
+        .and_then(|process| match spul_process::Family::of(process) {
+            Ok(family) => Some(family),
+            Err(e) => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    eprintln!(
+                        "spul: cannot hold service {} and what it starts together, \
+                         so stopping it may leave some of that running: {e}",
+                        planned.name
+                    );
+                }
+                None
+            }
+        });
     let output: Output = Arc::new(Mutex::new(VecDeque::new()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
