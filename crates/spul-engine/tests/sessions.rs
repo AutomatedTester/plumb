@@ -342,11 +342,12 @@ async fn every_settled_action_leaves_a_frame_caused_by_it() {
 }
 
 /// The browser takes a while to draw this page once its button is pressed,
-/// though its tree is there at once.
+/// though its tree is there at once. Not a long while: Firefox runs none of
+/// the page's timers meanwhile, and an action gives up after ten seconds.
 const SLOW_TO_DRAW: &str = r#"<style>
   .on div { position: fixed; inset: 0; backdrop-filter: blur(90px) invert(1); }
 </style><button onclick="this.textContent = 'Done'; document.body.className = 'on'">Draw</button>
-<script>for (let i = 0; i < 20; i++) document.body.append(document.createElement('div'))</script>
+<script>for (let i = 0; i < 3; i++) document.body.append(document.createElement('div'))</script>
 <style>button { position: relative; z-index: 1 }</style>"#;
 
 #[tokio::test]
