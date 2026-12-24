@@ -1,4 +1,4 @@
-# Spul builds and tests Spul on Windows, in the parts ci.yml has on Linux:
+# Spul builds and tests Spul on Windows, in much the parts ci.yml has on Linux:
 # how processes stop and how paths are spelled differ there, which any of
 # the tests may run into. ci.yml calls it with Chrome. Firefox takes three
 # times as long to start, so it runs each night.
@@ -37,7 +37,8 @@ jobs:
           - { part: skills, filter: "npm:@spul/skill-scenarios" }
           - { part: Rust engine, filter: "cargo:spul-engine" }
           - { part: Rust act and browser, filter: "cargo:spul-act,cargo:spul-browser" }
-          - { part: Rust rest, filter: "cargo:,!cargo:spul-engine,!cargo:spul-act,!cargo:spul-browser" }
+          - { part: "Rust build, gaps and bench", filter: "cargo:spul-build,cargo:spul-gaps,cargo:spul-bench" }
+          - { part: Rust rest, filter: "cargo:,!cargo:spul-engine,!cargo:spul-act,!cargo:spul-browser,!cargo:spul-build,!cargo:spul-gaps,!cargo:spul-bench" }
     defaults:
       run:
         shell: bash
