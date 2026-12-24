@@ -76,13 +76,21 @@ struct Side {
 /// of each side each time. A slow set-up is worth fewer starts.
 fn plan(measure: &Measure) -> (u32, u32) {
     match measure {
-        Measure::Session {} | Measure::Tap { .. } => (3, 12),
-        // An edit here runs a browser suite, seconds each time.
-        Measure::Edit { sample: None, .. } => (1, 8),
-        Measure::Edit { .. } => (2, 8),
         // Each start is one turn, so more of them bring the two sides closer.
+        Measure::Session {
+            after_a_pause: false,
+        } => (6, 6),
+        // A second of each sample is the pause.
+        Measure::Session {
+            after_a_pause: true,
+        } => (2, 6),
+        Measure::Tap { .. } => (3, 12),
+        // An edit here runs a browser suite, seconds each time.
+        Measure::Edit { sample: None, .. } => (1, 7),
+        Measure::Edit { .. } => (2, 8),
+        // Each start is one turn here too.
         Measure::Reset { .. } => (4, 4),
-        Measure::Memory { .. } => (2, 4),
+        Measure::Memory { .. } => (1, 7),
         Measure::Idle { .. } => (1, 15),
         Measure::Suite { .. } | Measure::Size { .. } | Measure::Ci {} => (1, 7),
     }

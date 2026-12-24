@@ -9,7 +9,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { SpulClient } from "../../../client/ts/src/index.ts";
-import { startDaemon } from "./daemon.ts";
+import { startDaemon } from "../../../e2e/src/daemon.ts";
 import type { Ran } from "./skill.ts";
 
 const repo = resolve(import.meta.dirname, "../../..");
@@ -279,7 +279,7 @@ function ownRepository(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * project's tests as its own. Recording is for the suite's own tapes, not a
  * project's. */
 export function environment(): NodeJS.ProcessEnv {
-  const { SPUL_URL, SPUL_DEP_HASH, SPUL_LOG_DIR, SPUL_TIMINGS, SPUL_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
+  const { SPUL_URL, SPUL_DAEMON_BUILD, SPUL_DEP_HASH, SPUL_LOG_DIR, SPUL_TIMINGS, SPUL_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
     ownRepository(process.env);
   const options = NODE_OPTIONS?.replace(/"?--test-reporter(-destination)?=[^\s"]*"?/g, "").trim();
   return { ...env, ...(options ? { NODE_OPTIONS: options } : {}), SPUL_BIN: spul() };
