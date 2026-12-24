@@ -1,6 +1,8 @@
 //! What a pull request is told of its speed, from the outside: the exit code
 //! CI goes by, and the report people read.
 
+#![cfg(unix)]
+
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},

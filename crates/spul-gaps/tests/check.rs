@@ -5,7 +5,7 @@ use std::{
     path::Path,
     path::PathBuf,
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use spul_build::{
@@ -204,7 +204,7 @@ fn a_dependents_tests_see_a_corrupted_build_and_never_an_old_one() {
         ),
         ("node_modules/.cache/x", ""),
     ]);
-    std::os::unix::fs::symlink("../lib", project.0.path().join("node_modules/lib")).unwrap();
+    make_link("../lib", project.0.path().join("node_modules/lib")).unwrap();
     let found = project.check("lib/main.js");
     assert_eq!(found[0], ("f".into(), Verdict::Noticed));
     let Verdict::Unnoticed { passed, .. } = &found[1].1 else {
@@ -293,8 +293,8 @@ fn a_copied_python_environment_imports_the_copy() {
     let kept = elsewhere.path().canonicalize().unwrap().join("env");
     fs::rename(root.join(".venv"), &kept).unwrap();
     let packages = kept.join(packages.strip_prefix(root.join(".venv")).unwrap());
-    let _ = std::os::unix::fs::symlink("lib", kept.join("lib64"));
-    std::os::unix::fs::symlink(&kept, root.join(".venv")).unwrap();
+    let _ = make_link("lib", kept.join("lib64"));
+    make_link(&kept, root.join(".venv")).unwrap();
 
     // The `editables` package finds a project from a module of its own.
     let finder = format!("HERE = {:?}\n", root.join("src"));
@@ -324,8 +324,9 @@ fn a_copied_python_environment_imports_the_copy() {
     assert_eq!(path_file(&packages), editable);
 }
 
-fn soon() -> Instant {
-    Instant::now() + LONG
+#[cfg(unix)]
+fn soon() -> std::time::Instant {
+    std::time::Instant::now() + LONG
 }
 
 const LONG: Duration = Duration::from_secs(600);
@@ -444,8 +445,8 @@ fn a_copy_keeps_workspace_links_inside_it_and_leaves_out_the_cargo_target() {
     }
     fs::write(at("lib/main.js"), "here").unwrap();
     fs::write(at("node_modules/dep/index.js"), "dep").unwrap();
-    std::os::unix::fs::symlink("../../lib", at("node_modules/@own/lib")).unwrap();
-    std::os::unix::fs::symlink(at("lib"), at("absolute")).unwrap();
+    make_link("../../lib", at("node_modules/@own/lib")).unwrap();
+    make_link(at("lib"), at("absolute")).unwrap();
     let copy = Copy::of(dir.path(), soon()).unwrap();
     copy.write("lib/main.js", "wrong").unwrap();
     let read = |p: &str| fs::read_to_string(copy.root().join(p)).unwrap();
@@ -558,7 +559,7 @@ fn a_file_that_is_a_link_out_of_the_repository_is_never_written() {
         "assert.equal(tax(), 1);",
     );
     let project = app(NODE_TEST, TAX, &test);
-    std::os::unix::fs::symlink(&shared, project.0.path().join("app/shared.js")).unwrap();
+    make_link(&shared, project.0.path().join("app/shared.js")).unwrap();
     let date = || fs::metadata(&shared).unwrap().modified().unwrap();
     let before = date();
     let found = project.check("app/shared.js");
@@ -731,8 +732,8 @@ fn a_build_never_writes_broken_code_where_the_original_leads() {
     let root = project.0.path();
     fs::create_dir_all(root.join("node_modules/generated")).unwrap();
     fs::write(root.join("node_modules").join(client), TAX).unwrap();
-    std::os::unix::fs::symlink(&www, root.join("app/dist")).unwrap();
-    std::os::unix::fs::symlink(&one, root.join("app/one.js")).unwrap();
+    make_link(&www, root.join("app/dist")).unwrap();
+    make_link(&one, root.join("app/one.js")).unwrap();
     assert_eq!(
         project.check("app/main.js"),
         [("tax".into(), Verdict::Noticed)]
@@ -781,11 +782,11 @@ fn a_copy_is_private_bounded_and_ends_where_links_go_round() {
     assert!(!whole.exists());
 
     let why = |until| Copy::of(dir.path(), until).err().unwrap().to_string();
-    assert!(why(Instant::now()).contains("too long"));
+    assert!(why(std::time::Instant::now()).contains("too long"));
     // A file of holes takes no room here, and would in a copy.
     let huge = fs::File::create(at("huge")).unwrap();
     huge.set_len(1 << 40).unwrap();
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     assert!(why(soon()).contains("too large"));
     assert!(start.elapsed() < Duration::from_secs(5));
 }
@@ -824,7 +825,7 @@ fn lay_out(at: &Path, files: &[&str]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         match to {
             "" => fs::write(&path, *file).unwrap(),
-            to => std::os::unix::fs::symlink(to, &path).unwrap(),
+            to => make_link(to, &path).unwrap(),
         }
     }
 }
@@ -950,4 +951,19 @@ fn a_changed_return_no_test_reaches_is_told_from_the_others() {
     assert!(matches!(new.verdict, Verdict::Unnoticed { .. }), "{new:?}");
     assert_eq!((new.line, new.returns), (3, true));
     assert_eq!(of(4).verdict, Verdict::Noticed);
+}
+
+/// A link to a file or a directory, on any system.
+fn make_link(target: impl AsRef<Path>, at: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, at);
+    #[cfg(windows)]
+    {
+        let (target, at) = (target.as_ref(), at.as_ref());
+        if at.parent().unwrap().join(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target, at)
+        } else {
+            std::os::windows::fs::symlink_file(target, at)
+        }
+    }
 }
