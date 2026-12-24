@@ -24,7 +24,7 @@ use spul_browser::{
     browser::Tab,
     browser::{Browser, LaunchOptions},
     counts,
-    record::{self, Recorder},
+    record::Recorder,
     BrowserSession,
 };
 use spul_build::components::page_url;
@@ -576,8 +576,8 @@ impl Warm {
 }
 
 /// How many sessions one browser serves before it is closed for a fresh
-/// one: what each session leaves in it (subscriptions and preload scripts
-/// for user contexts long gone) stays small.
+/// one: a session takes what it asked for with it, but Chrome still grows by
+/// about a megabyte with each.
 const RETIRE_AFTER: usize = 50;
 
 /// How many browsers are kept warm at most: enough for sessions run a few
@@ -997,8 +997,7 @@ impl Browsers {
             };
             // None needs another's answer, so the browser is asked for all
             // of them together.
-            let (recorded, gate, clock) =
-                tokio::join!(record::subscribe(tab.bidi(), tab.context()), gate, clock);
+            let (recorded, gate, clock) = tokio::join!(tab.record(), gate, clock);
             let gate = gate?;
             match recorded.and(clock) {
                 Ok(clock) => EngineResult::Ok((clock, gate)),
