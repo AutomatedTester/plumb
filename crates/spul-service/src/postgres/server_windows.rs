@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use spul_protocol::tool::ToolResult;
 
@@ -18,6 +19,8 @@ const STOP_GRACE: u32 = 5;
 const FINISH_GRACE: u32 = 30;
 /// How many dropping a server waits for it to stop before it is killed.
 const DROP_GRACE: u32 = 1;
+/// How long dropping one waits for a `pg_ctl` that is starting it.
+const STARTED_WITHIN: Duration = Duration::from_secs(10);
 
 /// Starts the server on `port` and waits until it accepts connections.
 pub(super) async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Server> {
@@ -123,9 +126,16 @@ fn taskkill(pid: u32, program: &str) {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Given up as it started: `pg_ctl` would go on, and start it yet.
-        if let Some(pid) = self.starting.as_ref().and_then(|c| c.id()) {
-            taskkill(pid, "pg_ctl.exe");
+        // Given up as it started. `pg_ctl` is waited for, as ending it could
+        // miss a server that it starts at that moment.
+        if let Some(pg_ctl) = &mut self.starting {
+            let deadline = Instant::now() + STARTED_WITHIN;
+            while matches!(pg_ctl.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Some(pid) = pg_ctl.id() {
+                taskkill(pid, "pg_ctl.exe");
+            }
         }
         if self.pid().is_some() {
             let mut stop = self.pg_ctl("stop", DROP_GRACE);
