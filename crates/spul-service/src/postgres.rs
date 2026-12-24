@@ -143,7 +143,13 @@ impl Postgres {
         let mut psql = self.psql(database);
         psql.args(["--tuples-only", "--no-align", "--command", sql]);
         let out = run(psql, &format!("database {database}: {sql}")).await?;
-        Ok(out.trim_end().replace("\r\n", "\n"))
+        let out = out.trim_end();
+        // psql ends its lines so there.
+        Ok(if cfg!(windows) {
+            out.replace("\r\n", "\n")
+        } else {
+            out.to_owned()
+        })
     }
 
     fn psql(&self, database: &str) -> Command {
@@ -336,4 +342,33 @@ async fn run(mut command: Command, what: &str) -> ToolResult<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_given_up_as_it_starts_does_not_run() {
+        let pg = match Postgres::start().await {
+            Ok(pg) => pg,
+            Err(e) if std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1") => panic!("{e}"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let cluster = pg.into_template().await.unwrap();
+        let (dir, data) = (cluster.dir.path(), cluster.dir.path().join(DATA));
+        let mut ports = Vec::new();
+        for ms in [1, 30, 60, 100, 200] {
+            let port = free_port().unwrap();
+            let start = serve(&cluster.bin, dir, &data, port);
+            drop(tokio::time::timeout(Duration::from_millis(ms), start).await);
+            ports.push(port);
+        }
+        // One that went on would be up by now.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for port in ports {
+            assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        }
+        cluster.dir.delete().unwrap();
+    }
 }
