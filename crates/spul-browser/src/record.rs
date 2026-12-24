@@ -48,14 +48,11 @@ pub async fn subscribe_everywhere(bidi: &BidiClient) -> ToolResult<()> {
     Ok(())
 }
 
-/// Asks the remote end to send [`EVENTS`] for one browsing context.
-pub async fn subscribe(bidi: &BidiClient, context: &str) -> ToolResult<()> {
-    bidi.command(
-        "session.subscribe",
-        json!({"events": EVENTS, "contexts": [context]}),
-    )
-    .await?;
-    Ok(())
+/// Asks the remote end to send [`EVENTS`] for one browsing context, and
+/// gives what it answered, which names the subscription.
+pub async fn subscribe(bidi: &BidiClient, context: &str) -> ToolResult<Value> {
+    let events = json!({"events": EVENTS, "contexts": [context]});
+    Ok(bidi.command("session.subscribe", events).await?)
 }
 
 /// What the caller asks the recorder's task to do. Each one is handled
