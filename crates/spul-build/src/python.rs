@@ -730,7 +730,8 @@ fn skipped(dir: &Path, top: bool) -> bool {
 
 /// Every file of the project under `dir`, sorted: its sources, tests and
 /// manifest, without environments, caches, build output or nested
-/// projects.
+/// projects. npm packages installed below it count as the record of what is
+/// installed.
 fn inputs(dir: &Path, nested: &[PathBuf]) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     visit(dir, nested, true, &mut out)?;
@@ -745,8 +746,14 @@ fn visit(dir: &Path, nested: &[PathBuf], top: bool, out: &mut Vec<PathBuf>) -> T
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io(&path, e))?;
         if kind.is_dir() {
-            if !skipped(&path, top) && !nested.contains(&path) {
+            if skipped(&path, top) || nested.contains(&path) {
+                continue;
+            }
+            let records = files::installed(&path);
+            if records.is_empty() {
                 visit(&path, nested, false, out)?;
+            } else {
+                out.extend(records);
             }
         } else if kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             out.push(path);
@@ -983,6 +990,18 @@ mod tests {
             "{:?}",
             core.stamps
         );
+    }
+
+    #[test]
+    fn packages_installed_below_a_project_count_as_their_record() {
+        let t = repo();
+        let packages = "libs/core/tests/web/node_modules";
+        write(t.path(), &format!("{packages}/.package-lock.json"), "{}");
+        write(t.path(), &format!("{packages}/dep/index.js"), "");
+        let core = sorted_targets(t.path()).remove(0);
+        let inputs: Vec<_> = core.inputs.iter().map(|p| rel(t.path(), p)).collect();
+        assert!(inputs.contains(&format!("{packages}/.package-lock.json")));
+        assert!(!inputs.contains(&format!("{packages}/dep/index.js")));
     }
 
     #[test]
