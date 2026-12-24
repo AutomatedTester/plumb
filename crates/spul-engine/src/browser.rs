@@ -23,6 +23,7 @@ use spul_act::{settle_recording, Actor, Beside, SettleFrom, VirtualClock};
 use spul_browser::{
     browser::Tab,
     browser::{Browser, LaunchOptions},
+    counts,
     record::{self, Recorder},
     BrowserSession,
 };
@@ -476,10 +477,104 @@ pub(crate) struct Browsers {
     launches: Launches,
 }
 
-/// A browser kept warm, and how many sessions it has served.
+/// A browser kept warm, how many sessions it has served, and the blank tab
+/// that is opened in it for the next one.
 struct Warm {
     browser: Arc<Browser>,
     served: usize,
+    spare: Spare,
+}
+
+/// A blank tab in a user context of its own, with the probes that are the
+/// same for every session.
+struct Blank {
+    tab: Arc<Tab>,
+    tree: WebTree,
+    /// The idle preload's id.
+    idle: String,
+}
+
+impl Blank {
+    async fn open(browser: &Arc<Browser>) -> ToolResult<Self> {
+        let tab = Arc::new(browser.isolated().await?);
+        // Only once the tab is there, so that no probe runs in its blank
+        // page. They run in the order they are asked for in.
+        let idle = idle_preload_script();
+        let (tree, idle) =
+            tokio::join!(WebTree::install(tab.clone()), tab.add_preload_script(&idle));
+        Ok(Blank {
+            tree: tree?,
+            idle: idle?,
+            tab,
+        })
+    }
+}
+
+/// A tab opened ahead of the session that takes it: it is most of what a
+/// session waits for. Only an idle browser opens one, never a running
+/// session's: tabs in a window hide each other. Dropped, it stops opening
+/// one.
+struct Spare {
+    /// The tab, and the round trips it took.
+    opening: tokio::task::JoinSet<(ToolResult<Blank>, u64)>,
+    wanted: Arc<tokio::sync::Notify>,
+}
+
+/// How long a browser is idle before it opens a tab ahead. Sessions that
+/// follow each other gain nothing from one, and a process that ends with its
+/// last session, as a test suite's does, leaves none half open.
+const IDLE_FOR: Duration = Duration::from_millis(500);
+
+impl Spare {
+    fn soon(browser: &Arc<Browser>) -> Self {
+        let browser = browser.clone();
+        let wanted = Arc::new(tokio::sync::Notify::new());
+        let asked = wanted.clone();
+        let mut opening = tokio::task::JoinSet::new();
+        opening.spawn(async move {
+            let _ = tokio::time::timeout(IDLE_FOR, asked.notified()).await;
+            counts::ahead(Blank::open(&browser)).await
+        });
+        Spare { opening, wanted }
+    }
+
+    /// The tab, opened now if it is not yet. There is one to take only once.
+    /// One opened a while ago has to answer first: its browser may have hung
+    /// since, or lost it.
+    async fn take(&mut self) -> ToolResult<Blank> {
+        let ahead = |why: &dyn std::fmt::Display| {
+            ToolError::Internal(format!("opening a tab ahead failed: {why}"))
+        };
+        if let Some(opened) = self.opening.try_join_next() {
+            let (blank, trips) = opened.map_err(|e| ahead(&e))?;
+            let blank = blank?;
+            let tab = json!({"root": blank.tab.context(), "maxDepth": 0});
+            let bidi = blank.tab.bidi();
+            // Not counted: whether it is asked depends on the time between
+            // two sessions.
+            let (there, _) = counts::ahead(bidi.command("browsingContext.getTree", tab)).await;
+            there?;
+            counts::used(trips);
+            return Ok(blank);
+        }
+        self.wanted.notify_one();
+        match self.opening.join_next().await {
+            Some(opened) => {
+                let (blank, trips) = opened.map_err(|e| ahead(&e))?;
+                counts::used(trips);
+                blank
+            }
+            None => Err(ahead(&"it was taken before")),
+        }
+    }
+}
+
+impl Warm {
+    async fn close(mut self) {
+        // First, as the tab holds the browser too.
+        self.spare.opening.shutdown().await;
+        close(self.browser).await;
+    }
 }
 
 /// How many sessions one browser serves before it is closed for a fresh
@@ -552,25 +647,25 @@ impl Browsers {
     /// idle and still answers, or else in a browser launched for it. Gives
     /// the tab and how many sessions its browser has served, its own
     /// included.
-    async fn tab(&self, options: &LaunchOptions) -> ToolResult<(Tab, usize)> {
+    async fn tab(&self, options: &LaunchOptions) -> ToolResult<(Blank, usize)> {
         loop {
             let warm = self.idle.lock().expect("idle browsers lock").pop();
-            let Some(Warm { browser, served }) = warm else {
+            let Some(mut warm) = warm else {
                 break;
             };
-            if gone(&browser).await {
+            if gone(&warm.browser).await {
                 continue;
             }
-            match tokio::time::timeout(REUSE_CEILING, browser.isolated()).await {
-                Ok(Ok(tab)) => return Ok((tab, served + 1)),
+            match tokio::time::timeout(REUSE_CEILING, warm.spare.take()).await {
+                Ok(Ok(tab)) => return Ok((tab, warm.served + 1)),
                 // In the background: a browser that hangs must not hold up
                 // the session waiting for it to close.
-                _ => drop(tokio::spawn(close(browser))),
+                _ => drop(tokio::spawn(warm.close())),
             }
         }
         let browser = Arc::new(Browser::launch(options).await?);
         self.launches.add();
-        Ok((browser.isolated().await?, 1))
+        Ok((Blank::open(&browser).await?, 1))
     }
 
     /// Stops for good: starts no more sessions, ends each session still
@@ -584,7 +679,7 @@ impl Browsers {
         };
         let mut closing = tokio::task::JoinSet::new();
         for warm in idle {
-            closing.spawn(close(warm.browser));
+            closing.spawn(warm.close());
         }
         let running: Vec<Arc<Live>> = self
             .live
@@ -772,14 +867,13 @@ impl Browsers {
                 "the engine is shutting down: it starts no more sessions",
             ));
         }
-        let (tab, served) = self.tab(options).await?;
-        let tab = Arc::new(tab);
+        let (Blank { tab, tree, idle }, served) = self.tab(options).await?;
         let browser = tab.browser().clone();
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             if let Err(e) =
                 spul_world::device::emulate(tab.bidi(), tab.user_context(), device).await
             {
-                drop(tab);
+                drop((tab, tree));
                 close(browser).await;
                 return Err(e.into());
             }
@@ -813,7 +907,6 @@ impl Browsers {
         let recorder = Recorder::start(browser.bidi().events(), writer.clone());
         let running = Mutex::new(None);
         let probes = async {
-            record::subscribe(tab.bidi(), tab.context()).await?;
             if !closed.is_empty() {
                 writer.append(Stream::Log, None, world::closed_hosts(&closed, recording))?;
             }
@@ -858,60 +951,71 @@ impl Browsers {
                 None => None,
             };
             // Before any page loads: every request of the test is gated.
-            let gate = match &world {
-                Some(world) => {
-                    let mut world = world.clone();
-                    if tape != session.test.as_deref() {
-                        // A snapshot's own tape follows the world of the test
-                        // it is named after, whichever test has it built.
-                        let named = world::for_session(table.as_ref(), tape);
-                        world.tapes = named.and_then(|w| w.tapes);
+            let gate = async {
+                let Some(world) = &world else {
+                    return ToolResult::Ok(None);
+                };
+                let mut world = world.clone();
+                if tape != session.test.as_deref() {
+                    // A snapshot's own tape follows the world of the test
+                    // it is named after, whichever test has it built.
+                    let named = world::for_session(table.as_ref(), tape);
+                    world.tapes = named.and_then(|w| w.tapes);
+                }
+                let gate = SessionGate::start(
+                    browser.clone(),
+                    &world,
+                    &self.root,
+                    tape,
+                    mode,
+                    &started_at,
+                    services,
+                )
+                .await?;
+                let _ = writer.annotator.set(gate.annotator());
+                // Weak: the writer holds the gate's annotator.
+                let traced = Arc::downgrade(&writer);
+                gate.trace_requests(move |id| {
+                    let writer = traced.upgrade()?;
+                    let mut traces = writer.traces.lock().expect("traces lock");
+                    traces.0.traceparent(id)
+                });
+                let waiting = Arc::downgrade(&writer);
+                gate.on_decided(move || {
+                    if let Some(writer) = waiting.upgrade() {
+                        writer.decided();
                     }
-                    let gate = SessionGate::start(
-                        browser.clone(),
-                        &world,
-                        &self.root,
-                        tape,
-                        mode,
-                        &started_at,
-                        services,
-                    )
+                });
+                Ok(Some(gate))
+            };
+            let clock = async {
+                let Some(clock) = clock else {
+                    return ToolResult::Ok(None);
+                };
+                let id = tab
+                    .add_preload_script(&clock_preload_script(&clock.probe_config()))
                     .await?;
-                    let _ = writer.annotator.set(gate.annotator());
-                    // Weak: the writer holds the gate's annotator.
-                    let traced = Arc::downgrade(&writer);
-                    gate.trace_requests(move |id| {
-                        let writer = traced.upgrade()?;
-                        let mut traces = writer.traces.lock().expect("traces lock");
-                        traces.0.traceparent(id)
-                    });
-                    let waiting = Arc::downgrade(&writer);
-                    gate.on_decided(move || {
-                        if let Some(writer) = waiting.upgrade() {
-                            writer.decided();
-                        }
-                    });
-                    Some(gate)
-                }
-                None => None,
+                Ok(Some(LiveClock {
+                    clock,
+                    preload: tokio::sync::Mutex::new(id),
+                }))
             };
-            let tree = WebTree::install(tab.clone()).await?;
-            let idle = tab.add_preload_script(&idle_preload_script()).await?;
-            let clock = match clock {
-                Some(clock) => {
-                    let id = tab
-                        .add_preload_script(&clock_preload_script(&clock.probe_config()))
-                        .await?;
-                    Some(LiveClock {
-                        clock,
-                        preload: tokio::sync::Mutex::new(id),
-                    })
+            // None needs another's answer, so the browser is asked for all
+            // of them together.
+            let (recorded, gate, clock) =
+                tokio::join!(record::subscribe(tab.bidi(), tab.context()), gate, clock);
+            let gate = gate?;
+            match recorded.and(clock) {
+                Ok(clock) => EngineResult::Ok((clock, gate)),
+                Err(e) => {
+                    if let Some(gate) = gate {
+                        gate.abandon().await;
+                    }
+                    Err(e.into())
                 }
-                None => None,
-            };
-            EngineResult::Ok((tree, idle, clock, gate))
+            }
         };
-        let (tree, idle, clock, gate) = match probes.await {
+        let (clock, gate) = match probes.await {
             Ok(probes) => probes,
             Err(e) => {
                 let running = running.into_inner().expect("slice lock");
@@ -923,7 +1027,7 @@ impl Browsers {
                 let _ = writer.finish(RunOutcome::ToolError);
                 // Closed, not kept warm: it may hold what the start left
                 // half done.
-                drop(tab);
+                drop((tab, tree));
                 close(browser).await;
                 return Err(e);
             }
@@ -1070,6 +1174,7 @@ impl Browsers {
                     let keep = !self.stopping.load(Ordering::SeqCst) && idle.len() < MAX_IDLE;
                     if keep {
                         idle.push(Warm {
+                            spare: Spare::soon(&browser),
                             browser: browser.clone(),
                             served,
                         });
