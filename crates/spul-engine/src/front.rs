@@ -203,8 +203,11 @@ impl BrowserSession for Front<'_> {
     /// A page told to move its clock has the time its services have: what
     /// they answered on the way there may reach it.
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
+        Ok(self.probe_call_from(command).await?.1)
+    }
+    async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
         let moves = command["type"] == "clock.advance";
-        let reply = self.page.probe_call(command).await;
+        let reply = self.page.probe_call_from(command).await;
         if moves {
             self.holder.resume_responses();
         }

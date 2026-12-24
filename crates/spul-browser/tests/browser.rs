@@ -339,6 +339,44 @@ async fn keys_reach_a_field_focused_inside_a_cross_origin_frame() {
     within(browser.close()).await.unwrap();
 }
 
+/// Spul looks for the frame under the pointer only in a page that has had
+/// one, so it has to hear of a frame before it aims at it.
+#[tokio::test]
+async fn a_click_reaches_a_frame_the_page_added_a_moment_ago() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    within(browser.add_preload_script(
+        "(send) => { if (window !== top) return; \
+         globalThis.__spulProbe = { call: () => { \
+           const frame = document.createElement('iframe'); \
+           frame.style = 'position:absolute;left:0;top:0;width:300px;height:200px;border:0'; \
+           document.body.append(frame); \
+           frame.contentWindow.addEventListener('click', (e) => \
+             send({type:'log',level:'info',text:`frame ${e.clientX},${e.clientY}`})); \
+         } }; \
+         addEventListener('click', () => send({type:'log',level:'info',text:'page'})) }",
+    ))
+    .await
+    .unwrap();
+    for _ in 0..20 {
+        // A page of its own each time, with no frame yet.
+        let url = serve("<body style='margin:0'></body>").await;
+        within(browser.navigate(&url)).await.unwrap();
+        within(browser.probe_call(json!({"type": "add"})))
+            .await
+            .unwrap();
+        within(browser.perform_input(click_at(50.0, 60.0)))
+            .await
+            .unwrap();
+        assert_eq!(
+            within(browser.next_probe_message()).await.unwrap(),
+            log("frame 50,60")
+        );
+    }
+    within(browser.close()).await.unwrap();
+}
+
 #[tokio::test]
 async fn capture_frame_returns_a_png() {
     let Some(browser) = launch().await else {

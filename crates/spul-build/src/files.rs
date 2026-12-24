@@ -20,10 +20,64 @@ pub const SKIP_ALWAYS: &[&str] = &[
     ".pytest_cache",
 ];
 
+/// Where npm, pnpm and Yarn write down which packages they installed, inside
+/// the `node_modules` they made.
+const INSTALLED: &[&str] = &[
+    ".package-lock.json",
+    ".pnpm/lock.yaml",
+    ".yarn-integrity",
+    ".yarn-state.yml",
+];
+
+/// How those records name a package that comes from a directory on this
+/// machine. They do not say what is in it.
+const LOCAL: &[&str] = &[
+    "file:",
+    "link:",
+    "portal:",
+    "type: directory",
+    "\"link\": true",
+];
+
+/// The records of what is installed in `dir`, when `dir` is a `node_modules`
+/// that a package manager made. They stand for the packages, which can be
+/// thousands of files, so a package edited by hand after it was installed
+/// is not noticed. There can be two: pnpm leaves npm's behind.
+///
+/// Empty when the files have to be read: no record, as in a test's fixture,
+/// or one that names a package from a local directory.
+pub(crate) fn installed(dir: &Path) -> Vec<PathBuf> {
+    if dir.file_name() != Some("node_modules".as_ref()) {
+        return Vec::new();
+    }
+    let records = INSTALLED.iter().map(|record| dir.join(record));
+    let records: Vec<_> = records.filter(|record| record.is_file()).collect();
+    let complete = |record: &PathBuf| {
+        std::fs::read_to_string(record).is_ok_and(|text| !names_local_package(&text))
+    };
+    if records.iter().all(complete) {
+        records
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether an install record names a package from a local directory. A word
+/// that only ends like one does not count: every pnpm record has
+/// `excludeLinksFromLockfile:`.
+fn names_local_package(record: &str) -> bool {
+    LOCAL.iter().any(|local| {
+        record
+            .match_indices(local)
+            .any(|(at, _)| !record[..at].ends_with(|c: char| c.is_alphanumeric()))
+    })
+}
+
 /// Every file under `dir`, sorted, following symlinked files. Skips
 /// [`SKIP_DIRS`] directly under `dir`, [`SKIP_ALWAYS`] anywhere, and
 /// subdirectories holding any of the `markers` files (another package's
-/// root). No markers skip no subdirectory.
+/// root). No markers skip no subdirectory. Packages installed further down
+/// count as the record of what is installed.
 pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     visit(dir, markers, true, &mut out)?;
@@ -84,8 +138,14 @@ fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> Too
             let skip = SKIP_ALWAYS.contains(&name.as_ref())
                 || (top && SKIP_DIRS.contains(&name.as_ref()))
                 || markers.iter().any(|m| path.join(m).is_file());
-            if !skip {
+            if skip {
+                continue;
+            }
+            let records = installed(&path);
+            if records.is_empty() {
                 visit(&path, markers, false, out)?;
+            } else {
+                out.extend(records);
             }
         } else if kind.is_file() {
             out.push(path);
@@ -176,6 +236,104 @@ mod tests {
                 "tests/fixtures/dist/x.json"
             ]
         );
+    }
+
+    #[test]
+    fn installed_packages_count_as_what_their_installer_wrote_down() {
+        for record in [
+            ".package-lock.json",
+            ".pnpm/lock.yaml",
+            ".yarn-integrity",
+            ".yarn-state.yml",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let packages = t.path().join("tests/wdio/node_modules");
+            for f in ["dep/index.js", "dep/lib/deep.js", record] {
+                let p = packages.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "x").unwrap();
+            }
+            fs::write(t.path().join("tests/wdio/session.mjs"), "x").unwrap();
+            let got = walk(t.path(), &["Cargo.toml"]).unwrap();
+            assert_eq!(
+                got,
+                [
+                    packages.join(record),
+                    t.path().join("tests/wdio/session.mjs")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn every_record_of_what_is_installed_counts() {
+        let t = tempfile::tempdir().unwrap();
+        let packages = t.path().join("tests/node_modules");
+        for f in [".package-lock.json", ".pnpm/lock.yaml", "dep/index.js"] {
+            let p = packages.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        assert_eq!(
+            walk(t.path(), &["Cargo.toml"]).unwrap(),
+            [
+                packages.join(".package-lock.json"),
+                packages.join(".pnpm/lock.yaml")
+            ],
+            "pnpm leaves npm's record behind"
+        );
+    }
+
+    #[test]
+    fn packages_from_a_local_directory_are_read_whole() {
+        for (record, text, whole) in [
+            (".package-lock.json", r#"{"resolved": "file:../lib"}"#, true),
+            (
+                ".package-lock.json",
+                r#"{"resolved": "../lib", "link": true}"#,
+                true,
+            ),
+            (
+                ".package-lock.json",
+                r#"{"resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"}"#,
+                false,
+            ),
+            (
+                ".pnpm/lock.yaml",
+                "resolution: {directory: ../lib, type: directory}",
+                true,
+            ),
+            (
+                ".pnpm/lock.yaml",
+                "settings:\n  excludeLinksFromLockfile: false",
+                false,
+            ),
+            (".yarn-integrity", r#"["lib@file:../lib"]"#, true),
+            (".yarn-state.yml", r#""lib@portal:../lib":"#, true),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let packages = t.path().join("tests/node_modules");
+            for (f, text) in [(record, text), ("lib/index.js", "x")] {
+                let p = packages.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, text).unwrap();
+            }
+            let got = walk(t.path(), &["Cargo.toml"]).unwrap();
+            assert_eq!(
+                got.contains(&packages.join("lib/index.js")),
+                whole,
+                "{record}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_modules_someone_wrote_is_read_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let fixture = t.path().join("tests/fixture/node_modules/dep/index.js");
+        fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        fs::write(&fixture, "x").unwrap();
+        assert_eq!(walk(t.path(), &["Cargo.toml"]).unwrap(), [fixture]);
     }
 
     #[cfg(unix)]
