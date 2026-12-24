@@ -10,6 +10,7 @@ same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
 | Path | Answer |
 | --- | --- |
 | `/hello` | 200 `hello` |
+| `/pid` | the id of the process that answers |
 | `/status?code=N` | status `N` |
 | `/later?ms=N` | 200 `later N`, after a timer of `N` ms on the runtime's clock |
 | `/now` | JSON `{"now": <the runtime's wall clock in ms>, "monotonic": <its monotonic clock in ms>}` |
