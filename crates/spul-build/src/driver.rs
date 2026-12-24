@@ -471,6 +471,7 @@ impl Driver {
         // A result only counts for the content it ran against: forget any
         // node whose inputs moved while the tests ran.
         if !tested.is_empty() {
+            self.adapters.iter().for_each(|a| a.look_again());
             let after = self.graph().ok();
             for (id, hash) in tested {
                 let same = after
@@ -1668,6 +1669,57 @@ mod tests {
         assert_eq!(repo.fake.calls(), ["test fake:lib", "test fake:app"]);
         d.test(&affected()).unwrap();
         assert!(repo.fake.calls().is_empty());
+    }
+
+    /// An adapter that uses again what its compiler said it was, until told
+    /// to look again. The compiler is updated while its tests run.
+    struct Updated {
+        compiler: Mutex<&'static str>,
+        said: Mutex<Option<&'static str>>,
+    }
+
+    impl BuildAdapter for Updated {
+        fn name(&self) -> &str {
+            "updated"
+        }
+        fn look_again(&self) {
+            *self.said.lock().unwrap() = None;
+        }
+        fn targets(&self) -> ToolResult<Vec<Target>> {
+            let now = *self.compiler.lock().unwrap();
+            let stamp = *self.said.lock().unwrap().get_or_insert(now);
+            Ok(vec![Target {
+                id: "updated:lib".into(),
+                kind: TargetKind::Library,
+                inputs: Vec::new(),
+                deps: Vec::new(),
+                stamps: vec![stamp.into()],
+            }])
+        }
+        fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+            Ok(Vec::new())
+        }
+        fn test(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+            *self.compiler.lock().unwrap() = "new";
+            Ok(vec![RunItem {
+                name: "updated:lib::one".into(),
+                outcome: ItemOutcome::Pass,
+                reason: None,
+            }])
+        }
+    }
+
+    #[test]
+    fn a_result_is_not_remembered_if_the_compiler_changed_during_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Driver::new(dir.path()).with_adapter(Updated {
+            compiler: Mutex::new("old"),
+            said: Mutex::default(),
+        });
+        let ran = |r: Report| r.items[0].outcome;
+        assert_eq!(ran(d.test(&affected()).unwrap()), ItemOutcome::Pass);
+        assert_eq!(ran(d.test(&affected()).unwrap()), ItemOutcome::Pass);
+        assert_eq!(ran(d.test(&affected()).unwrap()), ItemOutcome::Skipped);
     }
 
     #[test]

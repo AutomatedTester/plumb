@@ -1,0 +1,20 @@
+{
+  "budget": "slowest-ci-job",
+  "value": 529000,
+  "unit": "ms",
+  "samples": 1,
+  "spread": {
+    "p25": 529000,
+    "p75": 529000
+  },
+  "commit": "42688b57a16006583cdf8cd335da9cbba720ef63",
+  "measured_at": "2026-12-24T03:12:45Z",
+  "machine": {
+    "runner": "github-hosted",
+    "processor": "AMD EPYC 7763 64-Core Processor",
+    "cores": 4,
+    "memory_bytes": 16772579328,
+    "os": "Ubuntu 24.04.3 LTS",
+    "arch": "x86_64"
+  }
+}

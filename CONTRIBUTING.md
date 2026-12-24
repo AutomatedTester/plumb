@@ -111,14 +111,17 @@ Keep one daemon up and point watch at it:
 
 ```sh
 cargo build -p spul
-cp target/debug/spul target/spul-daemon   # watch rebuilds target/debug/spul
+cp -p target/debug/spul target/spul-daemon   # watch rebuilds target/debug/spul
 export SPUL_BIN=$PWD/target/debug/spul    # the client's tests drive it
 ./target/spul-daemon up --listen 127.0.0.1:7777 &
 ./target/debug/spul watch --daemon ws://127.0.0.1:7777
 ```
 
 The daemon keeps running the Spul it started with; the tests always use
-the freshly built `target/debug/spul`. To pick up changes to the daemon
+the freshly built `target/debug/spul`. While the two are the same build
+(`cp -p` keeps the file's time, which tells), the suites run on the daemon
+itself and its warm browser. After a change to Spul they start the new one
+for themselves, which is slower. To pick up changes to the daemon
 itself, copy the binary again and restart the daemon, then watch: when its
 daemon goes away, watch stops with exit code 3. Without `--daemon`, `spul watch` runs its own daemon
 for as long as it runs. Runs are kept under `target/spul/timelines`.
