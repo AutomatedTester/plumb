@@ -2,7 +2,7 @@
 //! "The tables"): a fresh cluster in a temporary directory, on a free port
 //! of the loopback, with each database built by applying its migrations in
 //! name order. It is thrown away when it stops, so it trades durability
-//! for speed.
+//! for speed. [`crate::Databases`] builds them once and copies the cluster.
 //!
 //! Postgres is found through `SPUL_POSTGRES_BIN` (its `bin` directory),
 //! then `pg_config --bindir`, then `/usr/lib/postgresql/<version>/bin`,
@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use spul_protocol::tool::{ToolError, ToolResult};
@@ -20,9 +21,11 @@ use tokio::time::{sleep, timeout, Instant};
 /// How long the server has to accept connections once started.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often that is checked.
-const START_EVERY: Duration = Duration::from_millis(20);
+const START_EVERY: Duration = Duration::from_millis(5);
 /// How long the server has to stop before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long it has when its data is kept, which it then writes out first.
+const FINISH_GRACE: Duration = Duration::from_secs(30);
 /// How often a start is tried again on another port, when something else
 /// took the free one first.
 const PORT_TRIES: usize = 3;
@@ -50,13 +53,9 @@ impl Postgres {
     /// Postgres, or one it cannot run on, is a tool error that says so.
     pub async fn start() -> ToolResult<Postgres> {
         let bin = find().await?;
-        let dir = tempfile::Builder::new()
-            .prefix("spul-pg-")
-            .tempdir()
-            .map_err(|e| internal(format!("no directory for Postgres: {e}")))?;
-        let data = dir.path().join("data");
+        let dir = directory()?;
         let mut initdb = Command::new(bin.join("initdb"));
-        initdb.arg("--pgdata").arg(&data).args([
+        initdb.arg("--pgdata").arg(dir.path().join(DATA)).args([
             "--username=postgres",
             "--auth=trust",
             "--no-sync",
@@ -64,6 +63,12 @@ impl Postgres {
             "--locale=C",
         ]);
         run(initdb, "initdb").await?;
+        Postgres::on(bin, dir).await
+    }
+
+    /// Starts a server on the cluster in `dir`.
+    async fn on(bin: PathBuf, dir: TempDir) -> ToolResult<Postgres> {
+        let data = dir.path().join(DATA);
         let mut last = None;
         for _ in 0..PORT_TRIES {
             let port = free_port()?;
@@ -80,6 +85,15 @@ impl Postgres {
             }
         }
         Err(last.expect("at least one try"))
+    }
+
+    /// Stops the server and keeps its cluster, for others to start from.
+    pub(crate) async fn into_template(mut self) -> ToolResult<Template> {
+        // Before anything is taken out of it, so that a server that is cut
+        // off here still stops before its data goes.
+        self.server.finish().await?;
+        let Postgres { bin, dir, .. } = self;
+        Ok(Template { bin, dir })
     }
 
     /// The URL of `database` on this server, for `DATABASE_URL`.
@@ -101,12 +115,7 @@ impl Postgres {
     /// each `.sql` file of `migrations` in name order, each in one
     /// transaction. A migration that fails is a tool error naming it.
     pub async fn create(&self, database: &str, migrations: &Path) -> ToolResult<()> {
-        let files = sql_files(migrations).map_err(|e| {
-            internal(format!(
-                "cannot read database {database}'s migrations in {}: {e}",
-                migrations.display()
-            ))
-        })?;
+        let files = sql_files(migrations).map_err(|e| unreadable(database, migrations, &e))?;
         let name = database.replace('"', "\"\"");
         self.query(
             "postgres",
@@ -155,6 +164,61 @@ impl Postgres {
     }
 }
 
+/// Where a server's directory holds its cluster.
+const DATA: &str = "data";
+
+fn directory() -> ToolResult<TempDir> {
+    tempfile::Builder::new()
+        .prefix("spul-pg-")
+        .tempdir()
+        .map_err(|e| internal(format!("no directory for Postgres: {e}")))
+}
+
+/// The cluster of a server that has shut down, deleted when dropped.
+#[derive(Debug)]
+pub(crate) struct Template {
+    bin: PathBuf,
+    dir: TempDir,
+}
+
+impl Template {
+    #[cfg(test)]
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Starts a server on a copy of the cluster, which is all its own.
+    pub(crate) async fn serve(self: Arc<Self>) -> ToolResult<Postgres> {
+        let bin = self.bin.clone();
+        let copied = tokio::task::spawn_blocking(move || {
+            let dir = directory()?;
+            copy(&self.dir.path().join(DATA), &dir.path().join(DATA))
+                .map_err(|e| internal(format!("cannot copy the databases: {e}")))?;
+            Ok(dir)
+        });
+        let dir = copied
+            .await
+            .unwrap_or_else(|e| Err(internal(format!("copying the databases: {e}"))))?;
+        Postgres::on(bin, dir).await
+    }
+}
+
+/// Copies the directory `from` to `to`, with the permissions Postgres
+/// insists on.
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), to)?;
+        }
+    }
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())
+}
+
 /// Starts the server on `port` and waits until it accepts connections.
 async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Server> {
     let path = dir.join("log");
@@ -182,15 +246,10 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Ser
         if let Some(status) = server.0.try_wait().ok().flatten() {
             break format!("exited ({status}) before it accepted connections");
         }
-        // Through the socket in its own directory: another server may have
-        // taken the port, and would answer there.
-        let ready = Command::new(bin.join("pg_isready"))
-            .args(["--quiet", "--username=postgres", "--host"])
-            .arg(dir)
-            .args(["--port", &port.to_string()])
-            .status()
-            .await;
-        if ready.is_ok_and(|s| s.success()) {
+        // What `pg_ctl` waits for too. It is in this server's own directory:
+        // another one may have taken the port, and would answer there.
+        let status = std::fs::read_to_string(data.join("postmaster.pid"));
+        if status.is_ok_and(|s| s.lines().nth(7).is_some_and(|l| l.trim() == "ready")) {
             return Ok(server);
         }
         if Instant::now() >= deadline {
@@ -213,6 +272,19 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Ser
 struct Server(Child);
 
 impl Server {
+    /// Shuts the server down cleanly, so that its data is whole on disk.
+    async fn finish(&mut self) -> ToolResult<()> {
+        self.signal("INT");
+        match timeout(FINISH_GRACE, self.0.wait()).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(internal(format!("Postgres did not shut down: {status}"))),
+            Ok(Err(e)) => Err(internal(format!("Postgres did not shut down: {e}"))),
+            Err(_) => Err(internal(format!(
+                "Postgres did not shut down in {FINISH_GRACE:?}"
+            ))),
+        }
+    }
+
     async fn halt(&mut self) {
         self.quit();
         if timeout(STOP_GRACE, self.0.wait()).await.is_err() {
@@ -221,10 +293,14 @@ impl Server {
     }
 
     fn quit(&self) {
+        self.signal("QUIT");
+    }
+
+    fn signal(&self, signal: &str) {
         // No id once it has been waited for, so no other process is hit.
         if let Some(pid) = self.0.id() {
             let _ = std::process::Command::new("kill")
-                .args(["-QUIT", &pid.to_string()])
+                .args([&format!("-{signal}"), &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -285,8 +361,15 @@ fn free_port() -> ToolResult<u16> {
         .map_err(|e| internal(format!("no free port for Postgres: {e}")))
 }
 
+pub(crate) fn unreadable(database: &str, migrations: &Path, e: &std::io::Error) -> ToolError {
+    internal(format!(
+        "cannot read database {database}'s migrations in {}: {e}",
+        migrations.display()
+    ))
+}
+
 /// The `.sql` files of a directory, by name.
-fn sql_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn sql_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
