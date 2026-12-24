@@ -6,12 +6,12 @@
   "description": "Spul's own end-to-end tests of the live view",
   "type": "module",
   "scripts": {
-    "build": "true",
+    "build": "exit 0",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "node src/lint.ts suite snapshots src/liveview.ts src/harness.ts",
     "test": "node src/stages.ts",
     "e2e": "node --test \"suite/**/*.e2e.ts\"",
-    "e2e:spul": "SPUL_E2E_DAEMON=spul node --test ${SPUL_RECORD_TAPES:+--test-concurrency=1} --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\"",
+    "e2e:spul": "node src/run-suite.ts SPUL_E2E_DAEMON=spul --test-timeout=120000 --test-force-exit \"suite/**/*.e2e.ts\"",
     "rung1": "node --test --test-timeout=120000 --test-force-exit \"rung1/**/*.rung1.ts\""
   },
   "devDependencies": {
