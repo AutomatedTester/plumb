@@ -14,6 +14,7 @@ pub mod hub;
 pub mod otlp;
 pub mod plan;
 pub mod postgres;
+mod program;
 pub mod run;
 pub mod token;
 
