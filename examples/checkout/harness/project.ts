@@ -232,7 +232,14 @@ export class Project {
   drop(): void {
     for (const child of this.#children.splice(0)) child.kill();
     // On Windows what was just stopped can hold it for a moment more.
-    rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (e) {
+      const run = (c: string) => { try { return execFileSync("powershell", ["-NoProfile", "-Command", c], { encoding: "utf8", maxBuffer: 1 << 28, timeout: 60000 }); } catch (x) { return String(x); } };
+      console.error("HELD " + this.dir + " pid " + process.pid + "\n" + run("& $env:HANDLE64 -accepteula -nobanner " + basename(this.dir)));
+      console.error(run("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,CommandLine | Format-Table -AutoSize | Out-String -Width 400"));
+      throw e;
+    }
     standing.delete(this);
   }
 }
@@ -260,7 +267,8 @@ export function ended(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     child.once("exit", () => resolve());
-    child.kill();
+    if (process.env["TRIAL_POLITE"] && child.stdin) child.stdin.end();
+    else child.kill();
   });
 }
 
