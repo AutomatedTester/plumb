@@ -37,10 +37,10 @@ impl Lead {
         for from in [Some(root.to_path_buf()), real(root)] {
             all.extend(
                 from.filter(|f| f.is_absolute())
-                    .map(|f| (f, copy.to_path_buf())),
+                    .map(|f| (plain(&f), plain(copy))),
             );
         }
-        all.extend(places.iter().cloned());
+        all.extend(places.iter().map(|(from, to)| (plain(from), plain(to))));
         Lead {
             places: all,
             set: Vec::new(),
@@ -118,18 +118,22 @@ fn same_name(a: &OsStr, b: &OsStr) -> bool {
     }
 }
 
-/// Where `path` really is, if it is there, spelled as others spell it:
-/// Windows answers with `\\?\C:\x`, which no variable has.
+/// Where `path` really is, if it is there.
 fn real(path: &Path) -> Option<PathBuf> {
-    let real = path.canonicalize().ok()?;
+    Some(plain(&path.canonicalize().ok()?))
+}
+
+/// `path` as others spell it. Windows answers with `\\?\C:\x` when asked
+/// where a path really is, which no variable has and many tools refuse.
+fn plain(path: &Path) -> PathBuf {
     #[cfg(windows)]
-    if let Some(plain) = real.to_str().and_then(|r| r.strip_prefix(r"\\?\")) {
-        // Not `\\?\UNC\host`, which has no drive.
-        if plain.as_bytes().get(1) == Some(&b':') {
-            return Some(plain.into());
-        }
+    if let Some(long) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        return match long.strip_prefix(r"UNC\") {
+            Some(host) => format!(r"\\{host}").into(),
+            None => long.into(),
+        };
     }
-    Some(real)
+    path.to_path_buf()
 }
 
 /// `text` with each path that leads into one of `places` through links, as
@@ -154,6 +158,8 @@ fn moved_through_links(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
         } else {
             // `///x` comes after `file:`, and `//x` names a host.
             match path.len() - path.trim_start_matches('/').len() {
+                // One on the current drive.
+                0 if cfg!(windows) && path.starts_with('\\') && !path.starts_with(r"\\") => Some(0),
                 0 | 2 => None,
                 1 => Some(0),
                 slashes => Some(slashes - 1),
@@ -166,7 +172,8 @@ fn moved_through_links(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
         match copy {
             Some((from, copy)) => {
                 out.push_str(&path[..from]);
-                out.push_str(&spelled_like(&copy.to_string_lossy(), &path[from..]));
+                let separator = separator_in(&path[from..]);
+                out.push_str(&spelled(&copy.to_string_lossy(), separator));
                 out.push_str(&piece[path.len()..]);
             }
             None => out.push_str(piece),
@@ -188,23 +195,23 @@ fn drive_at(text: &str) -> usize {
     }
 }
 
-/// `path` with the separators that `like` has, on Windows: `\`, `/`, or the
+/// What stands between the names in `path`: on Windows `\`, `/`, or the
 /// `\\` of a `\` in quotes.
-fn spelled_like<'a>(path: &'a str, like: &str) -> Cow<'a, str> {
-    let first = like.find(['/', '\\']).map(|at| &like[at..]);
-    let separator = match first {
-        Some(first) if cfg!(windows) => {
-            if first.starts_with('/') {
-                "/"
-            } else if first.starts_with(r"\\") {
-                r"\\"
-            } else {
-                r"\"
-            }
-        }
-        _ => return path.into(),
-    };
-    path.replace('\\', "/").replace('/', separator).into()
+fn separator_in(path: &str) -> &'static str {
+    match path.find(['/', '\\']).map(|at| &path[at..]) {
+        Some(first) if first.starts_with(r"\\") => r"\\",
+        Some(first) if first.starts_with('\\') => r"\",
+        _ => "/",
+    }
+}
+
+/// `path` with `separator` between its names, on Windows.
+fn spelled<'a>(path: &'a str, separator: &str) -> Cow<'a, str> {
+    if cfg!(windows) {
+        path.replace('\\', "/").replace('/', separator).into()
+    } else {
+        path.into()
+    }
 }
 
 /// Where in the copy `path`, of which the end may not be there yet, is.
@@ -258,12 +265,19 @@ fn is_program(path: &Path) -> bool {
 pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     let places: Vec<_> = places
         .iter()
+        .map(|(from, to)| (plain(from), plain(to)))
+        .collect();
+    let places: Vec<_> = places
+        .iter()
         .map(|(from, to)| (from.to_string_lossy(), to.to_string_lossy()))
         .collect();
     let firsts: BTreeSet<char> = places
         .iter()
         .filter_map(|(f, _)| f.chars().next())
-        .flat_map(|c| [c, c.to_ascii_lowercase(), c.to_ascii_uppercase()])
+        .flat_map(|c| match c {
+            '/' | '\\' if cfg!(windows) => ['/', '\\'],
+            _ => [c.to_ascii_lowercase(), c.to_ascii_uppercase()],
+        })
         .collect();
     let mut out = String::new();
     let mut rest = text;
@@ -275,15 +289,18 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
             &[]
         };
         let here = at.iter().find_map(|(from, to)| {
-            let after = after_place(rest, from)?;
+            let (after, separator) = after_place(rest, from)?;
             let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
-            (!after.starts_with(goes_on)).then_some((after, to))
+            (!after.starts_with(goes_on)).then_some((after, separator, to))
         });
-        let here = here.filter(|_| starts_a_path(&text[..text.len() - rest.len()]));
+        let here = here.filter(|_| {
+            let before = &text[..text.len() - rest.len()];
+            starts_a_path(before)
+                || (drive_at(rest) > 0 && (before.ends_with(r"\\?\") || ends_in_an_option(before)))
+        });
         match here {
-            Some((after, to)) => {
-                let found = &rest[..rest.len() - after.len()];
-                out.push_str(&spelled_like(to, found));
+            Some((after, separator, to)) => {
+                out.push_str(&spelled(to, separator));
                 rest = after;
             }
             None => {
@@ -295,34 +312,43 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     out
 }
 
-/// What follows the path `place` in `text`, which starts with it.
+/// What follows the path `place` in `text`, which starts with it, and what
+/// is between its names there.
 #[cfg(not(windows))]
-fn after_place<'a>(text: &'a str, place: &str) -> Option<&'a str> {
-    text.strip_prefix(place)
+fn after_place<'a>(text: &'a str, place: &str) -> Option<(&'a str, &'static str)> {
+    Some((text.strip_prefix(place)?, "/"))
 }
 
 /// The same, whatever the case and the separators.
 #[cfg(windows)]
-fn after_place<'a>(text: &'a str, place: &str) -> Option<&'a str> {
-    const SEPARATORS: [char; 2] = ['/', '\\'];
-    let (mut text, mut place) = (text, place);
-    while let Some(c) = place.chars().next() {
-        let t = text.chars().next()?;
-        if SEPARATORS.contains(&c) {
-            if !SEPARATORS.contains(&t) {
-                return None;
+fn after_place<'a>(text: &'a str, place: &str) -> Option<(&'a str, &'static str)> {
+    // As it is, and in quotes, where each `\` is two.
+    let after = |quoted: bool| {
+        let mut rest = text;
+        for c in place.chars() {
+            let t = rest.chars().next()?;
+            if !matches!(c, '/' | '\\') {
+                if !c.to_lowercase().eq(t.to_lowercase()) {
+                    return None;
+                }
+                rest = &rest[t.len_utf8()..];
+            } else if quoted {
+                rest = rest.strip_prefix(r"\\")?;
+            } else {
+                rest = rest.strip_prefix(['/', '\\'])?;
             }
-            // `\\` is a `\` in quotes.
-            place = place.trim_start_matches(SEPARATORS);
-            text = text.trim_start_matches(SEPARATORS);
-        } else if c.to_lowercase().eq(t.to_lowercase()) {
-            place = &place[c.len_utf8()..];
-            text = &text[t.len_utf8()..];
-        } else {
-            return None;
         }
+        Some(rest)
+    };
+    if let Some(rest) = after(true) {
+        return Some((rest, r"\\"));
     }
-    Some(text)
+    let separator = if text[..text.len() - after(false)?.len()].contains('/') {
+        "/"
+    } else {
+        r"\"
+    };
+    Some((after(false)?, separator))
 }
 
 /// Whether a path can start after `before`: `file://`, `a=` and `-I`, but
@@ -333,6 +359,15 @@ fn starts_a_path(before: &str) -> bool {
     let slashes = word.len() > 1 && word.bytes().all(|b| b == b'/');
     let option = word.starts_with('-') && !word.contains(['/', '\\', '.']);
     word.is_empty() || slashes || option
+}
+
+/// Whether `before` ends in an option as Microsoft's tools have them, such
+/// as `/Fo`, which a drive can follow.
+fn ends_in_an_option(before: &str) -> bool {
+    let letters = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let word = letters.strip_suffix('/');
+    letters.len() < before.len()
+        && word.is_some_and(|w| w.is_empty() || w.ends_with([' ', '\t', '\n', '"', '=']))
 }
 
 #[cfg(test)]
@@ -414,6 +449,10 @@ mod tests {
             let other = format!("{root}-2{sep}a.txt");
             assert_eq!(led("OUT", &other), other);
         }
+        assert_eq!(
+            led("CL", &format!("/nologo /Fo{}\\obj", text(&root))),
+            format!("/nologo /Fo{}\\obj", text(&copy))
+        );
         let url = |path: &Path| format!("file:///{}", text(path).replace('\\', "/"));
         for from in [&root, &link] {
             assert_eq!(led("OUT", &url(from)), url(&copy));
@@ -430,6 +469,43 @@ mod tests {
             text(&copy.join("tools"))
         );
         assert_eq!(led("Path", &list), wanted);
+    }
+
+    /// As a path is once Windows was asked where it really is.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_path_leads_and_is_led_as_a_plain_one() {
+        let places = [(r"\\?\C:\lib".into(), r"\\?\C:\copy\lib".into())];
+        let lead = Lead::new(
+            Path::new(r"\\?\C:\app"),
+            Path::new(r"\\?\C:\copy\app"),
+            &places,
+        );
+        for (value, led) in [
+            (
+                r"file:C:/app/a.db?mode=rw",
+                r"file:C:/copy/app/a.db?mode=rw",
+            ),
+            (r"file:///C:/app/x", r"file:///C:/copy/app/x"),
+            (r"C:\lib\out", r"C:\copy\lib\out"),
+            (r"\\?\C:\app\new", r"\\?\C:\copy\app\new"),
+        ] {
+            assert_eq!(lead.value(OsStr::new("OUT"), OsStr::new(value)), led);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_on_another_machine_is_led_however_it_is_spelled() {
+        let places = [(r"\\host\share\app".into(), r"\\host\share\copy".into())];
+        for (text, led) in [
+            (r"\\host\share\app\x", r"\\host\share\copy\x"),
+            (r"//HOST/share/app/x", r"//host/share/copy/x"),
+            (r"\\\\host\\share\\app", r"\\\\host\\share\\copy"),
+            (r"\\host\share\app-2", r"\\host\share\app-2"),
+        ] {
+            assert_eq!(moved(text, &places), led);
+        }
     }
 
     /// Windows has one variable, whatever the case of its name.
