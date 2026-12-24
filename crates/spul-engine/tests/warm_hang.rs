@@ -11,7 +11,7 @@
 use std::{process::Command, time::Duration};
 
 use serde_json::json;
-use spul_browser::{browser::LaunchOptions, counts::round_trips};
+use spul_browser::{browser::LaunchOptions, counts::made_ahead};
 use spul_build::driver::Driver;
 use spul_daemon::{Daemon, Dispatch};
 use spul_engine::Wired;
@@ -47,9 +47,9 @@ async fn a_browser_that_hangs_while_idle_is_given_up_for_a_fresh_one() {
     daemon.call(Method::SessionEnd, ended).await.unwrap();
     // Its next tab is open once nothing more is asked of it.
     let mut asked = 0;
-    while round_trips() != asked {
-        asked = round_trips();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+    while made_ahead() == 0 || made_ahead() != asked {
+        asked = made_ahead();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
     }
 
     let me = std::process::id().to_string();
