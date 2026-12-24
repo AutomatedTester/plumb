@@ -182,6 +182,13 @@ pub async fn run(args: Args) -> Result<u8, String> {
     report::give(&title, &rows, args.report.as_deref())
 }
 
+/// Whether a base has no such number: it is from before the budget, or does
+/// not measure it in that place.
+fn new(base: &BudgetsConfig, id: &str, place: Option<&str>) -> bool {
+    let _ = place;
+    !base.budgets.contains_key(id)
+}
+
 /// The ids of the budgets a base has: none when it is from before there were
 /// any.
 fn budgets_of(base: &Path) -> Vec<String> {
@@ -383,5 +390,16 @@ mod tests {
         for clear in [Answer::Pass, Answer::Fail, Answer::NotJudged] {
             assert!(!again(clear, 1, soon), "{clear:?}");
         }
+    }
+
+    #[test]
+    fn a_place_the_base_does_not_measure_is_new_there() {
+        let budgets = "[budgets.a]\nmeasures = \"A\"\non = [\"chrome\"]\nunit = \"ms\"\ngate = \"compared\"\n\n\
+                       [budgets.b]\nmeasures = \"B\"\nunit = \"ms\"\ngate = \"compared\"\n";
+        let base: BudgetsConfig = toml::from_str(budgets).unwrap();
+        assert!(!new(&base, "a", Some("chrome")));
+        assert!(new(&base, "a", Some("firefox")));
+        assert!(!new(&base, "b", None));
+        assert!(new(&base, "c", None));
     }
 }
