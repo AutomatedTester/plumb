@@ -28,7 +28,7 @@ export const node: ProbeUnderTest = {
   queries: true,
   start: [process.execPath, fileURLToPath(new URL("node/app.mjs", fixtures))],
   load(env) {
-    const probe = fileURLToPath(import.meta.resolve("@spul/probe-node/probe"));
+    const probe = import.meta.resolve("@spul/probe-node/probe");
     const options = [env.NODE_OPTIONS, `--import=${JSON.stringify(probe)}`].filter(Boolean).join(" ");
     return { ...env, NODE_OPTIONS: options };
   },
@@ -37,7 +37,7 @@ export const node: ProbeUnderTest = {
 /** The Python probe's directory, holding `sitecustomize.py`, put first on `PYTHONPATH`. */
 function loadPython(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const probe = fileURLToPath(new URL("../../python/src", import.meta.url));
-  const path = [probe, env.PYTHONPATH].filter(Boolean).join(":");
+  const path = [probe, env.PYTHONPATH].filter(Boolean).join(process.platform === "win32" ? ";" : ":");
   return { ...env, PYTHONPATH: path };
 }
 

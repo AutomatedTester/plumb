@@ -25,6 +25,7 @@ import type { ChildProcess } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { SpulClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { onInputs, startDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
@@ -327,7 +328,7 @@ export function apiSuite(): ApiSuite {
  * repository's spul.toml, then `#` and its export. */
 async function setupOf(setup: string): Promise<Setup> {
   const [path, name = "default"] = setup.split("#") as [string, string?];
-  const module = (await import(resolve(repo, path))) as Record<string, unknown>;
+  const module = (await import(pathToFileURL(resolve(repo, path)).href)) as Record<string, unknown>;
   const fn = module[name];
   if (typeof fn !== "function") throw new Error(`${setup} is not a setup function`);
   return fn as Setup;

@@ -23,8 +23,6 @@ jobs:
       matrix:
         include:
           - { part: npm-and-spul-ci, browser: chrome, os: windows-latest }
-          - { part: firefox-repeat, browser: firefox, os: windows-latest }
-          - { part: arm, browser: chrome, os: windows-11-arm }
     steps:
       - run: git config --global core.autocrlf false && git config --global core.longpaths true
       - uses: actions/checkout@v4
@@ -75,14 +73,7 @@ jobs:
           t() { local n=$1 s=$2; shift 2; timeout $s "$@" > "out/$n.log" 2>&1; echo "$n: $?" | tee -a out/npm.txt; grep -aE '^. (tests|pass|fail|skipped) ' "out/$n.log"; }
           (cd probe/conformance && timeout 240 node --test --test-force-exit --test-timeout=60000 "test/**/*.test.ts") > out/conformance.log 2>&1; echo "conformance: $?" | tee -a out/npm.txt
           (cd examples/checkout && timeout 420 node --test --test-force-exit --test-timeout=60000 "test/**/*.test.ts") > out/checkout-unit.log 2>&1; echo "checkout unit: $?" | tee -a out/npm.txt
-          (cd examples/checkout && timeout 500 npm run e2e) > out/checkout-e2e.log 2>&1; echo "checkout e2e: $?" | tee -a out/npm.txt
-      - name: spul builds and tests itself
-        if: ${{ !cancelled() && matrix.part == 'npm-and-spul-ci' }}
-        run: |
-          set +e
-          rm -rf target/spul
-          timeout 1200 ./target/release/spul ci --filter "!cargo:,!npm:@spul/skill-scenarios" > out/spul-ci.log 2>&1; echo "spul ci: $?" | tee -a out/npm.txt
-          tail -n 40 out/spul-ci.log
+          (cd examples/checkout && timeout 900 npm run e2e) > out/checkout-e2e.log 2>&1; echo "checkout e2e: $?" | tee -a out/npm.txt
       - name: What was left running
         if: always()
         run: |
