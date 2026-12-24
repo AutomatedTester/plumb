@@ -31,7 +31,11 @@ jobs:
           export SPUL_REQUIRE_POSTGRES=1
           echo "PGBIN=$PGBIN"; ls "$PROGRAMFILES/PostgreSQL"; pg_config --bindir || true
           set -o pipefail
-          for i in 1 2 3 4 5 6 7 8; do cargo nextest run -p spul-service given_up 2>&1 | tee -a out/rust.log || touch out/failed; done
+          for f in run.rs; do cp crates/spul-service/src/$f /tmp/$f; sed -i 's/self.family.take()/None::<spul_process::Family>/; s/family.end(STOP_GRACE)/{ let _ = \&family; true }/' crates/spul-service/src/$f; done
+          sed -i 's/spul_process::Family::of(process).ok()/{ let _ = process; None }/' crates/spul-service/src/run.rs
+          cargo nextest run -p spul-service stopping_a_service 2>&1 | tee out/without.log | tail -30 || echo "FAILED WITHOUT THE FIX, AS IT SHOULD"
+          cp /tmp/run.rs crates/spul-service/src/run.rs; touch crates/spul-service/src/run.rs
+          cargo nextest run --stress-count 5 -p spul-service stopping_a_service 2>&1 | tee -a out/rust.log || touch out/failed
           for i in 1; do cargo nextest run --no-fail-fast -p spul-service 2>&1 | tee -a out/rust.log || touch out/failed; done
       - name: The conformance suite
         if: ${{ !cancelled() }}
