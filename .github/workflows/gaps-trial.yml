@@ -30,15 +30,10 @@ jobs:
           Set-Content -NoNewline C:\t\far\x.js x
           cmd /c "cd /d C:\t\repo && mklink two.js one.js && mklink three.js two.js && mklink shared.js ..\out\shared.js && mklink lost.js gone.js && mklink /J dir C:\t\far"
           icacls C:\t /grant "Everyone:(OI)(CI)F" /T | Out-Null
-          $tests = Get-ChildItem target\debug\deps\check-*.exe | Select-Object -First 1
-          $unit = Get-ChildItem target\debug\deps\spul_gaps-*.exe | Select-Object -First 1
-          Set-Content C:\t\run.cmd "@echo off`r`ncd /d $pwd\crates\spul-gaps`r`n$pwd\target\debug\examples\trial.exe C:\t\repo > C:\t\log.txt 2>&1`r`n$unit >> C:\t\log.txt 2>&1`r`n$tests --test-threads 4 >> C:\t\log.txt 2>&1`r`nwhoami /priv >> C:\t\log.txt`r`necho done > C:\t\done.txt"
+          $tests = Get-ChildItem -Recurse target\debug -Filter check-*.exe | Sort-Object LastWriteTime | Select-Object -First 1
+          $unit = Get-ChildItem -Recurse target\debug -Filter spul_gaps-*.exe | Sort-Object LastWriteTime | Select-Object -First 1
+          Set-Content C:\t\run.cmd "@echo off`r`ncd /d $pwd\crates\spul-gaps`r`n$pwd\target\debug\examples\trial.exe C:\t\repo > C:\t\log.txt 2>&1`r`n$($unit.FullName) >> C:\t\log.txt 2>&1`r`n$($tests.FullName) --test-threads 4 >> C:\t\log.txt 2>&1`r`nwhoami /priv >> C:\t\log.txt`r`necho done > C:\t\done.txt"
           runas /trustlevel:0x20000 C:\t\run.cmd
           for ($i = 0; $i -lt 300 -and -not (Test-Path C:\t\done.txt); $i++) { Start-Sleep 1 }
           Get-Content C:\t\log.txt
           if (-not (Select-String -Quiet "ALL GOOD" C:\t\log.txt)) { exit 1 }
-      - name: The tests on the code before
-        if: always()
-        run: |
-          git checkout HEAD~2 -- crates/spul-gaps/src
-          cargo test -p spul-gaps --no-fail-fast --test check || true
