@@ -15,7 +15,7 @@
 import { after, before, test as nodeTest } from "node:test";
 import type { ChildProcess } from "node:child_process";
 import { resolve } from "node:path";
-import { onInputs, runningDaemon, suiteDaemon } from "../../e2e/src/daemon.ts";
+import { onInputs, runningDaemon, stopDaemon, suiteDaemon } from "../../e2e/src/daemon.ts";
 import { SpulClient, Session, toolErrorOf } from "../../client/ts/src/index.ts";
 
 const skip = runningDaemon() || process.env["SPUL_BIN"] ? false : "set SPUL_BIN (or SPUL_URL) to run component tests";
@@ -35,9 +35,9 @@ export function componentTests(name: string): (title: string, fn: (session: Sess
     client = await SpulClient.connect(await suiteDaemon(repo, children));
   });
 
-  after(() => {
+  after(async () => {
     client?.close();
-    for (const child of children) child.kill();
+    await Promise.all(children.map(stopDaemon));
   });
 
   return (title, fn) => {

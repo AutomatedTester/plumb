@@ -9,7 +9,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { SpulClient } from "../../../client/ts/src/index.ts";
-import { startDaemon } from "../../../e2e/src/daemon.ts";
+import { startDaemon, stopDaemon } from "../../../e2e/src/daemon.ts";
 import type { Ran } from "./skill.ts";
 
 const repo = resolve(import.meta.dirname, "../../..");
@@ -208,7 +208,7 @@ export class Project {
   async stop(): Promise<void> {
     this.#client?.close();
     this.#client = undefined;
-    await Promise.all(this.#children.splice(0).map((child) => ended(child)));
+    await Promise.all(this.#children.splice(0).map(stopDaemon));
   }
 
   /** Another repository in the same state, recorded runs included. Stop this
@@ -253,15 +253,6 @@ function json(value: unknown): string {
 export function link(from: string, to: string): void {
   if (process.platform === "win32" && !statSync(from).isDirectory()) copyFileSync(from, to);
   else symlinkSync(from, to, "junction");
-}
-
-/** Stops a daemon and what it started, and waits until it is gone. */
-export function ended(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-  return new Promise((resolve) => {
-    child.once("exit", () => resolve());
-    child.kill();
-  });
 }
 
 /** This repository's spul.toml, less its comments and what is about the

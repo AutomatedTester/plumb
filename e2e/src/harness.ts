@@ -34,7 +34,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SpulClient, SpulToolError, Session, type Caller } from "../../client/ts/src/index.ts";
 import { startServer, type RunningServer } from "../../liveview/src/server.ts";
-import { onInputs, startDaemon, suiteDaemon } from "./daemon.ts";
+import { onInputs, startDaemon, stopDaemon, suiteDaemon } from "./daemon.ts";
 import { LiveView } from "./liveview.ts";
 import { SimDaemon, TIMELINES } from "./sim.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "./outcome.ts";
@@ -173,7 +173,7 @@ export function liveViewSuite(): (link?: { run?: string; event?: number }) => Pr
       client?.close();
       await server?.close();
     } finally {
-      for (const child of children) child.kill();
+      await Promise.all(children.map(stopDaemon));
     }
   });
 
