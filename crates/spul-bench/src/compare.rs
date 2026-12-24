@@ -154,7 +154,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
                 budget,
                 how: &measures[id],
                 place: place.as_deref(),
-                new: !base_has.contains(id),
+                new: new(&base_has, id, place.as_deref()),
             };
             rows.push(match budget.gate {
                 Gate::Exact => one.exact(&mut ours, &run).await,
@@ -182,13 +182,24 @@ pub async fn run(args: Args) -> Result<u8, String> {
     report::give(&title, &rows, args.report.as_deref())
 }
 
-/// The ids of the budgets a base has: none when it is from before there were
+/// Whether a base has no such number: it is from before the budget, or does
+/// not measure it in that place.
+fn new(base: &BudgetsConfig, id: &str, place: Option<&str>) -> bool {
+    match (base.budgets.get(id), place) {
+        (None, _) => true,
+        (Some(budget), Some(place)) => !crate::places(budget, None, false)
+            .iter()
+            .any(|p| p.as_deref() == Some(place)),
+        (Some(_), None) => false,
+    }
+}
+
+/// The budgets a base has: none when it is from before there were
 /// any.
-fn budgets_of(base: &Path) -> Vec<String> {
+fn budgets_of(base: &Path) -> BudgetsConfig {
     std::fs::read_to_string(base.join("budgets.toml"))
         .ok()
-        .and_then(|text| toml::from_str::<BudgetsConfig>(&text).ok())
-        .map(|config| config.budgets.into_keys().collect())
+        .and_then(|text| toml::from_str(&text).ok())
         .unwrap_or_default()
 }
 
@@ -249,8 +260,11 @@ impl One<'_> {
         let (mut our_values, mut base_values) = (Vec::new(), Vec::new());
         let mut no_base = None;
         let mut sets = 0;
-        let (change, answer) = loop {
+        // What the sets so far came to, once there is one.
+        let mut before = None;
+        let (change, answer) = 'sets: loop {
             let began = Instant::now();
+            let so_far = our_values.len().min(base_values.len());
             for start in 0..starts {
                 let (our_turns, base_turns) = Turns::shared();
                 let our = self.take(&repo, ours, n, &our_turns);
@@ -262,6 +276,17 @@ impl One<'_> {
                     let (their, our) = tokio::join!(their, our);
                     (our, their)
                 };
+                // More samples were only to make an answer clear, so the one
+                // there was stands when they cannot be taken.
+                if let (Some(before), Some(why)) =
+                    (before, our.as_ref().err().or(their.as_ref().err()))
+                {
+                    eprintln!("still unclear, for more samples could not be taken: {why}");
+                    our_values.truncate(so_far);
+                    base_values.truncate(so_far);
+                    *extra += began.elapsed();
+                    break 'sets before;
+                }
                 let failed = match (our, their) {
                     (Ok(our), Ok(their)) => {
                         our_values.extend(our.values);
@@ -298,6 +323,7 @@ impl One<'_> {
                 break (change, answer);
             }
             eprintln!("unclear, so taking more samples");
+            before = Some((change, answer));
         };
         let mut row = Row::new(self.id, self.place, self.budget, answer);
         row.number = row.show(crate::stats::summary(&our_values).0);
@@ -383,5 +409,16 @@ mod tests {
         for clear in [Answer::Pass, Answer::Fail, Answer::NotJudged] {
             assert!(!again(clear, 1, soon), "{clear:?}");
         }
+    }
+
+    #[test]
+    fn a_place_the_base_does_not_measure_is_new_there() {
+        let budgets = "[budgets.a]\nmeasures = \"A\"\non = [\"chrome\"]\nunit = \"ms\"\ngate = \"compared\"\n\n\
+                       [budgets.b]\nmeasures = \"B\"\nunit = \"ms\"\ngate = \"compared\"\n";
+        let base: BudgetsConfig = toml::from_str(budgets).unwrap();
+        assert!(!new(&base, "a", Some("chrome")));
+        assert!(new(&base, "a", Some("firefox")));
+        assert!(!new(&base, "b", None));
+        assert!(new(&base, "c", None));
     }
 }

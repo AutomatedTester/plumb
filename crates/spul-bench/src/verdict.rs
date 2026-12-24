@@ -21,7 +21,9 @@ pub enum Answer {
 }
 
 /// How sure an answer about two sets of samples has to be: the chance that
-/// noise alone puts the change past one end of its range.
+/// noise alone puts the change past one end of its range. An unclear answer is
+/// asked for again with more samples, up to three times in all, so for a change
+/// right at the margin the chance is about twice this.
 const DOUBT: f64 = 0.01;
 
 /// How many times its base a number is.
@@ -33,8 +35,8 @@ pub struct Change {
 }
 
 /// The change from `base` to `ours`, whose samples were taken in pairs, one
-/// of each at a time. A machine that slows down slows both of a pair, so each
-/// pair is compared with itself, and one that something interrupted counts
+/// of each at a time where that can be. A machine that slows down then slows
+/// both of a pair, so each pair is compared with itself, and one that something interrupted counts
 /// for no more than any other: this is the Hodges-Lehmann estimate over the
 /// pairs' ratios, with the range that Wilcoxon's signed-rank test gives it.
 pub fn change(ours: &[f64], base: &[f64]) -> Option<Change> {

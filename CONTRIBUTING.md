@@ -122,8 +122,8 @@ budget is measured, and how a new adapter adds its sample project, is in
 
 `spul-bench compare` judges a change as CI does: it measures your checkout
 and its base in turn, and says which budgets the change breaks. The base
-needs a checkout and a release build of its own. Keep
-the two alike: packages installed in only one of them make it slower.
+needs a checkout and a release build of its own. Keep the two alike: packages
+installed in only one of them make it slower.
 
 ```sh
 git worktree add ../spul-base "$(git merge-base HEAD origin/trunk)"
@@ -132,8 +132,9 @@ git worktree add ../spul-base "$(git merge-base HEAD origin/trunk)"
 ```
 
 A time is `unclear` when the samples are too noisy to say which side of its
-margin it is on. More samples are then taken, twice at most, and judged with the
-first ones. If it is still unclear, that is neither a pass nor a fail.
+margin it is on. More samples are then taken, twice at most and for about two
+minutes in a run, and judged with the first ones. If it is still unclear, that
+is neither a pass nor a fail.
 
 `spul-bench nightly` judges the files that `measure --out` wrote against the
 limits. `spul-bench ci-job` adds how long a CI run's slowest Linux job took.
