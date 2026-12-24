@@ -491,16 +491,16 @@ fn wait_for_exit(pid: u32, limit: Duration) -> bool {
 
 /// Sends a signal to a browser Spul drove, and to nothing else: a pid
 /// that no longer names one (it exited and was reused) is left alone.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn signal(pid: u32, name: &str) {
-    if !looks_like_a_driven_browser(pid) {
-        return;
-    }
     #[cfg(unix)]
-    let _ = std::process::Command::new("kill")
-        .args([format!("-{name}"), pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if looks_like_a_driven_browser(pid) {
+        let _ = std::process::Command::new("kill")
+            .args([format!("-{name}"), pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Whether a process is still running (a zombie has exited).
@@ -557,7 +557,7 @@ fn looks_like_a_driven_browser(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn looks_like_a_driven_browser(_pid: u32) -> bool {
     true
 }

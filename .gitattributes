@@ -1,3 +1,7 @@
+# The same bytes on every system: the contract tests, the hashes in the build
+# graph and the bundled probes compare them.
+* text=auto eol=lf
+
 # spul init writes these: reviews show them folded.
 /.agents/skills/spul-*/** linguist-generated
 /.claude/skills/spul-*/** linguist-generated
