@@ -267,14 +267,92 @@ mod tests {
         assert_eq!(led("new"), copy.path().join("new"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_led_however_windows_spells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, copy) = (dir.path().join("My App"), dir.path().join("Copy"));
+        for d in ["My App/tools", "My App/target", "Copy/tools"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let link = dir.path().join("link");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &root])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let lead = Lead::new(&root, &copy, &[]);
+        let led = |name: &str, text: &str| {
+            let led = lead.value(OsStr::new(name), OsStr::new(text));
+            led.into_string().unwrap()
+        };
+        let ways: [fn(&str) -> String; 3] = [
+            |path| path.to_owned(),
+            |path| path.replace('\\', "/"),
+            |path| path.replace('\\', "\\\\"),
+        ];
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        for way in ways {
+            let (root, copy, link) = (way(&text(&root)), way(&text(&copy)), way(&text(&link)));
+            let sep = &way("\\");
+            for from in [&root, &root.to_uppercase(), &root.to_lowercase(), &link] {
+                let said = format!("{from}{sep}new{sep}a.txt;{from}");
+                let wanted = format!("{copy}{sep}new{sep}a.txt;{copy}");
+                assert_eq!(led("OUT", &said), wanted);
+            }
+            let other = format!("{root}-2{sep}a.txt");
+            assert_eq!(led("OUT", &other), other);
+        }
+        let url = |path: &Path| format!("file:///{}", text(path).replace('\\', "/"));
+        for from in [&root, &link] {
+            assert_eq!(led("OUT", &url(from)), url(&copy));
+        }
+        // What Windows calls its list of programs, with one not copied.
+        let list = format!(
+            "{};{}",
+            text(&root.join("target")),
+            text(&root).to_lowercase() + "/TOOLS"
+        );
+        let wanted = format!(
+            "{};{}",
+            text(&root.join("target")),
+            text(&copy.join("tools"))
+        );
+        assert_eq!(led("Path", &list), wanted);
+    }
+
+    /// Windows has one variable, whatever the case of its name.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_command_is_given_wins_over_what_it_inherits_in_another_case() {
+        let root = std::env::var("USERPROFILE").unwrap();
+        let lead = Lead::new(Path::new(&root), Path::new("C:\\copy"), &[]);
+        let mut cmd = Command::new("true");
+        cmd.env("UserProfile", "D:\\mine");
+        lead.apply(&mut cmd);
+        let of = |cmd: &Command| {
+            let mut all = cmd.get_envs();
+            let is = |name: &OsStr| name.eq_ignore_ascii_case("userprofile");
+            all.find(|(n, _)| is(n)).unwrap().1.unwrap().to_owned()
+        };
+        assert_eq!(of(&cmd), "D:\\mine");
+    }
+
     #[test]
     fn what_a_command_is_given_and_inherits_names_the_copy() {
-        let lead = Lead::new(Path::new("/r/app"), Path::new("/c"), &[]).set("SPUL_URL", "none");
+        let [r, c] = if cfg!(windows) {
+            ["C:/r", "C:/c"]
+        } else {
+            ["/r", "/c"]
+        };
+        let root = format!("{r}/app");
+        let lead = Lead::new(Path::new(&root), Path::new(c), &[]).set("SPUL_URL", "none");
         let mut cmd = Command::new("true");
-        cmd.current_dir("/c/web")
-            .env("OUT_DIR", "/r/app/data")
-            .env("DATABASE_URL", "file:/r/app/db.sqlite?mode=rw")
-            .env("OTHER", "/r/app-2/data")
+        cmd.current_dir(format!("{c}/web"))
+            .env("OUT_DIR", format!("{r}/app/data"))
+            .env("DATABASE_URL", format!("file:{r}/app/db.sqlite?mode=rw"))
+            .env("OTHER", format!("{r}/app-2/data"))
             .env("SPUL_URL", "ws://here")
             .env_remove("GONE");
         lead.apply(&mut cmd);
@@ -283,10 +361,13 @@ mod tests {
             let (_, value) = all.find(|(n, _)| *n == name).unwrap();
             value.map(|v| v.to_string_lossy().into_owned())
         };
-        assert_eq!(of("OUT_DIR").unwrap(), "/c/data");
-        assert_eq!(of("DATABASE_URL").unwrap(), "file:/c/db.sqlite?mode=rw");
-        assert_eq!(of("OTHER").unwrap(), "/r/app-2/data");
-        assert_eq!(of("PWD").unwrap(), "/c/web");
+        assert_eq!(of("OUT_DIR").unwrap(), format!("{c}/data"));
+        assert_eq!(
+            of("DATABASE_URL").unwrap(),
+            format!("file:{c}/db.sqlite?mode=rw")
+        );
+        assert_eq!(of("OTHER").unwrap(), format!("{r}/app-2/data"));
+        assert_eq!(of("PWD").unwrap(), format!("{c}/web"));
         assert_eq!(of("SPUL_URL").unwrap(), "none");
         assert_eq!(of("GONE"), None);
     }

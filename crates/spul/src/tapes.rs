@@ -175,7 +175,7 @@ mod tests {
         }
         let found: Vec<_> = find(&[root.to_path_buf()])
             .into_iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| shown(root, &p))
             .collect();
         assert_eq!(
             found,
