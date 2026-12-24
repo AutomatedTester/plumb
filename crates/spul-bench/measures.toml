@@ -1,0 +1,47 @@
+# How each budget in budgets.toml is measured, by its id. A new adapter adds
+# its sample project here, with a budget for it there.
+#
+# kind says what is done, and the unit in budgets.toml what is read off it:
+#   session  starts a session on a warm browser
+#   tap      taps a button until the page has settled; count reads the browser
+#            round trips of a tap instead of its time
+#   edit     changes a file, then runs the tests the change affects, on a warm
+#            daemon. find and replace are the edit, with {n} for a number that
+#            is new each time, so that no earlier pass answers for it
+#   idle     runs `spul test --affected` when nothing has changed, on a
+#            generated npm workspace
+#   size     adds up files
+
+[session-start]
+kind = "session"
+
+[tap-to-settled]
+kind = "tap"
+
+[tap-round-trips]
+kind = "tap"
+
+[edit-to-component-result]
+kind = "edit"
+file = "liveview/src/badge.ts"
+find = "class: `outcome "
+replace = "class: `edit-{n} outcome "
+tests = "component:outcome-badge"
+
+[edit-to-npm-result]
+kind = "edit"
+sample = "npm"
+file = "price/price.js"
+find = "EDITION = 0"
+replace = "EDITION = {n}"
+tests = "npm:@sample/price"
+
+[idle-affected]
+kind = "idle"
+packages = 200
+tests = 25
+modules = 10
+
+[web-probe-size]
+kind = "size"
+files = ["probe/web/generated/idle.js", "probe/web/generated/clock.js", "probe/web/generated/tree.js"]

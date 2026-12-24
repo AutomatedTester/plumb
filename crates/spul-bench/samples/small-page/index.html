@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Mugs</title>
+  </head>
+  <body>
+    <main>
+      <h1>Mugs</h1>
+      <ul>
+        <li>Enamel mug</li>
+        <li>Glass mug</li>
+        <li>Travel mug</li>
+      </ul>
+      <button type="button">Add to cart</button>
+      <p role="status" aria-label="0 in cart">0 in cart</p>
+    </main>
+    <script>
+      let count = 0;
+      document.querySelector("button").addEventListener("click", () => {
+        const status = document.querySelector("[role=status]");
+        status.textContent = `${++count} in cart`;
+        status.setAttribute("aria-label", status.textContent);
+      });
+    </script>
+  </body>
+</html>

@@ -100,6 +100,22 @@ pull request that touches the skills or their scenarios, and each night. A small
 macOS job runs `spul test --filter spul-act` in real Chrome, because typing
 selects a field's text with Command+A on a Mac.
 
+### Speed budgets
+
+`budgets.toml` says how fast Spul has to be (`spec/performance.md`), and
+`spul-bench` measures it:
+
+```sh
+cargo build --release -p spul -p spul-bench
+./target/release/spul-bench measure                      # everything, minutes
+./target/release/spul-bench measure tap-to-settled --on chrome
+```
+
+It edits files in this repository to time an edit, and puts them back. Keep
+the machine quiet while it runs. `--out FILE` keeps the results. How each
+budget is measured, and how a new adapter adds its sample project, is in
+`crates/spul-bench/measures.toml`.
+
 ### Spul on Spul, as you write
 
 `spul watch` hashes the build graph every half second (`--interval MS`
@@ -244,6 +260,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/spul-browser/tests/wdio
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/spul-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/spul-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
+| `crates/spul-bench`, `budgets.toml` | Speed: the budgets Spul keeps to, and what measures them |
 | `crates/spul-mcp` | MCP server: one tool per protocol method |
 | `skills`, `crates/spul-skills` | Agent skills: the skills, subagents and AGENTS.md block Spul ships, and what checks and writes them out |
 | `.agents`, `.claude`, the block in `AGENTS.md` | Written by `spul init` from `skills`: change them there, then run it again |
