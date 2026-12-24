@@ -12,9 +12,3 @@ jobs:
     uses: ./.github/workflows/windows.yml
     with:
       browser: chrome
-  execve:
-    runs-on: windows-latest
-    steps:
-      - shell: bash
-        run: |
-          python -I -c "import os, sys; os.execve(sys.executable, [sys.executable, '-c', 'print(1)'], dict(os.environ))"; echo "plain execve: $?"
