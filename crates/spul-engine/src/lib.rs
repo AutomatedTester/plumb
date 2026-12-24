@@ -342,21 +342,22 @@ impl Wired {
         self.slices.start(&self.store, session, run, world).await
     }
 
-    /// How every run starts: now, at the commit checked out when no tracked
+    /// How a run with no browser to wait for starts: now, at the commit checked out when no tracked
     /// file has changed (otherwise the run is of no commit's code).
     pub(crate) async fn run_options(&self) -> RunOptions {
-        let root = self.root.clone();
-        let commit = tokio::task::spawn_blocking(move || {
-            spul_diverge::baseline::Git::new(root).clean_head()
-        })
-        .await
-        .ok()
-        .flatten();
+        let commit = self.commit().await;
         RunOptions {
             started_at: now_rfc3339(),
-            commit,
+            commit: commit.ok().flatten(),
             ..RunOptions::default()
         }
+    }
+
+    /// Asks git, from now on in the background, for the commit checked out
+    /// when no tracked file has changed.
+    fn commit(&self) -> tokio::task::JoinHandle<Option<String>> {
+        let git = spul_diverge::baseline::Git::new(self.root.clone());
+        tokio::task::spawn_blocking(move || git.clean_head())
     }
 
     /// Runs `work` on the driver off the async threads, recording each item
@@ -523,6 +524,10 @@ impl Engine for Wired {
             },
         };
         let building = key.is_some() && !saved;
+        // Git takes about as long as a warm browser does: neither waits for
+        // the other. After the key, so that an edit made while that was
+        // worked out leaves the run of no commit.
+        let commit = self.commit();
         let run = RunOptions {
             test: if building || forked {
                 None
@@ -530,7 +535,8 @@ impl Engine for Wired {
                 session.test.clone()
             },
             dep_hash: self.dep_hash_of(session),
-            ..self.run_options().await
+            started_at: now_rfc3339(),
+            ..RunOptions::default()
         };
         // The session that builds a snapshot has the snapshot's own tape,
         // `<package>::snapshot <name>`, so the test's tape holds only the
@@ -543,7 +549,7 @@ impl Engine for Wired {
             _ => session.test.clone(),
         };
         self.browsers
-            .start(&self.store, session, run, world, tape.as_deref())
+            .start(&self.store, session, run, commit, world, tape.as_deref())
             .await?;
         let Some(key) = key else { return Ok(None) };
         if saved {
@@ -757,6 +763,7 @@ impl Engine for Wired {
                 ),
             );
         }
+        self.browsers.framed(&params.run).await;
         let query = Query {
             streams: params.streams.clone(),
             from_seq: params.from_seq,
@@ -767,6 +774,9 @@ impl Engine for Wired {
     }
 
     async fn diverge(&self, params: &DivergeParams) -> EngineResult<DivergeResult> {
+        for run in std::iter::once(&params.run).chain(&params.baseline) {
+            self.browsers.framed(run).await;
+        }
         let (store, root, params) = (self.store.clone(), self.root.clone(), params.clone());
         tokio::task::spawn_blocking(move || diverge(&store, &root, &params))
             .await

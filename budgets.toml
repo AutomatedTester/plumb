@@ -56,7 +56,7 @@ sample = "liveview"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
-limit = { chrome = 76, firefox = 79 }
+limit = { chrome = 73, firefox = 76 }
 
 [budgets.slice-reset]
 measures = "End a session on a slice and start the next, on databases as new"
@@ -118,7 +118,7 @@ sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "count"
 gate = "exact"
-limit = 11
+limit = 7
 
 [budgets.tap-to-settled]
 measures = "One tap on its own to a settled page, small page"

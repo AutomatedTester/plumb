@@ -631,6 +631,16 @@ impl Driving<'_> {
 
     /// Calls the probe hook in one browsing context.
     async fn probe_call_in(&self, context: &str, command: &Value) -> ToolResult<Value> {
+        Ok(self.probe_call_from_in(context, command).await?.1)
+    }
+
+    /// Calls the probe hook in one browsing context, and says which document
+    /// replied: the realm the call ran in.
+    async fn probe_call_from_in(
+        &self,
+        context: &str,
+        command: &Value,
+    ) -> ToolResult<(Option<String>, Value)> {
         let result = self
             .bidi
             .command("script.callFunction", probe_call_params(context, command))
@@ -646,7 +656,9 @@ impl Driving<'_> {
         let text = result["result"]["value"]
             .as_str()
             .ok_or_else(|| internal(format!("the probe's reply is not JSON text: {result}")))?;
-        serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))
+        let reply =
+            serde_json::from_str(text).map_err(|e| internal(format!("the probe's reply: {e}")))?;
+        Ok((result["realm"].as_str().map(str::to_owned), reply))
     }
 }
 
@@ -658,9 +670,9 @@ impl Browser {
         let bidi = BidiClient::connect(&server.url).await?;
         let probe =
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
-        let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
         let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
         let opened = Opened::of(&bidi, DEFAULT_USER_CONTEXT);
+        let input = crate::input::Router::of(&bidi, DEFAULT_USER_CONTEXT);
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
@@ -682,6 +694,7 @@ impl Browser {
                 ))
             })?
             .to_owned();
+        let navigations = Navigations::of_context(&bidi, options.browser, &context);
         bidi.command(
             "session.subscribe",
             json!({"events": session_events(options.browser), "contexts": [context]}),
@@ -694,10 +707,10 @@ impl Browser {
             bidi,
             context,
             probe,
-            navigations,
+            navigations: Mutex::new(navigations),
             realms,
             opened,
-            input: crate::input::Router::default(),
+            input,
             browser,
             server,
         })
@@ -766,7 +779,44 @@ pub struct Tab {
     realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     opened: Opened,
     input: crate::input::Router,
+    left: Leftovers,
     closed: bool,
+}
+
+/// What a tab asked of the browser that outlives its user context. Firefox
+/// goes through all of it for each new subscription and preload script, so a
+/// browser that keeps it gets slower with every tab it has had.
+#[derive(Debug, Default)]
+struct Leftovers(std::sync::Mutex<Left>);
+
+#[derive(Debug, Default)]
+struct Left {
+    subscriptions: Vec<String>,
+    preloads: Vec<String>,
+}
+
+impl Leftovers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Left> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes the subscription that `session.subscribe` answered with.
+    fn subscribed(&self, answer: &Value) {
+        let id = answer["subscription"].as_str().map(str::to_owned);
+        self.lock().subscriptions.extend(id);
+    }
+
+    /// Takes it all out of the browser, without waiting for that.
+    fn clear(&self, bidi: &BidiClient) {
+        let left = std::mem::take(&mut *self.lock());
+        if !left.subscriptions.is_empty() {
+            let ids = json!({"subscriptions": left.subscriptions});
+            bidi.send_and_forget("session.unsubscribe", ids);
+        }
+        for id in left.preloads {
+            bidi.send_and_forget("script.removePreloadScript", json!({"script": id}));
+        }
+    }
 }
 
 impl Browser {
@@ -795,29 +845,32 @@ impl Browser {
             navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
             realms: realms(&self.bidi, &user_context),
             opened: Opened::of(&self.bidi, &user_context),
+            input: crate::input::Router::of(&self.bidi, &user_context),
             user_context,
             context: String::new(),
-            input: crate::input::Router::default(),
+            left: Leftovers::default(),
             closed: false,
         };
-        let opened = self
-            .bidi
-            .command(
-                "browsingContext.create",
-                json!({"type": "tab", "userContext": tab.user_context}),
-            )
-            .await?;
+        // Asked for together, as each takes the browser a while: a user
+        // context can be listened to before it has a tab.
+        let create = self.bidi.command(
+            "browsingContext.create",
+            json!({"type": "tab", "userContext": tab.user_context}),
+        );
+        // One command, not two: Firefox takes about 10 ms over each.
+        let mut events = session_events(self.kind);
+        events.push(CONTEXT_CREATED);
+        let subscribe = self.bidi.command(
+            "session.subscribe",
+            json!({"events": events, "userContexts": [tab.user_context]}),
+        );
+        let (subscribed, opened) = tokio::join!(subscribe, create);
+        tab.left.subscribed(&subscribed?);
+        let opened = opened?;
         tab.context = opened["context"]
             .as_str()
             .ok_or_else(|| internal(format!("browsingContext.create named no context: {opened}")))?
             .to_owned();
-        self.bidi
-            .command(
-                "session.subscribe",
-                json!({"events": session_events(self.kind), "userContexts": [tab.user_context]}),
-            )
-            .await?;
-        watch_for_tabs(&self.bidi, &tab.user_context).await?;
         Ok(tab)
     }
 }
@@ -843,8 +896,21 @@ impl Tab {
         &self.context
     }
 
+    /// Asks for the events a [`Recorder`](crate::record::Recorder) needs of
+    /// this tab, until it closes.
+    pub async fn record(&self) -> ToolResult<()> {
+        let subscribed = crate::record::subscribe(self.bidi(), &self.context).await?;
+        self.left.subscribed(&subscribed);
+        Ok(())
+    }
+
+    /// The ids of the subscriptions the tab made, which go when it closes.
+    pub fn subscriptions(&self) -> Vec<String> {
+        self.left.lock().subscriptions.clone()
+    }
+
     /// Removes the tab's user context, which closes the tab and discards
-    /// its cookies and storage.
+    /// its cookies and storage. Its subscriptions and preload scripts go too.
     pub async fn close(mut self) -> ToolResult<()> {
         self.bidi()
             .command(
@@ -853,12 +919,14 @@ impl Tab {
             )
             .await?;
         self.closed = true;
+        self.left.clear(self.bidi());
         Ok(())
     }
 
     fn driving(&self) -> Driving<'_> {
         Driving {
             bidi: self.browser.bidi(),
+            left: Some(&self.left),
             context: &self.context,
             scope: json!({"userContexts": [self.user_context]}),
             probe: &self.probe,
@@ -877,6 +945,7 @@ impl Drop for Tab {
                 "browser.removeUserContext",
                 json!({"userContext": self.user_context}),
             );
+            self.left.clear(&self.browser.bidi);
         }
     }
 }
@@ -1043,7 +1112,7 @@ fn realms(bidi: &BidiClient, user_context: &str) -> Mutex<mpsc::UnboundedReceive
 }
 
 /// The event that says a tab, a window or a frame was made.
-const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
+pub(crate) const CONTEXT_CREATED: &str = "browsingContext.contextCreated";
 
 /// Whether tabs or windows have opened in a user context beside the one its
 /// session drives.
@@ -1095,7 +1164,7 @@ enum Tabs {
     Known,
 }
 
-/// Asks for the events [`Opened`] reads. They are about contexts other than
+/// Asks for the events [`Opened`] and the input's router read. They are about contexts other than
 /// the one a session drives, so it takes the whole user context.
 async fn watch_for_tabs(bidi: &BidiClient, user_context: &str) -> ToolResult<()> {
     bidi.command(
@@ -1108,7 +1177,7 @@ async fn watch_for_tabs(bidi: &BidiClient, user_context: &str) -> ToolResult<()>
 
 /// The user context an event's `params` or `source` names. A browser that
 /// names none is taken to mean the default one.
-fn user_context_of(from: &Value) -> &str {
+pub(crate) fn user_context_of(from: &Value) -> &str {
     from["userContext"].as_str().unwrap_or(DEFAULT_USER_CONTEXT)
 }
 
@@ -1346,6 +1415,8 @@ async fn try_start_driver(
 /// and the queue of its probe's messages.
 struct Driving<'a> {
     bidi: &'a BidiClient,
+    /// Where to note what outlives the tab, if its browser does.
+    left: Option<&'a Leftovers>,
     context: &'a str,
     /// Where preload scripts run: the context and its frames, or a whole
     /// user context (popups included).
@@ -1386,20 +1457,31 @@ impl Driving<'_> {
                 params
             })
             .await?;
-        result["script"]
+        let id = result["script"]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| internal(format!("addPreloadScript returned no script id: {result}")))
+            .ok_or_else(|| internal(format!("addPreloadScript returned no script id: {result}")))?;
+        if let Some(left) = self.left {
+            left.lock().preloads.push(id.clone());
+        }
+        Ok(id)
     }
 
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
         self.probe_call_in(self.context, &command).await
     }
 
+    async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+        self.probe_call_from_in(self.context, &command).await
+    }
+
     async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
         self.bidi
             .command("script.removePreloadScript", json!({"script": id}))
             .await?;
+        if let Some(left) = self.left {
+            left.lock().preloads.retain(|known| known != id);
+        }
         Ok(())
     }
 
@@ -1589,6 +1671,9 @@ macro_rules! drive_session {
             async fn probe_call(&self, command: Value) -> ToolResult<Value> {
                 self.driving().probe_call(command).await
             }
+            async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+                self.driving().probe_call_from(command).await
+            }
             async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
                 self.driving().remove_preload_script(id).await
             }
@@ -1636,6 +1721,7 @@ impl Browser {
     fn driving(&self) -> Driving<'_> {
         Driving {
             bidi: &self.bidi,
+            left: None,
             context: &self.context,
             scope: json!({"contexts": [self.context]}),
             probe: &self.probe,

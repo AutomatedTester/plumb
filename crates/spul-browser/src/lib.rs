@@ -33,6 +33,13 @@ pub trait BrowserSession: Send + Sync {
     async fn add_preload_script(&self, source: &str) -> ToolResult<String>;
     /// Sends a probe command to the page and returns its reply.
     async fn probe_call(&self, command: Value) -> ToolResult<Value>;
+    /// Like [`probe_call`](Self::probe_call), with the document that
+    /// replied, named as [`document`](Self::document) does. By default it
+    /// asks for the document first, in a call of its own.
+    async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+        let document = self.document().await?;
+        Ok((document, self.probe_call(command).await?))
+    }
     /// Unregisters a script [`add_preload_script`](Self::add_preload_script)
     /// returned the id of. Pages already loaded keep it; new ones do not
     /// run it.
