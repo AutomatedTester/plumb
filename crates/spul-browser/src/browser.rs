@@ -1891,7 +1891,7 @@ mod tests {
         assert_eq!(
             caps,
             json!({"alwaysMatch": {"goog:chromeOptions": {
-                "args": ["--lang=fr", "--headless=new", "--no-sandbox"],
+                "args": ["--lang=fr", "--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"],
                 "binary": "/opt/chrome"
             }}})
         );
@@ -1911,12 +1911,12 @@ mod tests {
         );
         assert_eq!(
             caps["firstMatch"][0]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]}),
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]}),
             "Spul's configured Chrome wins over a client's binary"
         );
         assert_eq!(
             caps["firstMatch"][1]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]})
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]})
         );
     }
 
