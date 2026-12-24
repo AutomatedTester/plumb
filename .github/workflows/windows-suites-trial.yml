@@ -42,16 +42,23 @@ jobs:
         run: |
           npm run build > out/npmbuild.log 2>&1; echo "npm run build: $?" | tee -a out/said.txt
           timeout 400 ./target/release/spul build npm:@spul/probe-node npm:@spul/checkout py:checkout-pricing py:spul-probe > out/spul-build.log 2>&1; echo "spul build: $?" | tee -a out/said.txt
-      - name: Who holds the project
+      # npm's own shell, cmd.exe, as nothing here sets another.
+      - name: The suites
+        if: ${{ !cancelled() }}
         run: |
           set +e
-          curl -sSfLo "$RUNNER_TEMP/h.zip" https://download.sysinternals.com/files/Handle.zip; unzip -q "$RUNNER_TEMP/h.zip" -d "$RUNNER_TEMP/h"
-          export HANDLE64="$(cygpath -w "$RUNNER_TEMP/h/handle64.exe")"
-          cd examples/checkout
-          one() { timeout 200 node --test --test-force-exit --test-name-pattern="Spul builds and tests" test/project.test.ts > ../../out/$1.log 2>&1; echo "$1: $?" | tee -a ../../out/said.txt; }
-          one killed1; one killed2
-          export TRIAL_POLITE=1; one polite1; one polite2
-          cat ../../out/{killed,polite}*.log | cut -c1-300
+          t() { local n=$1 s=$2; shift 2; timeout $s "$@" > "out/$n.log" 2>&1; echo "$n: $?" | tee -a out/said.txt; grep -aE '^# (tests|pass|fail|cancelled|todo) |^not ok' "out/$n.log"; }
+          t e2e 600 npm test -w e2e
+          (cd examples/checkout && mkdir -p out && t checkout-unit 500 node --test --test-force-exit --test-timeout=240000 "test/**/*.test.ts"; mv out/* ../../out/ 2>/dev/null)
+          t checkout-e2e 600 npm run e2e -w @spul/checkout
+      - name: The speed tool
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          timeout 700 cargo test --release -p spul-bench --no-fail-fast -- --test-threads=2 > out/bench.log 2>&1; echo "bench tests: $?" | tee -a out/said.txt
+          grep -aE '^test |panicked' out/bench.log
+          timeout 200 ./target/release/spul-bench measure warm-memory tap-to-settled edit-to-npm-result web-probe-size --on chrome --samples 3 > out/measure.log 2>&1; echo "measure: $?" | tee -a out/said.txt
+          cat out/measure.log
       - name: What was left
         if: always()
         run: |

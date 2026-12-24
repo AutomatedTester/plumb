@@ -61,8 +61,7 @@ export interface DaemonOptions {
  * stops, and gives the address it listens on. */
 export async function startDaemon(path: string, children: ChildProcess[], options: DaemonOptions = {}): Promise<string> {
   const { cwd, command = "up", args = [], env = process.env } = options;
-  const polite = command === "up" && !!process.env["TRIAL_POLITE"];
-  const child = spawn(path, [command, "--listen", "127.0.0.1:0", ...(polite ? ["--until-stdin-closes"] : []), ...args], { cwd, env, stdio: [polite ? "pipe" : "ignore", "pipe", "inherit"] });
+  const child = spawn(path, [command, "--listen", "127.0.0.1:0", ...args], { cwd, env, stdio: ["ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
