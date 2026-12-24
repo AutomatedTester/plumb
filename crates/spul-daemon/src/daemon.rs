@@ -21,7 +21,7 @@ use spul_protocol::{
         SessionNewResult, SessionPromoteParams, SessionPromoteResult, SessionRef, SessionSnapshot,
         TimelineQueryParams, TreeGetParams, TreeOp,
     },
-    timeline::Event,
+    timeline::{Event, Stream},
 };
 
 use crate::{
@@ -37,7 +37,7 @@ struct Entry {
     session: Session,
     /// Held for the length of each call on this session, so calls on one
     /// session never interleave. Calls on different sessions run side by side.
-    turn: tokio::sync::Mutex<()>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     /// Set, while holding `turn`, once the session has ended. A call that
     /// found this entry before `session.end` removed it sees this after
     /// taking its turn, and stops.
@@ -231,7 +231,7 @@ impl Daemon {
             let snapshot = engine.session_started(&started).await?;
             let entry = Arc::new(Entry {
                 session: started,
-                turn: tokio::sync::Mutex::new(()),
+                turn: Arc::default(),
                 ended: AtomicBool::new(false),
                 steps: Mutex::new(Vec::new()),
                 start: snapshot
@@ -915,7 +915,7 @@ impl Daemon {
             Handle::Frame { run, seq } => {
                 let query = TimelineQueryParams {
                     run,
-                    streams: Some(vec![spul_protocol::timeline::Stream::Frame]),
+                    streams: Some(vec![Stream::Frame]),
                     from_seq: Some(seq),
                     to_seq: Some(seq),
                     max_bytes: None,
@@ -1070,7 +1070,7 @@ impl Daemon {
         method: Method,
         params: Value,
     ) -> EngineResult<Value> {
-        let _turn = entry.turn.lock().await;
+        let turn = entry.turn.clone().lock_owned().await;
         if entry.ended.load(Ordering::SeqCst) {
             return Err(unknown_session(&entry.session.id));
         }
@@ -1092,7 +1092,7 @@ impl Daemon {
             Err(e)
                 if method == Method::ComponentMount && e.data.kind == ErrorKind::NotActionable =>
             {
-                step.end = self.last_seq(&entry).await;
+                step.end = last_seq(&*self.engine, &entry, method).await;
                 step.failed = true;
                 entry.steps.lock().expect("steps lock").push(step);
                 return Err(e);
@@ -1101,9 +1101,18 @@ impl Daemon {
         };
         if promote::kept(method, &result) {
             if step.replayed() {
-                step.end = self.last_seq(&entry).await;
+                // The engine may still be recording the call, such as the
+                // frame of an action, which the reply does not wait for.
+                // The session's next call does: it gets its turn after this.
+                let engine = self.engine.clone();
+                tokio::spawn(async move {
+                    step.end = last_seq(&*engine, &entry, method).await;
+                    entry.steps.lock().expect("steps lock").push(step);
+                    drop(turn);
+                });
+            } else {
+                entry.steps.lock().expect("steps lock").push(step);
             }
-            entry.steps.lock().expect("steps lock").push(step);
         }
         if method == Method::HttpSend {
             // Only now: a request that was sent is a step of the session,
@@ -1112,30 +1121,6 @@ impl Daemon {
             return self.http_reply(result, budget.unwrap_or(DEFAULT_MAX_BYTES));
         }
         Ok(result)
-    }
-
-    /// The seq of the last event the session's run has recorded, reading
-    /// only what is new since the last step. `None` where the engine
-    /// cannot say.
-    async fn last_seq(&self, entry: &Entry) -> Option<u64> {
-        let from = *entry.next_seq.lock().expect("seq lock");
-        let query = TimelineQueryParams {
-            run: entry.session.run.clone(),
-            streams: None,
-            from_seq: Some(from),
-            to_seq: None,
-            max_bytes: None,
-        };
-        let events = self.engine.events(&query).await.ok()?;
-        match events.last() {
-            Some(e) => {
-                *entry.next_seq.lock().expect("seq lock") = e.seq + 1;
-                Some(e.seq)
-            }
-            // Nothing new: it ends where the step before it did, or, as
-            // the first, before any event.
-            None => Some(from.saturating_sub(1)),
-        }
     }
 
     async fn dispatch_on(
@@ -1596,6 +1581,49 @@ fn events_reply(all: Vec<Event>, query: &TimelineQueryParams, budget: u64, read:
     reply
 }
 
+/// The seq of the last event the session's run has recorded, reading
+/// only what is new since the last step. `None` where the engine
+/// cannot say.
+async fn last_seq(engine: &dyn Engine, entry: &Entry, method: Method) -> Option<u64> {
+    let from = *entry.next_seq.lock().expect("seq lock");
+    let query = TimelineQueryParams {
+        run: entry.session.run.clone(),
+        streams: None,
+        from_seq: Some(from),
+        to_seq: None,
+        max_bytes: None,
+    };
+    let events = engine.events(&query).await.ok()?;
+    match ended_on(method, &events) {
+        Some(seq) => {
+            *entry.next_seq.lock().expect("seq lock") = seq + 1;
+            Some(seq)
+        }
+        // Nothing new: it ends where the step before it did, or, as
+        // the first, before any event.
+        None => Some(from.saturating_sub(1)),
+    }
+}
+
+/// The seq of the event a call of `method` ended on, of those recorded since
+/// the call before it. An action ends on its frame: what comes after that is
+/// not its own, such as a component that a build mounts again.
+fn ended_on(method: Method, events: &[Event]) -> Option<u64> {
+    let action = events
+        .iter()
+        .find(|e| e.stream == Stream::Action && e.body.get("intent").is_some());
+    if let (Method::ActPerform, Some(action)) = (method, action) {
+        let cause = action.seq.to_string();
+        let frame = events
+            .iter()
+            .find(|e| e.stream == Stream::Frame && e.cause.as_ref() == Some(&cause));
+        if let Some(frame) = frame {
+            return Some(frame.seq);
+        }
+    }
+    events.last().map(|e| e.seq)
+}
+
 /// Ends a session the session map no longer holds: once its last call
 /// finishes, keeps its run's steps for `session.fork`, then lets the
 /// engine release it.
@@ -1755,6 +1783,33 @@ mod tests {
         // The schema already accepted them, so the types and schema disagree.
         let e = decode::<SessionRef>(Method::SessionNew, json!({})).unwrap_err();
         assert_eq!(e.data.kind, ErrorKind::ToolError);
+    }
+
+    #[test]
+    fn an_action_ends_on_its_frame_whatever_a_build_mounted_around_it() {
+        let events: Vec<Event> = [
+            (4, "action", None, json!({"event": "component.mounted"})),
+            (5, "frame", Some("4"), json!({})),
+            (6, "action", None, json!({"intent": "tap"})),
+            (7, "tree", Some("6"), json!({})),
+            (8, "frame", Some("6"), json!({})),
+            (9, "action", None, json!({"event": "component.mounted"})),
+            (10, "frame", Some("9"), json!({})),
+        ]
+        .into_iter()
+        .map(|(seq, stream, cause, body)| {
+            let mut event = json!({"seq": seq, "t": 0, "stream": stream, "run": "r", "body": body});
+            if let Some(cause) = cause {
+                event["cause"] = json!(cause);
+            }
+            serde_json::from_value(event).unwrap()
+        })
+        .collect();
+        assert_eq!(ended_on(Method::ActPerform, &events), Some(8));
+        // One whose frame could not be taken, and any other call.
+        assert_eq!(ended_on(Method::ActPerform, &events[2..4]), Some(7));
+        assert_eq!(ended_on(Method::ComponentMount, &events[..2]), Some(5));
+        assert_eq!(ended_on(Method::ActPerform, &[]), None);
     }
 
     #[tokio::test]

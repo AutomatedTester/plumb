@@ -383,6 +383,12 @@ impl SessionGate {
         self.interceptor.verdicts().unrecorded()
     }
 
+    /// Stops gating a session that never started, so that nothing of it holds
+    /// the browser. No tape is written.
+    pub(crate) async fn abandon(self) {
+        let _ = self.interceptor.stop().await;
+    }
+
     /// Stops gating, and in record mode writes the test's tape.
     pub(crate) async fn finish(self) -> Finished {
         let verdicts = self.interceptor.verdicts();
@@ -659,6 +665,9 @@ impl spul_browser::BrowserSession for HeldInput<'_> {
     }
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
         self.browser.probe_call(command).await
+    }
+    async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+        self.browser.probe_call_from(command).await
     }
     async fn remove_preload_script(&self, id: &str) -> ToolResult<()> {
         self.browser.remove_preload_script(id).await

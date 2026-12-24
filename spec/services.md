@@ -82,6 +82,13 @@ A database (`Database`) is a Postgres database built by applying the files
 in `migrations` in name order. Spul runs one Postgres server for a slice
 and gives each service that names the database its URL.
 
+Each session has a server of its own, with the databases as their migrations
+leave them. A daemon may apply the migrations once and give each session a
+copy, until a migration changes. It does not when a migration reads another
+file or server, or writes the time. A row a migration inserts may still take
+its time or random id from a column's default, and then has the same value in
+every session given that copy.
+
 ### What Spul sets in a service
 
 Spul starts each service in the slice with its `env` and these variables,

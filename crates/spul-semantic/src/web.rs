@@ -19,7 +19,7 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
-use crate::TreeSource;
+use crate::{Look, TreeSource};
 
 /// The tree probe as a plain script that defines `var __spulTree`, whose
 /// `createTreeProbe` starts it.
@@ -91,11 +91,16 @@ struct Snapshot {
 
 #[async_trait]
 impl TreeSource for WebTree {
-    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
-        let reply = self.call(ProbeCommand::Snapshot).await?;
+    async fn look(&self) -> ToolResult<Look> {
+        let command = serde_json::to_value(ProbeCommand::Snapshot).map_err(internal)?;
+        let (document, reply) = self.browser.probe_call_from(command).await?;
         let Snapshot { version, root } = serde_json::from_value(reply.clone())
             .map_err(|e| internal(format!("the probe's snapshot {reply}: {e}")))?;
-        Ok((version, root))
+        Ok(Look {
+            document,
+            version,
+            root,
+        })
     }
 
     async fn hit_test(&self, x: f64, y: f64) -> ToolResult<Option<String>> {
