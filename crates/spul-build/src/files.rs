@@ -99,7 +99,7 @@ fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> Too
     Ok(())
 }
 
-fn io(path: &Path, e: std::io::Error) -> ToolError {
+pub(crate) fn io(path: &Path, e: std::io::Error) -> ToolError {
     ToolError::Internal(format!("cannot read {}: {e}", path.display()))
 }
 

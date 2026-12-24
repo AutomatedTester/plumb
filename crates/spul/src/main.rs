@@ -339,10 +339,27 @@ fn not_started(failure: Failure) -> u8 {
 }
 
 /// Tells the test scripts the daemon's `test.run` starts where it listens,
-/// so a promoted test in them opens its session on this daemon. Call it
-/// before any call is served, so no command is being spawned meanwhile.
+/// so a promoted test in them opens its session on this daemon, and what it
+/// was built as, so a suite that tests Spul itself can tell whether this is
+/// the one it is for. Call it before any call is served, so no command is
+/// being spawned meanwhile.
 fn tell_scripts(addr: SocketAddr) {
     std::env::set_var("SPUL_URL", format!("ws://{addr}"));
+    match build() {
+        Some(build) => std::env::set_var("SPUL_DAEMON_BUILD", build),
+        // Not one it inherited: that is another daemon's.
+        None => std::env::remove_var("SPUL_DAEMON_BUILD"),
+    }
+}
+
+/// What this program was built as: the size of its file and when it was
+/// written, in milliseconds since 1970. A copy that keeps the time (`cp -p`)
+/// is the same build. `e2e/src/daemon.ts` reads another's the same way.
+fn build() -> Option<String> {
+    let file = std::env::current_exe().ok()?.metadata().ok()?;
+    let written = file.modified().ok()?;
+    let written = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}-{}", file.len(), written.as_millis()))
 }
 
 /// Resolves when the process is asked to stop, by SIGTERM, SIGINT
