@@ -13,7 +13,7 @@ use spul_protocol::{
     timeline::{Event, Origin, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
-use spul_semantic::{Resolution, TreeSource};
+use spul_semantic::{Look, Resolution, TreeSource};
 use spul_timeline::{Hash, Query, TimelineReader, TimelineWriter};
 
 /// Builds a node with no children.
@@ -434,13 +434,17 @@ impl BrowserSession for FakePage {
 
 #[async_trait]
 impl TreeSource for FakePage {
-    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
+    async fn look(&self) -> ToolResult<Look> {
         let mut s = self.state.lock().unwrap();
         s.snapshots += 1;
         if let Some(r) = s.on_snapshot.pop_front() {
             r(&mut s);
         }
-        Ok((s.version, s.root.clone()))
+        Ok(Look {
+            document: None,
+            version: s.version,
+            root: s.root.clone(),
+        })
     }
     async fn hit_test(&self, x: f64, y: f64) -> ToolResult<Option<String>> {
         Ok(hit(&self.state.lock().unwrap().root, x, y))

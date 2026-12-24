@@ -27,11 +27,29 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
+/// A page's tree at one moment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
+    /// The document the tree is of, named as
+    /// [`BrowserSession::document`](spul_browser::BrowserSession::document)
+    /// does. Every page's tree starts at version 1, so the version alone
+    /// cannot tell a page from the one that took its place. `None` if the
+    /// source cannot tell.
+    pub document: Option<String>,
+    pub version: u64,
+    pub root: Node,
+}
+
 /// Where the tree comes from: in-page script, or the engine itself.
 #[async_trait]
 pub trait TreeSource: Send + Sync {
+    /// The whole current tree, its version and its page.
+    async fn look(&self) -> ToolResult<Look>;
     /// The whole current tree and its version.
-    async fn snapshot(&self) -> ToolResult<(u64, Node)>;
+    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
+        let look = self.look().await?;
+        Ok((look.version, look.root))
+    }
     /// The id of the deepest node a hit-test at this point returns, if any.
     async fn hit_test(&self, x: f64, y: f64) -> ToolResult<Option<String>>;
 }
@@ -44,7 +62,7 @@ const NI: ToolError = ToolError::NotImplemented("tree source");
 
 #[async_trait]
 impl TreeSource for Unimplemented {
-    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
+    async fn look(&self) -> ToolResult<Look> {
         Err(NI)
     }
     async fn hit_test(&self, _: f64, _: f64) -> ToolResult<Option<String>> {

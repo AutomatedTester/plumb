@@ -19,14 +19,18 @@
 //! supported. Neither are transformed or zoomed frames, whose points are
 //! not scaled.
 
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 use serde_json::{json, Value};
 use spul_protocol::tool::ToolResult;
+use tokio::sync::mpsc;
 
 use crate::{
-    bidi::BidiClient,
-    browser::{internal, remote_value_to_json},
+    bidi::{BidiClient, BidiEvent},
+    browser::{internal, remote_value_to_json, user_context_of, CONTEXT_CREATED},
 };
 
 /// The sandbox the routing scripts run in, out of the page's reach.
@@ -131,13 +135,46 @@ fn shift(actions: &mut Value, (dx, dy): (f64, f64)) {
 
 /// Where input goes in one top-level context, remembering which frame the
 /// pointer is in.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Router {
     /// The frame the pointer was last moved into, if not the top.
     pointer: Mutex<Option<String>>,
+    /// The frames made since this was last asked.
+    made: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
+    /// Whether any was made before that.
+    frames: AtomicBool,
 }
 
 impl Router {
+    /// A router for a session in `user_context`, made before the session
+    /// subscribes to [`CONTEXT_CREATED`].
+    pub(crate) fn of(bidi: &BidiClient, user_context: &str) -> Self {
+        let user_context = user_context.to_owned();
+        let made = bidi.events_where(move |e| {
+            e.method == CONTEXT_CREATED
+                && !e.params["parent"].is_null()
+                && user_context_of(&e.params) == user_context
+        });
+        Router {
+            pointer: Mutex::default(),
+            made: Mutex::new(made),
+            frames: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the session has ever had a frame. One that has not is not
+    /// asked where its frames are, which saves a round trip for each input.
+    /// The browser tells of a frame before it answers anything asked after
+    /// the frame was made, so a frame that a tree or a hit-test has seen is
+    /// known here.
+    fn any_frames(&self) -> bool {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        while made.try_recv().is_ok() {
+            self.frames.store(true, Ordering::Relaxed);
+        }
+        self.frames.load(Ordering::Relaxed)
+    }
+
     /// Forgets the pointer's frame, as when the top document is replaced.
     pub(crate) fn reset(&self) {
         self.set_pointer(None);
@@ -157,6 +194,7 @@ impl Router {
     ) -> ToolResult<(String, Value)> {
         match aim(&actions) {
             Aim::Top => Ok((top.to_owned(), actions)),
+            _ if !self.any_frames() => Ok((top.to_owned(), actions)),
             Aim::Pointer => {
                 let frame = self
                     .pointer
