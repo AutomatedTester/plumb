@@ -670,7 +670,6 @@ impl Browser {
         let bidi = BidiClient::connect(&server.url).await?;
         let probe =
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
-        let navigations = Mutex::new(Navigations::of(&bidi, options.browser));
         let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
         let opened = Opened::of(&bidi, DEFAULT_USER_CONTEXT);
         let input = crate::input::Router::of(&bidi, DEFAULT_USER_CONTEXT);
@@ -695,6 +694,7 @@ impl Browser {
                 ))
             })?
             .to_owned();
+        let navigations = Navigations::of_context(&bidi, options.browser, &context);
         bidi.command(
             "session.subscribe",
             json!({"events": session_events(options.browser), "contexts": [context]}),
@@ -707,7 +707,7 @@ impl Browser {
             bidi,
             context,
             probe,
-            navigations,
+            navigations: Mutex::new(navigations),
             realms,
             opened,
             input,
