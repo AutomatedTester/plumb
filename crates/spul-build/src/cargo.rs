@@ -136,6 +136,7 @@ impl Cargo {
         let nextest = Command::new(&cargo.cargo)
             .args(["nextest", "--version"])
             .current_dir(&cargo.root)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
