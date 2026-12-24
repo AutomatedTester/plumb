@@ -507,7 +507,7 @@ fn a_module_linked_from_outside_the_repository_fails_the_build() {
     let r = t.path();
     let outside = tempfile::tempdir().unwrap();
     write(outside.path(), "secret.ts", "export const h = 1;\n");
-    std::os::unix::fs::symlink(
+    make_link(
         outside.path().join("secret.ts"),
         r.join("web/src/linked.ts"),
     )
@@ -569,7 +569,7 @@ fn with_esbuild(r: &Path) {
     );
     fs::create_dir_all(r.join("node_modules")).unwrap();
     for dir in ["esbuild", "@esbuild"] {
-        std::os::unix::fs::symlink(
+        make_link(
             ours.join(dir).canonicalize().unwrap(),
             r.join("node_modules").join(dir),
         )
@@ -784,7 +784,7 @@ fn with_esbuild_a_root_reached_through_a_symlink_serves_the_bundle() {
     let links = tempfile::tempdir().unwrap();
     let link = links.path().join("a/b/repo");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(t.path(), &link).unwrap();
+    make_link(t.path(), &link).unwrap();
     let (outcome, why) = built(&link);
     assert_eq!(outcome, ItemOutcome::Pass, "{why:?}");
     let (kind, _) = served(&link, "/__spul/components/badge/__spul/bundle/component.js");
@@ -877,12 +877,26 @@ fn copy_dir(from: &Path, to: &Path) {
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&path).unwrap(), to.join(entry.file_name()))
-                .unwrap();
+            make_link(fs::read_link(&path).unwrap(), to.join(entry.file_name())).unwrap();
         } else if kind.is_dir() {
             copy_dir(&path, &to.join(entry.file_name()));
         } else {
             fs::copy(&path, to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// A link to a file or a directory, on any system.
+fn make_link(target: impl AsRef<Path>, at: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, at);
+    #[cfg(windows)]
+    {
+        let (target, at) = (target.as_ref(), at.as_ref());
+        if at.parent().unwrap().join(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target, at)
+        } else {
+            std::os::windows::fs::symlink_file(target, at)
         }
     }
 }

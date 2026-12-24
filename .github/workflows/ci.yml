@@ -268,3 +268,56 @@ jobs:
           name: spul-timelines-macos-act
           path: target/spul/timelines
           retention-days: 7
+
+  # What differs on Windows: how processes stop, how paths are spelled and
+  # what the drivers are called. The Linux jobs prove the rest, so this one
+  # lints everything there, which compiles every target, and runs the
+  # engine's and the actions' tests in real Chrome.
+  windows:
+    name: Spul on Windows (Chrome)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the npm packages
+        run: npm ci
+      - name: "Stage 0: build spul with cargo"
+        run: cargo build --release -p spul
+      - name: Lint every target
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
+      # Git Bash keeps the case of the runner's variables, which here are
+      # not in capitals as they are on Linux and macOS.
+      - name: "Stage 1: spul tests its engine and actions in real Chrome"
+        if: ${{ !cancelled() }}
+        run: |
+          export SPUL_CHROMEDRIVER="$ChromeWebDriver\\chromedriver.exe"
+          "$SPUL_CHROMEDRIVER" --version
+          rm -rf target/spul
+          ./target/release/spul test --filter cargo:spul-engine,cargo:spul-act
+        env:
+          SPUL_BIN: ${{ github.workspace }}\target\release\spul.exe
+          SPUL_BROWSER: chrome
+          SPUL_REQUIRE_BROWSER: "1"
+          SPUL_CHROME: C:\Program Files\Google\Chrome\Application\chrome.exe
+          SPUL_TIMINGS: "1"
+          SPUL_LOG_DIR: ${{ github.workspace }}\target\spul\logs
+      - name: Keep what each command printed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spul-logs-windows
+          path: target/spul/logs
+          retention-days: 7
+          if-no-files-found: ignore
