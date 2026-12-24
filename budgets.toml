@@ -116,6 +116,7 @@ sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "ms"
 gate = "compared"
+limit = { firefox = 50 }
 blocks = false
 
 [budgets.web-probe-size]
