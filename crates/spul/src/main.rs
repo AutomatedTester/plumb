@@ -13,6 +13,7 @@ mod methods;
 #[cfg(all(test, unix))]
 mod skills_check;
 mod tapes;
+mod timings;
 mod watch;
 
 use std::{net::SocketAddr, process::ExitCode, sync::Arc};
@@ -120,6 +121,13 @@ enum Command {
         max_bytes: Option<u64>,
         #[command(flatten)]
         daemon: DaemonArg,
+    },
+    /// Say where a run's time went: in commands, in calls such as sessions
+    /// and actions, or in Spul itself, and what took longest. First run what
+    /// is slow with SPUL_TIMINGS_FILE=<file> set, a new file each time.
+    Timings {
+        /// The file SPUL_TIMINGS_FILE named.
+        file: std::path::PathBuf,
     },
     /// Work with the tapes that answer tests' requests in a gated world.
     Tapes {
@@ -622,6 +630,16 @@ async fn main() -> ExitCode {
                 }
             },
             Err(code) => code,
+        },
+        Command::Timings { file } => match timings::report(&file) {
+            Ok(said) => {
+                print!("{said}");
+                0
+            }
+            Err(e) => {
+                eprintln!("spul: {e}");
+                BAD_REQUEST
+            }
         },
         Command::Tapes {
             action: TapesCommand::Check { paths },
