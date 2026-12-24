@@ -100,6 +100,8 @@ parts. The plays of a skill with a step cut out have a job that runs for a
 pull request that touches the skills or their scenarios, and each night. A smaller
 macOS job runs `spul test --filter spul-act` in real Chrome, because typing
 selects a field's text with Command+A on a Mac.
+A Windows job lints every target and runs the engine's and the actions' tests
+in real Chrome.
 
 ### Speed budgets
 
