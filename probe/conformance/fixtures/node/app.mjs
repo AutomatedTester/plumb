@@ -68,6 +68,8 @@ const server = http.createServer((req, res) => {
   switch (url.pathname) {
     case "/hello":
       return send(res, 200, "hello");
+    case "/pid":
+      return send(res, 200, String(process.pid));
     case "/status":
       return send(res, Number(q("code")), "status");
     case "/later":

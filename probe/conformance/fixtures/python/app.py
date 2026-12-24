@@ -83,6 +83,8 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path
         if path == "/hello":
             return self.answer(200, "hello")
+        if path == "/pid":
+            return self.answer(200, str(os.getpid()))
         if path == "/status":
             return self.answer(int(q["code"]), "status")
         if path == "/later":
