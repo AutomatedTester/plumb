@@ -24,11 +24,11 @@ jobs:
         run: |
           reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" /t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 0
           mkdir C:\t\repo, C:\t\out, C:\t\far | Out-Null
-          Set-Content -NoNewline C:\t\repo\one.js one
-          Set-Content -NoNewline C:\t\out\shared.js shared
-          Set-Content -NoNewline C:\t\far\x.js x
+          [IO.File]::WriteAllText("C:\t\repo\one.js", "one")
+          [IO.File]::WriteAllText("C:\t\out\shared.js", "shared")
+          [IO.File]::WriteAllText("C:\t\far\x.js", "x")
           cmd /c "cd /d C:\t\repo && mklink two.js one.js && mklink three.js two.js && mklink shared.js ..\out\shared.js && mklink lost.js gone.js && mklink /J dir C:\t\far"
-          icacls C:\t /grant "Everyone:(OI)(CI)F" /T | Out-Null
+          icacls C:\t /C /grant "Everyone:(OI)(CI)F" /T | Out-Null
           target\debug\examples\trial.exe C:\t\repo
           echo "--- without the right"
           Set-Content C:\t\run.cmd "@echo off`r`ncd /d $pwd\crates\spul-gaps`r`n$pwd\target\debug\examples\trial.exe C:\t\repo > C:\t\log.txt 2>&1`r`nwhoami /priv >> C:\t\log.txt`r`necho done > C:\t\done.txt"
