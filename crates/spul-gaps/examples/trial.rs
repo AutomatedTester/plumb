@@ -5,6 +5,19 @@ fn main() {
     println!("may make a file link: {:?}", std::os::windows::fs::symlink_file("one.js", &link));
     let _ = fs::remove_file(&link);
     let copy = spul_gaps::copy::Copy::of(Path::new(&root), Instant::now() + Duration::from_secs(60)).unwrap();
+    fn tree(d: &Path, n: usize) {
+        match fs::read_dir(d) {
+            Err(e) => println!("{d:?}: {e}"),
+            Ok(all) => for e in all {
+                let e = e.unwrap();
+                println!("{} {:?} {:?} {:?}", " ".repeat(n), e.file_name(), e.file_type(), fs::read_link(e.path()).ok());
+                if e.file_type().unwrap().is_dir() { tree(&e.path(), n + 2) }
+            },
+        }
+    }
+    println!("the original:"); tree(Path::new(&root), 0);
+    println!("places: {:?}", copy.places());
+    println!("the copy:"); tree(copy.root().ancestors().nth(3).unwrap(), 0);
     println!("copy at {}", copy.root().display());
     for name in ["two.js", "three.js", "shared.js", "lost.js", "dir/x.js"] {
         let at = copy.root().join(name);
