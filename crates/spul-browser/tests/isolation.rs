@@ -340,3 +340,38 @@ async fn a_page_that_a_new_tab_is_about_to_hide_is_shown() {
     within(tab.close()).await.unwrap();
     Arc::into_inner(browser).unwrap().close().await.unwrap();
 }
+
+/// Firefox goes through every subscription and preload script it has for each
+/// new one, those of tabs long closed included.
+#[tokio::test]
+async fn a_closed_tab_leaves_no_subscription_or_preload_script_behind() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let browser = Arc::new(browser);
+    for closed in [true, false] {
+        let tab = within(browser.isolated()).await.unwrap();
+        within(tab.record()).await.unwrap();
+        let script = within(tab.add_preload_script("() => {}")).await.unwrap();
+        let subscriptions = tab.subscriptions();
+        assert_eq!(subscriptions.len(), 2);
+        if closed {
+            within(tab.close()).await.unwrap();
+        } else {
+            drop(tab);
+        }
+        // Each can be removed only while it is there.
+        let bidi = browser.bidi();
+        let again = json!({"script": script});
+        within(bidi.command("script.removePreloadScript", again))
+            .await
+            .unwrap_err();
+        for id in subscriptions {
+            let again = json!({"subscriptions": [id]});
+            within(bidi.command("session.unsubscribe", again))
+                .await
+                .unwrap_err();
+        }
+    }
+    Arc::into_inner(browser).unwrap().close().await.unwrap();
+}
