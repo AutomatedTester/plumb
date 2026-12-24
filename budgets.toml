@@ -1,8 +1,9 @@
 # Spul's own speed budgets (spec/performance.md). A pull request that breaks
 # one fails CI, unless the budget says blocks = false. How each is measured is
-# in crates/spul-bench/measures.toml. A margin is the smallest tried at which 50
-# comparisons of a commit with itself, in each place, gave no false alarm and
-# no unclear answer on GitHub's runners; one with no margin has not had them.
+# in crates/spul-bench/measures.toml. A margin is one at which 50 comparisons of
+# a commit with itself, in each place, gave no false alarm on GitHub's runners,
+# and at most 2 answers that were still unclear after more samples. One with no
+# margin has not had them.
 # A limit on a time is where it has to get to, met today or not.
 
 [budgets.edit-to-component-result]
@@ -103,6 +104,7 @@ on = ["chrome", "firefox"]
 unit = "ms"
 gate = "compared"
 limit = 150
+margin = 0.3
 blocks = false
 
 [budgets.tap-round-trips]
@@ -120,7 +122,7 @@ on = ["chrome", "firefox"]
 unit = "ms"
 gate = "compared"
 limit = 50
-margin = 0.2
+margin = 0.1
 blocks = false
 
 [budgets.taps-in-a-row]
