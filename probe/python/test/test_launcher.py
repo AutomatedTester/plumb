@@ -8,6 +8,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 LAUNCHER = """
@@ -30,6 +32,11 @@ print(os.environ["PYTHONPATH"].split(os.pathsep)[:2] == [%r, %r])
 """
 
 
+# os.execve ends in an access violation, with or without the probe:
+# https://bugs.python.org/issue23462
+no_execve = pytest.mark.skipif(sys.platform == "win32", reason="Python's os.execve crashes on Windows")
+
+
 def test_a_launcher_that_puts_its_sitecustomize_first_and_execs_keeps_the_probe_first(tmp_path):
     launcher = tmp_path / "launcher"
     launcher.mkdir()
@@ -50,6 +57,7 @@ def test_a_launcher_that_puts_its_sitecustomize_first_and_execs_keeps_the_probe_
     assert out.stdout.split("\n")[:2] == ["ran True", "True"]
 
 
+@no_execve
 def test_an_exec_with_its_own_environment_keeps_the_probe_first_too(tmp_path):
     app = tmp_path / "app.py"
     app.write_text('import os; print(os.environ["PYTHONPATH"])\n')
@@ -68,6 +76,7 @@ def test_an_exec_with_its_own_environment_keeps_the_probe_first_too(tmp_path):
     assert out.stdout.strip() == os.pathsep.join([SRC, "/elsewhere"])
 
 
+@no_execve
 def test_an_exec_that_drops_pythonpath_is_left_alone(tmp_path):
     code = textwrap.dedent(
         """
