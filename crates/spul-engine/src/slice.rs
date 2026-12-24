@@ -52,7 +52,7 @@ use spul_service::{
     plan::{plan, Planned},
     run::{start, Running, READY_TIMEOUT, READY_TRACE_ID},
     token::TokenKey,
-    Postgres,
+    Databases, Postgres,
 };
 use spul_timeline::{RunOptions, Store, TimelineWriter};
 use spul_world::{
@@ -1385,13 +1385,14 @@ pub(crate) struct Slices {
     /// The test whose world each run was in, for the forks of it: a fork's
     /// own run names no test.
     tests: Mutex<HashMap<String, String>>,
+    databases: Databases,
     stopping: AtomicBool,
     /// Held while contracts are checked.
     pub(crate) checking: tokio::sync::Mutex<()>,
 }
 
 impl Slices {
-    pub(crate) fn new(root: PathBuf, led: BTreeMap<String, String>) -> Self {
+    pub(crate) fn new(root: PathBuf, led: BTreeMap<String, String>, databases: Databases) -> Self {
         Slices {
             root,
             led,
@@ -1399,6 +1400,7 @@ impl Slices {
             tapes: Mode::Replay,
             live: Mutex::new(HashMap::new()),
             tests: Mutex::new(HashMap::new()),
+            databases,
             stopping: AtomicBool::new(false),
             checking: tokio::sync::Mutex::new(()),
         }
@@ -1448,7 +1450,7 @@ impl Slices {
         }
         let part = Part::Slice(slice, test);
         let live = begin(
-            (&self.root, &self.led, self.settle_within),
+            (&self.root, &self.led, self.settle_within, &self.databases),
             store,
             session,
             run,
@@ -1497,7 +1499,7 @@ impl Slices {
         let world = admitted.world.clone().unwrap_or_default();
         let part = Part::Service(service, tape, path);
         let live = begin(
-            (&self.root, &self.led, self.settle_within),
+            (&self.root, &self.led, self.settle_within, &self.databases),
             store,
             session,
             run,
@@ -1637,6 +1639,7 @@ impl Slices {
         }
         // It starts no more services, and finishes its run.
         drop(self.checking.lock().await);
+        self.databases.forget();
     }
 
     pub(crate) async fn http_send(
@@ -1714,7 +1717,7 @@ pub(crate) const SNAPSHOTS: ToolError =
 
 /// Starts a browserless session's run, and its slice.
 async fn begin(
-    (root, led, settle_within): (&Path, &BTreeMap<String, String>, Duration),
+    (root, led, settle_within, databases): (&Path, &BTreeMap<String, String>, Duration, &Databases),
     store: &Store,
     session: &Session,
     mut run: RunOptions,
@@ -1729,9 +1732,11 @@ async fn begin(
     let recording = admitted.recording && session.fork.is_none() && !open;
     let recording = recording.then_some(&*started_at);
     let prepared = match part {
-        Part::Slice(slice, test) => Prepared::new(root, slice, test, world, recording).await?,
+        Part::Slice(slice, test) => {
+            Prepared::new((root, databases), slice, test, world, recording).await?
+        }
         Part::Service(service, tape, path) => {
-            Prepared::alone(root, service, (tape, path), world).await?
+            Prepared::alone((root, databases), service, (tape, path), world).await?
         }
     };
     let (clock, start_body) = match &admitted.clock {
@@ -1836,7 +1841,7 @@ impl Prepared {
     /// not run. With `recording`, when the session started, it is the one
     /// to record instead.
     pub(crate) async fn new(
-        root: &Path,
+        (root, databases): (&Path, &Databases),
         slice: &str,
         test: Option<&str>,
         world: &World,
@@ -1858,12 +1863,12 @@ impl Prepared {
         let path = tape_path.as_deref().unwrap_or_default();
         let reliance = gate::Reliance::on(root, world, tape.as_ref(), path);
         let tape = (tape, tape_path, reliance);
-        Prepared::with(root, world, config, planned, tape, recording).await
+        Prepared::with((root, databases), world, config, planned, tape, recording).await
     }
 
     /// One service alone, with a tape that answers for the others.
     async fn alone(
-        root: &Path,
+        (root, databases): (&Path, &Databases),
         service: &str,
         (tape, path): (&Tape, &str),
         world: &World,
@@ -1873,11 +1878,11 @@ impl Prepared {
         planned.retain(|p| p.name == service);
         let reliance = gate::Reliance::on_checked(Some(tape), path);
         let tape = (Some(tape.clone()), Some(path.to_owned()), reliance);
-        Prepared::with(root, world, config, planned, tape, None).await
+        Prepared::with((root, databases), world, config, planned, tape, None).await
     }
 
     async fn with(
-        root: &Path,
+        (root, databases): (&Path, &Databases),
         world: &World,
         config: ServicesConfig,
         planned: Vec<Planned>,
@@ -1885,7 +1890,7 @@ impl Prepared {
         recording: Option<(gate::Recording, String)>,
     ) -> EngineResult<Prepared> {
         let load = probes(root, &planned)?;
-        let postgres = databases(root, &config, &planned).await?;
+        let postgres = postgres(root, databases, &config, &planned).await?;
         Ok(Prepared {
             root: root.to_path_buf(),
             world: world.clone(),
@@ -2162,28 +2167,21 @@ fn names(planned: &[Planned]) -> impl Iterator<Item = &String> {
 }
 
 /// Starts Postgres with the slice's databases, if it uses any.
-async fn databases(
+async fn postgres(
     root: &Path,
+    databases: &Databases,
     config: &spul_protocol::services::ServicesConfig,
     planned: &[Planned],
 ) -> ToolResult<Option<Postgres>> {
     if names(planned).next().is_none() {
         return Ok(None);
     }
-    let postgres = Postgres::start().await?;
-    for name in names(planned) {
-        let database = config.databases.as_ref().and_then(|d| d.get(name));
-        // `plan` has checked that it is declared.
-        let Some(database) = database else { continue };
-        let created = postgres
-            .create(name, &root.join(&database.migrations))
-            .await;
-        if let Err(e) = created {
-            let _ = postgres.stop().await;
-            return Err(e);
-        }
-    }
-    Ok(Some(postgres))
+    // `plan` has checked that each is declared.
+    let declared = names(planned).filter_map(|name| {
+        let database = config.databases.as_ref()?.get(name)?;
+        Some((name.clone(), root.join(&database.migrations)))
+    });
+    databases.serve(&declared.collect()).await.map(Some)
 }
 
 /// Where the probes the slice loads are: the paths `SPUL_PROBE_NODE` and
