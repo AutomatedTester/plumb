@@ -12,7 +12,9 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::{atomic::Ordering, Arc, Mutex},
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -198,6 +200,9 @@ impl TimelineWriter for Tracked {
     }
 }
 
+/// The task that takes a frame, while there is one.
+type Framing = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
 /// One live session.
 struct Live {
     /// The session's tab, in a user context of its own: cookies, storage
@@ -231,11 +236,41 @@ struct Live {
     mounted: tokio::sync::Mutex<Option<Mounted>>,
     /// Whether the session's world is open, so nothing gates its network.
     open_world: bool,
+    /// The frame of the last settled action, while it is being taken: see
+    /// [`Live::frame_later`].
+    framing: Framing,
     /// Held by each call on the session, so the engine's own work on it
     /// waits for the call in flight.
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many sessions the tab's browser has served, this one included.
     served: usize,
+}
+
+/// See [`Live::framed`].
+async fn framed(framing: &Framing) {
+    let mut framing = framing.lock().await;
+    if let Some(taking) = framing.as_mut() {
+        let _ = taking.await;
+    }
+    *framing = None;
+}
+
+/// Records a PNG frame of the page in `tab`.
+async fn take_frame(
+    tab: &Tab,
+    writer: &dyn TimelineWriter,
+    cause: Option<&str>,
+) -> ToolResult<u64> {
+    // A dialog can stall a screenshot; never let one hold up a call.
+    let png = tokio::time::timeout(FRAME_CEILING, tab.capture_frame())
+        .await
+        .map_err(|_| ToolError::Internal("the screenshot did not finish".into()))??;
+    let blob = writer.put_blob(&png)?;
+    writer.append(
+        Stream::Frame,
+        cause,
+        json!({"blob": blob.0, "media_type": "image/png"}),
+    )
 }
 
 /// A live session, held for one call.
@@ -247,6 +282,9 @@ struct Held {
 impl Held {
     async fn take(live: Arc<Live>) -> Held {
         let turn = live.turn.clone().lock_owned().await;
+        // The frame shows what the last call left, so this one, which may
+        // change the page, waits for it.
+        live.framed().await;
         Held { live, _turn: turn }
     }
 }
@@ -349,16 +387,31 @@ impl Live {
 
     /// Records a PNG frame of the page.
     async fn frame(&self, cause: Option<&str>) -> ToolResult<u64> {
-        // A dialog can stall a screenshot; never let one hold up the call.
-        let png = tokio::time::timeout(FRAME_CEILING, self.tab.capture_frame())
-            .await
-            .map_err(|_| ToolError::Internal("the screenshot did not finish".into()))??;
-        let blob = self.writer.put_blob(&png)?;
-        self.writer.append(
-            Stream::Frame,
-            cause,
-            json!({"blob": blob.0, "media_type": "image/png"}),
-        )
+        take_frame(&self.tab, self.writer.as_ref(), cause).await
+    }
+
+    /// Records a PNG frame of the page once the call has replied. Chrome
+    /// takes two of its own frames over a screenshot, which the caller of an
+    /// action that passed has no need to wait for. The session's next call,
+    /// its end, and whoever reads its run all do ([`Live::framed`]).
+    /// Best effort: the call's own result stands either way.
+    async fn frame_later(&self, cause: Option<String>) {
+        let (tab, writer) = (self.tab.clone(), self.writer.clone());
+        let mut taking = Box::pin(async move {
+            let _ = take_frame(&tab, writer.as_ref(), cause.as_deref()).await;
+        });
+        // Asked for before the call replies: the frame is of the page as the
+        // call left it, and its round trip is this call's, not the next one's.
+        let asked = std::future::poll_fn(|cx| Poll::Ready(taking.as_mut().poll(cx))).await;
+        if asked.is_pending() {
+            *self.framing.lock().await = Some(tokio::spawn(taking));
+        }
+    }
+
+    /// Waits until the frame that is being taken, if any, is on the
+    /// timeline.
+    async fn framed(&self) {
+        framed(&self.framing).await;
     }
 
     /// Whether a call's result fails the app (rather than passing, or being
@@ -601,6 +654,21 @@ impl Browsers {
 
     fn live_of(&self, id: &str) -> Option<Arc<Live>> {
         self.live.lock().expect("session map lock").get(id).cloned()
+    }
+
+    /// Waits until the frame of `run`'s last action, if a session is still
+    /// taking it, is on the timeline.
+    pub(crate) async fn framed(&self, run: &str) {
+        // Not the sessions themselves: one that ends meanwhile closes its tab
+        // only as the last to hold it.
+        let taking: Vec<Framing> = {
+            let live = self.live.lock().expect("session map lock");
+            let of_run = live.values().filter(|l| l.writer.run() == run);
+            of_run.map(|l| l.framing.clone()).collect()
+        };
+        for framing in taking {
+            framed(&framing).await;
+        }
     }
 
     /// Whether a pass-through host answered any of the session's requests
@@ -877,6 +945,7 @@ impl Browsers {
             app_url: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
             open_world,
+            framing: Framing::default(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             served,
         });
@@ -922,6 +991,7 @@ impl Browsers {
     /// the tape of a page in front of services written.
     async fn finish(&self, live: Arc<Live>, mut whole: bool) -> EngineResult<()> {
         let mut clean = true;
+        live.framed().await;
         // A slice is no longer listened to: what its services do as they
         // lose their callers is no part of the test.
         let slice = live.slice.lock().expect("slice lock").take();
@@ -1082,7 +1152,7 @@ impl Browsers {
         if Live::fails(&result, |r| r.outcome) {
             let _ = live.evidence(cause.as_deref()).await;
         } else if result.is_ok() {
-            let _ = live.frame(cause.as_deref()).await;
+            live.frame_later(cause).await;
         }
         result
     }
@@ -1559,7 +1629,7 @@ async fn mount(
     if Live::fails(&result, |_| Outcome::Pass) {
         let _ = live.evidence(cause.as_deref()).await;
     } else if result.is_ok() {
-        let _ = live.frame(cause.as_deref()).await;
+        live.frame_later(cause).await;
     }
     result
 }
