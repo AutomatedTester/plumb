@@ -167,9 +167,9 @@ impl BrowserKind {
 
     /// The arguments Spul always starts this browser with.
     ///
-    /// Chrome gives the process of a hidden page a lower priority. On a busy
-    /// Mac that can stop the page for seconds after a tap opens a new tab
-    /// over it, so it cannot say in time that it has settled.
+    /// Chrome lowers the priority of a process whose pages are all hidden.
+    /// On a busy Mac a page that a tap's new tab hides can then stop for
+    /// seconds, too long to say that it has settled.
     fn own_args(self) -> &'static [&'static str] {
         match self {
             Self::Chrome => &["--headless=new", "--disable-renderer-backgrounding"],
@@ -204,7 +204,7 @@ pub struct LaunchOptions {
     /// The browser binary. For Chrome, `None` lets chromedriver find it;
     /// Firefox has to be named.
     pub binary: Option<PathBuf>,
-    /// Extra browser arguments, after the one that makes it headless.
+    /// Extra browser arguments, after the ones Spul always passes.
     pub args: Vec<String>,
 }
 
