@@ -681,17 +681,30 @@ fn check_failure(out: &Output) -> String {
         .map(str::trim)
         .find(|l| l.starts_with("Diff in ") || l.starts_with("error") || l.ends_with("FAILED"));
     if let Some(l) = line {
-        return l.to_string();
+        return if l.starts_with("error") {
+            l.to_string()
+        } else {
+            slashed(l)
+        };
     }
     // A compiler or clippy error, with the `--> file:line` under it.
     let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
     let mut lines = stderr.lines().map(str::trim);
     match lines.find(|l| l.starts_with("error")) {
         Some(e) => match lines.next().and_then(|l| l.strip_prefix("--> ")) {
-            Some(at) => format!("{e} at {at}"),
+            Some(at) => format!("{e} at {}", slashed(at)),
             None => e.to_string(),
         },
         None => first_error(&out.stderr),
+    }
+}
+
+/// A line that names a file, with its path spelled the same on every system.
+fn slashed(line: &str) -> String {
+    if cfg!(windows) {
+        line.replace('\\', "/")
+    } else {
+        line.to_string()
     }
 }
 
@@ -822,7 +835,8 @@ mod tests {
     #[test]
     fn edges_are_workspace_members_of_any_dependency_kind() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().to_str().unwrap();
+        // As JSON, which writes a `\\` as two.
+        let root = t.path().to_str().unwrap().replace('\\', "\\\\");
         for p in ["a/src/lib.rs", "b/src/lib.rs"] {
             let p = t.path().join(p);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -851,9 +865,9 @@ mod tests {
 
     #[test]
     fn reads_the_spul_repo_itself() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let root = root.canonicalize().unwrap();
-        let targets = Cargo::with_runner(&root, TestRunner::Libtest)
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = root.ancestors().nth(2).unwrap();
+        let targets = Cargo::with_runner(root, TestRunner::Libtest)
             .targets()
             .unwrap();
         let find = |id: &str| targets.iter().find(|t| t.id == id).unwrap();
@@ -862,7 +876,7 @@ mod tests {
         assert!(cli.deps.contains(&"cargo:spul-daemon".to_string()));
         let build = find("cargo:spul-build");
         assert!(build.deps.contains(&"cargo:spul-protocol".to_string()));
-        let inputs: Vec<_> = build.inputs.iter().map(|p| rel(&root, p)).collect();
+        let inputs: Vec<_> = build.inputs.iter().map(|p| rel(root, p)).collect();
         assert!(inputs.contains(&"crates/spul-build/src/lib.rs".to_string()));
         assert!(inputs.contains(&"Cargo.lock".to_string()));
         assert!(inputs.iter().all(|p| !p.starts_with("target/")));

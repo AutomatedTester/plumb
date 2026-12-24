@@ -68,7 +68,7 @@ fn tapes_check_reports_a_file_that_is_not_a_tape_as_a_tool_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("e2e/tapes/t.json"), "{err}");
+    assert!(err.replace('\\', "/").contains("e2e/tapes/t.json"), "{err}");
 }
 
 #[test]

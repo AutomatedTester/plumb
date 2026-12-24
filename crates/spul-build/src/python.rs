@@ -1058,6 +1058,7 @@ mod tests {
             .map(|a| {
                 a.to_string_lossy()
                     .replace(&*t.path().to_string_lossy(), "R")
+                    .replace('\\', "/")
             })
             .collect();
         // core is a package, installed editable; helpers is an application,
@@ -1316,6 +1317,7 @@ mod tests {
             .map(|a| {
                 a.to_string_lossy()
                     .replace(&*t.path().to_string_lossy(), "R")
+                    .replace('\\', "/")
             })
             .collect();
         assert_eq!(args, ["-e", "R/lib[fast]", "pytest"]);

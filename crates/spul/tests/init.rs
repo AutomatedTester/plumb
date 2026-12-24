@@ -296,8 +296,10 @@ fn what_cannot_be_read_stops_it_before_it_writes() {
 fn it_says_where_it_writes_and_leaves_no_other_file() {
     let repo = repo(&[("src/a.txt", "a")]);
     let said = passes(&repo.path().join("src"), &[]);
-    let root = repo.path().canonicalize().unwrap();
-    assert!(said.contains(root.to_str().unwrap()), "{said}");
+    // By its last name: a system can spell the way there differently.
+    let name = repo.path().file_name().unwrap().to_str().unwrap();
+    let first = said.lines().next().unwrap();
+    assert!(first.starts_with("in ") && first.ends_with(name), "{said}");
     let files = all(repo.path());
     assert_eq!(
         files.len(),

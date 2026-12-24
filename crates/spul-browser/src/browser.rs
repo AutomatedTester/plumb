@@ -667,13 +667,13 @@ impl Driving<'_> {
 }
 
 /// A browser's throwaway profile, or the temp directory a driver makes it
-/// in, with the processes that write there. Dropping it ends those and
-/// removes the directory; [`remove_profile`] waits for them first.
+/// in, with the processes that write there. Dropping it removes the
+/// directory, on Windows once those have ended; [`remove_profile`] does so
+/// and waits for it.
 #[derive(Debug)]
 pub(crate) struct Profile {
     /// The process Spul started, with the browser and all its helpers. On
     /// other systems they are found by the profile they name.
-    // Field order matters: they end before the directory goes.
     #[cfg(windows)]
     family: Option<spul_process::Family>,
     dir: tempfile::TempDir,
@@ -695,14 +695,38 @@ impl Profile {
 
     /// Holds `process`, just started, to be what uses this directory.
     #[cfg_attr(not(windows), allow(unused_variables))]
-    fn used_by(&mut self, process: &Child) {
+    fn used_by(&mut self, process: &mut Child) {
         #[cfg(windows)]
         {
-            // One that has ended already started nothing.
-            self.family = process
-                .raw_handle()
-                .and_then(|handle| spul_process::Family::of(handle).ok());
+            let family = process.raw_handle().map(spul_process::Family::of);
+            self.family = match family {
+                Some(Ok(family)) => Some(family),
+                // One that has ended cannot be held any more.
+                Some(Err(e)) if matches!(process.try_wait(), Ok(None)) => {
+                    eprintln!("spul: a browser may run on after its driver: {e}");
+                    None
+                }
+                _ => None,
+            };
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Profile {
+    /// Windows removes no file that a process still has open, and those
+    /// that are ended go a moment later, so a thread waits for them.
+    fn drop(&mut self) {
+        // [`remove_profile`] has taken it.
+        let Some(family) = self.family.take() else {
+            return;
+        };
+        self.dir.disable_cleanup(true);
+        let path = self.path().to_owned();
+        std::thread::spawn(move || {
+            family.end(BROWSER_EXIT);
+            remove_profile_dir(&path);
+        });
     }
 }
 
@@ -1019,21 +1043,25 @@ impl Drop for Browser {
 /// processes (renderers, the GPU process) can outlive it for a moment and
 /// still write there, so a removal that fails is tried again, for at most
 /// [`BROWSER_EXIT`].
-pub(crate) fn remove_profile(profile: Profile) {
+pub(crate) fn remove_profile(mut profile: Profile) {
     #[cfg(windows)]
-    if let Some(family) = &profile.family {
+    if let Some(family) = profile.family.take() {
         family.end(BROWSER_EXIT);
     }
-    let path = profile.dir.keep();
-    end_processes_naming(&path);
+    profile.dir.disable_cleanup(true);
+    remove_profile_dir(profile.path());
+}
+
+fn remove_profile_dir(path: &Path) {
+    end_processes_naming(path);
     let deadline = std::time::Instant::now() + BROWSER_EXIT;
     loop {
-        match std::fs::remove_dir_all(&path) {
+        match std::fs::remove_dir_all(path) {
             // A process caught mid-exec (its command line briefly empty)
             // can be missed by the scan and write the profile back; look
             // again, and remove again if anything still names it.
-            Ok(()) if still_named(&path) && std::time::Instant::now() < deadline => {
-                end_processes_naming(&path);
+            Ok(()) if still_named(path) && std::time::Instant::now() < deadline => {
+                end_processes_naming(path);
             }
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -1325,7 +1353,7 @@ async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
-    profile.used_by(&process);
+    profile.used_by(&mut process);
     let stderr = process.stderr.take().expect("stderr is piped");
     let listening = timeout(
         SERVER_STARTUP,
@@ -1486,7 +1514,7 @@ async fn try_start_driver(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
-    scratch.used_by(&driver);
+    scratch.used_by(&mut driver);
     let stdout = driver.stdout.take().expect("stdout is piped");
     // chromedriver: "... started successfully on port N"; geckodriver:
     // "... Listening on 127.0.0.1:N".
@@ -1907,6 +1935,33 @@ mod tests {
             panic!("the process writing to the profile still runs");
         }
         assert!(!path.exists(), "{}", path.display());
+    }
+
+    /// As when a browser starts and its session cannot: nothing else
+    /// removes the profile then.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_dropped_profile_is_removed_once_what_uses_it_has_ended() {
+        let mut profile = Profile::new("spul-test-profile-").unwrap();
+        let path = profile.path().to_owned();
+        // Windows removes no directory that a process runs in.
+        let mut user = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(&path)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        profile.used_by(&mut user);
+        drop(profile);
+        let started = std::time::Instant::now();
+        while path.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{} is still there",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(windows)]

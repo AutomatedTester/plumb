@@ -852,7 +852,11 @@ fn esbuild_above_the_repository_is_not_used() {
 fn an_esbuild_that_does_not_load_is_a_tool_error_not_the_components() {
     let t = bundled_repo();
     let r = t.path();
-    fs::remove_file(r.join("node_modules/esbuild")).unwrap();
+    let link = r.join("node_modules/esbuild");
+    // On Windows a link to a directory is removed as one.
+    fs::remove_file(&link)
+        .or_else(|_| fs::remove_dir(&link))
+        .unwrap();
     write(
         r,
         "node_modules/esbuild/package.json",

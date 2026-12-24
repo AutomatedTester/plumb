@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     os::windows::io::AsRawHandle,
     process::{Child, Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -90,15 +91,21 @@ fn a_family_outlives_its_first_process_until_it_is_dropped() {
 #[test]
 fn a_family_that_is_let_go_runs_on() {
     let mut parent = parent("plain");
+    // Ends them after the test, whatever became of the other one.
+    let outer = Family::of(parent.as_raw_handle()).unwrap();
     let family = Family::of(parent.as_raw_handle()).unwrap();
     let out = started(&mut parent);
     family.let_go();
     drop(family);
-    assert!(parent.try_wait().unwrap().is_none(), "it was ended");
-    let family = Family::of(parent.as_raw_handle()).unwrap();
-    parent.kill().unwrap();
+    // What Windows ends is gone a moment later, and with both gone nothing
+    // could write there.
+    let (tell, ended) = mpsc::channel();
+    std::thread::spawn(move || tell.send(closed(out)));
+    let ended = ended.recv_timeout(Duration::from_secs(1));
+    assert_eq!(ended, Err(mpsc::RecvTimeoutError::Timeout), "they ended");
+    assert!(parent.try_wait().unwrap().is_none(), "the first was ended");
+    assert!(outer.end(LONG), "some still run");
     parent.wait().unwrap();
-    drop((family, out));
 }
 
 #[test]

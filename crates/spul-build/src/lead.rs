@@ -2,6 +2,7 @@
 //! environment names the original.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -33,7 +34,7 @@ impl Lead {
     pub(crate) fn new(root: &Path, copy: &Path, places: &[(PathBuf, PathBuf)]) -> Lead {
         let mut all = Vec::new();
         // The original as it was named, and as it really is.
-        for from in [Some(root.to_path_buf()), root.canonicalize().ok()] {
+        for from in [Some(root.to_path_buf()), real(root)] {
             all.extend(
                 from.filter(|f| f.is_absolute())
                     .map(|f| (f, copy.to_path_buf())),
@@ -59,7 +60,7 @@ impl Lead {
             .map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned)))
             .collect();
         let inherited = std::env::vars_os()
-            .filter(|(name, _)| !given.iter().any(|(g, _)| g == name))
+            .filter(|(name, _)| !given.iter().any(|(g, _)| same_name(g, name)))
             .map(|(name, value)| (name, Some(value)));
         let all: Vec<_> = inherited.chain(given.iter().cloned()).collect();
         for (name, value) in all {
@@ -88,7 +89,7 @@ impl Lead {
     }
 
     fn value(&self, name: &OsStr, value: &OsStr) -> OsString {
-        if LISTS.iter().any(|l| name == *l) {
+        if LISTS.iter().any(|l| same_name(name, OsStr::new(l))) {
             let led = std::env::split_paths(value).map(|p| led(p, &self.places));
             return std::env::join_paths(led).unwrap_or_else(|_| value.to_owned());
         }
@@ -107,23 +108,65 @@ impl Lead {
     }
 }
 
+/// Whether two variables are one: Windows does not look at the case of
+/// their names, and calls its list of programs `Path`.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Where `path` really is, if it is there, spelled as others spell it:
+/// Windows answers with `\\?\C:\x`, which no variable has.
+fn real(path: &Path) -> Option<PathBuf> {
+    let real = path.canonicalize().ok()?;
+    #[cfg(windows)]
+    if let Some(plain) = real.to_str().and_then(|r| r.strip_prefix(r"\\?\")) {
+        // Not `\\?\UNC\host`, which has no drive.
+        if plain.as_bytes().get(1) == Some(&b':') {
+            return Some(plain.into());
+        }
+    }
+    Some(real)
+}
+
 /// `text` with each path that leads into one of `places` through links, as
 /// one through `~/app` to `/data/app` does, leading to its copy.
 fn moved_through_links(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     let splits = |c: char| c.is_whitespace() || ":=,;?&'\"()<>|".contains(c);
     let mut out = String::new();
-    for piece in text.split_inclusive(splits) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let drive = drive_at(rest);
+        // The `:` of a drive is not the end of a path.
+        let end = rest[drive..].find(splits).map_or(rest.len(), |at| {
+            let at = drive + at;
+            at + rest[at..].chars().next().map_or(0, char::len_utf8)
+        });
+        let (piece, after) = rest.split_at(end);
+        rest = after;
         let path = piece.trim_end_matches(splits);
-        // `///x` comes after `file:`, and `//x` names a host.
-        let slashes = path.len() - path.trim_start_matches('/').len();
-        let from = if slashes > 2 { slashes - 1 } else { 0 };
-        let copy = (slashes > 0 && slashes != 2)
-            .then(|| copy_of(Path::new(&path[from..]), places))
-            .flatten();
+        let from = if drive > 0 {
+            // Without the slashes of `file:///C:/x`.
+            Some(drive - "C:".len())
+        } else {
+            // `///x` comes after `file:`, and `//x` names a host.
+            match path.len() - path.trim_start_matches('/').len() {
+                0 | 2 => None,
+                1 => Some(0),
+                slashes => Some(slashes - 1),
+            }
+        };
+        let copy = from.and_then(|from| {
+            let copy = copy_of(Path::new(&path[from..]), places)?;
+            Some((from, copy))
+        });
         match copy {
-            Some(copy) => {
+            Some((from, copy)) => {
                 out.push_str(&path[..from]);
-                out.push_str(&copy.to_string_lossy());
+                out.push_str(&spelled_like(&copy.to_string_lossy(), &path[from..]));
                 out.push_str(&piece[path.len()..]);
             }
             None => out.push_str(piece),
@@ -132,11 +175,41 @@ fn moved_through_links(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     out
 }
 
+/// How long the drive that `text` starts with is, as in `C:\x`, with any
+/// slashes before it, as in `///C:/x`; 0 if there is none, as there never is
+/// on systems without them.
+fn drive_at(text: &str) -> usize {
+    let slashes = text.len() - text.trim_start_matches('/').len();
+    match text.as_bytes()[slashes..] {
+        [letter, b':', b'/' | b'\\', ..] if cfg!(windows) && letter.is_ascii_alphabetic() => {
+            slashes + "C:".len()
+        }
+        _ => 0,
+    }
+}
+
+/// `path` with the separators that `like` has, on Windows: `\`, `/`, or the
+/// `\\` of a `\` in quotes.
+fn spelled_like<'a>(path: &'a str, like: &str) -> Cow<'a, str> {
+    let first = like.find(['/', '\\']).map(|at| &like[at..]);
+    let separator = match first {
+        Some(first) if cfg!(windows) => {
+            if first.starts_with('/') {
+                "/"
+            } else if first.starts_with(r"\\") {
+                r"\\"
+            } else {
+                r"\"
+            }
+        }
+        _ => return path.into(),
+    };
+    path.replace('\\', "/").replace('/', separator).into()
+}
+
 /// Where in the copy `path`, of which the end may not be there yet, is.
 fn copy_of(path: &Path, places: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
-    let (there, real) = path
-        .ancestors()
-        .find_map(|a| Some((a, a.canonicalize().ok()?)))?;
+    let (there, real) = path.ancestors().find_map(|a| Some((a, real(a)?)))?;
     let rest = path.strip_prefix(there).ok()?;
     places.iter().find_map(|(from, to)| {
         let inside = real.strip_prefix(from).ok()?.join(rest);
@@ -151,7 +224,7 @@ fn led(path: PathBuf, places: &[(PathBuf, PathBuf)]) -> PathBuf {
     if !path.is_absolute() {
         return path;
     }
-    let real = path.canonicalize().ok();
+    let real = real(&path);
     let named = [Some(&path), real.as_ref()];
     let copy = named.into_iter().flatten().find_map(|path| {
         let at = |(from, to): &(PathBuf, PathBuf)| Some(to.join(path.strip_prefix(from).ok()?));
@@ -169,13 +242,19 @@ fn is_program(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn is_program(path: &Path) -> bool {
-    path.is_file() && path.extension().is_some_and(|e| e == "exe")
+    let runs = |e: &OsStr| {
+        ["exe", "cmd", "bat", "com"]
+            .iter()
+            .any(|r| e.eq_ignore_ascii_case(r))
+    };
+    path.is_file() && path.extension().is_some_and(runs)
 }
 
 /// `text` with each path into one of `places` leading to its copy. A path
 /// that only starts with the same letters, `/x/app-lib` for `/x/app`, is
 /// another place, and so is one that only ends with them, `/home/app` for
-/// `/app`.
+/// `/app`. On Windows a path is found whatever its case and separators, and
+/// its copy is given the same separators.
 pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     let places: Vec<_> = places
         .iter()
@@ -184,6 +263,7 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
     let firsts: BTreeSet<char> = places
         .iter()
         .filter_map(|(f, _)| f.chars().next())
+        .flat_map(|c| [c, c.to_ascii_lowercase(), c.to_ascii_uppercase()])
         .collect();
     let mut out = String::new();
     let mut rest = text;
@@ -194,17 +274,17 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
         } else {
             &[]
         };
-        let here = at.iter().find(|(from, _)| {
-            rest.strip_prefix(&**from).is_some_and(|after| {
-                let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
-                !after.starts_with(goes_on)
-            })
+        let here = at.iter().find_map(|(from, to)| {
+            let after = after_place(rest, from)?;
+            let goes_on = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+            (!after.starts_with(goes_on)).then_some((after, to))
         });
         let here = here.filter(|_| starts_a_path(&text[..text.len() - rest.len()]));
         match here {
-            Some((from, to)) => {
-                out.push_str(to);
-                rest = &rest[from.len()..];
+            Some((after, to)) => {
+                let found = &rest[..rest.len() - after.len()];
+                out.push_str(&spelled_like(to, found));
+                rest = after;
             }
             None => {
                 out.push(c);
@@ -213,6 +293,36 @@ pub fn moved(text: &str, places: &[(PathBuf, PathBuf)]) -> String {
         }
     }
     out
+}
+
+/// What follows the path `place` in `text`, which starts with it.
+#[cfg(not(windows))]
+fn after_place<'a>(text: &'a str, place: &str) -> Option<&'a str> {
+    text.strip_prefix(place)
+}
+
+/// The same, whatever the case and the separators.
+#[cfg(windows)]
+fn after_place<'a>(text: &'a str, place: &str) -> Option<&'a str> {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    let (mut text, mut place) = (text, place);
+    while let Some(c) = place.chars().next() {
+        let t = text.chars().next()?;
+        if SEPARATORS.contains(&c) {
+            if !SEPARATORS.contains(&t) {
+                return None;
+            }
+            // `\\` is a `\` in quotes.
+            place = place.trim_start_matches(SEPARATORS);
+            text = text.trim_start_matches(SEPARATORS);
+        } else if c.to_lowercase().eq(t.to_lowercase()) {
+            place = &place[c.len_utf8()..];
+            text = &text[t.len_utf8()..];
+        } else {
+            return None;
+        }
+    }
+    Some(text)
 }
 
 /// Whether a path can start after `before`: `file://`, `a=` and `-I`, but
@@ -267,14 +377,92 @@ mod tests {
         assert_eq!(led("new"), copy.path().join("new"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_led_however_windows_spells_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, copy) = (dir.path().join("My App"), dir.path().join("Copy"));
+        for d in ["My App/tools", "My App/target", "Copy/tools"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let link = dir.path().join("link");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &root])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let lead = Lead::new(&root, &copy, &[]);
+        let led = |name: &str, text: &str| {
+            let led = lead.value(OsStr::new(name), OsStr::new(text));
+            led.into_string().unwrap()
+        };
+        let ways: [fn(&str) -> String; 3] = [
+            |path| path.to_owned(),
+            |path| path.replace('\\', "/"),
+            |path| path.replace('\\', "\\\\"),
+        ];
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        for way in ways {
+            let (root, copy, link) = (way(&text(&root)), way(&text(&copy)), way(&text(&link)));
+            let sep = &way("\\");
+            for from in [&root, &root.to_uppercase(), &root.to_lowercase(), &link] {
+                let said = format!("{from}{sep}new{sep}a.txt;{from}");
+                let wanted = format!("{copy}{sep}new{sep}a.txt;{copy}");
+                assert_eq!(led("OUT", &said), wanted);
+            }
+            let other = format!("{root}-2{sep}a.txt");
+            assert_eq!(led("OUT", &other), other);
+        }
+        let url = |path: &Path| format!("file:///{}", text(path).replace('\\', "/"));
+        for from in [&root, &link] {
+            assert_eq!(led("OUT", &url(from)), url(&copy));
+        }
+        // What Windows calls its list of programs, with one not copied.
+        let list = format!(
+            "{};{}",
+            text(&root.join("target")),
+            text(&root).to_lowercase() + "/TOOLS"
+        );
+        let wanted = format!(
+            "{};{}",
+            text(&root.join("target")),
+            text(&copy.join("tools"))
+        );
+        assert_eq!(led("Path", &list), wanted);
+    }
+
+    /// Windows has one variable, whatever the case of its name.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_command_is_given_wins_over_what_it_inherits_in_another_case() {
+        let root = std::env::var("USERPROFILE").unwrap();
+        let lead = Lead::new(Path::new(&root), Path::new("C:\\copy"), &[]);
+        let mut cmd = Command::new("true");
+        cmd.env("UserProfile", "D:\\mine");
+        lead.apply(&mut cmd);
+        let of = |cmd: &Command| {
+            let mut all = cmd.get_envs();
+            let is = |name: &OsStr| name.eq_ignore_ascii_case("userprofile");
+            all.find(|(n, _)| is(n)).unwrap().1.unwrap().to_owned()
+        };
+        assert_eq!(of(&cmd), "D:\\mine");
+    }
+
     #[test]
     fn what_a_command_is_given_and_inherits_names_the_copy() {
-        let lead = Lead::new(Path::new("/r/app"), Path::new("/c"), &[]).set("SPUL_URL", "none");
+        let [r, c] = if cfg!(windows) {
+            ["C:/r", "C:/c"]
+        } else {
+            ["/r", "/c"]
+        };
+        let root = format!("{r}/app");
+        let lead = Lead::new(Path::new(&root), Path::new(c), &[]).set("SPUL_URL", "none");
         let mut cmd = Command::new("true");
-        cmd.current_dir("/c/web")
-            .env("OUT_DIR", "/r/app/data")
-            .env("DATABASE_URL", "file:/r/app/db.sqlite?mode=rw")
-            .env("OTHER", "/r/app-2/data")
+        cmd.current_dir(format!("{c}/web"))
+            .env("OUT_DIR", format!("{r}/app/data"))
+            .env("DATABASE_URL", format!("file:{r}/app/db.sqlite?mode=rw"))
+            .env("OTHER", format!("{r}/app-2/data"))
             .env("SPUL_URL", "ws://here")
             .env_remove("GONE");
         lead.apply(&mut cmd);
@@ -283,10 +471,13 @@ mod tests {
             let (_, value) = all.find(|(n, _)| *n == name).unwrap();
             value.map(|v| v.to_string_lossy().into_owned())
         };
-        assert_eq!(of("OUT_DIR").unwrap(), "/c/data");
-        assert_eq!(of("DATABASE_URL").unwrap(), "file:/c/db.sqlite?mode=rw");
-        assert_eq!(of("OTHER").unwrap(), "/r/app-2/data");
-        assert_eq!(of("PWD").unwrap(), "/c/web");
+        assert_eq!(of("OUT_DIR").unwrap(), format!("{c}/data"));
+        assert_eq!(
+            of("DATABASE_URL").unwrap(),
+            format!("file:{c}/db.sqlite?mode=rw")
+        );
+        assert_eq!(of("OTHER").unwrap(), format!("{r}/app-2/data"));
+        assert_eq!(of("PWD").unwrap(), format!("{c}/web"));
         assert_eq!(of("SPUL_URL").unwrap(), "none");
         assert_eq!(of("GONE"), None);
     }
