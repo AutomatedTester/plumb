@@ -52,6 +52,10 @@ enum Command {
         /// Also serve the live view on this address, as `spul view` does.
         #[arg(long, value_name = "ADDR")]
         view: Option<SocketAddr>,
+        /// Shut down once standard input closes. A program that starts Spul
+        /// can stop it like this on Windows, which has no signal that asks.
+        #[arg(long)]
+        until_stdin_closes: bool,
         #[command(flatten)]
         limits: Limits,
     },
@@ -364,7 +368,8 @@ fn build() -> Option<String> {
 
 /// Resolves when the process is asked to stop, by SIGTERM, SIGINT
 /// (Ctrl-C) or SIGHUP (its terminal closed), with the exit code shells
-/// give a process that signal ended (143, 130 or 129). The caller then
+/// give a process that signal ended (143, 130 or 129). On Windows those
+/// are Ctrl-Break, Ctrl-C and the console window closing. The caller then
 /// shuts its daemon down, closing the browsers it keeps warm, which a
 /// process killed outright leaves behind. A second signal while that runs
 /// exits at once. A hangup is listened for only where Spul can tell it
@@ -386,6 +391,17 @@ fn stopped() -> impl std::future::Future<Output = u8> {
     }
 }
 
+/// Resolves once standard input has closed. What comes there is ignored.
+async fn stdin_closed() {
+    let (tell, closed) = tokio::sync::oneshot::channel();
+    // On a thread of its own, which does not hold up an exit.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tell.send(());
+    });
+    let _ = closed.await;
+}
+
 /// The signals that stop Spul, listened for from when it is made. Each
 /// is listened for on its own, so one that cannot be leaves the others.
 struct Signals {
@@ -395,6 +411,14 @@ struct Signals {
     int: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     hup: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    int: Option<tokio::signal::windows::CtrlC>,
+    /// Ctrl-Break, the one a program can send.
+    #[cfg(windows)]
+    stop: Option<tokio::signal::windows::CtrlBreak>,
+    /// The console window closed.
+    #[cfg(windows)]
+    close: Option<tokio::signal::windows::CtrlClose>,
 }
 
 impl Signals {
@@ -413,8 +437,15 @@ impl Signals {
                 hup,
             }
         }
-        #[cfg(not(unix))]
-        Self {}
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+            Self {
+                int: ctrl_c().ok(),
+                stop: ctrl_break().ok(),
+                close: ctrl_close().ok(),
+            }
+        }
     }
 
     /// The next signal's exit code.
@@ -432,12 +463,15 @@ impl Signals {
                 Some(()) = async { hup.as_mut()?.recv().await } => 129,
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
+            let Signals { int, stop, close } = self;
+            tokio::select! {
+                Some(()) = async { int.as_mut()?.recv().await } => 130,
+                Some(()) = async { stop.as_mut()?.recv().await } => 143,
+                Some(()) = async { close.as_mut()?.recv().await } => 129,
+                else => std::future::pending().await,
             }
-            130
         }
     }
 }
@@ -565,6 +599,11 @@ fn parse_ceiling(list: &str) -> Result<Ceiling, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Browsers, services and builds must not outlive a Spul that is killed.
+    #[cfg(windows)]
+    if let Err(e) = spul_process::end_all_with_this_process() {
+        eprintln!("spul: what it starts may run on after it: {e}");
+    }
     // The commands this runs, in other directories, write to the same file.
     if let Some(file) = spul_build::timing::file() {
         if let Ok(file) = std::path::absolute(file) {
@@ -597,6 +636,7 @@ async fn main() -> ExitCode {
         Command::Up {
             listen,
             view,
+            until_stdin_closes,
             limits,
         } => match daemon(limits) {
             Ok(daemon) => {
@@ -615,6 +655,7 @@ async fn main() -> ExitCode {
                 let code = tokio::select! {
                     code = serve(listen, DAEMON, daemon.clone()) => code,
                     _ = stopped() => 0,
+                    _ = stdin_closed(), if until_stdin_closes => 0,
                 };
                 daemon.shutdown().await;
                 code

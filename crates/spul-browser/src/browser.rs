@@ -666,6 +666,46 @@ impl Driving<'_> {
     }
 }
 
+/// A browser's throwaway profile, or the temp directory a driver makes it
+/// in, with the processes that write there. Dropping it ends those and
+/// removes the directory; [`remove_profile`] waits for them first.
+#[derive(Debug)]
+pub(crate) struct Profile {
+    /// The process Spul started, with the browser and all its helpers. On
+    /// other systems they are found by the profile they name.
+    // Field order matters: they end before the directory goes.
+    #[cfg(windows)]
+    family: Option<spul_process::Family>,
+    dir: tempfile::TempDir,
+}
+
+impl Profile {
+    /// A new directory whose name starts with `prefix`.
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(windows)]
+            family: None,
+            dir: tempfile::Builder::new().prefix(prefix).tempdir()?,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Holds `process`, just started, to be what uses this directory.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn used_by(&mut self, process: &Child) {
+        #[cfg(windows)]
+        {
+            // One that has ended already started nothing.
+            self.family = process
+                .raw_handle()
+                .and_then(|handle| spul_process::Family::of(handle).ok());
+        }
+    }
+}
+
 impl Browser {
     /// Starts the browser (and, for Chrome, chromedriver) and opens a BiDi
     /// session.
@@ -680,6 +720,7 @@ impl Browser {
 
         let mut capabilities = json!({});
         options.apply(&mut capabilities);
+        server.keep_profile(&mut capabilities);
         let session = bidi
             .command("session.new", json!({"capabilities": capabilities}))
             .await?;
@@ -743,7 +784,7 @@ impl Browser {
     /// The directory holding the browser's profile, removed once the
     /// browser has stopped.
     pub fn profile_dir(&self) -> Option<&Path> {
-        self.server.profile.as_ref().map(tempfile::TempDir::path)
+        self.server.profile.as_ref().map(Profile::path)
     }
 
     /// Ends the BiDi session and closes the browser, then stops its driver.
@@ -978,8 +1019,12 @@ impl Drop for Browser {
 /// processes (renderers, the GPU process) can outlive it for a moment and
 /// still write there, so a removal that fails is tried again, for at most
 /// [`BROWSER_EXIT`].
-pub(crate) fn remove_profile(profile: tempfile::TempDir) {
-    let path = profile.keep();
+pub(crate) fn remove_profile(profile: Profile) {
+    #[cfg(windows)]
+    if let Some(family) = &profile.family {
+        family.end(BROWSER_EXIT);
+    }
+    let path = profile.dir.keep();
     end_processes_naming(&path);
     let deadline = std::time::Instant::now() + BROWSER_EXIT;
     loop {
@@ -1209,10 +1254,17 @@ pub(crate) struct BidiServer {
     process: Child,
     /// Firefox's throwaway profile, or the temp directory chromedriver
     /// makes Chrome's in, removed once the browser has stopped.
-    profile: Option<tempfile::TempDir>,
+    profile: Option<Profile>,
 }
 
 impl BidiServer {
+    /// See [`keep_profile_in`].
+    pub(crate) fn keep_profile(&self, capabilities: &mut Value) {
+        if let (BrowserKind::Chrome, Some(profile)) = (self.kind, &self.profile) {
+            keep_profile_in(profile.path(), capabilities);
+        }
+    }
+
     /// Stops the process at once. An ended BiDi-only session leaves
     /// Firefox running, so this is what closes it.
     pub(crate) async fn stop(&mut self) {
@@ -1256,9 +1308,7 @@ async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
         .binary
         .as_deref()
         .ok_or_else(|| internal("no Firefox: set SPUL_FIREFOX to a Firefox binary"))?;
-    let profile = tempfile::Builder::new()
-        .prefix("spul-firefox-")
-        .tempdir()
+    let mut profile = Profile::new("spul-firefox-")
         .map_err(|e| internal(format!("cannot make a Firefox profile: {e}")))?;
     let mut process = Command::new(binary)
         .arg("-headless")
@@ -1275,6 +1325,7 @@ async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    profile.used_by(&process);
     let stderr = process.stderr.take().expect("stderr is piped");
     let listening = timeout(
         SERVER_STARTUP,
@@ -1301,6 +1352,42 @@ async fn start_firefox(options: &LaunchOptions) -> ToolResult<BidiServer> {
         process,
         profile: Some(profile),
     })
+}
+
+/// Has chromedriver make Chrome's profile in `dir` on Windows, unless the
+/// capabilities, with Spul's settings in them, say where it goes. Run by an
+/// administrator, chromedriver would make it in the system's own temp
+/// directory, whatever TMP says.
+pub(crate) fn keep_profile_in(dir: &Path, capabilities: &mut Value) {
+    if !cfg!(windows) {
+        return;
+    }
+    let key = BrowserKind::Chrome.options_key();
+    let mut entries = Vec::new();
+    for (name, part) in capabilities.as_object_mut().into_iter().flatten() {
+        match name.as_str() {
+            "alwaysMatch" => entries.push(part),
+            "firstMatch" => entries.extend(part.as_array_mut().into_iter().flatten()),
+            _ => {}
+        }
+    }
+    for entry in entries {
+        let Some(args) = entry
+            .get_mut(key)
+            .and_then(|options| options.get_mut("args"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let given = |arg: &Value| {
+            arg.as_str()
+                .is_some_and(|arg| arg.trim_start_matches('-').starts_with("user-data-dir"))
+        };
+        if !args.iter().any(given) {
+            let dir = dir.join("profile");
+            args.push(json!(format!("--user-data-dir={}", dir.display())));
+        }
+    }
 }
 
 /// Reads lines until `found` picks something out of one, then keeps
@@ -1334,7 +1421,7 @@ pub(crate) struct Driver {
     /// The driver's temp directory, where it makes the browser's profile.
     /// A driver that is killed cannot remove the profile, so whoever stops
     /// the driver removes this, once the browser has stopped too.
-    pub(crate) scratch: tempfile::TempDir,
+    pub(crate) scratch: Profile,
 }
 
 /// Starts the WebDriver server (chromedriver or geckodriver) on a free
@@ -1344,13 +1431,11 @@ pub(crate) struct Driver {
 pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<Driver> {
     let binary = options.driver()?;
     let name = options.browser.driver_name();
-    let scratch = tempfile::Builder::new()
-        .prefix("spul-driver-")
-        .tempdir()
+    let mut scratch = Profile::new("spul-driver-")
         .map_err(|e| internal(format!("cannot make a temp directory for {name}: {e}")))?;
     let mut failures = Vec::new();
     for _ in 0..3 {
-        let started = try_start_driver(options.browser, binary, scratch.path());
+        let started = try_start_driver(options.browser, binary, &mut scratch);
         match timeout(SERVER_STARTUP, started).await {
             Ok(Ok((process, port))) => {
                 crate::counts::started();
@@ -1374,7 +1459,7 @@ pub(crate) async fn start_driver(options: &LaunchOptions) -> ToolResult<Driver> 
 async fn try_start_driver(
     browser: BrowserKind,
     binary: &Path,
-    scratch: &Path,
+    scratch: &mut Profile,
 ) -> ToolResult<(Child, u16)> {
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").map_err(internal)?;
@@ -1383,10 +1468,12 @@ async fn try_start_driver(
     let mut command = Command::new(binary);
     command.arg(format!("--port={port}"));
     // Both drivers make the browser's profile in the temp directory. On
-    // Linux, TMPDIR is where that is. Windows uses TMP and TEMP, and
-    // Chrome on macOS may not read TMPDIR, so there a killed driver can
-    // still leave a profile behind.
-    command.env("TMPDIR", scratch);
+    // Linux, TMPDIR is where that is, and on Windows TMP and TEMP. Chrome on
+    // macOS may not read TMPDIR, so there a killed driver can still leave a
+    // profile behind.
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        command.env(name, scratch.path());
+    }
     if browser == BrowserKind::Firefox {
         // Firefox's BiDi server on a port it picks, so sessions can run
         // side by side (geckodriver's default is always 9222).
@@ -1399,6 +1486,7 @@ async fn try_start_driver(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| internal(format!("cannot start {}: {e}", binary.display())))?;
+    scratch.used_by(&driver);
     let stdout = driver.stdout.take().expect("stdout is piped");
     // chromedriver: "... started successfully on port N"; geckodriver:
     // "... Listening on 127.0.0.1:N".
@@ -1791,10 +1879,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn removing_a_profile_stops_the_processes_still_writing_to_it() {
-        let profile = tempfile::Builder::new()
-            .prefix("spul-test-profile-")
-            .tempdir()
-            .unwrap();
+        let profile = Profile::new("spul-test-profile-").unwrap();
         let path = profile.path().to_owned();
         // Like Chrome's helpers, it names the profile on its command line.
         let mut writer = std::process::Command::new("sh")
@@ -1822,6 +1907,24 @@ mod tests {
             panic!("the process writing to the profile still runs");
         }
         assert!(!path.exists(), "{}", path.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chromes_profile_is_made_where_spul_removes_it_unless_the_client_says_where() {
+        let key = BrowserKind::Chrome.options_key();
+        let mut caps = json!({"firstMatch": [
+            {key: {"args": ["--headless"]}},
+            {key: {"args": ["--user-data-dir=C:\\mine"]}},
+        ]});
+        keep_profile_in(Path::new(r"C:\scratch"), &mut caps);
+        assert_eq!(
+            caps,
+            json!({"firstMatch": [
+                {key: {"args": ["--headless", r"--user-data-dir=C:\scratch\profile"]}},
+                {key: {"args": ["--user-data-dir=C:\\mine"]}},
+            ]})
+        );
     }
 
     fn options() -> LaunchOptions {

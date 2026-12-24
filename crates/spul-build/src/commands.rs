@@ -28,6 +28,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How long a command past its limit, or what one left running, has to end
 /// by itself: a test may have a database or files of its own to clear up.
+#[cfg(not(windows))]
 const LIMIT_GRACE: Duration = Duration::from_secs(1);
 /// What is kept of each output of a command with a limit, half of it from
 /// the start and half from the end: broken code can print without end.
@@ -53,6 +54,10 @@ struct Running {
     groups: BTreeSet<u32>,
     /// Set once they were told to stop: no more start.
     stopped: bool,
+    /// Each one with all it started, by its number, on Windows: it has no
+    /// process groups to signal.
+    #[cfg(windows)]
+    families: BTreeMap<u32, Arc<spul_process::Family>>,
 }
 
 /// When commands have to be done.
@@ -147,6 +152,14 @@ impl Commands {
             }
             let child = cmd.spawn()?;
             running.groups.insert(child.id());
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                // One that has ended already started nothing.
+                if let Ok(family) = spul_process::Family::of(child.as_raw_handle()) {
+                    running.families.insert(child.id(), Arc::new(family));
+                }
+            }
             child
         };
         let group = child.id();
@@ -154,6 +167,14 @@ impl Commands {
         let out = self.finish(&mut child, input, limit.as_ref());
         let mut running = self.lock();
         running.groups.remove(&group);
+        #[cfg(windows)]
+        if let Some(family) = running.families.remove(&group) {
+            // What a command with no limit leaves running goes on, as it
+            // does on other systems.
+            if limit.is_none() && !running.stopped {
+                family.let_go();
+            }
+        }
         if running.stopped {
             return Err(stopped());
         }
@@ -214,7 +235,7 @@ impl Commands {
         let mut groups = BTreeSet::from([child.id()]);
         let mut looked = Instant::now();
         loop {
-            if looked.elapsed() >= LOOK_FOR_STARTED {
+            if cfg!(not(windows)) && looked.elapsed() >= LOOK_FOR_STARTED {
                 // While each still has its parent. Those that have gone are
                 // forgotten: another process can get their number.
                 groups = find_started(&mut groups);
@@ -238,7 +259,18 @@ impl Commands {
         Err(io::Error::new(io::ErrorKind::TimedOut, why))
     }
 
+    /// Ends `child` and all it started at once: Windows has no signal that
+    /// asks.
+    #[cfg(windows)]
+    fn end(&self, child: &mut Child, _: &mut BTreeSet<u32>) {
+        let family = self.lock().families.get(&child.id()).cloned();
+        if let Some(family) = family {
+            family.end(KILL_GRACE);
+        }
+    }
+
     /// Ends what runs in `groups`: asks, and kills what is left soon after.
+    #[cfg(not(windows))]
     fn end(&self, child: &mut Child, groups: &mut BTreeSet<u32>) {
         let deadline = Instant::now() + LIMIT_GRACE;
         let own = child.id();
@@ -277,19 +309,32 @@ impl Commands {
     }
 
     /// Stops the commands that run, with all they started, and lets no more
-    /// start. Returns once they have gone, or have been killed. On Windows
-    /// it only lets no more start.
+    /// start. Returns once they have gone, or have been killed, which on
+    /// Windows is at once.
     pub fn stop(&self) {
         self.stop_within(STOP_GRACE);
     }
 
+    #[cfg(windows)]
+    fn stop_within(&self, _: Duration) {
+        let families = {
+            let mut running = self.lock();
+            running.stopped = true;
+            running.families.clone()
+        };
+        for family in families.values() {
+            family.end(KILL_GRACE);
+        }
+    }
+
+    #[cfg(not(windows))]
     fn stop_within(&self, grace: Duration) {
         let asked = {
             let mut running = self.lock();
             running.stopped = true;
             running.groups.clone()
         };
-        if cfg!(not(unix)) || asked.is_empty() {
+        if asked.is_empty() {
             return;
         }
         // What they started may be in groups of its own, and may outlive
