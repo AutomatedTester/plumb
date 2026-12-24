@@ -322,6 +322,21 @@ fn after_place<'a>(text: &'a str, place: &str) -> Option<(&'a str, &'static str)
 /// The same, whatever the case and the separators.
 #[cfg(windows)]
 fn after_place<'a>(text: &'a str, place: &str) -> Option<(&'a str, &'static str)> {
+    if let [_, b':'] | [_, b':', b'/' | b'\\'] = place.as_bytes() {
+        // A whole drive, whose separator is that of what follows. With none
+        // it is one only at the end: `d: 1` is no path.
+        let drive = text.get(..2)?;
+        let rest = &text[2..];
+        let is_path = rest.is_empty() || rest.starts_with(['/', '\\']);
+        let separator = if rest.starts_with(r"\\") {
+            r"\\"
+        } else if rest.starts_with('/') {
+            "/"
+        } else {
+            r"\"
+        };
+        return (is_path && drive.eq_ignore_ascii_case(&place[..2])).then_some((rest, separator));
+    }
     // As it is, and in quotes, where each `\` is two.
     let after = |quoted: bool| {
         let mut rest = text;
@@ -518,6 +533,7 @@ mod tests {
                 ("D:/src", "C:/copy/D/src"),
                 (r"D:\\src", r"C:\\copy\\D\\src"),
                 (r"D:\", r"C:\copy\D\"),
+                ("d: 1", "d: 1"),
                 ("D:", r"C:\copy\D"),
             ] {
                 assert_eq!(moved(text, &places), led);
