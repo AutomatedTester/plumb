@@ -8,7 +8,9 @@ use spul_protocol::performance::{Arch, Machine};
 pub fn here() -> Result<Machine, String> {
     let cores = std::thread::available_parallelism()
         .map_err(|e| format!("cannot count the processors: {e}"))?;
-    let (processor, memory_bytes, os) = if cfg!(target_os = "macos") {
+    let (processor, memory_bytes, os) = if cfg!(windows) {
+        windows(&powershell(DESCRIBE, "")?)?
+    } else if cfg!(target_os = "macos") {
         let sysctl = |name| said("sysctl", &["-n", name]);
         (
             sysctl("machdep.cpu.brand_string")?,
@@ -84,6 +86,38 @@ fn said(command: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Has Windows say its processor, its memory in bytes and its name, a line each.
+const DESCRIBE: &str = "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+$os = Get-CimInstance Win32_OperatingSystem
+\"$($os.Caption) $($os.Version)\"";
+
+fn windows(described: &str) -> Result<(String, u64, String), String> {
+    let lines: Vec<&str> = described.lines().map(str::trim).collect();
+    let [processor, memory, os] = lines[..] else {
+        return Err(format!("Windows described itself as {described:?}"));
+    };
+    let memory = memory
+        .parse()
+        .map_err(|e| format!("cannot read the memory {memory:?}: {e}"))?;
+    Ok((processor.to_owned(), memory, os.to_owned()))
+}
+
+/// What a PowerShell script prints, which finds `given` in $env:GIVEN: what
+/// Windows says of itself, it says there.
+pub(crate) fn powershell(script: &str, given: &str) -> Result<String, String> {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("GIVEN", given)
+        .output()
+        .map_err(|e| format!("cannot run powershell: {e}"))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("powershell: {}", said.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 /// The processor, the memory in bytes and the system, from Linux's own files.
 fn linux(cpuinfo: &str, meminfo: &str, release: &str) -> Result<(String, u64, String), String> {
     let field = |text: &str, name: &str, separator: char| {
@@ -116,6 +150,17 @@ mod tests {
         assert_eq!(processor, "AMD EPYC 7763 64-Core Processor");
         assert_eq!(memory, 16_379_472 * 1024);
         assert_eq!(os, "Ubuntu 24.04.3 LTS");
+    }
+
+    #[test]
+    fn windows_names_its_processor_memory_and_system() {
+        let said = "AMD EPYC 7763 64-Core Processor                \r\n17175511040\r\n\
+                    Microsoft Windows Server 2025 Datacenter 10.0.26100\r\n";
+        let (processor, memory, os) = windows(said).unwrap();
+        assert_eq!(processor, "AMD EPYC 7763 64-Core Processor");
+        assert_eq!(memory, 17_175_511_040);
+        assert_eq!(os, "Microsoft Windows Server 2025 Datacenter 10.0.26100");
+        assert!(windows("").is_err());
     }
 
     #[test]
