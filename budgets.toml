@@ -129,7 +129,7 @@ sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "ms"
 gate = "compared"
-limit = { firefox = 50 }
+limit = { chrome = 85, firefox = 50 }
 margin = 0.3
 blocks = false
 
