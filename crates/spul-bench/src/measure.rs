@@ -29,7 +29,13 @@ pub const MEASURES: &str = "crates/spul-bench/measures.toml";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Measure {
-    Session {},
+    Session {
+        /// Leaves the browser idle for a second before each, as a person or an
+        /// agent does; otherwise each starts straight after the last, as a
+        /// suite's do.
+        #[serde(default)]
+        after_a_pause: bool,
+    },
     Tap {
         /// Taps with nothing between them, as a test suite does; otherwise each
         /// is on its own, as an agent's is.
@@ -149,7 +155,7 @@ impl Measure {
     /// How many samples to take when nobody says.
     pub fn usual_samples(&self) -> u32 {
         match self {
-            Measure::Session {} | Measure::Tap { .. } => 20,
+            Measure::Session { .. } | Measure::Tap { .. } => 20,
             Measure::Edit { .. } | Measure::Idle { .. } | Measure::Reset { .. } => 10,
             Measure::Memory { .. } => 5,
             Measure::Suite { .. } => 2,
@@ -193,7 +199,9 @@ impl Measure {
     ) -> Result<Vec<f64>, String> {
         let Dirs { ours, tested } = dirs;
         match (self, unit) {
-            (Measure::Session {}, Unit::Ms) => session(spul, ours, n, turns).await,
+            (Measure::Session { after_a_pause }, Unit::Ms) => {
+                session(spul, ours, *after_a_pause, n, turns).await
+            }
             (Measure::Tap { in_a_row }, Unit::Ms) => tap(spul, ours, *in_a_row, n, turns).await,
             (Measure::Tap { in_a_row: false }, Unit::Count) => {
                 tap_trips(spul, ours, n, turns).await
@@ -274,6 +282,9 @@ impl Measure {
     }
 }
 
+/// How long the browser is idle before a session that follows a pause.
+const PAUSE: Duration = Duration::from_secs(1);
+
 /// Samples taken and not kept, while the daemon and the browser warm up.
 const WARM_UP: u32 = 3;
 
@@ -316,14 +327,25 @@ async fn platform(spul: &Spul) -> Result<Option<Platform>, String> {
     }))
 }
 
-async fn session(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<f64>, String> {
-    let turn = turns.next().await;
+/// The time to start a session. Those straight after one another take one turn
+/// together, or the browser would be idle while the other side has its turn.
+async fn session(
+    spul: &Spul,
+    repo: &Path,
+    after_a_pause: bool,
+    n: u32,
+    turns: &Turns,
+) -> Result<Vec<f64>, String> {
+    let mut turn = turns.next().await;
     let project = samples::copy(repo, "small-page")?;
     let mut daemon = spul.up(project.path()).await?;
     let mut values = Vec::new();
-    drop(turn);
     for i in 0..WARM_UP + n {
-        let _turn = turns.next().await;
+        if after_a_pause {
+            drop(turn);
+            turn = turns.next().await;
+            tokio::time::sleep(PAUSE).await;
+        }
         let start = Instant::now();
         let session = daemon.call(Method::SessionNew, json!({})).await?;
         let took = ms(start);
@@ -334,8 +356,8 @@ async fn session(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<
             values.push(took);
         }
     }
-    let _turn = turns.next().await;
     drop(daemon);
+    drop(turn);
     Ok(values)
 }
 

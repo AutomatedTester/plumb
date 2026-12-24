@@ -42,9 +42,9 @@ Or let Spul do it, as CI does: build `spul` with cargo (CI builds it with
 SPUL_BIN=$PWD/target/debug/spul ./target/debug/spul ci
 ```
 
-`spul ci` builds every Cargo, npm and Python target, runs every test, then
-runs the static checks: `cargo fmt --check`, clippy with warnings denied,
-doctests (nextest skips them), each npm package's `typecheck` script and
+`spul ci` builds every Cargo, npm and Python target, runs every test (an npm
+package is built again before its own), then runs the static checks: `cargo
+fmt --check`, clippy with warnings denied, doctests (nextest skips them), each npm package's `typecheck` script and
 `python -m compileall` over each Python project. A Python project is any
 directory whose `pyproject.toml` has a `[project]` table; Spul builds it
 the way Python projects are built, with no `package.json`: a virtual
@@ -54,6 +54,11 @@ project with no `[build-system]`), and its tests run with pytest, which is
 installed there when the project does not require it. `spul test`
 runs them too, except with `--affected`, or with a `--filter` that names what
 to keep.
+
+`spul build` skips an npm package that is as its last build from the same
+inputs left it. Those are the inputs in the build graph: a build that also
+reads a file outside its package, or an environment variable, needs it
+declared in `spul.toml`. `spul test --filter <package>` builds it anyway.
 
 `--filter` keeps the targets whose id contains its text: several with commas
 between them, less those of a term that starts with `!`. A filter of only
@@ -140,14 +145,17 @@ Keep one daemon up and point watch at it:
 
 ```sh
 cargo build -p spul
-cp target/debug/spul target/spul-daemon   # watch rebuilds target/debug/spul
+cp -p target/debug/spul target/spul-daemon   # watch rebuilds target/debug/spul
 export SPUL_BIN=$PWD/target/debug/spul    # the client's tests drive it
 ./target/spul-daemon up --listen 127.0.0.1:7777 &
 ./target/debug/spul watch --daemon ws://127.0.0.1:7777
 ```
 
 The daemon keeps running the Spul it started with; the tests always use
-the freshly built `target/debug/spul`. To pick up changes to the daemon
+the freshly built `target/debug/spul`. While the two are the same build
+(`cp -p` keeps the file's time, which tells), the suites run on the daemon
+itself and its warm browser. After a change to Spul they start the new one
+for themselves, which is slower. To pick up changes to the daemon
 itself, copy the binary again and restart the daemon, then watch: when its
 daemon goes away, watch stops with exit code 3. Without `--daemon`, `spul watch` runs its own daemon
 for as long as it runs. Runs are kept under `target/spul/timelines`.
