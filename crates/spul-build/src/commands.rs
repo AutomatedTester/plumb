@@ -28,6 +28,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How long a command past its limit, or what one left running, has to end
 /// by itself: a test may have a database or files of its own to clear up.
+#[cfg(not(windows))]
 const LIMIT_GRACE: Duration = Duration::from_secs(1);
 /// What is kept of each output of a command with a limit, half of it from
 /// the start and half from the end: broken code can print without end.
@@ -53,6 +54,10 @@ struct Running {
     groups: BTreeSet<u32>,
     /// Set once they were told to stop: no more start.
     stopped: bool,
+    /// Each one with all it started, by its number, on Windows: it has no
+    /// process groups to signal.
+    #[cfg(windows)]
+    families: BTreeMap<u32, Arc<spul_process::Family>>,
 }
 
 /// When commands have to be done.
@@ -145,8 +150,23 @@ impl Commands {
             if running.stopped {
                 return Err(stopped());
             }
-            let child = cmd.spawn()?;
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut child = cmd.spawn()?;
             running.groups.insert(child.id());
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                match spul_process::Family::of(child.as_raw_handle()) {
+                    Ok(family) => {
+                        running.families.insert(child.id(), Arc::new(family));
+                    }
+                    // One that has ended cannot be held any more.
+                    Err(e) if matches!(child.try_wait(), Ok(None)) => {
+                        eprintln!("spul: what a command starts may run on after it: {e}");
+                    }
+                    Err(_) => {}
+                }
+            }
             child
         };
         let group = child.id();
@@ -154,6 +174,14 @@ impl Commands {
         let out = self.finish(&mut child, input, limit.as_ref());
         let mut running = self.lock();
         running.groups.remove(&group);
+        #[cfg(windows)]
+        if let Some(family) = running.families.remove(&group) {
+            // What a command with no limit leaves running goes on, as it
+            // does on other systems, but here only until Spul ends.
+            if limit.is_none() && !running.stopped {
+                family.let_go();
+            }
+        }
         if running.stopped {
             return Err(stopped());
         }
@@ -214,7 +242,7 @@ impl Commands {
         let mut groups = BTreeSet::from([child.id()]);
         let mut looked = Instant::now();
         loop {
-            if looked.elapsed() >= LOOK_FOR_STARTED {
+            if cfg!(not(windows)) && looked.elapsed() >= LOOK_FOR_STARTED {
                 // While each still has its parent. Those that have gone are
                 // forgotten: another process can get their number.
                 groups = find_started(&mut groups);
@@ -238,7 +266,18 @@ impl Commands {
         Err(io::Error::new(io::ErrorKind::TimedOut, why))
     }
 
+    /// Ends `child` and all it started at once: Windows has no signal that
+    /// asks.
+    #[cfg(windows)]
+    fn end(&self, child: &mut Child, _: &mut BTreeSet<u32>) {
+        let family = self.lock().families.get(&child.id()).cloned();
+        if let Some(family) = family {
+            family.end(KILL_GRACE);
+        }
+    }
+
     /// Ends what runs in `groups`: asks, and kills what is left soon after.
+    #[cfg(not(windows))]
     fn end(&self, child: &mut Child, groups: &mut BTreeSet<u32>) {
         let deadline = Instant::now() + LIMIT_GRACE;
         let own = child.id();
@@ -277,19 +316,32 @@ impl Commands {
     }
 
     /// Stops the commands that run, with all they started, and lets no more
-    /// start. Returns once they have gone, or have been killed. On Windows
-    /// it only lets no more start.
+    /// start. Returns once they have gone, or have been killed, which on
+    /// Windows is at once.
     pub fn stop(&self) {
         self.stop_within(STOP_GRACE);
     }
 
+    #[cfg(windows)]
+    fn stop_within(&self, _: Duration) {
+        let families = {
+            let mut running = self.lock();
+            running.stopped = true;
+            running.families.clone()
+        };
+        for family in families.values() {
+            family.end(KILL_GRACE);
+        }
+    }
+
+    #[cfg(not(windows))]
     fn stop_within(&self, grace: Duration) {
         let asked = {
             let mut running = self.lock();
             running.stopped = true;
             running.groups.clone()
         };
-        if cfg!(not(unix)) || asked.is_empty() {
+        if asked.is_empty() {
             return;
         }
         // What they started may be in groups of its own, and may outlive
@@ -740,5 +792,80 @@ mod tests {
         commands.stop_within(Duration::from_millis(200));
         assert!(!runs(&at));
         assert!(run.join().unwrap().is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Writes `run.bat`, which does `script`, and `child.bat`, which makes
+    /// the file `late` two seconds after it starts. The command that runs
+    /// the first.
+    fn bat(dir: &Path, script: &str) -> Command {
+        let child = "@ping -n 3 127.0.0.1 >nul\r\n@echo x> \"%~dp0late\"\r\n";
+        std::fs::write(dir.join("child.bat"), child).unwrap();
+        let script = format!("@echo off\r\n{}\r\n", script.replace('\n', "\r\n"));
+        std::fs::write(dir.join("run.bat"), script).unwrap();
+        let mut cmd = Command::new(dir.join("run.bat"));
+        cmd.current_dir(dir);
+        cmd
+    }
+
+    const START: &str = "start /b cmd /c \"%~dp0child.bat\"";
+    const LATE: Duration = Duration::from_secs(4);
+
+    #[test]
+    fn a_command_past_its_limit_ends_with_all_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_secs(1));
+        let script = format!("{START}\nping -n 60 127.0.0.1 >nul");
+        let start = Instant::now();
+        let err = commands
+            .output(&mut bat(dir.path(), &script), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(limited.stopped());
+        std::thread::sleep(LATE);
+        assert!(!dir.path().join("late").exists());
+    }
+
+    #[test]
+    fn what_a_command_leaves_running_ends_with_it_only_if_it_had_a_limit() {
+        let commands = Commands::default();
+        // PowerShell starts one that does not hold its output open.
+        let script = "powershell -NoProfile -Command \"Start-Process -WindowStyle Hidden \
+                      -FilePath '%~dp0child.bat'\"\necho ok";
+        for limit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let limited = limit.then(|| commands.limit(Duration::from_secs(60)));
+            let out = commands.output(&mut bat(dir.path(), script), None).unwrap();
+            assert_eq!(out.stdout, b"ok\r\n");
+            drop(limited);
+            std::thread::sleep(LATE);
+            assert_eq!(dir.path().join("late").exists(), !limit);
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_what_runs_with_all_it_started_and_lets_nothing_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let running = commands.clone();
+        let script = format!("{START}\necho x> up\nping -n 60 127.0.0.1 >nul");
+        let mut cmd = bat(dir.path(), &script);
+        let run = std::thread::spawn(move || running.output(&mut cmd, None));
+        while !dir.path().join("up").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        commands.stop();
+        let cut_off = run.join().unwrap().unwrap_err();
+        assert_eq!(cut_off.to_string(), "Spul is shutting down");
+        assert!(commands.output(&mut bat(dir.path(), ""), None).is_err());
+        std::thread::sleep(LATE);
+        assert!(!dir.path().join("late").exists());
     }
 }

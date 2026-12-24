@@ -56,6 +56,7 @@ CONTRIBUTING.md; change both together.
 | `crates/spul-semantic`, `probe/web` (tree) | Semantic model for web |
 | `crates/spul-act`, `probe/web` (idle) | Settling, actions, assertions |
 | `crates/spul-build` | Build driver and hashed graph |
+| `crates/spul-process` | Ending the processes Spul started, on Windows |
 | `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
 | `crates/spul-engine`, `.github/workflows` | Integration: the wired engine and CI |
 | `crates/spul-diverge` | First divergence |

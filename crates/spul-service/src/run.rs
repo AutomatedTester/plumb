@@ -5,7 +5,8 @@
 //!
 //! A service starts in a process group of its own (on Unix), so stopping
 //! it stops what it started too, as a server under `npm start` is: first
-//! with SIGTERM, then, after a grace period, SIGKILL.
+//! with SIGTERM, then, after a grace period, SIGKILL. Windows has no signal
+//! that asks, so there they are all ended at once.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::{ExitStatus, Stdio};
@@ -55,6 +56,9 @@ pub struct Running {
     child: Child,
     /// Its process group, on Unix: the leader's pid.
     group: Option<u32>,
+    /// It and what it started. `None` if it ended as it was started.
+    #[cfg(windows)]
+    family: Option<spul_process::Family>,
     output: Output,
     readers: Vec<JoinHandle<()>>,
 }
@@ -102,6 +106,10 @@ impl Running {
                     sleep(Duration::from_millis(20)).await;
                 }
             }
+        }
+        #[cfg(windows)]
+        if let Some(family) = self.family.take() {
+            let _ = tokio::task::spawn_blocking(move || family.end(STOP_GRACE)).await;
         }
         if self.child.try_wait().ok().flatten().is_some() {
             return Ok(());
@@ -210,6 +218,10 @@ pub async fn start(
             planned.dir.display()
         ))
     })?;
+    #[cfg(windows)]
+    let family = child
+        .raw_handle()
+        .and_then(|process| spul_process::Family::of(process).ok());
     let output: Output = Arc::new(Mutex::new(VecDeque::new()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -224,6 +236,8 @@ pub async fn start(
         port: service.port,
         child,
         group,
+        #[cfg(windows)]
+        family,
         output,
         readers,
     };
