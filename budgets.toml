@@ -72,6 +72,7 @@ sample = "checkout"
 on = ["chrome", "firefox"]
 unit = "bytes"
 gate = "compared"
+limit = { chrome = 650000000, firefox = 720000000 }
 margin = 0.05
 blocks = false
 
