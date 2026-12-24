@@ -23,6 +23,7 @@ use spul_act::{settle_recording, Actor, Beside, SettleFrom, VirtualClock};
 use spul_browser::{
     browser::Tab,
     browser::{Browser, LaunchOptions},
+    counts,
     record::{self, Recorder},
     BrowserSession,
 };
@@ -512,7 +513,8 @@ impl Blank {
 /// session's: tabs in a window hide each other. Dropped, it stops opening
 /// one.
 struct Spare {
-    opening: tokio::task::JoinSet<ToolResult<Blank>>,
+    /// The tab, and the round trips it took.
+    opening: tokio::task::JoinSet<(ToolResult<Blank>, u64)>,
     wanted: Arc<tokio::sync::Notify>,
 }
 
@@ -529,7 +531,7 @@ impl Spare {
         let mut opening = tokio::task::JoinSet::new();
         opening.spawn(async move {
             let _ = tokio::time::timeout(IDLE_FOR, asked.notified()).await;
-            Blank::open(&browser).await
+            counts::ahead(Blank::open(&browser)).await
         });
         Spare { opening, wanted }
     }
@@ -542,15 +544,24 @@ impl Spare {
             ToolError::Internal(format!("opening a tab ahead failed: {why}"))
         };
         if let Some(opened) = self.opening.try_join_next() {
-            let blank = opened.map_err(|e| ahead(&e))??;
+            let (blank, trips) = opened.map_err(|e| ahead(&e))?;
+            let blank = blank?;
             let tab = json!({"root": blank.tab.context(), "maxDepth": 0});
             let bidi = blank.tab.bidi();
-            bidi.command("browsingContext.getTree", tab).await?;
+            // Not counted: whether it is asked depends on the time between
+            // two sessions.
+            let (there, _) = counts::ahead(bidi.command("browsingContext.getTree", tab)).await;
+            there?;
+            counts::used(trips);
             return Ok(blank);
         }
         self.wanted.notify_one();
         match self.opening.join_next().await {
-            Some(opened) => opened.map_err(|e| ahead(&e))?,
+            Some(opened) => {
+                let (blank, trips) = opened.map_err(|e| ahead(&e))?;
+                counts::used(trips);
+                blank
+            }
             None => Err(ahead(&"it was taken before")),
         }
     }
