@@ -611,3 +611,28 @@ async fn a_page_that_a_tab_hides_again_is_shown_for_each_action() {
     assert_eq!(app.run("log.join()").await, "pay,pay,pay");
     app.close().await;
 }
+
+#[tokio::test]
+async fn zz_newtab() {
+    let Some(app) = App::launch().await else { return };
+    let mut slow = 0;
+    let rounds: u32 = std::env::var("ZZ_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(60);
+    for round in 0..rounds {
+        app.open().await;
+        app.run("{ window.zz = []; const t0 = performance.now(); const L = (x) => zz.push(x + Math.round(performance.now() - t0) + (document.hidden ? 'H' : 'V')); for (const t of ['pointerdown','pointerup','click','visibilitychange','freeze','pagehide']) addEventListener(t, () => { L(t); if (t === 'pointerdown') { const f = () => { L('raf'); }; requestAnimationFrame.call(window, f); } }, true); }").await;
+        let actor = Actor::new(app.browser.as_ref(), &app.tree, &Discard);
+        let started = std::time::Instant::now();
+        let r = actor.perform(&ActPerformParams { session: "s".into(), intent: Intent::Tap, locator: Locator { role: Some("button".into()), name: Some("New tab".into()), ..Locator::default() }, text: None, max_bytes: None }).await;
+        let ms = started.elapsed().as_millis();
+        if r.is_err() || ms > 2000 {
+            slow += 1;
+            let log = app.run("zz.join(' ') + ' now ' + document.visibilityState + document.hasFocus()").await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let later = app.run("zz.join(' ') + ' now ' + document.visibilityState").await;
+            let tree = app.browser.bidi().command("browsingContext.getTree", json!({"maxDepth": 0})).await.map(|t| t.to_string());
+            println!("ZZ round {round} {ms} ms {:?} | {log} | {later} | {tree:?}", r.err().map(|e| e.message));
+        }
+    }
+    println!("ZZ rounds {rounds} slow {slow}");
+    app.close().await;
+}

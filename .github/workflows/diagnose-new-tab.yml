@@ -1,0 +1,29 @@
+# Temporary: repeats a tap that opens a new tab on macOS. Not for trunk.
+name: Diagnose new tab on macOS
+on:
+  push:
+    branches: [claude/project-thread-t6tqwj-noframe]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      SPUL_REQUIRE_BROWSER: "1"
+      SPUL_CHROME: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: |
+          export SPUL_CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          bin=$(cargo test -p spul-act --test leaving --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "leaving").executable')
+          cd crates/spul-act
+          echo "== alone"; ZZ_ROUNDS=60 "$bin" zz_newtab --nocapture | grep ZZ || true
+          echo "== three at once"
+          seq 9 | ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ" || true
+          echo "== with Mail open"
+          "$bin" brings_no_page 2>&1 | tail -4 || true
+          seq 9 | ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ" || true
+          echo "== the test itself"
+          seq 24 | xargs -P3 -I{} sh -c "'$bin' brings_no_page 2>&1 | grep -E 'not idle|test result'" || true
