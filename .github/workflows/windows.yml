@@ -75,6 +75,7 @@ jobs:
             echo "SPUL_BROWSER=$BROWSER"
             echo "SPUL_REQUIRE_BROWSER=1"
             echo "SPUL_REQUIRE_POSTGRES=1"
+            echo "SPUL_POSTGRES_BIN=$PGBIN"
             echo "SPUL_TIMINGS=1"
             echo "SPUL_LOG_DIR=$GITHUB_WORKSPACE\\target\\spul\\logs"
           } >> "$GITHUB_ENV"
