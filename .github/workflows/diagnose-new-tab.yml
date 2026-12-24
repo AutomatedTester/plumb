@@ -19,11 +19,5 @@ jobs:
           export SPUL_CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
           bin=$(cargo test -p spul-act --test leaving --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "leaving").executable')
           cd crates/spul-act
-          echo "== alone"; ZZ_ROUNDS=60 "$bin" zz_newtab --nocapture | grep ZZ || true
           echo "== three at once"
-          seq 9 | ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ" || true
-          echo "== with Mail open"
-          "$bin" brings_no_page 2>&1 | tail -4 || true
-          seq 9 | ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ" || true
-          echo "== the test itself"
-          seq 24 | xargs -P3 -I{} sh -c "'$bin' brings_no_page 2>&1 | grep -E 'not idle|test result'" || true
+          seq 24 | ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ" || true
