@@ -70,7 +70,8 @@ A run is recorded as a timeline under `target/spul/timelines`. With
 `SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command
 took, as CI does. `SPUL_TIMINGS_FILE=<file>` keeps those times, and those of
 each call a daemon answers with its browser round trips, as lines of JSON
-(`crates/spul-build/src/timing.rs`).
+(`crates/spul-build/src/timing.rs`), and `spul timings <file>` says from them
+where the time went.
 `spul test --affected` skips tests whose dependency hash has not changed
 since they last passed. It runs tests that need no world before those that
 drive an app in it, and skips those of the second kind, as `blocked`, that

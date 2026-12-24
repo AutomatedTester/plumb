@@ -2,22 +2,31 @@
 //! migrations. Skipped where Postgres is missing, or will not run because
 //! the tests run as root, unless `SPUL_REQUIRE_POSTGRES` is `1`.
 
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use spul_service::Postgres;
+use spul_protocol::tool::ToolError;
+use spul_service::{Databases, Postgres};
 
 async fn server() -> Option<Postgres> {
     match Postgres::start().await {
         Ok(pg) => Some(pg),
-        Err(e) if std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1") => panic!("{e}"),
-        Err(e) => {
-            let why = e.to_string();
-            let cannot_run = why.contains("no Postgres found") || why.contains("run as root");
-            assert!(cannot_run, "{why}");
-            eprintln!("skipped: {why}");
-            None
-        }
+        Err(e) => cannot_run(e),
     }
+}
+
+/// Nothing, once it is clear that this machine cannot run Postgres.
+fn cannot_run(e: ToolError) -> Option<Postgres> {
+    let why = e.to_string();
+    if std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1") {
+        panic!("{why}");
+    }
+    let skipped = why.contains("no Postgres found") || why.contains("run as root");
+    assert!(skipped, "{why}");
+    eprintln!("skipped: {why}");
+    None
 }
 
 fn write(dir: &Path, name: &str, sql: &str) {
@@ -118,4 +127,112 @@ async fn a_dropped_server_stops_cleanly() {
         key.is_none() || !left.lines().skip(1).any(|l| ids(l) == key),
         "{left}"
     );
+}
+
+/// What each database is built from.
+fn migrations(name: &str, dir: &Path) -> BTreeMap<String, PathBuf> {
+    BTreeMap::from([(name.to_owned(), dir.to_path_buf())])
+}
+
+/// A server with the databases of `from`, or `None` where it cannot run.
+async fn serve(databases: &Databases, from: &BTreeMap<String, PathBuf>) -> Option<Postgres> {
+    match databases.serve(from).await {
+        Ok(pg) => Some(pg),
+        Err(e) => cannot_run(e),
+    }
+}
+
+#[tokio::test]
+async fn servers_of_the_same_migrations_are_copies_that_share_nothing() {
+    let databases = Databases::default();
+    let dir = tempfile::tempdir().unwrap();
+    // Applied twice, it would give two ids.
+    write(
+        dir.path(),
+        "001_carts.sql",
+        "CREATE TABLE carts (id uuid DEFAULT gen_random_uuid()); INSERT INTO carts DEFAULT VALUES;",
+    );
+    let from = migrations("cart", dir.path());
+    let Some(one) = serve(&databases, &from).await else {
+        return;
+    };
+    let ids = "SELECT string_agg(id::text, ' ') FROM carts";
+    let built = one.query("cart", ids).await.unwrap();
+    one.query("cart", "INSERT INTO carts DEFAULT VALUES; CREATE ROLE one")
+        .await
+        .unwrap();
+
+    // While the first still runs.
+    let two = databases.serve(&from).await.unwrap();
+    assert_eq!(two.query("cart", ids).await.unwrap(), built);
+    let roles = "SELECT count(*) FROM pg_roles WHERE rolname = 'one'";
+    assert_eq!(two.query("cart", roles).await.unwrap(), "0");
+
+    // A server outlives what it was copied from.
+    drop(databases);
+    one.stop().await.unwrap();
+    assert_eq!(two.query("cart", ids).await.unwrap(), built);
+    two.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_edited_migration_is_applied_to_the_next_server() {
+    let databases = Databases::default();
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "001_t.sql", "CREATE TABLE t AS SELECT 1 AS n;");
+    let from = migrations("cart", dir.path());
+    let Some(pg) = serve(&databases, &from).await else {
+        return;
+    };
+    assert_eq!(pg.query("cart", "SELECT n FROM t").await.unwrap(), "1");
+    pg.stop().await.unwrap();
+
+    write(dir.path(), "001_t.sql", "CREATE TABLE t AS SELECT 2 AS n;");
+    let pg = databases.serve(&from).await.unwrap();
+    assert_eq!(pg.query("cart", "SELECT n FROM t").await.unwrap(), "2");
+    pg.stop().await.unwrap();
+
+    write(dir.path(), "002_t.sql", "UPDATE t SET n = 3;");
+    let pg = databases.serve(&from).await.unwrap();
+    assert_eq!(pg.query("cart", "SELECT n FROM t").await.unwrap(), "3");
+    pg.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_migration_that_reads_another_file_is_applied_each_time() {
+    let databases = Databases::default();
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "seed.sql", "INSERT INTO t VALUES (1);");
+    let seed = other.path().join("seed.sql");
+    let sql = format!("CREATE TABLE t (n int);\n\\i {}\n", seed.display());
+    write(dir.path(), "001_t.sql", &sql);
+    let from = migrations("cart", dir.path());
+    let Some(pg) = serve(&databases, &from).await else {
+        return;
+    };
+    pg.stop().await.unwrap();
+
+    write(other.path(), "seed.sql", "INSERT INTO t VALUES (2);");
+    let pg = databases.serve(&from).await.unwrap();
+    assert_eq!(pg.query("cart", "SELECT n FROM t").await.unwrap(), "2");
+    pg.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_time_a_migration_writes_is_when_its_own_server_was_built() {
+    let databases = Databases::default();
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "CREATE TABLE t (at timestamptz DEFAULT now()); INSERT INTO t VALUES (now());";
+    write(dir.path(), "001_t.sql", sql);
+    let from = migrations("cart", dir.path());
+    let mut times = Vec::new();
+    for _ in 0..2 {
+        let Some(pg) = serve(&databases, &from).await else {
+            return;
+        };
+        times.push(pg.query("cart", "SELECT at FROM t").await.unwrap());
+        pg.stop().await.unwrap();
+    }
+    assert_ne!(times[0], times[1]);
 }
