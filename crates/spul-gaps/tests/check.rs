@@ -1,12 +1,6 @@
 //! Which changed functions a node's tests notice going wrong.
 
-use std::{
-    fs,
-    path::Path,
-    path::PathBuf,
-    process::Command,
-    time::Duration,
-};
+use std::{fs, path::Path, path::PathBuf, process::Command, time::Duration};
 
 use spul_build::{
     driver::Driver,
