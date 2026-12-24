@@ -5,33 +5,34 @@
 //! for speed. [`crate::Databases`] builds them once and copies the cluster.
 //!
 //! Postgres is found through `SPUL_POSTGRES_BIN` (its `bin` directory),
-//! then `pg_config --bindir`, then `/usr/lib/postgresql/<version>/bin`,
-//! the newest first. It refuses to run as root.
+//! then `pg_config --bindir`, then `/usr/lib/postgresql/<version>/bin`, or
+//! `PostgreSQL\<version>\bin` in Windows's `Program Files`, the newest
+//! first. It refuses to run as root.
 
+use std::env::consts::EXE_SUFFIX;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use spul_protocol::tool::{ToolError, ToolResult};
 use tempfile::TempDir;
-use tokio::process::{Child, Command};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::process::Command;
 
-/// How long the server has to accept connections once started.
-const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often that is checked.
-const START_EVERY: Duration = Duration::from_millis(5);
-/// How long the server has to stop before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(5);
-/// How long it has when its data is kept, which it then writes out first.
-const FINISH_GRACE: Duration = Duration::from_secs(30);
+#[cfg_attr(windows, path = "postgres/server_windows.rs")]
+mod server;
+
+use server::{serve, Server};
+
 /// How often a start is tried again on another port, when something else
 /// took the free one first.
 const PORT_TRIES: usize = 3;
 
-/// How long dropping a server waits for it to stop before it is killed.
-const DROP_GRACE: Duration = Duration::from_secs(1);
+/// How long a stopped server's directory has to be deleted. Windows deletes
+/// no file that a process of the server's still has open as it ends.
+const DELETE_GRACE: Duration = Duration::from_secs(if cfg!(windows) { 5 } else { 0 });
+/// How often that is tried.
+const DELETE_EVERY: Duration = Duration::from_millis(20);
 
 /// A running server. Dropping it stops the server and deletes its data;
 /// [`Postgres::stop`] does so without blocking the thread.
@@ -41,7 +42,7 @@ pub struct Postgres {
     server: Server,
     bin: PathBuf,
     port: u16,
-    dir: TempDir,
+    dir: Directory,
 }
 
 fn internal(message: String) -> ToolError {
@@ -67,7 +68,7 @@ impl Postgres {
     }
 
     /// Starts a server on the cluster in `dir`.
-    async fn on(bin: PathBuf, dir: TempDir) -> ToolResult<Postgres> {
+    async fn on(bin: PathBuf, dir: Directory) -> ToolResult<Postgres> {
         let data = dir.path().join(DATA);
         let mut last = None;
         for _ in 0..PORT_TRIES {
@@ -142,7 +143,13 @@ impl Postgres {
         let mut psql = self.psql(database);
         psql.args(["--tuples-only", "--no-align", "--command", sql]);
         let out = run(psql, &format!("database {database}: {sql}")).await?;
-        Ok(out.trim_end().to_owned())
+        let out = out.trim_end();
+        // psql ends its lines so there.
+        Ok(if cfg!(windows) {
+            out.replace("\r\n", "\n")
+        } else {
+            out.to_owned()
+        })
     }
 
     fn psql(&self, database: &str) -> Command {
@@ -157,20 +164,53 @@ impl Postgres {
     /// data.
     pub async fn stop(mut self) -> ToolResult<()> {
         self.server.halt().await;
-        let path = self.dir.path().to_path_buf();
-        self.dir
-            .close()
-            .map_err(|e| internal(format!("cannot delete {}: {e}", path.display())))
+        let dir = self.dir;
+        let deleted = tokio::task::spawn_blocking(move || {
+            dir.delete()
+                .map_err(|e| internal(format!("cannot delete {}: {e}", dir.path().display())))
+        });
+        deleted
+            .await
+            .unwrap_or_else(|e| Err(internal(format!("deleting Postgres's data: {e}"))))
     }
 }
 
 /// Where a server's directory holds its cluster.
 const DATA: &str = "data";
 
-fn directory() -> ToolResult<TempDir> {
+/// A server's temporary directory, deleted when dropped.
+#[derive(Debug)]
+struct Directory(TempDir);
+
+impl Directory {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// Deletes it, blocking the thread until that works or its time is up.
+    fn delete(&self) -> std::io::Result<()> {
+        let deadline = Instant::now() + DELETE_GRACE;
+        loop {
+            match std::fs::remove_dir_all(self.path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) if Instant::now() < deadline => std::thread::sleep(DELETE_EVERY),
+                done => return done,
+            }
+        }
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = self.delete();
+    }
+}
+
+fn directory() -> ToolResult<Directory> {
     tempfile::Builder::new()
         .prefix("spul-pg-")
         .tempdir()
+        .map(Directory)
         .map_err(|e| internal(format!("no directory for Postgres: {e}")))
 }
 
@@ -178,7 +218,7 @@ fn directory() -> ToolResult<TempDir> {
 #[derive(Debug)]
 pub(crate) struct Template {
     bin: PathBuf,
-    dir: TempDir,
+    dir: Directory,
 }
 
 impl Template {
@@ -219,109 +259,6 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())
 }
 
-/// Starts the server on `port` and waits until it accepts connections.
-async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Server> {
-    let path = dir.join("log");
-    let log = std::fs::File::create(&path)
-        .map_err(|e| internal(format!("cannot write {}: {e}", path.display())))?;
-    let server = Command::new(bin.join("postgres"))
-        .arg("-D")
-        .arg(data)
-        .arg("-k")
-        .arg(dir)
-        .args(["-p", &port.to_string()])
-        .args(["-c", "listen_addresses=127.0.0.1"])
-        .args(["-c", "fsync=off"])
-        .args(["-c", "synchronous_commit=off"])
-        .args(["-c", "full_page_writes=off"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| internal(format!("cannot start Postgres: {e}")))?;
-    let mut server = Server(server);
-    let deadline = Instant::now() + START_TIMEOUT;
-    let why = loop {
-        if let Some(status) = server.0.try_wait().ok().flatten() {
-            break format!("exited ({status}) before it accepted connections");
-        }
-        // What `pg_ctl` waits for too. It is in this server's own directory:
-        // another one may have taken the port, and would answer there.
-        let status = std::fs::read_to_string(data.join("postmaster.pid"));
-        if status.is_ok_and(|s| s.lines().nth(7).is_some_and(|l| l.trim() == "ready")) {
-            return Ok(server);
-        }
-        if Instant::now() >= deadline {
-            server.halt().await;
-            break format!("did not accept connections in {START_TIMEOUT:?}");
-        }
-        sleep(START_EVERY).await;
-    };
-    let log = std::fs::read_to_string(&path).unwrap_or_default();
-    Err(internal(format!(
-        "Postgres {why}; its log:\n{}",
-        log.trim_end()
-    )))
-}
-
-/// The server's process, stopped by SIGQUIT, Postgres's immediate shutdown:
-/// it does not wait for clients, and unlike a kill it frees the server's
-/// shared memory, which outlives the process.
-#[derive(Debug)]
-struct Server(Child);
-
-impl Server {
-    /// Shuts the server down cleanly, so that its data is whole on disk.
-    async fn finish(&mut self) -> ToolResult<()> {
-        self.signal("INT");
-        match timeout(FINISH_GRACE, self.0.wait()).await {
-            Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => Err(internal(format!("Postgres did not shut down: {status}"))),
-            Ok(Err(e)) => Err(internal(format!("Postgres did not shut down: {e}"))),
-            Err(_) => Err(internal(format!(
-                "Postgres did not shut down in {FINISH_GRACE:?}"
-            ))),
-        }
-    }
-
-    async fn halt(&mut self) {
-        self.quit();
-        if timeout(STOP_GRACE, self.0.wait()).await.is_err() {
-            let _ = self.0.kill().await;
-        }
-    }
-
-    fn quit(&self) {
-        self.signal("QUIT");
-    }
-
-    fn signal(&self, signal: &str) {
-        // No id once it has been waited for, so no other process is hit.
-        if let Some(pid) = self.0.id() {
-            let _ = std::process::Command::new("kill")
-                .args([&format!("-{signal}"), &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.quit();
-        let deadline = std::time::Instant::now() + DROP_GRACE;
-        while matches!(self.0.try_wait(), Ok(None)) {
-            if std::time::Instant::now() >= deadline {
-                let _ = self.0.start_kill();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
 /// Postgres's `bin` directory.
 async fn find() -> ToolResult<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -333,8 +270,12 @@ async fn find() -> ToolResult<PathBuf> {
             candidates.push(String::from_utf8_lossy(&out.stdout).trim().into());
         }
     }
-    let lib = Path::new("/usr/lib/postgresql");
-    let mut versions: Vec<u32> = std::fs::read_dir(lib)
+    let lib = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join("PostgreSQL")
+    } else {
+        "/usr/lib/postgresql".into()
+    };
+    let mut versions: Vec<u32> = std::fs::read_dir(&lib)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
@@ -343,7 +284,11 @@ async fn find() -> ToolResult<PathBuf> {
     candidates.extend(versions.iter().map(|v| lib.join(v.to_string()).join("bin")));
     candidates
         .into_iter()
-        .find(|dir| dir.join("initdb").exists() && dir.join("postgres").exists())
+        .find(|dir| {
+            ["initdb", "postgres"]
+                .iter()
+                .all(|p| dir.join(format!("{p}{EXE_SUFFIX}")).exists())
+        })
         .ok_or_else(|| {
             internal(
                 "no Postgres found for the slice's databases: install it, or set \
@@ -397,4 +342,33 @@ async fn run(mut command: Command, what: &str) -> ToolResult<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_given_up_as_it_starts_does_not_run() {
+        let pg = match Postgres::start().await {
+            Ok(pg) => pg,
+            Err(e) if std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1") => panic!("{e}"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let cluster = pg.into_template().await.unwrap();
+        let (dir, data) = (cluster.dir.path(), cluster.dir.path().join(DATA));
+        let mut ports = Vec::new();
+        for ms in [1, 30, 60, 100, 200] {
+            let port = free_port().unwrap();
+            let start = serve(&cluster.bin, dir, &data, port);
+            drop(tokio::time::timeout(Duration::from_millis(ms), start).await);
+            ports.push(port);
+        }
+        // One that went on would be up by now.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for port in ports {
+            assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        }
+        cluster.dir.delete().unwrap();
+    }
 }
