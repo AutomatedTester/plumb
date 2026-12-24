@@ -165,11 +165,15 @@ impl BrowserKind {
         }
     }
 
-    /// The argument that makes this browser headless.
-    fn headless_arg(self) -> &'static str {
+    /// The arguments Spul always starts this browser with.
+    ///
+    /// Chrome gives the process of a hidden page a lower priority. On a busy
+    /// Mac that can stop the page for seconds after a tap opens a new tab
+    /// over it, so it cannot say in time that it has settled.
+    fn own_args(self) -> &'static [&'static str] {
         match self {
-            Self::Chrome => "--headless=new",
-            Self::Firefox => "-headless",
+            Self::Chrome => &["--headless=new", "--disable-renderer-backgrounding"],
+            Self::Firefox => &["-headless"],
         }
     }
 
@@ -369,7 +373,7 @@ impl LaunchOptions {
             options["args"] = json!([]);
         }
         if let Some(args) = options["args"].as_array_mut() {
-            args.push(json!(self.browser.headless_arg()));
+            args.extend(self.browser.own_args().iter().map(|a| json!(a)));
             args.extend(self.args.iter().map(|a| json!(a)));
         }
         // Spul's configured browser wins: the browser belongs to the
