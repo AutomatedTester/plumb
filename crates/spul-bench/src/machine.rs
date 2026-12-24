@@ -109,6 +109,8 @@ pub(crate) fn powershell(script: &str, given: &str) -> Result<String, String> {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("GIVEN", given)
+        // Started from PowerShell 7, this one would look for its modules there.
+        .env_remove("PSModulePath")
         .output()
         .map_err(|e| format!("cannot run powershell: {e}"))?;
     if !out.status.success() {
