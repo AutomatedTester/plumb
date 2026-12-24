@@ -165,11 +165,15 @@ impl BrowserKind {
         }
     }
 
-    /// The argument that makes this browser headless.
-    fn headless_arg(self) -> &'static str {
+    /// The arguments Spul always starts this browser with.
+    ///
+    /// Chrome lowers the priority of a process whose pages are all hidden.
+    /// On a busy Mac a page that a tap's new tab hides can then stop for
+    /// seconds, too long to say that it has settled.
+    fn own_args(self) -> &'static [&'static str] {
         match self {
-            Self::Chrome => "--headless=new",
-            Self::Firefox => "-headless",
+            Self::Chrome => &["--headless=new", "--disable-renderer-backgrounding"],
+            Self::Firefox => &["-headless"],
         }
     }
 
@@ -200,7 +204,7 @@ pub struct LaunchOptions {
     /// The browser binary. For Chrome, `None` lets chromedriver find it;
     /// Firefox has to be named.
     pub binary: Option<PathBuf>,
-    /// Extra browser arguments, after the one that makes it headless.
+    /// Extra browser arguments, after the ones Spul always passes.
     pub args: Vec<String>,
 }
 
@@ -369,7 +373,7 @@ impl LaunchOptions {
             options["args"] = json!([]);
         }
         if let Some(args) = options["args"].as_array_mut() {
-            args.push(json!(self.browser.headless_arg()));
+            args.extend(self.browser.own_args().iter().map(|a| json!(a)));
             args.extend(self.args.iter().map(|a| json!(a)));
         }
         // Spul's configured browser wins: the browser belongs to the
@@ -1979,7 +1983,7 @@ mod tests {
         assert_eq!(
             caps,
             json!({"alwaysMatch": {"goog:chromeOptions": {
-                "args": ["--lang=fr", "--headless=new", "--no-sandbox"],
+                "args": ["--lang=fr", "--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"],
                 "binary": "/opt/chrome"
             }}})
         );
@@ -1999,12 +2003,12 @@ mod tests {
         );
         assert_eq!(
             caps["firstMatch"][0]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]}),
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]}),
             "Spul's configured Chrome wins over a client's binary"
         );
         assert_eq!(
             caps["firstMatch"][1]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--no-sandbox"]})
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]})
         );
     }
 
