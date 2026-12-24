@@ -20,6 +20,9 @@ use spul_protocol::protocol::Method;
 /// and idle probes.
 const TAB: u64 = 5;
 
+/// Whether a tab opened a while ago still answers.
+const CHECK: u64 = 1;
+
 /// What its record listens to. A world adds its gate and its clock.
 const SESSION: u64 = 1;
 
@@ -72,7 +75,8 @@ async fn an_idle_browser_has_the_next_sessions_tab_ready() {
         .await
         .expect("no tab was opened ahead");
     let (third, asked) = start(&daemon).await;
-    assert_eq!(asked, SESSION);
+    // It is not checked if its last answer was still on its way.
+    assert!(asked <= CHECK + SESSION, "{asked}");
 
     // It works as any other.
     let mut open = third.clone();

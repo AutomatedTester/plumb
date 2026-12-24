@@ -383,6 +383,12 @@ impl SessionGate {
         self.interceptor.verdicts().unrecorded()
     }
 
+    /// Stops gating a session that never started, so that nothing of it holds
+    /// the browser. No tape is written.
+    pub(crate) async fn abandon(self) {
+        let _ = self.interceptor.stop().await;
+    }
+
     /// Stops gating, and in record mode writes the test's tape.
     pub(crate) async fn finish(self) -> Finished {
         let verdicts = self.interceptor.verdicts();

@@ -519,7 +519,7 @@ struct Spare {
 /// How long a browser is idle before it opens a tab ahead. Sessions that
 /// follow each other gain nothing from one, and a process that ends with its
 /// last session, as a test suite's does, leaves none half open.
-const IDLE_FOR: Duration = Duration::from_millis(250);
+const IDLE_FOR: Duration = Duration::from_millis(500);
 
 impl Spare {
     fn soon(browser: &Arc<Browser>) -> Self {
@@ -535,10 +535,19 @@ impl Spare {
     }
 
     /// The tab, opened now if it is not yet. There is one to take only once.
+    /// One opened a while ago has to answer first: its browser may have hung
+    /// since, or lost it.
     async fn take(&mut self) -> ToolResult<Blank> {
         let ahead = |why: &dyn std::fmt::Display| {
             ToolError::Internal(format!("opening a tab ahead failed: {why}"))
         };
+        if let Some(opened) = self.opening.try_join_next() {
+            let blank = opened.map_err(|e| ahead(&e))??;
+            let tab = json!({"root": blank.tab.context(), "maxDepth": 0});
+            let bidi = blank.tab.bidi();
+            bidi.command("browsingContext.getTree", tab).await?;
+            return Ok(blank);
+        }
         self.wanted.notify_one();
         match self.opening.join_next().await {
             Some(opened) => opened.map_err(|e| ahead(&e))?,
@@ -977,8 +986,16 @@ impl Browsers {
             // of them together.
             let (recorded, gate, clock) =
                 tokio::join!(record::subscribe(tab.bidi(), tab.context()), gate, clock);
-            recorded?;
-            EngineResult::Ok((clock?, gate?))
+            let gate = gate?;
+            match recorded.and(clock) {
+                Ok(clock) => EngineResult::Ok((clock, gate)),
+                Err(e) => {
+                    if let Some(gate) = gate {
+                        gate.abandon().await;
+                    }
+                    Err(e.into())
+                }
+            }
         };
         let (clock, gate) = match probes.await {
             Ok(probes) => probes,
