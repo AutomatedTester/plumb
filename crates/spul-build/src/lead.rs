@@ -508,6 +508,23 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_whole_drive_is_led_like_any_directory() {
+        for drive in [r"D:\", "D:"] {
+            let places = [(drive.into(), r"C:\copy\D".into())];
+            for (text, led) in [
+                (r"d:\src", r"C:\copy\D\src"),
+                ("D:/src", "C:/copy/D/src"),
+                (r"D:\\src", r"C:\\copy\\D\\src"),
+                (r"D:\", r"C:\copy\D\"),
+                ("D:", r"C:\copy\D"),
+            ] {
+                assert_eq!(moved(text, &places), led);
+            }
+        }
+    }
+
     /// Windows has one variable, whatever the case of its name.
     #[cfg(windows)]
     #[test]
