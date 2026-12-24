@@ -9,7 +9,7 @@ use spul_protocol::{
     },
     timeline::Stream,
 };
-use spul_semantic::Resolution;
+use spul_semantic::{Look, Resolution};
 
 use crate::{diff::diff, settle_recording, ActResult, Actor, SettleFrom, Settled};
 
@@ -60,11 +60,11 @@ pub(crate) async fn perform(
             ));
         }
 
-        // Asked before the tree is read, and again before the press: every
-        // page's tree starts at version 1, so the version alone cannot tell
-        // a page from the one that took its place.
-        let document = actor.browser.document().await?;
-        let (version, root) = actor.tree.snapshot().await?;
+        let Look {
+            document,
+            version,
+            root,
+        } = actor.tree.look().await?;
         first.get_or_insert_with(|| (document.clone(), version, root.clone()));
         let target = resolve_one(actor, &root, &params.locator, session)?;
         check_actionable(target, params.intent, session)?;
@@ -126,14 +126,18 @@ pub(crate) async fn perform(
 
         // Press only if nothing changed since aiming. Reading the tree fails
         // if its page goes meanwhile, which is no error if another came.
-        let now = actor.tree.snapshot().await;
-        if actor.browser.document().await? != document {
+        let now = actor.tree.look().await;
+        let shown = match &now {
+            Ok(now) => now.document.clone(),
+            Err(_) => actor.browser.document().await?,
+        };
+        if shown != document {
             // Aim at the new page once it has loaded, as after any action.
             mark(actor).await?;
             settle_and_log(actor, 1, None).await?;
             continue;
         }
-        if now?.0 == version {
+        if now?.version == version {
             break Aim {
                 target: target.id.clone(),
                 ancestors: ancestors(&root, &target.id),
@@ -204,8 +208,11 @@ pub(crate) async fn perform(
         Intent::Scroll => false,
     };
 
-    let (to_version, after) = actor.tree.snapshot().await?;
-    let document = actor.browser.document().await?;
+    let Look {
+        document,
+        version: to_version,
+        root: after,
+    } = actor.tree.look().await?;
     let (first_document, from_version, before) =
         first.expect("the loop takes at least one snapshot");
     let diff = if navigated || document != first_document {

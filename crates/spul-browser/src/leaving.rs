@@ -33,6 +33,11 @@ pub(crate) fn events(kind: BrowserKind) -> &'static [&'static str] {
     }
 }
 
+/// Whether `event` is one of [`events`] and of `context`.
+fn is_about(event: &BidiEvent, kind: BrowserKind, context: &str) -> bool {
+    event.params["context"] == context && events(kind).contains(&event.method.as_str())
+}
+
 /// The navigation events of a connection, and the latest navigation.
 #[derive(Debug)]
 pub(crate) struct Navigations {
@@ -45,6 +50,16 @@ impl Navigations {
     pub(crate) fn of(bidi: &BidiClient, kind: BrowserKind) -> Self {
         Navigations {
             events: bidi.events_where(move |e| events(kind).contains(&e.method.as_str())),
+            latest: None,
+        }
+    }
+
+    /// Those of one context alone. A browser whose own page nobody drives
+    /// never reads them, and would keep every other tab's until it closed.
+    pub(crate) fn of_context(bidi: &BidiClient, kind: BrowserKind, context: &str) -> Self {
+        let context = context.to_owned();
+        Navigations {
+            events: bidi.events_where(move |e| is_about(e, kind, &context)),
             latest: None,
         }
     }
@@ -168,6 +183,14 @@ mod tests {
 
     fn failed(id: &str) -> BidiEvent {
         event("browsingContext.navigationFailed", id, json!({}))
+    }
+
+    #[test]
+    fn a_page_keeps_no_other_tabs_events() {
+        let response = event("network.responseStarted", "1", json!({}));
+        assert!(is_about(&response, BrowserKind::Firefox, "tab"));
+        assert!(!is_about(&response, BrowserKind::Firefox, "another"));
+        assert!(!is_about(&response, BrowserKind::Chrome, "tab"));
     }
 
     #[tokio::test]

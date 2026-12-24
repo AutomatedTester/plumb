@@ -32,7 +32,7 @@ use spul_protocol::{
     timeline::{Origin, RunOutcome, Stream},
     tool::{ToolError, ToolResult},
 };
-use spul_semantic::{web::WebTree, TreeSource};
+use spul_semantic::{web::WebTree, Look, TreeSource};
 use spul_timeline::{Hash, TimelineWriter};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -134,13 +134,13 @@ struct Looks<'a> {
 
 #[async_trait]
 impl TreeSource for Looks<'_> {
-    async fn snapshot(&self) -> ToolResult<(u64, Node)> {
+    async fn look(&self) -> ToolResult<Look> {
         let look = self.taken.fetch_add(1, Ordering::Relaxed);
         if look == 1 && self.slow.arrives == Arrives::DuringTheLook {
             self.slow.browser.navigate(&self.slow.next).await?;
             return Err(ToolError::Internal("the page went".into()));
         }
-        self.tree.snapshot().await
+        self.tree.look().await
     }
     async fn hit_test(&self, x: f64, y: f64) -> ToolResult<Option<String>> {
         self.tree.hit_test(x, y).await
@@ -157,6 +157,9 @@ impl BrowserSession for Slow {
     }
     async fn probe_call(&self, command: Value) -> ToolResult<Value> {
         self.browser.probe_call(command).await
+    }
+    async fn probe_call_from(&self, command: Value) -> ToolResult<(Option<String>, Value)> {
+        self.browser.probe_call_from(command).await
     }
     async fn next_probe_message(&self) -> ToolResult<ProbeMessage> {
         self.browser.next_probe_message().await
