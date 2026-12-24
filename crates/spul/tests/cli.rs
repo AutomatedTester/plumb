@@ -416,4 +416,20 @@ fn a_timings_file_holds_a_line_for_each_call_and_command() {
     let last = lines.last().unwrap();
     assert_eq!(last["end"], true, "{last}");
     assert_eq!(last["pid"], run["pid"]);
+
+    let out = spul().arg("timings").arg(&file).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(said.contains("test.run"), "{said}");
+    assert!(
+        said.contains(command["command"].as_str().unwrap()),
+        "{said}"
+    );
+}
+
+#[test]
+fn timings_of_a_file_that_is_not_there_is_a_bad_request() {
+    let out = spul().args(["timings", "absent.jsonl"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absent.jsonl"));
 }
