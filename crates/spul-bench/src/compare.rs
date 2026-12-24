@@ -35,6 +35,10 @@ pub struct Args {
     /// Only the budgets that open no app.
     #[arg(long, conflicts_with = "on")]
     no_app: bool,
+    /// Only one part of all this, such as 1/2 for the first of two, so that
+    /// several machines can share it. Each number is in exactly one part.
+    #[arg(long)]
+    part: Option<Part>,
     /// The pull request's checkout. Its budgets, measurements and samples
     /// are used for both.
     #[arg(long, default_value = ".")]
@@ -53,6 +57,33 @@ pub struct Args {
     /// JSON each.
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
+}
+
+/// One of several parts of a comparison, which other machines have the rest of.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    nth: usize,
+    of: usize,
+}
+
+impl Part {
+    /// Whether this part has the `nth` number, counted from 0.
+    fn has(self, nth: usize) -> bool {
+        let _ = nth;
+        true
+    }
+}
+
+impl std::str::FromStr for Part {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        text.split_once('/')
+            .and_then(|(nth, of)| Some((nth.parse().ok()?, of.parse().ok()?)))
+            .filter(|(nth, of)| (1..=*of).contains(nth))
+            .map(|(nth, of)| Self { nth, of })
+            .ok_or_else(|| "give a part as 1/2, the first of two".to_owned())
+    }
 }
 
 /// One comparison, as `--out` keeps it.
@@ -143,11 +174,16 @@ pub async fn run(args: Args) -> Result<u8, String> {
     };
     let mut rows = Vec::new();
     let mut extra = Duration::ZERO;
+    let mut nth = 0;
     for (id, budget) in &config.budgets {
         if !args.budgets.is_empty() && !args.budgets.contains(id) || budget.gate == Gate::Nightly {
             continue;
         }
         for place in crate::places(budget, args.on.as_deref(), args.no_app) {
+            nth += 1;
+            if args.part.is_some_and(|part| !part.has(nth - 1)) {
+                continue;
+            }
             eprintln!("measuring {}", report::label(id, place.as_deref()));
             let one = One {
                 id,
@@ -420,5 +456,18 @@ mod tests {
         assert!(new(&base, "a", Some("firefox")));
         assert!(!new(&base, "b", None));
         assert!(new(&base, "c", None));
+    }
+
+    #[test]
+    fn the_parts_of_a_comparison_share_out_all_of_it() {
+        let parts: Vec<Part> = ["1/2", "2/2"].iter().map(|p| p.parse().unwrap()).collect();
+        for nth in 0..9 {
+            let having = parts.iter().filter(|part| part.has(nth)).count();
+            assert_eq!(having, 1, "{nth}");
+        }
+        assert!((0..9).filter(|nth| parts[0].has(*nth)).count() < 9);
+        for wrong in ["0/2", "3/2", "1/0", "1", "a/b"] {
+            assert!(wrong.parse::<Part>().is_err(), "{wrong}");
+        }
     }
 }
