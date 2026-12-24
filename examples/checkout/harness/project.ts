@@ -5,7 +5,7 @@
 // this repository as they are now, committed or not, with what is built or
 // installed. Nothing a build or a test writes there reaches this repository.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { SpulClient } from "../../../client/ts/src/index.ts";
@@ -110,7 +110,7 @@ export class Project {
     if (options.suites) this.#keep(options.suites);
 
     this.git("init", "--quiet", "--initial-branch=trunk");
-    this.write(".gitignore", readFileSync(join(repo, ".gitignore"), "utf8"));
+    for (const file of [".gitignore", ".gitattributes"]) this.write(file, readFileSync(join(repo, file), "utf8"));
     this.commit("The checkout");
   }
 
@@ -120,11 +120,11 @@ export class Project {
     const from = join(repo, "node_modules");
     if (!existsSync(from)) return;
     for (const entry of readdirSync(from)) {
-      if (entry !== "@spul") this.#place(`node_modules/${entry}`, (to) => symlinkSync(join(from, entry), to));
+      if (entry !== "@spul") this.#place(`node_modules/${entry}`, (to) => link(join(from, entry), to));
     }
     for (const workspace of WORKSPACES) {
       const { name } = JSON.parse(this.read(`${workspace}/package.json`)) as { name: string };
-      this.#place(`node_modules/${name}`, (to) => symlinkSync(join(this.dir, workspace), to));
+      this.#place(`node_modules/${name}`, (to) => link(join(this.dir, workspace), to));
     }
   }
 
@@ -216,9 +216,9 @@ export class Project {
   copy(): Project {
     if (this.#client) throw new Error("stop the project before copying it");
     return Project.#filled((copy) => {
-      cpSync(this.dir, copy.dir, { recursive: true, verbatimSymlinks: true });
       // Its packages are its own, not this one's.
-      rmSync(join(copy.dir, "node_modules"), { recursive: true, force: true });
+      const modules = join(this.dir, "node_modules");
+      cpSync(this.dir, copy.dir, { recursive: true, verbatimSymlinks: true, filter: (from) => from !== modules });
       copy.#modules();
     });
   }
@@ -231,7 +231,8 @@ export class Project {
   /** The same, without waiting for what it started to end. */
   drop(): void {
     for (const child of this.#children.splice(0)) child.kill();
-    rmSync(this.dir, { recursive: true, force: true });
+    // On Windows what was just stopped can hold it for a moment more.
+    rmSync(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     standing.delete(this);
   }
 }
@@ -246,8 +247,16 @@ function json(value: unknown): string {
   return `${JSON.stringify(value, undefined, 2)}\n`;
 }
 
+/** Puts what is at `from` at `to`: a link to a directory, or a copy of a
+ * file. Windows lets everyone link to a directory with a junction, but to a
+ * file only an administrator or someone in Developer Mode. */
+export function link(from: string, to: string): void {
+  if (statSync(from).isDirectory()) symlinkSync(from, to, "junction");
+  else copyFileSync(from, to);
+}
+
 /** Stops a daemon and what it started, and waits until it is gone. */
-function ended(child: ChildProcess): Promise<void> {
+export function ended(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     child.once("exit", () => resolve());

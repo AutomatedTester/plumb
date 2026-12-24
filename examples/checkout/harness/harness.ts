@@ -22,14 +22,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
 import type { ChildProcess } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { SpulClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
 import { onInputs, startDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
 import { startApp, type App } from "./app.ts";
+import { ended, link } from "./project.ts";
 
 const bin = process.env["SPUL_BIN"];
 const recording = process.env["SPUL_RECORD_TAPES"] === "1";
@@ -99,10 +101,10 @@ const SEEDED = "999_seeded.sql";
 
 /** Makes the empty directory `dir` a repository like this one, but for
  * `now` in place of `was` in its spul.toml: everything else is a link to
- * the real thing, its recorded runs included. */
+ * the real thing, its recorded runs included, or a copy of a file. */
 function linkRepo(dir: string, was: string, now: string): void {
   for (const entry of readdirSync(repo)) {
-    if (entry !== "spul.toml") symlinkSync(join(repo, entry), join(dir, entry));
+    if (entry !== "spul.toml") link(join(repo, entry), join(dir, entry));
   }
   const config = readFileSync(join(repo, "spul.toml"), "utf8");
   if (!config.includes(was)) throw new Error(`spul.toml does not say ${was}`);
@@ -234,6 +236,18 @@ export interface ApiSuite {
   compare(run: string, baseline: string): Promise<Methods["timeline.diverge"]["result"]>;
 }
 
+/** Pricing under OpenTelemetry, in spul.toml. Its launcher starts the service
+ * in its own place, which on Windows means that it ends and leaves a new
+ * process that Spul knows nothing of. There pricing turns on what the
+ * launcher would have. */
+const TRACED_PRICING = [
+  "[services.pricing]",
+  "probe = false",
+  process.platform === "win32"
+    ? `start = [".venv/bin/python", "-c", "import opentelemetry.instrumentation.auto_instrumentation as auto, runpy; auto.initialize(); runpy.run_module('pricing', run_name='__main__')"]`
+    : 'start = [".venv/bin/opentelemetry-instrument", ".venv/bin/python", "-m", "pricing"]',
+].join("\n");
+
 /** Registers setup and teardown for tests of the services' API. */
 export function apiSuite(): ApiSuite {
   const children: ChildProcess[] = [];
@@ -252,10 +266,11 @@ export function apiSuite(): ApiSuite {
     if (ending) await (recording ? recorded(ending) : ending.end());
   };
   afterEach(finish);
-  after(() => {
+  after(async () => {
     client?.close();
     for (const client of clients) client.close();
-    for (const child of children) child.kill();
+    // Windows keeps the directory a daemon runs in until it has ended.
+    await Promise.all(children.map(ended));
     for (const dir of dirs) rmSync(dir, { recursive: true });
   });
 
@@ -281,8 +296,7 @@ export function apiSuite(): ApiSuite {
     clients.push(client);
     return client;
   };
-  const pricing = "[services.pricing]\nstart = [";
-  const launcher = '".venv/bin/opentelemetry-instrument", ';
+  const pricing = '[services.pricing]\nstart = [".venv/bin/python", "-m", "pricing"]';
   let unprobed: Promise<SpulClient> | undefined;
   let traced: Promise<SpulClient> | undefined;
   return {
@@ -292,7 +306,7 @@ export function apiSuite(): ApiSuite {
       return begin(true, await unprobed);
     },
     async startTraced() {
-      traced ??= elsewhere((dir) => linkRepo(dir, pricing, pricing.replace("\n", "\nprobe = false\n") + launcher));
+      traced ??= elsewhere((dir) => linkRepo(dir, pricing, TRACED_PRICING));
       return begin(true, await traced).catch((error: unknown) => {
         // OpenTelemetry comes with pricing's test extra. Without it pricing
         // does not start: as a tool error that would only be a TODO, and
@@ -327,7 +341,7 @@ export function apiSuite(): ApiSuite {
  * repository's spul.toml, then `#` and its export. */
 async function setupOf(setup: string): Promise<Setup> {
   const [path, name = "default"] = setup.split("#") as [string, string?];
-  const module = (await import(resolve(repo, path))) as Record<string, unknown>;
+  const module = (await import(pathToFileURL(resolve(repo, path)).href)) as Record<string, unknown>;
   const fn = module[name];
   if (typeof fn !== "function") throw new Error(`${setup} is not a setup function`);
   return fn as Setup;

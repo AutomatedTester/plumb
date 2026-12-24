@@ -23,6 +23,7 @@ src/sim.ts         a simulated daemon over testdata/timelines, the suite's defau
 src/lint.ts        the no-sleep lint; also requires each suite file's `// @live` header
 src/outcome.ts     tells tool errors apart from the app's failures
 src/stages.ts      the stages `npm test` runs, every one even after a failure
+src/run-suite.ts   runs a suite's files for the npm scripts, whichever shell npm uses
 ```
 
 ## Running
