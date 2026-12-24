@@ -100,6 +100,8 @@ parts. The plays of a skill with a step cut out have a job that runs for a
 pull request that touches the skills or their scenarios, and each night. A smaller
 macOS job runs `spul test --filter spul-act` in real Chrome, because typing
 selects a field's text with Command+A on a Mac.
+A Windows job lints every target and runs the tests
+of what drives a browser, in real Chrome.
 
 ### Speed budgets
 
@@ -281,6 +283,7 @@ The WebdriverIO check also needs `npm ci --prefix crates/spul-browser/tests/wdio
 | `crates/spul-semantic`, `probe/web` (tree) | Semantic model for web |
 | `crates/spul-act`, `probe/web` (idle) | Settling, actions, assertions |
 | `crates/spul-build` | Build driver and hashed graph |
+| `crates/spul-process` | Ending the processes Spul started, on Windows |
 | `liveview`, `client/ts`, `e2e`, `testdata` | Live view, client, e2e suite |
 | `crates/spul-engine`, `.github/workflows` | Integration: the wired engine and CI |
 | `crates/spul-diverge` | First divergence |

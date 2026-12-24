@@ -531,6 +531,7 @@ impl Session {
 
         let mut params = new.params.clone();
         options.apply(&mut params["capabilities"]);
+        server.keep_profile(&mut params["capabilities"]);
         recorder.set_cause(Some(cause(new.id))).await;
         recorder
             .action(json!({"source": "bidi", "command": new.method, "id": new.id, "params": new.params}))
