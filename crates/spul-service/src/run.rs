@@ -21,6 +21,7 @@ use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::otlp;
 use crate::plan::Planned;
+use crate::program::on_windows;
 
 /// The trace of the requests that ask whether a service is ready. How many
 /// there are depends on how fast it starts, so what carries this trace is no
@@ -35,6 +36,10 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 const KEEP_LINES: usize = 100;
 /// The longest output line kept; longer lines are cut.
 const LINE_BYTES: usize = 4096;
+/// How long a connection to the loopback may take. Windows tries a port that
+/// nothing listens on again and again, for two seconds; elsewhere it is
+/// refused at once.
+const CONNECT: Duration = Duration::from_millis(if cfg!(windows) { 100 } else { 1000 });
 /// How often readiness is checked while a service starts.
 const READY_EVERY: Duration = Duration::from_millis(25);
 /// How long the output readers have to catch up once the service exits.
@@ -167,16 +172,21 @@ pub async fn start(
     let (program, args) = service.start.split_first().ok_or_else(|| {
         ToolError::Internal(format!("service {} has no start command", planned.name))
     })?;
-    if accepts(service.port, Duration::from_millis(500))
-        .await
-        .is_some()
-    {
+    if accepts(service.port).await.is_some() {
         return Err(ToolError::Internal(format!(
             "service {}: port {} is already taken by another process",
             planned.name, service.port
         )));
     }
-    let mut command = Command::new(program);
+    let mut command = if cfg!(windows) {
+        let path = vars
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+        let path = path.map_or_else(|| std::env::var_os("PATH"), |(_, p)| Some(p.into()));
+        Command::new(on_windows(program, &planned.dir, path.as_deref()))
+    } else {
+        Command::new(program)
+    };
     command
         .args(args)
         .current_dir(&planned.dir)
@@ -282,11 +292,10 @@ fn keep(stream: impl AsyncRead + Unpin + Send + 'static, output: Output) -> Join
     })
 }
 
-/// A connection to `port` on the loopback, IPv4 or IPv6, if it accepts one
-/// within `limit`.
-async fn accepts(port: u16, limit: Duration) -> Option<TcpStream> {
+/// A connection to `port` on the loopback, IPv4 or IPv6, if it accepts one.
+async fn accepts(port: u16) -> Option<TcpStream> {
     for host in ["127.0.0.1", "::1"] {
-        if let Ok(Ok(stream)) = timeout(limit, TcpStream::connect((host, port))).await {
+        if let Ok(Ok(stream)) = timeout(CONNECT, TcpStream::connect((host, port))).await {
             return Some(stream);
         }
     }
@@ -296,7 +305,7 @@ async fn accepts(port: u16, limit: Duration) -> Option<TcpStream> {
 /// Whether the service on `port` is ready: its `ready` path answers 2xx,
 /// or, without one, its port accepts a connection.
 async fn is_ready(port: u16, ready: Option<&str>) -> bool {
-    let Some(mut stream) = accepts(port, Duration::from_secs(1)).await else {
+    let Some(mut stream) = accepts(port).await else {
         return false;
     };
     let Some(path) = ready else { return true };
