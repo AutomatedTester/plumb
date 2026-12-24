@@ -1,7 +1,10 @@
 //! `spul-bench compare`: a pull request against its base, both measured on
 //! this machine.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
 use spul_protocol::performance::{Budget, BudgetsConfig, Gate, Machine};
@@ -72,8 +75,25 @@ struct Side {
     kept: Kept,
 }
 
+/// How many sets of samples an unclear answer may take in all. A machine that
+/// others keep busy needs more samples to say the same, and most do not.
+const SETS: u32 = 3;
+
+/// How long a run may spend on sets after the first, all budgets together, so
+/// that a busy machine does not make a pull request wait much longer. The last
+/// may go over.
+const EXTRA: Duration = Duration::from_secs(2 * 60);
+
+/// Whether to take another set of samples after `sets` came to `answer`,
+/// with `spent` on such sets so far. An answer that is clear is never asked
+/// for again: a fail would get another chance to pass.
+fn again(answer: Answer, sets: u32, spent: Duration) -> bool {
+    answer == Answer::Unclear && sets < SETS && spent < EXTRA
+}
+
 /// How often to start afresh for a comparison, and how many samples to take
-/// of each side each time. A slow set-up is worth fewer starts.
+/// of each side each time. A slow set-up is worth fewer starts. With fewer
+/// than 10 pairs, one that something interrupted can make the answer unclear.
 fn plan(measure: &Measure) -> (u32, u32) {
     match measure {
         // Each start is one turn, so more of them bring the two sides closer.
@@ -86,12 +106,12 @@ fn plan(measure: &Measure) -> (u32, u32) {
         } => (2, 6),
         Measure::Tap { .. } => (3, 12),
         // An edit here runs a browser suite, seconds each time.
-        Measure::Edit { sample: None, .. } => (1, 7),
+        Measure::Edit { sample: None, .. } => (1, 10),
         Measure::Edit { .. } => (2, 8),
         // Each start is one turn here too.
         Measure::Reset { .. } => (4, 4),
-        Measure::Memory { .. } => (1, 7),
-        Measure::Idle { .. } => (1, 15),
+        Measure::Memory { .. } => (1, 10),
+        Measure::Idle { .. } => (1, 30),
         Measure::Suite { .. } | Measure::Size { .. } | Measure::Ci {} => (1, 7),
     }
 }
@@ -122,6 +142,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
         machine: machine.clone(),
     };
     let mut rows = Vec::new();
+    let mut extra = Duration::ZERO;
     for (id, budget) in &config.budgets {
         if !args.budgets.is_empty() && !args.budgets.contains(id) || budget.gate == Gate::Nightly {
             continue;
@@ -138,8 +159,14 @@ pub async fn run(args: Args) -> Result<u8, String> {
             rows.push(match budget.gate {
                 Gate::Exact => one.exact(&mut ours, &run).await,
                 _ => {
-                    one.compared(&mut ours, &mut base, &machine, args.out.as_deref())
-                        .await?
+                    one.compared(
+                        &mut ours,
+                        &mut base,
+                        &machine,
+                        &mut extra,
+                        args.out.as_deref(),
+                    )
+                    .await?
                 }
             });
         }
@@ -214,49 +241,63 @@ impl One<'_> {
         ours: &mut Side,
         base: &mut Side,
         machine: &Machine,
+        extra: &mut Duration,
         out: Option<&Path>,
     ) -> Result<Row, String> {
         let (starts, n) = plan(self.how);
         let repo = ours.repo.clone();
         let (mut our_values, mut base_values) = (Vec::new(), Vec::new());
         let mut no_base = None;
-        for start in 0..starts {
-            let (our_turns, base_turns) = Turns::shared();
-            let our = self.take(&repo, ours, n, &our_turns);
-            let their = self.take(&repo, base, n, &base_turns);
-            // Each goes first in turn, in case that is worth something.
-            let (our, their) = if start % 2 == 0 {
-                tokio::join!(our, their)
-            } else {
-                let (their, our) = tokio::join!(their, our);
-                (our, their)
-            };
-            let failed = match (our, their) {
-                (Ok(our), Ok(their)) => {
-                    our_values.extend(our.values);
-                    base_values.extend(their.values);
-                    continue;
+        let mut sets = 0;
+        let (change, answer) = loop {
+            let began = Instant::now();
+            for start in 0..starts {
+                let (our_turns, base_turns) = Turns::shared();
+                let our = self.take(&repo, ours, n, &our_turns);
+                let their = self.take(&repo, base, n, &base_turns);
+                // Each goes first in turn, in case that is worth something.
+                let (our, their) = if (sets * starts + start) % 2 == 0 {
+                    tokio::join!(our, their)
+                } else {
+                    let (their, our) = tokio::join!(their, our);
+                    (our, their)
+                };
+                let failed = match (our, their) {
+                    (Ok(our), Ok(their)) => {
+                        our_values.extend(our.values);
+                        base_values.extend(their.values);
+                        continue;
+                    }
+                    (Ok(our), Err(why)) if self.new => {
+                        our_values.extend(our.values);
+                        no_base = Some(why);
+                        break;
+                    }
+                    (Err(why), _) => why,
+                    (_, Err(why)) => format!("the base: {why}"),
+                };
+                if let Some(out) = out {
+                    self.keep(out, Answer::ToolError, None, (&[], &[]), machine)?;
                 }
-                (Ok(our), Err(why)) if self.new => {
-                    our_values.extend(our.values);
-                    no_base = Some(why);
-                    break;
-                }
-                (Err(why), _) => why,
-                (_, Err(why)) => format!("the base: {why}"),
-            };
-            if let Some(out) = out {
-                self.keep(out, Answer::ToolError, None, (&[], &[]), machine)?;
+                return Ok(Row::tool_error(self.id, self.place, self.budget, &failed));
             }
-            return Ok(Row::tool_error(self.id, self.place, self.budget, &failed));
-        }
-        let change = match no_base {
-            Some(_) => None,
-            None => verdict::change(&our_values, &base_values),
-        };
-        let answer = match (change, self.budget.margin) {
-            (Some(change), Some(margin)) => verdict::compared(change, margin),
-            _ => Answer::NotJudged,
+            if sets > 0 {
+                *extra += began.elapsed();
+            }
+            sets += 1;
+            let change = match no_base {
+                Some(_) => None,
+                None => verdict::change(&our_values, &base_values),
+            };
+            // All the samples so far are judged together, not the last set.
+            let answer = match (change, self.budget.margin) {
+                (Some(change), Some(margin)) => verdict::compared(change, margin),
+                _ => Answer::NotJudged,
+            };
+            if !again(answer, sets, *extra) {
+                break (change, answer);
+            }
+            eprintln!("unclear, so taking more samples");
         };
         let mut row = Row::new(self.id, self.place, self.budget, answer);
         row.number = row.show(crate::stats::summary(&our_values).0);
@@ -330,5 +371,17 @@ mod tests {
             against(change, "81 ms"),
             "+2.1% (-0.8% to +4.9%) from 81 ms"
         );
+    }
+
+    #[test]
+    fn only_an_unclear_answer_is_measured_again_and_only_so_often() {
+        let soon = Duration::from_secs(1);
+        assert!(again(Answer::Unclear, 1, soon));
+        assert!(again(Answer::Unclear, SETS - 1, soon));
+        assert!(!again(Answer::Unclear, SETS, soon));
+        assert!(!again(Answer::Unclear, 1, EXTRA));
+        for clear in [Answer::Pass, Answer::Fail, Answer::NotJudged] {
+            assert!(!again(clear, 1, soon), "{clear:?}");
+        }
     }
 }
