@@ -1,13 +1,28 @@
 # How each budget in budgets.toml is measured, by its id. A new adapter adds
 # its sample project here, with a budget for it there.
 #
+# A sample keeps its pyproject.toml as pyproject.toml.sample, or this repository
+# would test it as one of its own projects.
+#
 # kind says what is done, and the unit in budgets.toml what is read off it:
-#   session  starts a session on a warm browser
-#   tap      taps a button until the page has settled; count reads the browser
-#            round trips of a tap instead of its time
+#   session  starts a session on a warm browser, straight after the last one or,
+#            with after_a_pause, once the browser has been idle for a second
+#   tap      taps a button until the page has settled, each tap on its own, or
+#            with in_a_row straight after the one before, which can still be
+#            finishing. count reads a tap's browser round trips instead of its
+#            time, with those it makes after its answer
 #   edit     changes a file, then runs the tests the change affects, on a warm
 #            daemon. find and replace are the edit, with {n} for a number that
-#            is new each time, so that no earlier pass answers for it
+#            is new each time, so that no earlier pass answers for it. A sample
+#            project is built first; needs lists targets of this repository
+#            that have to be built too
+#   suite    runs the tests a filter keeps on a new daemon, and reads what they
+#            and every daemon they start ask of the browser: browser_starts or
+#            round_trips, over the whole suite
+#   reset    ends a session on a slice of services and starts the next, whose
+#            databases are as new
+#   memory   adds up what a warm daemon and all it started hold, with a page of
+#            the slice open in the browser
 #   idle     runs `spul test --affected` when nothing has changed, on a
 #            generated npm workspace
 #   size     adds up files
@@ -15,8 +30,16 @@
 [session-start]
 kind = "session"
 
+[session-start-after-pause]
+kind = "session"
+after_a_pause = true
+
 [tap-to-settled]
 kind = "tap"
+
+[taps-in-a-row]
+kind = "tap"
+in_a_row = true
 
 [tap-round-trips]
 kind = "tap"
@@ -35,6 +58,46 @@ file = "price/price.js"
 find = "EDITION = 0"
 replace = "EDITION = {n}"
 tests = "npm:@sample/price"
+
+[edit-to-python-result]
+kind = "edit"
+sample = "python"
+file = "price/__init__.py"
+find = "EDITION = 0"
+replace = "EDITION = {n}"
+tests = "py:sample-price"
+
+[edit-to-api-result]
+kind = "edit"
+sample = "api"
+needs = ["npm:@spul/probe-node"]
+file = "shop/server.js"
+find = "EDITION = 0"
+replace = "EDITION = {n}"
+tests = "npm:@sample/shop"
+
+[component-suite-browser-starts]
+kind = "suite"
+tests = "component:outcome-badge"
+reads = "browser_starts"
+
+[component-suite-round-trips]
+kind = "suite"
+tests = "component:outcome-badge"
+reads = "round_trips"
+
+[slice-reset]
+kind = "reset"
+test = "@spul/checkout::API: a reset"
+service = "cart"
+request = ["POST", "/api/carts"]
+needs = ["npm:@spul/probe-node", "npm:@spul/checkout", "py:checkout-pricing"]
+
+[warm-memory]
+kind = "memory"
+test = "@spul/checkout::whole: a warm page"
+url = "http://cart/"
+needs = ["npm:@spul/probe-node", "npm:@spul/checkout", "py:checkout-pricing"]
 
 [idle-affected]
 kind = "idle"

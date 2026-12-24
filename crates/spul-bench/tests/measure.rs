@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use spul_bench::{
     machine,
-    measure::{Dirs, Measure, Samples},
+    measure::{Dirs, Kept, Measure, Samples},
     result,
     spul::Spul,
     Run,
@@ -27,6 +27,7 @@ fn spul(browser: Option<String>) -> Option<Spul> {
     match std::env::var_os("SPUL_BIN") {
         Some(binary) => Some(Spul {
             binary: binary.into(),
+            checkout: repo(),
             browser,
         }),
         None => {
@@ -38,6 +39,24 @@ fn spul(browser: Option<String>) -> Option<Spul> {
             None
         }
     }
+}
+
+fn browser() -> String {
+    std::env::var("SPUL_BROWSER").unwrap_or_else(|_| "chrome".into())
+}
+
+/// Whether there is a browser to measure on. CI always has one.
+fn has_browser() -> bool {
+    let named = |variable| std::env::var_os(variable).is_some();
+    let needs: &[&str] = match browser().as_str() {
+        "firefox" => &["SPUL_FIREFOX"],
+        _ => &["SPUL_CHROMEDRIVER", "SPUL_CHROME"],
+    };
+    let has = named("SPUL_REQUIRE_BROWSER") || needs.iter().all(|variable| named(variable));
+    if !has {
+        eprintln!("skipped: {} not set", needs.join(" and "));
+    }
+    has
 }
 
 fn budget(id: &str) -> Budget {
@@ -64,7 +83,7 @@ async fn measured(id: &str, spul: &Spul) -> BudgetResult {
         tested: &repo,
     };
     let samples = measures[id]
-        .take(spul, dirs, budget(id).unit, 3)
+        .take(spul, dirs, &mut Kept::default(), budget(id).unit, 3)
         .await
         .unwrap();
     let result = of(id, &samples).unwrap();
@@ -85,21 +104,53 @@ async fn an_edit_in_a_sample_project_is_timed_to_its_result() {
     assert!(result.value > 0.0);
 }
 
+/// A suite's count is the same each time, and is not lost when the suite
+/// starts a daemon of its own.
 #[tokio::test]
-async fn a_tap_makes_the_same_round_trips_every_time() {
-    if std::env::var_os("SPUL_REQUIRE_BROWSER").is_none()
-        && std::env::var_os("SPUL_CHROMEDRIVER").is_none()
-    {
-        eprintln!("skipped: SPUL_CHROMEDRIVER names no chromedriver");
+async fn a_suite_counts_the_browsers_its_own_daemons_start() {
+    if !has_browser() {
         return;
     }
-    let browser = std::env::var("SPUL_BROWSER").unwrap_or_else(|_| "chrome".into());
-    let Some(spul) = spul(Some(browser.clone())) else {
+    let Some(spul) = spul(Some(browser())) else {
+        return;
+    };
+    let result = measured("component-suite-browser-starts", &spul).await;
+    assert!(result.value >= 1.0, "{result:?}");
+}
+
+#[tokio::test]
+async fn a_tap_makes_the_same_round_trips_every_time() {
+    if !has_browser() {
+        return;
+    }
+    let Some(spul) = spul(Some(browser())) else {
         return;
     };
     let result = measured("tap-round-trips", &spul).await;
     assert!(result.value >= 1.0, "{result:?}");
-    assert_eq!(result.on(), Some(browser.as_str()));
+    assert_eq!(result.on(), Some(browser().as_str()));
+}
+
+/// A tap or a session is timed both with nothing before it and straight after
+/// another.
+#[tokio::test]
+async fn a_tap_and_a_session_are_timed_alone_and_in_a_row() {
+    if !has_browser() {
+        return;
+    }
+    let Some(spul) = spul(Some(browser())) else {
+        return;
+    };
+    for id in [
+        "tap-to-settled",
+        "taps-in-a-row",
+        "session-start",
+        "session-start-after-pause",
+    ] {
+        let result = measured(id, &spul).await;
+        assert_eq!((result.unit, result.samples), (Unit::Ms, 3), "{id}");
+        assert!(result.value > 0.0, "{result:?}");
+    }
 }
 
 /// An edit is found again in the file it changes, or a change to that file
