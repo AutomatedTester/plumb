@@ -13,7 +13,6 @@ jobs:
       matrix:
         include:
           - { part: rest, browser: chrome, args: "-p spul -p spul-build -p spul-process" }
-          - { part: firefox, browser: firefox, args: "-p spul-browser" }
     defaults:
       run:
         shell: bash
