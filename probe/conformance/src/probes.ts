@@ -54,7 +54,7 @@ export const python: ProbeUnderTest = {
  * The Python probe in a service on aiohttp, run by the interpreter of the
  * environment the Python probe's build makes (probe/python/.venv).
  */
-const venvPython = fileURLToPath(new URL("../../python/.venv/bin/python", import.meta.url));
+const venvPython = fileURLToPath(new URL(`../../python/.venv/${process.platform === "win32" ? "Scripts/python.exe" : "bin/python"}`, import.meta.url));
 if (!existsSync(venvPython)) {
   throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in with \`spul build py:spul-probe\`, or as probe/python/README.md says`);
 }

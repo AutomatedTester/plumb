@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-trial
+  group: windows-trial-${{ github.sha }}
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: never
@@ -22,7 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: rust-chrome, browser: chrome }
+          - { part: rust-chrome-engine, browser: chrome, crates: '-p spul-engine -p spul-act -p spul-browser' }
+          - { part: rust-chrome-rest, browser: chrome, crates: '--workspace --exclude spul-engine --exclude spul-act --exclude spul-browser' }
           - { part: rust-firefox, browser: firefox }
           - { part: npm-and-spul-ci, browser: chrome }
     steps:
@@ -39,23 +40,25 @@ jobs:
           mkdir -p out
           {
             echo "SPUL_CHROME=C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-            echo "SPUL_CHROMEDRIVER=$CHROMEWEBDRIVER\\chromedriver.exe"
+            echo "SPUL_CHROMEDRIVER=$ChromeWebDriver\\chromedriver.exe"
             echo "SPUL_FIREFOX=C:\\Program Files\\Mozilla Firefox\\firefox.exe"
-            echo "SPUL_GECKODRIVER=$GECKOWEBDRIVER\\geckodriver.exe"
+            echo "SPUL_GECKODRIVER=$GeckoWebDriver\\geckodriver.exe"
             echo "SPUL_BROWSER=${{ matrix.browser }}"
             echo "SPUL_REQUIRE_BROWSER=1"
             echo "SPUL_POSTGRES_BIN=$PGBIN"
             echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\release\\spul.exe"
             echo "SPUL_TIMINGS=1"
           } | tee -a "$GITHUB_ENV"
+          env | grep -iE 'webdriver|^PG|bash' ; ls "$ChromeWebDriver" "$GeckoWebDriver"
+          npm config set script-shell "C:\\Program Files\\Git\\bin\\bash.exe"
           python --version; node --version; ls "$PGBIN" | head -30
       - name: npm ci
         run: npm ci && npm ci --prefix crates/spul-browser/tests/wdio
       - name: Build spul
         run: cargo build --release -p spul 2>&1 | tee out/build.log
       - name: Rust tests, Chrome
-        if: ${{ !cancelled() && matrix.part == 'rust-chrome' }}
-        run: cargo nextest run --config-file .trial/nextest.toml --workspace --no-fail-fast 2>&1 | tee out/rust.log
+        if: ${{ !cancelled() && startsWith(matrix.part, 'rust-chrome') }}
+        run: cargo nextest run --config-file .trial/nextest.toml ${{ matrix.crates }} --no-fail-fast 2>&1 | tee out/rust.log
       - name: Rust tests, Firefox
         if: ${{ !cancelled() && matrix.part == 'rust-firefox' }}
         run: cargo nextest run --config-file .trial/nextest.toml --no-fail-fast -p spul-browser -p spul-act -p spul-semantic -p spul-world -p spul-engine 2>&1 | tee out/rust.log

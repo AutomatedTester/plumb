@@ -511,9 +511,14 @@ fn symlink(target: &Path, at: &Path) -> ToolResult<()> {
 }
 
 #[cfg(not(unix))]
-fn symlink(_: &Path, at: &Path) -> ToolResult<()> {
-    let e = std::io::Error::from(std::io::ErrorKind::Unsupported);
-    Err(io(at, &e))
+fn symlink(target: &Path, at: &Path) -> ToolResult<()> {
+    let to = at.parent().map_or(target.to_path_buf(), |p| p.join(target));
+    if to.is_dir() {
+        std::os::windows::fs::symlink_dir(target, at)
+    } else {
+        std::os::windows::fs::symlink_file(target, at)
+    }
+    .map_err(|e| io(at, &e))
 }
 
 fn entries(dir: &Path) -> ToolResult<Vec<fs::DirEntry>> {

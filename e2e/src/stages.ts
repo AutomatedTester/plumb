@@ -43,7 +43,7 @@ export async function runStages(stages: Stage[], run: (stage: Stage) => Promise<
 /** Runs a stage's command through the shell, its output passed through. */
 function shell(stage: Stage): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(stage.command, { shell: true, stdio: "inherit" });
+    const child = spawn(stage.command, { shell: process.platform === "win32" ? "C:\\Program Files\\Git\\bin\\bash.exe" : true, stdio: "inherit" });
     child.on("error", reject);
     child.on("exit", (code, signal) => resolve(signal ? 1 : (code ?? 1)));
   });

@@ -224,6 +224,11 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Ser
     let path = dir.join("log");
     let log = std::fs::File::create(&path)
         .map_err(|e| internal(format!("cannot write {}: {e}", path.display())))?;
+    #[cfg(windows)]
+    {
+        return serve_on_windows(bin, data, port, &path, log).await;
+    }
+    #[cfg(not(windows))]
     let server = Command::new(bin.join("postgres"))
         .arg("-D")
         .arg(data)
@@ -240,37 +245,117 @@ async fn serve(bin: &Path, dir: &Path, data: &Path, port: u16) -> ToolResult<Ser
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| internal(format!("cannot start Postgres: {e}")))?;
-    let mut server = Server(server);
-    let deadline = Instant::now() + START_TIMEOUT;
-    let why = loop {
-        if let Some(status) = server.0.try_wait().ok().flatten() {
-            break format!("exited ({status}) before it accepted connections");
+    #[cfg(not(windows))]
+    {
+        let mut server = Server(server);
+        let deadline = Instant::now() + START_TIMEOUT;
+        let why = loop {
+            if let Some(status) = server.0.try_wait().ok().flatten() {
+                break format!("exited ({status}) before it accepted connections");
+            }
+            // What `pg_ctl` waits for too. It is in this server's own directory:
+            // another one may have taken the port, and would answer there.
+            let status = std::fs::read_to_string(data.join("postmaster.pid"));
+            if status.is_ok_and(|s| s.lines().nth(7).is_some_and(|l| l.trim() == "ready")) {
+                return Ok(server);
+            }
+            if Instant::now() >= deadline {
+                server.halt().await;
+                break format!("did not accept connections in {START_TIMEOUT:?}");
+            }
+            sleep(START_EVERY).await;
+        };
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        Err(internal(format!(
+            "Postgres {why}; its log:\n{}",
+            log.trim_end()
+        )))
+    }
+}
+
+/// Postgres refuses to run as an administrator, which `pg_ctl` gives up for
+/// it. The server is then not our child: a `pg_ctl` that waits is no use, so
+/// it is only told to stop.
+#[cfg(windows)]
+async fn serve_on_windows(
+    bin: &Path,
+    data: &Path,
+    port: u16,
+    path: &Path,
+    log: std::fs::File,
+) -> ToolResult<Server> {
+    drop(log);
+    let options = format!(
+        "-p {port} -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off \
+         -c full_page_writes=off"
+    );
+    let ran = Command::new(bin.join("pg_ctl"))
+        .arg("--pgdata")
+        .arg(data)
+        .arg("--log")
+        .arg(path)
+        .args(["--options", &options, "--wait", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|e| internal(format!("cannot start Postgres: {e}")))?;
+    if ran.success() {
+        return Ok(Server(bin.to_path_buf(), data.to_path_buf()));
+    }
+    let log = std::fs::read_to_string(path).unwrap_or_default();
+    Err(internal(format!("Postgres did not start; its log:\n{log}")))
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct Server(PathBuf, PathBuf);
+
+#[cfg(windows)]
+impl Server {
+    fn stop(&self, mode: &str) -> bool {
+        std::process::Command::new(self.0.join("pg_ctl"))
+            .arg("--pgdata")
+            .arg(&self.1)
+            .args(["--mode", mode, "--wait", "stop"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    async fn finish(&mut self) -> ToolResult<()> {
+        if self.stop("fast") {
+            Ok(())
+        } else {
+            Err(internal("Postgres did not shut down".into()))
         }
-        // What `pg_ctl` waits for too. It is in this server's own directory:
-        // another one may have taken the port, and would answer there.
-        let status = std::fs::read_to_string(data.join("postmaster.pid"));
-        if status.is_ok_and(|s| s.lines().nth(7).is_some_and(|l| l.trim() == "ready")) {
-            return Ok(server);
+    }
+
+    async fn halt(&mut self) {
+        self.stop("immediate");
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.1.join("postmaster.pid").exists() {
+            self.stop("immediate");
         }
-        if Instant::now() >= deadline {
-            server.halt().await;
-            break format!("did not accept connections in {START_TIMEOUT:?}");
-        }
-        sleep(START_EVERY).await;
-    };
-    let log = std::fs::read_to_string(&path).unwrap_or_default();
-    Err(internal(format!(
-        "Postgres {why}; its log:\n{}",
-        log.trim_end()
-    )))
+    }
 }
 
 /// The server's process, stopped by SIGQUIT, Postgres's immediate shutdown:
 /// it does not wait for clients, and unlike a kill it frees the server's
 /// shared memory, which outlives the process.
+#[cfg(not(windows))]
 #[derive(Debug)]
 struct Server(Child);
 
+#[cfg(not(windows))]
 impl Server {
     /// Shuts the server down cleanly, so that its data is whole on disk.
     async fn finish(&mut self) -> ToolResult<()> {
@@ -308,6 +393,7 @@ impl Server {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Server {
     fn drop(&mut self) {
         self.quit();
@@ -343,7 +429,11 @@ async fn find() -> ToolResult<PathBuf> {
     candidates.extend(versions.iter().map(|v| lib.join(v.to_string()).join("bin")));
     candidates
         .into_iter()
-        .find(|dir| dir.join("initdb").exists() && dir.join("postgres").exists())
+        .find(|dir| {
+            let has =
+                |name: &str| dir.join(name).exists() || dir.join(format!("{name}.exe")).exists();
+            has("initdb") && has("postgres")
+        })
         .ok_or_else(|| {
             internal(
                 "no Postgres found for the slice's databases: install it, or set \

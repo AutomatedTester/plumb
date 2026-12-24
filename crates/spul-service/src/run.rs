@@ -101,6 +101,16 @@ impl Running {
         if self.child.try_wait().ok().flatten().is_some() {
             return Ok(());
         }
+        if cfg!(windows) {
+            if let Some(pid) = self.child.id() {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
         self.child
             .kill()
             .await
@@ -176,7 +186,17 @@ pub async fn start(
             planned.name, service.port
         )));
     }
-    let mut command = Command::new(program);
+    // Windows looks for a relative program beside Spul, not in the service's
+    // directory, and keeps an environment's programs in Scripts.
+    let at = planned
+        .dir
+        .join(program.replace("/bin/", "/Scripts/") + ".exe");
+    let program = if cfg!(windows) && program.contains('/') && at.is_file() {
+        at.to_string_lossy().into_owned()
+    } else {
+        program.clone()
+    };
+    let mut command = Command::new(&program);
     command
         .args(args)
         .current_dir(&planned.dir)

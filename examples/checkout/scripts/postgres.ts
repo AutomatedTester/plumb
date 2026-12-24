@@ -26,7 +26,7 @@ export function findPostgres(): { bin: string } | { missing: string } {
     const versions = readdirSync(lib).filter((v) => /^\d+$/.test(v)).sort((a, b) => Number(b) - Number(a));
     candidates.push(...versions.map((v) => join(lib, v, "bin")));
   }
-  const bin = candidates.find((dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")));
+  const bin = candidates.find((dir) => ["initdb", "pg_ctl"].every((p) => existsSync(join(dir, p)) || existsSync(join(dir, `${p}.exe`))));
   return bin ? { bin } : { missing: "no Postgres found: set SPUL_POSTGRES_BIN to its bin directory" };
 }
 
@@ -64,7 +64,7 @@ export async function startPostgres(bin: string): Promise<Postgres> {
   const port = await freePort();
   try {
     run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
-    const options = `-p ${port} -k '${dir}' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
+    const options = `-p ${port} ${process.platform === "win32" ? "" : `-k '${dir}'`} -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
     run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
   } catch (error) {
     // A server that started but did not answer in time is stopped too.
