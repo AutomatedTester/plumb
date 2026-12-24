@@ -139,6 +139,28 @@ async fn a_tap_makes_the_same_round_trips_every_time() {
     assert_eq!(result.on(), Some(browser().as_str()));
 }
 
+/// A tap or a session is timed both with nothing before it and straight after
+/// another.
+#[tokio::test]
+async fn a_tap_and_a_session_are_timed_alone_and_in_a_row() {
+    if !has_browser() {
+        return;
+    }
+    let Some(spul) = spul(Some(browser())) else {
+        return;
+    };
+    for id in [
+        "tap-to-settled",
+        "taps-in-a-row",
+        "session-start",
+        "session-start-after-pause",
+    ] {
+        let result = measured(id, &spul).await;
+        assert_eq!((result.unit, result.samples), (Unit::Ms, 3), "{id}");
+        assert!(result.value > 0.0, "{result:?}");
+    }
+}
+
 /// An edit is found again in the file it changes, or a change to that file
 /// would only show the next time someone measures.
 #[test]
