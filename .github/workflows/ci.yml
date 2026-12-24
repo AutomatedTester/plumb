@@ -119,7 +119,9 @@ jobs:
       matrix:
         include:
           - { part: chrome, browser: chrome, budgets: "--on chrome" }
-          - { part: firefox, browser: firefox, budgets: "--on firefox" }
+          # Firefox is the slowest, so two machines share it.
+          - { part: firefox 1, browser: firefox, budgets: "--on firefox --part 1/2" }
+          - { part: firefox 2, browser: firefox, budgets: "--on firefox --part 2/2" }
           - { part: no app, browser: chrome, budgets: "--no-app" }
     steps:
       # The merge of the pull request into its base, whose first parent is
@@ -139,7 +141,7 @@ jobs:
           OURS: ${{ steps.commits.outputs.ours }}
           BASE: ${{ steps.commits.outputs.base }}
           BUDGETS: ${{ matrix.budgets }}
-        # BUDGETS is one or two words of the matrix above.
+        # BUDGETS is a few words of the matrix above.
         run: |
           ./target/release/spul-bench compare --repo "$OURS" --base "$BASE" $BUDGETS \
             --report "$GITHUB_STEP_SUMMARY" --out target/spul/logs/comparisons.jsonl

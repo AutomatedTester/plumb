@@ -69,8 +69,7 @@ struct Part {
 impl Part {
     /// Whether this part has the `nth` number, counted from 0.
     fn has(self, nth: usize) -> bool {
-        let _ = nth;
-        true
+        nth % self.of == self.nth - 1
     }
 }
 
