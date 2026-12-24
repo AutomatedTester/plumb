@@ -21,6 +21,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Nothing here reads debug information, and writing it takes long.
+  CARGO_PROFILE_DEV_DEBUG: 0
   BROWSER: ${{ inputs.browser || 'firefox' }}
 
 jobs:
@@ -72,7 +74,7 @@ jobs:
               echo 'SPUL_FIREFOX=C:\Program Files\Mozilla Firefox\firefox.exe'
               echo "SPUL_GECKODRIVER=$GeckoWebDriver\\geckodriver.exe"
             fi
-            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\release\\spul.exe"
+            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\stage0\\spul.exe"
             echo "SPUL_BROWSER=$BROWSER"
             echo "SPUL_REQUIRE_BROWSER=1"
             echo "SPUL_REQUIRE_POSTGRES=1"
@@ -80,14 +82,20 @@ jobs:
             echo "SPUL_TIMINGS=1"
             echo "SPUL_LOG_DIR=$GITHUB_WORKSPACE\\target\\spul\\logs"
           } >> "$GITHUB_ENV"
+      # Not a release build, which takes minutes more: most of this one is
+      # used again when spul builds everything. That writes over the program,
+      # which Windows does not allow while it runs, so a copy of it runs.
       - name: "Stage 0: build spul with cargo"
-        run: cargo build --release -p spul
+        run: |
+          cargo build -p spul
+          mkdir -p target/stage0
+          cp target/debug/spul.exe target/stage0/
       # The Rust cache restores target/, which holds Spul's own state; start
       # clean so this run tests everything.
       - name: "Stage 1: spul builds everything and tests its part"
         run: |
           rm -rf target/spul
-          ./target/release/spul ci --filter "$FILTER"
+          ./target/stage0/spul ci --filter "$FILTER"
         env:
           FILTER: ${{ matrix.filter }}
           # The plays with a step cut out run on Linux.
