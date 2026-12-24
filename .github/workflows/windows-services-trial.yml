@@ -14,7 +14,7 @@ defaults:
 jobs:
   services:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - run: git config --global core.autocrlf false && git config --global core.longpaths true
       - uses: actions/checkout@v4
@@ -30,10 +30,13 @@ jobs:
           echo "SPUL_REQUIRE_POSTGRES=1" >> "$GITHUB_ENV"
           export SPUL_REQUIRE_POSTGRES=1
           echo "PGBIN=$PGBIN"; ls "$PROGRAMFILES/PostgreSQL"; pg_config --bindir || true
-          set -o pipefail
+          set -o pipefail; set +e
           for f in run.rs; do cp crates/spul-service/src/$f /tmp/$f; sed -i 's/self.family.take()/None::<spul_process::Family>/; s/family.end(STOP_GRACE)/{ let _ = \&family; true }/' crates/spul-service/src/$f; done
-          sed -i 's/spul_process::Family::of(process).ok()/{ let _ = process; None }/' crates/spul-service/src/run.rs
-          cargo nextest run -p spul-service stopping_a_service 2>&1 | tee out/without.log | tail -30 || echo "FAILED WITHOUT THE FIX, AS IT SHOULD"
+          sed -i 's/match spul_process::Family::of(process) {/match { let _ = process; Err::<spul_process::Family, _>("off") } {/' crates/spul-service/src/run.rs
+          grep -n "None::<spul_process::Family>\|let _ = process" crates/spul-service/src/run.rs
+          timeout 240 cargo nextest run -p spul-service stopping_a_service > out/without.log 2>&1 < /dev/null; echo "without the fix: exit $?"
+          grep -aE "FAIL|PASS|panicked|the server stopped|Summary|^error" out/without.log || true
+          taskkill //F //IM python3.exe //T > /dev/null 2>&1 || true; taskkill //F //IM python.exe //T > /dev/null 2>&1 || true
           cp /tmp/run.rs crates/spul-service/src/run.rs; touch crates/spul-service/src/run.rs
           cargo nextest run --stress-count 5 -p spul-service stopping_a_service 2>&1 | tee -a out/rust.log || touch out/failed
           for i in 1; do cargo nextest run --no-fail-fast -p spul-service 2>&1 | tee -a out/rust.log || touch out/failed; done
