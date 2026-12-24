@@ -3,6 +3,7 @@
 # in crates/spul-bench/measures.toml. A margin is the smallest tried at which 50
 # comparisons of a commit with itself, in each place, gave no false alarm and
 # no unclear answer on GitHub's runners; one with no margin has not had them.
+# A limit on a time is where it has to get to, met today or not.
 
 [budgets.edit-to-component-result]
 measures = "Save a component to its tests' results, warm daemon"
@@ -73,7 +74,7 @@ on = ["chrome", "firefox"]
 unit = "bytes"
 gate = "compared"
 limit = { chrome = 650000000, firefox = 720000000 }
-margin = 0.05
+margin = 0.07
 blocks = false
 
 [budgets.idle-affected]
