@@ -7,6 +7,7 @@ use spul_bench::{
     measure::{Dirs, Kept, Measure, Samples},
     result,
     spul::Spul,
+    turns::Turns,
     Run,
 };
 use spul_protocol::{
@@ -83,7 +84,14 @@ async fn measured(id: &str, spul: &Spul) -> BudgetResult {
         tested: &repo,
     };
     let samples = measures[id]
-        .take(spul, dirs, &mut Kept::default(), budget(id).unit, 3)
+        .take(
+            spul,
+            dirs,
+            &mut Kept::default(),
+            budget(id).unit,
+            3,
+            &Turns::default(),
+        )
         .await
         .unwrap();
     let result = of(id, &samples).unwrap();

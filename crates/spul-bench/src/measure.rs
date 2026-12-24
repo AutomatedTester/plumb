@@ -19,6 +19,7 @@ use tempfile::TempDir;
 use crate::{
     samples::{self, Edit},
     spul::{Daemon, Spul},
+    turns::Turns,
 };
 
 /// Where a repository keeps how its budgets are measured.
@@ -162,7 +163,8 @@ impl Measure {
         }
     }
 
-    /// Takes `n` samples in `unit` with `spul`.
+    /// Takes `n` samples in `unit` with `spul`, setting up and taking each
+    /// sample in a turn of its own.
     pub async fn take(
         &self,
         spul: &Spul,
@@ -170,13 +172,19 @@ impl Measure {
         kept: &mut Kept,
         unit: Unit,
         n: u32,
+        turns: &Turns,
     ) -> Result<Samples, String> {
-        let platform = platform(spul).await?;
-        let taking = self.values(spul, dirs, kept, unit, n);
+        let platform = {
+            let _turn = turns.next().await;
+            platform(spul).await?
+        };
         // Cutting it off stops its daemon and puts an edited file back.
-        let values = tokio::time::timeout(CEILING, taking)
-            .await
-            .map_err(|_| format!("it took over {} minutes", CEILING.as_secs() / 60))??;
+        let values = tokio::select! {
+            values = self.values(spul, dirs, kept, unit, n, turns) => values?,
+            () = turns.spent(CEILING) => {
+                return Err(format!("it took over {} minutes", CEILING.as_secs() / 60));
+            }
+        };
         Ok(Samples { values, platform })
     }
 
@@ -187,14 +195,17 @@ impl Measure {
         kept: &mut Kept,
         unit: Unit,
         n: u32,
+        turns: &Turns,
     ) -> Result<Vec<f64>, String> {
         let Dirs { ours, tested } = dirs;
         match (self, unit) {
             (Measure::Session { after_a_pause }, Unit::Ms) => {
-                session(spul, ours, *after_a_pause, n).await
+                session(spul, ours, *after_a_pause, n, turns).await
             }
-            (Measure::Tap { in_a_row }, Unit::Ms) => tap(spul, ours, *in_a_row, n).await,
-            (Measure::Tap { in_a_row: false }, Unit::Count) => tap_trips(spul, ours, n).await,
+            (Measure::Tap { in_a_row }, Unit::Ms) => tap(spul, ours, *in_a_row, n, turns).await,
+            (Measure::Tap { in_a_row: false }, Unit::Count) => {
+                tap_trips(spul, ours, n, turns).await
+            }
             (
                 Measure::Edit {
                     sample,
@@ -206,6 +217,7 @@ impl Measure {
                 },
                 Unit::Ms,
             ) => {
+                let turn = turns.next().await;
                 build(spul, tested, kept, needs).await?;
                 let project = match sample {
                     Some(name) => {
@@ -219,8 +231,9 @@ impl Measure {
                     }
                     None => tested,
                 };
+                drop(turn);
                 let edit = Edit::new(project.join(file), find, replace)?;
-                edit_to_result(spul, project, edit, tests, n).await
+                edit_to_result(spul, project, edit, tests, n, turns).await
             }
             (
                 Measure::Idle {
@@ -230,16 +243,18 @@ impl Measure {
                 },
                 Unit::Ms,
             ) => {
+                let turn = turns.next().await;
                 let key = (spul.binary.clone(), [*packages, *tests, *modules]);
                 if !kept.large.contains_key(&key) {
                     let project = samples::large(*packages, *tests, *modules)?;
                     first_run(spul, project.path(), packages * tests).await?;
                     kept.large.insert(key.clone(), project);
                 }
-                idle(spul, kept.large[&key].path(), n).await
+                drop(turn);
+                idle(spul, kept.large[&key].path(), n, turns).await
             }
             (Measure::Suite { tests, reads }, Unit::Count) => {
-                suite(spul, tested, tests, *reads, n).await
+                suite(spul, tested, tests, *reads, n, turns).await
             }
             (
                 Measure::Reset {
@@ -250,12 +265,16 @@ impl Measure {
                 },
                 Unit::Ms,
             ) => {
+                let turn = turns.next().await;
                 build(spul, tested, kept, needs).await?;
-                reset(spul, tested, test, service, request, n).await
+                drop(turn);
+                reset(spul, tested, test, service, request, n, turns).await
             }
             (Measure::Memory { test, url, needs }, Unit::Bytes) => {
+                let turn = turns.next().await;
                 build(spul, tested, kept, needs).await?;
-                memory(spul, tested, test, url, n).await
+                drop(turn);
+                memory(spul, tested, test, url, n, turns).await
             }
             (Measure::Size { files }, Unit::Bytes) => size(tested, files),
             _ => Err(format!("this measurement does not give {unit:?}")),
@@ -308,17 +327,23 @@ async fn platform(spul: &Spul) -> Result<Option<Platform>, String> {
     }))
 }
 
+/// The time to start a session. Those straight after one another take one turn
+/// together, or the browser would be idle while the other side has its turn.
 async fn session(
     spul: &Spul,
     repo: &Path,
     after_a_pause: bool,
     n: u32,
+    turns: &Turns,
 ) -> Result<Vec<f64>, String> {
+    let mut turn = turns.next().await;
     let project = samples::copy(repo, "small-page")?;
     let mut daemon = spul.up(project.path()).await?;
     let mut values = Vec::new();
     for i in 0..WARM_UP + n {
         if after_a_pause {
+            drop(turn);
+            turn = turns.next().await;
             tokio::time::sleep(PAUSE).await;
         }
         let start = Instant::now();
@@ -331,16 +356,29 @@ async fn session(
             values.push(took);
         }
     }
+    drop(daemon);
+    drop(turn);
     Ok(values)
 }
 
 /// The time from asking for a tap to its answer, when the page has settled.
-async fn tap(spul: &Spul, repo: &Path, in_a_row: bool, n: u32) -> Result<Vec<f64>, String> {
+/// Taps in a row take one turn together, or what each leaves to do would be
+/// done while the other side has its turn.
+async fn tap(
+    spul: &Spul,
+    repo: &Path,
+    in_a_row: bool,
+    n: u32,
+    turns: &Turns,
+) -> Result<Vec<f64>, String> {
+    let mut turn = turns.next().await;
     let mut page = Page::open(spul, repo).await?;
     let mut values = Vec::new();
     for i in 0..WARM_UP_TAPS + n {
         if !in_a_row {
             page.finish().await?;
+            drop(turn);
+            turn = turns.next().await;
         }
         let start = Instant::now();
         page.tap().await?;
@@ -349,11 +387,14 @@ async fn tap(spul: &Spul, repo: &Path, in_a_row: bool, n: u32) -> Result<Vec<f64
         }
     }
     page.counted(WARM_UP_TAPS + n).await?;
+    drop(page);
+    drop(turn);
     Ok(values)
 }
 
 /// The browser round trips of a tap, those made after its answer included.
-async fn tap_trips(spul: &Spul, repo: &Path, n: u32) -> Result<Vec<f64>, String> {
+async fn tap_trips(spul: &Spul, repo: &Path, n: u32, turns: &Turns) -> Result<Vec<f64>, String> {
+    let _turn = turns.next().await;
     let mut page = Page::open(spul, repo).await?;
     let mut values = Vec::new();
     for i in 0..WARM_UP + n {
@@ -370,6 +411,7 @@ async fn tap_trips(spul: &Spul, repo: &Path, n: u32) -> Result<Vec<f64>, String>
         }
     }
     page.counted(WARM_UP + n).await?;
+    drop(page);
     Ok(values)
 }
 
@@ -472,10 +514,14 @@ async fn edit_to_result(
     mut edit: Edit,
     filter: &str,
     n: u32,
+    turns: &Turns,
 ) -> Result<Vec<f64>, String> {
+    let turn = turns.next().await;
     let mut daemon = spul.up(project).await?;
     let mut values = Vec::new();
+    drop(turn);
     for i in 0..WARM_UP + n {
+        let _turn = turns.next().await;
         edit.save()?;
         let start = Instant::now();
         passes(&mut daemon, "affected", filter).await?;
@@ -483,6 +529,8 @@ async fn edit_to_result(
             values.push(ms(start));
         }
     }
+    let _turn = turns.next().await;
+    drop(daemon);
     Ok(values)
 }
 
@@ -546,9 +594,10 @@ async fn first_run(spul: &Spul, project: &Path, tests: u32) -> Result<(), String
     }
 }
 
-async fn idle(spul: &Spul, project: &Path, n: u32) -> Result<Vec<f64>, String> {
+async fn idle(spul: &Spul, project: &Path, n: u32, turns: &Turns) -> Result<Vec<f64>, String> {
     let mut values = Vec::new();
     for _ in 0..n {
+        let _turn = turns.next().await;
         let start = Instant::now();
         let last = run(spul, project, &["test", "--affected"]).await?;
         values.push(ms(start));
@@ -569,9 +618,11 @@ async fn suite(
     tests: &str,
     reads: Asked,
     n: u32,
+    turns: &Turns,
 ) -> Result<Vec<f64>, String> {
     let mut values = Vec::new();
     for _ in 0..n {
+        let _turn = turns.next().await;
         let mut daemon = spul.up(project).await?;
         passes(&mut daemon, "all", tests).await?;
         values.push(daemon.asked_in_all(reads.key()).await? as f64);
@@ -579,6 +630,8 @@ async fn suite(
     Ok(values)
 }
 
+/// All of it is one turn: the slice's services listen on the ports spul.toml
+/// gives them, so two slices cannot be up at once.
 async fn reset(
     spul: &Spul,
     project: &Path,
@@ -586,7 +639,9 @@ async fn reset(
     service: &str,
     request: &[String; 2],
     n: u32,
+    turns: &Turns,
 ) -> Result<Vec<f64>, String> {
+    let _turn = turns.next().await;
     let new = json!({"client": "none", "test": test});
     let mut daemon = spul.up(project).await?;
     let mut session = daemon.call(Method::SessionNew, new.clone()).await?;
@@ -609,6 +664,7 @@ async fn reset(
             ));
         }
     }
+    drop(daemon);
     Ok(values)
 }
 
@@ -638,10 +694,14 @@ async fn memory(
     test: &str,
     url: &str,
     n: u32,
+    turns: &Turns,
 ) -> Result<Vec<f64>, String> {
+    let turn = turns.next().await;
     let mut daemon = spul.up(project).await?;
     let mut values = Vec::new();
+    drop(turn);
     for i in 0..WARM_UP + n {
+        let _turn = turns.next().await;
         let session = daemon
             .call(Method::SessionNew, json!({"test": test}))
             .await?;
@@ -656,6 +716,8 @@ async fn memory(
             .call(Method::SessionEnd, json!({"session": id}))
             .await?;
     }
+    let _turn = turns.next().await;
+    drop(daemon);
     Ok(values)
 }
 
