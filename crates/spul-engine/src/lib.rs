@@ -335,7 +335,7 @@ impl Wired {
         self.slices.start(&self.store, session, run, world).await
     }
 
-    /// How every run starts: now, at the commit checked out when no tracked
+    /// How a run with no browser to wait for starts: now, at the commit checked out when no tracked
     /// file has changed (otherwise the run is of no commit's code).
     pub(crate) async fn run_options(&self) -> RunOptions {
         let commit = self.commit().await;
@@ -501,9 +501,6 @@ impl Engine for Wired {
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
-        // Git takes about as long as the browser does: neither waits for the
-        // other.
-        let commit = self.commit();
         let world = self.world.now()?;
         let forked = session.fork.is_some();
         let key = if forked {
@@ -520,6 +517,10 @@ impl Engine for Wired {
             },
         };
         let building = key.is_some() && !saved;
+        // Git takes about as long as a warm browser does: neither waits for
+        // the other. After the key, so that an edit made while that was
+        // worked out leaves the run of no commit.
+        let commit = self.commit();
         let run = RunOptions {
             test: if building || forked {
                 None
