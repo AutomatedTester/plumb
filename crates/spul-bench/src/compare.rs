@@ -1,7 +1,10 @@
 //! `spul-bench compare`: a pull request against its base, both measured on
 //! this machine.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
 use spul_protocol::performance::{Budget, BudgetsConfig, Gate, Machine};
@@ -70,6 +73,22 @@ struct Side {
     repo: PathBuf,
     binary: PathBuf,
     kept: Kept,
+}
+
+/// How many sets of samples an unclear answer may take in all. A machine that
+/// others keep busy needs more samples to say the same, and most do not.
+const SETS: u32 = 3;
+
+/// How long a run may spend on sets after the first, all budgets together, so
+/// that a busy machine does not make a pull request wait much longer. The last
+/// may go over.
+const EXTRA: Duration = Duration::from_secs(2 * 60);
+
+/// Whether to take another set of samples after `sets` came to `answer`,
+/// with `spent` on such sets so far. An answer that is clear is never asked
+/// for again: a fail would get another chance to pass.
+fn again(answer: Answer, sets: u32, spent: Duration) -> bool {
+    todo!("{answer:?} {sets} {spent:?}")
 }
 
 /// How often to start afresh for a comparison, and how many samples to take
@@ -330,5 +349,17 @@ mod tests {
             against(change, "81 ms"),
             "+2.1% (-0.8% to +4.9%) from 81 ms"
         );
+    }
+
+    #[test]
+    fn only_an_unclear_answer_is_measured_again_and_only_so_often() {
+        let soon = Duration::from_secs(1);
+        assert!(again(Answer::Unclear, 1, soon));
+        assert!(again(Answer::Unclear, SETS - 1, soon));
+        assert!(!again(Answer::Unclear, SETS, soon));
+        assert!(!again(Answer::Unclear, 1, EXTRA));
+        for clear in [Answer::Pass, Answer::Fail, Answer::NotJudged] {
+            assert!(!again(clear, 1, soon), "{clear:?}");
+        }
     }
 }
