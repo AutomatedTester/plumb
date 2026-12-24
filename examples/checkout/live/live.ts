@@ -13,6 +13,11 @@ import { TASKS } from "./tasks.ts";
 
 const LIMIT = 30 * 60_000;
 
+if (process.platform === "win32") {
+  console.error("live runs need a Unix system");
+  process.exit(2);
+}
+
 const [name = "", asked] = process.argv.slice(2);
 const host = HOSTS[name];
 if (!host) {

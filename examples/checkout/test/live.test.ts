@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { HOSTS, linesOf, type Host } from "../live/hosts.ts";
@@ -19,6 +19,9 @@ import { tapelessTest } from "../harness/harness.ts";
 
 const claude = HOSTS["claude"]!;
 const codex = HOSTS["codex"]!;
+/** An agent's `spul` is noted by a shell script, and what an agent leaves
+ * running is found through its process group and /proc. */
+const unixOnly = process.platform === "win32" && "live runs need a Unix system";
 const [fix, gap] = TASKS as [(typeof TASKS)[0], (typeof TASKS)[0]];
 
 test("Claude Code's own figure is the cost, and an error ends the run early", () => {
@@ -49,7 +52,7 @@ test("an agent gets its own key and no other, and what is kept has none", () => 
     const env = agentEnvironment({ host: claude, key: "sk-1" }, "/home/agent", "/noting");
     assert.deepEqual([env["ANTHROPIC_API_KEY"], env["OPENAI_API_KEY"], env["CODEX_API_KEY"]], ["sk-1", undefined, undefined]);
     assert.equal(env["HOME"], "/home/agent");
-    assert.ok(env["PATH"]!.startsWith("/noting:"));
+    assert.ok(env["PATH"]!.startsWith(`/noting${delimiter}`));
     assert.equal(agentEnvironment({ host: codex, key: "sk-2" }, "/home/agent", "/noting")["CODEX_API_KEY"], "sk-2");
   } finally {
     delete process.env["OPENAI_API_KEY"];
@@ -103,7 +106,7 @@ test("Claude Code signs in as the job, with a token that is always new", async (
   assert.equal(redact(line, ""), JSON.stringify({ content: "a\n[key]\n\t[key]\n[key]" }), "in a transcript, which is JSON");
 });
 
-test("each spul command is noted on a line of its own", async () => {
+test("each spul command is noted on a line of its own", { skip: unixOnly }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "noting-"));
   try {
     const { path, ran } = noting(dir);
@@ -148,7 +151,7 @@ test("the report has each check that did not hold, and what was found", () => {
   assert.match(unknown, /Cut short: no such key/);
 });
 
-test("what an agent leaves running is stopped, and not waited for", { timeout: 30_000 }, async (t) => {
+test("what an agent leaves running is stopped, and not waited for", { skip: unixOnly, timeout: 30_000 }, async (t) => {
   const mark = `mark-${process.pid}`;
   // What is left running holds a connection to here, which closes when it
   // ends. /proc can still show it as running for a moment after that.
@@ -188,7 +191,8 @@ test("what an agent leaves running is stopped, and not waited for", { timeout: 3
 
 // What a task is judged by does not depend on the browser, so one is enough.
 const liveTest: typeof tapelessTest = (name, run) => {
-  if (process.env["SPUL_BROWSER"] !== "firefox") tapelessTest(name, run);
+  if (unixOnly) test(name, { skip: unixOnly }, () => {});
+  else if (process.env["SPUL_BROWSER"] !== "firefox") tapelessTest(name, run);
 };
 
 /** The stand-in, doing `what`. */
