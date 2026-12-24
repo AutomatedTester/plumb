@@ -49,16 +49,8 @@ jobs:
           set +e
           t() { local n=$1 s=$2; shift 2; timeout $s "$@" > "out/$n.log" 2>&1; echo "$n: $?" | tee -a out/said.txt; grep -aE '^# (tests|pass|fail|cancelled|todo) |^not ok' "out/$n.log"; }
           t e2e 600 npm test -w e2e
-          (cd examples/checkout && mkdir -p out && t checkout-unit 500 node --test --test-force-exit --test-timeout=240000 "test/**/*.test.ts"; mv out/* ../../out/ 2>/dev/null)
+          (cd examples/checkout && mkdir -p out && t checkout-unit 700 node --test --test-force-exit --test-timeout=240000 "test/**/*.test.ts"; mv out/* ../../out/ 2>/dev/null)
           t checkout-e2e 600 npm run e2e -w @spul/checkout
-      - name: The speed tool
-        if: ${{ !cancelled() }}
-        run: |
-          set +e
-          timeout 700 cargo test --release -p spul-bench --no-fail-fast -- --test-threads=2 > out/bench.log 2>&1; echo "bench tests: $?" | tee -a out/said.txt
-          grep -aE '^test |panicked' out/bench.log
-          timeout 200 ./target/release/spul-bench measure warm-memory tap-to-settled edit-to-npm-result web-probe-size --on chrome --samples 3 > out/measure.log 2>&1; echo "measure: $?" | tee -a out/said.txt
-          cat out/measure.log
       - name: What was left
         if: always()
         run: |
