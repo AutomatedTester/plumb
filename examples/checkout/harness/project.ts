@@ -247,12 +247,12 @@ function json(value: unknown): string {
   return `${JSON.stringify(value, undefined, 2)}\n`;
 }
 
-/** Puts what is at `from` at `to`: a link to a directory, or a copy of a
- * file. Windows lets everyone link to a directory with a junction, but to a
- * file only an administrator or someone in Developer Mode. */
+/** Makes `to` a link to `from`. On Windows it is a junction, which everyone
+ * can make but leads only to a directory, and a file is copied: a link to one
+ * takes an administrator or Developer Mode. */
 export function link(from: string, to: string): void {
-  if (statSync(from).isDirectory()) symlinkSync(from, to, "junction");
-  else copyFileSync(from, to);
+  if (process.platform === "win32" && !statSync(from).isDirectory()) copyFileSync(from, to);
+  else symlinkSync(from, to, "junction");
 }
 
 /** Stops a daemon and what it started, and waits until it is gone. */

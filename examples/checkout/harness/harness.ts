@@ -101,7 +101,7 @@ const SEEDED = "999_seeded.sql";
 
 /** Makes the empty directory `dir` a repository like this one, but for
  * `now` in place of `was` in its spul.toml: everything else is a link to
- * the real thing, its recorded runs included, or a copy of a file. */
+ * the real thing, its recorded runs included. */
 function linkRepo(dir: string, was: string, now: string): void {
   for (const entry of readdirSync(repo)) {
     if (entry !== "spul.toml") link(join(repo, entry), join(dir, entry));
@@ -271,7 +271,8 @@ export function apiSuite(): ApiSuite {
     for (const client of clients) client.close();
     // Windows keeps the directory a daemon runs in until it has ended.
     await Promise.all(children.map(ended));
-    for (const dir of dirs) rmSync(dir, { recursive: true });
+    // What it started can hold it for a moment more.
+    for (const dir of dirs) rmSync(dir, { recursive: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const begin = async (browserless: boolean, caller = client!) => {
