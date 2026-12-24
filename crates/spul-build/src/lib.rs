@@ -15,6 +15,7 @@
 //! [`Unimplemented`] remains for callers that want an adapter that answers
 //! every call with a tool error.
 
+mod built;
 pub mod cargo;
 mod commands;
 pub mod components;
@@ -88,10 +89,28 @@ pub(crate) fn one_by_one(
 pub trait BuildAdapter: Send + Sync {
     /// Short name, such as `cargo` or `npm`.
     fn name(&self) -> &str;
+    /// Has the next [`targets`](Self::targets) find everything out anew,
+    /// for an adapter that uses again what a tool said a moment ago. Called
+    /// before the graph that decides whether tests ran on what their
+    /// results are kept for: a compiler updated meanwhile is not a file.
+    fn look_again(&self) {}
     /// Every target and its static edges.
     fn targets(&self) -> ToolResult<Vec<Target>>;
     /// Builds the named targets with the project's own compiler.
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
+    /// [`build`](Self::build), given the dependency hash of each target's
+    /// node as well. An adapter that can tell that a target is as its last
+    /// build from those inputs left it answers without building it. By
+    /// default everything is built.
+    fn build_hashed(&self, targets: &[String], hashes: &[&str]) -> ToolResult<Vec<RunItem>> {
+        let _ = hashes;
+        self.build(targets)
+    }
+    /// Has the next build of these targets run, whatever is known of their
+    /// last one.
+    fn build_again(&self, targets: &[String]) {
+        let _ = targets;
+    }
     /// Runs the named test targets.
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>>;
     /// Runs the tests of several graph nodes, each given as its targets,
