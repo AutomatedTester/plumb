@@ -1,26 +1,35 @@
 // Which daemon a suite's sessions run on: the one that runs the suite, when
 // that is the spul the suite is for, or else one it starts.
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { buildOf, onInputs, runningDaemon, suiteDaemon } from "../src/daemon.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "suite-daemon-"));
 after(() => rmSync(dir, { recursive: true }));
 
-/** A stand-in for spul that says it listens, and where it was started. */
-function fakeSpul(name: string): string {
+/** A repository in which Node.js stands in for spul, on any system: asked for
+ * `up`, it runs the file of that name there. */
+function fakeRepo(name: string, up: string): string {
+  const repo = join(dir, name);
+  mkdirSync(repo);
+  writeFileSync(join(repo, "up"), up);
+  return repo;
+}
+
+/** A file to be the build of. */
+function fakeBuild(name: string): string {
   const path = join(dir, name);
-  writeFileSync(path, '#!/bin/sh\necho "spul daemon listening on ws://started.test$PWD"\nexec sleep 60\n');
-  chmodSync(path, 0o755);
+  writeFileSync(path, "a build");
   return path;
 }
 
 const URL = "ws://127.0.0.1:4567";
-const spul = fakeSpul("spul");
+const spul = fakeBuild("spul");
 
 test("a suite uses the daemon that runs it", () => {
   assert.equal(runningDaemon({ SPUL_URL: URL, SPUL_BIN: spul, SPUL_DAEMON_BUILD: buildOf(spul) }), URL);
@@ -33,9 +42,9 @@ test("a build is its file's size and when it was last written, in milliseconds",
 });
 
 test("a suite for a spul built since its daemon started does not use that daemon", () => {
-  const rebuilt = fakeSpul("rebuilt");
+  const rebuilt = fakeBuild("rebuilt");
   const before = buildOf(rebuilt)!;
-  writeFileSync(rebuilt, "#!/bin/sh\nexit 1\n");
+  writeFileSync(rebuilt, "another build");
   assert.equal(runningDaemon({ SPUL_URL: URL, SPUL_BIN: rebuilt, SPUL_DAEMON_BUILD: before }), undefined);
 });
 
@@ -53,15 +62,18 @@ test("a copy of the repository that no daemon serves has none to use", () => {
 });
 
 test("a suite starts a daemon in its repository when it has none to use, and only then", async () => {
+  // It says that it listens, and where it was started.
+  const repo = fakeRepo("serves", 'console.log("spul daemon listening on ws://started.test/" + require("node:path").basename(process.cwd())); setInterval(() => {}, 1000);');
   const children: ChildProcess[] = [];
   try {
     const shared = { SPUL_URL: URL, SPUL_BIN: spul, SPUL_DAEMON_BUILD: buildOf(spul) };
-    assert.equal(await suiteDaemon(dir, children, shared), URL);
+    assert.equal(await suiteDaemon(repo, children, shared), URL);
     assert.equal(children.length, 0);
-    assert.equal(await suiteDaemon(dir, children, { ...process.env, SPUL_URL: undefined, SPUL_BIN: spul }), `ws://started.test${dir}`);
+    assert.equal(await suiteDaemon(repo, children, { ...process.env, SPUL_URL: undefined, SPUL_BIN: process.execPath }), `ws://started.test/${basename(repo)}`);
     assert.equal(children.length, 1);
   } finally {
-    for (const child of children) child.kill();
+    // Windows keeps the directory a process runs in until it has ended.
+    for (const child of children) await Promise.all([once(child, "exit"), child.kill()]);
   }
 });
 
@@ -72,7 +84,6 @@ test("a session says which inputs its suite runs on, as a running daemon cannot 
 });
 
 test("a daemon that stops before it listens says so", async () => {
-  const broken = fakeSpul("broken");
-  writeFileSync(broken, "#!/bin/sh\nexit 3\n");
-  await assert.rejects(suiteDaemon(dir, [], { ...process.env, SPUL_URL: undefined, SPUL_BIN: broken }), /before listening/);
+  const broken = fakeRepo("broken", "process.exit(3);");
+  await assert.rejects(suiteDaemon(broken, [], { ...process.env, SPUL_URL: undefined, SPUL_BIN: process.execPath }), /before listening/);
 });
