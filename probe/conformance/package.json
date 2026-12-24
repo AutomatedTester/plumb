@@ -6,7 +6,7 @@
   "description": "The conformance suite every service probe passes: a fake daemon drives a small service in each language through spec/probe.md",
   "type": "module",
   "scripts": {
-    "build": "true",
+    "build": "exit 0",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test --test-timeout=180000 \"test/**/*.test.ts\""
   },

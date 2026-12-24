@@ -5,7 +5,7 @@
 //! `NODE_OPTIONS` or `PYTHONPATH` that load it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use spul_protocol::services::Runtime;
 use spul_protocol::tool::{ToolError, ToolResult};
@@ -106,7 +106,7 @@ impl Environment {
             vars.insert("SPUL_SERVICE".into(), planned.name.clone());
             match service.runtime {
                 Runtime::Node => {
-                    let import = format!("--import={}", node_quote(&load.node.to_string_lossy()));
+                    let import = format!("--import={}", file_url(&load.node));
                     let options = match self
                         .inherited
                         .get("NODE_OPTIONS")
@@ -132,13 +132,51 @@ impl Environment {
     }
 }
 
-/// `NODE_OPTIONS` splits on spaces unless a value is double-quoted.
-fn node_quote(path: &str) -> String {
-    if path.contains([' ', '"', '\\']) {
-        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+/// The `file:` URL of a file, relative to Spul's own directory if it is
+/// relative. Node.js imports a path that holds a `#`, or any on Windows,
+/// only so. It has no space or quote, which `NODE_OPTIONS` would split at.
+fn file_url(path: &Path) -> String {
+    let path = match std::path::absolute(path) {
+        Ok(whole) if !path.has_root() => whole,
+        _ => path.to_path_buf(),
+    };
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        windows_url(&path)
     } else {
-        path.to_string()
+        format!("file://{}", percent_encoded(&path))
     }
+}
+
+/// The URL of a path as Windows spells it: from a drive or a server, in
+/// either's long form (`\\?\`) too.
+fn windows_url(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let (server, path) = match path.strip_prefix("//?/") {
+        Some(long) => match long.strip_prefix("UNC/") {
+            Some(share) => (true, share),
+            None => (false, long),
+        },
+        None => match path.strip_prefix("//") {
+            Some(share) => (true, share),
+            None => (false, path.trim_start_matches('/')),
+        },
+    };
+    let start = if server { "file://" } else { "file:///" };
+    format!("{start}{}", percent_encoded(path))
+}
+
+/// A path with every byte that could mean something else in a URL escaped.
+fn percent_encoded(path: &str) -> String {
+    let mut encoded = String::new();
+    for byte in path.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => encoded.push(byte.into()),
+            b'/' | b':' | b'-' | b'.' | b'_' | b'~' => encoded.push(byte.into()),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 fn path_separator() -> char {
@@ -146,5 +184,32 @@ fn path_separator() -> char {
         ';'
     } else {
         ':'
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_path_has_a_url() {
+        for (path, url) in [
+            (r"C:\spul\probe.js", "file:///C:/spul/probe.js"),
+            (r"\\?\D:\my spul\probe.js", "file:///D:/my%20spul/probe.js"),
+            (r"\\host\share\probe.js", "file://host/share/probe.js"),
+            (r"\\?\UNC\host\share\probe.js", "file://host/share/probe.js"),
+            ("C:/é#/probe.js", "file:///C:/%C3%A9%23/probe.js"),
+            ("/spul/probe.js", "file:///spul/probe.js"),
+        ] {
+            assert_eq!(windows_url(path), url);
+        }
+    }
+
+    #[test]
+    fn a_relative_path_is_from_spuls_own_directory() {
+        let here = std::env::current_dir().unwrap();
+        let url = file_url(Path::new("dist/probe.js"));
+        assert_eq!(url, file_url(&here.join("dist/probe.js")));
+        assert!(url.starts_with("file:///") && url.ends_with("/dist/probe.js"));
     }
 }

@@ -2,14 +2,17 @@
 // temporary directory, on a free port, deleted when stopped.
 //
 // Postgres is found through SPUL_POSTGRES_BIN (its bin directory), then
-// `pg_config --bindir`, then /usr/lib/postgresql/<version>/bin. It will not
-// run as root.
+// `pg_config --bindir`, then /usr/lib/postgresql/<version>/bin, or
+// PostgreSQL\<version>\bin in Windows's Program Files. It will not run as
+// root.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const windows = process.platform === "win32";
 
 /** The bin directory of a usable Postgres, or why there is none. */
 export function findPostgres(): { bin: string } | { missing: string } {
@@ -19,12 +22,12 @@ export function findPostgres(): { bin: string } | { missing: string } {
   if (given) candidates.push(given);
   const config = spawnSync("pg_config", ["--bindir"], { encoding: "utf8" });
   if (config.status === 0) candidates.push(config.stdout.trim());
-  const lib = "/usr/lib/postgresql";
+  const lib = windows ? join(process.env["ProgramFiles"] ?? "", "PostgreSQL") : "/usr/lib/postgresql";
   if (existsSync(lib)) {
     const versions = readdirSync(lib).filter((v) => /^\d+$/.test(v)).sort((a, b) => Number(b) - Number(a));
     candidates.push(...versions.map((v) => join(lib, v, "bin")));
   }
-  const bin = candidates.find((dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")));
+  const bin = candidates.find((dir) => ["initdb", "pg_ctl"].every((p) => existsSync(join(dir, windows ? `${p}.exe` : p))));
   return bin ? { bin } : { missing: "no Postgres found: set SPUL_POSTGRES_BIN to its bin directory" };
 }
 
@@ -39,11 +42,16 @@ function freePort(): Promise<number> {
   });
 }
 
-function run(program: string, args: string[]): string {
-  const result = spawnSync(program, args, { encoding: "utf8" });
+function run(program: string, args: string[], stdio: "pipe" | "ignore" = "pipe"): string {
+  const result = spawnSync(program, args, { encoding: "utf8", stdio });
   if (result.error) throw new Error(`cannot run ${program}: ${result.error.message}`);
-  if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}: ${result.stderr}`);
-  return result.stdout;
+  if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}: ${result.stderr ?? ""}`);
+  return result.stdout ?? "";
+}
+
+/** Deletes a server's directory. Windows deletes no file that a process of the server's still has open as it ends. */
+function remove(dir: string): void {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 20 });
 }
 
 export interface Postgres {
@@ -73,12 +81,17 @@ async function startOnce(bin: string): Promise<Postgres> {
   const port = await freePort();
   try {
     run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
-    const options = `-p ${port} -k '${dir}' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
-    run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
+    // Windows's servers have no socket directory to set.
+    const socket = windows ? "" : `-k '${dir}' `;
+    const options = `-p ${port} ${socket}-c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
+    // The server keeps what it is given open, so on Windows a pipe here
+    // would not end before it does. What went wrong is in its log.
+    run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"], "ignore");
   } catch (error) {
     spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
+    const log = existsSync(join(dir, "log")) ? readFileSync(join(dir, "log"), "utf8") : "";
+    remove(dir);
+    throw new Error(`${(error as Error).message}\n${log}`);
   }
   const url = (database: string) => `postgres://postgres@127.0.0.1:${port}/${database}`;
   const psql = (database: string, args: string[]) =>
@@ -96,7 +109,7 @@ async function startOnce(bin: string): Promise<Postgres> {
       try {
         run(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        remove(dir);
       }
     },
   };
