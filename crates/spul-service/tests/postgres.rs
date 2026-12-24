@@ -66,6 +66,14 @@ async fn a_database_is_built_from_its_migrations_in_name_order() {
         pg.url("pricing")
     );
 
+    // One row to a line, which psql ends its own way on Windows.
+    assert_eq!(
+        pg.query("pricing", "SELECT percent FROM tiers ORDER BY 1")
+            .await
+            .unwrap(),
+        "10\n20"
+    );
+
     // Created again, it is as its migrations leave it.
     pg.query("pricing", "INSERT INTO tiers VALUES (5)")
         .await
@@ -205,7 +213,9 @@ async fn a_migration_that_reads_another_file_is_applied_each_time() {
     let other = tempfile::tempdir().unwrap();
     write(other.path(), "seed.sql", "INSERT INTO t VALUES (1);");
     let seed = other.path().join("seed.sql");
-    let sql = format!("CREATE TABLE t (n int);\n\\i {}\n", seed.display());
+    // psql reads a backslash in a file's name as an escape.
+    let seed = seed.display().to_string().replace('\\', "/");
+    let sql = format!("CREATE TABLE t (n int);\n\\i {seed}\n");
     write(dir.path(), "001_t.sql", &sql);
     let from = migrations("cart", dir.path());
     let Some(pg) = serve(&databases, &from).await else {
