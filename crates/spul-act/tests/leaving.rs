@@ -624,7 +624,7 @@ async fn zz_newtab() {
         let started = std::time::Instant::now();
         let r = actor.perform(&ActPerformParams { session: "s".into(), intent: Intent::Tap, locator: Locator { role: Some("button".into()), name: Some("New tab".into()), ..Locator::default() }, text: None, max_bytes: None }).await;
         let ms = started.elapsed().as_millis();
-        if r.is_err() || ms > 1500 {
+        if r.is_err() || ms > 1000 {
             slow += 1;
             let log = app.run("zz.join(' ') + ' ticks ' + window.zzn + ' now ' + document.visibilityState + document.hasFocus()").await;
             tokio::time::sleep(Duration::from_millis(1000)).await;

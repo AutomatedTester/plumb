@@ -19,5 +19,8 @@ jobs:
           export SPUL_CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
           bin=$(cargo test -p spul-act --test leaving --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "leaving").executable')
           cd crates/spul-act
-          echo "== three at once"
-          seq 24 | ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ" || true
+          for block in 1 2 3 4 5 6 7 8; do
+            for args in "" "--disable-renderer-backgrounding"; do
+              seq 3 | SPUL_CHROME_ARGS="$args" ZZ_ROUNDS=60 xargs -P3 -I{} sh -c "'$bin' zz_newtab --nocapture | grep ZZ | sed 's/^/[$args] /'" || true
+            done
+          done
