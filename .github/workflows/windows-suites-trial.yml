@@ -1,0 +1,69 @@
+# A trial, not for merging: the scripts, the suites and the speed tool.
+name: Windows suites trial
+on:
+  push:
+    branches: [claude/project-thread-0rz2g3-trial2]
+permissions:
+  contents: read
+concurrency:
+  group: windows-suites-trial
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
+jobs:
+  trial:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: windows-suites-trial }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Environment
+        run: |
+          mkdir -p out
+          {
+            echo "SPUL_CHROME=C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+            echo "SPUL_CHROMEDRIVER=$ChromeWebDriver\\chromedriver.exe"
+            echo "SPUL_BROWSER=chrome"
+            echo "SPUL_REQUIRE_BROWSER=1"
+            echo "SPUL_REQUIRE_POSTGRES=1"
+            echo "SPUL_POSTGRES_BIN=$PGBIN"
+            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\release\\spul.exe"
+          } >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: cargo build --release -p spul -p spul-bench
+      - name: Build the packages and environments
+        run: |
+          npm run build > out/npmbuild.log 2>&1; echo "npm run build: $?" | tee -a out/said.txt
+          timeout 400 ./target/release/spul build npm:@spul/probe-node npm:@spul/checkout py:checkout-pricing py:spul-probe > out/spul-build.log 2>&1; echo "spul build: $?" | tee -a out/said.txt
+      # npm's own shell, cmd.exe, as nothing here sets another.
+      - name: The suites
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          t() { local n=$1 s=$2; shift 2; timeout $s "$@" > "out/$n.log" 2>&1; echo "$n: $?" | tee -a out/said.txt; grep -aE '^# (tests|pass|fail|cancelled|todo) |^not ok' "out/$n.log"; }
+          t e2e 600 npm test -w e2e
+          (cd examples/checkout && mkdir -p out && t checkout-unit 500 node --test --test-force-exit --test-timeout=240000 "test/**/*.test.ts"; mv out/* ../../out/ 2>/dev/null)
+          t checkout-e2e 600 npm run e2e -w @spul/checkout
+      - name: The speed tool
+        if: ${{ !cancelled() }}
+        run: |
+          set +e
+          timeout 700 cargo test --release -p spul-bench --no-fail-fast -- --test-threads=2 > out/bench.log 2>&1; echo "bench tests: $?" | tee -a out/said.txt
+          grep -aE '^test |panicked' out/bench.log
+          timeout 200 ./target/release/spul-bench measure warm-memory tap-to-settled edit-to-npm-result web-probe-size --on chrome --samples 3 > out/measure.log 2>&1; echo "measure: $?" | tee -a out/said.txt
+          cat out/measure.log
+      - name: What was left
+        if: always()
+        run: |
+          powershell -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'chrome|spul|node|postgres|python' } | Group-Object Name | Select-Object Count,Name | Format-Table -AutoSize" | tee out/left-running.txt
+          ls "$TEMP" | sed 's/[A-Za-z0-9]\{6,\}$//' | sort | uniq -c | sort -rn | head -20 | tee out/left-in-temp.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: out, path: out }
