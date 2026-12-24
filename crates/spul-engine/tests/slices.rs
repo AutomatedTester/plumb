@@ -1937,6 +1937,25 @@ async fn a_page_s_tape_is_recorded_from_its_slice_and_replays_without_it() {
 }
 
 #[tokio::test]
+async fn a_browserless_session_s_run_records_the_dep_hash_it_was_given() {
+    let dir = repo("slice = \"both\"", "");
+    let engine = Wired::for_repo(dir.path()).unwrap();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let session = Session {
+        id: "s-api".into(),
+        run: "r-api".into(),
+        test: Some("@acme/shop::orders".into()),
+        capabilities: Vec::new(),
+        fork: None,
+        dep_hash: Some(hash.clone()),
+        client: SessionClient::None,
+    };
+    engine.session_started(&session).await.unwrap();
+    engine.session_ended(&session).await.unwrap();
+    assert_eq!(engine.run_info("r-api").unwrap().dep_hash, Some(hash));
+}
+
+#[tokio::test]
 async fn a_fork_s_page_and_its_services_leave_the_test_s_tape_alone() {
     let Some(options) = browser() else { return };
     let dir = repo("slice = \"both\"", "");

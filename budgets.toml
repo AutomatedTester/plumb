@@ -76,7 +76,16 @@ limit = 1000
 blocks = false
 
 [budgets.session-start]
-measures = "New session on a warm browser"
+measures = "New session on a warm browser, straight after the last"
+sample = "small-page"
+on = ["chrome", "firefox"]
+unit = "ms"
+gate = "compared"
+limit = 150
+blocks = false
+
+[budgets.session-start-after-pause]
+measures = "New session on a warm browser that has been idle for a second"
 sample = "small-page"
 on = ["chrome", "firefox"]
 unit = "ms"

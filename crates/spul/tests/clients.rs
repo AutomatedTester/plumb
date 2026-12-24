@@ -1174,7 +1174,8 @@ fn watch_with_an_unreachable_daemon_is_a_tool_error() {
 #[tokio::test]
 async fn up_tells_the_test_scripts_it_runs_where_it_listens() {
     // A promoted test in the script connects to SPUL_URL, so it must be
-    // this daemon's.
+    // this daemon's. A suite of Spul's own does too, if SPUL_DAEMON_BUILD
+    // says the daemon is the spul it is there to test.
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(
         repo.path().join("package.json"),
@@ -1184,7 +1185,7 @@ async fn up_tells_the_test_scripts_it_runs_where_it_listens() {
     std::fs::create_dir_all(repo.path().join("app")).unwrap();
     std::fs::write(
         repo.path().join("app/package.json"),
-        r#"{"name":"@x/app","scripts":{"test":"node -e \"require('fs').writeFileSync('url.txt', process.env.SPUL_URL ?? 'none')\""}}"#,
+        r#"{"name":"@x/app","scripts":{"test":"node -e \"const e = process.env; require('fs').writeFileSync('told.txt', [e.SPUL_URL, e.SPUL_DAEMON_BUILD].join(' '))\""}}"#,
     )
     .unwrap();
     let (child, repo, url) = up_in(repo, &[]);
@@ -1202,6 +1203,10 @@ async fn up_tells_the_test_scripts_it_runs_where_it_listens() {
     };
     drop(child);
     assert!(reply.get("result").is_some(), "{reply}");
-    let seen = std::fs::read_to_string(repo.path().join("app/url.txt")).unwrap();
-    assert_eq!(seen, url);
+    let told = std::fs::read_to_string(repo.path().join("app/told.txt")).unwrap();
+    let file = std::fs::metadata(env!("CARGO_BIN_EXE_spul")).unwrap();
+    let written = file.modified().unwrap();
+    let written = written.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let build = format!("{}-{}", file.len(), written.as_millis());
+    assert_eq!(told, format!("{url} {build}"));
 }
