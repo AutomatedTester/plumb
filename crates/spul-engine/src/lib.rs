@@ -338,18 +338,19 @@ impl Wired {
     /// How every run starts: now, at the commit checked out when no tracked
     /// file has changed (otherwise the run is of no commit's code).
     pub(crate) async fn run_options(&self) -> RunOptions {
-        let root = self.root.clone();
-        let commit = tokio::task::spawn_blocking(move || {
-            spul_diverge::baseline::Git::new(root).clean_head()
-        })
-        .await
-        .ok()
-        .flatten();
+        let commit = self.commit().await;
         RunOptions {
             started_at: now_rfc3339(),
-            commit,
+            commit: commit.ok().flatten(),
             ..RunOptions::default()
         }
+    }
+
+    /// Asks git, from now on in the background, for the commit checked out
+    /// when no tracked file has changed.
+    fn commit(&self) -> tokio::task::JoinHandle<Option<String>> {
+        let git = spul_diverge::baseline::Git::new(self.root.clone());
+        tokio::task::spawn_blocking(move || git.clean_head())
     }
 
     /// Runs `work` on the driver off the async threads, recording each item
@@ -500,6 +501,9 @@ impl Engine for Wired {
         if session.client == SessionClient::None {
             return self.slice_started(session).await.map(|()| None);
         }
+        // Git takes about as long as the browser does: neither waits for the
+        // other.
+        let commit = self.commit();
         let world = self.world.now()?;
         let forked = session.fork.is_some();
         let key = if forked {
@@ -529,7 +533,8 @@ impl Engine for Wired {
                 .clone()
                 .map(Hash)
                 .or_else(|| self.dep_hash.clone()),
-            ..self.run_options().await
+            started_at: now_rfc3339(),
+            ..RunOptions::default()
         };
         // The session that builds a snapshot has the snapshot's own tape,
         // `<package>::snapshot <name>`, so the test's tape holds only the
@@ -542,7 +547,7 @@ impl Engine for Wired {
             _ => session.test.clone(),
         };
         self.browsers
-            .start(&self.store, session, run, world, tape.as_deref())
+            .start(&self.store, session, run, commit, world, tape.as_deref())
             .await?;
         let Some(key) = key else { return Ok(None) };
         if saved {
