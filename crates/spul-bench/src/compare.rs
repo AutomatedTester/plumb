@@ -83,14 +83,14 @@ fn plan(measure: &Measure) -> (u32, u32) {
         // A second of each sample is the pause.
         Measure::Session {
             after_a_pause: true,
-        } => (2, 8),
+        } => (2, 6),
         Measure::Tap { .. } => (3, 12),
         // An edit here runs a browser suite, seconds each time.
-        Measure::Edit { sample: None, .. } => (1, 8),
+        Measure::Edit { sample: None, .. } => (1, 7),
         Measure::Edit { .. } => (2, 8),
         // Each start is one turn here too.
         Measure::Reset { .. } => (4, 4),
-        Measure::Memory { .. } => (2, 4),
+        Measure::Memory { .. } => (1, 7),
         Measure::Idle { .. } => (1, 15),
         Measure::Suite { .. } | Measure::Size { .. } | Measure::Ci {} => (1, 7),
     }
