@@ -652,11 +652,17 @@ async fn main() -> ExitCode {
                     }
                 }
                 // A signal is how a daemon is stopped: a clean stop, 0.
-                let code = tokio::select! {
-                    code = serve(listen, DAEMON, daemon.clone()) => code,
-                    _ = stopped() => 0,
-                    _ = stdin_closed(), if until_stdin_closes => 0,
+                let mut signal = Box::pin(stopped());
+                let (code, signalled) = tokio::select! {
+                    code = serve(listen, DAEMON, daemon.clone()) => (code, false),
+                    _ = &mut signal => (0, true),
+                    _ = stdin_closed(), if until_stdin_closes => (0, false),
                 };
+                if !signalled {
+                    // Still listened for: one signal asks for the shutdown
+                    // that is under way, and a second exits at once.
+                    tokio::spawn(signal);
+                }
                 daemon.shutdown().await;
                 code
             }

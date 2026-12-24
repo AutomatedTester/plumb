@@ -150,14 +150,21 @@ impl Commands {
             if running.stopped {
                 return Err(stopped());
             }
-            let child = cmd.spawn()?;
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut child = cmd.spawn()?;
             running.groups.insert(child.id());
             #[cfg(windows)]
             {
                 use std::os::windows::io::AsRawHandle;
-                // One that has ended already started nothing.
-                if let Ok(family) = spul_process::Family::of(child.as_raw_handle()) {
-                    running.families.insert(child.id(), Arc::new(family));
+                match spul_process::Family::of(child.as_raw_handle()) {
+                    Ok(family) => {
+                        running.families.insert(child.id(), Arc::new(family));
+                    }
+                    // One that has ended cannot be held any more.
+                    Err(e) if matches!(child.try_wait(), Ok(None)) => {
+                        eprintln!("spul: what a command starts may run on after it: {e}");
+                    }
+                    Err(_) => {}
                 }
             }
             child
@@ -170,7 +177,7 @@ impl Commands {
         #[cfg(windows)]
         if let Some(family) = running.families.remove(&group) {
             // What a command with no limit leaves running goes on, as it
-            // does on other systems.
+            // does on other systems, but here only until Spul ends.
             if limit.is_none() && !running.stopped {
                 family.let_go();
             }

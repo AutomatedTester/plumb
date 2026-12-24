@@ -88,7 +88,8 @@ impl Family {
 }
 
 /// Has everything this process starts from now on end when it does, however
-/// it does: killed too.
+/// it does: killed too. That includes what a command left running on
+/// purpose, such as a compiler cache.
 pub fn end_all_with_this_process() -> io::Result<()> {
     let job = ends_when_closed()?;
     job.assign_current_process().map_err(error)?;
