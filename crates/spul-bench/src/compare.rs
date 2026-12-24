@@ -168,7 +168,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
     let machine = machine::here()?;
     let run = Run {
         commit: checkout::commit(&ours.repo).await?,
-        measured_at: crate::now(None, &ours.repo).await?,
+        measured_at: crate::now(None)?,
         machine: machine.clone(),
     };
     let mut rows = Vec::new();

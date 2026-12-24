@@ -66,7 +66,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
     let runner = job.runner_name.as_deref().unwrap_or_default();
     let run = Run {
         commit: job.head_sha.clone(),
-        measured_at: crate::now(args.at, &repo).await?,
+        measured_at: crate::now(args.at)?,
         machine: machine::kept(&machine_of(&args.artifacts, runner)?)?,
     };
     let samples = Samples {
@@ -127,6 +127,29 @@ pub(crate) fn seconds(time: &str) -> Option<i64> {
     Some((days - 719_468) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
+/// The time `seconds` after 1970 began, as [`seconds`] reads it.
+pub(crate) fn written(seconds: i64) -> String {
+    let (days, clock) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Counted from a March, in cycles of 400 years, as in `seconds`.
+    let days = days + 719_468;
+    let (cycle, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (year, month) = match month {
+        10 | 11 => (year + 1, month - 9),
+        _ => (year, month + 3),
+    };
+    format!(
+        "{:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        cycle * 400 + year,
+        clock / 3600,
+        clock / 60 % 60,
+        clock % 60
+    )
+}
+
 /// The `machine` directory that the job on `runner` kept.
 fn machine_of(artifacts: &Path, runner: &str) -> Result<PathBuf, String> {
     std::fs::read_dir(artifacts)
@@ -180,6 +203,18 @@ mod tests {
         assert_eq!(seconds("2026-12-24T00:00:00Z"), Some(1_798_070_400));
         assert_eq!(seconds("2024-02-29T12:00:01Z"), Some(1_709_208_001));
         assert_eq!(seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn a_time_written_is_read_back() {
+        for time in [
+            "1970-01-01T00:00:00Z",
+            "2024-02-29T12:00:01Z",
+            "2026-12-31T23:59:59Z",
+            "2027-03-01T00:00:00Z",
+        ] {
+            assert_eq!(written(seconds(time).unwrap()), time);
+        }
     }
 
     #[test]

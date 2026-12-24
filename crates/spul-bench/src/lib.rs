@@ -15,7 +15,7 @@ pub mod stats;
 pub mod turns;
 pub mod verdict;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, time::SystemTime};
 
 use measure::{Measure, Samples};
 use spul_protocol::performance::{Budget, BudgetResult, BudgetsConfig, Gate, Machine};
@@ -98,14 +98,17 @@ pub fn places(budget: &Budget, on: Option<&[String]>, no_app: bool) -> Vec<Optio
 }
 
 /// The time a run started, as a result gives it: the one `given`, or now.
-pub async fn now(given: Option<String>, dir: &Path) -> Result<String, String> {
+pub fn now(given: Option<String>) -> Result<String, String> {
     if let Some(time) = given {
         return match ci_job::seconds(&time) {
             Some(_) => Ok(time),
             None => Err(format!("{time} is not a time such as 2026-12-24T03:00:00Z")),
         };
     }
-    checkout::said("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"], dir).await
+    let since = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| format!("this machine's clock is wrong: {e}"))?;
+    Ok(ci_job::written(since.as_secs() as i64))
 }
 
 /// Adds a result to the file at `out`, a line of JSON.
