@@ -305,7 +305,7 @@ jobs:
           export SPUL_CHROMEDRIVER="$ChromeWebDriver\\chromedriver.exe"
           "$SPUL_CHROMEDRIVER" --version
           rm -rf target/spul
-          ./target/release/spul test --filter cargo:spul-engine,cargo:spul-act,cargo:spul-browser,cargo:spul-process
+          ./target/release/spul test --filter cargo:spul-engine,cargo:spul-act,cargo:spul-browser,cargo:spul-process,cargo:spul-build
         env:
           SPUL_BIN: ${{ github.workspace }}\target\release\spul.exe
           SPUL_BROWSER: chrome
@@ -313,10 +313,10 @@ jobs:
           SPUL_CHROME: C:\Program Files\Google\Chrome\Application\chrome.exe
           SPUL_TIMINGS: "1"
           SPUL_LOG_DIR: ${{ github.workspace }}\target\spul\logs
-      # The rest of these crates' tests write paths as Unix does.
-      - name: What Spul and its builds started ends with them
+      # On its own, as a filter for this crate would match all of them.
+      - name: The command line's own tests
         if: ${{ !cancelled() }}
-        run: cargo nextest run -p spul -p spul-build -E 'binary(clients) + test(commands::)'
+        run: cargo nextest run -p spul
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4

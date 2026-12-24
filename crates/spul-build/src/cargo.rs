@@ -681,17 +681,30 @@ fn check_failure(out: &Output) -> String {
         .map(str::trim)
         .find(|l| l.starts_with("Diff in ") || l.starts_with("error") || l.ends_with("FAILED"));
     if let Some(l) = line {
-        return l.to_string();
+        return if l.starts_with("error") {
+            l.to_string()
+        } else {
+            slashed(l)
+        };
     }
     // A compiler or clippy error, with the `--> file:line` under it.
     let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
     let mut lines = stderr.lines().map(str::trim);
     match lines.find(|l| l.starts_with("error")) {
         Some(e) => match lines.next().and_then(|l| l.strip_prefix("--> ")) {
-            Some(at) => format!("{e} at {at}"),
+            Some(at) => format!("{e} at {}", slashed(at)),
             None => e.to_string(),
         },
         None => first_error(&out.stderr),
+    }
+}
+
+/// A line that names a file, with its path spelled the same on every system.
+fn slashed(line: &str) -> String {
+    if cfg!(windows) {
+        line.replace('\\', "/")
+    } else {
+        line.to_string()
     }
 }
 
