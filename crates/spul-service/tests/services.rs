@@ -145,7 +145,7 @@ fn a_node_service_gets_its_variables_and_the_probe_through_node_options() {
         ("SPUL_SERVICE", "cart".to_string()),
         (
             "NODE_OPTIONS",
-            "--max-old-space-size=512 --import=/spul/probe/node/dist/probe.js".to_string(),
+            "--max-old-space-size=512 --import=file:///spul/probe/node/dist/probe.js".to_string(),
         ),
     ]
     .into_iter()
@@ -192,18 +192,45 @@ fn a_service_without_a_probe_gets_no_probe_variables() {
 }
 
 #[test]
-fn a_node_probe_path_with_spaces_is_quoted() {
+fn a_node_probe_is_loaded_by_its_url_whatever_its_path_holds() {
     let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
     let cart = planned.iter().find(|p| p.name == "cart").unwrap();
     let mut env = environment();
     env.inherited.clear();
     if let Some(probes) = env.probe.as_mut() {
-        probes.load.node = PathBuf::from("/my spul/probe.js");
+        // Node.js would end a plain path at the `#`.
+        probes.load.node = PathBuf::from("/my spul/c#/100%/probe.js");
     }
     assert_eq!(
         env.for_service(cart).unwrap()["NODE_OPTIONS"],
-        "--import=\"/my spul/probe.js\""
+        "--import=file:///my%20spul/c%23/100%25/probe.js"
     );
+}
+
+/// What a probe is for here: to say that it was loaded.
+#[tokio::test]
+async fn node_loads_the_probe_from_any_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let odd = dir.path().join("c# 100%");
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("probe.mjs"), "console.log('probe loaded');").unwrap();
+    std::fs::write(dir.path().join("app.js"), "process.exit(3);").unwrap();
+    let c = config(&format!(
+        r#"{{ "services": {{ "svc": {{ "start": ["node", "app.js"], "runtime": "node", "port": {} }} }} }}"#,
+        free_port()
+    ));
+    let planned = plan(&c, None, dir.path()).unwrap().remove(0);
+    let mut env = environment();
+    env.inherited.clear();
+    if let Some(probes) = env.probe.as_mut() {
+        probes.load.node = odd.join("probe.mjs");
+    }
+    let vars = env.for_service(&planned).unwrap();
+    let e = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("exited") && e.contains("probe loaded"), "{e}");
 }
 
 #[test]
@@ -334,6 +361,52 @@ async fn a_program_that_cannot_start_is_a_tool_error() {
         .await
         .unwrap_err();
     assert!(format!("{e:?}").contains("cannot start service x"), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_service_starts_with_the_python_of_its_own_environment() {
+    let port = free_port();
+    let (dir, mut planned) = python_service(port, Some("/healthz"), SERVER);
+    let made = std::process::Command::new("python3")
+        .args(["-m", "venv", "--without-pip", ".venv"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // As a spul.toml has it on every system. On Windows the environment
+    // holds `Scripts/python.exe` instead.
+    planned.service.start[0] = ".venv/bin/python".into();
+    let vars = Environment::default().for_service(&planned).unwrap();
+    let running = start(&planned, &vars, Duration::from_secs(20))
+        .await
+        .unwrap();
+    running.stop().await.unwrap();
+}
+
+/// As npm's commands are on Windows: scripts, which are started by their
+/// whole name only.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_service_starts_with_a_script_in_its_directory_or_on_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "@echo started by the script\r\n@exit 3\r\n";
+    std::fs::write(dir.path().join("billing.cmd"), script).unwrap();
+    for program in ["./billing", "billing"] {
+        let c = config(&format!(
+            r#"{{ "services": {{ "svc": {{ "start": ["{program}"], "runtime": "other", "port": {} }} }} }}"#,
+            free_port()
+        ));
+        let planned = plan(&c, None, dir.path()).unwrap().remove(0);
+        let mut vars = Environment::default().for_service(&planned).unwrap();
+        if program == "billing" {
+            vars.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+        }
+        let e = start(&planned, &vars, Duration::from_secs(20))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("started by the script"), "{program}: {e}");
+    }
 }
 
 #[test]
