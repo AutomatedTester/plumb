@@ -107,7 +107,9 @@ for (const probe of probes) {
         assert.equal(hello.protocol, 1);
         assert.equal(hello.token, "token-1");
         assert.equal(hello.service, "cart");
-        assert.equal(hello.pid, service.child.pid);
+        // Not always the process that was started: on Windows a Python
+        // environment's python.exe runs the interpreter as its child.
+        assert.equal(String(hello.pid), (await service.get("/pid")).body);
         assert.match(String(hello.runtime_version), new RegExp(`^${probe.runtime} \\d`));
         assert.ok(String(hello.probe).length > 0);
       });
