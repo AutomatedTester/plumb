@@ -61,6 +61,10 @@ async def hello(request):
     return web.Response(text="hello")
 
 
+async def pid(request):
+    return web.Response(text=str(os.getpid()))
+
+
 async def status(request):
     return web.Response(status=int(request.query["code"]), text="status")
 
@@ -154,6 +158,7 @@ async def sleep(request):
 async def main():
     app = web.Application()
     app.router.add_get("/hello", hello)
+    app.router.add_get("/pid", pid)
     app.router.add_get("/status", status)
     app.router.add_get("/later", later)
     app.router.add_get("/now", now)
