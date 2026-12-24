@@ -11,4 +11,4 @@ jobs:
   try:
     uses: ./.github/workflows/windows.yml
     with:
-      browser: chrome
+      browser: firefox
