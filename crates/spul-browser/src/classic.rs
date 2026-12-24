@@ -51,7 +51,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     bidi::BidiClient,
-    browser::{internal, remove_profile, start_driver, BrowserGuard, BrowserKind, LaunchOptions},
+    browser::{
+        internal, keep_profile_in, remove_profile, start_driver, BrowserGuard, BrowserKind,
+        LaunchOptions, Profile,
+    },
     endpoint::{Socket, Timelines},
     record::{self, Recorder},
 };
@@ -257,7 +260,7 @@ struct Session {
     driver: tokio::sync::Mutex<Child>,
     /// The driver's temp directory, holding the browser's profile, removed
     /// once both have stopped.
-    scratch: Mutex<Option<tempfile::TempDir>>,
+    scratch: Mutex<Option<Profile>>,
 }
 
 pub(crate) fn json_response(status: StatusCode, value: Value) -> Response<Body> {
@@ -429,6 +432,9 @@ impl Classic {
         // browser on drop, and no timeline has been started.
         let driver = start_driver(&self.options).await?;
         let port = driver.port;
+        if self.options.browser == BrowserKind::Chrome {
+            keep_profile_in(driver.scratch.path(), &mut request["capabilities"]);
+        }
         let (status, mut value) = self
             .forward(
                 port,

@@ -309,6 +309,164 @@ async fn up_stopped_by_a_signal_shuts_down_and_exits_cleanly() {
     }
 }
 
+#[test]
+fn up_until_stdin_closes_shuts_down_and_exits_cleanly_when_it_does() {
+    // What starts a daemon can stop it like this on every system: Windows
+    // has no signal that asks.
+    let repo = tempfile::tempdir().unwrap();
+    let mut child = KillOnDrop(
+        spul()
+            .current_dir(repo.path())
+            .args(["up", "--listen", "127.0.0.1:0", "--until-stdin-closes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.starts_with("spul daemon listening on "), "{line:?}");
+    // What is written there says nothing.
+    std::io::Write::write_all(&mut stdin, b"hello\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(child.0.try_wait().unwrap().is_none(), "it still runs");
+    drop(stdin);
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shutdown_that_takes_long_can_still_be_cut_short_after_stdin_closed() {
+    // The first signal asks for what is under way already, as when Ctrl-C
+    // also ends the program that held stdin open. The second exits at once.
+    let repo = tempfile::tempdir().unwrap();
+    let d = repo.path();
+    std::fs::create_dir(d.join("hangs")).unwrap();
+    let write = |file: &str, text: &str| std::fs::write(d.join(file), text).unwrap();
+    write(
+        "package.json",
+        r#"{"private": true, "workspaces": ["hangs"]}"#,
+    );
+    write(
+        "hangs/package.json",
+        r#"{"name": "hangs", "version": "0.0.0", "scripts": {"test": "node hang.js"}}"#,
+    );
+    // It does not stop when asked, so Spul gives it seconds to.
+    write(
+        "hangs/hang.js",
+        "process.on('SIGTERM', () => {});\nsetTimeout(() => {}, 60000);\n\
+         require('fs').writeFileSync('started.new', String(process.pid));\n\
+         require('fs').renameSync('started.new', 'started');\n",
+    );
+    let mut child = KillOnDrop(
+        spul()
+            .current_dir(d)
+            .args(["up", "--listen", "127.0.0.1:0", "--until-stdin-closes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line
+        .trim()
+        .strip_prefix("spul daemon listening on ")
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "test.run", "params": {"selection": "all"}});
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    let started = d.join("hangs/started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the test never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(child.0.stdin.take());
+    let interrupt = |child: &std::process::Child| {
+        let sent = std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    interrupt(&child.0);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let early = child.0.try_wait().unwrap();
+    interrupt(&child.0);
+    let status = tokio::task::spawn_blocking(move || child.0.wait().unwrap())
+        .await
+        .unwrap();
+    let pid = std::fs::read_to_string(&started).unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid])
+        .status();
+    assert_eq!(early, None, "the first signal cut the shutdown short");
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_killed_spul_takes_what_it_started_with_it() {
+    let repo = tempfile::tempdir().unwrap();
+    let d = repo.path();
+    std::fs::write(
+        d.join("package.json"),
+        r#"{"private": true, "workspaces": ["hangs"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(d.join("hangs")).unwrap();
+    std::fs::write(
+        d.join("hangs/package.json"),
+        r#"{"name": "hangs", "version": "0.0.0", "scripts": {"test": "node hang.js"}}"#,
+    )
+    .unwrap();
+    // It answers on a port for as long as it runs.
+    std::fs::write(
+        d.join("hangs/hang.js"),
+        "const server = require('net').createServer().listen(0, '127.0.0.1', () => {\n\
+         require('fs').writeFileSync('port.new', String(server.address().port));\n\
+         require('fs').renameSync('port.new', 'port');\n});\n",
+    )
+    .unwrap();
+    let mut child = KillOnDrop(
+        spul()
+            .current_dir(d)
+            .args(["test", "run", "--selection", "all"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let within = |seconds, what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let port = d.join("hangs/port");
+    within(120, "the test never started", &|| port.exists());
+    let port: u16 = std::fs::read_to_string(&port).unwrap().parse().unwrap();
+    let answers = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    assert!(answers());
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    within(10, "the test it ran still runs", &|| !answers());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_method_command_stopped_by_a_signal_exits_with_its_code() {

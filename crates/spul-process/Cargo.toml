@@ -1,0 +1,14 @@
+[package]
+name = "spul-process"
+description = "Ends every process Spul started, with all they started, on Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
+
+[lints]
+workspace = true

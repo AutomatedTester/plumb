@@ -24,6 +24,7 @@ spul-service = { path = "crates/spul-service" }
 spul-mcp = { path = "crates/spul-mcp" }
 spul-gaps = { path = "crates/spul-gaps" }
 spul-skills = { path = "crates/spul-skills" }
+spul-process = { path = "crates/spul-process" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
