@@ -5,7 +5,8 @@
 # would test it as one of its own projects.
 #
 # kind says what is done, and the unit in budgets.toml what is read off it:
-#   session  starts a session on a warm browser
+#   session  starts a session on a warm browser, straight after the last one or,
+#            with after_a_pause, once the browser has been idle for a second
 #   tap      taps a button until the page has settled, each tap on its own, or
 #            with in_a_row straight after the one before, which can still be
 #            finishing. count reads a tap's browser round trips instead of its
@@ -30,6 +31,10 @@
 
 [session-start]
 kind = "session"
+
+[session-start-after-pause]
+kind = "session"
+after_a_pause = true
 
 [tap-to-settled]
 kind = "tap"
