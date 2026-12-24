@@ -337,6 +337,87 @@ fn up_until_stdin_closes_shuts_down_and_exits_cleanly_when_it_does() {
     assert_eq!(child.0.wait().unwrap().code(), Some(0));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shutdown_that_takes_long_can_still_be_cut_short_after_stdin_closed() {
+    // The first signal asks for what is under way already, as when Ctrl-C
+    // also ends the program that held stdin open. The second exits at once.
+    let repo = tempfile::tempdir().unwrap();
+    let d = repo.path();
+    std::fs::create_dir(d.join("hangs")).unwrap();
+    let write = |file: &str, text: &str| std::fs::write(d.join(file), text).unwrap();
+    write(
+        "package.json",
+        r#"{"private": true, "workspaces": ["hangs"]}"#,
+    );
+    write(
+        "hangs/package.json",
+        r#"{"name": "hangs", "version": "0.0.0", "scripts": {"test": "node hang.js"}}"#,
+    );
+    // It does not stop when asked, so Spul gives it seconds to.
+    write(
+        "hangs/hang.js",
+        "process.on('SIGTERM', () => {});\nsetTimeout(() => {}, 60000);\n\
+         require('fs').writeFileSync('started.new', String(process.pid));\n\
+         require('fs').renameSync('started.new', 'started');\n",
+    );
+    let mut child = KillOnDrop(
+        spul()
+            .current_dir(d)
+            .args(["up", "--listen", "127.0.0.1:0", "--until-stdin-closes"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line
+        .trim()
+        .strip_prefix("spul daemon listening on ")
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "test.run", "params": {"selection": "all"}});
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    let started = d.join("hangs/started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the test never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(child.0.stdin.take());
+    let interrupt = |child: &std::process::Child| {
+        let sent = std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    interrupt(&child.0);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let early = child.0.try_wait().unwrap();
+    interrupt(&child.0);
+    let status = tokio::task::spawn_blocking(move || child.0.wait().unwrap())
+        .await
+        .unwrap();
+    let pid = std::fs::read_to_string(&started).unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid])
+        .status();
+    assert_eq!(early, None, "the first signal cut the shutdown short");
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}
+
 #[cfg(windows)]
 #[test]
 fn a_killed_spul_takes_what_it_started_with_it() {

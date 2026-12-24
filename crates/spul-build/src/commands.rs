@@ -787,3 +787,78 @@ mod tests {
         assert!(run.join().unwrap().is_err());
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Writes `run.bat`, which does `script`, and `child.bat`, which makes
+    /// the file `late` two seconds after it starts. The command that runs
+    /// the first.
+    fn bat(dir: &Path, script: &str) -> Command {
+        let child = "@ping -n 3 127.0.0.1 >nul\r\n@echo x> \"%~dp0late\"\r\n";
+        std::fs::write(dir.join("child.bat"), child).unwrap();
+        let script = format!("@echo off\r\n{}\r\n", script.replace('\n', "\r\n"));
+        std::fs::write(dir.join("run.bat"), script).unwrap();
+        let mut cmd = Command::new(dir.join("run.bat"));
+        cmd.current_dir(dir);
+        cmd
+    }
+
+    const START: &str = "start /b cmd /c \"%~dp0child.bat\"";
+    const LATE: Duration = Duration::from_secs(4);
+
+    #[test]
+    fn a_command_past_its_limit_ends_with_all_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let limited = commands.limit(Duration::from_secs(1));
+        let script = format!("{START}\nping -n 60 127.0.0.1 >nul");
+        let start = Instant::now();
+        let err = commands
+            .output(&mut bat(dir.path(), &script), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(limited.stopped());
+        std::thread::sleep(LATE);
+        assert!(!dir.path().join("late").exists());
+    }
+
+    #[test]
+    fn what_a_command_leaves_running_ends_with_it_only_if_it_had_a_limit() {
+        let commands = Commands::default();
+        // PowerShell starts one that does not hold its output open.
+        let script = "powershell -NoProfile -Command \"Start-Process -WindowStyle Hidden \
+                      -FilePath '%~dp0child.bat'\"\necho ok";
+        for limit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let limited = limit.then(|| commands.limit(Duration::from_secs(60)));
+            let out = commands.output(&mut bat(dir.path(), script), None).unwrap();
+            assert_eq!(out.stdout, b"ok\r\n");
+            drop(limited);
+            std::thread::sleep(LATE);
+            assert_eq!(dir.path().join("late").exists(), !limit);
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_what_runs_with_all_it_started_and_lets_nothing_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let running = commands.clone();
+        let script = format!("{START}\necho x> up\nping -n 60 127.0.0.1 >nul");
+        let mut cmd = bat(dir.path(), &script);
+        let run = std::thread::spawn(move || running.output(&mut cmd, None));
+        while !dir.path().join("up").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        commands.stop();
+        let cut_off = run.join().unwrap().unwrap_err();
+        assert_eq!(cut_off.to_string(), "Spul is shutting down");
+        assert!(commands.output(&mut bat(dir.path(), ""), None).is_err());
+        std::thread::sleep(LATE);
+        assert!(!dir.path().join("late").exists());
+    }
+}

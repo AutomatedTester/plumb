@@ -1909,6 +1909,33 @@ mod tests {
         assert!(!path.exists(), "{}", path.display());
     }
 
+    /// As when a browser starts and its session cannot: nothing else
+    /// removes the profile then.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_dropped_profile_is_removed_once_what_uses_it_has_ended() {
+        let mut profile = Profile::new("spul-test-profile-").unwrap();
+        let path = profile.path().to_owned();
+        // Windows removes no directory that a process runs in.
+        let user = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(&path)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        profile.used_by(&user);
+        drop(profile);
+        let started = std::time::Instant::now();
+        while path.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{} is still there",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn chromes_profile_is_made_where_spul_removes_it_unless_the_client_says_where() {
