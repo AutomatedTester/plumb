@@ -431,6 +431,131 @@ async fn an_element_that_starts_taking_an_action_is_new_too() {
 }
 
 #[tokio::test]
+async fn a_control_whose_name_shows_another_amount_is_not_new() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let pay = |amount: &str| [button(1, &format!("Pay £{amount}"), press)];
+    r.record("r1", "shop::pays", At::Base, &[&pay("39.00")], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::pays", At::Now, &[&pay("39.00")], &[]);
+    r.record("r3", "shop::discounts", At::Now, &[&pay("1,076.74")], &[]);
+    assert_eq!(
+        lines(&r.unexercised().await),
+        [""; 0],
+        "Pay was there before the change, though nothing presses it"
+    );
+}
+
+#[tokio::test]
+async fn a_new_control_is_one_finding_whatever_amounts_its_name_shows() {
+    let r = Repo::new();
+    let press = &["press"][..];
+    let refund = |amount: &str| [button(1, &format!("Refund £{amount}"), press)];
+    r.record("r1", "shop::pays", At::Base, &[&[]], &[]);
+    r.write("shop/main.ts", "edited");
+    r.record("r2", "shop::adds", At::Now, &[&refund("5.00")], &[]);
+    r.record("r3", "shop::pays", At::Now, &[&refund("1,076.74")], &[]);
+    let found = r.unexercised().await;
+    assert_eq!(
+        lines(&found),
+        ["the new button \"Refund £5.00\" in region \"Payment\" is on screen in 2 tests and no test acts on it"]
+    );
+    // It goes by the name it has where the first call leads.
+    r.keep("r3", &Capability::ALL).await;
+    let forked = r.unexercised().await;
+    assert_eq!(forked[0].next[0].params.as_ref().unwrap()["run"], "r3");
+    assert_eq!(forked[0].target, "button \"Refund £1,076.74\"");
+    assert_eq!(forked[0].id, found[0].id);
+    let why = forked[0].next[1].why.as_deref().unwrap();
+    assert!(
+        why.ends_with("; in that test it is button \"Refund £5.00\""),
+        "{why}"
+    );
+
+    // One test that presses it, at any amount, is enough.
+    let used = refund("12.50");
+    r.record(
+        "r4",
+        "shop::uses",
+        At::Now,
+        &[&used, &used],
+        &["Refund £12.50"],
+    );
+    assert_eq!(lines(&r.unexercised().await), [""; 0]);
+}
+
+#[tokio::test]
+async fn amounts_on_one_screen_tell_controls_apart() {
+    let press = &["press"][..];
+    let five = button(1, "Donate £5", press);
+    let ten = button(2, "Donate £10", press);
+    let twenty = button(3, "Donate £20", press);
+    // Two at once now, or two at once before.
+    for (old, now, new) in [
+        (vec![&five], vec![&five, &ten], "Donate £10"),
+        (vec![&five, &ten], vec![&twenty], "Donate £20"),
+    ] {
+        let r = Repo::new();
+        let [old, now] = [old, now].map(|s| s.into_iter().cloned().collect::<Vec<_>>());
+        r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+        r.write("shop/main.ts", "edited");
+        r.record("r2", "shop::pays", At::Now, &[&now, &now], &["Donate £5"]);
+        let found = r.unexercised().await;
+        let targets: Vec<&str> = found.iter().map(|f| f.target.as_str()).collect();
+        assert_eq!(targets, [format!("button {new:?}")]);
+    }
+}
+
+#[tokio::test]
+async fn only_an_amount_of_money_is_left_out_of_a_name() {
+    let press = &["press"][..];
+    // The first at the base, the second now.
+    for (old, now, same) in [
+        ("Pay £39.00", "Pay £1,076.74", true),
+        ("Pay 39,00 €", "Pay 1 076,74 €", true),
+        ("Pay $ 5 now", "Pay $ 12 now", true),
+        ("Continue to step 2", "Continue to step 3", false),
+        ("Sign with SHA-256", "Sign with SHA-512", false),
+        ("Add 2 for £5", "Add 3 for £5", false),
+        ("Add 2 £5 vouchers", "Add 3 £5 vouchers", false),
+        ("£5.00", "£7.00", false),
+    ] {
+        let r = Repo::new();
+        r.record(
+            "r1",
+            "shop::pays",
+            At::Base,
+            &[&[button(1, old, press)]],
+            &[],
+        );
+        r.write("shop/main.ts", "edited");
+        r.record(
+            "r2",
+            "shop::pays",
+            At::Now,
+            &[&[button(1, now, press)]],
+            &[],
+        );
+        let found = r.unexercised().await;
+        assert_eq!(found.is_empty(), same, "{old} and {now}: {found:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_control_that_takes_an_action_only_at_a_new_amount_is_listed() {
+    let r = Repo::new();
+    let old = [button(1, "Pay £0.00", &[])];
+    r.record("r1", "shop::pays", At::Base, &[&old], &[]);
+    r.write("shop/main.ts", "edited");
+    let now = [button(1, "Pay £5.00", &["press"])];
+    r.record("r2", "shop::pays", At::Now, &[&now], &[]);
+    assert_eq!(
+        lines(&r.unexercised().await),
+        ["the button \"Pay £5.00\" in region \"Payment\", which now takes press, is on screen in 1 test and no test acts on it"]
+    );
+}
+
+#[tokio::test]
 async fn what_cannot_be_told_is_said_rather_than_left_out() {
     let r = Repo::new();
     let old = [button(1, "Pay", &["press"])];
