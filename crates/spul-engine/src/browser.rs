@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use spul_act::{settle_recording, Actor, Beside, SettleFrom, VirtualClock};
 use spul_browser::{
     browser::Tab,
-    browser::{Browser, LaunchOptions},
+    browser::{Browser, BrowserKind, LaunchOptions},
     counts,
     record::Recorder,
     BrowserSession,
@@ -576,9 +576,15 @@ impl Warm {
 }
 
 /// How many sessions one browser serves before it is closed for a fresh
-/// one: a session takes what it asked for with it, but Chrome still grows by
-/// about a megabyte with each.
-const RETIRE_AFTER: usize = 50;
+/// one. Chrome grows by about a megabyte with each session, and starts in
+/// under half a second. Firefox stops growing, measured over 300, and takes
+/// about two seconds to start.
+fn retire_after(kind: BrowserKind) -> usize {
+    match kind {
+        BrowserKind::Chrome => 50,
+        BrowserKind::Firefox => 300,
+    }
+}
 
 /// How many browsers are kept warm at most: enough for sessions run a few
 /// at a time, without keeping a long-lived daemon's peak.
@@ -1160,7 +1166,7 @@ impl Browsers {
                 let reusable = self.keep_warm
                     && clean
                     && closed.is_ok()
-                    && served < RETIRE_AFTER
+                    && served < retire_after(browser.kind())
                     && !gone(&browser).await;
                 let kept = reusable && {
                     // Under the lock that shutdown takes the idle list with.
