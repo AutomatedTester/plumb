@@ -105,6 +105,55 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Whether a pull request makes Spul slower: it is measured against its base
+  # on the same machine, by the budgets in budgets.toml (spec/performance.md).
+  # A count blocks once it has a limit. Times are only reported while their budgets say
+  # `blocks = false`. The nightly run on trunk is speed-nightly.yml.
+  speed:
+    name: Spul keeps to its speed budgets (${{ matrix.part }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: chrome, browser: chrome, budgets: "--on chrome" }
+          # Firefox is the slowest, so two machines share it.
+          - { part: firefox 1, browser: firefox, budgets: "--on firefox --part 1/2" }
+          - { part: firefox 2, browser: firefox, budgets: "--on firefox --part 2/2" }
+          - { part: no app, browser: chrome, budgets: "--no-app" }
+    steps:
+      # The merge of the pull request into its base, whose first parent is
+      # the base: the pull request's own changes are all that differs.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup
+        with:
+          browser: ${{ matrix.browser }}
+      - id: commits
+        uses: ./.github/actions/speed-checkouts
+        with:
+          base: HEAD^1
+      - name: Measure the pull request and its base in turn
+        env:
+          OURS: ${{ steps.commits.outputs.ours }}
+          BASE: ${{ steps.commits.outputs.base }}
+          BUDGETS: ${{ matrix.budgets }}
+        # BUDGETS is a few words of the matrix above.
+        run: |
+          ./target/release/spul-bench compare --repo "$OURS" --base "$BASE" $BUDGETS \
+            --report "$GITHUB_STEP_SUMMARY" --out target/spul/logs/comparisons.jsonl
+      - name: Keep every sample
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spul-logs-speed-${{ matrix.part }}
+          path: target/spul/logs
+          retention-days: 7
+          if-no-files-found: ignore
+
   # What a pull request touches, so the two jobs below run only for one that
   # could change what they prove. Pushes to trunk skip this and run the
   # macOS one.

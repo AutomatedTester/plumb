@@ -120,9 +120,10 @@ other code, or to keep yours apart, build it in a worktree and give that to
 budget is measured, and how a new adapter adds its sample project, is in
 `crates/spul-bench/measures.toml`.
 
-`spul-bench compare` judges a change: it measures your checkout and its base in
-turn, and says which budgets the change breaks. The base
-needs a checkout and a release build of its own:
+`spul-bench compare` judges a change as CI does: it measures your checkout
+and its base in turn, and says which budgets the change breaks. The base
+needs a checkout and a release build of its own. Keep the two alike: packages
+installed in only one of them make it slower.
 
 ```sh
 git worktree add ../spul-base "$(git merge-base HEAD origin/trunk)"
@@ -137,6 +138,12 @@ is neither a pass nor a fail.
 
 `spul-bench nightly` judges the files that `measure --out` wrote against the
 limits. `spul-bench ci-job` adds how long a CI run's slowest Linux job took.
+
+CI runs both: `compare` on every pull request, with its table in the job's
+summary, and `nightly` on trunk, which keeps its results in `results.jsonl`
+on the branch `performance-results`. When you add a budget for a time, run
+the "Speed budgets' noise" workflow on your branch to find the margin it can
+bear: it compares a commit with itself 50 times.
 
 ### Spul on Spul, as you write
 
