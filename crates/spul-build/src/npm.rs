@@ -15,6 +15,8 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
+use crate::built::{Built, Files};
+use crate::driver::Config;
 use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at the workspace root that feed every package's hash.
@@ -33,12 +35,15 @@ pub struct Npm {
     root: PathBuf,
     npm: OsString,
     commands: Commands,
+    built: Built,
 }
 
 impl Npm {
     pub fn new(root: impl Into<PathBuf>) -> Npm {
+        let root = root.into();
         Npm {
-            root: root.into(),
+            built: Built::new(root.join("target/spul/npm-built.json")),
+            root,
             npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
             commands: Commands::default(),
         }
@@ -71,24 +76,7 @@ impl BuildAdapter for Npm {
         packages
             .iter()
             .map(|p| {
-                // A Python project inside a package is the Python adapter's.
-                let files = files::walk(&p.dir, &["package.json", "pyproject.toml"])?;
-                let mut deps: BTreeSet<String> = p
-                    .manifest
-                    .declared()
-                    .filter(|d| names.contains(d))
-                    .map(|d| format!("{PREFIX}{d}"))
-                    .collect();
-                for f in files.iter().filter(|f| is_source(f)) {
-                    let text = std::fs::read_to_string(f).unwrap_or_default();
-                    for spec in imports(&text) {
-                        if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
-                            deps.insert(format!("{PREFIX}{name}"));
-                        }
-                    }
-                }
-                deps.remove(&format!("{PREFIX}{}", p.name));
-                let mut inputs = files;
+                let (mut inputs, deps) = p.reads(&names)?;
                 inputs.extend(root_inputs.iter().cloned());
                 inputs.sort();
                 inputs.dedup();
@@ -108,26 +96,21 @@ impl BuildAdapter for Npm {
     }
 
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        let packages = self.packages()?;
-        targets
+        self.build_at(targets, |_| None)
+    }
+
+    /// Skips each package that is as its last build left it.
+    fn build_hashed(&self, targets: &[String], hashes: &[&str]) -> ToolResult<Vec<RunItem>> {
+        let hashes: BTreeMap<&str, &str> = targets
             .iter()
-            .map(|t| {
-                let p = find(&packages, t)?;
-                if !p.manifest.scripts.contains_key("build") {
-                    return Ok(item(
-                        t,
-                        ItemOutcome::Skipped,
-                        Some("no build script".into()),
-                    ));
-                }
-                let out = self.npm(&["run", "build"], p, None)?;
-                Ok(if out.status.success() {
-                    item(t, ItemOutcome::Pass, None)
-                } else {
-                    item(t, ItemOutcome::Fail, Some(failure(&out)))
-                })
-            })
-            .collect()
+            .map(String::as_str)
+            .zip(hashes.iter().copied())
+            .collect();
+        self.build_at(targets, |t| hashes.get(t).copied())
+    }
+
+    fn build_again(&self, targets: &[String]) {
+        targets.iter().for_each(|t| self.built.forget(t));
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
@@ -185,6 +168,31 @@ struct Package {
     name: String,
     dir: PathBuf,
     manifest: Manifest,
+}
+
+impl Package {
+    /// The files of the package, and the targets among the packages `names`
+    /// that it declares or its sources import.
+    fn reads(&self, names: &BTreeSet<&str>) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
+        // A Python project inside a package is the Python adapter's.
+        let files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
+        let mut deps: BTreeSet<String> = self
+            .manifest
+            .declared()
+            .filter(|d| names.contains(d))
+            .map(|d| format!("{PREFIX}{d}"))
+            .collect();
+        for f in files.iter().filter(|f| is_source(f)) {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            for spec in imports(&text) {
+                if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
+                    deps.insert(format!("{PREFIX}{name}"));
+                }
+            }
+        }
+        deps.remove(&format!("{PREFIX}{}", self.name));
+        Ok((files, deps))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -319,11 +327,112 @@ impl Npm {
     }
 }
 
+/// How a package's build went.
+enum Build {
+    Done,
+    /// It is as its last build, from the same inputs, left it.
+    Unchanged,
+    Failed(String),
+}
+
 impl Npm {
+    fn build_at<'h>(
+        &self,
+        targets: &[String],
+        hash: impl Fn(&str) -> Option<&'h str>,
+    ) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
+        let below = self.below(&packages)?;
+        targets
+            .iter()
+            .map(|t| {
+                let p = find(&packages, t)?;
+                let hash = hash(t);
+                let skipped = |why| item(t, ItemOutcome::Skipped, Some(why));
+                if !p.manifest.scripts.contains_key("build") {
+                    return Ok(skipped("no build script".into()));
+                }
+                Ok(match self.build_package(t, p, hash, &packages, &below)? {
+                    Build::Done => item(t, ItemOutcome::Pass, None),
+                    Build::Unchanged => skipped(format!(
+                        "unchanged at {}; built before",
+                        hash.unwrap_or_default()
+                    )),
+                    Build::Failed(why) => item(t, ItemOutcome::Fail, Some(why)),
+                })
+            })
+            .collect()
+    }
+
+    /// Each package's target, with every target it depends on, directly or
+    /// not, by its manifest, its imports or `spul.toml`.
+    fn below(&self, packages: &[Package]) -> ToolResult<BTreeMap<String, BTreeSet<String>>> {
+        let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        let config = Config::read(&self.root)?;
+        let mut direct = BTreeMap::new();
+        for p in packages {
+            let id = format!("{PREFIX}{}", p.name);
+            let (_, mut deps) = p.reads(&names)?;
+            deps.extend(config.deps_of(&id).iter().cloned());
+            direct.insert(id, deps);
+        }
+        let all = |id: &String| {
+            let mut found = BTreeSet::new();
+            let mut todo: Vec<&String> = direct[id].iter().collect();
+            while let Some(dep) = todo.pop() {
+                if found.insert(dep.clone()) {
+                    todo.extend(direct.get(dep).into_iter().flatten());
+                }
+            }
+            found
+        };
+        Ok(direct.keys().map(|id| (id.clone(), all(id))).collect())
+    }
+
+    /// Runs package `p`'s build script, unless it built these inputs, whose
+    /// hash is `hash`, and nothing in the package or in those it depends on
+    /// has changed since. It always runs with no hash, and when it depends
+    /// on a target of another adapter, whose output Spul does not know.
+    fn build_package(
+        &self,
+        target: &str,
+        p: &Package,
+        hash: Option<&str>,
+        packages: &[Package],
+        below: &BTreeMap<String, BTreeSet<String>>,
+    ) -> ToolResult<Build> {
+        let below = &below[target];
+        let hash = hash.filter(|_| below.iter().all(|t| t.starts_with(PREFIX)));
+        let mut read = vec![p.dir.as_path()];
+        for dep in below
+            .iter()
+            .filter(|t| *t != target && t.starts_with(PREFIX))
+        {
+            read.push(&find(packages, dep)?.dir);
+        }
+        let dirs = packages.iter().map(|p| p.dir.as_path()).collect();
+        let files = || Files::of(&read, &dirs);
+        let before = files()?;
+        if hash.is_some_and(|h| self.built.has(target, h, &before)) {
+            return Ok(Build::Unchanged);
+        }
+        // Until it has built, nothing is: it may be cut off.
+        self.built.forget(target);
+        let out = self.npm(&["run", "build"], p, None)?;
+        if !out.status.success() {
+            return Ok(Build::Failed(failure(&out)));
+        }
+        if let Some(hash) = hash {
+            self.built.add(target, hash, &before, files()?);
+        }
+        Ok(Build::Done)
+    }
+
     /// Runs the named targets' test scripts; with `dep_hash`, each script
     /// sees it as `SPUL_DEP_HASH`.
     fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
         let packages = self.packages()?;
+        let below = self.below(&packages)?;
         let mut items = Vec::new();
         for t in targets {
             let p = find(&packages, t)?;
@@ -332,9 +441,8 @@ impl Npm {
             }
             // Tests import the package's build output, so build it first.
             if p.manifest.scripts.contains_key("build") {
-                let out = self.npm(&["run", "build"], p, None)?;
-                if !out.status.success() {
-                    let why = format!("build failed: {}", failure(&out));
+                if let Build::Failed(why) = self.build_package(t, p, dep_hash, &packages, &below)? {
+                    let why = format!("build failed: {why}");
                     items.push(item(t, ItemOutcome::Fail, Some(why)));
                     continue;
                 }
@@ -577,6 +685,8 @@ pub fn package_of(specifier: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::Driver;
+    use spul_protocol::protocol::{BuildRunParams, Selection, TestRunParams};
     use std::fs;
 
     fn write(root: &Path, p: &str, c: &str) {
@@ -955,6 +1065,230 @@ mod tests {
                 ("npm:cli", ItemOutcome::Skipped),
             ]
         );
+    }
+
+    /// `@x/lib`, whose build adds a line to `packages/lib/dist/log` and to
+    /// `log` at the root, and `@x/quiet`, whose build writes nothing.
+    fn built_workspace() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, c: &str| write(t.path(), p, c);
+        w(
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        w(
+            "packages/lib/package.json",
+            r#"{"name":"@x/lib","type":"module","scripts":{"build":"node build.js","test":"node --test"}}"#,
+        );
+        w(
+            "packages/lib/build.js",
+            "import { appendFileSync, mkdirSync } from 'node:fs';\nmkdirSync('dist', { recursive: true });\n\
+             appendFileSync('dist/log', 'built\\n');\nappendFileSync('../../log', 'lib\\n');\n",
+        );
+        w(
+            "packages/lib/a.test.js",
+            "import { test } from 'node:test';\ntest('one', () => {});\n",
+        );
+        w(
+            "packages/quiet/package.json",
+            r#"{"name":"@x/quiet","type":"module","scripts":{"build":"node -e \"require('fs').appendFileSync('../../log', 'quiet\\n')\""}}"#,
+        );
+        t
+    }
+
+    fn built(root: &Path, name: &str) -> usize {
+        let log = fs::read_to_string(root.join("log")).unwrap_or_default();
+        log.lines().filter(|l| *l == name).count()
+    }
+
+    fn build(root: &Path, target: &str) -> RunItem {
+        let driver = Driver::for_repo(root);
+        let params = BuildRunParams {
+            targets: Some(vec![target.into()]),
+            max_bytes: None,
+        };
+        driver.build(&params).unwrap().items.remove(0)
+    }
+
+    fn test_lib(root: &Path, selection: Selection) -> ItemOutcome {
+        let params = TestRunParams {
+            selection,
+            filter: Some("npm:@x/lib".into()),
+            max_bytes: None,
+        };
+        let report = Driver::for_repo(root).test(&params).unwrap();
+        report.items[0].outcome
+    }
+
+    #[test]
+    fn an_unchanged_package_is_not_built_again() {
+        let t = built_workspace();
+        assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Pass);
+        let again = build(t.path(), "npm:@x/lib");
+        assert_eq!(again.outcome, ItemOutcome::Skipped);
+        let why = again.reason.unwrap();
+        assert!(why.starts_with("unchanged at sha256:"), "{why}");
+        assert_eq!(built(t.path(), "lib"), 1);
+    }
+
+    #[test]
+    fn the_tests_of_a_package_just_built_do_not_build_it_again() {
+        let t = built_workspace();
+        build(t.path(), "npm:@x/lib");
+        assert_eq!(test_lib(t.path(), Selection::Affected), ItemOutcome::Pass);
+        assert_eq!(built(t.path(), "lib"), 1);
+        // The check before a merge takes nothing as read.
+        assert_eq!(test_lib(t.path(), Selection::All), ItemOutcome::Pass);
+        assert_eq!(built(t.path(), "lib"), 2);
+    }
+
+    #[test]
+    fn a_package_is_built_again_when_its_code_or_its_output_changed() {
+        let t = built_workspace();
+        let lib = |p: &str| t.path().join("packages/lib").join(p);
+        let mut times = 1;
+        build(t.path(), "npm:@x/lib");
+        let mut again = |what: &str| {
+            assert_eq!(
+                build(t.path(), "npm:@x/lib").outcome,
+                ItemOutcome::Pass,
+                "{what}"
+            );
+            times += 1;
+            assert_eq!(built(t.path(), "lib"), times, "{what}");
+        };
+        fs::write(lib("new.js"), "").unwrap();
+        again("a new source");
+        fs::write(lib("dist/log"), "by hand").unwrap();
+        again("an output edited by hand");
+        fs::remove_dir_all(lib("dist")).unwrap();
+        again("no output");
+        // Back to the code of a build whose output was since overwritten.
+        fs::write(lib("new.js"), "// changed").unwrap();
+        again("changed code");
+        fs::write(lib("new.js"), "").unwrap();
+        again("code put back");
+    }
+
+    /// `@x/app`, whose build copies what `@x/dep`'s wrote, `how` it is said
+    /// to depend on it: in its manifest, or only in spul.toml.
+    fn app_on_dep(declared: bool) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, c: &str| write(t.path(), p, c);
+        w(
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        let copies = "import { cpSync, mkdirSync } from 'node:fs';\nmkdirSync('dist', { recursive: true });\n";
+        w(
+            "packages/dep/package.json",
+            r#"{"name":"@x/dep","type":"module","scripts":{"build":"node build.js"}}"#,
+        );
+        w(
+            "packages/dep/build.js",
+            &format!("{copies}cpSync('src.txt', 'dist/out.txt');\n"),
+        );
+        w("packages/dep/src.txt", "old");
+        let deps = if declared {
+            r#","dependencies":{"@x/dep":"*"}"#
+        } else {
+            ""
+        };
+        w(
+            "packages/app/package.json",
+            &format!(
+                r#"{{"name":"@x/app","type":"module","scripts":{{"build":"node build.js"}}{deps}}}"#
+            ),
+        );
+        w(
+            "packages/app/build.js",
+            &format!("{copies}cpSync('../dep/dist/out.txt', 'dist/out.txt');\n"),
+        );
+        if !declared {
+            w(
+                "spul.toml",
+                "[build.targets.\"npm:@x/app\"]\ndeps = [\"npm:@x/dep\"]\n",
+            );
+        }
+        t
+    }
+
+    #[test]
+    fn a_package_built_on_the_old_output_of_another_is_built_again_on_the_new() {
+        for declared in [true, false] {
+            let t = app_on_dep(declared);
+            let root = t.path();
+            build(root, "npm:@x/dep");
+            build(root, "npm:@x/app");
+            assert_eq!(build(root, "npm:@x/app").outcome, ItemOutcome::Skipped);
+            fs::write(root.join("packages/dep/src.txt"), "new").unwrap();
+            // Built alone, on what is there of the other: the old.
+            build(root, "npm:@x/app");
+            build(root, "npm:@x/dep");
+            assert_eq!(build(root, "npm:@x/app").outcome, ItemOutcome::Pass);
+            let out = fs::read_to_string(root.join("packages/app/dist/out.txt"));
+            assert_eq!(out.unwrap(), "new", "declared: {declared}");
+        }
+    }
+
+    #[test]
+    fn output_with_a_manifest_of_its_own_is_seen_to_be_gone() {
+        // As packages that ship both kinds of module have.
+        let t = built_workspace();
+        let lib = t.path().join("packages/lib");
+        let script = fs::read_to_string(lib.join("build.js")).unwrap();
+        let more = "mkdirSync('lib/cjs', { recursive: true });\nappendFileSync('lib/cjs/package.json', '');\n";
+        fs::write(lib.join("build.js"), script + more).unwrap();
+        build(t.path(), "npm:@x/lib");
+        fs::remove_dir_all(lib.join("lib")).unwrap();
+        assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Pass);
+    }
+
+    #[test]
+    fn a_package_that_depends_on_another_tool_s_target_is_always_built() {
+        // Spul does not know what cargo wrote for it, or whether it has yet.
+        let t = built_workspace();
+        write(
+            t.path(),
+            "spul.toml",
+            "[build.targets.\"npm:@x/lib\"]\ndeps = [\"cargo:core\"]\n",
+        );
+        write(
+            t.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\"]\n",
+        );
+        write(
+            t.path(),
+            "core/Cargo.toml",
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        );
+        write(t.path(), "core/src/lib.rs", "");
+        for _ in 0..2 {
+            assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Pass);
+        }
+    }
+
+    #[test]
+    fn a_failed_build_runs_again() {
+        let t = built_workspace();
+        let ok = fs::read_to_string(t.path().join("packages/lib/build.js")).unwrap();
+        let bad = format!("{ok}process.exit(1);\n");
+        fs::write(t.path().join("packages/lib/build.js"), bad).unwrap();
+        for times in 1..=2 {
+            assert_eq!(build(t.path(), "npm:@x/lib").outcome, ItemOutcome::Fail);
+            assert_eq!(built(t.path(), "lib"), times);
+        }
+    }
+
+    #[test]
+    fn a_build_that_writes_nothing_in_its_package_always_runs() {
+        // What it wrote elsewhere may be gone, and Spul could not tell.
+        let t = built_workspace();
+        for times in 1..=2 {
+            assert_eq!(build(t.path(), "npm:@x/quiet").outcome, ItemOutcome::Pass);
+            assert_eq!(built(t.path(), "quiet"), times);
+        }
     }
 
     #[test]
