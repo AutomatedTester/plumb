@@ -805,13 +805,14 @@ impl Browsers {
     }
 
     /// Starts the session's browser and run, in what `world` is for its
-    /// test. `tape` names the test whose
+    /// test. The run is of `commit`, once that is known. `tape` names the test whose
     /// tape the session's requests are answered from (or recorded to).
     pub(crate) async fn start(
         &self,
         store: &Store,
         session: &Session,
         run: RunOptions,
+        commit: tokio::task::JoinHandle<Option<String>>,
         world: Option<World>,
         tape: Option<&str>,
     ) -> EngineResult<()> {
@@ -882,6 +883,7 @@ impl Browsers {
         // event's t is where the clock stood), so the run is not
         // nondeterministic for its wall clock.
         let mut run = run;
+        run.commit = commit.await.ok().flatten();
         let clock = match &session_clock {
             SessionClock::Virtual(config) => {
                 let clock = Arc::new(VirtualClock::new(config.start_ms, config.seed));

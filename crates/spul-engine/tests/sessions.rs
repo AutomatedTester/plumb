@@ -512,6 +512,44 @@ async fn a_session_records_the_inputs_its_test_ran_on() {
     assert_eq!(run.dep_hash, Some(hash));
 }
 
+#[tokio::test]
+async fn a_sessions_run_is_of_the_commit_checked_out_while_nothing_has_changed() {
+    let Some(options) = browser() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let timelines = dir.path().join("timelines");
+    let engine = Wired::new(Driver::new(dir.path()), &timelines)
+        .unwrap()
+        .with_browser(Some(options));
+    let daemon = Daemon::new(engine);
+    let commit = || async {
+        let new = daemon.call(Method::SessionNew, json!({})).await.unwrap();
+        let session = json!({"session": new["session"]});
+        daemon.call(Method::SessionEnd, session).await.unwrap();
+        let store = spul_timeline::Store::open(&timelines).unwrap();
+        store.run_info(new["run"].as_str().unwrap()).unwrap().commit
+    };
+    assert_eq!(commit().await, Some(head));
+    std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+    assert_eq!(commit().await, None);
+}
+
 #[test]
 fn a_dependency_hash_that_is_not_one_is_refused() {
     let dir = tempfile::tempdir().unwrap();
