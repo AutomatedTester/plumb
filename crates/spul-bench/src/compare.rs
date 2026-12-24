@@ -112,7 +112,7 @@ fn plan(measure: &Measure) -> (u32, u32) {
         Measure::Reset { .. } => (4, 4),
         Measure::Memory { .. } => (1, 10),
         Measure::Idle { .. } => (1, 30),
-        Measure::Suite { .. } | Measure::Size { .. } => (1, 7),
+        Measure::Suite { .. } | Measure::Size { .. } | Measure::Ci {} => (1, 7),
     }
 }
 
@@ -138,7 +138,7 @@ pub async fn run(args: Args) -> Result<u8, String> {
     let machine = machine::here()?;
     let run = Run {
         commit: checkout::commit(&ours.repo).await?,
-        measured_at: crate::now(&ours.repo).await?,
+        measured_at: crate::now(None, &ours.repo).await?,
         machine: machine.clone(),
     };
     let mut rows = Vec::new();

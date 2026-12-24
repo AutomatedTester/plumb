@@ -87,6 +87,8 @@ pub enum Measure {
     Size {
         files: Vec<PathBuf>,
     },
+    /// Read from a CI run by `spul-bench ci-job`, so nothing here takes it.
+    Ci {},
 }
 
 /// What a suite can ask of the browser, as the timings file names it.
@@ -159,7 +161,7 @@ impl Measure {
             Measure::Edit { .. } | Measure::Idle { .. } | Measure::Reset { .. } => 10,
             Measure::Memory { .. } => 5,
             Measure::Suite { .. } => 2,
-            Measure::Size { .. } => 1,
+            Measure::Size { .. } | Measure::Ci {} => 1,
         }
     }
 
@@ -277,6 +279,7 @@ impl Measure {
                 memory(spul, tested, test, url, n, turns).await
             }
             (Measure::Size { files }, Unit::Bytes) => size(tested, files),
+            (Measure::Ci {}, _) => Err("spul-bench ci-job takes it, from a CI run".to_owned()),
             _ => Err(format!("this measurement does not give {unit:?}")),
         }
     }

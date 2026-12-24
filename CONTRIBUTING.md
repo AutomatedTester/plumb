@@ -135,6 +135,9 @@ margin it is on. More samples are then taken, twice at most and for about two
 minutes in a run, and judged with the first ones. If it is still unclear, that
 is neither a pass nor a fail.
 
+`spul-bench nightly` judges the files that `measure --out` wrote against the
+limits. `spul-bench ci-job` adds how long a CI run's slowest Linux job took.
+
 ### Spul on Spul, as you write
 
 `spul watch` hashes the build graph every half second (`--interval MS`

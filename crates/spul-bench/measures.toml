@@ -26,6 +26,8 @@
 #   idle     runs `spul test --affected` when nothing has changed, on a
 #            generated npm workspace
 #   size     adds up files
+#   ci       reads how long the slowest job of a CI run took, which
+#            `spul-bench ci-job` does and not `measure`
 
 [session-start]
 kind = "session"
@@ -108,3 +110,6 @@ modules = 10
 [web-probe-size]
 kind = "size"
 files = ["probe/web/generated/idle.js", "probe/web/generated/clock.js", "probe/web/generated/tree.js"]
+
+[slowest-ci-job]
+kind = "ci"
