@@ -31,7 +31,8 @@ jobs:
           export SPUL_REQUIRE_POSTGRES=1
           echo "PGBIN=$PGBIN"; ls "$PROGRAMFILES/PostgreSQL"; pg_config --bindir || true
           set -o pipefail
-          for i in 1 2; do cargo nextest run --no-fail-fast -p spul-service 2>&1 | tee -a out/rust.log || touch out/failed; done
+          for i in 1 2 3 4 5 6 7 8; do cargo nextest run -p spul-service given_up 2>&1 | tee -a out/rust.log || touch out/failed; done
+          for i in 1; do cargo nextest run --no-fail-fast -p spul-service 2>&1 | tee -a out/rust.log || touch out/failed; done
       - name: The conformance suite
         if: ${{ !cancelled() }}
         run: |
