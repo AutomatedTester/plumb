@@ -16,22 +16,21 @@ defaults:
 jobs:
   trial:
     name: ${{ matrix.part }}
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: rust-chrome-engine, browser: chrome, crates: '-p spul-engine -p spul-act -p spul-browser' }
-          - { part: rust-chrome-rest, browser: chrome, crates: '--workspace --exclude spul-engine --exclude spul-act --exclude spul-browser' }
-          - { part: rust-firefox, browser: firefox }
-          - { part: npm-and-spul-ci, browser: chrome }
+          - { part: npm-and-spul-ci, browser: chrome, os: windows-latest }
+          - { part: firefox-repeat, browser: firefox, os: windows-latest }
+          - { part: arm, browser: chrome, os: windows-11-arm }
     steps:
       - run: git config --global core.autocrlf false && git config --global core.longpaths true
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-        with: { shared-key: windows-trial }
+        with: { shared-key: 'windows-trial-${{ matrix.os }}' }
       - uses: taiki-e/install-action@nextest
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
@@ -56,30 +55,34 @@ jobs:
         run: npm ci && npm ci --prefix crates/spul-browser/tests/wdio
       - name: Build spul
         run: cargo build --release -p spul 2>&1 | tee out/build.log
-      - name: Rust tests, Chrome
-        if: ${{ !cancelled() && startsWith(matrix.part, 'rust-chrome') }}
-        run: cargo nextest run --config-file .trial/nextest.toml ${{ matrix.crates }} --no-fail-fast 2>&1 | tee out/rust.log
-      - name: Rust tests, Firefox
-        if: ${{ !cancelled() && matrix.part == 'rust-firefox' }}
-        run: cargo nextest run --config-file .trial/nextest.toml --no-fail-fast -p spul-browser -p spul-act -p spul-semantic -p spul-world -p spul-engine 2>&1 | tee out/rust.log
-      - name: npm, package by package
+      - name: The Firefox test that hung, again and again
+        if: ${{ !cancelled() && matrix.part == 'firefox-repeat' }}
+        run: |
+          set +e
+          for i in 1 2 3 4 5 6 7 8; do cargo nextest run --config-file .trial/nextest.toml --no-fail-fast -p spul-act 2>&1 | grep -E 'Summary|FAIL|TIMEOUT|SLOW' | tee -a out/rust.log; done
+      - name: Browser tests on Arm
+        if: ${{ !cancelled() && matrix.part == 'arm' }}
+        run: |
+          set +e
+          ls "/c/Program Files/Google/Chrome/Application" "/c/Program Files/Mozilla Firefox" "/c/Program Files (x86)/Microsoft/Edge/Application" 2>&1 | head -40
+          cargo nextest run --config-file .trial/nextest.toml --no-fail-fast -p spul-act -p spul-browser -p spul-engine 2>&1 | tee out/rust.log
+      - name: The suites that hung, one at a time
         if: ${{ !cancelled() && matrix.part == 'npm-and-spul-ci' }}
         run: |
           set +e
-          npm run typecheck > out/typecheck.log 2>&1; echo "typecheck: $?" | tee -a out/npm.txt
-          npm run build > out/npmbuild.log 2>&1; echo "build: $?" | tee -a out/npm.txt
-          for w in client/ts probe/web probe/node liveview e2e probe/conformance; do
-            timeout 400 npm test -w $w > "out/npm-${w//\//-}.log" 2>&1; echo "test $w: $?" | tee -a out/npm.txt
-            tail -n 12 "out/npm-${w//\//-}.log"
-          done
+          npm run build > out/npmbuild.log 2>&1
+          timeout 300 ./target/release/spul build run > out/spul-build.log 2>&1
+          t() { local n=$1 s=$2; shift 2; timeout $s "$@" > "out/$n.log" 2>&1; echo "$n: $?" | tee -a out/npm.txt; grep -aE '^. (tests|pass|fail|skipped) ' "out/$n.log"; }
+          (cd probe/conformance && timeout 240 node --test --test-force-exit --test-timeout=60000 "test/**/*.test.ts") > out/conformance.log 2>&1; echo "conformance: $?" | tee -a out/npm.txt
+          (cd examples/checkout && timeout 420 node --test --test-force-exit --test-timeout=60000 "test/**/*.test.ts") > out/checkout-unit.log 2>&1; echo "checkout unit: $?" | tee -a out/npm.txt
+          (cd examples/checkout && timeout 500 npm run e2e) > out/checkout-e2e.log 2>&1; echo "checkout e2e: $?" | tee -a out/npm.txt
       - name: spul builds and tests itself
         if: ${{ !cancelled() && matrix.part == 'npm-and-spul-ci' }}
         run: |
           set +e
           rm -rf target/spul
-          timeout 300 ./target/release/spul build run --json > out/spul-build.json 2> out/spul-build.log; echo "spul build: $?" | tee -a out/npm.txt
           timeout 1200 ./target/release/spul ci --filter "!cargo:,!npm:@spul/skill-scenarios" > out/spul-ci.log 2>&1; echo "spul ci: $?" | tee -a out/npm.txt
-          tail -n 60 out/spul-ci.log
+          tail -n 40 out/spul-ci.log
       - name: What was left running
         if: always()
         run: |

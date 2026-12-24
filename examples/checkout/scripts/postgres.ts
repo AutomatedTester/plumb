@@ -51,7 +51,7 @@ export interface Postgres {
 }
 
 function run(program: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
-  const result = spawnSync(program, args, { encoding: "utf8", env });
+  const result = spawnSync(program, args, { ...(process.platform === "win32" && args.includes("start") ? { stdio: "ignore" as const } : {}), encoding: "utf8", env });
   if (result.error) throw new Error(`cannot run ${program}: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`${program} ${args.join(" ")} exited with ${result.status}: ${result.stderr}`);
   return result.stdout;
