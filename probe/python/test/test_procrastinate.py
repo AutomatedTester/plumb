@@ -20,9 +20,17 @@ APP = """
 import json, os, sys
 import psycopg
 from procrastinate import App, PsycopgConnector, RetryStrategy
+from procrastinate.utils import utcnow
 
 URL = os.environ["DATABASE_URL"]
-jobs = App(connector=PsycopgConnector(conninfo=URL))
+
+async def discard(connection):
+    await connection.set_autocommit(True)
+    await connection.execute("DISCARD ALL")
+    await connection.set_autocommit(False)
+
+pool = {"reset": discard} if os.path.exists("discard") else {}
+jobs = App(connector=PsycopgConnector(conninfo=URL, **pool))
 
 def note(name, value):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "a") as f:
@@ -35,6 +43,11 @@ def send_receipt(order):
     note("ran", [order, trace.trace_id if trace else None, _db._internal.get(), _clock.own_time.get()])
     if order.startswith("fails"):
         raise RuntimeError("the mail provider is down")
+
+@jobs.task
+async def give_up(order):
+    note("ran", [order])
+    raise RuntimeError("no")
 
 @jobs.task
 async def slow(order):
@@ -59,12 +72,27 @@ async def app(scope, receive, send):
         await send_receipt.defer_async(order=name)
     elif name == "slow":
         await slow.defer_async(order=name)
+    elif name.startswith("locked-"):
+        await send_receipt.configure(lock="till").batch_defer_async(*[{"order": name + str(i)} for i in range(6)])
+    elif name == "give-up":
+        await give_up.defer_async(order=name)
+    elif name.startswith("again-"):
+        await jobs.job_manager.retry_job_by_id_async(int(name[6:]), utcnow())
     elif name == "many":
         await send_receipt.batch_defer_async({"order": "one"}, {"order": "two"})
     else:
         with psycopg.connect(URL) as connection:
             send_receipt.configure(connection=connection).defer(order=name)
-            note("before-commit", name)
+            if name == "refused":
+                try:
+                    connection.execute("INSERT INTO paid VALUES (1), (1)")
+                    connection.commit()
+                except psycopg.errors.UniqueViolation:
+                    pass
+            if name == "by-hand":
+                connection.execute("ROLLBACK")
+                send_receipt.configure(connection=connection).defer(order="by-statement")
+                connection.execute("COMMIT")
             if name == "rolled-back":
                 connection.rollback()
         if name == "by-block":
@@ -82,8 +110,10 @@ def clean(**more):
 class Shop:
     """The web process and its worker, on a database of their own."""
 
-    def __init__(self, dir, port):
+    def __init__(self, dir, port, *worker, user="postgres"):
         self.dir = dir
+        self.options = worker
+        self.user = user
         server = "postgresql://postgres@127.0.0.1:%d/" % port
         self.name = "shop_%d" % os.getpid()
         self.server = server + "postgres"
@@ -91,6 +121,7 @@ class Shop:
         write(dir, app=APP)
         self.sql(self.server, "DROP DATABASE IF EXISTS " + self.name)
         self.sql(self.server, "CREATE DATABASE " + self.name)
+        self.sql(self.url, "CREATE TABLE paid (id int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
         schema = [sys.executable, "-m", "procrastinate", "--app", "app.jobs", "schema", "--apply"]
         subprocess.run(schema, cwd=dir, check=True, env=clean(DATABASE_URL=self.url), capture_output=True)
 
@@ -107,7 +138,9 @@ class Shop:
         self.web = await Server(self.daemon, self.dir, *UVICORN).__aenter__()
         env = clean(PYTHONPATH=SRC, SPUL_PROBE_URL=self.daemon.url, SPUL_PROBE_TOKEN="t", SPUL_SERVICE="shop")
         self.log = open(self.dir / "worker.txt", "w")
-        args = [sys.executable, "-m", "procrastinate", "--app", "app.jobs", "worker"]
+        if self.user != "postgres":
+            env["DATABASE_URL"] = self.url.replace("postgres@", self.user + "@")
+        args = [sys.executable, "-m", "procrastinate", "--app", "app.jobs", "worker", *self.options]
         self.worker = subprocess.Popen(args, cwd=self.dir, env=env, stdout=self.log, stderr=self.log)
         await until(lambda: len(self.daemon.processes) == 2, "the worker to connect")
         return self
@@ -210,6 +243,12 @@ def test_a_job_is_queued_once_its_transaction_commits(tmp_path, port):  # noqa: 
             assert sorted(run[0] for run in shop.ran()) == ["by-block", "in-block"]
             # The daemon sees that the worker ran them.
             assert len(shop.daemon.processes[0].work()) == 2
+            # A commit that the database refuses, and the application's own
+            # ROLLBACK and COMMIT statements.
+            await shop.order("refused")
+            await shop.order("by-hand")
+            await until(lambda: len(shop.jobs()) == 9, "the records")
+            assert [run[0] for run in shop.ran()[2:]] == ["by-statement"]
 
     asyncio.run(main())
 
@@ -225,8 +264,72 @@ def test_a_periodic_job_runs_when_the_clock_passes_its_time(tmp_path, port):  # 
             await shop.daemon.advance(START + 31 * MINUTES)
             await until(lambda: len(shop.jobs("app.tidy")) == 3, "the periodic job", timeout=3)
             assert [run for run in shop.ran() if run[0] == "tidy"] == [["tidy", START // 1000 + 30 * 60]]
+            # However far the clock moves, each of its times has a job.
+            await shop.daemon.advance(START + 61 * MINUTES)
+            await shop.daemon.advance(START + 241 * MINUTES)
+            await until(lambda: len(shop.jobs("app.tidy")) == 24, "a job for each half hour", timeout=5)
+            assert [run[1] - START // 1000 for run in shop.ran() if run[0] == "tidy"] == [n * 1800 for n in range(1, 9)]
+            await until(lambda: worker.work() == [], "the worker to be idle")
             # A timer of the job's own is the service's.
             await shop.order("slow")
-            await until(lambda: worker.due() == START + 32 * MINUTES, "the job's timer")
+            await until(lambda: worker.due() == START + 242 * MINUTES, "the job's timer")
+
+    asyncio.run(main())
+
+
+def test_what_the_clock_passes_is_work_at_once(tmp_path, port):  # noqa: F811
+    async def main():
+        async with Shop(tmp_path, port) as shop:
+            worker = shop.daemon.processes[1]
+            await shop.order("sent")
+            await until(lambda: len(shop.jobs()) == 3 and worker.work() == [], "the worker to be idle")
+            before = len(worker.messages)
+            await shop.daemon.advance(START + 31 * MINUTES)
+            await until(lambda: len(shop.jobs("app.tidy")) == 3 and worker.work() == [], "the periodic job")
+            seen = [m for m in worker.messages[before:] if m["type"] in ("work", "record")]
+            queued = next(i for i, m in enumerate(seen) if m["type"] == "record")
+            assert [i for m in seen[:queued] for i in m["items"]], "nothing said that a job was to come"
+
+    asyncio.run(main())
+
+
+def test_the_worker_keeps_going_whatever_becomes_of_its_connections(tmp_path, port):  # noqa: F811
+    async def main():
+        # Its pool takes everything off a connection it is given back.
+        (tmp_path / "discard").touch()
+        async with Shop(tmp_path, port, "--concurrency", "3") as shop:
+            await shop.daemon.advance(START + MINUTES)
+            for name in ("one", "two", "three"):
+                await shop.order("pool-" + name)
+            # Looking for one of these while another runs is refused, and
+            # rolled back.
+            await shop.order("locked-")
+            await until(lambda: len(shop.jobs()) == 27, "the jobs")
+            assert shop.worker.poll() is None
+            assert [run[0] for run in shop.ran() if run[0].startswith("locked-")] == ["locked-%d" % i for i in range(6)]
+            # Tried again by its id.
+            await shop.order("give-up")
+            await until(lambda: len(shop.jobs("app.give_up")) == 3, "a job that fails for good")
+            [(id,)] = shop.sql(shop.url, "SELECT id FROM procrastinate_jobs WHERE task_name = 'app.give_up'")
+            await until(lambda: shop.sql(shop.url, "SELECT status::text FROM procrastinate_jobs WHERE id = %d" % id) == [("failed",)], "its row")
+            await shop.order("again-%d" % id)
+            await until(lambda: len(shop.jobs("app.give_up")) == 6, "the job tried again")
+            assert [run[0] for run in shop.ran()].count("give-up") == 2
+
+    asyncio.run(main())
+
+
+def test_a_role_that_may_not_make_temporary_functions_still_works(tmp_path, port):  # noqa: F811
+    async def main():
+        shop = Shop(tmp_path, port, user="clerk_%d" % os.getpid())
+        shop.sql(shop.url, "CREATE ROLE %s LOGIN" % shop.user)
+        shop.sql(shop.url, "REVOKE TEMP ON DATABASE %s FROM PUBLIC" % shop.name)
+        for what in ("TABLES", "SEQUENCES", "FUNCTIONS"):
+            shop.sql(shop.url, "GRANT ALL ON ALL %s IN SCHEMA public TO %s" % (what, shop.user))
+        async with shop:
+            await shop.order("sent")
+            await until(lambda: len(shop.jobs()) == 3, "the records")
+            escaped = [m["api"] for m in shop.daemon.processes[1].messages if m["type"] == "escaped"]
+            assert escaped == ["procrastinate"]
 
     asyncio.run(main())
