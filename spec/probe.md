@@ -180,6 +180,8 @@ the animations the page drives, `Math.random` and
     (`busy` with only `input`, `clock` or `lifecycle`, and a fresh probe's
     `load`) never carry it and are never repeated. A frame posts its own
     with its reasons; the top-level document reports the earliest of all.
+    A page is busy from when an iframe is added until the frame's `load`
+    event or its first report, so a new frame's timers are not missed.
   - The daemon notes the clock's position when it starts to wait. Once the
     page is idle, or waits only for services that themselves wait on the
     clock, and `soon_due_ms` is at most `soon_ms` after that position, it
