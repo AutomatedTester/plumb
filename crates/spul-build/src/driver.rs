@@ -2047,5 +2047,11 @@ mod tests {
             Driver::for_repo(t.path()).adapters(),
             ["cargo", "npm", "python", "components"]
         );
+        fs::create_dir_all(t.path().join("shop")).unwrap();
+        fs::write(t.path().join("shop/Gemfile"), "").unwrap();
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "python", "ruby", "components"]
+        );
     }
 }

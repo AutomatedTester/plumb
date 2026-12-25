@@ -239,6 +239,35 @@ mod tests {
     }
 
     #[test]
+    fn code_leaves_out_what_rails_and_bundler_write() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        for f in [
+            "shop/Gemfile",
+            "shop/app/models/log/entry.rb",
+            "shop/log/production.log",
+            "shop/public/assets/app-1.css",
+            "shop/public/robots.txt",
+            "shop/storage/upload",
+            "shop/tmp/pids/server.pid",
+            "shop/vendor/bundle/ruby/3.3.0/gems/x/x.rb",
+            "other/log/kept.txt",
+        ] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let got = walk_code(root).unwrap();
+        let expected = [
+            "other/log/kept.txt",
+            "shop/Gemfile",
+            "shop/app/models/log/entry.rb",
+            "shop/public/robots.txt",
+        ];
+        assert_eq!(got, expected.map(|f| root.join(f)));
+    }
+
+    #[test]
     fn installed_packages_count_as_what_their_installer_wrote_down() {
         for record in [
             ".package-lock.json",
