@@ -3,7 +3,7 @@
 
 import { createServer } from "node:http";
 import { Queue } from "bullmq";
-import { Redis } from "ioredis";
+import { Cluster, Redis } from "ioredis";
 
 const redis = new Redis(process.env.REDIS_URL);
 /** What is asked together in one go is sent together. */
@@ -22,6 +22,9 @@ redis.defineCommand("admit", {
 });
 
 const consumer = redis.duplicate();
+/** One that would rather fail than wait for a connection, or for long. */
+const hasty = redis.duplicate({ enableOfflineQueue: false, commandTimeout: 1500 });
+await new Promise((resolve) => hasty.once("ready", resolve));
 const parcels = [];
 
 const routes = {
@@ -64,6 +67,47 @@ const routes = {
   },
   "POST /parcels/seen": async () => parcels,
   "POST /parcels": async ({ parcel }) => redis.rpush("parcels", parcel),
+  // Express parcels come first, but no one looks at the others for as long.
+  "POST /parcels/both": async () => {
+    const both = [consumer.blpop("express", 5), consumer.blpop("parcels", 3), consumer.incr("rounds")];
+    for (const it of both) it.then((got) => parcels.push(got ?? "none"));
+  },
+  "POST /parcels/batch": async () => void consumer.pipeline().blpop("express", 2).set("round", 1).blpop("parcels", 1).exec().then((all) => parcels.push(...all.map(([, got]) => got ?? "none"))),
+  "POST /parcels/hasty": async ({ seconds }) => hasty.blpop("parcels", seconds).catch((error) => error.message),
+  "POST /parcels/hasty/count": async () => hasty.llen("parcels"),
+  "POST /parcels/each": async () => {
+    await redis.xgroup("CREATE", "scans", "BLOCK", "$", "MKSTREAM");
+    await redis.multi().blpop("parcels", 9).exec();
+    const reads = [
+      () => consumer.xreadgroup("GROUP", "BLOCK", "ada", "COUNT", 1, "BLOCK", 1000, "STREAMS", "scans", ">"),
+      () => consumer.bzpopmin("ranks", 1),
+      () => consumer.brpop("a", "b", 1),
+      () => consumer.blmove("a", "b", "LEFT", "RIGHT", 1),
+      () => consumer.blmpop(1, 2, "a", "b", "LEFT"),
+    ];
+    for (const read of reads) parcels.push((await read()) ?? "none");
+  },
+  // The connection goes in the middle of it.
+  "POST /checkout/cut": async () => {
+    const cut = redis.duplicate();
+    const id = await cut.client("ID");
+    await cut.multi({ pipeline: false });
+    await cut.set("cut", 1);
+    const closed = new Promise((resolve) => cut.once("ready", resolve));
+    await redis.client("KILL", "ID", id);
+    await closed;
+    return cut.get("cut");
+  },
+  "POST /cluster": async () => {
+    const cluster = new Cluster([process.env.CLUSTER_URL]);
+    cluster.defineCommand("twice", { numberOfKeys: 1, lua: `return redis.call("INCRBY", KEYS[1], 2)` });
+    try {
+      const all = await cluster.pipeline().twice("n").get("n").exec();
+      return [await cluster.twice("n"), ...all.map(([, it]) => it)];
+    } finally {
+      cluster.disconnect();
+    }
+  },
   "POST /subscribe": async () => {
     const news = redis.duplicate();
     await news.subscribe("news");

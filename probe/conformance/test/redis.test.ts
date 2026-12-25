@@ -4,10 +4,13 @@
 
 import { after, before, test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FakeDaemon, type Connection, type Message, type RecordMessage } from "../src/daemon.ts";
 import { node, type ProbeUnderTest } from "../src/probes.ts";
-import { findRedis, startRedis, type Redis } from "../src/redis.ts";
+import { command, findRedis, startRedis, type Redis } from "../src/redis.ts";
 import { Service } from "../src/service.ts";
 
 const START = 946684800000;
@@ -36,12 +39,12 @@ interface Shop {
   ask(path: string, body?: object): Promise<any>;
 }
 
-async function shop(t: TestContext, clock: "virtual" | "real" = "virtual"): Promise<Shop> {
+async function shop(t: TestContext, clock: "virtual" | "real" = "virtual", more: Record<string, string> = {}): Promise<Shop> {
   const daemon = await FakeDaemon.start();
   t.after(() => daemon.stop());
   const path = fileURLToPath(new URL("../fixtures/redis/web.mjs", import.meta.url));
   const probe: ProbeUnderTest = { ...node, start: [process.execPath, path] };
-  const env = { REDIS_URL: redis!.url(shops++), SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: "shop", SPUL_SERVICE: "shop" };
+  const env = { REDIS_URL: redis!.url(shops++), SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: "shop", SPUL_SERVICE: "shop", ...more };
   const starting = Service.start(probe, env);
   starting.then((s) => t.after(() => s.stop())).catch(() => {});
   const conn = await daemon.connection(0);
@@ -171,6 +174,98 @@ test("a read that waits ends with what comes, and its timer with it", async (t) 
   assert.equal(await next, "p1");
   await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === null && !w.items.length, "nothing more to wait for");
   assert.deepEqual(said(conn).sort(), [["BLPOP parcels", 2], ["RPUSH parcels", 1]]);
+});
+
+/** Moves the clock on, and waits for so many reads to be recorded in all. */
+const until = async (conn: Connection, ms: number, reads: number) => {
+  await conn.command({ type: "clock.advance", to_ms: START + ms });
+  const read = (m: Message) => m.type === "record" && /^(X|B)/.test(String((m as RecordMessage).body.statement));
+  if (reads) await conn.waitFor((m) => read(m) && conn.messages.filter(read).indexOf(m) === reads - 1, `${reads} reads`);
+};
+
+test("reads that wait on one connection wait one after the other", async (t) => {
+  const { conn, post } = await shop(t);
+  await post("/parcels/both");
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 5000 && !w.items.some((it) => it.kind !== "timer"), "the first read's timer alone");
+  await until(conn, 5000, 1);
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 8000 && !w.items.some((it) => it.kind !== "timer"), "the second's");
+  await until(conn, 8000, 2);
+  await idle(conn);
+  assert.deepEqual(await post("/parcels/seen"), ["none", "none", 1]);
+  assert.deepEqual(said(conn), [["BLPOP express", 0], ["BLPOP parcels", 0], ["INCR rounds", 1]]);
+
+  await post("/parcels/batch");
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 10_000, "the batch's first read");
+  await until(conn, 10_000, 3);
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 11_000, "the batch's second read");
+  await until(conn, 11_000, 4);
+  await idle(conn);
+  assert.deepEqual((await post("/parcels/seen")).slice(3), ["none", "OK", "none"]);
+});
+
+test("each command that waits has its time on the clock, but not in a transaction", async (t) => {
+  const { conn, ask, post } = await shop(t);
+  const all = ask("/parcels/each");
+  for (let i = 1; i <= 5; i++) {
+    await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + i * 1000, `read ${i}`);
+    await until(conn, i * 1000, i + 1);
+  }
+  await all;
+  assert.deepEqual(await post("/parcels/seen"), Array(5).fill("none"));
+  assert.deepEqual(said(conn), [
+    ["XGROUP CREATE scans", 1],
+    ["BLPOP parcels", 0],
+    ["XREADGROUP scans", 0],
+    ["BZPOPMIN ranks", 0],
+    ["BRPOP a b", 0],
+    ["BLMOVE a b", 0],
+    ["BLMPOP a b", 0],
+  ]);
+});
+
+test("a client's own timeout is on the clock too", async (t) => {
+  const { conn, ask, post } = await shop(t);
+  const next = ask("/parcels/hasty", { seconds: 1 });
+  await conn.waitForWork((w) => w.next_due_ms === START + 1000, "the read's timer");
+  // Longer than the client gives a command.
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  await until(conn, 1000, 1);
+  assert.equal(await next, null);
+
+  const late = ask("/parcels/hasty", { seconds: 5 });
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 2500, "the client's timer");
+  await until(conn, 2500, 0);
+  assert.equal(await late, "Command timed out");
+  // Redis is still at it, and gets to nothing else before that is over.
+  const count = ask("/parcels/hasty/count");
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 6000, "the read's own timer");
+  await until(conn, 6000, 0);
+  assert.equal(await count, 0);
+  await idle(conn);
+  assert.deepEqual(said(conn), [["BLPOP parcels", 0], ["LLEN parcels", 1]]);
+  assert.equal(await post("/parcels", { parcel: "p1" }), 1);
+});
+
+test("a transaction that was cut off is forgotten", async (t) => {
+  const { conn, post } = await shop(t);
+  assert.equal(await post("/checkout/cut"), null);
+  assert.deepEqual(said(conn), [["GET cut", 0]]);
+  await idle(conn);
+});
+
+test("a cluster's commands are recorded, and not how it finds its nodes", async (t) => {
+  if ("missing" in found) return;
+  const dir = mkdtempSync(join(tmpdir(), "spul-cluster-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cluster = await startRedis(found.program, "--cluster-enabled", "yes", "--databases", "1", "--cluster-announce-ip", "127.0.0.1", "--cluster-config-file", join(dir, "nodes.conf"));
+  t.after(() => cluster.stop());
+  const { port } = new URL(cluster.url(0));
+  await command(Number(port), "CLUSTER ADDSLOTSRANGE 0 16383");
+  while (!(await command(Number(port), "CLUSTER INFO")).includes("cluster_state:ok")) await new Promise((resolve) => setTimeout(resolve, 20));
+  const { conn, post } = await shop(t, "virtual", { CLUSTER_URL: `redis://127.0.0.1:${port}` });
+  assert.deepEqual(await post("/cluster"), [4, 2, "2"]);
+  assert.deepEqual(said(conn), [["EVALSHA twice n", 1], ["GET n", 1], ["EVALSHA twice n", 1]]);
+  assert.ok(queries(conn).every((r) => r.origin.trace_id === TRACE_ID));
 });
 
 test("on real time a read gives up by itself", async (t) => {
