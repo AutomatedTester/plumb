@@ -307,3 +307,7 @@ migrations = "examples/checkout/db/cart/migrations"
 [databases.pricing]
 engine = "postgres"
 migrations = "examples/checkout/db/pricing/migrations"
+
+# The shop in FastAPI. Its own tests use a Postgres that is already running.
+[build.targets."py:shop-fastapi"]
+env = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]
