@@ -10,7 +10,7 @@
 use std::{path::Path, time::Duration};
 
 use serde_json::{json, Value};
-use spul_browser::browser::LaunchOptions;
+use spul_browser::browser::{BrowserKind, LaunchOptions};
 use spul_build::driver::Driver;
 use spul_daemon::{Daemon, Dispatch};
 use spul_engine::Wired;
@@ -880,6 +880,7 @@ async fn a_snapshot_s_build_follows_the_world_of_the_test_its_tape_is_named_afte
 #[tokio::test]
 async fn a_redirect_the_browser_follows_past_the_gate_is_answered_as_any_other() {
     let Some(options) = browser() else { return };
+    let firefox = options.browser == BrowserKind::Firefox;
     let html = r#"<button onclick="load()">Load</button><p id="out">Not loaded</p><script>
 async function load() {
   let got = '';
@@ -937,7 +938,7 @@ async function load() {
         })
         .collect();
     eprintln!("{} caught", spul_browser::counts::caught_redirects());
-    let each = [
+    let mut each = vec![
         json!(["request", 0, "http://app.test/moved", null, null, null]),
         json!(["response", 0, "http://app.test/moved", 302, "", "moved"]),
         json!(["request", 1, "http://new.test/b%7B1%7D", null, null, null]),
@@ -950,6 +951,14 @@ async function load() {
             "new"
         ]),
     ];
+    // Firefox tells of no response for a redirect that Spul gives:
+    // https://bugzilla.mozilla.org/show_bug.cgi?id=2087477. Once it does,
+    // this fails: take the line out then.
+    if firefox {
+        each.remove(1);
+        // It also gives a response's type with its parameters.
+        each[2][4] = json!("text/plain;charset=utf-8");
+    }
     let all: Vec<Value> = each.iter().cycle().take(8 * each.len()).cloned().collect();
     assert_eq!(told, all);
 }
