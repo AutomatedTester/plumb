@@ -54,6 +54,9 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
                     )));
                 }
             }
+            if service.workers.is_some() {
+                return Err(ToolError::NotImplemented("a service's workers"));
+            }
             let dir = match &service.dir {
                 Some(dir) => root.join(dir),
                 None => root.to_path_buf(),
@@ -69,11 +72,26 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
 
 /// The variables Spul sets, besides every `SPUL_` name, and those that
 /// would undo them.
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 31] = [
     "PORT",
     "DATABASE_URL",
     "NODE_OPTIONS",
     "PYTHONPATH",
+    "RUBYOPT",
+    "RUBYLIB",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "NODE_USE_ENV_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_PROTOCOL",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",

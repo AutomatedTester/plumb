@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use spul_protocol::{
-    services::{Database, Service, ServicesConfig, Slice},
+    services::{unbuilt, BuiltBy, Database, Service, ServicesConfig, Slice},
     tool::{ToolError, ToolResult},
     world::{TapesDecl, World},
 };
@@ -312,10 +312,17 @@ fn service_node(repo: &Repo, name: &str, service: &Service) -> ToolResult<Target
 }
 
 fn database_node(repo: &Repo, name: &str, database: &Database) -> ToolResult<Target> {
+    let migrations = match database.built_by() {
+        Some(BuiltBy::Files(dir)) => dir,
+        Some(BuiltBy::Command(_)) => {
+            return Err(ToolError::NotImplemented("a database built by a command"));
+        }
+        None => return Err(internal(format!("spul.toml: {}", unbuilt(name)))),
+    };
     let what = format!("the migrations of database {name}");
-    let dir = inside(&repo.root, &database.migrations, &what)?;
+    let dir = inside(&repo.root, migrations, &what)?;
     if !dir.is_dir() {
-        return Err(missing(&what, &database.migrations));
+        return Err(missing(&what, migrations));
     }
     let mut inputs: BTreeSet<PathBuf> = files::walk_code(&dir)?.into_iter().collect();
     let mut stamps = vec![format!("engine {:?}", database.engine)];
