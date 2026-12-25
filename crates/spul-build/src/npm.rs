@@ -15,9 +15,11 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
+use crate::aliases::Aliases;
 use crate::built::{Built, Files};
 use crate::driver::Config;
 use crate::projects::{self, Manager, Package};
+use crate::world::{closure, normalize, resolve};
 use crate::{files, junit, one_by_one, runners, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at a project's root that feed the hash of each of its packages:
@@ -44,7 +46,9 @@ const TEST: &[&str] = &["test", "test:unit"];
 const TYPECHECK: &[&str] = &["typecheck", "type-check", "check-types"];
 
 /// Source extensions scanned for imports.
-pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+pub const SOURCE_EXTENSIONS: &[&str] = &[
+    "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro",
+];
 
 #[derive(Debug, Clone)]
 pub struct Npm {
@@ -92,7 +96,7 @@ impl BuildAdapter for Npm {
         packages
             .iter()
             .map(|p| {
-                let (mut inputs, deps) = p.reads(&packages)?;
+                let (mut inputs, deps) = p.reads(&self.root, &packages)?;
                 let shared = ROOT_INPUTS.iter().map(|f| p.project.join(f));
                 inputs.extend(shared.filter(|f| f.is_file()));
                 inputs.sort();
@@ -181,14 +185,32 @@ impl BuildAdapter for Npm {
 
 pub(crate) const PREFIX: &str = "npm:";
 
+/// The package `path` is in, the innermost of them.
+fn holding<'p>(packages: &'p [Package], path: &Path) -> Option<&'p Package> {
+    let around = packages
+        .iter()
+        .filter(|p| path.starts_with(normalize(&p.dir)));
+    around.max_by_key(|p| p.dir.components().count())
+}
+
 impl Package {
-    /// The files of the package, and the targets among the packages `all`
-    /// that it declares or its sources import.
-    fn reads(&self, all: &[Package]) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
+    /// Whether `path`, in this package, is what its build writes.
+    fn writes(&self, path: &Path) -> bool {
+        let rest = path.strip_prefix(normalize(&self.dir)).ok();
+        let first = rest.and_then(|rest| rest.components().next());
+        first.is_some_and(|first| first.as_os_str() == "dist")
+    }
+
+    /// The files of the package, and the targets among `packages` that it declares or its sources import.
+    fn reads(
+        &self,
+        root: &Path,
+        packages: &[Package],
+    ) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
         // Those installed with it are linked to it by name. Another project's
         // is only what its manifest says to take from a directory: any other
         // package of that name comes from the registry.
-        let beside = all.iter().filter(|p| p.project == self.project);
+        let beside = packages.iter().filter(|p| p.project == self.project);
         let mut names: BTreeSet<&str> = beside.map(|p| p.name.as_str()).collect();
         let local = |wanted: &str| {
             let kinds = ["file:", "link:", "portal:", "workspace:"];
@@ -196,11 +218,11 @@ impl Package {
         };
         let linked = self.manifest.declared().filter(|(_, wanted)| local(wanted));
         let linked: BTreeSet<&str> = linked.map(|(name, _)| name).collect();
-        let all = all.iter().map(|p| p.name.as_str());
+        let all = packages.iter().map(|p| p.name.as_str());
         names.extend(all.filter(|name| linked.contains(name)));
 
         // A Python project inside a package is the Python adapter's.
-        let files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
+        let mut files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
         let mut deps: BTreeSet<String> = self
             .manifest
             .declared()
@@ -208,13 +230,45 @@ impl Package {
             .filter(|d| names.contains(d))
             .map(|d| format!("{PREFIX}{d}"))
             .collect();
+        let aliases = Aliases::new(root);
+        let own: BTreeSet<PathBuf> = files.iter().map(|f| normalize(f)).collect();
+        let mut outside = BTreeSet::new();
         for f in files.iter().filter(|f| is_source(f)) {
             let text = std::fs::read_to_string(f).unwrap_or_default();
+            let f = normalize(f);
+            let dir = f.parent().unwrap_or(root);
             for spec in imports(&text) {
+                // By name it is the package as built, wherever an editor is
+                // told to look for its sources.
                 if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
                     deps.insert(format!("{PREFIX}{name}"));
                 }
+                let mut paths = aliases.paths(dir, &spec);
+                if spec.starts_with("..") {
+                    paths.push(normalize(&dir.join(&spec)));
+                }
+                for path in &paths {
+                    let of = holding(packages, path);
+                    if let Some(built) = of.filter(|of| of.writes(path)) {
+                        deps.insert(format!("{PREFIX}{}", built.name));
+                        break;
+                    }
+                    if let Some(file) = resolve(path) {
+                        if !own.contains(&file) {
+                            outside.insert(file);
+                        }
+                        break;
+                    }
+                }
             }
+        }
+        // Code it takes from elsewhere in the repository by its path.
+        if !outside.is_empty() {
+            let (read, imported) = closure(root, outside);
+            files.extend(read);
+            let imported = imported.iter().map(String::as_str);
+            let imported = imported.filter(|name| names.contains(name));
+            deps.extend(imported.map(|name| format!("{PREFIX}{name}")));
         }
         deps.remove(&format!("{PREFIX}{}", self.name));
         Ok((files, deps))
@@ -340,7 +394,7 @@ impl Npm {
         let mut direct = BTreeMap::new();
         for p in packages {
             let id = format!("{PREFIX}{}", p.name);
-            let (_, mut deps) = p.reads(packages)?;
+            let (_, mut deps) = p.reads(&self.root, packages)?;
             deps.extend(config.deps_of(&id).iter().cloned());
             direct.insert(id, deps);
         }

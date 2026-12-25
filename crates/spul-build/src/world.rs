@@ -30,6 +30,7 @@ use spul_protocol::{
     world::World,
 };
 
+use crate::aliases::Aliases;
 use crate::npm::{imports, package_of, SOURCE_EXTENSIONS};
 use crate::{Target, TargetKind};
 
@@ -243,14 +244,16 @@ pub fn could_match_prefix(glob: &str, prefix: &str) -> bool {
     }
 }
 
-/// Every file under `root` the `entries` reach through relative imports,
-/// themselves included, sorted, and the packages they import by name. Files
+/// Every file under `root` the `entries` reach through relative imports and
+/// the project's own aliases, themselves included, sorted, with the files that
+/// say what those aliases are, and the packages they import by name. Files
 /// outside the repository are left out, so no hash depends on where it is
 /// checked out.
 pub(crate) fn closure(
     root: &Path,
     entries: impl IntoIterator<Item = PathBuf>,
 ) -> (Vec<PathBuf>, BTreeSet<String>) {
+    let aliases = Aliases::new(root);
     let mut seen = BTreeSet::new();
     let mut packages = BTreeSet::new();
     let mut todo = entries
@@ -267,7 +270,11 @@ pub(crate) fn closure(
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let dir = file.parent().unwrap_or(Path::new(""));
         for spec in imports(&text) {
-            if let Some(name) = package_of(&spec) {
+            let named = aliases.paths(dir, &spec);
+            if let Some(found) = named.iter().find_map(|p| resolve(p)) {
+                todo.push(found);
+                seen.extend(aliases.said_in(dir));
+            } else if let Some(name) = package_of(&spec) {
                 packages.insert(name.to_string());
             } else if spec.starts_with('.') {
                 if let Some(found) = resolve(&dir.join(&spec)).filter(|f| f.starts_with(root)) {
@@ -282,7 +289,7 @@ pub(crate) fn closure(
 /// The file a relative specifier names: as written, with a source
 /// extension added, with TypeScript's `.js` for `.ts` swap, or as a
 /// directory's `index`.
-fn resolve(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     let path = normalize(path);
     if path.is_file() {
         return Some(path);
