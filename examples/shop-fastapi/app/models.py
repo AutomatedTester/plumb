@@ -101,9 +101,9 @@ class Order(SQLModel, table=True):
     customer_id: int = Field(foreign_key="customer.id", index=True)
     placed_at: datetime = Field(default_factory=now, sa_type=DateTime(timezone=True))
 
-    name: str = Field(max_length=100)
-    address: str = Field(max_length=200)
-    town: str = Field(max_length=100)
+    name: str
+    address: str
+    town: str
     postcode: str = Field(max_length=8)
 
     card_brand: str = Field(max_length=20)

@@ -9,11 +9,7 @@ from app.config import settings
 from app.db import engine
 from app.models import Order, Receipt
 
-jobs = App(
-    connector=PsycopgConnector(
-        conninfo=settings.database.set(drivername="postgresql").render_as_string(hide_password=False)
-    )
-)
+jobs = App(connector=PsycopgConnector(conninfo=settings.conninfo))
 
 
 def pounds(cents: int) -> str:
@@ -30,7 +26,8 @@ def receipt(order: Order) -> str:
     return "\n".join(["Thank you for your order.", "", *lines, "", "It goes to:", *address, ""])
 
 
-@jobs.task(retry=RetryStrategy(max_attempts=5, wait=600))
+# Five times in all.
+@jobs.task(retry=RetryStrategy(max_attempts=4, wait=600))
 def send_receipt(number: int) -> None:
     """Emails an order's receipt. When the mail provider fails, it is tried
     again ten minutes later."""

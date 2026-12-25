@@ -1,8 +1,9 @@
 """What differs from place to place: environment variables, or a .env file."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
+from psycopg.conninfo import make_conninfo
 from pydantic import AfterValidator, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL, make_url
@@ -30,6 +31,13 @@ class Settings(BaseSettings):
     @property
     def database(self) -> URL:
         return make_url(self.database_url)
+
+    @property
+    def conninfo(self) -> str:
+        """The same, for what connects without SQLAlchemy."""
+        url = self.database
+        parts: dict[str, Any] = {**url.translate_connect_args(username="user", database="dbname"), **url.query}
+        return make_conninfo(**parts)
 
 
 settings = Settings()

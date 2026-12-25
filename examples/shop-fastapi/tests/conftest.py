@@ -7,6 +7,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from sqlmodel import Session, text
 
 from app.config import settings
@@ -29,7 +30,7 @@ HOME = {"name": "Sam Taylor", "address": "12 Candlemaker Row", "town": "Edinburg
 @pytest.fixture(scope="session", autouse=True)
 def database() -> Iterator[None]:
     """A new one, as the migrations make it."""
-    server = OWN.set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
+    server = make_conninfo(settings.conninfo, dbname="postgres")
     name = sql.Identifier(settings.database.database or "")
     with psycopg.connect(server, autocommit=True) as connection:
         connection.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(name))

@@ -310,4 +310,4 @@ migrations = "examples/checkout/db/pricing/migrations"
 
 # The shop in FastAPI. Its own tests use a Postgres that is already running.
 [build.targets."py:shop-fastapi"]
-env = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]
+env = ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]

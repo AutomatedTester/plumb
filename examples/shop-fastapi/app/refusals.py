@@ -50,7 +50,13 @@ def refuse_http(request: Request, exception: HTTPException) -> JSONResponse:
     return JSONResponse({"error": error}, exception.status_code, exception.headers)
 
 
+def refuse_broken(request: Request, exception: Exception) -> JSONResponse:
+    """The server logs what went wrong."""
+    return JSONResponse({"error": "internal"}, 500)
+
+
 def add_refusals(app: FastAPI) -> None:
     app.exception_handler(Refused)(refuse)
     app.exception_handler(RequestValidationError)(refuse_invalid)
     app.exception_handler(HTTPException)(refuse_http)
+    app.exception_handler(Exception)(refuse_broken)

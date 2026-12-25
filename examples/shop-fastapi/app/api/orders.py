@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 from sqlmodel import col, select
 
-from app.api.customers import CustomerDep
+from app.api.customers import current_customer
 from app.db import SessionDep
 from app.models import Order
 from app.refusals import Refused
@@ -41,13 +41,15 @@ def read_order(order: Order) -> OrderRead:
 
 
 @router.get("")
-def orders(session: SessionDep, customer: CustomerDep) -> Orders:
+def orders(session: SessionDep) -> Orders:
+    customer = current_customer(session)
     found = session.exec(select(Order).where(Order.customer_id == customer.id).order_by(col(Order.number).desc()))
     return Orders(orders=[OrderSummary.model_validate(order) for order in found])
 
 
 @router.get("/{number}")
-def order(number: Id, session: SessionDep, customer: CustomerDep) -> OneOrder:
+def order(number: Id, session: SessionDep) -> OneOrder:
+    customer = current_customer(session)
     found = session.get(Order, number)
     if not found or found.customer_id != customer.id:
         raise Refused(404, "unknown_order")

@@ -1,10 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Path
 from sqlmodel import Session, select
 
 from app import pricing
-from app.api.customers import CustomerDep
+from app.api.customers import current_customer
 from app.api.orders import read_order
 from app.carts import discount_of, get_cart, open_cart, place_order
 from app.db import SessionDep
@@ -13,13 +13,6 @@ from app.refusals import Refused
 from app.schemas import AddItem, CartRead, Checkout, Id, OneCart, OneOrder, SetQuantity, UseCode, Word
 
 router = APIRouter(prefix="/carts", tags=["carts"])
-
-
-def cart_to_change(cart_id: Id, session: SessionDep) -> Cart:
-    return open_cart(session, cart_id)
-
-
-OpenCart = Annotated[Cart, Depends(cart_to_change)]
 
 
 def read_cart(session: Session, cart: Cart) -> OneCart:
@@ -69,13 +62,15 @@ def cart(cart_id: Id, session: SessionDep) -> OneCart:
 
 
 @router.post("/{cart_id}/items")
-def add_item(body: AddItem, cart: OpenCart, session: SessionDep) -> OneCart:
+def add_item(body: AddItem, cart_id: Id, session: SessionDep) -> OneCart:
+    cart = open_cart(session, cart_id)
     put(session, cart, body.sku, body.quantity, add=True)
     return saved(session, cart)
 
 
 @router.put("/{cart_id}/items/{sku}")
-def set_quantity(sku: Annotated[Word, Path()], body: SetQuantity, cart: OpenCart, session: SessionDep) -> OneCart:
+def set_quantity(sku: Annotated[Word, Path()], body: SetQuantity, cart_id: Id, session: SessionDep) -> OneCart:
+    cart = open_cart(session, cart_id)
     if body.quantity:
         put(session, cart, sku, body.quantity, add=False)
     else:
@@ -84,7 +79,8 @@ def set_quantity(sku: Annotated[Word, Path()], body: SetQuantity, cart: OpenCart
 
 
 @router.put("/{cart_id}/code")
-def use_code(body: UseCode, cart: OpenCart, session: SessionDep) -> OneCart:
+def use_code(body: UseCode, cart_id: Id, session: SessionDep) -> OneCart:
+    cart = open_cart(session, cart_id)
     # One that gives nothing is refused, and the cart keeps the one it had.
     discount_of(session, cart, body.code)
     cart.code = body.code
@@ -92,13 +88,15 @@ def use_code(body: UseCode, cart: OpenCart, session: SessionDep) -> OneCart:
 
 
 @router.delete("/{cart_id}/code")
-def remove_code(cart: OpenCart, session: SessionDep) -> OneCart:
+def remove_code(cart_id: Id, session: SessionDep) -> OneCart:
+    cart = open_cart(session, cart_id)
     cart.code = None
     return saved(session, cart)
 
 
 @router.post("/{cart_id}/checkout", status_code=201)
-def checkout(body: Checkout, cart: OpenCart, customer: CustomerDep, session: SessionDep) -> OneOrder:
-    order = place_order(session, cart, customer, body.card, body.delivery)
+def checkout(body: Checkout, cart_id: Id, session: SessionDep) -> OneOrder:
+    cart = open_cart(session, cart_id)
+    order = place_order(session, cart, current_customer(session), body.card, body.delivery)
     session.commit()
     return OneOrder(order=read_order(order))
