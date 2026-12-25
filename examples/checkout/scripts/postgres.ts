@@ -93,43 +93,59 @@ function runs(pid: number): boolean {
   return /postgres/.test(stdout) && !stdout.trim().startsWith("Z");
 }
 
-/** Stops the server `pid` of the cluster in `data`. `pg_ctl` can fail to, as
- * on a very slow machine, and then the server is ended without it: left
- * running, it would keep its directory from being deleted. */
+/** Stops this thread for `ms`: a server is stopped from code that cannot await. */
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Stops the server `pid` of the cluster in `data`, and waits until it has
+ * gone. `pg_ctl` can fail to stop it, as on a very slow machine, and then it
+ * is ended without it. When `pg_ctl` does stop it, it says so a moment before
+ * the process ends. */
 function end(bin: string, data: string, pid: number | undefined): void {
   const args = ["--pgdata", data, "--mode", "immediate", "--wait", "stop"];
   const { error, status, stderr } = spawnSync(join(bin, "pg_ctl"), args, { encoding: "utf8" });
-  if (status === 0 || pid === undefined || !runs(pid)) return;
-  const why = error?.message ?? stderr.trim();
-  console.warn(`ending the Postgres server ${pid}, as pg_ctl did not stop it: ${why}`);
-  if (windows) {
-    spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)]);
-  } else {
-    try {
-      // What pg_ctl sends. Killed, it would leave its shared memory behind.
-      process.kill(pid, "SIGQUIT");
-    } catch {
-      // It has just ended, or `runs` finds that it has not.
+  if (pid === undefined) return;
+  const why = status === 0 ? "pg_ctl said it had stopped" : `pg_ctl did not stop it: ${error?.message ?? stderr.trim()}`;
+  if (status !== 0 && runs(pid)) {
+    console.warn(`ending the Postgres server ${pid}: ${why}`);
+    if (windows) {
+      spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)]);
+    } else {
+      try {
+        // What pg_ctl sends. Killed, it would leave its shared memory behind.
+        process.kill(pid, "SIGQUIT");
+      } catch {
+        // It has just ended, or `runs` finds that it has not.
+      }
     }
   }
   const deadline = Date.now() + 10_000;
   while (runs(pid)) {
-    if (Date.now() > deadline) throw new Error(`the Postgres server ${pid} still runs; pg_ctl did not stop it: ${why}`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    if (Date.now() > deadline) throw new Error(`the Postgres server ${pid} still runs; ${why}`);
+    pause(50);
   }
 }
 
-/** Deletes a server's directory. On Windows its last processes can hold files
- * there for a moment after it has stopped, and so can programs that are not
- * ours, such as a virus scanner. Those say nothing about what was tested, so
- * what they still hold after a few seconds is left in the system's temporary
- * directory. */
+/** Deletes a stopped server's directory. On Windows a program can hold it for
+ * a while longer: the server's last processes, or one that is not ours, such
+ * as a virus scanner. That says nothing about what was tested, so a directory
+ * still held after a few seconds is left in the system's temporary directory. */
 function remove(dir: string): void {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  } catch (error) {
-    if (!windows) throw error;
-    console.warn(`left ${dir} behind, as a program holds it: ${(error as Error).message}`);
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      // Its `maxRetries` does not cover a directory that is busy.
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      return;
+    } catch (error) {
+      if (!windows) throw error;
+      if (Date.now() > deadline) {
+        console.warn(`left ${dir} behind, as a program holds it: ${(error as Error).message}`);
+        return;
+      }
+    }
+    pause(100);
   }
 }
 
