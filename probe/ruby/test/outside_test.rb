@@ -65,14 +65,62 @@ class OutsideTest < Minitest::Test
       "TCPSocket.new('localhost', port)", "TCPSocket.new('127.0.0.1', port)", "TCPSocket.new(nil, port)", "TCPSocket.new('0.0.0.0', port)",
       "Socket.tcp('localhost', port)", "Socket.tcp('127.0.0.1', port)", "Addrinfo.tcp('127.0.0.1', port).connect",
       "Socket.new(:INET, :STREAM).connect(Socket.sockaddr_in(port, '127.0.0.1'))",
-      "TCPServer.new('127.0.0.1', 0)",
-      # Sends nothing: how a program finds out its own address.
-      "UDPSocket.new.connect('#{ADDRESS}', 9)"
+      "TCPServer.new('127.0.0.1', 0)"
     ]
-    # Where the machine has no network, a datagram has no way out either.
-    ways.pop if Socket.ip_address_list.all? { |address| address.ipv4_loopback? || address.ipv6? }
+    # Windows does not connect to this address.
+    ways.delete("TCPSocket.new('0.0.0.0', port)") if Gem.win_platform?
     printed, refused = refused("#{ways.map { |way| attempt(way) }.join}puts :done")
     assert_equal [["connected"] * ways.size, []], [printed, refused]
+  end
+
+  # Which sends nothing: it is how a program finds out its own address.
+  def test_connects_a_datagram_socket
+    connect = "Socket.new(:INET, :DGRAM).connect(Socket.sockaddr_in(9, '#{ADDRESS}'))"
+    # A machine with no network has no way there.
+    printed, refused = refused("begin; #{connect}; rescue Errno::ENETUNREACH; end; puts :done")
+    assert_equal [[], []], [printed, refused]
+  end
+
+  def test_a_library_may_wrap_a_connection_by_an_alias
+    # As resolv-replace does.
+    printed, refused = refused(<<~RUBY)
+      class TCPSocket
+        alias_method :initialize_before, :initialize
+        def initialize(host, port, *rest) = initialize_before(host == "shop" ? "127.0.0.1" : host, port, *rest)
+      end
+      #{attempt("TCPSocket.new('localhost', port)")}
+      #{attempt("TCPSocket.new('smtp.shop.test', 25)")}
+      puts :done
+    RUBY
+    assert_equal [["connected", "Errno::ECONNREFUSED"], [["smtp.shop.test", 25]]], [printed, refused]
+  end
+
+  def test_is_refused_in_a_signal_handler
+    skip "Windows has no such signal" if Gem.win_platform?
+    printed, = refused(<<~RUBY)
+      seen = Queue.new
+      trap(:USR1) { seen << (begin; TCPSocket.new("#{ADDRESS}", 25); rescue => e; e.class; end) }
+      Process.kill(:USR1, Process.pid)
+      puts seen.pop
+      puts :done
+    RUBY
+    assert_equal ["Errno::ECONNREFUSED"], printed
+  end
+
+  def test_tls_takes_what_it_took_before
+    printed, = refused(<<~RUBY)
+      require "openssl"
+      context = OpenSSL::SSL::SSLContext.new
+      puts OpenSSL::SSL::SSLSocket.new(TCPSocket.new("127.0.0.1", port), context).class
+      puts OpenSSL::SSL::SSLSocket.new(IO.pipe.last, context).class
+      if OpenSSL::VERSION.to_i >= 4
+        puts OpenSSL::SSL::SSLSocket.new(TCPSocket.new("127.0.0.1", port), context, sync_close: true).sync_close
+      else
+        puts true
+      end
+      puts :done
+    RUBY
+    assert_equal ["OpenSSL::SSL::SSLSocket", "OpenSSL::SSL::SSLSocket", "true"], printed
   end
 
   def test_connects_through_a_socket_file
@@ -92,13 +140,13 @@ class OutsideTest < Minitest::Test
 
   # Runs `script`, which asks for one URL, and returns what the proxy was
   # asked and what the probe refused.
-  def through_the_proxy(script)
+  def through_the_proxy(script, asks: 0)
     FakeProxy.run do |proxy|
       asked = refused = nil
       FakeDaemon.run("#{script}\nputs :done\n$stdin.gets", env: proxy.env) do |daemon, peer|
         read_to_done(daemon) # Ruby may warn of a library before it.
         peer.ask("clock.now")
-        asked = Array.new(proxy.asked.size) { proxy.asked.pop }
+        asked = Array.new([proxy.asked.size, asks].max) { proxy.asked.pop(timeout: 10) }
         refused = blocked(peer)
         daemon.go_on
       end
@@ -161,9 +209,9 @@ class OutsideTest < Minitest::Test
   end
 
   def test_requests_to_this_machine_do_not_go_through_the_proxy
-    here = TCPServer.new("127.0.0.1", 0)
+    here = TCPServer.new("0.0.0.0", 0)
     answering = Thread.new do
-      3.times do
+      4.times do
         client = here.accept
         client.gets("\r\n\r\n")
         client.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -174,16 +222,27 @@ class OutsideTest < Minitest::Test
       require "http"
       require "net/http"
       url = "http://localhost:#{here.addr[1]}/a"
-      raise "no" unless [Net::HTTP.get(URI(url)), HTTP.get(url).to_s, Net::HTTP.start("127.0.0.1", #{here.addr[1]}, nil) { |http| http.get("/a").body }] == %w[ok ok ok]
+      own = Socket.ip_address_list.find { |address| address.ipv4? && !address.ipv4_loopback? }&.ip_address || "127.0.0.1"
+      raise "no" unless [Net::HTTP.get(URI(url)), HTTP.get(url).to_s, Net::HTTP.start("127.0.0.1", #{here.addr[1]}, nil) { |http| http.get("/a").body },
+                         Net::HTTP.get(URI("http://\#{own}:#{here.addr[1]}/a"))] == %w[ok ok ok ok]
     RUBY
     answering.join
   ensure
     here&.close
   end
 
+  def test_a_redirect_to_this_machine_does_not_go_through_the_proxy
+    assert_equal ["GET #{URL}"], through_the_proxy(<<~RUBY)
+      require "http"
+      request = HTTP::Request.new(verb: :get, uri: "#{URL}")
+      raise "no" unless request.using_proxy? && !request.redirect("http://localhost:1/").using_proxy?
+      HTTP.get("#{URL}").to_s
+    RUBY
+  end
+
   # The proxy's certificate is for what goes through the proxy only.
   def test_a_server_on_this_machine_is_checked_as_the_service_asks
-    asked = through_the_proxy(<<~RUBY)
+    asked = through_the_proxy(<<~RUBY, asks: 1)
       require "net/http"
       proxy = URI(ENV["https_proxy"])
       server = TCPServer.new("127.0.0.1", 0)
