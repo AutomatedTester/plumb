@@ -8,7 +8,7 @@
 //!
 //! Of such a request Chrome tells little: the response of the redirect comes
 //! with the next request's URL, and that request's own is never heard of. So
-//! what Chrome tells is put right on its way in ([`Told`]), and whoever
+//! what Chrome tells is put right on its way in (`Told`), and whoever
 //! listens hears what they would have heard without the slip.
 //!
 //! [`Interceptor::catch`]: crate::network::Interceptor::catch
@@ -43,11 +43,12 @@ use tokio::{
     sync::{mpsc, oneshot, OnceCell},
     task::JoinSet,
 };
+use url::Url;
 
 use crate::{
     authority::trusted_here,
     internet::{Host, Internet},
-    proxy::{serve, Answers, Closed, Tunnel},
+    proxy::{serve, there, Answers, Closed, Tunnel},
 };
 
 /// Headers that are between a client and its proxy.
@@ -100,6 +101,8 @@ pub(crate) enum Caught {
     Request(Missed),
     /// The browser has the whole answer to this one.
     Delivered(Hop),
+    /// The browser has had the time to say that the page may not read it.
+    Settled(Hop),
 }
 
 type Gate = Arc<Mutex<Option<mpsc::UnboundedSender<Caught>>>>;
@@ -211,6 +214,10 @@ impl hyper::body::Body for Stream {
         std::pin::Pin::new(&mut self.0).poll_frame(cx)
     }
 
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
     fn size_hint(&self) -> hyper::body::SizeHint {
         self.0.size_hint()
     }
@@ -249,11 +256,14 @@ impl Answers for Asker {
             reply,
         };
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let asked = gate.is_some_and(|gate| gate.send(Caught::Request(missed)).is_ok());
-        // An open world has no gate, nor has a tab before its session.
-        let reply = match asked {
-            true => replied.await.unwrap_or(Reply::Drop),
-            false => Reply::Forward,
+        let reply = match gate {
+            Some(gate) => match gate.send(Caught::Request(missed)) {
+                Ok(()) => replied.await.unwrap_or(Reply::Drop),
+                // The gate has ended, and nothing decides any more.
+                Err(_) => Reply::Drop,
+            },
+            // The tab's session has not begun.
+            None => Reply::Forward,
         };
         match reply {
             Reply::Answer(answer, delivered) => {
@@ -342,6 +352,8 @@ struct Hops {
     announced: HashSet<Hop>,
     /// Those the browser did not tell of.
     caught: HashSet<Hop>,
+    /// Those it told of with the count of a caught one.
+    mixed_up: HashSet<Hop>,
     /// Those of them that the gate had fail.
     refused: HashSet<Hop>,
 }
@@ -401,9 +413,9 @@ impl Told {
         });
     }
 
-    /// Whether the request that a redirect led to this one from was caught.
-    pub fn follows_caught(&self, (id, count): &Hop) -> bool {
-        *count > 0 && self.hops().caught.contains(&(id.clone(), count - 1))
+    /// Whether the browser told of this one with the count of a caught one.
+    pub fn is_mixed_up(&self, hop: &Hop) -> bool {
+        self.hops().mixed_up.contains(hop)
     }
 
     /// The gate has this one fail, and the browser is to say so as it does
@@ -442,8 +454,9 @@ impl Hops {
             "network.beforeRequestSent" => {
                 let url = request["url"].as_str().unwrap_or_default();
                 // Chrome's count can leave out the one it did not tell of.
-                if self.caught.contains(&hop) {
+                while self.caught.contains(&hop) {
                     hop.1 += 1;
+                    self.mixed_up.insert(hop.clone());
                 }
                 self.urls.insert(hop.clone(), url.to_owned());
                 event.params["redirectCount"] = json!(hop.1);
@@ -475,73 +488,28 @@ impl Hops {
 }
 
 /// Where a redirect from `base` leads, as the browser asks for it, without
-/// its fragment. Only `http` addresses: no other request can be caught.
+/// its fragment. Only what a browser asks its proxy for in the open: no other
+/// request can be caught.
 pub(crate) fn leads_to(base: &str, location: &str) -> Option<String> {
-    let location = location.trim().split('#').next().unwrap_or_default();
-    let base = base.split('#').next().unwrap_or_default();
-    let (scheme, rest) = base.split_once("://")?;
-    let at = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (host, path) = rest.split_at(at);
-    let (path, _) = path.split_once('?').unwrap_or((path, ""));
-    let colon = location.find(':');
-    let absolute = colon.is_some_and(|at| !location[..at].contains(['/', '?']));
-    let whole = if absolute {
-        location.to_owned()
-    } else if location.is_empty() {
-        base.to_owned()
-    } else if let Some(rest) = location.strip_prefix("//") {
-        format!("{scheme}://{rest}")
-    } else if location.starts_with('/') {
-        format!("{scheme}://{host}{location}")
-    } else if location.starts_with('?') {
-        format!("{scheme}://{host}{path}{location}")
-    } else {
-        let folder = path.rfind('/').map_or("/", |at| &path[..=at]);
-        format!("{scheme}://{host}{folder}{location}")
-    };
-    let (scheme, rest) = whole.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") {
-        return None;
-    }
-    let at = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (host, path) = rest.split_at(at);
-    let host = host.to_ascii_lowercase();
-    let host = host.strip_suffix(":80").unwrap_or(&host);
-    let (path, query) = path.split_at(path.find('?').unwrap_or(path.len()));
-    let mut parts: Vec<&str> = Vec::new();
-    let mut names = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
-    while let Some(name) = names.next() {
-        let last = names.peek().is_none();
-        match name {
-            "." | ".." => {
-                if name == ".." {
-                    parts.pop();
-                }
-                if last {
-                    parts.push("");
-                }
-            }
-            name => parts.push(name),
-        }
-    }
-    Some(format!(
-        "http://{host}/{}{}",
-        escaped(&parts.join("/")),
-        escaped(query)
-    ))
+    let mut url = Url::parse(base).ok()?.join(location).ok()?;
+    url.set_fragment(None);
+    // A browser sends these in a header.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    catchable(&url).then(|| url.into())
 }
 
-/// With what a browser never sends as it is written in percent signs.
-fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_graphic() && !matches!(byte, b'"' | b'<' | b'>') {
-            out.push(byte.into());
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+fn catchable(url: &Url) -> bool {
+    let name = url.host_str().unwrap_or_default();
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+    let host = there(name, url.port_or_known_default().unwrap_or_default());
+    url.scheme() == "http" && !host.is_here()
+}
+
+/// Whether a request for `url`, when the browser does not hold it, reaches
+/// its proxy, which can tell what it is for.
+pub(crate) fn is_catchable(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| catchable(&url))
 }
 
 #[cfg(test)]
@@ -570,5 +538,6 @@ mod tests {
         }
         assert_eq!(from("https://app.test/"), None);
         assert_eq!(from("mailto:someone"), None);
+        assert_eq!(from("http://localhost:8080/"), None);
     }
 }

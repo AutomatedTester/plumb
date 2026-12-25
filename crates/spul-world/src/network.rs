@@ -86,6 +86,10 @@ const UNTAPED_HEADERS: [&str; 6] = [
 /// The largest response body record mode keeps, in bytes.
 pub const MAX_RECORDED_BODY: u64 = 16 * 1024 * 1024;
 
+/// How long the browser has to say that it refuses the page an answer it did
+/// not hold the request of. It takes a few milliseconds.
+const REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// How long [`Interceptor::stop`] waits for redirect hops still due.
 /// Chrome can follow a redirect without announcing the next hop, and the
 /// page can read that hop's response before the browser sends
@@ -261,6 +265,11 @@ struct State {
     /// Those of them that name a request the gate never held, though it
     /// reached the network: see [`Interceptor::escaped`].
     escaped: Vec<String>,
+    /// Whether a catcher sees the requests the browser does not hold.
+    catching: bool,
+    /// Those of them that it stopped, each `METHOD url`: nothing said what
+    /// led to them.
+    stopped: HashSet<String>,
     /// The requests the browser never held, caught and answered all the same,
     /// each `METHOD url`.
     caught: Vec<String>,
@@ -272,6 +281,26 @@ impl State {
         let error = escape(hop);
         self.escaped.push(error.clone());
         self.tool_errors.push(error);
+    }
+
+    /// The browser says that a redirect led it to `hop`, and the gate never
+    /// held it.
+    fn hidden(&mut self, hop: &str) {
+        if let Some(error) = self.of_hidden(hop) {
+            self.escaped.push(error.clone());
+            self.tool_errors.push(error);
+        }
+    }
+
+    /// What is wrong about such a request, if anything. A catcher sees each
+    /// that the browser sends, so one it has not seen went nowhere.
+    fn of_hidden(&self, hop: &str) -> Option<String> {
+        let url = hop.split_once(' ').map_or(hop, |(_, url)| url);
+        if !self.catching || !catcher::is_catchable(url) {
+            return Some(escape(hop));
+        }
+        let stopped = self.stopped.contains(hop);
+        stopped.then(|| format!("{hop} did not pass the gate, so Spul stopped it (a browser gap)"))
     }
 
     /// The gate cannot answer `hop`, a request's `METHOD url`, and nor can
@@ -698,6 +727,7 @@ impl Interceptor {
         let Some(caught) = &self.caught else { return };
         let correct = self.told.correct(self.owner.bidi());
         *self.correct.lock().unwrap_or_else(|e| e.into_inner()) = Some(correct);
+        lock(&self.state).catching = true;
         catcher.ask(caught.clone());
     }
 
@@ -817,7 +847,9 @@ impl Interceptor {
         let state = lock(&self.state);
         // Record mode can still tape such a hop, once its response completes.
         let hidden = state.next_hops.values().flatten();
-        let hidden = hidden.filter(|_| !self.recording).map(|hop| escape(hop));
+        let hidden = hidden
+            .filter(|_| !self.recording)
+            .filter_map(|hop| state.of_hidden(hop));
         state.escaped.iter().cloned().chain(hidden).collect()
     }
 
@@ -869,7 +901,7 @@ impl Interceptor {
         let mut skipped: Vec<_> = state.next_hops.drain().filter_map(|(_, hop)| hop).collect();
         skipped.sort();
         for hop in skipped {
-            state.escaped(&hop);
+            state.hidden(&hop);
         }
         let mut waiting = BTreeMap::new();
         for (slot, request) in state.waiting.values() {
@@ -1415,6 +1447,10 @@ fn response(args: &Value) -> Option<Response<Bytes>> {
     for name in UNTAPED_HEADERS {
         response.headers_mut().remove(name);
     }
+    // The browser keeps no answer that the gate gives it: a kept one would
+    // answer the next request that nobody sees.
+    let no_store = HttpValue::from_static("no-store");
+    response.headers_mut().append("cache-control", no_store);
     Some(response)
 }
 
@@ -1622,9 +1658,11 @@ struct CaughtHop {
     body: Bytes,
     /// Gone once the gate has answered.
     reply: Option<oneshot::Sender<Reply>>,
-    /// The answer's status and headers, unless the browser itself tells how
-    /// the request ends.
+    /// The answer's status and headers.
     answer: Option<(u16, Value)>,
+    /// Whether the browser may refuse the page the answer. It then says that
+    /// the request failed.
+    refusable: bool,
 }
 
 /// Marks the task ended when dropped, even by a panic, and wakes whoever
@@ -1698,6 +1736,10 @@ impl Task {
                 _ = &mut stop => {
                     while let Ok(caught) = catches.try_recv() {
                         self.catch(caught);
+                    }
+                    let answered: Vec<Hop> = self.caught.keys().cloned().collect();
+                    for hop in &answered {
+                        self.settled(hop);
                     }
                     while let Ok(event) = events.try_recv() {
                         self.handle(event).await;
@@ -2277,7 +2319,7 @@ impl Task {
             Err(BidiError::Command { error, .. }) if error == "no such request" => {
                 // Or Chrome mixes it up with the request before, which it
                 // did not tell of: it holds this one and takes no answer.
-                if self.told.follows_caught(&hop) {
+                if self.told.is_mixed_up(&hop) {
                     lock(&self.state).lost(what);
                 }
                 false
@@ -2312,13 +2354,20 @@ impl Task {
         let missed = match caught {
             Caught::Request(missed) => missed,
             Caught::Delivered(hop) => {
-                let caught = self.caught.remove(&hop);
-                if let Some((CaughtHop { asked, .. }, (status, headers))) =
-                    caught.and_then(|mut c| c.answer.take().map(|answer| (c, answer)))
-                {
-                    let bidi = self.owner.bidi();
-                    self.told.completed(bidi, &asked, status, &headers);
+                let refusable = self.caught.get(&hop).is_some_and(|c| c.refusable);
+                if refusable {
+                    let catches = self.catches.clone();
+                    self.asking.spawn(async move {
+                        tokio::time::sleep(REFUSAL_GRACE).await;
+                        let _ = catches.send(Caught::Settled(hop));
+                    });
+                } else {
+                    self.settled(&hop);
                 }
+                return;
+            }
+            Caught::Settled(hop) => {
+                self.settled(&hop);
                 return;
             }
         };
@@ -2339,6 +2388,7 @@ impl Task {
         // Of two that lead to one address, nothing says which this is. It
         // fails then, and the gate hears of a request it never held.
         let (Some((hop, _)), None) = (from.next(), from.next()) else {
+            lock(&self.state).stopped.insert(format!("{method} {url}"));
             let _ = reply.send(Reply::Drop);
             return;
         };
@@ -2368,10 +2418,22 @@ impl Task {
             body,
             reply: Some(reply),
             answer: None,
+            refusable: false,
         };
         self.caught.insert((hop.0, hop.1 + 1), caught);
         // The gate hears it as everyone does, and answers it.
         self.told.sent(bidi, asked);
+    }
+
+    /// The browser is done with a caught request, and does not say so.
+    fn settled(&mut self, hop: &Hop) {
+        let Some(caught) = self.caught.remove(hop) else {
+            return;
+        };
+        if let Some((status, headers)) = caught.answer {
+            let bidi = self.owner.bidi();
+            self.told.completed(bidi, &caught.asked, status, &headers);
+        }
     }
 
     /// Gives the browser the answer to a caught request. Gives whether it is
@@ -2410,14 +2472,20 @@ impl Task {
                 let bidi = self.owner.bidi();
                 self.told
                     .completed(bidi, &redirect.asked, status, &redirect.headers);
-                self.redirected.insert(hop, redirect);
-            } else if readable(&caught.asked, response.headers()) {
+                self.redirected.insert(hop.clone(), redirect);
+            } else {
+                caught.refusable = !readable(&caught.asked, response.headers());
                 caught.answer = Some((status, args["headers"].clone()));
             }
         } else if matches!(answer, Reply::Drop) {
-            self.told.refused(hop);
+            self.told.refused(hop.clone());
         }
-        reply.send(answer).is_ok()
+        let taken = reply.send(answer).is_ok();
+        if !taken {
+            // The browser gave up on it, and says so.
+            self.caught.remove(&hop);
+        }
+        taken
     }
 
     async fn completed(&mut self, params: &Value) -> ToolResult<()> {
@@ -2774,7 +2842,7 @@ impl Task {
                 request != id
             });
             if let Some(hop) = followed.or(hidden).filter(|_| !to_record) {
-                state.escaped(&hop);
+                state.hidden(&hop);
             }
             if let Some(failed) = &mut state.failed {
                 failed.insert(key);
