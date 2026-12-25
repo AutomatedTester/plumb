@@ -508,7 +508,7 @@ async fn measure_who_answers_after_a_stop() {
     }
     let until = std::time::Instant::now() + Duration::from_secs(std::env::var("FOR").map_or(200, |s| s.parse().unwrap()));
     let one = || async {
-        let (mut runs, mut bad) = (0, 0);
+        let (mut runs, mut bad, mut took_all) = (0, 0, Vec::new());
         while std::time::Instant::now() < until {
             let port = free_port();
             let wrapper = "import subprocess, sys\nsubprocess.call([sys.executable, 'child.py'])\n";
@@ -519,7 +519,7 @@ async fn measure_who_answers_after_a_stop() {
             let t = std::time::Instant::now();
             let stopped = running.stop().await;
             let took = t.elapsed();
-            runs += 1;
+            runs += 1; took_all.push(took);
             let t = std::time::Instant::now();
             let open = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
             if stopped.is_err() || open() {
@@ -533,6 +533,7 @@ async fn measure_who_answers_after_a_stop() {
                 eprintln!("ANSWERED {port}: stop {stopped:?} in {took:?}, last answered {still:?} later {who} dir {:?}", dir.path());
             }
         }
+        took_all.sort(); eprintln!("TOOK median {:?} longest {:?}", took_all.get(took_all.len() / 2), took_all.last());
         (runs, bad)
     };
     let mut all = Vec::new();

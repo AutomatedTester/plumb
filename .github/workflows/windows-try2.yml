@@ -12,7 +12,7 @@ jobs:
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test -p spul-service --test services --no-run
+      - run: cargo test -p spul-service
       - run: |
           for at in "1 0" "4 0" "8 8" "12 24"; do set -- $at
             AT_ONCE=$1 HOGS=$2 cargo test -p spul-service --test services measure_who -- --nocapture || true

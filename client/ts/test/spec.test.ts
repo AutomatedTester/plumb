@@ -269,9 +269,13 @@ test("the services types describe schema-valid tables, probe messages and events
     services: {
       cart: { start: ["node", "src/server.js"], runtime: "node", port: 4001, database: "checkout", periodic: [{ name: "retry", every_ms: 1000 }] },
       inventory: { start: ["./bin/inventory"], runtime: "other", port: 4003, ready: "/status" },
+      shop: { start: ["bin/rails", "server"], runtime: "ruby", port: 3000, database: "shop", workers: [["bin/jobs"]] },
     },
     slices: { checkout: { services: ["cart", "inventory"] } },
-    databases: { checkout: { engine: "postgres", migrations: "db/migrations" } },
+    databases: {
+      checkout: { engine: "postgres", migrations: "db/migrations" },
+      shop: { engine: "postgres", migrate: { command: ["bin/rails", "db:prepare"], inputs: ["db"] } },
+    },
   };
   assert.ok(validate("services", "ServicesConfig", config));
   const trace_id = "a21624277586e6a45bcb144877366f07";

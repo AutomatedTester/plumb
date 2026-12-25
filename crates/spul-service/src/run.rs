@@ -43,6 +43,11 @@ const LINE_BYTES: usize = 4096;
 const CONNECT: Duration = Duration::from_millis(if cfg!(windows) { 100 } else { 1000 });
 /// How often readiness is checked while a service starts.
 const READY_EVERY: Duration = Duration::from_millis(25);
+/// How long the port of a service that has gone may take to close, on
+/// Windows: 8 ms was the longest seen on a busy machine. One that is taken
+/// for longer is another program's.
+#[cfg(windows)]
+const PORT_CLOSES: Duration = Duration::from_secs(1);
 /// How long the output readers have to catch up once the service exits.
 const DRAIN: Duration = Duration::from_millis(500);
 
@@ -111,6 +116,10 @@ impl Running {
         #[cfg(windows)]
         if let Some(family) = self.family.take() {
             let _ = tokio::task::spawn_blocking(move || family.end(STOP_GRACE)).await;
+            // Windows counts a process as gone a moment before what it had
+            // open is closed. Started again within it, the service would
+            // find its own port taken.
+            until_free(self.port, PORT_CLOSES).await;
         }
         if self.child.try_wait().ok().flatten().is_some() {
             return Ok(());
@@ -329,6 +338,29 @@ async fn accepts(port: u16) -> Option<TcpStream> {
     None
 }
 
+/// Waits until nothing listens on `port`, for up to `limit`.
+#[cfg(any(windows, test))]
+async fn until_free(port: u16, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !is_free(port) && Instant::now() < deadline {
+        sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Whether nothing listens on `port`, found by taking it for a moment:
+/// Windows takes long to say that a connection is refused. It lets a port be
+/// taken on one address while something listens on another, so each is tried.
+#[cfg(any(windows, test))]
+fn is_free(port: u16) -> bool {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    ["127.0.0.1", "0.0.0.0", "::1", "::"].iter().all(|host| {
+        std::net::TcpListener::bind((*host, port)).map_or_else(
+            |e| !matches!(e.kind(), AddrInUse | PermissionDenied),
+            |_| true,
+        )
+    })
+}
+
 /// Whether the service on `port` is ready: its `ready` path answers 2xx,
 /// or, without one, its port accepts a connection.
 async fn is_ready(port: u16, ready: Option<&str>) -> bool {
@@ -350,5 +382,36 @@ async fn is_ready(port: u16, ready: Option<&str>) -> bool {
             status.starts_with("HTTP/1.") && status.as_bytes().get(9) == Some(&b'2')
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_port_is_waited_for_until_it_closes() {
+        for host in ["127.0.0.1", "0.0.0.0"] {
+            let open = std::net::TcpListener::bind((host, 0)).unwrap();
+            let port = open.local_addr().unwrap().port();
+            assert!(!is_free(port), "{host}");
+            let started = Instant::now();
+            let closes = tokio::spawn(async move {
+                sleep(Duration::from_millis(100)).await;
+                drop(open);
+            });
+            until_free(port, Duration::from_secs(30)).await;
+            assert!(is_free(port), "{host}");
+            assert!(started.elapsed() >= Duration::from_millis(100), "{host}");
+            closes.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_stays_open_is_not_waited_for_longer_than_the_limit() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        until_free(port, Duration::from_millis(50)).await;
+        assert!(!is_free(port));
     }
 }
