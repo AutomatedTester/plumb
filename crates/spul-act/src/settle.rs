@@ -137,6 +137,15 @@ async fn settle_with(
             ProbeMessage::Idle { .. } => pending.clear(),
             ProbeMessage::Log { level, text } => logs.push((level, text)),
             ProbeMessage::ClockEscaped { api, detail } => on_escape(api, detail)?,
+            // No probe sends it yet: until one does, and the run declares
+            // it, the log says so.
+            ProbeMessage::HydrationUnknown { framework, detail } => {
+                let why = detail.map(|d| format!(": {d}")).unwrap_or_default();
+                logs.push((
+                    LogLevel::Warn,
+                    format!("cannot tell when {framework} has hydrated the page{why}"),
+                ));
+            }
             ProbeMessage::TreeDiff { .. } | ProbeMessage::Version { .. } => {}
         }
     }
