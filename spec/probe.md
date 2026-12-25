@@ -248,15 +248,21 @@ without a probe.
   `next_due_ms` is when the earliest timer not yet due falls due, leaving
   out periodic work, so advancing to the next timer ends.
 - A job can be queued in one process and run in another, which the first
-  cannot see. So a `job` item's `id` is the queue and the job's `id` from its
-  `record`s, with a space between, and the daemon stops counting a queued
-  job as work, whichever process reports it, once the service's processes
-  together have recorded that job `started` as many times as `queued`,
-  whatever order the messages arrive in. The process that runs the job
-  reports it as work of its own before it records `started`. Where the queue
-  has room for it, the probe sends the trace along with the job, so the job
-  runs in the trace it was queued in. A job scheduled for later is not work
-  until it is due: `next_due_ms` counts it instead.
+  cannot see. So a job that waits to run is an item with `queued` true, whose
+  `id` is the queue and the job's `id` from its `record`s with a space
+  between. The daemon stops counting such an item, whichever process reports
+  it, once the service's processes together have recorded that job `started`
+  as many times as `queued`, whatever order the messages arrive in. The
+  process that runs the job reports it as an item without `queued` before it
+  records `started`, and that one counts until it ends. A probe that only
+  ever sees jobs run where they were queued can leave `queued` out.
+- Where the queue has room for it, the probe sends the trace along with the
+  job, so the job runs in the trace it was queued in. A job scheduled for
+  later is not work until it is due: `next_due_ms` counts it instead.
+- A queue library that looks for work over and over does so on real time, a
+  different number of times in each run. The statements it runs to look for
+  jobs, to claim them and to say it is alive are not recorded as queries:
+  the `job` records tell that story.
 - Each probe offers the application one call to declare work, in its own
   language's style (such as `declare(id)`, which returns a function that
   ends it). Work declared with the name of one of `welcome`'s `periodic`

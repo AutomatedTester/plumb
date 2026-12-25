@@ -47,6 +47,8 @@ export interface Migrate {
 
 interface DatabaseFields {
   engine: "postgres";
+  /** Further databases that belong to this one: each a name, by the variable that carries its URL. */
+  also?: Record<string, string>;
   /** The function that fills it after the migrations: a module path relative to spul.toml, optionally #name. */
   seed?: string;
 }

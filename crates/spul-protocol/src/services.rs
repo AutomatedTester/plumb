@@ -107,6 +107,10 @@ pub struct Database {
     /// The project's own command that builds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrate: Option<Migrate>,
+    /// Further databases that belong to this one, such as a framework's
+    /// cache or queue: each a name, by the variable that carries its URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also: Option<BTreeMap<String, String>>,
     /// The function that fills it after the migrations: a module path
     /// relative to `spul.toml`, optionally `#name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +207,7 @@ mod tests {
             engine: DatabaseEngine::Postgres,
             migrations: Some("db".into()),
             migrate: None,
+            also: None,
             seed: None,
         };
         assert_eq!(database.built_by(), Some(BuiltBy::Files("db")));

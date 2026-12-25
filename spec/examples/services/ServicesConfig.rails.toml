@@ -15,6 +15,7 @@ services = ["shop"]
 
 [databases.shop]
 engine = "postgres"
+also = { CACHE_DATABASE_URL = "cache", QUEUE_DATABASE_URL = "queue" }
 
 [databases.shop.migrate]
 command = ["bin/rails", "db:prepare"]

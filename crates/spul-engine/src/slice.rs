@@ -2227,6 +2227,11 @@ async fn postgres(
         let Some(database) = config.databases.as_ref().and_then(|d| d.get(name)) else {
             continue;
         };
+        if database.also.is_some() {
+            return Err(ToolError::NotImplemented(
+                "a database with others beside it",
+            ));
+        }
         match database.built_by() {
             Some(BuiltBy::Files(dir)) => declared.insert(name.clone(), root.join(dir)),
             Some(BuiltBy::Command(_)) => {

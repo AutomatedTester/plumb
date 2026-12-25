@@ -259,6 +259,7 @@ impl Hub {
                         id: "first work report".into(),
                         detail: Some(format!("process {pid} has not reported its work yet")),
                         periodic: None,
+                        queued: None,
                         trace_id: None,
                     },
                 )),

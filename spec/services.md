@@ -97,8 +97,11 @@ workers = [["bin/jobs"]]
 
 A worker belongs to its service: it runs in the service's `dir` with the
 service's variables, except `PORT`, since it listens on nothing. Workers
-start once the service is ready, and a session starts once each worker's
-probe has connected, or, without a probe, once it runs. A worker that exits
+start once the service is ready. Each has a `SPUL_PROBE_TOKEN` of its own, by
+which the daemon knows which worker a probe is in, and a session starts once
+a probe has connected with each, or, without a probe, once each runs. That
+probe may be a launcher's, such as `npm`'s, with the worker itself still to
+come: a job queued before then waits, and settling waits with it. A worker that exits
 while the session runs is a tool error, as it is for `start`. How settling
 follows a job from the process that queues it to the one that runs it is in
 [`probe.md`](probe.md).
@@ -129,6 +132,21 @@ names the files and directories that decide what it writes; Spul cannot see
 what else a command reads, so a file missing from `inputs` leaves an old
 database in use.
 
+Some frameworks keep a cache or a queue in databases of their own, as a new
+Rails app does in production. `also` names those, each by the variable that
+carries its URL:
+
+```toml
+[databases.shop]
+engine = "postgres"
+also = { CACHE_DATABASE_URL = "cache", QUEUE_DATABASE_URL = "queue" }
+```
+
+They are part of `shop`, on the same server: they start empty, one `migrate`
+command builds them all, and they are copied, reset and snapshotted together.
+The command, and every service that names `shop`, gets each URL. Their names
+on the server are `shop_cache` and `shop_queue`.
+
 Spul runs one Postgres server for a slice
 and gives each service that names the database its URL.
 
@@ -148,7 +166,7 @@ which `env` cannot set (the schema rejects them there):
 | Variable | Value |
 | --- | --- |
 | `PORT` | The service's `port`. |
-| `DATABASE_URL` | Its database's URL, when it names one. |
+| `DATABASE_URL` | Its database's URL, when it names one, and beside it each variable of that database's `also`. |
 | `SPUL_SERVICE_<NAME>_URL` | For each other service, the URL that reaches it through the world. `<NAME>` is the service's name upper-cased, with `-` read as `_`. |
 | `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN`, `SPUL_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
 | `NODE_OPTIONS`, `PYTHONPATH`, `RUBYOPT` and `RUBYLIB` | For a service with a probe: the existing value with the probe added, so it loads before the application. |

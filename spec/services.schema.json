@@ -65,10 +65,15 @@
       "then": { "not": { "required": ["probe"], "properties": { "probe": { "const": true } } } },
       "additionalProperties": false
     },
+    "EnvName": {
+      "description": "The name of a variable that Spul does not set itself.",
+      "type": "string",
+      "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH", "RUBYOPT", "RUBYLIB", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "OTEL_TRACES_EXPORTER", "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "OTEL_SDK_DISABLED", "OTEL_BSP_SCHEDULE_DELAY", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER"] }, { "pattern": "^SPUL_" }] }
+    },
     "Env": {
       "description": "Extra environment variables. Spul's own (PORT, DATABASE_URL, NODE_OPTIONS, PYTHONPATH, RUBYOPT, RUBYLIB, every SPUL_ name, and the OpenTelemetry variables Spul sets or that would turn its import off; spec/services.md) cannot be set here.",
       "type": "object",
-      "propertyNames": { "not": { "anyOf": [{ "enum": ["PORT", "DATABASE_URL", "NODE_OPTIONS", "PYTHONPATH", "RUBYOPT", "RUBYLIB", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "OTEL_TRACES_EXPORTER", "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "OTEL_SDK_DISABLED", "OTEL_BSP_SCHEDULE_DELAY", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER"] }, { "pattern": "^SPUL_" }] } },
+      "propertyNames": { "$ref": "#/$defs/EnvName" },
       "additionalProperties": { "type": "string" }
     },
     "Runtime": {
@@ -131,6 +136,12 @@
         "engine": { "const": "postgres" },
         "migrations": { "type": "string", "minLength": 1 },
         "migrate": { "$ref": "#/$defs/Migrate" },
+        "also": {
+          "description": "Further databases that belong to this one, such as a framework's cache or queue: each a name by the variable that carries its URL. They start empty, are built, copied and snapshotted with it, and the migrate command and every service that names this database get each URL.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/EnvName" },
+          "additionalProperties": { "$ref": "#/$defs/Name" }
+        },
         "seed": { "type": "string", "pattern": "^[^#\\n]+(#[A-Za-z_$][A-Za-z0-9_$]*)?$" }
       },
       "additionalProperties": false

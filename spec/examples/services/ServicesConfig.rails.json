@@ -31,6 +31,10 @@
   "databases": {
     "shop": {
       "engine": "postgres",
+      "also": {
+        "CACHE_DATABASE_URL": "cache",
+        "QUEUE_DATABASE_URL": "queue"
+      },
       "migrate": {
         "command": [
           "bin/rails",

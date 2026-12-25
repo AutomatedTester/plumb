@@ -414,7 +414,7 @@ fn env_cannot_set_what_spul_sets() {
     // What the schema refuses, for a table that was never checked by it.
     let schema: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/services.schema.json")).unwrap();
-    let names = &schema["$defs"]["Env"]["propertyNames"];
+    let names = &schema["$defs"]["EnvName"];
     let names = names["not"]["anyOf"][0]["enum"].as_array().unwrap();
     let names = names.iter().map(|n| n.as_str().unwrap());
     for name in names.chain(["SPUL_PROBE_TOKEN"]) {
