@@ -40,8 +40,10 @@ a `Gemfile.lock` that names another.
   one `OpenSSL::X509::Store` trust it from the first of those on). Any other
   TCP connection from Ruby code to another machine, such as mail by SMTP, fails as
   one that nobody answers (`Errno::ECONNREFUSED`), and is reported as
-  `blocked`. This machine is open: loopback, its own addresses, and a name
-  that has only those.
+  `blocked`, by the name the service looked up where there was one. This
+  machine is open: loopback, its own addresses, and a name
+  that has only those. In an open world (`SPUL_OUTSIDE=open`), or where Spul
+  names no proxy, none of this happens.
 - **The clock.** Under a virtual clock: `Time.now`, `Time.new` without
   arguments, `Date.today`, `DateTime.now`, `Process.clock_gettime` for the
   real and monotonic clocks, and `sleep`. A sleep ends when the clock gets
