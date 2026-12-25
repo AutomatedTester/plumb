@@ -63,7 +63,7 @@ inputs = ["e2e/src"]
 # (examples/shop-react), in front of the checkout's services.
 [build.targets."npm:@spul/shop-react"]
 inputs = ["e2e/src", "examples/shop/suite"]
-deps = ["cargo:spul", "npm:shop-react", "py:checkout-pricing", "npm:@spul/probe-node", "py:spul-probe"]
+deps = ["cargo:spul", "npm:shop-react", "npm:@spul/client", "py:checkout-pricing", "npm:@spul/probe-node", "py:spul-probe"]
 world = true
 env = [
   "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES",
