@@ -113,6 +113,11 @@ say('Next at ' + at());
 setTimeout(() => say('Next ran at ' + at()), 15);
 </script>"""
 
+def in_seconds(seconds, *call):
+    """Sets a timer on the loop. It is set once this returns, so before the answer."""
+    async def set_it(): loop.call_later(seconds, *call)
+    asyncio.run_coroutine_threadsafe(set_it(), loop).result()
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def answer(self, status, body, kind="application/json"):
@@ -210,7 +215,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/crash":
             os._exit(3)
         if self.path == "/doom":
-            loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
+            in_seconds(1, os._exit, 3)
             return self.answer(200, {})
         if self.path == "/fade":
             # As a loaded machine does it: its connections first.
@@ -218,10 +223,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os.closerange(3, 1000)
                 time.sleep(0.3)
                 os._exit(3)
-            loop.call_soon_threadsafe(loop.call_later, 1, fade)
+            in_seconds(1, fade)
             return self.answer(200, {})
         if self.path == "/remind":
-            loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
+            in_seconds(600, print, "reminded")
             return self.answer(200, {})
         if self.path == "/quick":
             return self.answer(200, {})
