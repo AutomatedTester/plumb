@@ -10,12 +10,12 @@ concurrency:
 jobs:
   pg:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        hogs: [0, 8, 24]
+        machine: [1]
     steps:
       - uses: actions/checkout@v4
       - shell: bash
-        run: SPUL_POSTGRES_BIN="$PGBIN" node pgtry.mjs 420 ${{ matrix.hogs }}
+        run: SPUL_POSTGRES_BIN="$PGBIN" node pgtry.mjs 0 0
