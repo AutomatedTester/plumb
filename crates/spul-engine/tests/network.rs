@@ -874,16 +874,15 @@ async fn a_snapshot_s_build_follows_the_world_of_the_test_its_tape_is_named_afte
 }
 
 /// A form without JavaScript: its request is for the next page. The gate
-/// compares its body with the taped one, and the browser follows the answer.
+/// compares its body with the taped one, and the page becomes the answer.
 #[tokio::test]
 async fn a_form_the_page_posts_itself_is_answered_with_its_body_read() {
     let Some(options) = browser() else { return };
     let form = r#"<form method="post" action="/save"><input name="q" value="a b">
 <button>Save</button></form>"#;
-    let world = page_fixture("form", "http://app.test/", form)
-        + &page_fixture("saved", "http://app.test/saved", "<p>Saved</p>");
-    let dir = repo(&world);
-    let saved = json!({"status": 303, "headers": {"location": "/saved"}});
+    let dir = repo(&page_fixture("form", "http://app.test/", form));
+    let saved = json!({"status": 200, "headers": {"content-type": "text/html"},
+        "body": "<p>Saved</p>"});
     let request = json!({"method": "POST", "url": "http://app.test/save",
         "headers": {"content-type": FORM}, "body": "q=b"});
     let entries = [json!({"request": request, "response": saved})];
