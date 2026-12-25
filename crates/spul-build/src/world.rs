@@ -9,7 +9,8 @@
 //!   workspace package counts as a whole, through its own node: a change
 //!   anywhere in it (or in the Node version the npm adapter stamps) gives
 //!   new snapshot ids, which is safe but not minimal.
-//! - `world:fixture:<name>` stands for a fixture whose response is a file.
+//! - `world:fixture:<name>` stands for a fixture whose response is a file, or
+//!   any file of a directory.
 //! - `world:table` stands for the `[world]` table itself, so a changed
 //!   device, clock, seed or inline fixture changes it.
 //!
@@ -35,7 +36,7 @@ use crate::{Target, TargetKind};
 
 /// The id prefix of a snapshot's node.
 pub const SNAPSHOT: &str = "world:snapshot:";
-/// The id prefix of a file fixture's node.
+/// The id prefix of the node of a fixture that answers from files.
 pub const FIXTURE: &str = "world:fixture:";
 /// The id of the `[world]` table's node.
 pub const TABLE: &str = "world:table";
@@ -93,15 +94,18 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
         });
     }
 
-    if let Some(refused) = fixtures(world).find_map(|(name, f)| unanswerable(name, f)) {
-        return Err(refused);
+    for (name, fixture) in fixtures(world) {
+        if let Some(problem) = fixture.response.problem() {
+            return Err(internal(format!("spul.toml: fixture {name}: {problem}")));
+        }
     }
-    for (name, files) in fixture_files(world) {
+    for (name, sources) in fixture_sources(world) {
         let mut inputs = Vec::new();
         let mut deps = Vec::new();
-        for file in files {
-            let path = root.join(&file);
-            // A file in a package's built dist/ is that package's output:
+        for source in sources {
+            let (Source::File(from) | Source::Directory(from)) = source;
+            let path = root.join(from);
+            // What is in a package's built dist/, or the dist/ itself, is that package's output:
             // gitignored, so it may not exist yet, and hashed through the
             // package's sources. (`spul ci` and `spul build` build the
             // package before the tests that use the fixture run.)
@@ -111,12 +115,22 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
                 }
                 continue;
             }
-            if !path.is_file() {
-                return Err(internal(format!(
-                    "spul.toml: the response file of fixture {name}, {file}, does not exist"
-                )));
+            match source {
+                Source::File(_) if path.is_file() => inputs.push(path),
+                Source::Directory(_) if path.is_dir() => {
+                    inputs.extend(crate::files::walk_all(&path)?);
+                }
+                Source::File(file) => {
+                    return Err(internal(format!(
+                        "spul.toml: the response file of fixture {name}, {file}, does not exist"
+                    )));
+                }
+                Source::Directory(dir) => {
+                    return Err(internal(format!(
+                        "spul.toml: the directory fixture {name} serves, {dir}, does not exist"
+                    )));
+                }
             }
-            inputs.push(path);
         }
         out.push(Target {
             id: format!("{FIXTURE}{name}"),
@@ -154,12 +168,12 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
         }
     }
     let base: BTreeSet<&String> = world.fixtures.iter().flatten().map(|(n, _)| n).collect();
-    for (name, _) in fixture_files(world) {
+    for (name, _) in fixture_sources(world) {
         // A fixture only an override declares reaches the tests it can
         // match; one in the table reaches every test.
-        let reaches = base.contains(&name)
+        let reaches = base.contains(name)
             || world.overrides.iter().flatten().any(|o| {
-                o.fixtures.as_ref().is_some_and(|f| f.contains_key(&name))
+                o.fixtures.as_ref().is_some_and(|f| f.contains_key(name))
                     && reaches(&o.tests, target)
             });
         if reaches {
@@ -207,23 +221,22 @@ fn fixtures(world: &World) -> impl Iterator<Item = (&String, &Fixture)> {
     world.fixtures.iter().chain(overridden).flatten()
 }
 
-/// Why the world cannot answer with this fixture, if it cannot.
-fn unanswerable(name: &str, fixture: &Fixture) -> Option<ToolError> {
-    let response = &fixture.response;
-    if let Some(problem) = response.problem() {
-        return Some(internal(format!("spul.toml: fixture {name}: {problem}")));
-    }
-    let dir = response.dir.as_ref();
-    dir.map(|_| ToolError::NotImplemented("a fixture that serves a directory"))
+/// Where a fixture's answers come from, relative to `spul.toml`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source<'a> {
+    File(&'a str),
+    Directory(&'a str),
 }
 
-/// Each fixture answered from a file, by name, with every file the table
-/// and its overrides give it.
-fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+/// Each fixture answered from files, by name, with every file and directory
+/// the table and its overrides give it.
+fn fixture_sources(world: &World) -> BTreeMap<&String, BTreeSet<Source<'_>>> {
+    let mut out: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for (name, f) in fixtures(world) {
-        if let Some(file) = &f.response.file {
-            out.entry(name.clone()).or_default().insert(file.clone());
+        let file = f.response.file.as_deref().map(Source::File);
+        let dir = f.response.dir.as_deref().map(Source::Directory);
+        if let Some(source) = file.or(dir) {
+            out.entry(name).or_default().insert(source);
         }
     }
     out

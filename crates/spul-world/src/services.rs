@@ -442,7 +442,8 @@ impl ServiceGate {
     /// can call every other through the world.
     pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
         check_faults(&options)?;
-        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
+        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?
+            .in_repository(&options.root);
         let (changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -998,7 +999,7 @@ impl Shared {
         let decision = call.asked(&asked, None, |gate| {
             if !in_slice {
                 let sent = taped_request(&asked, &url);
-                return gate.decide_sent(&asked.method, &url, Some(&sent));
+                return gate.decide_sent(&asked.method, &url, false, Some(&sent));
             }
             // It answers for itself, and the tape keeps the answer, unless
             // something else gives it in replay.
@@ -1462,9 +1463,6 @@ fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
     let r = &fixture.response;
     if let Some(problem) = r.problem() {
         return Err(problem.into());
-    }
-    if r.dir.is_some() {
-        return Err("a fixture that serves a directory is not implemented yet".into());
     }
     let pairs = r.headers.iter().flatten();
     let mut headers = header_map(pairs.map(|(k, v)| (k.as_str(), v.as_str())))?;
