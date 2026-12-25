@@ -14,7 +14,9 @@
 //!   unchanged.
 //! - Tests run in that environment with pytest, which also runs
 //!   `unittest`-style tests; it is installed there when the project does
-//!   not require it itself. Each test case is one item.
+//!   not require it itself. A Django project (`manage.py` beside its
+//!   `pyproject.toml`) that does not require pytest is tested with
+//!   `manage.py test`. Each test case is one item.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -49,6 +51,9 @@ pub const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build"];
 /// directory holding a `pyvenv.cfg` (an environment by another name) are
 /// skipped too.
 pub const SKIP_ALWAYS: &[&str] = &["__pycache__"];
+
+/// The runner `manage.py test` is given, which reports each test.
+const DJANGO_RUNNER: &str = include_str!("django_runner.py");
 
 #[derive(Debug, Clone)]
 pub struct Python {
@@ -338,6 +343,12 @@ impl Project {
             .any(|n| n == "pytest")
     }
 
+    /// Whether its tests are Django's: run by `manage.py test`, unless the
+    /// project brings pytest, whose Django plugin then finds them.
+    fn tested_by_django(&self) -> bool {
+        self.dir.join("manage.py").is_file() && !self.declares_pytest()
+    }
+
     fn venv_python(&self) -> PathBuf {
         let venv = self.dir.join(VENV);
         if cfg!(windows) {
@@ -504,7 +515,11 @@ impl Python {
                 }
                 Err(NotInstalled::Tool(e)) => return Err(e),
             }
-            let mut found = self.pytest(p, dep_hash)?;
+            let mut found = if p.tested_by_django() {
+                self.manage_test(p, dep_hash)?
+            } else {
+                self.pytest(p, dep_hash)?
+            };
             found.sort_by(|a, b| a.name.cmp(&b.name));
             items.extend(found);
         }
@@ -552,24 +567,52 @@ impl Python {
         if out.status.code() == Some(5) {
             return Ok(Vec::new());
         }
-        let xml = std::fs::read_to_string(&report).unwrap_or_default();
-        let mut found = if xml.trim().is_empty() {
-            Vec::new()
-        } else {
-            junit::parse_named(&xml, |case| match case.class {
-                Some(class) if !class.is_empty() => format!("{}::{class}.{}", p.name, case.name),
-                _ => format!("{}::{}", p.name, case.name),
-            })?
-        };
-        if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail) {
-            found.push(item(
-                &format!("{PREFIX}{}", p.name),
-                ItemOutcome::Fail,
-                Some(failure(&out)),
-            ));
-        }
-        Ok(found)
+        reported(p, &report, &out)
     }
+
+    /// The project's tests as Django runs them, with the project's own test
+    /// runner under the one that reports each test.
+    fn manage_test(&self, p: &Project, dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
+        let dir = Scratch::new()?;
+        let runner = dir.0.join("spul_django_runner.py");
+        std::fs::write(&runner, DJANGO_RUNNER)
+            .map_err(|e| internal(format!("cannot write {}: {e}", runner.display())))?;
+        let report = dir.0.join("report.xml");
+        let path = std::env::var_os("PYTHONPATH").unwrap_or_default();
+        let path = std::iter::once(dir.0.clone())
+            .chain(std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()));
+        let path = std::env::join_paths(path)
+            .map_err(|e| internal(format!("cannot add to PYTHONPATH: {e}")))?;
+        let mut cmd = self.in_venv(p, dep_hash);
+        cmd.args(["manage.py", "test", "--noinput"])
+            .arg("--testrunner=spul_django_runner.Runner")
+            .env("PYTHONPATH", path)
+            .env("SPUL_JUNIT", &report);
+        let out = run(&self.commands, &mut cmd)?;
+        reported(p, &report, &out)
+    }
+}
+
+/// The items a run of `p`'s tests reported, and one for the project when the
+/// run failed and no test says so.
+fn reported(p: &Project, report: &Path, out: &Output) -> ToolResult<Vec<RunItem>> {
+    let xml = std::fs::read_to_string(report).unwrap_or_default();
+    let mut found = if xml.trim().is_empty() {
+        Vec::new()
+    } else {
+        junit::parse_named(&xml, |case| match case.class {
+            Some(class) if !class.is_empty() => format!("{}::{class}.{}", p.name, case.name),
+            _ => format!("{}::{}", p.name, case.name),
+        })?
+    };
+    if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail) {
+        found.push(item(
+            &format!("{PREFIX}{}", p.name),
+            ItemOutcome::Fail,
+            Some(failure(out)),
+        ));
+    }
+    Ok(found)
 }
 
 /// A temporary directory, removed when dropped.
@@ -681,8 +724,9 @@ fn install_args(
     } else {
         remote.extend(p.test_requirements());
     }
-    // pytest runs every project's tests, unittest-style ones included.
-    if !p.declares_pytest() {
+    // pytest runs every project's tests, unittest-style ones included, but
+    // a Django project's when it has not asked for that.
+    if !p.declares_pytest() && !p.tested_by_django() {
         remote.insert("pytest");
     }
     let is_local = |r: &&str| requirement_name(r).is_some_and(|n| by_name.contains_key(n.as_str()));
@@ -1255,6 +1299,19 @@ class Broken(SimpleTestCase):
         assert_eq!(items[0].name, "py:shop");
         let why = items[0].reason.as_deref().unwrap();
         assert!(why.contains("No module named 'nowhere'"), "{why}");
+    }
+
+    #[test]
+    fn a_django_project_that_requires_pytest_is_tested_with_it() {
+        let t = django();
+        let by_django = || Python::new(t.path()).projects().unwrap()[0].tested_by_django();
+        assert!(by_django());
+        write(
+            t.path(),
+            "pyproject.toml",
+            "[project]\nname = \"shop\"\n[dependency-groups]\ndev = [\"pytest-django\", \"pytest\"]\n",
+        );
+        assert!(!by_django());
     }
 
     fn has_pytest(project: &Path) -> bool {
