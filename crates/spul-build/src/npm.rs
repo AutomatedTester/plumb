@@ -283,14 +283,17 @@ impl Npm {
             None => p.manager.program().into(),
         });
         cmd.args(["run", name]).stdin(Stdio::null());
+        cmd.current_dir(&p.dir);
         if p.manager == Manager::Npm && p.dir != p.project {
-            // By its place, as it can have no name.
-            let place = p.dir.strip_prefix(&p.project).unwrap_or(&p.dir);
-            let place = place.to_string_lossy().replace('\\', "/");
-            cmd.arg(format!("--workspace={place}"))
-                .current_dir(&p.project);
-        } else {
-            cmd.current_dir(&p.dir);
+            // npm takes a directory for every package in it, and a name for a
+            // directory if there is one.
+            let name = p.manifest.name.as_ref();
+            match name.filter(|name| !p.project.join(name).exists()) {
+                Some(name) => cmd
+                    .arg(format!("--workspace={name}"))
+                    .current_dir(&p.project),
+                None => cmd.arg("--no-workspaces"),
+            };
         }
         // Only the node being tested names a hash; one Spul inherited
         // from a script that ran it would be another node's.
